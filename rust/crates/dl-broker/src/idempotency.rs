@@ -5,6 +5,7 @@
 //! - Läuft dieselbe Aktion noch → Warten auf das Ergebnis (Timeout → 504).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -54,6 +55,7 @@ struct Record {
 }
 
 struct Inflight {
+    generation: Arc<()>,
     payload_hash: String,
     tx: watch::Sender<Option<(u16, Value)>>,
     rx: watch::Receiver<Option<(u16, Value)>>,
@@ -66,9 +68,17 @@ struct Inner {
     inflight: HashMap<String, Inflight>,
 }
 
+/// Opaque, single-use authority to settle one exact execution generation.
+/// Kept alive independently of expiry, so identity cannot be recycled while
+/// a delayed completion still holds it.
+pub struct ExecutionPermit {
+    cache_key: String,
+    generation: Arc<()>,
+}
+
 pub enum Decision {
-    /// Aktion ausführen — Aufrufer MUSS danach `settle` rufen.
-    Execute,
+    /// Aktion ausführen — Aufrufer MUSS danach `settle` mit diesem Permit rufen.
+    Execute(ExecutionPermit),
     /// Gecachte Antwort (Status, Body) — Body noch ohne `cached: true`.
     Cached(u16, Value),
     /// Eine andere Anfrage läuft — auf deren Ergebnis warten.
@@ -104,8 +114,8 @@ impl IdempotencyStore {
         payload_hash: &str,
     ) -> Result<Decision, String> {
         let cache_key = Self::cache_key(action, idempotency_key);
-        let now = Instant::now();
         let mut inner = self.inner.lock().await;
+        let now = Instant::now();
         Self::prune(&mut inner, &self.config, now);
 
         if let Some(record) = inner.records.get(&cache_key) {
@@ -122,38 +132,52 @@ impl IdempotencyStore {
         }
 
         let (tx, rx) = watch::channel(None);
+        let generation = Arc::new(());
         inner.inflight.insert(
-            cache_key,
+            cache_key.clone(),
             Inflight {
+                generation: Arc::clone(&generation),
                 payload_hash: payload_hash.to_string(),
                 tx,
                 rx,
                 created: now,
             },
         );
-        Ok(Decision::Execute)
+        Ok(Decision::Execute(ExecutionPermit {
+            cache_key,
+            generation,
+        }))
     }
 
-    /// Ergebnis eintragen: Inflight auflösen, bei `cache_response` Record anlegen.
+    /// Settle only the exact active generation. An expired or foreign permit
+    /// cannot mutate a newer execution, its waiters or its cached response.
     pub async fn settle(
         &self,
-        action: &str,
-        idempotency_key: &str,
-        payload_hash: &str,
+        permit: ExecutionPermit,
         status: u16,
         body: &Value,
         cache_response: bool,
-    ) {
-        let cache_key = Self::cache_key(action, idempotency_key);
-        let now = Instant::now();
+    ) -> bool {
         let mut inner = self.inner.lock().await;
+        let now = Instant::now();
         Self::prune(&mut inner, &self.config, now);
+        let current = inner
+            .inflight
+            .get(&permit.cache_key)
+            .is_some_and(|state| Arc::ptr_eq(&state.generation, &permit.generation));
+        if !current {
+            return false;
+        }
+        let inflight = inner
+            .inflight
+            .remove(&permit.cache_key)
+            .expect("matched generation under lock");
 
         if cache_response {
             inner.records.insert(
-                cache_key.clone(),
+                permit.cache_key,
                 Record {
-                    payload_hash: payload_hash.to_string(),
+                    payload_hash: inflight.payload_hash,
                     status,
                     body: body.clone(),
                     created: now,
@@ -170,9 +194,8 @@ impl IdempotencyStore {
                 }
             }
         }
-        if let Some(inflight) = inner.inflight.remove(&cache_key) {
-            let _ = inflight.tx.send(Some((status, body.clone())));
-        }
+        let _ = inflight.tx.send(Some((status, body.clone())));
+        true
     }
 
     fn prune(inner: &mut Inner, config: &IdempotencyConfig, now: Instant) {
@@ -221,15 +244,30 @@ mod tests {
         })
     }
 
+    async fn execute(store: &IdempotencyStore, key: &str, hash: &str) -> ExecutionPermit {
+        let Decision::Execute(permit) = store.begin("a", key, hash).await.expect("begin") else {
+            panic!("expected execute");
+        };
+        permit
+    }
+
+    async fn expire(store: &IdempotencyStore, key: &str) {
+        store
+            .inner
+            .lock()
+            .await
+            .inflight
+            .get_mut(&IdempotencyStore::cache_key("a", key))
+            .unwrap()
+            .created = Instant::now() - store.config.inflight_ttl - Duration::from_secs(1);
+    }
+
     #[tokio::test]
     async fn cache_und_replay() {
         let store = store();
-        assert!(matches!(
-            store.begin("a", "k1", "h1").await.expect("begin"),
-            Decision::Execute
-        ));
+        let permit = execute(&store, "k1", "h1").await;
         let body = json!({"ok": true, "result": {"x": 1}});
-        store.settle("a", "k1", "h1", 200, &body, true).await;
+        assert!(store.settle(permit, 200, &body, true).await);
 
         match store.begin("a", "k1", "h1").await.expect("replay") {
             Decision::Cached(status, cached) => {
@@ -243,10 +281,8 @@ mod tests {
     #[tokio::test]
     async fn anderer_payload_ist_konflikt() {
         let store = store();
-        let _ = store.begin("a", "k1", "h1").await.expect("begin");
-        store
-            .settle("a", "k1", "h1", 200, &json!({"ok": true}), true)
-            .await;
+        let permit = execute(&store, "k1", "h1").await;
+        store.settle(permit, 200, &json!({"ok": true}), true).await;
         let err = match store.begin("a", "k1", "ANDERS").await {
             Err(e) => e,
             Ok(_) => panic!("Konflikt erwartet"),
@@ -257,13 +293,11 @@ mod tests {
     #[tokio::test]
     async fn pending_liefert_ergebnis_an_wartende() {
         let store = store();
-        let _ = store.begin("a", "k1", "h1").await.expect("begin");
+        let permit = execute(&store, "k1", "h1").await;
         let Decision::Pending(mut rx) = store.begin("a", "k1", "h1").await.expect("zweiter") else {
             panic!("erwartet Pending");
         };
-        store
-            .settle("a", "k1", "h1", 200, &json!({"ok": true}), true)
-            .await;
+        store.settle(permit, 200, &json!({"ok": true}), true).await;
         rx.changed().await.expect("changed");
         let value = rx.borrow().clone().expect("ergebnis");
         assert_eq!(value.0, 200);
@@ -272,14 +306,14 @@ mod tests {
     #[tokio::test]
     async fn fehlschlaege_werden_nicht_gecacht() {
         let store = store();
-        let _ = store.begin("a", "k1", "h1").await.expect("begin");
+        let permit = execute(&store, "k1", "h1").await;
         store
-            .settle("a", "k1", "h1", 502, &json!({"ok": false}), false)
+            .settle(permit, 502, &json!({"ok": false}), false)
             .await;
         // Nächster Versuch mit gleichem Key darf erneut ausführen
         assert!(matches!(
             store.begin("a", "k1", "h1").await.expect("retry"),
-            Decision::Execute
+            Decision::Execute(_)
         ));
     }
 
@@ -287,15 +321,77 @@ mod tests {
     async fn max_entries_verdraengt_aeltesten() {
         let store = store();
         for (key, hash) in [("k1", "h1"), ("k2", "h2"), ("k3", "h3")] {
-            let _ = store.begin("a", key, hash).await.expect("begin");
-            store
-                .settle("a", key, hash, 200, &json!({"ok": true}), true)
-                .await;
+            let permit = execute(&store, key, hash).await;
+            store.settle(permit, 200, &json!({"ok": true}), true).await;
         }
         // max_entries = 2 → k1 (ältester) ist verdrängt → Execute statt Cached
         assert!(matches!(
             store.begin("a", "k1", "h1").await.expect("again"),
-            Decision::Execute
+            Decision::Execute(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn expired_generation_cannot_complete_new_same_payload_waiters() {
+        let store = store();
+        let old = execute(&store, "k1", "same").await;
+        let Decision::Pending(mut old_waiter) = store.begin("a", "k1", "same").await.unwrap()
+        else {
+            panic!("expected old pending");
+        };
+        expire(&store, "k1").await;
+        let new = execute(&store, "k1", "same").await;
+        old_waiter.changed().await.unwrap();
+        assert_eq!(old_waiter.borrow().as_ref().unwrap().0, 500);
+        let Decision::Pending(mut new_waiter) = store.begin("a", "k1", "same").await.unwrap()
+        else {
+            panic!("expected new pending");
+        };
+        assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
+        assert!(!new_waiter.has_changed().unwrap());
+        assert!(new_waiter.borrow().is_none());
+        let body = json!({"new":true});
+        assert!(store.settle(new, 200, &body, true).await);
+        new_waiter.changed().await.unwrap();
+        assert_eq!(new_waiter.borrow().as_ref().unwrap().1, body);
+        assert!(
+            matches!(store.begin("a", "k1", "same").await.unwrap(), Decision::Cached(200, v) if v == body)
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_different_payload_cannot_overwrite_new_cache() {
+        let store = store();
+        let old = execute(&store, "k1", "old").await;
+        expire(&store, "k1").await;
+        let new = execute(&store, "k1", "new").await;
+        let body = json!({"new":true});
+        assert!(store.settle(new, 200, &body, true).await);
+        assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
+        assert!(store.begin("a", "k1", "old").await.is_err());
+        assert!(
+            matches!(store.begin("a", "k1", "new").await.unwrap(), Decision::Cached(200, v) if v == body)
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_without_replacement_and_foreign_permit_are_rejected() {
+        let store = store();
+        let old = execute(&store, "k1", "h").await;
+        expire(&store, "k1").await;
+        assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
+        let active = execute(&store, "k1", "h").await;
+        let other = IdempotencyStore::new(store.config.clone());
+        let foreign = execute(&other, "k1", "h").await;
+        assert!(
+            !store
+                .settle(foreign, 200, &json!({"foreign":true}), true)
+                .await
+        );
+        assert!(
+            store
+                .settle(active, 200, &json!({"active":true}), true)
+                .await
+        );
     }
 }

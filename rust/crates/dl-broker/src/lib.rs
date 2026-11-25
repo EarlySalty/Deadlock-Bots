@@ -485,14 +485,21 @@ where
                 ),
             }
         }
-        Decision::Execute => {
+        Decision::Execute(permit) => {
             let (status, body) = operation().await;
             let cache = body.get("ok").and_then(Value::as_bool).unwrap_or(false)
                 && (200..300).contains(&status);
-            state
-                .store
-                .settle(action, idem_key, hash, status, &body, cache)
-                .await;
+            if !state.store.settle(permit, status, &body, cache).await {
+                return respond(
+                    500,
+                    error_body(
+                        rid,
+                        Some(idem_key),
+                        "idempotency_expired",
+                        "execution generation expired; external outcome may require reconciliation",
+                    ),
+                );
+            }
             respond(status, body)
         }
     }
