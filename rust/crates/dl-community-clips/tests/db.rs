@@ -1024,4 +1024,3 @@ async fn catalog_search_tags_bulk_and_assignment(){
  let q=ed.clips(&a,ClipFilter{search:Some("NEEDLE".into()),..Default::default()}).await.unwrap();assert_eq!(q["items"],json!([]));
  let replay=ed.command(&a,"annotate",cmd).await.unwrap();assert!(replay["clip_note"].is_null());
 }
-
