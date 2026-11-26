@@ -318,6 +318,36 @@ struct Stamp {
     path: PathBuf,
     modified: SystemTime,
     len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+impl Stamp {
+    fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> Result<Self, &'static str> {
+        if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
+            return Err("Die Wissenskarte ist nicht verfügbar oder zu groß.");
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path,
+            modified: metadata
+                .modified()
+                .map_err(|_| "Wissenskarten-Datei nicht lesbar.")?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+    fn current(path: &Path) -> Result<Self, &'static str> {
+        let metadata = std::fs::metadata(path)
+            .map_err(|_| "Die Wissenskarte wurde noch nicht bereitgestellt.")?;
+        Self::from_metadata(path.to_path_buf(), &metadata)
+    }
 }
 
 struct Cached {
@@ -500,14 +530,20 @@ pub async fn graph(State(app): State<DashboardApp>, headers: HeaderMap) -> Respo
         Err(response) => return private_response(response),
     };
     match cached_graph(root.join("brain/model.json")).await {
-        Ok(bytes) => private_response(
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-                bytes,
+        Ok(bytes) => {
+            // The session may have been revoked while the graph was reduced.
+            if let Err(response) = app.guard_full(&headers).await {
+                return private_response(response);
+            }
+            private_response(
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                    bytes,
+                )
+                    .into_response(),
             )
-                .into_response(),
-        ),
+        }
         Err(message) => private_response(err_text(503, message)),
     }
 }
@@ -543,33 +579,33 @@ pub async fn ui(State(app): State<DashboardApp>, headers: HeaderMap) -> Response
 }
 
 async fn cached_graph(path: PathBuf) -> Result<Bytes, &'static str> {
-    let metadata = tokio::fs::metadata(&path)
-        .await
-        .map_err(|_| "Die Wissenskarte wurde noch nicht bereitgestellt.")?;
-    if metadata.len() > MAX_SOURCE_BYTES {
-        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.");
-    }
-    let stamp = Stamp {
-        path,
-        modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        len: metadata.len(),
-    };
     let mut cache = GRAPH_CACHE
         .get_or_init(|| Arc::new(Mutex::new(None)))
         .clone()
         .lock_owned()
         .await;
-    if let Some(cached) = cache.as_ref() {
-        if cached.stamp == stamp
-            && (cached.value.is_ok() || cached.loaded_at.elapsed().as_secs() < 30)
-        {
-            return cached.value.clone();
-        }
-    }
-    let source = stamp.path.clone();
-    let modified = stamp.modified;
+    // Inspect under the cache lock so a queued request cannot use a stamp
+    // captured before another request observed replacement or deletion.
     tokio::task::spawn_blocking(move || {
-        let value = load_graph(&source, modified);
+        let stamp = match Stamp::current(&path) {
+            Ok(stamp) => stamp,
+            Err(err) => {
+                *cache = None;
+                return Err(err);
+            }
+        };
+        if let Some(cached) = cache.as_ref() {
+            if cached.stamp == stamp
+                && (cached.value.is_ok() || cached.loaded_at.elapsed().as_secs() < 30)
+            {
+                return cached.value.clone();
+            }
+        }
+        *cache = None;
+        let value = load_graph(&stamp);
+        if Stamp::current(&path).as_ref() != Ok(&stamp) {
+            return Err("Die Wissenskarte wurde während der Verarbeitung geändert.");
+        }
         *cache = Some(Cached {
             stamp,
             loaded_at: Instant::now(),
@@ -581,21 +617,24 @@ async fn cached_graph(path: PathBuf) -> Result<Bytes, &'static str> {
     .map_err(|_| "Die Wissenskarte konnte nicht aufbereitet werden.")?
 }
 
-fn load_graph(path: &Path, modified: SystemTime) -> Result<Bytes, &'static str> {
-    let file =
-        std::fs::File::open(path).map_err(|_| "Die Wissenskarte konnte nicht geöffnet werden.")?;
-    if file
-        .metadata()
-        .map_err(|_| "Wissenskarten-Datei nicht lesbar.")?
-        .len()
-        > MAX_SOURCE_BYTES
-    {
-        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.");
+fn load_graph(stamp: &Stamp) -> Result<Bytes, &'static str> {
+    let file = std::fs::File::open(&stamp.path)
+        .map_err(|_| "Die Wissenskarte konnte nicht geöffnet werden.")?;
+    let current = || {
+        file.metadata()
+            .map_err(|_| "Wissenskarten-Datei nicht lesbar.")
+            .and_then(|m| Stamp::from_metadata(stamp.path.clone(), &m))
+    };
+    if current().as_ref() != Ok(stamp) {
+        return Err("Die Wissenskarte wurde während der Verarbeitung geändert.");
     }
-    let reader = std::io::BufReader::with_capacity(1024 * 1024, file.take(MAX_SOURCE_BYTES + 1));
+    let reader = std::io::BufReader::with_capacity(1024 * 1024, (&file).take(MAX_SOURCE_BYTES + 1));
     let raw: RawGraph = serde_json::from_reader(reader)
         .map_err(|_| "Die Wissenskarte ist beschädigt und muss neu erstellt werden.")?;
-    let graph = reduce_graph(raw, modified)?;
+    let graph = reduce_graph(raw, stamp.modified)?;
+    if current().as_ref() != Ok(stamp) {
+        return Err("Die Wissenskarte wurde während der Verarbeitung geändert.");
+    }
     serde_json::to_vec(&graph)
         .map(Bytes::from)
         .map_err(|_| "Die Wissenskarte konnte nicht aufbereitet werden.")
@@ -840,6 +879,38 @@ mod tests {
                 .evidence_links,
             1600
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graph_replacement_with_same_mtime_retires_cached_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        let replacement = dir.path().join("next.json");
+        let fixture = |id| {
+            format!(r#"{{"nodes":[{{"id":"{id}","metadata":{{"kind":"corpus"}}}}],"links":[]}}"#)
+        };
+        std::fs::write(&path, fixture("a")).unwrap();
+        let old = Stamp::current(&path).unwrap();
+        let retained = cached_graph(path.clone()).await.unwrap();
+        std::fs::write(&replacement, fixture("b")).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old.modified))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(
+            load_graph(&old).is_err(),
+            "old generation cannot be materialized"
+        );
+        let current = cached_graph(path.clone()).await.unwrap();
+        assert_ne!(retained, current);
+        assert!(String::from_utf8_lossy(&current).contains(r#""id":"b""#));
+        std::fs::remove_file(&path).unwrap();
+        assert!(cached_graph(path.clone()).await.is_err());
+        std::fs::write(&path, fixture("c")).unwrap();
+        let restored = cached_graph(path).await.unwrap();
+        assert!(String::from_utf8_lossy(&restored).contains(r#""id":"c""#));
     }
 
     #[tokio::test]
