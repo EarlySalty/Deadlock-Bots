@@ -29,6 +29,8 @@ pub enum CommunityDbError {
         value: i64,
         source: TryFromIntError,
     },
+    #[error("Scrim-Teilnehmeridentitaet ist nicht eindeutig gebunden")]
+    ScrimParticipantIdentityConflict,
     #[error("Unix-Zeitstempel ist ausserhalb des chrono-Bereichs: {0}")]
     TimestampOutOfRange(i64),
 }

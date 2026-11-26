@@ -88,18 +88,21 @@ async fn discord_upsert_rejects_display_name_split_conflict(
 
 #[tokio::test]
 #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
-async fn discord_upsert_verknuepft_bestehenden_seed_namen() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn agent18_scrim_store_rejects_name_claims() -> Result<(), Box<dyn std::error::Error>> {
     let db = test_db().await?;
-
     let seed_id = upsert_participant_by_name(db.pool(), &seed_player("Vicky")).await?;
-    let discord_id = upsert_participant_by_discord(db.pool(), 987, "Vicky").await?;
+    let bound_id = upsert_participant_by_discord(db.pool(), 123, "Bound").await?;
 
-    assert_eq!(seed_id, discord_id);
+    for (name, expected_id) in [("Vicky", seed_id), ("Bound", bound_id)] {
+        assert!(matches!(
+            upsert_participant_by_discord(db.pool(), 987, name).await,
+            Err(SquadErr::ParticipantDisplayNameTaken { existing_id, .. }) if existing_id == expected_id
+        ));
+    }
     let pool = list_pool(db.pool(), None).await?;
-    assert_eq!(pool.len(), 1);
-    assert_eq!(pool[0].discord_id, Some(987));
-    assert_eq!(pool[0].display_name, "Vicky");
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.iter().find(|p| p.id == seed_id).unwrap().discord_id, None);
+    assert_eq!(pool.iter().find(|p| p.id == bound_id).unwrap().discord_id, Some(123));
     Ok(())
 }
 

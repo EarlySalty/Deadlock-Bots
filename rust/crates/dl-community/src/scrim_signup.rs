@@ -642,44 +642,16 @@ async fn upsert_structured_participant(
         return Ok(i64::from(id));
     }
 
-    if let Some(row) = sqlx::query(
-        r#"
-        SELECT id
-          FROM scrim.participants
-         WHERE display_name = $1
-         ORDER BY id ASC
-         LIMIT 1
-        "#,
+    // A display name is not proof of identity, including unbound legacy rows.
+    if sqlx::query_scalar::<_, i32>(
+        "SELECT id FROM scrim.participants WHERE display_name = $1 LIMIT 1",
     )
     .bind(display_name)
     .fetch_optional(&mut **tx)
     .await?
+    .is_some()
     {
-        let id: i32 = row.try_get("id")?;
-        sqlx::query(
-            r#"
-            UPDATE scrim.participants
-               SET discord_id = COALESCE(discord_id, $2),
-                   rank = $3,
-                   rank_source = $4,
-                   rank_verified = $5,
-                   roles = $6,
-                   availability_slots = $7::jsonb,
-                   updated_at = $8
-             WHERE id = $1
-            "#,
-        )
-        .bind(id)
-        .bind(discord_id)
-        .bind(&rank.rank)
-        .bind(rank.source)
-        .bind(rank.verified)
-        .bind(roles)
-        .bind(&availability_slots)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-        return Ok(i64::from(id));
+        return Err(CommunityDbError::ScrimParticipantIdentityConflict);
     }
 
     let id: i32 = sqlx::query_scalar(
@@ -846,6 +818,30 @@ mod tests {
                 SCRIM_SIGNUP_ROLE_REASON.to_string()
             )]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent18_scrim_signup_rejects_name_claims() -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_pool().await?;
+        let port = Arc::new(RecordingPort::default());
+        let service = signup(db.pool(), &port);
+        service.handle(signup_interaction(11, "Bound")).await;
+        sqlx::query("INSERT INTO scrim.participants(id, display_name, rank_source, status, source, created_at, updated_at) VALUES (99, 'Seed', 'self', 'new', 'seed', now(), now())")
+            .execute(db.pool()).await?;
+        let before: Vec<(i32, Option<i64>, String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, discord_id, display_name, rank, roles FROM scrim.participants ORDER BY id")
+                .fetch_all(db.pool()).await?;
+        for name in ["Bound", "Seed"] {
+            let response = service.handle(signup_interaction(22, name)).await;
+            assert_eq!(response.content.as_deref(), Some(SCRIM_SIGNUP_REPLY_FAILED));
+        }
+        let after: Vec<(i32, Option<i64>, String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, discord_id, display_name, rank, roles FROM scrim.participants ORDER BY id")
+                .fetch_all(db.pool()).await?;
+        assert_eq!(before, after);
+        assert_eq!(port.grants().len(), 1);
+        assert_eq!(port.grants()[0].1, 11);
         Ok(())
     }
 

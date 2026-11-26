@@ -109,35 +109,18 @@ pub async fn upsert_participant_by_discord(
         return Ok(i64::from(id));
     }
 
-    if let Some(row) = sqlx::query!(
-        r#"
-        SELECT id
-          FROM scrim.participants
-         WHERE display_name = $1
-         ORDER BY id ASC
-         LIMIT 1
-        "#,
-        display_name
+    // Legacy seed rows require explicit identity reconciliation, not name claims.
+    if let Some(id) = sqlx::query_scalar::<_, i32>(
+        "SELECT id FROM scrim.participants WHERE display_name = $1 LIMIT 1",
     )
+    .bind(&display_name)
     .fetch_optional(&mut *tx)
     .await?
     {
-        let id = row.id;
-        sqlx::query!(
-            r#"
-            UPDATE scrim.participants
-               SET discord_id = COALESCE(discord_id, $2),
-                   updated_at = $3
-             WHERE id = $1
-            "#,
-            id,
-            discord_id,
-            now
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return Ok(i64::from(id));
+        return Err(SquadErr::ParticipantDisplayNameTaken {
+            display_name,
+            existing_id: i64::from(id),
+        });
     }
 
     let id = next_participant_id(&mut tx).await?;

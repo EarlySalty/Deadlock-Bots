@@ -539,33 +539,16 @@ async fn upsert_scrim_participant_by_discord(
         return Ok(i64::from(id));
     }
 
-    let name_id = sqlx::query_scalar!(
-        r#"
-        SELECT id AS "id!: i32"
-          FROM scrim.participants
-         WHERE display_name = $1
-         ORDER BY id ASC
-         LIMIT 1
-        "#,
-        display_name,
+    // Never attach an unverified name match to a Discord identity.
+    if sqlx::query_scalar::<_, i32>(
+        "SELECT id FROM scrim.participants WHERE display_name = $1 LIMIT 1",
     )
+    .bind(&display_name)
     .fetch_optional(&mut **tx)
-    .await?;
-    if let Some(id) = name_id {
-        sqlx::query!(
-            r#"
-            UPDATE scrim.participants
-               SET discord_id = COALESCE(discord_id, $2),
-                   updated_at = $3
-             WHERE id = $1
-            "#,
-            id,
-            discord_id,
-            now,
-        )
-        .execute(&mut **tx)
-        .await?;
-        return Ok(i64::from(id));
+    .await?
+    .is_some()
+    {
+        return Err(CommunityDbError::ScrimParticipantIdentityConflict);
     }
 
     let next_id = sqlx::query_scalar!(
@@ -1044,6 +1027,32 @@ mod tests {
         );
         let state = mock_state(&port);
         assert_eq!(state.add_roles, vec![(42, 900, SCRIM_SIGNUP_ROLE_ID)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent18_scrim_reaction_rejects_name_claims() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, db, _port, service) = test_service().await?;
+        insert_mapping(
+            &db,
+            MappingInsert {
+                message_id: 100,
+                emoji: "✅".to_string(),
+                role_id: SCRIM_SIGNUP_ROLE_ID,
+                dm_enabled: false,
+                remove_on_unreact: true,
+                backfill_pending: false,
+            },
+        ).await?;
+        let emoji = ReactionType::Unicode("✅".to_string());
+        service.handle_reaction_add_with_display_name(42, 100, 900, Some("Bound"), &emoji, false).await?;
+        sqlx::query("INSERT INTO scrim.participants(id, display_name, rank_source, status, source, created_at, updated_at) VALUES (99, 'Seed', 'self', 'new', 'seed', now(), now())")
+            .execute(&db).await?;
+        let before = scrim_participants(&db).await?;
+        for name in ["Bound", "Seed"] {
+            service.handle_reaction_add_with_display_name(42, 100, 901, Some(name), &emoji, false).await?;
+        }
+        assert_eq!(scrim_participants(&db).await?, before);
         Ok(())
     }
 
