@@ -26,6 +26,8 @@ use tokio::sync::Mutex;
 
 mod bits;
 mod decide;
+mod delegation;
+pub use delegation::delegated_authorize_post;
 mod fence;
 mod policy;
 mod profiles;
@@ -697,14 +699,19 @@ pub async fn outcome_post(
     };
     if !lower_hex(&request.decision_id, 32)
         || !name_ok(&request.caller)
-        || request.caller == dl_access_gate::resource::INGEST_SERVICE
+        || matches!(
+            request.caller.as_str(),
+            dl_access_gate::resource::INGEST_SERVICE | dl_access_gate::resource::DELEGATED_SERVICE
+        )
     {
         return invalid();
     }
-    let queued = gate
-        .recorder
-        .as_ref()
-        .is_some_and(|recorder| recorder.outcome(request));
+    let queued = match gate.recorder.as_ref() {
+        Some(recorder) => tokio::time::timeout(gate.decision_timeout, recorder.outcome(request))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     answer(&OutcomeResponse { queued })
 }
 

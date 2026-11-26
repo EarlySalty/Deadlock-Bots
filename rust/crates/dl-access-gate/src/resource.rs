@@ -4,6 +4,8 @@ pub const AUTHORITY_VERSION: u32 = 2;
 pub const AUTHORIZE_RESOURCE_PATH: &str = "/gate/v2/authorize";
 pub const RECHECK_RESOURCE_PATH: &str = "/gate/v2/recheck";
 pub const INGEST_SERVICE: &str = "company-brain-ingest";
+pub const DELEGATED_SERVICE: &str = "company-brain-delegated";
+pub const DELEGATED_AUTHORIZE_PATH: &str = "/gate/v2/delegated-authorize";
 pub const PROTECTED_SCOPE: &str = "company.protected";
 pub const MAX_RESOURCES: usize = 4096;
 pub const MAX_PERMIT_MS: u64 = 5_000;
@@ -21,6 +23,10 @@ pub enum Operation {
     Publish,
     Execute,
     Administer,
+    Graph,
+    Metadata,
+    Citation,
+    Cache,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +67,14 @@ pub struct ResourceRequest {
     pub recipient_id: Option<String>,
     pub provider: String,
     pub destination: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedRequest {
+    pub request: ResourceRequest,
+    pub message_id: String,
+    pub channel_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +147,57 @@ impl ResourceRequest {
                 .all(|w| w[0].resource_id < w[1].resource_id)
     }
 
+    pub fn valid_delegated(&self) -> bool {
+        // Only an isolated synthetic request is admissible in this revision.
+        self.schema_version == AUTHORITY_VERSION
+            && matches!(
+                (self.operation, self.stage),
+                (
+                    Operation::List
+                        | Operation::Search
+                        | Operation::Graph
+                        | Operation::Metadata
+                        | Operation::Cache,
+                    Stage::Prefilter
+                ) | (
+                    Operation::Read
+                        | Operation::Citation
+                        | Operation::Graph
+                        | Operation::Metadata
+                        | Operation::Cache,
+                    Stage::Materialize
+                ) | (
+                    Operation::Read | Operation::Citation | Operation::Metadata,
+                    Stage::Deliver
+                )
+            )
+            && canonical_name(&self.request_id)
+            && canonical_name(&self.session_id)
+            && canonical_name(&self.release_id)
+            && canonical_name(&self.purpose)
+            && self.destination == "synthetic-dm"
+            && self.provider == "local-only"
+            && self.guild_id.as_ref().is_some_and(|s| canonical_name(s))
+            && self
+                .delegated_user_id
+                .as_ref()
+                .is_some_and(|s| canonical_name(s))
+            && self.recipient_id == self.delegated_user_id
+            && lower_hex(&self.manifest_sha256, 64)
+            && !self.resources.is_empty()
+            && self.resources.len() <= MAX_RESOURCES
+            && self.resources.iter().all(|r| {
+                r.resource_id.starts_with("fixture.")
+                    && canonical_name(&r.resource_id)
+                    && canonical_name(&r.profile_id)
+                    && lower_hex(&r.revision_sha256, 64)
+            })
+            && self
+                .resources
+                .windows(2)
+                .all(|w| w[0].resource_id < w[1].resource_id)
+    }
+
     pub fn follows(&self, old: &Self) -> bool {
         let next = match old.stage {
             Stage::PreIngest => Stage::PreStore,
@@ -146,6 +211,24 @@ impl ResourceRequest {
 }
 
 impl ResourceDecision {
+    pub fn matches_delegated_at(&self, request: &ResourceRequest, now_ms: u64) -> bool {
+        self.schema_version == AUTHORITY_VERSION
+            && self.allowed
+            && self.reason == "allowed"
+            && self.service == DELEGATED_SERVICE
+            && lower_hex(&self.decision_id, 32)
+            && lower_hex(&self.policy_epoch, 32)
+            && lower_hex(&self.policy_digest, 64)
+            && &self.request == request
+            && request.valid_delegated()
+            && self.issued_at_ms <= now_ms
+            && now_ms < self.expires_at_ms
+            && self
+                .expires_at_ms
+                .checked_sub(self.issued_at_ms)
+                .is_some_and(|ttl| ttl > 0 && ttl <= MAX_PERMIT_MS)
+    }
+
     pub fn matches_at(&self, request: &ResourceRequest, now_ms: u64) -> bool {
         self.schema_version == AUTHORITY_VERSION
             && self.allowed

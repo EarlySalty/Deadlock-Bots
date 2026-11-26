@@ -15,6 +15,7 @@ const RETENTION_DAYS: u64 = 180;
 
 const RETIRED_BITS: [u32; 1] = [47];
 const RESOURCE_TEST_TOKEN: &str = "synthetic-resource-test-token-000000";
+const DELEGATED_TEST_TOKEN: &str = "synthetic-delegated-test-token-00000";
 
 fn named(name: &str) -> u64 {
     bits::bit(name).unwrap_or_else(|| panic!("known permission {name}"))
@@ -60,6 +61,7 @@ struct Fixture {
     client: GateClient,
     addr: std::net::SocketAddr,
     members: Members,
+    messages: Arc<StdMutex<HashMap<String, Value>>>,
     dir: tempfile::TempDir,
     db: dl_central_db::testing::TestDb,
 }
@@ -156,12 +158,19 @@ async fn fixture(policy: Option<&str>, recorder: bool, cache_ms: u64) -> Fixture
 async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOptions) -> Fixture {
     let members: Members = Arc::new(StdMutex::new(base_members()));
     let mock_members = members.clone();
+    let messages = Arc::new(StdMutex::new(HashMap::<String, Value>::new()));
+    let mock_messages = messages.clone();
     let mock = Router::new().fallback(move |request: axum::extract::Request| {
         let members = mock_members.clone();
+        let messages = mock_messages.clone();
         async move {
             let path = request.uri().path().to_owned();
             if path.ends_with("/members/110") || path.ends_with("/members/111") {
                 tokio::time::sleep(Duration::from_millis(SLOW_MS)).await;
+            }
+            let message = messages.lock().expect("messages").get(&path).cloned();
+            if let Some(message) = message {
+                return axum::Json(message).into_response();
             }
             mock_answer(&path, &members)
         }
@@ -189,6 +198,10 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .execute(&pool)
         .await
         .expect("isolated authority schema");
+    sqlx::raw_sql(include_str!("fence_v2.sql"))
+        .execute(&pool)
+        .await
+        .expect("delegation schema");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -198,7 +211,9 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .with_gate(Some("gate-token".into()), settings)
         .expect("gate state")
         .with_resource_gate(Some(RESOURCE_TEST_TOKEN.into()))
-        .expect("resource gate state");
+        .expect("resource gate state")
+        .with_synthetic_delegated_gate(DELEGATED_TEST_TOKEN.into())
+        .expect("delegated fixture gate");
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -210,6 +225,7 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         client,
         addr,
         members,
+        messages,
         dir,
         db,
     }
@@ -567,12 +583,39 @@ async fn a21_typed_authority_import_staging_contract() {
 
     // Phase 2: real projection DML and actual authority tables in the SAME
     // database as the native Gate's FencePublisher, not the earlier temp DB.
-    use ingest::authority_admission::{install_projection_fixture, prepare_fixture_admission};
-    use ingest::pg_projection::{
-        persist_authorized, persist_authorized_expiry_fixture, resolve_activation,
+    use a21_brain_job::knowledge_ingest::pg_projection::{
+        resolve_projection_commit, CommitKnowledge,
     };
+    use ingest::authority_admission::{
+        fixture_projection_roles, install_projection_fixture, prepare_fixture_admission,
+    };
+    use ingest::pg_projection::{persist_authorized, persist_authorized_expiry_fixture};
     let pool = f.db.pool();
     install_projection_fixture(pool).await.unwrap();
+    let (writer, reader) = fixture_projection_roles(pool).await.unwrap();
+    for sql in [
+        "SELECT manifest_json FROM brain_knowledge.releases",
+        "SELECT * FROM brain_authority.projection_receipt",
+        "SELECT * FROM brain_knowledge.protected_documents",
+        "SELECT * FROM brain_knowledge.registry",
+        "SELECT * FROM brain_knowledge.tombstones",
+    ] {
+        assert!(sqlx::query(sql).execute(&reader).await.is_err());
+    }
+    assert!(sqlx::query("SELECT * FROM brain_knowledge.public_active")
+        .execute(&reader)
+        .await
+        .is_ok());
+    for sql in [
+        "SELECT manifest_json FROM brain_knowledge.releases",
+        "SELECT * FROM brain_authority.projection_receipt",
+        "UPDATE brain_knowledge.projection_generation SET generation=1",
+        "INSERT INTO brain_knowledge.releases VALUES('forged',repeat('a',40),repeat('b',64),'{}')",
+        "TRUNCATE brain_knowledge.public_documents",
+        "SELECT brain_authority.publish_epoch(NULL,repeat('a',32),repeat('b',64),true)",
+    ] {
+        assert!(sqlx::query(sql).execute(&writer).await.is_err(), "{sql}");
+    }
     let acquire = |id: &str| {
         let m = manifest.clone();
         let o = origin.clone();
@@ -585,16 +628,22 @@ async fn a21_typed_authority_import_staging_contract() {
         })
     };
     let (prepared, expired) = acquire("commit-expiry").await.unwrap();
-    assert!(persist_authorized_expiry_fixture(
-        pool,
-        &prepared,
-        &FixtureClassification,
-        &expired,
-        None
-    )
-    .await
-    .is_err());
-    assert!(resolve_activation(pool, &expired).await.unwrap().is_none());
+    assert_eq!(
+        persist_authorized_expiry_fixture(
+            &writer,
+            &prepared,
+            &FixtureClassification,
+            &expired,
+            None
+        )
+        .await
+        .unwrap(),
+        CommitKnowledge::Unknown
+    );
+    assert_eq!(
+        resolve_projection_commit(&writer, &expired).await,
+        CommitKnowledge::Unknown
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.releases")
             .fetch_one(pool)
@@ -606,11 +655,14 @@ async fn a21_typed_authority_import_staging_contract() {
     let (prepared, decision) = acquire("rollback-then-retry").await.unwrap();
     sqlx::query("ALTER TABLE brain_knowledge.protected_documents ADD CONSTRAINT fixture_reject CHECK(false)").execute(pool).await.unwrap();
     assert!(
-        persist_authorized(pool, &prepared, &FixtureClassification, &decision, None)
+        persist_authorized(&writer, &prepared, &FixtureClassification, &decision, None)
             .await
             .is_err()
     );
-    assert!(resolve_activation(pool, &decision).await.unwrap().is_none());
+    assert_eq!(
+        resolve_projection_commit(&writer, &decision).await,
+        CommitKnowledge::Unknown
+    );
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT consumed_xid IS NULL FROM brain_authority.permit WHERE id=$1"
     )
@@ -634,7 +686,7 @@ async fn a21_typed_authority_import_staging_contract() {
         .await
         .unwrap();
     let (committed,())=tokio::time::timeout(Duration::from_secs(4),async{
-        tokio::join!(persist_authorized(pool,&prepared,&FixtureClassification,&decision,None),async{
+        tokio::join!(persist_authorized(&writer,&prepared,&FixtureClassification,&decision,None),async{
             loop{
                 let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=1987654321 AND NOT granted)").fetch_one(pool).await.unwrap();
                 if waiting {break;}tokio::time::sleep(Duration::from_millis(10)).await;
@@ -659,9 +711,11 @@ async fn a21_typed_authority_import_staging_contract() {
     }).await.unwrap();
     // Simulate lost acknowledgement at the caller: discard the returned
     // receipt; recover from durable rows, not from the old Gate permit.
-    drop(committed.unwrap());
-    let receipt = resolve_activation(pool, &decision).await.unwrap().unwrap();
-    assert_eq!(receipt.release_id, manifest.release_id);
+    assert_eq!(committed.unwrap(), CommitKnowledge::Committed);
+    assert_eq!(
+        resolve_projection_commit(&writer, &decision).await,
+        CommitKnowledge::Committed
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.registry")
             .fetch_one(pool)
@@ -690,7 +744,7 @@ async fn a21_typed_authority_import_staging_contract() {
     .await
     .unwrap());
     assert!(persist_authorized(
-        pool,
+        &writer,
         &prepared,
         &FixtureClassification,
         &decision,
@@ -699,14 +753,23 @@ async fn a21_typed_authority_import_staging_contract() {
     .await
     .is_err());
     assert_eq!(
-        resolve_activation(pool, &decision).await.unwrap().unwrap(),
-        receipt
+        resolve_projection_commit(&writer, &decision).await,
+        CommitKnowledge::Committed
     );
 }
 
 /// Real max-size request and full Git -> Gate -> projection transaction.
 #[tokio::test]
 async fn a21_full_4096_manifest_fenced_projection() {
+    a21_full_manifest(4096).await;
+}
+
+#[tokio::test]
+async fn a21_full_647_manifest_fenced_projection() {
+    a21_full_manifest(647).await;
+}
+
+async fn a21_full_manifest(size: usize) {
     use a21_brain_contracts::{
         resource_authority::Stage,
         source::SourcePolicy,
@@ -715,9 +778,7 @@ async fn a21_full_4096_manifest_fenced_projection() {
     };
     use a21_brain_job::knowledge_ingest::{
         self as ingest,
-        authority_admission::{
-            install_projection_fixture, prepare_fixture_admission, request_for, Admission,
-        },
+        authority_admission::{install_projection_fixture, prepare_fixture_admission, request_for},
         Approval, ApprovalAuthority, Classification, Entry, Manifest, Provenance,
     };
     use a21_brain_policy::resource_authority::ResourceAuthorityClient;
@@ -756,7 +817,7 @@ async fn a21_full_4096_manifest_fenced_projection() {
         std::fs::create_dir_all(repo.path().join(dir)).unwrap();
     }
     let mut entries = Vec::new();
-    for i in 0..4096 {
+    for i in 0..size {
         let public = i % 2 == 0;
         let path = format!(
             "knowledge/{}/fixture-{i:04}.md",
@@ -764,7 +825,7 @@ async fn a21_full_4096_manifest_fenced_projection() {
         );
         let body = format!(
             "# Synthetic document {i:04}\n\n{}\n",
-            format!("Synthetic body {i:04}. ").repeat(45)
+            format!("Synthetic body {i:04}. ").repeat(if size == 647 { 200 } else { 45 })
         );
         std::fs::write(repo.path().join(&path), body.as_bytes()).unwrap();
         entries.push(Entry {
@@ -812,7 +873,7 @@ async fn a21_full_4096_manifest_fenced_projection() {
         entries,
     };
     let request = request_for(&manifest, "full-4096", "synthetic-stage").unwrap();
-    assert_eq!(request.resources.len(), 4096);
+    assert_eq!(request.resources.len(), size);
     let wire = serde_json::to_vec(&request).unwrap().len();
     assert!(wire < 2 * 1024 * 1024);
     let mut over = manifest.clone();
@@ -832,6 +893,9 @@ async fn a21_full_4096_manifest_fenced_projection() {
     let f = fixture(Some(&policy_text), true, CACHE_MS).await;
     let pool = f.db.pool();
     install_projection_fixture(pool).await.unwrap();
+    let (writer, reader) = ingest::authority_admission::fixture_projection_roles(pool)
+        .await
+        .unwrap();
     let origin = format!("http://{}", f.addr);
     struct ClassificationFixture;
     impl ApprovalAuthority for ClassificationFixture {
@@ -881,7 +945,7 @@ async fn a21_full_4096_manifest_fenced_projection() {
     let preparation_ms = begin.elapsed().as_millis();
     let start = std::time::Instant::now();
     let receipt = ingest::pg_projection::persist_authorized(
-        pool,
+        &writer,
         &prepared,
         &ClassificationFixture,
         &decision,
@@ -890,12 +954,22 @@ async fn a21_full_4096_manifest_fenced_projection() {
     .await
     .unwrap();
     let write_ms = start.elapsed().as_millis();
-    assert_eq!(receipt.manifest_sha256, request.manifest_sha256);
+    assert_eq!(receipt, ingest::pg_projection::CommitKnowledge::Committed);
+    assert_eq!(
+        ingest::pg_projection::resolve_projection_commit(&writer, &decision).await,
+        ingest::pg_projection::CommitKnowledge::Committed
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.public_active")
+            .fetch_one(&reader)
+            .await
+            .unwrap(),
+        size.div_ceil(2) as i64
+    );
     for (table, expected) in [
-        ("registry", 4096i64),
-        ("public_active", 2048),
-        ("protected_documents", 2048),
-        ("activation_receipts", 1),
+        ("registry", size as i64),
+        ("public_active", size.div_ceil(2) as i64),
+        ("protected_documents", (size / 2) as i64),
     ] {
         let count: i64 =
             sqlx::query_scalar(&format!("SELECT count(*) FROM brain_knowledge.{table}"))
@@ -921,7 +995,249 @@ async fn a21_full_4096_manifest_fenced_projection() {
     })
     .await
     .unwrap();
-    eprintln!("A21 full manifest: 4096 resources, {wire} request bytes, {} policy bytes, preparation+admission {preparation_ms}ms, fenced storage {write_ms}ms",policy_text.len());
+    eprintln!("A21 full manifest: {size} resources, {wire} request bytes, {} policy bytes, preparation+admission {preparation_ms}ms, fenced storage {write_ms}ms",policy_text.len());
+}
+
+fn delegated_policy() -> String {
+    resource_policy().replace("allow_activation = true","allow_activation = true\nallow_delegated_synthetic = true")
+        .replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]", "allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"role\",id=\"6\"}]")
+        .replace("operations = [\"import\"]","operations = [\"import\",\"read\",\"search\",\"graph\",\"metadata\",\"citation\",\"cache\"]")
+        .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"synthetic-read\"]")
+        .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-dm\"]")
+}
+
+fn challenge(
+    fixture: &Fixture,
+    request: dl_access_gate::resource::ResourceRequest,
+    seq: u64,
+    author: &str,
+) -> dl_access_gate::resource::DelegatedRequest {
+    use sha2::{Digest, Sha256};
+    let now = chrono::Utc::now();
+    let message_id = (((now.timestamp_millis() as u64 - 1420070400000) << 22) | seq).to_string();
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&request).unwrap()));
+    fixture.messages.lock().unwrap().insert(format!("/channels/202/messages/{message_id}"), json!({
+        "id":message_id,"channel_id":"202","author":{"id":author,"bot":false},
+        "type":0,"timestamp":now.to_rfc3339(),"edited_timestamp":null,"content":format!("!brain-authorize {hash}")
+    }));
+    dl_access_gate::resource::DelegatedRequest {
+        request,
+        message_id,
+        channel_id: "202".into(),
+    }
+}
+
+#[tokio::test]
+async fn delegated_authority_binds_discord_authorship_recipient_operation_and_epoch() {
+    use dl_access_gate::resource::*;
+    let policy = delegated_policy();
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let mut request = resource_request("delegated-first");
+    request.operation = Operation::Read;
+    request.stage = Stage::Materialize;
+    request.session_id = "discord.202".into();
+    request.purpose = "synthetic-read".into();
+    request.destination = "synthetic-dm".into();
+    request.guild_id = Some("1".into());
+    request.delegated_user_id = Some("102".into());
+    request.recipient_id = Some("102".into());
+    let proof = challenge(&fixture, request.clone(), 1, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        401
+    );
+    let mut wrong = proof.clone();
+    wrong.request.operation = Operation::Citation;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &wrong
+        )
+        .await
+        .status(),
+        403
+    );
+    let forged = challenge(&fixture, request.clone(), 2, "103");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &forged
+        )
+        .await
+        .status(),
+        403
+    );
+    let response = resource_post(
+        &fixture,
+        DELEGATED_AUTHORIZE_PATH,
+        DELEGATED_TEST_TOKEN,
+        &proof,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let allowed: ResourceDecision = response.json().await.unwrap();
+    assert!(allowed.matches_delegated_at(&request, chrono::Utc::now().timestamp_millis() as u64));
+    assert!(!allowed.matches_at(&request, chrono::Utc::now().timestamp_millis() as u64));
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    std::fs::write(
+        fixture.dir.path().join("access-gate.toml"),
+        format!("{policy}\n# rotate\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    for (i, (operation, stage)) in [
+        (Operation::Search, Stage::Prefilter),
+        (Operation::Graph, Stage::Materialize),
+        (Operation::Metadata, Stage::Deliver),
+        (Operation::Citation, Stage::Deliver),
+        (Operation::Cache, Stage::Prefilter),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = request.clone();
+        req.operation = operation;
+        req.stage = stage;
+        req.request_id = format!("delegated-{i}");
+        let proof = challenge(&fixture, req, (i + 10) as u64, "102");
+        assert_eq!(
+            resource_post(
+                &fixture,
+                DELEGATED_AUTHORIZE_PATH,
+                DELEGATED_TEST_TOKEN,
+                &proof
+            )
+            .await
+            .status(),
+            200
+        );
+    }
+    let mut egress = request.clone();
+    egress.operation = Operation::Summarize;
+    egress.stage = Stage::ProviderEgress;
+    egress.provider = "external".into();
+    let proof = challenge(&fixture, egress, 20, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["3"]}));
+    let proof = challenge(&fixture, request.clone(), 21, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["6"]}));
+    let proof = challenge(&fixture, request, 22, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn resource_publisher_restart_serializes_claim_and_rotates_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.toml");
+    std::fs::write(&path, resource_policy()).unwrap();
+    let db = dl_central_db::testing::test_pool().await.unwrap();
+    let pool = db.pool().clone();
+    sqlx::raw_sql(include_str!("fence.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let start = || {
+        fence::FencePublisher::start(
+            pool.clone(),
+            Arc::new(policy::PolicyStore::new(path.clone())),
+            Duration::from_secs(3600),
+            Duration::from_secs(2),
+        )
+    };
+    let a = start();
+    let (first, _) = a.sync().await.unwrap();
+    let b = start();
+    assert!(b.sync().await.is_none());
+    drop(a);
+    let (next, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(value) = b.sync().await {
+                break value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(next.epoch, first.epoch);
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT enabled FROM brain_authority.epoch WHERE singleton AND epoch=$1",
+    )
+    .bind(&next.epoch)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(enabled);
 }
 
 #[tokio::test]
@@ -1411,6 +1727,46 @@ async fn allows_are_stored_before_the_answer_and_text_loses_nul() {
     let (is_allowed, why, _, _) = stored_eventually(&fixture, &refused.decision_id, |_| true).await;
     assert!(!is_allowed);
     assert_eq!(why, "missing_right");
+}
+
+#[tokio::test]
+async fn audit_outcome_is_durable_idempotent_and_privacy_lock_refuses() {
+    let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
+    let req = request(Some("101"), "discord.event.write", ActionClass::Write);
+    let decision = reason(&fixture, &req).await;
+    let mut outcome = OutcomeRequest {
+        decision_id: decision.decision_id.clone(),
+        caller: "brain".into(),
+        status: dl_access_gate::OutcomeStatus::Ok,
+        detail: Some("fixture".into()),
+    };
+    assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    assert_eq!(
+        stored(&fixture, &decision.decision_id)
+            .await
+            .unwrap()
+            .3
+            .as_deref(),
+        Some("fixture")
+    );
+    assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    outcome.detail = Some("conflict".into());
+    assert!(!fixture.client.outcome(&outcome).await.unwrap().queued);
+    sqlx::query(
+        "INSERT INTO core.user_privacy(user_id,opted_out,updated_at) VALUES(101,true,now())",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let denied = reason(&fixture, &req).await;
+    checked(&denied, Reason::RecordUnavailable);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM bot.access_gate_decisions WHERE decision_id=$1")
+            .bind(&denied.decision_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]

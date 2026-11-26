@@ -59,6 +59,7 @@ pub struct McpState {
     gate: Option<Arc<gate::GateState>>,
     gate_token: Option<String>,
     resource_gate_token: Option<String>,
+    delegated_gate_token: Option<String>,
 }
 
 #[derive(Debug)]
@@ -138,6 +139,7 @@ impl McpState {
             gate: None,
             gate_token: None,
             resource_gate_token: None,
+            delegated_gate_token: None,
         })
     }
 
@@ -205,12 +207,23 @@ impl McpState {
         Ok(self)
     }
 
+    #[cfg(test)]
+    fn with_synthetic_delegated_gate(mut self, token: String) -> Result<Self> {
+        if token.len() < 32 || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+            bail!("invalid delegated credential");
+        }
+        self.delegated_gate_token = Some(token);
+        self.ensure_distinct_tokens()?;
+        Ok(self)
+    }
+
     fn ensure_distinct_tokens(&self) -> Result<()> {
         let tokens = [
             Some(self.auth_token.as_str()),
             self.public_token.as_deref(),
             self.gate_token.as_deref(),
             self.resource_gate_token.as_deref(),
+            self.delegated_gate_token.as_deref(),
         ];
         let tokens: Vec<&str> = tokens.into_iter().flatten().collect();
         if tokens.iter().any(|token| token.is_empty()) {
@@ -242,6 +255,10 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::RECHECK_RESOURCE_PATH,
             post(gate::resource_recheck_post),
+        )
+        .route(
+            dl_access_gate::resource::DELEGATED_AUTHORIZE_PATH,
+            post(gate::delegated_authorize_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

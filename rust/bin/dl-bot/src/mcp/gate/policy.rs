@@ -32,6 +32,8 @@ pub struct StrictImport {
     shadow: bool,
     #[serde(default)]
     allow_activation: bool,
+    #[serde(default)]
+    allow_delegated_synthetic: bool,
     release_id: String,
     manifest_sha256: String,
     resources: BTreeMap<String, StrictResource>,
@@ -90,24 +92,45 @@ impl StrictImport {
             && request.manifest_sha256 == self.manifest_sha256
             && (request.stage != dl_access_gate::resource::Stage::PreActivate
                 || (self.allow_activation && request.resources.len() == self.resources.len()))
-            && request.resources.iter().all(|binding| {
-                self.resources.get(&binding.resource_id).is_some_and(|r| {
-                    r.profile_id == binding.profile_id
-                        && r.revision_sha256 == binding.revision_sha256
-                        && self
-                            .resource_chain(&binding.resource_id)
-                            .is_some_and(|chain| {
-                                chain.iter().all(|ancestor| {
-                                    super::profiles::allows(
-                                        &self.profiles,
-                                        &ancestor.profile_id,
-                                        request,
-                                        &super::profiles::Subject::import(),
-                                    )
-                                })
+            && self.bindings_allowed(request, &super::profiles::Subject::import())
+    }
+
+    pub(super) fn approves_delegated(
+        &self,
+        request: &dl_access_gate::resource::ResourceRequest,
+        subject: &super::profiles::Subject<'_>,
+    ) -> bool {
+        self.is_enabled()
+            && self.allow_delegated_synthetic
+            && request.valid_delegated()
+            && request.release_id == self.release_id
+            && request.manifest_sha256 == self.manifest_sha256
+            && self.bindings_allowed(request, subject)
+    }
+
+    fn bindings_allowed(
+        &self,
+        request: &dl_access_gate::resource::ResourceRequest,
+        subject: &super::profiles::Subject<'_>,
+    ) -> bool {
+        request.resources.iter().all(|binding| {
+            self.resources.get(&binding.resource_id).is_some_and(|r| {
+                r.profile_id == binding.profile_id
+                    && r.revision_sha256 == binding.revision_sha256
+                    && self
+                        .resource_chain(&binding.resource_id)
+                        .is_some_and(|chain| {
+                            chain.iter().all(|ancestor| {
+                                super::profiles::allows(
+                                    &self.profiles,
+                                    &ancestor.profile_id,
+                                    request,
+                                    subject,
+                                )
                             })
-                })
+                        })
             })
+        })
     }
 }
 
@@ -319,7 +342,7 @@ impl PolicyStore {
             .and_then(|guard| guard.as_ref().map(|(_, digest)| *digest))
     }
 
-    fn invalidate(&self) {
+    pub(super) fn invalidate(&self) {
         if let Ok(mut current) = self.current.write() {
             *current = None;
         }

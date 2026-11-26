@@ -1,19 +1,27 @@
 use super::policy::{Policy, PolicyStore};
 use dl_access_gate::resource::{ResourceDecision, Stage};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
+#[derive(Clone, PartialEq, Eq)]
 struct Published {
     epoch: String,
     digest: String,
     enabled: bool,
 }
+#[derive(Default)]
+struct PublisherState {
+    connection: Option<PgConnection>,
+    published: Option<Published>,
+    pending: Option<Published>,
+    conflict: bool,
+}
 
 pub(super) struct FencePublisher {
     pool: PgPool,
     store: Arc<PolicyStore>,
-    published: Mutex<Option<Published>>,
+    state: Mutex<PublisherState>,
 }
 
 impl FencePublisher {
@@ -26,7 +34,7 @@ impl FencePublisher {
         let publisher = Arc::new(Self {
             pool,
             store,
-            published: Mutex::new(None),
+            state: Mutex::new(PublisherState::default()),
         });
         let weak = Arc::downgrade(&publisher);
         tokio::spawn(async move {
@@ -43,8 +51,59 @@ impl FencePublisher {
         publisher
     }
 
+    async fn acquire(&self) -> Option<PgConnection> {
+        let mut connection = self.pool.acquire().await.ok()?.detach();
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtext('brain.authority.publisher.v1')::bigint)",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .ok()?;
+        claimed.then_some(connection)
+    }
+
+    async fn current(connection: &mut PgConnection) -> sqlx::Result<Option<Published>> {
+        let (epoch, digest, enabled): (Option<String>, Option<String>, bool) = sqlx::query_as(
+            "SELECT epoch,digest,enabled FROM brain_authority.epoch WHERE singleton",
+        )
+        .fetch_one(connection)
+        .await?;
+        Ok(epoch.zip(digest).map(|(epoch, digest)| Published {
+            epoch,
+            digest,
+            enabled,
+        }))
+    }
+
     pub(super) async fn sync(&self) -> Option<(Arc<Policy>, String)> {
-        let mut previous = self.published.lock().await;
+        let mut state = self.state.lock().await;
+        if state.conflict {
+            return None;
+        }
+        // A detached connection owns the session lock until it is dropped.
+        // A cancelled query never returns a locked connection to the pool.
+        let new_session = state.connection.is_none();
+        if new_session {
+            state.connection = Some(self.acquire().await?);
+            self.store.invalidate();
+        }
+        let mut connection = state.connection.take()?;
+        let observed = Self::current(&mut connection).await.ok()?;
+        if let Some(pending) = state.pending.take() {
+            if observed.as_ref() == Some(&pending) {
+                state.published = Some(pending);
+            } else if observed != state.published {
+                state.conflict = true;
+                return None;
+            }
+        }
+        if !new_session && observed != state.published {
+            state.conflict = true;
+            return None;
+        }
+        if new_session {
+            state.published = observed.clone();
+        }
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.reload())
             .await
@@ -57,10 +116,15 @@ impl FencePublisher {
                 enabled: policy
                     .strict_import
                     .as_ref()
-                    .is_some_and(|p| p.is_enabled()),
+                    .is_some_and(|p| p.is_enabled())
+                    && !observed
+                        .as_ref()
+                        .is_some_and(|p| !p.enabled && p.digest == *digest),
             },
             None => {
-                if previous.as_ref().is_some_and(|p| !p.enabled) {
+                if let Some(old) = observed.as_ref().filter(|p| !p.enabled) {
+                    state.connection = Some(connection);
+                    state.published = Some(old.clone());
                     return None;
                 }
                 Published {
@@ -70,28 +134,73 @@ impl FencePublisher {
                 }
             }
         };
-        if previous.as_ref().is_none_or(|p| p.epoch != target.epoch) {
-            let expected = previous.as_ref().map(|p| p.epoch.as_str());
+        if observed.as_ref() != Some(&target) {
+            let expected = observed.as_ref().map(|p| p.epoch.as_str());
+            state.pending = Some(target.clone());
             let result: bool =
                 sqlx::query_scalar("SELECT brain_authority.publish_epoch($1,$2,$3,$4)")
                     .bind(expected)
                     .bind(&target.epoch)
                     .bind(&target.digest)
                     .bind(target.enabled)
-                    .fetch_one(&self.pool)
+                    .fetch_one(&mut connection)
                     .await
                     .ok()?;
             if !result {
+                state.conflict = true;
                 return None;
             }
-            *previous = Some(target);
+            state.pending = None;
+            state.published = Some(target.clone());
         }
-        let published = previous.as_ref()?;
+        state.connection = Some(connection);
         let (policy, digest) = snapshot?;
-        if published.epoch != policy.epoch || published.digest != digest || !published.enabled {
-            return None;
+        (target.enabled && target.epoch == policy.epoch && target.digest == digest)
+            .then_some((policy, digest))
+    }
+
+    pub(super) async fn claim_challenge(
+        &self,
+        epoch: &str,
+        digest: &str,
+        key: &str,
+        hash: &str,
+        expires: i64,
+    ) -> bool {
+        let Some((policy, current_digest)) = self.sync().await else {
+            return false;
+        };
+        if policy.epoch != epoch || current_digest != digest {
+            return false;
         }
-        Some((policy, digest))
+        let mut state = self.state.lock().await;
+        if state.conflict
+            || !state
+                .published
+                .as_ref()
+                .is_some_and(|p| p.enabled && p.epoch == epoch && p.digest == digest)
+        {
+            return false;
+        }
+        let Some(mut connection) = state.connection.take() else {
+            return false;
+        };
+        let result =
+            sqlx::query_scalar::<_, bool>("SELECT brain_authority.claim_challenge($1,$2,$3,$4,$5)")
+                .bind(key)
+                .bind(hash)
+                .bind(epoch)
+                .bind(digest)
+                .bind(expires)
+                .fetch_one(&mut connection)
+                .await;
+        match result {
+            Ok(claimed) => {
+                state.connection = Some(connection);
+                claimed
+            }
+            Err(_) => false,
+        }
     }
 
     pub(super) async fn issue(&self, decision: &ResourceDecision, request_hash: &str) -> bool {
@@ -107,16 +216,35 @@ impl FencePublisher {
         let Ok(expiry) = i64::try_from(decision.expires_at_ms) else {
             return false;
         };
-        sqlx::query_scalar::<_, bool>("SELECT brain_authority.issue_permit($1,$2,$3,$4,$5,$6,$7)")
-            .bind(&decision.decision_id)
-            .bind(&decision.policy_epoch)
-            .bind(&decision.policy_digest)
-            .bind(request_hash)
-            .bind(&decision.request.manifest_sha256)
-            .bind(&decision.request.release_id)
-            .bind(expiry)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap_or(false)
+        let mut state = self.state.lock().await;
+        if state.conflict
+            || !state.published.as_ref().is_some_and(|p| {
+                p.enabled && p.epoch == decision.policy_epoch && p.digest == digest
+            })
+        {
+            return false;
+        }
+        let Some(mut connection) = state.connection.take() else {
+            return false;
+        };
+        let result = sqlx::query_scalar::<_, bool>(
+            "SELECT brain_authority.issue_permit($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(&decision.decision_id)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(request_hash)
+        .bind(&decision.request.manifest_sha256)
+        .bind(&decision.request.release_id)
+        .bind(expiry)
+        .fetch_one(&mut connection)
+        .await;
+        match result {
+            Ok(issued) => {
+                state.connection = Some(connection);
+                issued
+            }
+            Err(_) => false,
+        }
     }
 }

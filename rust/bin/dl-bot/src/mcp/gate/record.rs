@@ -2,9 +2,9 @@ use dl_access_gate::{
     AuthorizeRequest, OutcomeRequest, MAX_OUTCOME_DETAIL_CHARS, MAX_REDACTED_ARGS_BYTES,
 };
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Semaphore},
     time::Instant,
 };
 
@@ -19,6 +19,14 @@ const SECRET_MARKERS: &[&str] = &[
     "authorization",
     "cookie",
     "credential",
+    "auth",
+    "session",
+    "bearer",
+    "pass",
+    "pwd",
+    "otp",
+    "jwt",
+    "signature",
 ];
 
 pub struct Decision {
@@ -37,7 +45,6 @@ pub struct Decision {
 
 enum Entry {
     Refusal(Box<Decision>),
-    Outcome(OutcomeRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +58,7 @@ pub struct Recorder {
     pool: sqlx::PgPool,
     queue: mpsc::Sender<Entry>,
     revoke_every: Duration,
+    allow_slots: Arc<Semaphore>,
 }
 
 impl Recorder {
@@ -61,10 +69,14 @@ impl Recorder {
             pool,
             queue,
             revoke_every,
+            allow_slots: Arc::new(Semaphore::new(QUEUE)),
         }
     }
 
     pub async fn allow(&self, decision: Decision, deadline: Instant) -> bool {
+        let Ok(slot) = self.allow_slots.clone().try_acquire_owned() else {
+            return false;
+        };
         let (done, finished) = oneshot::channel();
         let (ack, confirmed) = oneshot::channel();
         tokio::spawn(store_allow(
@@ -73,6 +85,7 @@ impl Recorder {
             self.revoke_every,
             done,
             confirmed,
+            slot,
         ));
         if !matches!(
             tokio::time::timeout_at(deadline, finished).await,
@@ -98,8 +111,8 @@ impl Recorder {
         }
     }
 
-    pub fn outcome(&self, outcome: OutcomeRequest) -> bool {
-        self.queue.try_send(Entry::Outcome(outcome)).is_ok()
+    pub async fn outcome(&self, outcome: OutcomeRequest) -> bool {
+        matches!(attach(&self.pool, outcome).await, Ok(1))
     }
 }
 
@@ -158,11 +171,6 @@ async fn write_loop(pool: sqlx::PgPool, mut receiver: mpsc::Receiver<Entry>) {
                     tracing::warn!(%error, "access gate refusal not recorded");
                 }
             }
-            Entry::Outcome(outcome) => match attach(&pool, outcome).await {
-                Ok(0) => tracing::warn!("access gate outcome matched no open decision"),
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "access gate outcome not recorded"),
-            },
         }
     }
 }
@@ -173,6 +181,7 @@ async fn store_allow(
     revoke_every: Duration,
     done: oneshot::Sender<bool>,
     confirmed: oneshot::Receiver<()>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let inserted = insert(&pool, &decision).await;
     if inserted.is_err() {
@@ -212,6 +221,16 @@ async fn revoke(pool: &sqlx::PgPool, decision_id: &str, every: Duration) {
 
 pub(super) async fn insert(pool: &sqlx::PgPool, decision: &Decision) -> sqlx::Result<()> {
     let request = &decision.request;
+    let mut tx = pool.begin().await?;
+    let subjects: std::collections::BTreeSet<i64> = [decision.user_id, decision.target_user_id]
+        .into_iter()
+        .flatten()
+        .collect();
+    for user in subjects {
+        if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user).await? {
+            return Err(sqlx::Error::Protocol("audit subject opted out".into()));
+        }
+    }
     sqlx::query(
         "INSERT INTO bot.access_gate_decisions (decision_id, caller, origin, user_id, channel_id, dm, capability, class, internal, target_user_id, target_role_id, args_hash, args_redacted, allowed, reason, shadow, confirm_required, place_ok) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
     )
@@ -233,14 +252,14 @@ pub(super) async fn insert(pool: &sqlx::PgPool, decision: &Decision) -> sqlx::Re
     .bind(decision.shadow)
     .bind(decision.confirm_required)
     .bind(decision.place_ok)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 async fn attach(pool: &sqlx::PgPool, outcome: OutcomeRequest) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE bot.access_gate_decisions SET outcome = $3, outcome_detail = $4, outcome_at = now() WHERE decision_id = $1 AND caller = $2 AND outcome IS NULL",
+        "UPDATE bot.access_gate_decisions SET outcome = $3, outcome_detail = $4, outcome_at = coalesce(outcome_at, now()) WHERE decision_id = $1 AND caller = $2 AND (outcome IS NULL OR (outcome = $3 AND outcome_detail IS NOT DISTINCT FROM $4))",
     )
     .bind(&outcome.decision_id)
     .bind(&outcome.caller)
