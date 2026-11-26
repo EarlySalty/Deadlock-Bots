@@ -50,6 +50,10 @@ pub struct ReactedUser {
 }
 
 impl DiscordAdapter {
+    pub fn direct_role_write_allowed(guild: u64, role: u64) -> bool {
+        dl_broker::direct_role_write_allowed(guild, role)
+    }
+
     pub fn new(token: &str) -> Arc<Self> {
         Arc::new(Self {
             http: Arc::new(Http::new(token)),

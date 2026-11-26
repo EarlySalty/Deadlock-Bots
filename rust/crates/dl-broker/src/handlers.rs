@@ -1432,7 +1432,7 @@ async fn role_action(
         "failed to remove role"
     };
 
-    run_idempotent(&state, &rid, action, &idem, &hash, || async {
+    let operation = || async {
         let result = if add {
             state
                 .port
@@ -1492,8 +1492,83 @@ async fn role_action(
                 )
             }
         }
-    })
-    .await
+    };
+    if let Some(journal)=&state.effect_journal {
+        use crate::role_effect::{self as role,Admission,Target};
+        let target=Target{guild:guild_id,user:user_id,role:role_id};
+        // A F20 operation cannot be reinterpreted by the generic route.
+        if idem.starts_with("f20-") { return bad_request(&rid,"exact role operation required"); }
+        let permit=match role::begin(&journal.pool,&idem,&hash,if add {"add"} else {"remove"},target).await {
+            Ok(Admission::Execute(p))=>p,
+            Ok(_)=>return respond(409,error_body(&rid,Some(&idem),"role_effect_fenced","prior or competing role effect")),
+            Err(_)=>return respond(503,error_body(&rid,Some(&idem),"effect_journal_unavailable","role writer fence unavailable")),
+        };
+        let (status,body)=operation().await;
+        let result=if status==200 && body["ok"].as_bool()==Some(true) {"confirmed"} else {"unknown"};
+        if !matches!(role::settle(&journal.pool,permit,result).await,Ok(true)) {
+            return respond(503,error_body(&rid,Some(&idem),"idempotency_outcome_unknown","role receipt unavailable"));
+        }
+        respond(status,body)
+    } else {
+        run_idempotent(&state,&rid,action,&idem,&hash,operation).await
+    }
+}
+
+/// New F20 wire contract. Positive explicit existing allowlists are required,
+/// not inferred from a payload or an absent allowlist. Same parser for reads.
+async fn exact_role_action(state:SharedBroker,peer:Peer,headers:HeaderMap,body:axum::body::Bytes,recover:bool)->Response {
+    use crate::role_effect::{self as role,Admission,Target};
+    let (rid,payload,idem)=match begin_action(&state,&peer,&headers,&body) { Ok(v)=>v,Err(resp)=>return resp };
+    const REASON:&str="Streamer als Partner deaktiviert";
+    if !idem.starts_with("f20-") || idem.len()!=40
+        || !idem[4..].bytes().all(|b| b.is_ascii_hexdigit() || b==b'-')
+        || payload.keys().any(|k| !matches!(k.as_str(),"guild_id"|"user_id"|"role_id"|"reason"))
+        || payload.get("reason").and_then(Value::as_str)!=Some(REASON) {
+        return bad_request(&rid,"invalid exact role operation");
+    }
+    let parse=|| -> Result<Target,String> { Ok(Target{
+        guild:payload::positive_int(&payload,"guild_id")?,
+        user:payload::positive_int(&payload,"user_id")?,
+        role:payload::positive_int(&payload,"role_id")?,
+    }) };
+    let target=match parse() { Ok(t) if t.guild!=t.role=>t, _=>return bad_request(&rid,"invalid exact role target") };
+    if !state.guild_allowlist.enabled || !state.role_allowlist.enabled
+        || !state.guild_allowlist.permits(target.guild) || !state.role_allowlist.permits(target.role)
+        || state.f20_exclusive_target!=Some((target.guild,target.role)) {
+        return respond(403,error_body(&rid,Some(&idem),"forbidden","exact role target not admitted"));
+    }
+    let Some(journal)=&state.effect_journal else {
+        return respond(503,error_body(&rid,Some(&idem),"effect_journal_unavailable","role receipt unavailable"));
+    };
+    let op=Map::from_iter([("guild_id".into(),json!(target.guild)),("user_id".into(),json!(target.user)),
+        ("role_id".into(),json!(target.role)),("reason".into(),json!(REASON))]);
+    let hash=payload_hash(&op);
+    let unavailable=||respond(503,error_body(&rid,Some(&idem),"effect_journal_unavailable","role receipt unavailable"));
+    let status=if recover {
+        match role::receipt(&journal.pool,&idem,&hash,target).await {
+            Ok(s)=>role::public_status(&s),Err(_)=>return unavailable(),
+        }
+    } else {
+        match role::begin(&journal.pool,&idem,&hash,role::EXACT_ACTION,target).await {
+            Ok(Admission::Execute(permit))=>{
+                let s=role::perform(state.port.as_ref(),target,REASON).await;
+                if !matches!(role::settle(&journal.pool,permit,s).await,Ok(true)) {return unavailable();}
+                s
+            }
+            Ok(Admission::Existing(s))=>role::public_status(&s),
+            Ok(Admission::Conflict|Admission::Blocked)=>return respond(409,error_body(&rid,Some(&idem),"role_effect_fenced","role operation conflict")),
+            Err(_)=>return unavailable(),
+        }
+    };
+    respond(200,success_body(&rid,Some(&idem),json!({"receipt_status":status,"guild_id":target.guild,
+        "user_id":target.user,"role_id":target.role,"action":"remove","reason":REASON})))
+}
+
+pub async fn remove_role_exact(State(state):State<SharedBroker>,peer:Peer,headers:HeaderMap,body:axum::body::Bytes)->Response {
+    exact_role_action(state,peer,headers,body,false).await
+}
+pub async fn remove_role_exact_receipt(State(state):State<SharedBroker>,peer:Peer,headers:HeaderMap,body:axum::body::Bytes)->Response {
+    exact_role_action(state,peer,headers,body,true).await
 }
 
 pub async fn add_role(
@@ -2263,6 +2338,7 @@ pub(crate) mod tests {
         voice_invite_public: Mutex<bool>,
         community_broken: Mutex<Vec<u64>>,
         channel_reply_calls: Mutex<Vec<(u64, ChannelReply, String)>>,
+        role_fixture: Mutex<Option<(bool,bool,usize)>>,
     }
 
     #[async_trait::async_trait]
@@ -2477,12 +2553,28 @@ pub(crate) mod tests {
 
         async fn remove_role(
             &self,
-            _guild_id: u64,
-            _user_id: u64,
-            _role_id: u64,
-            _reason: &str,
+            guild_id: u64,
+            user_id: u64,
+            role_id: u64,
+            reason: &str,
         ) -> Result<(), PortError> {
-            Err(PortError::Discord("unused".to_string()))
+            let mut fixture=self.role_fixture.lock().unwrap();
+            let Some((present,fail,calls))=fixture.as_mut() else {return Err(PortError::Discord("unused".into()));};
+            assert_eq!((guild_id,user_id,role_id),(1,2,3));
+            assert_eq!(reason,"Streamer als Partner deaktiviert");
+            *calls+=1;
+            if *fail {return Err(PortError::Discord("synthetic".into()));}
+            *present=false;
+            Ok(())
+        }
+
+        async fn live_role_members(&self,guild_id:u64,role_id:u64)->Result<RoleMembers,PortError> {
+            let fixture=self.role_fixture.lock().unwrap();
+            let Some((present,_,_))=*fixture else {return Err(PortError::GuildUnavailable);};
+            assert_eq!((guild_id,role_id),(1,3));
+            Ok(RoleMembers{role_id,name:"synthetic".into(),members:if present {
+                vec![MemberInfo{user_id:2,display_name:"synthetic".into()}]
+            } else {vec![]}})
         }
 
         async fn move_voice(
@@ -3044,6 +3136,7 @@ pub(crate) mod tests {
                 community_broken: Mutex::new(Vec::new()),
                 delete_message_result: Err(PortError::Discord("unused".to_string())),
                 channel_reply_calls: Mutex::new(Vec::new()),
+                role_fixture: Mutex::new(None),
             }),
             Arc::new(MockChannelInfoPort),
             "secret".to_string(),
@@ -3064,6 +3157,7 @@ pub(crate) mod tests {
             community_broken: Mutex::new(Vec::new()),
             delete_message_result: Err(PortError::Discord("unused".to_string())),
             channel_reply_calls: Mutex::new(Vec::new()),
+            role_fixture: Mutex::new(None),
         });
         let allowed_channel_ids = allowed_channel_ids.to_string();
         let state = crate::BrokerState::new_with_channel_info(
@@ -3090,6 +3184,7 @@ pub(crate) mod tests {
             community_broken: Mutex::new(Vec::new()),
             delete_message_result: result,
             channel_reply_calls: Mutex::new(Vec::new()),
+            role_fixture: Mutex::new(None),
         });
         let state = crate::BrokerState::new_with_channel_info(
             port.clone(),
@@ -3109,6 +3204,55 @@ pub(crate) mod tests {
 
     fn peer(addr: &str) -> Result<Peer, std::net::AddrParseError> {
         Ok(ConnectInfo(addr.parse()?))
+    }
+
+    #[tokio::test]
+    async fn agent18_f20_exact_handler_observes_one_remove_and_recovers() {
+        let db=dl_central_db::testing::test_pool().await.unwrap();
+        let (_,port)=reaction_test_state("42").unwrap();
+        let build=||crate::BrokerState::new_durable_with_channel_info(
+            port.clone(),Arc::new(MockChannelInfoPort),"secret".into(),
+            |key|match key {
+                "MASTER_BROKER_ALLOWED_GUILD_IDS"=>Some("1".into()),
+                "MASTER_BROKER_ALLOWED_ROLE_IDS"=>Some("3".into()),
+                "MASTER_BROKER_F20_EXCLUSIVE_TARGET"=>Some("1:3".into()),
+                _=>None,
+            },db.pool().clone()).unwrap();
+        let state=build();
+        let key="f20-00000000-0000-4000-8000-000000000001";
+        let body=axum::body::Bytes::from_static(br#"{"guild_id":1,"user_id":2,"role_id":3,"reason":"Streamer als Partner deaktiviert"}"#);
+        let addr=peer("127.0.0.1:12345").unwrap();
+        *port.role_fixture.lock().unwrap()=Some((true,false,0));
+        assert_eq!(remove_role_exact(State(state.clone()),addr,HeaderMap::new(),body.clone()).await.status(),401);
+        let (status,first)=response_json(remove_role_exact(State(state.clone()),addr,action_headers(key).unwrap(),body.clone()).await).await.unwrap();
+        assert_eq!(status,200);
+        assert_eq!(first["result"]["receipt_status"],"revoked");
+        assert_eq!(port.role_fixture.lock().unwrap().unwrap(),(false,false,1));
+        // A new process/state can recover the historical receipt without a
+        // Discord read or write. A changed payload never recovers success.
+        *port.role_fixture.lock().unwrap()=Some((true,false,1));
+        let restarted=build();
+        let (_,recovered)=response_json(remove_role_exact_receipt(State(restarted.clone()),addr,action_headers(key).unwrap(),body.clone()).await).await.unwrap();
+        assert_eq!(recovered["result"]["receipt_status"],"revoked");
+        let changed=axum::body::Bytes::from_static(br#"{"guild_id":1,"user_id":9,"role_id":3,"reason":"Streamer als Partner deaktiviert"}"#);
+        let (_,wrong)=response_json(remove_role_exact_receipt(State(restarted.clone()),addr,action_headers(key).unwrap(),changed).await).await.unwrap();
+        assert_eq!(wrong["result"]["receipt_status"],"unknown");
+        assert_eq!(port.role_fixture.lock().unwrap().unwrap(),(true,false,1));
+        let absent="f20-00000000-0000-4000-8000-000000000002";
+        *port.role_fixture.lock().unwrap()=Some((false,false,1));
+        let (_,result)=response_json(remove_role_exact(State(restarted.clone()),addr,action_headers(absent).unwrap(),body.clone()).await).await.unwrap();
+        assert_eq!(result["result"]["receipt_status"],"already_absent");
+        assert_eq!(port.role_fixture.lock().unwrap().unwrap(),(false,false,1));
+        let unknown="f20-00000000-0000-4000-8000-000000000003";
+        *port.role_fixture.lock().unwrap()=Some((true,true,1));
+        let (_,result)=response_json(remove_role_exact(State(restarted.clone()),addr,action_headers(unknown).unwrap(),body.clone()).await).await.unwrap();
+        assert_eq!(result["result"]["receipt_status"],"unknown");
+        assert_eq!(port.role_fixture.lock().unwrap().unwrap(),(true,true,2));
+        let blocked="f20-00000000-0000-4000-8000-000000000004";
+        let (_,result)=response_json(remove_role_exact(State(restarted.clone()),addr,action_headers(blocked).unwrap(),body.clone()).await).await.unwrap();
+        assert_eq!(result["result"]["receipt_status"],"denied");
+        assert_eq!(add_role(State(restarted),addr,action_headers("competing").unwrap(),body).await.status(),409);
+        assert_eq!(port.role_fixture.lock().unwrap().unwrap(),(true,true,2));
     }
 
     #[tokio::test]

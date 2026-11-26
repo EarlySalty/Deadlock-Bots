@@ -3982,6 +3982,9 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         user_id: u64,
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            return Err(dl_community::reaction_roles::PortErr::Discord("role writer fenced".into()));
+        }
         self.adapter
             .http
             .add_member_role(
@@ -4001,6 +4004,9 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         role_id: u64,
         reason: &str,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            return Err(dl_community::reaction_roles::PortErr::Discord("role writer fenced".into()));
+        }
         self.adapter
             .http
             .add_member_role(
@@ -4019,6 +4025,9 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         user_id: u64,
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            return Err(dl_community::reaction_roles::PortErr::Discord("role writer fenced".into()));
+        }
         self.adapter
             .http
             .remove_member_role(
@@ -4590,6 +4599,9 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         role_id: u64,
         reason: &str,
     ) -> Result<(), String> {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            return Err("role writer fenced".into());
+        }
         self.adapter
             .http
             .add_member_role(
@@ -4821,6 +4833,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            tracing::warn!("role writer fenced");
+            return;
+        }
         let _ = self
             .adapter
             .http
@@ -4834,6 +4850,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        if !dl_broker::direct_role_write_allowed(guild_id, role_id) {
+            tracing::warn!("role writer fenced");
+            return;
+        }
         let _ = self
             .adapter
             .http

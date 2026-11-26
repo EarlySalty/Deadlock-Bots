@@ -74,6 +74,9 @@ pub async fn apply_roles(
     grant: bool,
     timeout: Duration,
 ) -> Result<(), String> {
+    if !dl_broker::direct_role_write_allowed(guild_id, SUPPORTER_ROLE_ID) {
+        return Err("role writer fenced".into());
+    }
     let guild = GuildId::new(guild_id);
     let role = RoleId::new(SUPPORTER_ROLE_ID);
     let mut failed = 0_usize;

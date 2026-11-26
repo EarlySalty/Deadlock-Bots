@@ -1277,6 +1277,9 @@ impl LanePort for CacheSnapshot {
         role_id: u64,
         reason: &str,
     ) -> Result<(), String> {
+        if !dl_discord::DiscordAdapter::direct_role_write_allowed(guild_id, role_id) {
+            return Err("role writer fenced".into());
+        }
         self.adapter
             .http
             .add_member_role(
@@ -1296,6 +1299,9 @@ impl LanePort for CacheSnapshot {
         role_id: u64,
         reason: &str,
     ) -> Result<(), String> {
+        if !dl_discord::DiscordAdapter::direct_role_write_allowed(guild_id, role_id) {
+            return Err("role writer fenced".into());
+        }
         self.adapter
             .http
             .remove_member_role(

@@ -12,6 +12,7 @@
 pub mod clips;
 mod handlers;
 mod effect_journal;
+mod role_effect;
 mod idempotency;
 pub mod payload;
 pub mod port;
@@ -33,6 +34,29 @@ pub use port::{ChannelInfoPort, DiscordPort, PortError};
 pub const TOKEN_HEADER: &str = "X-Internal-Token";
 pub const IDEMPOTENCY_HEADER: &str = "X-Idempotency-Key";
 pub const REQUEST_ID_HEADER: &str = "X-Request-Id";
+
+// Process configuration is immutable. F20 stays disabled until the actual
+// runtime has installed the same exclusive target for its direct writers.
+static F20_DIRECT_WRITER_TARGET: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+
+fn parse_f20_target(value: Option<String>) -> Option<(u64, u64)> {
+    let value = value?;
+    let (guild, role) = value.split_once(':')?;
+    let (guild, role) = (guild.parse::<u64>().ok()?, role.parse::<u64>().ok()?);
+    (guild > 0 && role > 0 && guild != role).then_some((guild, role))
+}
+
+pub fn initialize_f20_direct_writer_fence(value: Option<String>) -> Result<(), String> {
+    let target = parse_f20_target(value);
+    if F20_DIRECT_WRITER_TARGET.get_or_init(|| target) != &target {
+        return Err("F20 direct writer target cannot change in-process".into());
+    }
+    Ok(())
+}
+
+pub fn direct_role_write_allowed(guild: u64, role: u64) -> bool {
+    F20_DIRECT_WRITER_TARGET.get().copied().flatten() != Some((guild, role))
+}
 
 /// Allowlist (Channel/Guild/Role) — ENV-Namen wie das Original.
 #[derive(Debug, Clone, Default)]
@@ -73,6 +97,9 @@ pub struct BrokerState {
     pub channel_allowlist: Allowlist,
     pub guild_allowlist: Allowlist,
     pub role_allowlist: Allowlist,
+    // An explicit, coordinated ownership cutover for one F20 target. This
+    // does not grant an actor permission; it is an additional deny fence.
+    f20_exclusive_target: Option<(u64,u64)>,
     pub coaching_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -138,6 +165,8 @@ impl BrokerState {
             token,
             store: IdempotencyStore::new(IdempotencyConfig::from_env(&lookup)),
             effect_journal,
+            f20_exclusive_target: parse_f20_target(lookup("MASTER_BROKER_F20_EXCLUSIVE_TARGET"))
+                .filter(|target| cfg!(test) || F20_DIRECT_WRITER_TARGET.get() == Some(&Some(*target))),
             coaching_wake: Arc::new(tokio::sync::Notify::new()),
             channel_allowlist: Allowlist::from_env(
                 &lookup,
@@ -245,6 +274,14 @@ pub fn router(state: SharedBroker) -> Router {
         .route(
             "/internal/master/v1/discord/member/remove-role",
             post(handlers::remove_role),
+        )
+        .route(
+            "/internal/master/v1/discord/member/remove-role/exact-v1",
+            post(handlers::remove_role_exact),
+        )
+        .route(
+            "/internal/master/v1/discord/member/remove-role/exact-v1/receipt",
+            post(handlers::remove_role_exact_receipt),
         )
         .route(
             "/internal/master/v1/discord/role/create",

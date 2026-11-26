@@ -597,6 +597,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let Some(discord_token) = env("DISCORD_TOKEN") else {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
     };
+    dl_broker::initialize_f20_direct_writer_fence(operating_value("MASTER_BROKER_F20_EXCLUSIVE_TARGET"))
+        .map_err(anyhow::Error::msg)?;
     let adapter = dl_discord::DiscordAdapter::new(&discord_token);
     adapter.link_dm_gate(central_pool.clone());
     // Application-ID auf dem REST-Http-Client setzen — sonst scheitern

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 pub(crate) struct EffectJournal {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 pub(crate) struct EffectPermit {
