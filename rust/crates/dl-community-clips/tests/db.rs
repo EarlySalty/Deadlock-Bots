@@ -649,7 +649,7 @@ async fn recovery_fixture(pool:&PgPool,guild:&str,visibility:&str)->(Uuid,Uuid,U
     let g=actor(guild);
     sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'],moderator_role_id='77' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
     let key=Uuid::new_v4().to_string();
-    let grant=Store::new(pool.clone()).grant(&g,GrantCommand{mode:Mode::Auto,license_version:"fixture-v1".into(),history_from:None,accept:true},&key).await.unwrap();
+    let grant=Store::new(pool.clone()).grant(&g,GrantCommand{mode:Mode::Auto,license_version:"fixture-v1".into(),history_from:None,accept:true},"recovery-fixture-grant").await.unwrap();
     let source=Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES($1,'twitch',$2,'123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").bind(guild).bind(&source).execute(pool).await.unwrap();
     let clip=Uuid::new_v4();let project=Uuid::new_v4();let id=Uuid::new_v4();let upload=Uuid::new_v4();
