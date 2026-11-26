@@ -503,4 +503,209 @@ mod capacity_tests {
         assert_eq!(absent, 0);
         drop(recorder);
     }
+
+    // This child is deliberately killed by its parent test. It cannot select a
+    // production database, and does not create, drop or migrate any database.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "subprocess fixture; parent supplies an isolated database"]
+    async fn audit_crash_child() {
+        use std::str::FromStr;
+        assert_eq!(
+            std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+            Ok("throwaway-only")
+        );
+        let name = std::env::var("A20_AUDIT_CRASH_DB").expect("parent database");
+        let parent = std::env::var("A20_AUDIT_CRASH_PARENT").expect("parent pid");
+        assert!(parent.parse::<u32>().is_ok());
+        assert!(name.starts_with(&format!("dlcentral_test_{parent}_")));
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let dsn = std::env::var("TB_TEST_DATABASE_URL").expect("throwaway DSN");
+        let options = sqlx::postgres::PgConnectOptions::from_str(&dsn).expect("test DSN");
+        assert_eq!(options.get_host(), "127.0.0.1");
+        assert!((40000..=65535).contains(&options.get_port()));
+        assert_eq!(options.get_database(), Some("deadlock_test"));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                options
+                    .database(&name)
+                    .application_name("a20-audit-crash-child"),
+            )
+            .await
+            .expect("child connects to parent test DB");
+        let recorder = Recorder::start(pool);
+        let epoch = "a".repeat(32);
+        let phase = std::env::var("A20_AUDIT_CRASH_PHASE").expect("parent phase");
+        match phase.as_str() {
+            "blocked" | "pending" => {
+                let id = if phase == "blocked" { 1 } else { 2 };
+                assert!(
+                    recorder
+                        .prepare(
+                            decision(id, true),
+                            epoch,
+                            Instant::now() + Duration::from_secs(90)
+                        )
+                        .await
+                );
+            }
+            "acknowledged" => {
+                let issued = decision(2, true);
+                let receipt = ReceiptRequest {
+                    decision_id: issued.decision_id,
+                    request: issued.request,
+                };
+                let verdict = super::super::Verdict {
+                    reason: Reason::Allowed,
+                    shadow: false,
+                    confirm_required: false,
+                    place_ok: false,
+                };
+                assert!(recorder
+                    .acknowledge(&receipt, &epoch, &verdict)
+                    .await
+                    .is_some());
+            }
+            _ => panic!("unknown subprocess phase"),
+        }
+        // No response or outcome is produced. Parent observes the committed
+        // database state and sends SIGKILL, not cooperative cancellation.
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_sigkill_before_and_after_commit_recovers_only_exact_receipt() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+            Ok("throwaway-only")
+        );
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("throwaway test DB");
+        let name: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(db.pool())
+            .await
+            .expect("isolated name");
+        let parent = std::process::id().to_string();
+        assert!(name.starts_with(&format!("dlcentral_test_{parent}_")));
+        let spawn = |phase: &str| {
+            let mut cmd =
+                tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+            cmd.args([
+                "--exact",
+                "mcp::gate::record::capacity_tests::audit_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("A20_AUDIT_CRASH_DB", &name)
+            .env("A20_AUDIT_CRASH_PARENT", &parent)
+            .env("A20_AUDIT_CRASH_PHASE", phase)
+            .kill_on_drop(true);
+            cmd.spawn().expect("spawn exact test child")
+        };
+        async fn kill(mut child: tokio::process::Child) {
+            child.start_kill().expect("send SIGKILL");
+            let status = child.wait().await.expect("reap child");
+            assert_eq!(status.signal(), Some(9));
+        }
+        let mut lock = db.pool().begin().await.expect("lock transaction");
+        sqlx::query("LOCK TABLE bot.access_gate_decisions IN SHARE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("block child insert");
+        let child = spawn("blocked");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='a20-audit-crash-child' AND datname=current_database() AND wait_event_type='Lock' AND query LIKE 'INSERT INTO bot.access_gate_decisions%')"
+                ).fetch_one(db.pool()).await.expect("observe actual blocked audit insert");
+                if blocked { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("child entered critical write");
+        kill(child).await;
+        lock.commit().await.expect("release insert lock");
+        let epoch = "a".repeat(32);
+        let recorder = Recorder::start(db.pool().clone());
+        let blocked_id = decision(1, true).decision_id;
+        let false_allow: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bot.access_gate_decisions WHERE decision_id=$1 AND (allowed OR delivery_state <> 'pending'))"
+        ).bind(&blocked_id).fetch_one(db.pool()).await.expect("no false allow");
+        assert!(!false_allow);
+        let child = spawn("pending");
+        let id = decision(2, true).decision_id;
+        async fn await_state(pool: &sqlx::PgPool, id: &str, expected: &str) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let state: Option<(String,bool,bool)> = sqlx::query_as(
+                        "SELECT delivery_state,allowed,outcome IS NULL FROM bot.access_gate_decisions WHERE decision_id=$1"
+                    ).bind(id).fetch_optional(pool).await.expect("read committed audit");
+                    if let Some((state, allowed, no_outcome)) = state {
+                        assert!(no_outcome);
+                        if state == expected {
+                            assert_eq!(allowed, expected == "acknowledged");
+                            break;
+                        }
+                        assert_eq!(state, "pending");
+                        assert!(!allowed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("observe exact persisted state");
+        }
+        await_state(db.pool(), &id, "pending").await;
+        kill(child).await;
+        // A restart cannot promote a pending row without the matching receipt.
+        let verdict = super::super::Verdict {
+            reason: Reason::Allowed,
+            shadow: false,
+            confirm_required: false,
+            place_ok: false,
+        };
+        let mut receipt = ReceiptRequest {
+            decision_id: id.clone(),
+            request: decision(2, true).request,
+        };
+        receipt.request.args_hash = "f".repeat(64);
+        assert!(recorder
+            .acknowledge(&receipt, &epoch, &verdict)
+            .await
+            .is_none());
+        receipt.request.args_hash = "0".repeat(64);
+        assert!(recorder
+            .acknowledge(&receipt, &"b".repeat(32), &verdict)
+            .await
+            .is_none());
+        assert!(
+            !recorder
+                .outcome(OutcomeRequest {
+                    decision_id: id.clone(),
+                    caller: "brain".into(),
+                    status: OutcomeStatus::Ok,
+                    detail: None,
+                })
+                .await
+        );
+        await_state(db.pool(), &id, "pending").await;
+        let child = spawn("acknowledged");
+        await_state(db.pool(), &id, "acknowledged").await;
+        kill(child).await;
+        // Acknowledged is not an outcome or proof the final answer arrived.
+        // A fresh recorder can recover the same exact receipt, not a different request.
+        let restarted = Recorder::start(db.pool().clone());
+        receipt.request.args_hash = "f".repeat(64);
+        assert!(restarted
+            .acknowledge(&receipt, &epoch, &verdict)
+            .await
+            .is_none());
+        receipt.request.args_hash = "0".repeat(64);
+        assert!(restarted
+            .acknowledge(&receipt, &epoch, &verdict)
+            .await
+            .is_some());
+        await_state(db.pool(), &id, "acknowledged").await;
+    }
 }
