@@ -1,4 +1,6 @@
 use super::*;
+#[path = "tests/a21_native_sources.rs"]
+mod a21_native_sources;
 use crate::mcp::access::{HISTORY, SEND, SEND_DEPENDENT, VIEW};
 use axum::{response::IntoResponse, Router};
 use dl_access_gate::{GateClient, GateError, Origin};
@@ -499,7 +501,7 @@ async fn a21_runtime_actual_projection_retirement() {
             binding:RuntimeBinding{operation:op,stage:Stage::Effect,service:op.service().unwrap().into(),
                 purpose:"projection-retirement".into(),recipient:"projection-store".into(),provider:"local-only".into(),destination:"isolated-storage".into(),model:None},
             resources:vec![RuntimeResource{resource:ResourceBinding{resource_id:PROJECTED_ID.into(),profile_id:"fixture.private".into(),revision_sha256:hash.clone()},generation}],
-            release_id:"fixture-release".into(),manifest_sha256:manifest.clone(),payload_sha256:String::new()};
+            release_id:"fixture-release".into(),manifest_sha256:manifest.clone(),payload_sha256:String::new(),human_actor_sha256:None};
         let payload=json!({"operation":op,"release_id":req.release_id,"resource_id":PROJECTED_ID,"revision":rev,"content_sha256":hash,
             "manifest_sha256":manifest,"generation":generation,"session_id":req.session_id,"request_id":req.request_id});
         req.payload_sha256=hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));req
@@ -536,6 +538,54 @@ async fn a21_runtime_actual_projection_retirement() {
     assert!(f.sent.lock().unwrap().is_empty());
     assert!(sqlx::query("DELETE FROM brain_knowledge.registry").execute(&worker).await.is_err());
     assert!(sqlx::query("SELECT brain_authority.issue_permit('x','x','x','x','x','x',0)").execute(&worker).await.is_err());
+    worker.close().await;
+}
+
+#[tokio::test]
+async fn a21_runtime_actual_projection_delete() {
+    use a21_brain_contracts::{resource_authority::*, RequestDeadline};
+    use a21_brain_policy::resource_authority::ResourceAuthorityClient;
+    use a21_brain_job::knowledge_ingest::pg_projection::{install_retirement_fixture,retire_authorized};
+    use sha2::{Digest,Sha256};
+    let policy=projected_policy()
+        .replace("{kind=\"role\",id=\"6\"}]", "{kind=\"role\",id=\"6\"},{kind=\"service\",id=\"company-brain-lifecycle\"},{kind=\"service\",id=\"company-brain-restore\"}]")
+        .replace("projected_read_stages = [\"prefilter\",\"materialize\",\"deliver\"]",
+            "projected_read_stages = [\"prefilter\",\"materialize\",\"deliver\"]\nruntime_bindings = [{operation=\"invalidate\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"withdraw\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"delete\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"restore\",stage=\"effect\",service=\"company-brain-restore\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"}]")
+        .replace("\"synthetic-read\"]","\"synthetic-read\",\"projection-retirement\"]");
+    let f=fixture_inner(Some(&policy),true,options(CACHE_MS,DECISION_MS),true,false).await;
+    let owner=f.db.pool();
+    install_retirement_fixture(owner).await.unwrap();
+    sqlx::raw_sql("CREATE ROLE a21_lifecycle_worker LOGIN PASSWORD 'fixture-lifecycle-worker';
+        GRANT USAGE ON SCHEMA brain_authority TO a21_lifecycle_worker;
+        GRANT EXECUTE ON FUNCTION brain_authority.apply_projection_retirement(text,text,text,text,text) TO a21_lifecycle_worker;")
+        .execute(owner).await.unwrap();
+    let worker=sqlx::postgres::PgPoolOptions::new().max_connections(2)
+        .connect_with((*owner.connect_options()).clone().username("a21_lifecycle_worker").password("fixture-lifecycle-worker")).await.unwrap();
+    let (_,manifest,hash)=projected_manifest();
+    let make=|id:&str,op:RuntimeOperation,generation:u64,rev:u64| {
+        let mut req=RuntimeRequest{schema_version:AUTHORITY_VERSION,request_id:id.into(),session_id:"a21-lifecycle-session".into(),
+            binding:RuntimeBinding{operation:op,stage:Stage::Effect,service:op.service().unwrap().into(),
+                purpose:"projection-retirement".into(),recipient:"projection-store".into(),provider:"local-only".into(),destination:"isolated-storage".into(),model:None},
+            resources:vec![RuntimeResource{resource:ResourceBinding{resource_id:PROJECTED_ID.into(),profile_id:"fixture.private".into(),revision_sha256:hash.clone()},generation}],
+            release_id:"fixture-release".into(),manifest_sha256:manifest.clone(),payload_sha256:String::new(),human_actor_sha256:None};
+        let payload=json!({"operation":op,"release_id":req.release_id,"resource_id":PROJECTED_ID,"revision":rev,"content_sha256":hash,
+            "manifest_sha256":manifest,"generation":generation,"session_id":req.session_id,"request_id":req.request_id});
+        req.payload_sha256=hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));req
+    };
+    let origin=format!("http://{}",f.addr);
+    let authorize=|req:RuntimeRequest,token:&'static str| {
+        let origin=origin.clone();
+        tokio::task::spawn_blocking(move || ResourceAuthorityClient::new(&origin,token.into()).unwrap()
+            .authorize_runtime(req,&RequestDeadline::after(Duration::from_secs(4))))
+    };
+    let current=authorize(make("positive-delete",RuntimeOperation::Delete,0,1),LIFECYCLE_TEST_TOKEN).await.unwrap().unwrap();
+    assert_eq!(retire_authorized(&worker,&current,1).await.unwrap(),2);
+    assert!(retire_authorized(&worker,&current,1).await.is_err());
+    assert!(authorize(make("restore-after-delete",RuntimeOperation::Restore,1,1),RESTORE_TEST_TOKEN).await.unwrap().is_err());
+    let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM brain_knowledge.protected_documents),(SELECT count(*) FROM brain_knowledge.tombstones),(SELECT count(*) FROM brain_authority.projection_retirement WHERE operation='delete'),(SELECT generation FROM brain_authority.resource_lifecycle WHERE resource_id='deadlock.synthetic.guide' AND terminal)").fetch_one(owner).await.unwrap();
+    assert_eq!(counts,(0,1,1,1));
+    assert!(sqlx::query("DELETE FROM brain_knowledge.registry").execute(&worker).await.is_err());
+    assert!(f.sent.lock().unwrap().is_empty());
     worker.close().await;
 }
 
@@ -670,7 +720,7 @@ async fn a21_native_source_actual_ledger_transaction() {
         FROM unnest(ARRAY[0,1,604800]) t;
         CREATE ROLE brain_native_worker LOGIN PASSWORD 'fixture-native-worker';
         GRANT USAGE ON SCHEMA brain,brain_feeder_native,brain_authority TO brain_native_worker;
-        GRANT SELECT(posted_at) ON brain.patch_events TO brain_native_worker;
+        GRANT EXECUTE ON FUNCTION brain_feeder_native.read_authorized_aggregates(text,text,text,text,bigint,bigint,boolean) TO brain_native_worker;
         GRANT SELECT ON brain_feeder_native.publisher_control TO brain_native_worker;
         GRANT SELECT,INSERT ON brain_feeder_native.digest_runs,brain_feeder_native.digest_attempts,brain_feeder_native.publish_intents,brain_feeder_native.plan_runs,brain_feeder_native.model_errors,brain_feeder_native.source_receipts TO brain_native_worker;
         GRANT USAGE ON ALL SEQUENCES IN SCHEMA brain_feeder_native TO brain_native_worker;
@@ -703,6 +753,8 @@ async fn a21_native_source_actual_ledger_transaction() {
     assert_eq!(errors,2);
     assert!(f.sent.lock().unwrap().is_empty());
     assert!(sqlx::query("SELECT raw_line FROM brain.patch_events").fetch_one(&worker).await.is_err());
+    assert!(sqlx::query("SELECT posted_at FROM brain.patch_events").fetch_one(&worker).await.is_err());
+    assert!(sqlx::query("SELECT * FROM brain_feeder_native.read_authorized_aggregates(\'x\',\'{}\',\'x\',\'{}\',0,604800,false)").fetch_all(&worker).await.is_err());
     assert!(sqlx::query("SELECT brain_authority.runtime_resources_current('{}'::jsonb)").fetch_one(&worker).await.is_err());
     worker.close().await;
 }
