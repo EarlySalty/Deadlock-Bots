@@ -60,6 +60,7 @@ pub struct McpState {
     gate_token: Option<String>,
     resource_gate_token: Option<String>,
     delegated_gate_token: Option<String>,
+    native_gate_token: Option<String>,
 }
 
 #[derive(Debug)]
@@ -141,6 +142,7 @@ impl McpState {
             gate_token: None,
             resource_gate_token: None,
             delegated_gate_token: None,
+            native_gate_token: None,
         })
     }
 
@@ -218,6 +220,16 @@ impl McpState {
         Ok(self)
     }
 
+    #[cfg(test)]
+    fn with_synthetic_native_gate(mut self, token: String) -> Result<Self> {
+        if token.len() < 32 || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+            bail!("invalid native credential");
+        }
+        self.native_gate_token = Some(token);
+        self.ensure_distinct_tokens()?;
+        Ok(self)
+    }
+
     fn ensure_distinct_tokens(&self) -> Result<()> {
         let tokens = [
             Some(self.auth_token.as_str()),
@@ -225,6 +237,7 @@ impl McpState {
             self.gate_token.as_deref(),
             self.resource_gate_token.as_deref(),
             self.delegated_gate_token.as_deref(),
+            self.native_gate_token.as_deref(),
         ];
         let tokens: Vec<&str> = tokens.into_iter().flatten().collect();
         if tokens.iter().any(|token| token.is_empty()) {
@@ -273,6 +286,10 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::DELEGATED_RECOVERY_PATH,
             post(gate::delegated_recovery_post),
+        )
+        .route(
+            dl_access_gate::resource::RUNTIME_AUTHORIZE_PATH,
+            post(gate::runtime_authorize_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

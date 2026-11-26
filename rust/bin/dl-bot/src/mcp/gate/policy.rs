@@ -114,6 +114,34 @@ impl StrictImport {
             && self.bindings_allowed(request, subject)
     }
 
+    pub(super) fn approves_runtime(
+        &self,
+        request: &dl_access_gate::resource::RuntimeRequest,
+        subject: &super::profiles::Subject<'_>,
+    ) -> bool {
+        self.is_enabled()
+            && request.valid()
+            && request.release_id == self.release_id
+            && request.manifest_sha256 == self.manifest_sha256
+            && request.resources.iter().all(|r| {
+                let b = &r.resource;
+                self.resources.get(&b.resource_id).is_some_and(|entry| {
+                    entry.profile_id == b.profile_id
+                        && entry.revision_sha256 == b.revision_sha256
+                        && self.resource_chain(&b.resource_id).is_some_and(|chain| {
+                            chain.iter().all(|ancestor| {
+                                super::profiles::allows_runtime(
+                                    &self.profiles,
+                                    &ancestor.profile_id,
+                                    &request.binding,
+                                    subject,
+                                )
+                            })
+                        })
+                })
+            })
+    }
+
     fn bindings_allowed(
         &self,
         request: &dl_access_gate::resource::ResourceRequest,

@@ -295,6 +295,173 @@ impl ResourceDecision {
     }
 }
 
+pub const RUNTIME_AUTHORIZE_PATH: &str = "/gate/v2/runtime-authorize";
+pub const NATIVE_SERVICE: &str = "company-brain-native";
+
+/// A distinct operation, not a synonym for Import, Read, or Execute.
+/// No runtime permission is inherited from a legacy operation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeOperation {
+    NativeSource,
+    Snapshot,
+    Operator,
+    Dashboard,
+    Review,
+    Publisher,
+    ProviderEgress,
+    PublicRoute,
+    Withdraw,
+    Delete,
+    Invalidate,
+    Restore,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeBinding {
+    pub operation: RuntimeOperation,
+    pub stage: Stage,
+    pub service: String,
+    pub purpose: String,
+    pub recipient: String,
+    pub provider: String,
+    pub destination: String,
+    pub model: Option<String>,
+}
+
+impl RuntimeBinding {
+    pub fn valid(&self) -> bool {
+        use RuntimeOperation::*;
+        let stage_ok = match self.operation {
+            NativeSource => self.stage == Stage::Prefilter || self.stage == Stage::Materialize,
+            Snapshot => self.stage == Stage::PreStore,
+            Operator | Dashboard => matches!(
+                self.stage,
+                Stage::Prefilter | Stage::Materialize | Stage::Deliver
+            ),
+            Review | Publisher | Withdraw | Delete | Invalidate | Restore => {
+                self.stage == Stage::Effect
+            }
+            PublicRoute => matches!(self.stage, Stage::Prefilter | Stage::Deliver),
+            ProviderEgress => self.stage == Stage::ProviderEgress,
+        };
+        stage_ok
+            && [
+                &self.service,
+                &self.purpose,
+                &self.recipient,
+                &self.provider,
+                &self.destination,
+            ]
+            .iter()
+            .all(|s| canonical_name(s))
+            && if self.operation == ProviderEgress {
+                self.provider != "local-only"
+                    && self.model.as_ref().is_some_and(|m| canonical_name(m))
+            } else {
+                self.provider == "local-only" && self.model.is_none()
+            }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeResource {
+    pub resource: ResourceBinding,
+    /// Durable authority generation, not a cache TTL or projection generation.
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequest {
+    pub schema_version: u32,
+    pub request_id: String,
+    pub session_id: String,
+    pub binding: RuntimeBinding,
+    pub resources: Vec<RuntimeResource>,
+    pub release_id: String,
+    pub manifest_sha256: String,
+    /// Hash of the exact source selector, snapshot, route, review or outbound payload.
+    pub payload_sha256: String,
+}
+
+impl RuntimeRequest {
+    pub fn valid(&self) -> bool {
+        self.schema_version == AUTHORITY_VERSION
+            && self.binding.valid()
+            && canonical_name(&self.request_id)
+            && canonical_name(&self.session_id)
+            && canonical_name(&self.release_id)
+            && lower_hex(&self.manifest_sha256, 64)
+            && lower_hex(&self.payload_sha256, 64)
+            && !self.resources.is_empty()
+            && self.resources.len() <= MAX_RESOURCES
+            && self.resources.iter().all(|r| {
+                canonical_name(&r.resource.resource_id)
+                    && canonical_name(&r.resource.profile_id)
+                    && lower_hex(&r.resource.revision_sha256, 64)
+                    && r.generation <= i64::MAX as u64
+            })
+            && self
+                .resources
+                .windows(2)
+                .all(|w| w[0].resource.resource_id < w[1].resource.resource_id)
+            && (!matches!(
+                self.binding.operation,
+                RuntimeOperation::Withdraw
+                    | RuntimeOperation::Delete
+                    | RuntimeOperation::Invalidate
+            ) || self.resources.len() == 1)
+    }
+
+    /// The only currently supported service ingress, explicitly synthetic.
+    pub fn native_fixture(&self) -> bool {
+        self.valid()
+            && self.binding.service == NATIVE_SERVICE
+            && matches!(
+                self.binding.operation,
+                RuntimeOperation::NativeSource | RuntimeOperation::Snapshot
+            )
+            && self.resources.iter().all(|r| {
+                r.resource
+                    .resource_id
+                    .strip_prefix(PROJECTED_SYNTHETIC_PREFIX)
+                    .is_some_and(canonical_name)
+            })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeDecision {
+    pub schema_version: u32,
+    pub decision_id: String,
+    pub policy_epoch: String,
+    pub policy_digest: String,
+    pub request: RuntimeRequest,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl RuntimeDecision {
+    pub fn matches_at(&self, request: &RuntimeRequest, now_ms: u64) -> bool {
+        self.schema_version == AUTHORITY_VERSION
+            && request.valid()
+            && &self.request == request
+            && lower_hex(&self.decision_id, 32)
+            && lower_hex(&self.policy_epoch, 32)
+            && lower_hex(&self.policy_digest, 64)
+            && self.issued_at_ms <= now_ms
+            && now_ms < self.expires_at_ms
+            && self
+                .expires_at_ms
+                .checked_sub(self.issued_at_ms)
+                .is_some_and(|ttl| ttl > 0 && ttl <= MAX_PERMIT_MS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

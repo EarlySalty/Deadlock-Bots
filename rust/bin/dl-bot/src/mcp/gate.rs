@@ -35,6 +35,8 @@ mod fence;
 mod policy;
 mod profiles;
 mod record;
+mod runtime;
+pub use runtime::runtime_authorize_post;
 mod resource;
 pub use resource::{resource_authorize_post, resource_recheck_post};
 

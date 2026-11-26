@@ -16,6 +16,7 @@ const RETENTION_DAYS: u64 = 180;
 const RETIRED_BITS: [u32; 1] = [47];
 const RESOURCE_TEST_TOKEN: &str = "synthetic-resource-test-token-000000";
 const DELEGATED_TEST_TOKEN: &str = "synthetic-delegated-test-token-00000";
+const NATIVE_TEST_TOKEN: &str = "synthetic-native-test-token-0000000";
 
 fn named(name: &str) -> u64 {
     bits::bit(name).unwrap_or_else(|| panic!("known permission {name}"))
@@ -234,6 +235,10 @@ async fn fixture_inner(
         .execute(&pool)
         .await
         .expect("delivery schema");
+    sqlx::raw_sql(include_str!("runtime_fence.sql"))
+        .execute(&pool)
+        .await
+        .expect("runtime authority schema");
     if projected {
         seed_projected(&pool).await;
     }
@@ -248,7 +253,9 @@ async fn fixture_inner(
         .with_resource_gate(Some(RESOURCE_TEST_TOKEN.into()))
         .expect("resource gate state")
         .with_synthetic_delegated_gate(DELEGATED_TEST_TOKEN.into())
-        .expect("delegated fixture gate");
+        .expect("delegated fixture gate")
+        .with_synthetic_native_gate(NATIVE_TEST_TOKEN.into())
+        .expect("native fixture gate");
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -440,6 +447,311 @@ revision_sha256 = "{}"
         "b".repeat(64),
         "a".repeat(64)
     )
+}
+
+fn native_policy() -> String {
+    resource_policy()
+        .replace("fixture.a", "deadlock.synthetic.source")
+        .replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]", "allow = [{kind = \"service\", id = \"company-brain-ingest\"}, {kind = \"service\", id = \"company-brain-native\"}]")
+        .replace("operations = [\"import\"]", "operations = [\"import\"]\nruntime_bindings = [{operation=\"native_source\",stage=\"prefilter\",service=\"company-brain-native\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"},{operation=\"snapshot\",stage=\"pre_store\",service=\"company-brain-native\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"}]")
+        .replace("purposes = [\"company-brain-ingest\"]", "purposes = [\"company-brain-ingest\",\"native-test\"]")
+        .replace("destinations = [\"isolated-storage\"]", "destinations = [\"isolated-storage\",\"native-test\"]")
+}
+
+fn native_request(id: &str) -> dl_access_gate::resource::RuntimeRequest {
+    use dl_access_gate::resource::*;
+    RuntimeRequest {
+        schema_version: AUTHORITY_VERSION,
+        request_id: id.into(),
+        session_id: "native-session".into(),
+        binding: RuntimeBinding {
+            operation: RuntimeOperation::NativeSource,
+            stage: Stage::Prefilter,
+            service: NATIVE_SERVICE.into(),
+            purpose: "native-test".into(),
+            recipient: "native-worker".into(),
+            provider: "local-only".into(),
+            destination: "native-test".into(),
+            model: None,
+        },
+        resources: vec![RuntimeResource {
+            resource: ResourceBinding {
+                resource_id: "deadlock.synthetic.source".into(),
+                profile_id: "fixture.private".into(),
+                revision_sha256: "a".repeat(64),
+            },
+            generation: 0,
+        }],
+        release_id: "fixture-release".into(),
+        manifest_sha256: "b".repeat(64),
+        payload_sha256: "c".repeat(64),
+    }
+}
+
+#[tokio::test]
+async fn runtime_authority_native_exact_fence() {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    let fixture = fixture(Some(&native_policy()), true, CACHE_MS).await;
+    let req = native_request("native-first");
+    for token in ["gate-token", RESOURCE_TEST_TOKEN, DELEGATED_TEST_TOKEN] {
+        assert_eq!(
+            resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, token, &req)
+                .await
+                .status(),
+            401
+        );
+    }
+    let mut bad = req.clone();
+    bad.binding.stage = Stage::Materialize;
+    assert_eq!(
+        resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &bad)
+            .await
+            .status(),
+        403
+    );
+    bad = req.clone();
+    bad.binding.recipient = "other".into();
+    assert_eq!(
+        resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &bad)
+            .await
+            .status(),
+        403
+    );
+    bad = req.clone();
+    bad.resources[0].resource.revision_sha256 = "d".repeat(64);
+    assert_eq!(
+        resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &bad)
+            .await
+            .status(),
+        403
+    );
+    bad = req.clone();
+    bad.resources[0].generation = 1;
+    assert_eq!(
+        resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &bad)
+            .await
+            .status(),
+        403
+    );
+    let response = resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &req).await;
+    assert_eq!(response.status(), 200);
+    let d: RuntimeDecision = response.json().await.unwrap();
+    assert!(d.matches_at(&req, chrono::Utc::now().timestamp_millis() as u64));
+    assert_eq!(
+        resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, NATIVE_TEST_TOKEN, &req)
+            .await
+            .status(),
+        403
+    );
+    let pool = fixture.db.pool();
+    let wire = serde_json::to_string(&req).unwrap();
+    let hash = hex::encode(Sha256::digest(wire.as_bytes()));
+    let mut tx = pool.begin().await.unwrap();
+    let import: bool =
+        sqlx::query_scalar("SELECT brain_authority.consume_permit($1,$2,$3,$4,$5,$6)")
+            .bind(&d.decision_id)
+            .bind(&d.policy_epoch)
+            .bind(&d.policy_digest)
+            .bind(hash)
+            .bind(&req.manifest_sha256)
+            .bind(&req.release_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(!import);
+    let mut bad = req.clone();
+    bad.payload_sha256 = "e".repeat(64);
+    let denied: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&d.decision_id)
+        .bind(&d.policy_epoch)
+        .bind(&d.policy_digest)
+        .bind(serde_json::to_string(&bad).unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!denied);
+    let consumed: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&d.decision_id)
+        .bind(&d.policy_epoch)
+        .bind(&d.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(consumed);
+    let bound: bool = sqlx::query_scalar("SELECT brain_authority.runtime_bound($1,$2)")
+        .bind(&d.decision_id)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(bound);
+    let import_bound: bool = sqlx::query_scalar("SELECT brain_authority.effect_bound($1,$2)")
+        .bind(&req.release_id)
+        .bind(&req.manifest_sha256)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!import_bound);
+    tx.commit().await.unwrap();
+    let bound: bool = sqlx::query_scalar("SELECT brain_authority.runtime_bound($1,$2)")
+        .bind(&d.decision_id)
+        .bind(&wire)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(!bound);
+    let mut snapshot = native_request("native-snapshot");
+    snapshot.binding.operation = RuntimeOperation::Snapshot;
+    snapshot.binding.stage = Stage::PreStore;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            RUNTIME_AUTHORIZE_PATH,
+            NATIVE_TEST_TOKEN,
+            &snapshot
+        )
+        .await
+        .status(),
+        200
+    );
+    let mut withdrawal = native_request("native-withdrawal");
+    withdrawal.binding.operation = RuntimeOperation::Withdraw;
+    withdrawal.binding.stage = Stage::Effect;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            RUNTIME_AUTHORIZE_PATH,
+            NATIVE_TEST_TOKEN,
+            &withdrawal
+        )
+        .await
+        .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn runtime_authority_durable_lifecycle_primitive() {
+    use dl_access_gate::resource::*;
+    // Direct owner-only SQL test of the lifecycle primitive, NOT a positive withdrawal ingress.
+    let fixture = fixture(Some(&native_policy()), true, CACHE_MS).await;
+    let request = native_request("generation-before");
+    let response = resource_post(
+        &fixture,
+        RUNTIME_AUTHORIZE_PATH,
+        NATIVE_TEST_TOKEN,
+        &request,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let old: RuntimeDecision = response.json().await.unwrap();
+    let pool = fixture.db.pool();
+    let mut invalidation = native_request("invalidate");
+    invalidation.binding.operation = RuntimeOperation::Invalidate;
+    invalidation.binding.stage = Stage::Effect;
+    let wire = serde_json::to_string(&invalidation).unwrap();
+    let id = "8".repeat(32);
+    let issued: bool =
+        sqlx::query_scalar("SELECT brain_authority.issue_runtime_permit($1,$2,$3,$4,$5)")
+            .bind(&id)
+            .bind(&old.policy_epoch)
+            .bind(&old.policy_digest)
+            .bind(&wire)
+            .bind(chrono::Utc::now().timestamp_millis() + 4500)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(issued);
+    let mut tx = pool.begin().await.unwrap();
+    let consumed: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&id)
+        .bind(&old.policy_epoch)
+        .bind(&old.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(consumed);
+    let retired: bool = sqlx::query_scalar("SELECT brain_authority.retire_runtime($1,$2)")
+        .bind(&id)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(retired);
+    tx.commit().await.unwrap();
+    let stale: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&old.decision_id)
+        .bind(&old.policy_epoch)
+        .bind(&old.policy_digest)
+        .bind(serde_json::to_string(&request).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(!stale);
+    let mut current = native_request("generation-after");
+    current.resources[0].generation = 1;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            RUNTIME_AUTHORIZE_PATH,
+            NATIVE_TEST_TOKEN,
+            &current
+        )
+        .await
+        .status(),
+        200
+    );
+    let mut withdrawal = current.clone();
+    withdrawal.request_id = "withdraw".into();
+    withdrawal.binding.operation = RuntimeOperation::Withdraw;
+    withdrawal.binding.stage = Stage::Effect;
+    let wire = serde_json::to_string(&withdrawal).unwrap();
+    let id = "9".repeat(32);
+    let issued: bool =
+        sqlx::query_scalar("SELECT brain_authority.issue_runtime_permit($1,$2,$3,$4,$5)")
+            .bind(&id)
+            .bind(&old.policy_epoch)
+            .bind(&old.policy_digest)
+            .bind(&wire)
+            .bind(chrono::Utc::now().timestamp_millis() + 4500)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(issued);
+    let mut tx = pool.begin().await.unwrap();
+    let consumed: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&id)
+        .bind(&old.policy_epoch)
+        .bind(&old.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(consumed);
+    let retired: bool = sqlx::query_scalar("SELECT brain_authority.retire_runtime($1,$2)")
+        .bind(&id)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(retired);
+    tx.commit().await.unwrap();
+    current.request_id = "after-withdraw".into();
+    current.resources[0].generation = 2;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            RUNTIME_AUTHORIZE_PATH,
+            NATIVE_TEST_TOKEN,
+            &current
+        )
+        .await
+        .status(),
+        403
+    );
 }
 
 fn resource_request(id: &str) -> dl_access_gate::resource::ResourceRequest {
