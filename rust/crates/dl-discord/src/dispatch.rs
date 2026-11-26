@@ -236,7 +236,12 @@ async fn dispatch_modal(
         tracing::debug!(%custom_id, "Kein Handler für Modal");
         return;
     };
-    let defer_immediately = needs_immediate_defer(&custom_id);
+    let native_modal_data = if custom_id.starts_with("ccs:v1:form:") {
+        modal.data.ccs_native_data_json()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .map(crate::interactions::NativeModalData)
+    } else { None };
+    let defer_immediately = custom_id.starts_with("ccs:v1:form:") || needs_immediate_defer(&custom_id);
     // Eingabefelder: custom_id → Wert
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
@@ -252,6 +257,7 @@ async fn dispatch_modal(
     let bridge = BridgeInteraction {
         custom_id,
         options,
+        native_modal_data,
         interaction_id: modal.id.get(),
         user_id: modal.user.id.get(),
         role_ids: interaction_role_ids(modal.member.as_ref()),
@@ -576,6 +582,12 @@ async fn respond(
         }
         return;
     }
+    if reply.native_modal.is_some() {
+        // A callback cannot open a modal after defer. Avoid a silent dead end.
+        let body = json!({"content":"Bitte öffne das Einreichungsformular erneut.","flags":EPHEMERAL_FLAG});
+        let _ = http.create_followup_message(token, &body, Vec::new()).await;
+        return;
+    }
     if reply.modal.is_some() {
         tracing::warn!("Modal nach Defer nicht möglich — Handler-Design prüfen");
         return;
@@ -614,6 +626,18 @@ async fn send_initial(
     channel_id: u64,
     allow_update: bool,
 ) {
+    if let Some(response) = &reply.native_modal {
+        // Only a C modal callback, no generic raw response injection.
+        if response["type"] == CB_MODAL
+            && response["data"]["custom_id"].as_str().is_some_and(|id| id.starts_with("ccs:v1:form:"))
+            && response["data"]["components"].is_array()
+        {
+            if http.create_interaction_response(interaction_id.into(), token, response, Vec::new()).await.is_err() {
+                tracing::warn!("Native C modal callback failed");
+            }
+        }
+        return;
+    }
     if let Some(modal) = &reply.modal {
         let response = json!({ "type": CB_MODAL, "data": modal_data(modal) });
         if let Err(err) = http

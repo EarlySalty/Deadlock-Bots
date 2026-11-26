@@ -1,0 +1,516 @@
+//! Concrete A-schema authority. Synchronous Gate is called only on blocking
+//! threads. Every authorization takes A's privacy fence then guild row lock.
+//! The session port MUST refresh membership/roles; never use browser claims.
+use crate::{
+    api::Authority,
+    export::{Branding, ExportSnapshot},
+    store::{now, Access, GuardedReader, Store},
+    Action, Check, Error, Gate, Kind, Principal, Result,
+};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub roles: Vec<String>,
+    pub dashboard_read: bool,
+}
+#[async_trait::async_trait]
+pub trait Members: Send + Sync {
+    async fn fresh(&self, guild: &str, discord_id: &str) -> Result<Member>;
+}
+#[derive(Clone)]
+pub struct PgAuthority {
+    pool: PgPool,
+    runtime: tokio::runtime::Handle,
+    members: Arc<dyn Members>,
+    guild: String,
+}
+#[derive(Clone, Debug)]
+pub struct PublisherBinding {
+    pub asset: Uuid,
+    pub size: u64,
+    pub checksum: String,
+    pub expires: u64,
+}
+fn db(_: sqlx::Error) -> Error {
+    Error::Storage
+}
+fn rev(v: Option<u64>) -> Result<i64> {
+    i64::try_from(v.ok_or(Error::Forbidden)?).map_err(|_| Error::Invalid)
+}
+fn token_hash(s: &str) -> Result<Vec<u8>> {
+    let u = Uuid::parse_str(s).map_err(|_| Error::Forbidden)?;
+    if u.is_nil() {
+        return Err(Error::Forbidden);
+    }
+    Ok(Sha256::digest(u.as_bytes()).to_vec())
+}
+fn permit(v: bool) -> Result<()> {
+    if v {
+        Ok(())
+    } else {
+        Err(Error::Forbidden)
+    }
+}
+impl PgAuthority {
+    pub fn new(
+        pool: PgPool,
+        runtime: tokio::runtime::Handle,
+        members: Arc<dyn Members>,
+        guild: String,
+    ) -> Result<Self> {
+        if !crate::snowflake(&guild) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            pool,
+            runtime,
+            members,
+            guild,
+        })
+    }
+    pub fn service(&self, role: &str) -> Principal {
+        Principal {
+            guild_id: self.guild.clone(),
+            actor_id: format!("service:{role}"),
+        }
+    }
+    fn scope(&self, p: &Principal) -> Result<()> {
+        p.validate()?;
+        permit(p.guild_id == self.guild)
+    }
+    async fn lock(&self, p: &Principal, enabled: bool) -> Result<Transaction<'static, Postgres>> {
+        self.scope(p)?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT community_clips.lock_privacy_fence()")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let on: bool = sqlx::query_scalar(
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
+        )
+        .bind(&p.guild_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(Error::NotFound)?;
+        if enabled && !on {
+            return Err(Error::Forbidden);
+        }
+        let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(&p.actor_id).fetch_one(&mut *tx).await.map_err(db)?;
+        permit(!erased)?;
+        Ok(tx)
+    }
+    async fn role(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        read: bool,
+    ) -> Result<()> {
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .filter(|s| crate::snowflake(s))
+            .ok_or(Error::Forbidden)?;
+        let m = self.members.fresh(&p.guild_id, id).await?;
+        let allowed:bool=sqlx::query_scalar("SELECT owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false) OR $4 FROM community_clips.guild_settings WHERE guild_id=$1")
+          .bind(&p.guild_id).bind(id).bind(&m.roles).bind(read&&m.dashboard_read).fetch_one(&mut **tx).await.map_err(db)?;
+        permit(allowed)
+    }
+    async fn project(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        id: Uuid,
+        r: i64,
+    ) -> Result<()> {
+        let ok:bool=sqlx::query_scalar("SELECT community_clips.project_use_gate($1,$2,$3) AND EXISTS(SELECT 1 FROM community_clips.projects WHERE guild_id=$1 AND project_id=$2 AND revision=$3 AND state NOT IN ('blocked','published','publishing'))").bind(&p.guild_id).bind(id).bind(r).fetch_one(&mut **tx).await.map_err(db)?;
+        permit(ok)
+    }
+    async fn export_row(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        id: Uuid,
+        revision: Option<i64>,
+        asset: Option<Uuid>,
+    ) -> Result<sqlx::postgres::PgRow> {
+        sqlx::query("SELECT e.export_id,e.manifest_hash,e.manifest::text AS canonical_json,e.revision,floor(extract(epoch from e.expires_at))::bigint AS expires_at FROM community_clips.exports e WHERE e.guild_id=$1 AND e.export_id=$2 AND ($3::bigint IS NULL OR e.revision=$3) AND NOT e.blocked AND e.expires_at>clock_timestamp() AND e.manifest_hash=encode(sha256(convert_to(e.manifest::text,'UTF8')),'hex') AND e.manifest=community_clips.project_manifest(e.guild_id,e.project_id,e.revision) AND ($4::text IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(e.manifest->'items') i WHERE i->>'asset_ref'=$4))")
+        .bind(&p.guild_id).bind(id).bind(revision).bind(asset.map(|u|u.to_string())).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
+    }
+    async fn preview_row(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        id: Uuid,
+        r: Option<i64>,
+        asset: Option<Uuid>,
+    ) -> Result<sqlx::postgres::PgRow> {
+        sqlx::query("SELECT c.revision,s.blob_ref FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND ($3::bigint IS NULL OR c.revision=$3) AND ($4::text IS NULL OR s.blob_ref=$4) AND c.rights='active' AND c.asset='ready' AND g.status='active' AND s.game_id='2132205352' AND least(s.width,s.height)>=720 AND greatest(s.width,s.height)>=1280 AND s.checksum ~ '^[0-9a-f]{64}$' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref=s.blob_ref)")
+         .bind(&p.guild_id).bind(id).bind(r).bind(asset.map(|u|u.to_string())).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
+    }
+    // Keep all fenced identity fields explicit, rather than accepting a loose payload.
+    #[allow(clippy::too_many_arguments)]
+    async fn publisher_row(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        id: Uuid,
+        generation: i64,
+        token: &str,
+        kind: Option<Kind>,
+        asset: Option<Uuid>,
+    ) -> Result<PublisherBinding> {
+        permit(p.actor_id == "service:publisher")?;
+        let k = match kind {
+            Some(Kind::FinalVideo) => Some("final_video"),
+            Some(Kind::Thumbnail) => Some("thumbnail"),
+            Some(Kind::Original) => return Err(Error::Forbidden),
+            None => None,
+        };
+        let allowed: bool =
+            sqlx::query_scalar("SELECT community_clips.publication_use_gate($1,$2)")
+                .bind(&p.guild_id)
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db)?;
+        permit(allowed)?;
+        let row=sqlx::query("SELECT u.asset_ref,u.bytes,u.sha256,floor(extract(epoch from i.lease_until))::bigint AS expires FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON u.guild_id=i.guild_id AND ((u.upload_id=i.upload_id AND u.kind='final_video') OR (u.upload_id=i.thumbnail_upload_id AND u.kind='thumbnail')) WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND i.lease_token_hash=$4 AND i.lease_until>clock_timestamp() AND ((i.phase='upload' AND p.state='uploading') OR (i.phase='poll' AND p.state='processing' AND u.kind='thumbnail')) AND u.project_id=p.project_id AND u.project_revision=(i.manifest->>'revision')::bigint AND ($5::text IS NULL OR u.kind=$5) AND ($6::text IS NULL OR u.asset_ref=$6) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=u.guild_id AND r.asset_ref=u.asset_ref)")
+            .bind(&p.guild_id).bind(id).bind(generation).bind(token_hash(token)?).bind(k).bind(asset.map(|u|u.to_string())).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
+        Ok(PublisherBinding {
+            asset: Uuid::parse_str(&row.try_get::<String, _>("asset_ref").map_err(db)?)
+                .map_err(|_| Error::Storage)?,
+            size: u64::try_from(row.try_get::<i64, _>("bytes").map_err(db)?)
+                .map_err(|_| Error::Storage)?,
+            checksum: row.try_get("sha256").map_err(db)?,
+            expires: u64::try_from(row.try_get::<i64, _>("expires").map_err(db)?)
+                .map_err(|_| Error::Storage)?,
+        })
+    }
+    pub fn bind_publisher(
+        &self,
+        guild: &str,
+        id: Uuid,
+        generation: i64,
+        token: &str,
+        kind: Kind,
+    ) -> Result<PublisherBinding> {
+        let p = self.service("publisher");
+        permit(guild == p.guild_id)?;
+        self.runtime.block_on(async {
+            let mut tx = self.lock(&p, true).await?;
+            let v = self
+                .publisher_row(&mut tx, &p, id, generation, token, Some(kind), None)
+                .await?;
+            tx.commit().await.map_err(db)?;
+            Ok(v)
+        })
+    }
+    pub fn open_publisher(
+        self: &Arc<Self>,
+        store: &Store,
+        guild: &str,
+        id: Uuid,
+        generation: i64,
+        token: &str,
+        kind: Kind,
+    ) -> Result<GuardedReader> {
+        let b = self.bind_publisher(guild, id, generation, token, kind)?;
+        let r = store.open(
+            self.clone(),
+            Access {
+                principal: self.service("publisher"),
+                action: Action::PublishRead,
+                resource: id,
+                revision: Some(u64::try_from(generation).map_err(|_| Error::Forbidden)?),
+                asset: b.asset,
+                lease: Some(token.into()),
+            },
+            b.expires.min(now() + 300),
+        )?;
+        permit(
+            r.metadata.asset_ref == b.asset
+                && r.metadata.size_bytes == b.size
+                && r.metadata.checksum == b.checksum,
+        )?;
+        Ok(r)
+    }
+    async fn import_allowed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        c: &Check<'_>,
+    ) -> Result<()> {
+        let p = c.principal;
+        if p.actor_id == "service:media" {
+            let r = rev(c.revision)?;
+            let hash = token_hash(c.lease.ok_or(Error::Forbidden)?)?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases l JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE l.guild_id=$1 AND l.clip_id=$2 AND l.revision=$3 AND l.token_hash=$4 AND l.expires_at>clock_timestamp() AND (c.revision=l.revision OR (c.asset='ready' AND c.revision=l.revision+1)) AND c.rights='active' AND c.asset IN ('metadata','fetching','ready') AND g.status='active' AND s.game_id='2132205352' AND ($5::text IS NULL OR (s.provider='upload' AND s.source_id=$5)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)))")
+            .bind(&p.guild_id).bind(c.resource).bind(r).bind(hash).bind(c.asset.map(|u|u.to_string())).fetch_one(&mut **tx).await.map_err(db)?;
+            return permit(ok);
+        }
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .filter(|s| crate::snowflake(s))
+            .ok_or(Error::Forbidden)?;
+        self.members.fresh(&p.guild_id, id).await?;
+        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts r JOIN community_clips.discord_config cfg USING(guild_id) WHERE r.guild_id=$1 AND r.operation_id=$2 AND r.actor_hash=community_clips.subject_hash($3) AND r.channel_id=cfg.submit_channel_id AND cfg.readonly_verified AND (r.expires_at>clock_timestamp() OR r.asset_ref IS NOT NULL) AND ($4::uuid IS NULL OR r.asset_ref=$4) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=r.guild_id AND t.asset_ref=r.asset_ref::text))")
+         .bind(&p.guild_id).bind(c.resource).bind(&p.actor_id).bind(c.asset).fetch_one(&mut **tx).await.map_err(db)?;
+        permit(ok)
+    }
+    /// Claim exactly one clip at its current revision. No reuse of expired token.
+    pub fn claim_import(&self, clip: Uuid, revision: u64) -> Result<Uuid> {
+        let p = self.service("media");
+        self.runtime.block_on(async{
+            let mut tx=self.lock(&p,true).await?;
+            let r=i64::try_from(revision).map_err(|_|Error::Invalid)?;
+            let token=Uuid::new_v4();
+            let row=sqlx::query("INSERT INTO community_clips.media_import_leases(guild_id,clip_id,revision,token_hash,expires_at) SELECT c.guild_id,c.clip_id,c.revision,$4,clock_timestamp()+interval '5 minutes' FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND c.revision=$3 AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.game_id='2132205352' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)) ON CONFLICT(guild_id,clip_id) DO UPDATE SET revision=EXCLUDED.revision,token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,generation=community_clips.media_import_leases.generation+1 WHERE community_clips.media_import_leases.expires_at<=clock_timestamp()")
+            .bind(&p.guild_id).bind(clip).bind(r).bind(token_hash(&token.to_string())?).execute(&mut *tx).await.map_err(db)?;
+            permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(token)
+        })
+    }
+    /// Resolve the actual central source under the same lease fence. Never trust a
+    /// caller's URL, provider or grant attributes when selecting import content.
+    pub fn leased_source(
+        &self,
+        clip: Uuid,
+        revision: u64,
+        lease: &str,
+    ) -> Result<crate::worker::Source> {
+        let p = self.service("media");
+        self.runtime.block_on(async {
+            let mut tx=self.lock(&p,true).await?;
+            self.import_allowed(&mut tx,&Check{principal:&p,action:Action::Import,resource:clip,revision:Some(revision),asset:None,lease:Some(lease)}).await?;
+            let row=sqlx::query("SELECT c.clip_id,c.guild_id,c.provider,c.source_id,s.broadcaster_id,s.game_id,s.source_uri,c.grant_id,g.revision AS grant_revision FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2")
+                .bind(&p.guild_id).bind(clip).fetch_one(&mut *tx).await.map_err(db)?;
+            let source=crate::worker::Source {clip_id:clip,revision,guild_id:p.guild_id.clone(),provider:row.try_get("provider").map_err(db)?,source_id:row.try_get("source_id").map_err(db)?,broadcaster_id:row.try_get("broadcaster_id").map_err(db)?,game_id:row.try_get("game_id").map_err(db)?,source_uri:row.try_get("source_uri").map_err(db)?,grant_id:row.try_get("grant_id").map_err(db)?,grant_revision:u64::try_from(row.try_get::<i64,_>("grant_revision").map_err(db)?).map_err(|_|Error::Invalid)?};
+            tx.commit().await.map_err(db)?; Ok(source)
+        })
+    }
+
+    pub fn begin_discord(
+        &self,
+        p: &Principal,
+        key: &str,
+        channel: &str,
+        attachment: &str,
+        bytes: u64,
+    ) -> Result<Uuid> {
+        let op = crate::worker::MediaWorker::discord_operation(key)?;
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .filter(|s| crate::snowflake(s))
+            .ok_or(Error::Forbidden)?;
+        if !crate::snowflake(channel) || !crate::snowflake(attachment) || bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        self.runtime.block_on(async{
+            let mut tx=self.lock(p,true).await?;
+            self.members.fresh(&p.guild_id,id).await?;
+            let n=i64::try_from(bytes).map_err(|_|Error::Limit)?;
+            let row=sqlx::query("INSERT INTO community_clips.media_submission_receipts(guild_id,operation_id,operation_key,actor_hash,channel_id,attachment_id,expected_bytes,expires_at) SELECT $1,$2,$3,community_clips.subject_hash($4),$5,$6,$7,clock_timestamp()+interval '10 minutes' FROM community_clips.discord_config WHERE guild_id=$1 AND submit_channel_id=$5 AND readonly_verified AND max_upload_bytes >= $7 ON CONFLICT(guild_id,operation_id) DO UPDATE SET expires_at=EXCLUDED.expires_at WHERE media_submission_receipts.actor_hash=EXCLUDED.actor_hash AND media_submission_receipts.channel_id=EXCLUDED.channel_id AND media_submission_receipts.attachment_id=EXCLUDED.attachment_id AND media_submission_receipts.expected_bytes=EXCLUDED.expected_bytes AND media_submission_receipts.operation_key=EXCLUDED.operation_key")
+             .bind(&p.guild_id).bind(op).bind(key).bind(&p.actor_id).bind(channel).bind(attachment).bind(n).execute(&mut *tx).await.map_err(db)?;
+            permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(op)
+        })
+    }
+    pub fn record_discord(&self, p: &Principal, op: Uuid, a: &crate::store::Asset) -> Result<()> {
+        self.runtime.block_on(async{
+            let mut tx=self.lock(p,true).await?;
+            self.import_allowed(&mut tx,&Check{principal:p,action:Action::Import,resource:op,revision:None,asset:None,lease:None}).await?;
+            let n=i64::try_from(a.size_bytes).map_err(|_|Error::Limit)?;
+            let duration=a.native.duration_ms.and_then(|d|i64::try_from(d).ok()).ok_or(Error::Invalid)?;
+            let row=sqlx::query("UPDATE community_clips.media_submission_receipts SET asset_ref=$3,checksum=$4,duration_ms=$5 WHERE guild_id=$1 AND operation_id=$2 AND expected_bytes=$6 AND (asset_ref IS NULL OR (asset_ref=$3 AND checksum=$4 AND duration_ms=$5))")
+              .bind(&p.guild_id).bind(op).bind(a.asset_ref).bind(&a.checksum).bind(duration).bind(n).execute(&mut *tx).await.map_err(db)?;
+            permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(())
+        })
+    }
+    /// Explicit positive human provenance decision, not filename or media dimensions.
+    pub fn approve_deadlock(&self, reviewer: &Principal, id: Uuid) -> Result<()> {
+        self.runtime.block_on(async{
+            let mut tx=self.lock(reviewer,true).await?;
+            self.role(&mut tx,reviewer,false).await?;
+            let n=sqlx::query("UPDATE community_clips.media_submission_receipts SET review_at=coalesce(review_at,clock_timestamp()),reviewer_hash=coalesce(reviewer_hash,community_clips.subject_hash($3)) WHERE guild_id=$1 AND asset_ref=$2 AND NOT consumed AND checksum IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects s WHERE s.subject_hash=media_submission_receipts.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=$1 AND t.asset_ref=$2::text)")
+            .bind(&reviewer.guild_id).bind(id).bind(&reviewer.actor_id).execute(&mut *tx).await.map_err(db)?;
+            permit(n.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(())
+        })
+    }
+    /// Retire an asset in A first, under the same guild/privacy fence as
+    /// project mutation. Local unlink is retryable and never precedes this commit.
+    pub fn retire_candidate(&self, item: &crate::store::LocalRef, orphan_ttl: u64) -> Result<bool> {
+        if orphan_ttl == 0 {
+            return Err(Error::Invalid);
+        }
+        let p = self.service("retention");
+        self.runtime.block_on(async{
+            let mut tx=self.lock(&p,false).await?;
+            let asset=item.asset.to_string();
+            let already:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            if already {tx.commit().await.map_err(db)?;return Ok(true)}
+            let actor_erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(item.actor.as_deref().unwrap_or("service:media")).fetch_one(&mut *tx).await.map_err(db)?;
+            // Source references include accepted upload originals before attestation.
+            let source_refs:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.sources WHERE guild_id=$1 AND (blob_ref=$2 OR (provider='upload' AND source_id=$2)))").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let upload_refs:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let erased_source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2)) AND g.creator_id LIKE 'erased:%')").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let active_source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2)) AND c.rights='active' AND g.status='active')").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let importing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases WHERE guild_id=$1 AND clip_id=$2 AND expires_at>clock_timestamp())").bind(&p.guild_id).bind(item.resource).fetch_one(&mut *tx).await.map_err(db)?;
+            let pinned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.project_items i JOIN community_clips.projects p USING(guild_id,project_id) JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.included AND p.state NOT IN ('published','blocked') AND c.rights='active' AND g.status='active' AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2))) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u JOIN community_clips.projects p USING(guild_id,project_id) WHERE u.guild_id=$1 AND u.asset_ref=$2 AND u.project_revision=p.revision AND p.state NOT IN ('published','blocked')) OR EXISTS(SELECT 1 FROM community_clips.publication_intents i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=$1 AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain') AND (EXISTS(SELECT 1 FROM jsonb_array_elements(i.manifest->'items') m WHERE m->>'asset_ref'=$2) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=i.guild_id AND (u.upload_id=i.upload_id OR u.upload_id=i.thumbnail_upload_id) AND u.asset_ref=$2)))").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            // Latest successful A public event, including repeats of a source in
+            // later publications. A emits this only after confirmed public result.
+            let latest:Option<i64>=sqlx::query_scalar("SELECT floor(extract(epoch from max(confirmed_at)))::bigint FROM community_clips.media_public_refs WHERE guild_id=$1 AND asset_ref=$2").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let pending_receipt:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND asset_ref=$2 AND NOT consumed AND expires_at>clock_timestamp())").bind(&p.guild_id).bind(item.asset).fetch_one(&mut *tx).await.map_err(db)?;
+            let aged=item.created>0 && item.created.saturating_add(orphan_ttl)<=now();
+            let public_due=latest.and_then(|n|u64::try_from(n).ok()).is_some_and(|t|t.saturating_add(crate::store::RETENTION_SECONDS)<=now());
+            // Uncertain/in-flight publication assets are pinned even under
+            // erasure until incident review; revoked ordinary draft clips do not pin.
+            let retire=!pinned && (actor_erased||erased_source||public_due||
+                (source_refs&&!active_source&&aged)||
+                (!source_refs&&!upload_refs&&!pending_receipt&&!importing&&aged));
+            if !retire{tx.commit().await.map_err(db)?;return Ok(false)}
+            sqlx::query("INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES($1,$2) ON CONFLICT DO NOTHING").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
+            sqlx::query("UPDATE community_clips.guild_clips c SET asset='deleted',revision=revision+1 FROM community_clips.sources s WHERE c.guild_id=$1 AND (c.guild_id,c.provider,c.source_id)=(s.guild_id,s.provider,s.source_id) AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2)) AND c.asset<>'deleted'").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
+            sqlx::query("UPDATE community_clips.sources SET blob_ref=NULL,checksum=NULL WHERE guild_id=$1 AND blob_ref=$2").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
+            // Verified-upload rows can be referenced by frozen intents; keep the
+            // evidence but invalidate their use through media_retired and A patch.
+            tx.commit().await.map_err(db)?;Ok(true)
+        })
+    }
+    /// Scan durable local inventory. A's authoritative public ledger governs
+    /// eligibility; an event is a wakeup, never the source of truth.
+    pub fn retention_tick(&self, store: &Store, orphan_ttl: u64) -> Result<usize> {
+        let p = self.service("retention");
+        let mut n=store.purge_erased_uploads(&p.guild_id,|actor|{
+            self.runtime.block_on(async{
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
+                    .bind(actor).fetch_one(&self.pool).await.map_err(db)
+            })
+        })?;
+        self.runtime.block_on(async{
+            let mut tx=self.lock(&p,false).await?;
+            sqlx::query("UPDATE community_clips.media_submission_receipts r SET attachment_id='[erased]',operation_key='erased:'||r.operation_id::text WHERE r.guild_id=$1 AND EXISTS(SELECT 1 FROM community_clips.erased_subjects s WHERE s.subject_hash=r.actor_hash)")
+              .bind(&p.guild_id).execute(&mut *tx).await.map_err(db)?;
+            tx.commit().await.map_err(db)?;Ok::<(),Error>(())
+        })?;
+        for item in store.inventory(&p.guild_id)? {
+            if self.retire_candidate(&item, orphan_ttl)? {
+                match store.schedule(&p, item.asset, now(), self) {
+                    Ok(_) => {
+                        if store.collect(&p, item.asset, now(), self)? {
+                            n += 1
+                        }
+                    }
+                    Err(Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(n)
+    }
+    /// A outbox generation must still be active. Consumer calls only for
+    /// publication.public / retention.due; periodic tick also recovers lost wakeups.
+    pub fn retention_event(
+        &self,
+        store: &Store,
+        event: Uuid,
+        generation: i64,
+        orphan_ttl: u64,
+    ) -> Result<usize> {
+        let p = self.service("retention");
+        self.runtime.block_on(async{
+            let mut tx=self.lock(&p,true).await?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.outbox WHERE guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter AND event_type IN ('publication.public','retention.due'))").bind(&p.guild_id).bind(event).bind(generation).fetch_one(&mut *tx).await.map_err(db)?;
+            permit(ok)?;tx.commit().await.map_err(db)?;Ok::<(),Error>(())
+        })?;
+        self.retention_tick(store, orphan_ttl)
+    }
+    pub fn reviewed_receipt(&self, p: &Principal, key: &str, id: Uuid) -> Result<Uuid> {
+        let op = crate::worker::MediaWorker::discord_operation(key)?;
+        self.runtime.block_on(async{
+            let mut tx=self.lock(p,true).await?;
+            self.import_allowed(&mut tx,&Check{principal:p,action:Action::Import,resource:op,revision:None,asset:Some(id),lease:None}).await?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND operation_id=$2 AND operation_key=$3 AND asset_ref=$4 AND review_at IS NOT NULL)").bind(&p.guild_id).bind(op).bind(key).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+            permit(ok)?;tx.commit().await.map_err(db)?;Ok(op)
+        })
+    }
+}
+impl Gate for PgAuthority {
+    fn allowed(&self, c: &Check<'_>) -> Result<()> {
+        self.runtime.block_on(async{
+            let p=c.principal;
+            let mut tx=self.lock(p,c.action!=Action::Retention).await?;
+            match c.action {
+                Action::Upload=>{self.role(&mut tx,p,false).await?;self.project(&mut tx,p,c.resource,rev(c.revision)?).await?;}
+                Action::Preview=>{self.role(&mut tx,p,true).await?;self.preview_row(&mut tx,p,c.resource,Some(rev(c.revision)?),Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
+                Action::Export=>{self.role(&mut tx,p,false).await?;self.export_row(&mut tx,p,c.resource,Some(rev(c.revision)?),c.asset).await?;}
+                Action::Import=>self.import_allowed(&mut tx,c).await?,
+                Action::PublishRead=>{self.publisher_row(&mut tx,p,c.resource,rev(c.revision)?,c.lease.ok_or(Error::Forbidden)?,None,Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
+                Action::Retention=>{
+                    permit(p.actor_id=="service:retention" && c.asset==Some(c.resource))?;
+                    let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(c.resource.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
+                    permit(ok)?;
+                }
+            }
+            tx.commit().await.map_err(db)?;Ok(())
+        })
+    }
+}
+impl Authority for PgAuthority {
+    fn project_revision(&self, p: &Principal, id: Uuid) -> Result<u64> {
+        self.runtime.block_on(async {
+            let mut tx = self.lock(p, true).await?;
+            self.role(&mut tx, p, false).await?;
+            let r: i64 = sqlx::query_scalar(
+                "SELECT revision FROM community_clips.projects WHERE guild_id=$1 AND project_id=$2",
+            )
+            .bind(&p.guild_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .ok_or(Error::NotFound)?;
+            self.project(&mut tx, p, id, r).await?;
+            tx.commit().await.map_err(db)?;
+            u64::try_from(r).map_err(|_| Error::Storage)
+        })
+    }
+    fn preview(&self, p: &Principal, id: Uuid) -> Result<(Uuid, u64)> {
+        self.runtime.block_on(async {
+            let mut tx = self.lock(p, true).await?;
+            self.role(&mut tx, p, true).await?;
+            let r = self.preview_row(&mut tx, p, id, None, None).await?;
+            let id = Uuid::parse_str(&r.try_get::<String, _>("blob_ref").map_err(db)?)
+                .map_err(|_| Error::Storage)?;
+            let rev = u64::try_from(r.try_get::<i64, _>("revision").map_err(db)?)
+                .map_err(|_| Error::Storage)?;
+            tx.commit().await.map_err(db)?;
+            Ok((id, rev))
+        })
+    }
+    fn export_snapshot(&self, p: &Principal, id: Uuid) -> Result<ExportSnapshot> {
+        self.runtime.block_on(async {
+            let mut tx = self.lock(p, true).await?;
+            self.role(&mut tx, p, false).await?;
+            let r = self.export_row(&mut tx, p, id, None, None).await?;
+            let v = ExportSnapshot {
+                export_id: id,
+                manifest_hash: r.try_get("manifest_hash").map_err(db)?,
+                canonical_json: r.try_get("canonical_json").map_err(db)?,
+                expires_at: u64::try_from(r.try_get::<i64, _>("expires_at").map_err(db)?)
+                    .map_err(|_| Error::Storage)?,
+            };
+            tx.commit().await.map_err(db)?;
+            Ok(v)
+        })
+    }
+    fn branding(&self, p: &Principal) -> Result<Branding> {
+        self.runtime.block_on(async{let mut tx=self.lock(p,true).await?;self.role(&mut tx,p,false).await?;
+            let r=sqlx::query("SELECT community_pitch,invite_url,standard_hashtags FROM community_clips.guild_settings WHERE guild_id=$1").bind(&p.guild_id).fetch_one(&mut *tx).await.map_err(db)?;
+            let v=Branding{community_pitch:r.try_get::<Option<String>,_>("community_pitch").map_err(db)?.unwrap_or_default(),invite_url:r.try_get::<Option<String>,_>("invite_url").map_err(db)?.unwrap_or_default(),hashtags:r.try_get::<Vec<String>,_>("standard_hashtags").map_err(db)?.join(" "),logo_png:None};
+            tx.commit().await.map_err(db)?;Ok(v)})
+    }
+}

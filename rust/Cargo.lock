@@ -1375,6 +1375,9 @@ dependencies = [
  "dl-central-db",
  "dl-changelog",
  "dl-community",
+ "dl-community-clips",
+ "dl-community-clips-media",
+ "dl-community-clips-publish-bridge",
  "dl-core",
  "dl-dashboard",
  "dl-discord",
@@ -1398,6 +1401,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1598,6 +1602,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "dl-community-clips"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "dl-central-db",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
+name = "dl-community-clips-media"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "fs2",
+ "hex",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "dl-community-clips-publish-bridge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "dl-central-db",
+ "dl-community-clips",
+ "dl-community-clips-media",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "dl-community-points-sync"
 version = "0.1.0"
 dependencies = [
@@ -1646,6 +1713,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "dl-community",
+ "dl-community-clips",
  "dl-core",
  "dl-squads",
  "dl-webcore",
@@ -5979,8 +6047,6 @@ dependencies = [
 [[package]]
 name = "serenity"
 version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bde37f42765dfdc34e2a039e0c84afbf79a3101c1941763b0beb816c2f17541"
 dependencies = [
  "arrayvec",
  "async-trait",
@@ -6314,6 +6380,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
  "webpki-roots 0.26.11",
 ]
 
@@ -6395,6 +6462,7 @@ dependencies = [
  "stringprep",
  "thiserror 2.0.18",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -6433,6 +6501,7 @@ dependencies = [
  "stringprep",
  "thiserror 2.0.18",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -6459,6 +6528,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -7590,6 +7660,7 @@ checksum = "bf3923a6f5c4c6382e0b653c4117f48d631ea17f38ed86e2a828e6f7412f5239"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

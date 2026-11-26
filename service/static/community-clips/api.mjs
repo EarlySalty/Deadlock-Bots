@@ -1,0 +1,64 @@
+export class ApiError extends Error {
+  constructor(status, body={}) { super(body.code || 'transport_error'); this.status=status; this.code=body.code; this.currentRevision=body.current_revision; }
+}
+export const uuid = v => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+export const revision = v => Number.isSafeInteger(v) && v >= 0;
+export function guildFromPath(path) {
+  const m=path.match(/^\/community-clips\/([1-9][0-9]{0,19})\/(?:index\.html)?$/);
+  if (!m) throw new Error('Ungültiger Community-Pfad');
+  return m[1];
+}
+export class Client {
+  constructor(guild, transport=(...args)=>globalThis.fetch(...args), key=()=>crypto.randomUUID()) {
+    if (!/^[1-9][0-9]{0,19}$/.test(guild)) throw new Error('guild');
+    this.guild=guild; this.base='/api/community-clips/v1/guilds/'+guild; this.transport=transport; this.key=key; this.csrf=null;
+  }
+  async request(path,{method='GET',body,key,headers={},raw=false}={}) {
+    if (!path.startsWith('/') || path.startsWith('//') || path.includes('..')) throw new Error('path');
+    const h={Accept:'application/json',...headers};
+    if(method!=='GET' && method!=='HEAD'){
+      if(!this.csrf) throw new ApiError(403,{code:'csrf_missing'});
+      h['X-CSRF-Token']=this.csrf; h['Idempotency-Key']=key||this.key();
+      if(!raw) h['Content-Type']='application/json';
+    }
+    const r=await this.transport(this.base+path,{method,headers:h,credentials:'same-origin',cache:'no-store',redirect:'error',body:body===undefined?undefined:raw?body:JSON.stringify(body)});
+    if(method==='HEAD' && r.ok) return r;
+    let j; try { j=await r.json(); } catch { throw new ApiError(r.status||502); }
+    if(!r.ok) throw new ApiError(r.status,j);
+    if(!Object.hasOwn(j,'data') || typeof j.request_id!=='string') throw new ApiError(502,{code:'invalid_envelope'});
+    return j.data;
+  }
+  list(path,filters={},cursor=null){const q=new URLSearchParams();for(const [k,v] of Object.entries(filters))if(v)q.set(k,v);if(cursor)q.set('cursor',cursor);q.set('limit','50');return this.request(path+'?'+q);}
+  mutate(path,method,body,key){return this.request(path,{method,body,key});}
+}
+export function mayEdit(cap,project){return cap?.edit===true && (!project || !['publishing','published'].includes(project.state));}
+export const usable = clip => clip?.rights==='active' && clip?.asset==='ready';
+export function ordered(project){return [...project.items].sort((a,b)=>a.position-b.position);}
+export function reorder(project,id,delta){const ids=ordered(project).map(i=>i.item_id), i=ids.indexOf(id), j=i+delta;if(i<0||j<0||j>=ids.length)throw new Error('order');[ids[i],ids[j]]=[ids[j],ids[i]];return {item_ids:ids,revision:project.revision};}
+export function publishBody(project,clips,form,settings,uploads){
+  const items=ordered(project).filter(i=>i.included);
+  if(project.state!=='ready'||!items.length||!items.every(i=>usable(clips.get(i.clip_id)))||!form.confirmed||!Object.values(form.checklist).every(x=>x===true)||!['credits','pitch','content_review'].every(k=>form.checklist[k]===true))throw new Error('Projekt, Rechte und Checkliste prüfen');
+  if(!settings.target_channels.includes(form.target_channel_ref)||!['private','unlisted','public'].includes(form.visibility)||!form.title.trim())throw new Error('Titel, Kanal und Sichtbarkeit prüfen');
+  const v=uploads.find(x=>x.kind==='final_video'&&x.upload_id===form.upload_id&&x.project_revision===project.revision);
+  const t=form.thumbnail_upload_id && uploads.find(x=>x.kind==='thumbnail'&&x.upload_id===form.thumbnail_upload_id&&x.project_revision===project.revision);
+  if(!v||form.thumbnail_upload_id&&!t)throw new Error('Datei für aktuelle Revision verifizieren');
+  if(form.scheduled_at&&(form.visibility!=='public'||!Number.isFinite(Date.parse(form.scheduled_at))||Date.parse(form.scheduled_at)<=Date.now()))throw new Error('Termin prüfen');
+  return {revision:project.revision,upload_id:v.upload_id,thumbnail_upload_id:t?t.upload_id:null,title:form.title,intro:form.intro||null,confirmed_item_ids:items.map(i=>i.item_id),target_channel_ref:form.target_channel_ref,visibility:form.visibility,scheduled_at:form.scheduled_at||null,checklist:form.checklist};
+}
+export function description(project,clips,settings,intro=''){
+  const credits=ordered(project).filter(i=>i.included).map((i,n)=>{const c=clips.get(i.clip_id)?.credit||{};return (n+1)+'. '+(c.name||'—')+' ('+(c.platform||'—')+')'+(c.profile_url?' – '+c.profile_url:'');});
+  return intro+'\n\n'+(settings.community_pitch||'[Community-Pitch fehlt]')+'\n'+(settings.invite_url||'[Invite fehlt]')+'\n\nCredits:\n'+credits.join('\n')+'\n\nStimme für deinen Lieblingsclip in der Community ab.\n'+(settings.standard_hashtags||[]).join(' ');
+}
+// E protocol is injected; no URL, chunk size, or receipt is invented by the UI.
+export async function transfer(file, session, port, onProgress=()=>{}) {
+  if(!uuid(session.upload_id)||!Number.isSafeInteger(session.chunk_bytes)||session.chunk_bytes<=0)throw new Error('upload protocol');
+  let offset=await port.offset(session.upload_id);
+  if(!Number.isSafeInteger(offset)||offset<0||offset>file.size)throw new Error('offset');
+  while(offset<file.size){
+    const end=Math.min(file.size,offset+session.chunk_bytes);
+    const accepted=await port.chunk(session.upload_id,offset,file.slice(offset,end));
+    if(accepted!==end)throw new Error('offset conflict; resume required');
+    offset=accepted;onProgress(offset,file.size);
+  }
+  return port.complete(session.upload_id);
+}

@@ -1,0 +1,1024 @@
+//! Durable local private backend. One lock per storage root, atomic state snapshots,
+//! fsync before offset acknowledgement, and content-addressed immutable files.
+//! Opaque logical references are tenant-specific; physical checksums never grant access.
+use crate::probe::{Native, Sandbox};
+use crate::{
+    authorize, digest, safe_filename, valid_sha, Action, Check, Error, Gate, Kind, Principal,
+    Result,
+};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+pub const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub const RETENTION_SECONDS: u64 = 14 * 86400;
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Asset {
+    pub asset_ref: Uuid,
+    pub checksum: String,
+    pub size_bytes: u64,
+    pub native: Native,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateUpload {
+    pub project_id: Uuid,
+    pub project_revision: u64,
+    pub kind: Kind,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub operation_key: Uuid,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadStatus {
+    pub upload_id: Uuid,
+    pub offset: u64,
+    pub chunk_bytes: u64,
+    pub completed: Option<Asset>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Upload {
+    principal: Principal,
+    request: CreateUpload,
+    offset: u64,
+    completed: Option<Asset>,
+    created: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Ref {
+    guild: String,
+    resource: Uuid,
+    kind: Kind,
+    asset: Asset,
+    due: Option<u64>,
+    #[serde(default)]
+    created: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Import {
+    principal: Principal,
+    operation: Uuid,
+    identity: String,
+    asset: Asset,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Lease {
+    asset: Uuid,
+    expires: u64,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    uploads: BTreeMap<Uuid, Upload>,
+    refs: BTreeMap<Uuid, Ref>,
+    imports: BTreeMap<Uuid, Import>,
+    leases: BTreeMap<Uuid, Lease>,
+    #[serde(default)]
+    retired_operations: BTreeSet<String>,
+}
+#[derive(Clone)]
+pub struct Store {
+    root: PathBuf,
+    max_upload: u64,
+    guild_quota: u64,
+    global_quota: u64,
+    slots: u32,
+}
+impl Store {
+    pub fn new(root: impl AsRef<Path>, max_upload: u64, guild_quota: u64) -> Result<Self> {
+        if max_upload == 0 || guild_quota < max_upload {
+            return Err(Error::Invalid);
+        }
+        let root = root.as_ref();
+        fs::create_dir_all(root)?;
+        if fs::symlink_metadata(root)?.file_type().is_symlink() {
+            return Err(Error::Invalid);
+        }
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let root = root.canonicalize()?;
+        for d in ["chunks", "blobs"] {
+            fs::create_dir_all(root.join(d))?;
+            if fs::symlink_metadata(root.join(d))?.file_type().is_symlink() {
+                return Err(Error::Invalid);
+            }
+            fs::set_permissions(root.join(d), fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self {
+            root,
+            max_upload,
+            guild_quota,
+            global_quota: u64::MAX,
+            slots: 8,
+        })
+    }
+    /// Conservative aggregate logical quota, including reserved upload sizes.
+    /// The configured budget must additionally reserve temporary spool capacity.
+    pub fn with_limits(mut self, global_quota: u64, slots: u32) -> Result<Self> {
+        if global_quota < self.guild_quota || slots == 0 || slots > 64 {
+            return Err(Error::Invalid);
+        }
+        self.global_quota = global_quota;
+        self.slots = slots;
+        Ok(self)
+    }
+    /// Cross-process bounded work on a single private storage root. Kernel
+    /// releases the slot on process death; no persisted lease can get stuck.
+    pub fn slot(&self) -> Result<File> {
+        for i in 0..self.slots {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(self.root.join(format!("slot-{i}")))?;
+            match FileExt::try_lock_exclusive(&f) {
+                Ok(()) => return Ok(f),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => return Err(Error::Storage),
+            }
+        }
+        Err(Error::Limit)
+    }
+    fn op_hash(p: &Principal, op: Uuid) -> String {
+        crate::sha256(format!("ccs-retired:{}:{}:{op}", p.guild_id, p.actor_id).as_bytes())
+    }
+    pub fn max_upload(&self) -> u64 {
+        self.max_upload
+    }
+    fn lock(&self) -> Result<File> {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("lock"))?;
+        f.lock_exclusive()?;
+        Ok(f)
+    }
+    fn state(&self) -> Result<State> {
+        match File::open(self.root.join("state.json")) {
+            Ok(f) => Ok(serde_json::from_reader(f)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+    fn save(&self, state: &State) -> Result<()> {
+        let mut t = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(t.as_file_mut(), state)?;
+        t.as_file().sync_all()?;
+        t.persist(self.root.join("state.json"))
+            .map_err(|_| Error::Storage)?;
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+    fn part(&self, id: Uuid) -> PathBuf {
+        self.root.join("chunks").join(id.to_string())
+    }
+    fn blob(&self, sha: &str) -> Result<PathBuf> {
+        if !valid_sha(sha) {
+            return Err(Error::Invalid);
+        }
+        Ok(self.root.join("blobs").join(sha))
+    }
+    fn reserve(&self, s: &State, guild: &str, additional: u64) -> Result<()> {
+        let mut n = additional;
+        for u in s
+            .uploads
+            .values()
+            .filter(|u| u.principal.guild_id == guild && u.completed.is_none())
+        {
+            n = n.checked_add(u.request.size_bytes).ok_or(Error::Limit)?;
+        }
+        for r in s.refs.values().filter(|r| r.guild == guild) {
+            n = n.checked_add(r.asset.size_bytes).ok_or(Error::Limit)?;
+        }
+        let mut total = additional;
+        for u in s.uploads.values().filter(|u| u.completed.is_none()) {
+            total = total
+                .checked_add(u.request.size_bytes)
+                .ok_or(Error::Limit)?;
+        }
+        for r in s.refs.values() {
+            total = total.checked_add(r.asset.size_bytes).ok_or(Error::Limit)?;
+        }
+        if n > self.guild_quota || total > self.global_quota {
+            Err(Error::Limit)
+        } else {
+            Ok(())
+        }
+    }
+    fn check_upload<'a>(u: &'a Upload, p: &'a Principal) -> Result<Check<'a>> {
+        if &u.principal != p {
+            return Err(Error::NotFound);
+        }
+        Ok(Check {
+            principal: p,
+            action: Action::Upload,
+            resource: u.request.project_id,
+            revision: Some(u.request.project_revision),
+            asset: None,
+            lease: None,
+        })
+    }
+    fn status(id: Uuid, u: &Upload) -> UploadStatus {
+        UploadStatus {
+            upload_id: id,
+            offset: u.offset,
+            chunk_bytes: CHUNK_BYTES,
+            completed: u.completed.clone(),
+        }
+    }
+    pub fn create(&self, p: &Principal, r: CreateUpload, gate: &dyn Gate) -> Result<UploadStatus> {
+        if r.kind == Kind::Original
+            || !safe_filename(&r.filename)
+            || r.operation_key.is_nil()
+            || r.size_bytes == 0
+            || r.size_bytes > self.max_upload
+            || (r.kind == Kind::Thumbnail && r.size_bytes > 2 * 1024 * 1024)
+            || r.sha256.as_deref().is_some_and(|s| !valid_sha(s))
+        {
+            return Err(Error::Invalid);
+        }
+        let check = Check {
+            principal: p,
+            action: Action::Upload,
+            resource: r.project_id,
+            revision: Some(r.project_revision),
+            asset: None,
+            lease: None,
+        };
+        authorize(gate, &check)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        if s.retired_operations
+            .contains(&Self::op_hash(p, r.operation_key))
+        {
+            return Err(Error::Forbidden);
+        }
+        if let Some((id, u)) = s
+            .uploads
+            .iter()
+            .find(|(_, u)| u.principal == *p && u.request.operation_key == r.operation_key)
+        {
+            return if u.request == r {
+                Ok(Self::status(*id, u))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        self.reserve(&s, &p.guild_id, r.size_bytes)?;
+        let id = Uuid::new_v4();
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.part(id))?;
+        f.sync_all()?;
+        File::open(self.root.join("chunks"))?.sync_all()?;
+        let u = Upload {
+            principal: p.clone(),
+            request: r,
+            offset: 0,
+            completed: None,
+            created: now(),
+        };
+        let status = Self::status(id, &u);
+        s.uploads.insert(id, u);
+        self.save(&s)?;
+        Ok(status)
+    }
+    pub fn verify_upload_binding(
+        &self,
+        p: &Principal,
+        project: Uuid,
+        revision: u64,
+        id: Uuid,
+        kind: Kind,
+        gate: &dyn Gate,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
+        if u.request.project_id != project
+            || u.request.project_revision != revision
+            || u.request.kind != kind
+        {
+            return Err(Error::Conflict);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)
+    }
+    pub fn upload_binding(
+        &self,
+        p: &Principal,
+        project: Uuid,
+        id: Uuid,
+        gate: &dyn Gate,
+    ) -> Result<(u64, Kind)> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
+        if u.request.project_id != project {
+            return Err(Error::NotFound);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        Ok((u.request.project_revision, u.request.kind))
+    }
+    pub fn offset(
+        &self,
+        p: &Principal,
+        project: Uuid,
+        id: Uuid,
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
+        if u.request.project_id != project {
+            return Err(Error::NotFound);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        Ok(Self::status(id, u))
+    }
+    pub fn append(
+        &self,
+        p: &Principal,
+        project: Uuid,
+        id: Uuid,
+        offset: u64,
+        bytes: &[u8],
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        if bytes.is_empty() || bytes.len() as u64 > CHUNK_BYTES {
+            return Err(Error::Limit);
+        }
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let u = s.uploads.get_mut(&id).ok_or(Error::NotFound)?;
+        if u.request.project_id != project {
+            return Err(Error::NotFound);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        if u.completed.is_some() || offset != u.offset {
+            return Err(Error::Conflict);
+        }
+        let next = offset.checked_add(bytes.len() as u64).ok_or(Error::Limit)?;
+        if next > u.request.size_bytes {
+            return Err(Error::Limit);
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.part(id))?;
+        if f.metadata()?.len() < u.offset {
+            return Err(Error::Storage);
+        }
+        // A crash after data fsync but before state commit leaves only unacknowledged tail.
+        f.set_len(u.offset)?;
+        f.seek(SeekFrom::Start(u.offset))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        u.offset = next;
+        u.created = now();
+        let status = Self::status(id, u);
+        self.save(&s)?;
+        Ok(status)
+    }
+    fn install(&self, path: &Path, asset: &Asset) -> Result<()> {
+        let target = self.blob(&asset.checksum)?;
+        if target.exists() {
+            let (sha, n) = digest(File::open(&target)?)?;
+            if sha != asset.checksum || n != asset.size_bytes {
+                return Err(Error::Storage);
+            }
+        } else {
+            let mut t = tempfile::NamedTempFile::new_in(self.root.join("blobs"))?;
+            let (mut input, mut out) = (File::open(path)?, t.as_file_mut());
+            io::copy(&mut input, &mut out)?;
+            t.as_file().sync_all()?;
+            let (sha, n) = digest(File::open(t.path())?)?;
+            if sha != asset.checksum || n != asset.size_bytes {
+                return Err(Error::Storage);
+            }
+            t.persist_noclobber(target).map_err(|_| Error::Storage)?;
+            File::open(self.root.join("blobs"))?.sync_all()?;
+        }
+        Ok(())
+    }
+    pub fn complete(
+        &self,
+        p: &Principal,
+        project: Uuid,
+        id: Uuid,
+        probe: &Sandbox,
+        gate: &dyn Gate,
+    ) -> Result<Asset> {
+        let _slot = self.slot()?;
+        let request = {
+            let _lock = self.lock()?;
+            let s = self.state()?;
+            let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
+            if u.request.project_id != project {
+                return Err(Error::NotFound);
+            }
+            authorize(gate, &Self::check_upload(u, p)?)?;
+            if let Some(a) = &u.completed {
+                return Ok(a.clone());
+            }
+            if u.offset != u.request.size_bytes {
+                return Err(Error::Conflict);
+            }
+            let f = OpenOptions::new().write(true).open(self.part(id))?;
+            if f.metadata()?.len() < u.offset {
+                return Err(Error::Storage);
+            }
+            f.set_len(u.offset)?;
+            u.request.clone()
+        };
+        // No long state lock across probing. Once the committed offset is full, append cannot change the bytes.
+        let part = self.part(id);
+        let (sha, size) = digest(File::open(&part)?)?;
+        if size != request.size_bytes || request.sha256.as_ref().is_some_and(|v| *v != sha) {
+            return Err(Error::Invalid);
+        }
+        let native = probe.verify(&part, request.kind)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let u = s.uploads.get_mut(&id).ok_or(Error::NotFound)?;
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        if let Some(a) = &u.completed {
+            return Ok(a.clone());
+        }
+        let asset = Asset {
+            asset_ref: Uuid::new_v4(),
+            checksum: sha,
+            size_bytes: size,
+            native,
+        };
+        self.install(&part, &asset)?;
+        u.completed = Some(asset.clone());
+        s.refs.insert(
+            asset.asset_ref,
+            Ref {
+                guild: p.guild_id.clone(),
+                resource: project,
+                kind: request.kind,
+                asset: asset.clone(),
+                due: None,
+                created: now(),
+            },
+        );
+        self.save(&s)?;
+        // Metadata and immutable blob are durable; an interrupted unlink is reclaimable.
+        let _ = fs::remove_file(part);
+        Ok(asset)
+    }
+    pub fn import_receipt(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        revision: Option<u64>,
+        gate: &dyn Gate,
+        lease: Option<&str>,
+    ) -> Result<Option<Asset>> {
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action: Action::Import,
+                resource: operation,
+                revision,
+                asset: None,
+                lease,
+            },
+        )?;
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        if s.retired_operations.contains(&Self::op_hash(p, operation)) {
+            return Err(Error::Forbidden);
+        }
+        match s
+            .imports
+            .values()
+            .find(|v| v.principal == *p && v.operation == operation)
+        {
+            Some(v) if v.identity == identity => Ok(Some(v.asset.clone())),
+            Some(_) => Err(Error::Conflict),
+            None => Ok(None),
+        }
+    }
+    /// Actor- and operation-bound C receipt, never a raw path.
+    pub fn submission_receipt(
+        &self,
+        p: &Principal,
+        operation: Option<Uuid>,
+        id: Uuid,
+        gate: &dyn Gate,
+    ) -> Result<Asset> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let i = s.imports.get(&id).ok_or(Error::NotFound)?;
+        if i.principal != *p || operation.is_some_and(|o| o != i.operation) {
+            return Err(Error::NotFound);
+        }
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action: Action::Import,
+                resource: i.operation,
+                revision: None,
+                asset: Some(id),
+                lease: None,
+            },
+        )?;
+        Ok(i.asset.clone())
+    }
+    /// A metadata row for an accepted C upload must refer to its exact receipt.
+    pub fn accepted_original(
+        &self,
+        p: &Principal,
+        clip: Uuid,
+        revision: u64,
+        id: Uuid,
+        lease: &str,
+        gate: &dyn Gate,
+    ) -> Result<Asset> {
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action: Action::Import,
+                resource: clip,
+                revision: Some(revision),
+                asset: Some(id),
+                lease: Some(lease),
+            },
+        )?;
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let r = s.refs.get(&id).ok_or(Error::NotFound)?;
+        if r.guild != p.guild_id || r.kind != Kind::Original || !s.imports.contains_key(&id) {
+            return Err(Error::NotFound);
+        }
+        Ok(r.asset.clone())
+    }
+    pub fn quarantine(&self) -> Result<tempfile::NamedTempFile> {
+        Ok(tempfile::NamedTempFile::new_in(self.root.join("chunks"))?)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        path: &Path,
+        probe: &Sandbox,
+        revision: Option<u64>,
+        gate: &dyn Gate,
+        lease: Option<&str>,
+    ) -> Result<Asset> {
+        let check = Check {
+            principal: p,
+            action: Action::Import,
+            resource: operation,
+            revision,
+            asset: None,
+            lease,
+        };
+        authorize(gate, &check)?;
+        if !valid_sha(identity)
+            || !path.canonicalize()?.starts_with(self.root.join("chunks"))
+            || fs::symlink_metadata(path)?.file_type().is_symlink()
+        {
+            return Err(Error::Invalid);
+        }
+        let (sha, size) = digest(File::open(path)?)?;
+        if size == 0 || size > self.max_upload {
+            return Err(Error::Limit);
+        }
+        let native = probe.verify(path, Kind::Original)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        authorize(gate, &check)?;
+        if s.retired_operations.contains(&Self::op_hash(p, operation)) {
+            return Err(Error::Forbidden);
+        }
+        if let Some(v) = s
+            .imports
+            .values()
+            .find(|v| v.principal == *p && v.operation == operation)
+        {
+            return if v.identity == identity && v.asset.checksum == sha {
+                Ok(v.asset.clone())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        self.reserve(&s, &p.guild_id, size)?;
+        let a = Asset {
+            asset_ref: Uuid::new_v4(),
+            checksum: sha,
+            size_bytes: size,
+            native,
+        };
+        self.install(path, &a)?;
+        s.refs.insert(
+            a.asset_ref,
+            Ref {
+                guild: p.guild_id.clone(),
+                resource: operation,
+                kind: Kind::Original,
+                asset: a.clone(),
+                due: None,
+                created: now(),
+            },
+        );
+        s.imports.insert(
+            a.asset_ref,
+            Import {
+                principal: p.clone(),
+                operation,
+                identity: identity.into(),
+                asset: a.clone(),
+            },
+        );
+        self.save(&s)?;
+        Ok(a)
+    }
+    /// Internal only. The gate must authorize the actual resource-to-asset relation.
+    /// No caller gets a raw filesystem path.
+    pub fn open(&self, gate: Arc<dyn Gate>, access: Access, expires: u64) -> Result<GuardedReader> {
+        if expires <= now() || expires > now() + 300 {
+            return Err(Error::Forbidden);
+        }
+        authorize(gate.as_ref(), &access.check())?;
+        let slot = if access.action == Action::Export {
+            None
+        } else {
+            Some(self.slot()?)
+        };
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        authorize(gate.as_ref(), &access.check())?;
+        let r = s.refs.get(&access.asset).ok_or(Error::NotFound)?;
+        if r.guild != access.principal.guild_id {
+            return Err(Error::NotFound);
+        }
+        let metadata = r.asset.clone();
+        let file = File::open(self.blob(&metadata.checksum)?)?;
+        if file.metadata()?.len() != metadata.size_bytes {
+            return Err(Error::Storage);
+        }
+        let id = Uuid::new_v4();
+        s.leases.insert(
+            id,
+            Lease {
+                asset: access.asset,
+                expires,
+            },
+        );
+        self.save(&s)?;
+        Ok(GuardedReader {
+            store: self.clone(),
+            _slot: slot,
+            gate,
+            access,
+            expires,
+            id,
+            file,
+            metadata,
+        })
+    }
+    /// Only trusted confirmed-public ledger may set the timestamp; routine opt-out is not public deletion.
+    pub fn schedule_public_retention(
+        &self,
+        p: &Principal,
+        asset: Uuid,
+        confirmed_public_at: u64,
+        gate: &dyn Gate,
+    ) -> Result<u64> {
+        if confirmed_public_at == 0 || confirmed_public_at > now() {
+            return Err(Error::Invalid);
+        }
+        let due = confirmed_public_at
+            .checked_add(RETENTION_SECONDS)
+            .ok_or(Error::Invalid)?;
+        self.schedule(p, asset, due, gate)
+    }
+    /// Trusted policy supplies review/revocation deadline; gate checks open project references.
+    pub fn schedule(&self, p: &Principal, asset: Uuid, due: u64, gate: &dyn Gate) -> Result<u64> {
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action: Action::Retention,
+                resource: asset,
+                revision: None,
+                asset: Some(asset),
+                lease: None,
+            },
+        )?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let r = s.refs.get_mut(&asset).ok_or(Error::NotFound)?;
+        if r.guild != p.guild_id {
+            return Err(Error::NotFound);
+        }
+        // Repeated publication of the same source extends, never shortens, retention.
+        r.due = Some(r.due.map_or(due, |old| old.max(due)));
+        let actual = r.due.ok_or(Error::Storage)?;
+        self.save(&s)?;
+        Ok(actual)
+    }
+    pub fn collect(&self, p: &Principal, asset: Uuid, at: u64, gate: &dyn Gate) -> Result<bool> {
+        if at > now() {
+            return Err(Error::Invalid);
+        }
+        let check = Check {
+            principal: p,
+            action: Action::Retention,
+            resource: asset,
+            revision: None,
+            asset: Some(asset),
+            lease: None,
+        };
+        authorize(gate, &check)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let Some(r) = s.refs.get(&asset) else {
+            return Ok(false);
+        };
+        if r.guild != p.guild_id {
+            return Err(Error::NotFound);
+        }
+        if r.due.is_none_or(|due| due > at)
+            || s.leases
+                .values()
+                .any(|l| l.asset == asset && l.expires > at)
+        {
+            return Ok(false);
+        }
+        authorize(gate, &check)?;
+        let sha = r.asset.checksum.clone();
+        s.refs.remove(&asset);
+        if let Some(i) = s.imports.remove(&asset) {
+            s.retired_operations
+                .insert(Self::op_hash(&i.principal, i.operation));
+        }
+        let keys: Vec<_> = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
+            .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
+            .collect();
+        for (id, key) in keys {
+            s.uploads.remove(&id);
+            s.retired_operations.insert(key);
+        }
+        s.leases.retain(|_, l| l.asset != asset && l.expires > at);
+        let last = !s.refs.values().any(|r| r.asset.checksum == sha);
+        self.save(&s)?;
+        if last {
+            match fs::remove_file(self.blob(&sha)?) {
+                Ok(()) => File::open(self.root.join("blobs"))?.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(Error::Storage),
+            }
+        }
+        Ok(true)
+    }
+    pub fn purge_erased_uploads(
+        &self,
+        guild: &str,
+        mut erased: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<usize> {
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let mut ids = Vec::new();
+        for (id, u) in &s.uploads {
+            if u.principal.guild_id == guild
+                && u.completed.is_none()
+                && erased(&u.principal.actor_id)?
+            {
+                ids.push((*id, Self::op_hash(&u.principal, u.request.operation_key)));
+            }
+        }
+        for (id, key) in &ids {
+            s.uploads.remove(id);
+            s.retired_operations.insert(key.clone());
+        }
+        self.save(&s)?;
+        for (id, _) in &ids {
+            match fs::remove_file(self.part(*id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(Error::Storage),
+            }
+        }
+        Ok(ids.len())
+    }
+    /// Local inventory for a scoped trusted lifecycle worker; never browser data.
+    pub fn inventory(&self, guild: &str) -> Result<Vec<LocalRef>> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        Ok(s.refs
+            .values()
+            .filter(|r| r.guild == guild)
+            .map(|r| {
+                let imported = s.imports.get(&r.asset.asset_ref);
+                let uploaded = s.uploads.values().find(|u| {
+                    u.completed
+                        .as_ref()
+                        .is_some_and(|a| a.asset_ref == r.asset.asset_ref)
+                });
+                LocalRef {
+                    asset: r.asset.asset_ref,
+                    resource: r.resource,
+                    kind: r.kind,
+                    created: r.created,
+                    actor: imported
+                        .map(|i| i.principal.actor_id.clone())
+                        .or_else(|| uploaded.map(|u| u.principal.actor_id.clone())),
+                }
+            })
+            .collect())
+    }
+    /// Remove abandoned unverified chunks and reconcile crash tails/orphan
+    /// blobs. Acquire all worker slots first: no concurrent E spool/probe.
+    pub fn reconcile(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
+        if at > now() || upload_ttl == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut slots = Vec::new();
+        for _ in 0..self.slots {
+            slots.push(self.slot()?);
+        }
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let mut result = Recovery::default();
+        let expired: Vec<_> = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.completed.is_none() && u.created.saturating_add(upload_ttl) <= at)
+            .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
+            .collect();
+        for (id, key) in expired {
+            s.uploads.remove(&id);
+            s.retired_operations.insert(key);
+            result.expired_uploads += 1;
+        }
+        s.leases.retain(|_, l| l.expires > at);
+        self.save(&s)?;
+        for entry in fs::read_dir(self.root.join("chunks"))? {
+            let e = entry?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !e.file_type()?.is_file() {
+                return Err(Error::Storage);
+            }
+            let u = Uuid::parse_str(&name)
+                .ok()
+                .and_then(|id| s.uploads.get(&id));
+            match u {
+                Some(u) if u.completed.is_none() => {
+                    let f = OpenOptions::new().write(true).open(e.path())?;
+                    let len = f.metadata()?.len();
+                    if len < u.offset {
+                        return Err(Error::Storage);
+                    }
+                    if len > u.offset {
+                        f.set_len(u.offset)?;
+                        f.sync_all()?;
+                        result.truncated_tails += 1;
+                    }
+                }
+                _ => {
+                    fs::remove_file(e.path())?;
+                    result.orphan_chunks += 1;
+                }
+            }
+        }
+        for entry in fs::read_dir(self.root.join("blobs"))? {
+            let e = entry?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !e.file_type()?.is_file() {
+                return Err(Error::Storage);
+            }
+            if !s.refs.values().any(|r| r.asset.checksum == name) {
+                fs::remove_file(e.path())?;
+                result.orphan_blobs += 1;
+            }
+        }
+        for r in s.refs.values() {
+            if fs::metadata(self.blob(&r.asset.checksum)?)?.len() != r.asset.size_bytes {
+                return Err(Error::Storage);
+            }
+        }
+        File::open(self.root.join("chunks"))?.sync_all()?;
+        File::open(self.root.join("blobs"))?.sync_all()?;
+        Ok(result)
+    }
+    pub fn refcount(&self, checksum: &str) -> Result<usize> {
+        let _lock = self.lock()?;
+        Ok(self
+            .state()?
+            .refs
+            .values()
+            .filter(|r| r.asset.checksum == checksum)
+            .count())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalRef {
+    pub asset: Uuid,
+    pub resource: Uuid,
+    pub kind: Kind,
+    pub created: u64,
+    pub actor: Option<String>,
+}
+#[derive(Default, Debug)]
+pub struct Recovery {
+    pub expired_uploads: usize,
+    pub truncated_tails: usize,
+    pub orphan_chunks: usize,
+    pub orphan_blobs: usize,
+}
+#[derive(Clone)]
+pub struct Access {
+    pub principal: Principal,
+    pub action: Action,
+    pub resource: Uuid,
+    pub revision: Option<u64>,
+    pub asset: Uuid,
+    pub lease: Option<String>,
+}
+impl Access {
+    fn check(&self) -> Check<'_> {
+        Check {
+            principal: &self.principal,
+            action: self.action,
+            resource: self.resource,
+            revision: self.revision,
+            asset: Some(self.asset),
+            lease: self.lease.as_deref(),
+        }
+    }
+}
+pub struct GuardedReader {
+    _slot: Option<File>,
+    store: Store,
+    gate: Arc<dyn Gate>,
+    access: Access,
+    expires: u64,
+    id: Uuid,
+    file: File,
+    pub metadata: Asset,
+}
+impl Read for GuardedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if now() >= self.expires || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "media access expired",
+            ));
+        }
+        // Restrict the amount read between gate checks.
+        let n = buf.len().min(65536);
+        self.file.read(&mut buf[..n])
+    }
+}
+impl Seek for GuardedReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if now() >= self.expires || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "media access expired",
+            ));
+        }
+        self.file.seek(pos)
+    }
+}
+impl Drop for GuardedReader {
+    fn drop(&mut self) {
+        let _ = (|| -> Result<()> {
+            let _lock = self.store.lock()?;
+            let mut s = self.store.state()?;
+            s.leases.remove(&self.id);
+            self.store.save(&s)
+        })();
+    }
+}

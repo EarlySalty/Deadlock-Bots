@@ -345,6 +345,20 @@ impl DashboardApp {
 
 // ── Router ──────────────────────────────────────────────────────────────────
 
+/// Explicit Community Clip Studio mount for a dedicated Community Admin host.
+/// Never merge this router into the Master/operator dashboard below.
+/// The dedicated host must inject CommunityClipSession after its fresh
+/// session, member/role lookup and CSRF/origin verification on every request.
+pub use dl_community_clips::dashboard::VerifiedSession as CommunityClipSession;
+
+pub fn community_clip_router(
+    pool: sqlx::PgPool,
+    explicitly_enabled: bool,
+    media_ready: bool,
+) -> Router {
+    dl_community_clips::dashboard::router(pool, explicitly_enabled, media_ready)
+}
+
 pub fn router(app: DashboardApp) -> Router {
     Router::new()
         .route(

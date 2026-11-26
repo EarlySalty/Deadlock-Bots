@@ -25,6 +25,8 @@ pub struct BridgeInteraction {
     pub command: String,
     /// Slash-Command-Optionen bzw. Modal-/Select-Werte.
     pub options: HashMap<String, Value>,
+    /// C-only authenticated native modal data (redacted in Debug).
+    pub native_modal_data: Option<NativeModalData>,
     pub values: Vec<String>,
     /// Rohtext einer Gateway-Nachricht, wenn ein Message-Subscriber den
     /// Handler wiederverwendet. Leer bei echten Discord-Interactions.
@@ -56,6 +58,15 @@ pub struct BridgeInteraction {
     pub channel_id: u64,
     /// Nachricht, an der die Komponente hing (None bei Slash-Commands).
     pub message_id: Option<u64>,
+}
+
+/// Native modal data is deliberately not printed in Debug.
+#[derive(Clone)]
+pub struct NativeModalData(pub Value);
+impl fmt::Debug for NativeModalData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted native modal>")
+    }
 }
 
 /// Modal-Definition (z. B. Steam-Freundescode).
@@ -99,6 +110,8 @@ pub struct BridgeReply {
     pub fallback: Option<Box<BridgeReply>>,
     /// Statt einer Nachricht ein Modal öffnen (nur als Erst-Antwort möglich).
     pub modal: Option<ModalSpec>,
+    /// Full Type 9 callback, reserved for C's namespaced native modal.
+    pub native_modal: Option<Value>,
     /// Antwort in den Kanal posten statt als Interaction-Reply
     /// (publish_steam_panel-Muster: Panel öffentlich, Bestätigung ephemeral).
     pub channel_message: Option<ChannelMessage>,

@@ -8,6 +8,7 @@
 
 mod aiglue;
 mod build_publisher;
+mod community_clips_runtime;
 mod discord_pages;
 mod journeyglue;
 mod master;
@@ -661,6 +662,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
     let mut router = dl_discord::InteractionRouter::new();
+    // Storage is shared across D/E/F. No implicit default location or quota.
+    let ccs = community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
+    if let Some(runtime) = ccs.as_ref() {
+        runtime.register_discord(&mut router);
+    }
     dl_discord::dm_gate::register(&mut router, central_pool.clone());
     // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
     // ueber das Compliance-Gate statt am Gate vorbei.
@@ -1463,8 +1469,59 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         ))
         .merge(turnierglue::publisher_router(
             turnier_proposals,
-            broker_token,
+            broker_token.clone(),
         ));
+    // Separate loopback service credentials, each scoped to one configured guild.
+    // Missing, invalid or reused credentials never activate an endpoint.
+    if let Some(guild) = operating_value("COMMUNITY_CLIPS_GUILD_ID")
+        .and_then(|id| dl_community_clips::contract::Snowflake::try_from(id).ok())
+    {
+        let tokens = [
+            env("COMMUNITY_CLIPS_SOURCE_SERVICE_TOKEN"),
+            env("COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN"),
+            env("COMMUNITY_CLIPS_PUBLISH_SERVICE_TOKEN"),
+        ];
+        for (index, token) in tokens.iter().enumerate() {
+            let Some(token) = token else { continue };
+            if token == &broker_token
+                || tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != index && other.as_ref() == Some(token))
+            {
+                tracing::warn!("Community Clip Studio: service credential reuse refused");
+                continue;
+            }
+            match dl_community_clips::service::Service::new(
+                dl_community_clips::central::Central::new(central_pool.clone()),
+                guild.clone(),
+                token,
+            ) {
+                Ok(service) => {
+                    broker_app = broker_app.merge(match index {
+                        0 => if ccs.as_ref().is_some_and(|r| r.active() && r.guild == guild.as_str()) {
+                            service.router()
+                        } else {
+                            service.rights_only_router()
+                        },
+                        1 => if ccs.as_ref().is_some_and(|r| r.active() && r.guild == guild.as_str()) {
+                            service.media_router()
+                        } else { axum::Router::new() },
+                        _ => match ccs.as_ref() {
+                            Some(runtime) if runtime.active() && runtime.guild == guild.as_str() =>
+                                service.publisher_router_with_assets(runtime.publisher_assets()),
+                            _ => service.publisher_privacy_router(),
+                        },
+                    })
+                }
+                Err(_) => tracing::warn!("Community Clip Studio: invalid service configuration"),
+            }
+        }
+    }
+    if let Some(runtime) = ccs.as_ref() {
+        runtime.start_background();
+        runtime.start_admin().await;
+    }
     if scrim_lagebild_enabled {
         broker_app = broker_app.merge(scrim_adapter::lagebild_router(
             scrim_adapter::LagebildApiState {

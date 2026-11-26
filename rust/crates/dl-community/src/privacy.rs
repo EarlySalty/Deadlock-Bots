@@ -3942,6 +3942,30 @@ pub async fn delete_user_data(
         counts.insert("user_privacy_updated".to_string(), 1);
     }
 
+    // Community Clip Studio: while Twitch identity and account erasure
+    // locks are still held, revoke and suppress re-import before unlinking.
+    // Optional schema keeps existing pre-Studio databases compatible.
+    let clips_erasure: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('community_clips.erase_identity(text)') IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if clips_erasure {
+        let mut subjects = vec![format!("discord:{user_id}")];
+        if relations.contains("core.discord_platform_connections") {
+            let linked: Vec<String> = sqlx::query_scalar(
+                "SELECT platform_user_id FROM core.discord_platform_connections
+                 WHERE discord_id=$1 AND platform='twitch' AND verified",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            subjects.extend(linked.into_iter().map(|id| format!("twitch:{id}")));
+        }
+        let revoked = crate::community_clips_privacy::erase(&mut tx, &subjects).await?;
+        counts.insert("community_clips.grants_revoked".to_string(), revoked);
+    }
+
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
 
     for (key, value) in
@@ -4179,7 +4203,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let user_key = user_id.to_string();
     let steam_ids = steam_ids_for_user(pool, user_id).await?;
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
-    let mut tbl = serde_json::Map::new();
+    let mut tbl = crate::community_clips_privacy::export(pool, user_id).await?;
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
 
     if relations.contains("community.scout_privacy_epochs") {
@@ -4537,6 +4561,8 @@ mod privacy_contract_tests {
                 .iter()
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
         );
+        // Real domain-specific export and erasure, not an exemption.
+        out.extend(crate::community_clips_privacy::handled_columns().map(|(r,c)|(r.to_owned(),c.to_owned())));
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
         out
