@@ -119,8 +119,21 @@ async fn publication_incidents(State(r):State<Runtime>,Extension(s):Extension<Ve
         .bind(&r.guild).fetch_one(&r.pool).await;
     match result{Ok(data)=>Json(json!({"data":data})).into_response(),Err(_)=>conflict()}
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationAction{generation:i64,action:String}
+async fn publication_action(State(r):State<Runtime>,Extension(s):Extension<VerifiedSession>,Path(id):Path<Uuid>,Json(v):Json<PublicationAction>)->Response{
+    if s.actor.guild_id.as_str()!=r.guild{return denied()}
+    let Some(actor)=s.actor.discord_user_id.as_ref() else{return denied()};
+    let Ok(member)=r.members.fresh(&r.guild,actor.as_str()).await else{return denied()};
+    match a::publishing::Publisher::new(r.pool.clone()).operator_action(&s.actor.guild_id,actor.as_str(),&member.roles,id,v.generation,&v.action).await{
+        Ok(data)=>Json(json!({"data":data})).into_response(),
+        Err(e)=>(StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),Json(e.body(Uuid::new_v4().to_string()))).into_response()
+    }
+}
 pub fn publication_operator_router(r:Runtime)->Router{
     Router::new().route("/community-clips/owner/publication-incidents",get(publication_incidents))
+        .route("/community-clips/owner/publication-incidents/{id}/action",post(publication_action))
         .with_state(r).layer(axum::middleware::from_fn(a::dashboard::verified_guard))
 }
 pub fn router(r:Runtime)->Router{Router::new()

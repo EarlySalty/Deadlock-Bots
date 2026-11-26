@@ -302,6 +302,104 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(allowed && phase.is_some())
     }
+    /// Fresh host membership is checked before this call; recheck the actual
+    /// role, tenant, generation and erasure fence inside the transaction.
+    pub async fn operator_action(&self,guild:&Snowflake,actor:&str,roles:&[String],id:Uuid,generation:i64,action:&str)->Result<Value,Error>{
+        let (mut tx,enabled)=self.lock_any(guild).await?;
+        let g=guild.as_str();
+        let authorized:bool=sqlx::query_scalar("SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1")
+            .bind(g).bind(actor).bind(roles).fetch_one(&mut *tx).await.map_err(db)?;
+        if !authorized{return Err(Error::Forbidden)}
+        let row=sqlx::query("SELECT p.state,p.video_id,p.project_id,p.lease_generation,EXISTS(SELECT 1 FROM community_clips.publication_lease_history h WHERE h.guild_id=p.guild_id AND h.publication_id=p.publication_id AND h.effect_started) AS possible_effect,EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id) AS quarantined FROM community_clips.publications p WHERE p.guild_id=$1 AND p.publication_id=$2")
+            .bind(g).bind(id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+        let current:i64=row.try_get("lease_generation").map_err(db)?;
+        if current!=generation{return Err(Error::Rights)}
+        let state:String=row.try_get("state").map_err(db)?;
+        let video:Option<String>=row.try_get("video_id").map_err(db)?;
+        let possible:bool=row.try_get("possible_effect").map_err(db)?;
+        let quarantined:bool=row.try_get("quarantined").map_err(db)?;
+        let project:Uuid=row.try_get("project_id").map_err(db)?;
+        let mut result=json!({"action":action,"generation":generation});
+        match action {
+            "inspect" if matches!(state.as_str(),"uncertain"|"failed"|"cancelled"|"private"|"public") || quarantined => {
+                let v=video.as_ref().ok_or(Error::Rights)?;
+                let review:Uuid=sqlx::query_scalar("INSERT INTO community_clips.publication_reviews(guild_id,publication_id,review_id,generation,video_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(guild_id,publication_id,generation) WHERE observed_at IS NULL DO UPDATE SET generation=EXCLUDED.generation RETURNING review_id")
+                    .bind(g).bind(id).bind(Uuid::new_v4()).bind(generation).bind(v).fetch_one(&mut *tx).await.map_err(db)?;
+                result["review_id"]=json!(review);
+            }
+            "escalate"|"erase"|"compensate" => {
+                if action=="compensate" && video.is_none(){return Err(Error::Rights)}
+                // A policy request is never an authorization to erase or delete.
+                sqlx::query("INSERT INTO community_clips.publication_policy_requests(guild_id,publication_id,generation,action) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                    .bind(g).bind(id).bind(generation).bind(action).execute(&mut *tx).await.map_err(db)?;
+                result["policy_pending"]=json!(true);
+            }
+            "resolve" if matches!(state.as_str(),"uncertain"|"failed"|"cancelled"|"private"|"public") || quarantined => {
+                let observed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publication_reviews WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND video_id=$4 AND observed_at>=clock_timestamp()-interval '5 minutes' AND visibility IS NOT NULL AND processing<>'unknown')").bind(g).bind(id).bind(generation).bind(&video).fetch_one(&mut *tx).await.map_err(db)?;
+                let identity_conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.rights_incidents WHERE guild_id=$1 AND publication_id=$2 AND reason_code='remote_identity_conflict' AND resolved_at IS NULL)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+                if !observed||identity_conflict{return Err(Error::Rights)}
+                // Resolve means acknowledged external facts, not publication
+                // success, release of quarantine, or completion of takedown.
+                sqlx::query("UPDATE community_clips.rights_incidents SET resolved_at=clock_timestamp() WHERE guild_id=$1 AND publication_id=$2 AND resolved_at IS NULL").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+                result["fence_retained"]=json!(true);
+            }
+            "cancel" if matches!(state.as_str(),"queued"|"uploading"|"failed"|"cancelled") && !possible && video.is_none() && !quarantined => {
+                let allowed:bool=enabled && sqlx::query_scalar::<_,bool>("SELECT community_clips.publication_use_gate($1,$2)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+                sqlx::query("UPDATE community_clips.publications SET state='cancelled',lease_generation=lease_generation+1 WHERE guild_id=$1 AND publication_id=$2 AND state<>'cancelled'").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+                sqlx::query("UPDATE community_clips.publication_intents SET lease_until=NULL,lease_token_hash=NULL,phase=NULL WHERE guild_id=$1 AND publication_id=$2").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+                if allowed {
+                    sqlx::query("UPDATE community_clips.projects SET state='editing',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 AND state IN ('publishing','blocked')").bind(g).bind(project).execute(&mut *tx).await.map_err(db)?;
+                }
+            }
+            "retry" if enabled && matches!(state.as_str(),"queued"|"uploading") && !possible && video.is_none() && !quarantined => {
+                let allowed:bool=sqlx::query_scalar("SELECT community_clips.publication_use_gate($1,$2)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+                if !allowed{return Err(Error::Rights)}
+                sqlx::query("UPDATE community_clips.publications SET state='queued',lease_generation=lease_generation+1 WHERE guild_id=$1 AND publication_id=$2").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+                sqlx::query("UPDATE community_clips.publication_intents SET lease_until=NULL,lease_token_hash=NULL,phase=NULL,retry_not_before=clock_timestamp() WHERE guild_id=$1 AND publication_id=$2").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+            }
+            "edit" if enabled && matches!(state.as_str(),"failed"|"cancelled") && !possible && video.is_none() && !quarantined => {
+                // New editor revision and fresh upload are required. Do not
+                // reactivate this immutable publication intent.
+                let revision:Option<i64>=sqlx::query_scalar("UPDATE community_clips.projects pr SET state='editing',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 AND state IN ('blocked','editing','publishing') AND NOT EXISTS(SELECT 1 FROM community_clips.publications p WHERE p.guild_id=pr.guild_id AND p.project_id=pr.project_id AND p.publication_id<>$3 AND p.state NOT IN ('failed','cancelled')) RETURNING revision")
+                    .bind(g).bind(project).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+                let revision=revision.ok_or(Error::Rights)?;
+                let allowed:bool=sqlx::query_scalar("SELECT community_clips.project_use_gate($1,$2,$3)").bind(g).bind(project).bind(revision).fetch_one(&mut *tx).await.map_err(db)?;
+                if !allowed{return Err(Error::Rights)}
+                editor::emit(&mut tx,g,&id.to_string(),"project.changed",json!({"project_id":project,"revision":revision})).await?;
+            }
+            _=>return Err(Error::Rights),
+        }
+        editor::audit(&mut tx,g,&format!("discord:{actor}"),id,&format!("publication.{action}")).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(result)
+    }
+    /// Read-only reconciliation tasks; no mutation lease, token or asset URI.
+    pub async fn review_jobs(&self,guild:&Snowflake)->Result<Value,Error>{
+        let (mut tx,_)=self.lock_any(guild).await?;
+        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('review_id',r.review_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref) FROM community_clips.publication_reviews r JOIN community_clips.publications p USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.generation=p.lease_generation AND r.video_id=p.video_id AND r.observed_at IS NULL ORDER BY r.requested_at LIMIT 1")
+            .bind(guild.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!(jobs))
+    }
+    pub async fn review_result(&self,guild:&Snowflake,review:Uuid,id:Uuid,generation:i64,video:&str,visibility:Option<&str>,processing:&str)->Result<Value,Error>{
+        if !video_id_ok(video)||!matches!(processing,"processing"|"succeeded"|"failed"|"unknown")||visibility.is_some_and(|v|!matches!(v,"private"|"unlisted"|"public"))||(visibility.is_none()&&processing!="unknown"){return Err(Error::Invalid)}
+        let (mut tx,_)=self.lock_any(guild).await?;
+        let g=guild.as_str();
+        let row=sqlx::query("SELECT r.observed_at,r.visibility,r.processing FROM community_clips.publication_reviews r JOIN community_clips.publications p USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.review_id=$2 AND r.publication_id=$3 AND r.generation=$4 AND r.video_id=$5 AND r.generation=p.lease_generation AND r.video_id=p.video_id")
+            .bind(g).bind(review).bind(id).bind(generation).bind(video).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+        let observed:Option<DateTime<Utc>>=row.try_get("observed_at").map_err(db)?;
+        if observed.is_some(){
+            let v:Option<String>=row.try_get("visibility").map_err(db)?;
+            let p:Option<String>=row.try_get("processing").map_err(db)?;
+            if v.as_deref()!=visibility||p.as_deref()!=Some(processing){return Err(Error::Rights)}
+            return Ok(json!({"accepted":true,"duplicate":true}))
+        }
+        sqlx::query("UPDATE community_clips.publication_reviews SET observed_at=clock_timestamp(),visibility=$3,processing=$4 WHERE guild_id=$1 AND review_id=$2")
+            .bind(g).bind(review).bind(visibility).bind(processing).execute(&mut *tx).await.map_err(db)?;
+        editor::audit(&mut tx,g,"system:publisher",id,"publication.inspected").await?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!({"accepted":true,"duplicate":false}))
+    }
     pub async fn result(&self, event: Event) -> Result<Value, Error> {
         self.result_inner(event,false).await
     }
@@ -358,7 +456,7 @@ impl Publisher {
         let current_state: String = current.try_get("state").map_err(db)?;
         let video = payload.video_id.clone().or(prior.clone());
         let conflict = prior.is_some() && video != prior || if let Some(v) = &payload.video_id {
-            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.publications p JOIN community_clips.publications own ON own.guild_id=$1 AND own.publication_id=$2 AND (p.platform,p.target_channel_ref)=(own.platform,own.target_channel_ref) WHERE p.video_id=$3 AND (p.guild_id,p.publication_id)<>(own.guild_id,own.publication_id))")
+            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.publications p JOIN community_clips.publications own ON own.guild_id=$1 AND own.publication_id=$2 AND p.platform=own.platform WHERE p.video_id=$3 AND (p.guild_id,p.publication_id)<>(own.guild_id,own.publication_id))")
                 .bind(g).bind(id).bind(v).fetch_one(&mut *tx).await.map_err(db)?
         } else { false };
         let allowed: bool = !force_evidence && enabled && sqlx::query_scalar::<_,bool>("SELECT community_clips.publication_use_gate($1,$2)")
@@ -414,6 +512,7 @@ impl Publisher {
         let r = r.ok_or(Error::Rights)?;
         let phase: Option<String> = r.try_get("phase").map_err(db)?;
         let requested: String = r.try_get("requested_visibility").map_err(db)?;
+        if matches!(phase.as_deref(),Some("upload"|"publish")) && matches!(payload.processing_status.as_str(),"processing"|"succeeded"|"quota_wait") && !effect_started{return Err(Error::Rights)}
         let state = match (
             payload.processing_status.as_str(),
             payload.visibility.as_str(),

@@ -489,8 +489,37 @@ async fn central_ingestion_project_publication_and_erasure() {
     let mut wrong = late.clone();
     wrong.payload["lease_token"] = json!(Uuid::new_v4());
     assert!(publisher.result(wrong).await.is_err());
-    assert_eq!(publisher.result(late.clone()).await.unwrap()["evidence_only"], true);
-    assert_eq!(publisher.result(late).await.unwrap()["duplicate"], true);
+    // Exercise the real authenticated HTTP handler, not only the ledger method.
+    use axum::{body::{Body,to_bytes},extract::ConnectInfo,http::{Request,StatusCode}};
+    use tower::ServiceExt;
+    let token_fixture="synthetic-publisher-token-0123456789";
+    let off=dl_community_clips::service::Service::new(central.clone(),g.clone(),token_fixture).unwrap().publisher_privacy_router();
+    let request=|token:&str,e:&Event|Request::builder().method("POST")
+        .uri("/internal/master/v1/community-clips/publish-results")
+        .header("Content-Type","application/json").header("X-Internal-Token",token)
+        .extension(ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()))
+        .body(Body::from(serde_json::to_vec(e).unwrap())).unwrap();
+    assert_eq!(off.clone().oneshot(request("wrong",&late)).await.unwrap().status(),StatusCode::FORBIDDEN);
+    for duplicate in [false,true] {
+        let response=off.clone().oneshot(request(token_fixture,&late)).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let data:Value=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+        assert_eq!(data["data"]["evidence_only"],true);
+        assert_eq!(data["data"]["duplicate"],duplicate);
+    }
+    let fenced_generation:i64=sqlx::query_scalar("SELECT lease_generation FROM community_clips.publications WHERE guild_id=$1 AND publication_id=$2").bind(g.as_str()).bind(publication).fetch_one(pool).await.unwrap();
+    assert!(publisher.operator_action(&g,"999",&[],publication,fenced_generation,"inspect").await.is_err());
+    assert!(publisher.operator_action(&g,"42",&[],publication,fenced_generation-1,"inspect").await.is_err());
+    let review=publisher.operator_action(&g,"42",&[],publication,fenced_generation,"inspect").await.unwrap();
+    let review_id:Uuid=serde_json::from_value(review["review_id"].clone()).unwrap();
+    assert!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.is_err());
+    assert_eq!(publisher.review_jobs(&g).await.unwrap()[0]["review_id"],json!(review_id));
+    assert!(publisher.review_result(&actor("456").guild_id,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.is_err());
+    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.unwrap()["duplicate"],false);
+    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.unwrap()["duplicate"],true);
+    assert!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("private"),"succeeded").await.is_err());
+    assert_eq!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.unwrap()["fence_retained"],true);
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
     let observed: Option<String> = sqlx::query_scalar(
         "SELECT observed_visibility FROM community_clips.publication_evidence WHERE publication_id=$1 AND evidence_only",
     ).bind(publication).fetch_one(pool).await.unwrap();
