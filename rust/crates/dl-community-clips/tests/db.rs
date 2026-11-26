@@ -114,11 +114,12 @@ async fn consent_revoke_gate_and_tenant_fk() {
     .unwrap();
     assert_eq!(count, 2);
     let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123'")
+        sqlx::query_scalar("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('grant.changed','clip.blocked')")
             .fetch_one(pool)
             .await
             .unwrap();
     assert_eq!(count, 3);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type='publication.uncertain'").fetch_one(pool).await.unwrap(),1);
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM core.privacy_field_registry WHERE schema_name='community_clips'",
     )
@@ -557,10 +558,10 @@ async fn central_ingestion_project_publication_and_erasure() {
     let review_id:Uuid=serde_json::from_value(review["review_id"].clone()).unwrap();
     assert!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.is_err());
     assert_eq!(publisher.review_jobs(&g).await.unwrap()[0]["review_id"],json!(review_id));
-    assert!(publisher.review_result(&actor("456").guild_id,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.is_err());
-    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.unwrap()["duplicate"],false);
-    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("public"),"succeeded").await.unwrap()["duplicate"],true);
-    assert!(publisher.review_result(&g,review_id,publication,fenced_generation,"FixtureABCD",Some("private"),"succeeded").await.is_err());
+    assert!(publisher.review_result(&actor("456").guild_id,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.is_err());
+    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.unwrap()["duplicate"],false);
+    assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.unwrap()["duplicate"],true);
+    assert!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("private"),"succeeded").await.is_err());
     assert_eq!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.unwrap()["fence_retained"],true);
     assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
     let observed: Option<String> = sqlx::query_scalar(
@@ -633,6 +634,15 @@ async fn expired_effect_lease_blocks_project_and_deduplicates_incidents(){
     assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM community_clips.projects WHERE guild_id='123' AND project_id=$1").bind(project).fetch_one(pool).await.unwrap(),"blocked");
     for _ in 0..2{sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES('123',$1,$2,'lease_expired_uncertain')").bind(Uuid::new_v4()).bind(id).execute(pool).await.unwrap();}
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.rights_incidents WHERE guild_id='123' AND publication_id=$1 AND reason_code='lease_expired_uncertain' AND resolved_at IS NULL").bind(id).fetch_one(pool).await.unwrap(),1);
+    let review=publisher.operator_action(&g,"42",&[],id,2,"inspect").await.unwrap();
+    let rid:Uuid=serde_json::from_value(review["review_id"].clone()).unwrap();
+    let task=publisher.review_jobs(&g).await.unwrap()[0].clone();
+    assert_eq!(task["source_generation"],1);
+    assert!(task["video_id"].is_null());
+    assert!(publisher.review_result(&g,rid,id,1,Some("Recovered01"),Some("private"),"succeeded").await.is_err());
+    assert_eq!(publisher.review_result(&g,rid,id,2,Some("Recovered01"),Some("private"),"succeeded").await.unwrap()["accepted"],true);
+    assert_eq!(sqlx::query_scalar::<_,Option<String>>("SELECT video_id FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(id).fetch_one(pool).await.unwrap().as_deref(),Some("Recovered01"));
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1014,3 +1024,4 @@ async fn catalog_search_tags_bulk_and_assignment(){
  let q=ed.clips(&a,ClipFilter{search:Some("NEEDLE".into()),..Default::default()}).await.unwrap();assert_eq!(q["items"],json!([]));
  let replay=ed.command(&a,"annotate",cmd).await.unwrap();assert!(replay["clip_note"].is_null());
 }
+
