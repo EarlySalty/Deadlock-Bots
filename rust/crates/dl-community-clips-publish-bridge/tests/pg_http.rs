@@ -24,7 +24,7 @@ async fn actual_a_renew_and_e_guarded_media() {
  assert!(std::process::Command::new("/usr/bin/ffmpeg").args(["-v","error","-f","lavfi","-i","color=size=1280x720:rate=10:color=blue","-t","0.3","-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-y"]).arg(&file).status().unwrap().success());
  assert!(std::process::Command::new("/usr/bin/ffmpeg").args(["-v","error","-f","lavfi","-i","color=size=1280x720:color=red","-frames:v","1","-threads","1","-y"]).arg(&thumb).status().unwrap().success());
  let bytes=std::fs::read(file).unwrap();let thumb_bytes=std::fs::read(thumb).unwrap();
- let store=e::store::Store::new(temp.path().join("storage"),10_000_000,50_000_000).unwrap();
+ let store=e::store::Store::new(temp.path().join("storage"),10_000_000,50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
  sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42'),('456','42')").execute(&pool).await.unwrap();
  sqlx::query("INSERT INTO community_clips.license_versions VALUES('123','fixture','fixture',sha256(convert_to('fixture','UTF8')),now())").execute(&pool).await.unwrap();
  sqlx::query("UPDATE community_clips.guild_settings SET enabled=true,current_license_version='fixture',target_channels=ARRAY['channel'] WHERE guild_id='123'").execute(&pool).await.unwrap();
@@ -39,6 +39,7 @@ async fn actual_a_renew_and_e_guarded_media() {
  let s=store.clone();let auth=Arc::new(e::pg::PgAuthority::new(pool.clone(),tokio::runtime::Handle::current(),Arc::new(Members),"123".into()).unwrap());let gate=auth.clone();let video=bytes.clone();let image=thumb_bytes.clone();
  let (final_asset,thumbnail)=tokio::task::spawn_blocking(move||{
  let p=e::Principal{guild_id:"123".into(),actor_id:"discord:42".into()};
+ assert_eq!(e::api::Authority::project_revision(gate.as_ref(),&p,project).unwrap(),1);
  let install=|b:&[u8],kind:e::Kind,name:&str|{
  let req=e::store::CreateUpload{project_id:project,project_revision:1,kind,filename:name.into(),size_bytes:b.len() as u64,sha256:Some(e::sha256(b)),operation_key:Uuid::new_v4()};
  let u=s.create(&p,req,gate.as_ref()).unwrap();
@@ -47,13 +48,17 @@ async fn actual_a_renew_and_e_guarded_media() {
  };
  (install(&video,e::Kind::FinalVideo,"final.mp4"),install(&image,e::Kind::Thumbnail,"thumb.png"))
  }).await.unwrap();
- sqlx::query("UPDATE community_clips.projects SET state='publishing',revision=2 WHERE project_id=$1").bind(project).execute(&pool).await.unwrap();
+ sqlx::query("UPDATE community_clips.project_items SET note='editorial note only' WHERE project_id=$1").bind(project).execute(&pool).await.unwrap();
+ sqlx::query("UPDATE community_clips.projects SET revision=2 WHERE project_id=$1").bind(project).execute(&pool).await.unwrap();
+ assert!(sqlx::query_scalar::<_,bool>("SELECT community_clips.upload_revision_valid('123',$1,1)").bind(project).fetch_one(&pool).await.unwrap());
  for (id,k,a) in [(upload,"final_video",&final_asset),(thumbnail_upload,"thumbnail",&thumbnail)]{
- sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,1,$3,$4,$5,$6)").bind(id).bind(project).bind(k).bind(a.asset_ref.to_string()).bind(&a.checksum).bind(a.size_bytes as i64).execute(&pool).await.unwrap();
+ dl_community_clips::media::upload(&pool,&g,dl_community_clips::media::UploadAttestation{upload_id:id,project_id:project,project_revision:1,kind:k.into(),sha256:a.checksum.clone(),asset_ref:a.asset_ref.to_string(),size_bytes:a.size_bytes.to_string()}).await.unwrap();
+ assert!(sqlx::query_scalar::<_,bool>("SELECT community_clips.upload_current('123',$1,2,$2)").bind(project).bind(id).fetch_one(&pool).await.unwrap());
  }
- let manifest=json!({"revision":1,"items":[{"clip_id":clip,"asset_ref":source_ref,"checksum":source_sha}]});
+ sqlx::query("UPDATE community_clips.projects SET state='publishing',revision=3 WHERE project_id=$1").bind(project).execute(&pool).await.unwrap();
+ let manifest=json!({"revision":2,"items":[{"clip_id":clip,"asset_ref":source_ref,"checksum":source_sha}]});
  sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES('123',$1,$2,encode(sha256(convert_to($3::jsonb::text,'UTF8')),'hex'),'channel','queued','p')").bind(publication).bind(project).bind(&manifest).execute(&pool).await.unwrap();
- sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility) VALUES('123',$1,2,$2,$3,$4,'{}','public')").bind(publication).bind(upload).bind(thumbnail_upload).bind(&manifest).execute(&pool).await.unwrap();
+ sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility,content_identity) VALUES('123',$1,3,$2,$3,$4,'{}','public',community_clips.project_content_identity('123',(SELECT project_id FROM community_clips.publications WHERE publication_id=$1)))").bind(publication).bind(upload).bind(thumbnail_upload).bind(&manifest).execute(&pool).await.unwrap();
  sqlx::query("INSERT INTO community_clips.publication_items VALUES('123',$1,$2,$3,1,'{}',1)").bind(publication).bind(clip).bind(grant).execute(&pool).await.unwrap();
  let publisher=Publisher::new(pool.clone());
  let job=publisher.claim(&g).await.unwrap()[0].clone();
@@ -142,4 +147,10 @@ async fn actual_a_renew_and_e_guarded_media() {
  assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
  let state:String=sqlx::query_scalar("SELECT state FROM community_clips.publications WHERE publication_id=$1").bind(publication).fetch_one(&pool).await.unwrap();
  assert!(matches!(state.as_str(),"uncertain"|"cancelled"));
+}
+
+struct FixtureScanner;
+impl e::scan::Scanner for FixtureScanner {
+ fn scan(&self,_:&std::path::Path,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
+ fn available(&self)->bool{true}
 }

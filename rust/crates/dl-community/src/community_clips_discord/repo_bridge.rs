@@ -108,6 +108,13 @@ pub fn panel_readonly(channel: &GuildChannel, bot: u64) -> bool {
         })
 }
 
+/// Owner-configured channel must not be public to the guild's everyone role.
+pub fn team_private(channel:&GuildChannel)->bool{
+    channel.kind==ChannelType::Text && channel.permission_overwrites.iter().any(|o|
+        matches!(o.kind,PermissionOverwriteType::Role(id) if id.get()==channel.guild_id.get()) &&
+        o.deny.contains(Permissions::VIEW_CHANNEL)&&!o.allow.contains(Permissions::VIEW_CHANNEL))
+}
+
 /// No raw token or custom HTTP client; existing bot adapter supplies auth,
 /// rate limits, Discord API and the global DM opt-out button.
 pub struct RepoDelivery<A> {
@@ -307,6 +314,7 @@ impl<A: Authority> DeliveryPort for RepoDelivery<A> {
         if channel.guild_id.get() != guild_id || channel.kind != ChannelType::Text {
             return Outcome::Skipped;
         }
+        if key.starts_with("team:") && !team_private(&channel) {return Outcome::Retry;}
         if effect == Effect::Panel {
             let Some(bot_id) = self.discord.bot_user_id_cell().get().copied() else {
                 return Outcome::Retry;

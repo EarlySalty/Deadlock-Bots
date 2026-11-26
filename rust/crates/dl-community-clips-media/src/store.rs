@@ -89,6 +89,10 @@ struct State {
     leases: BTreeMap<Uuid, Lease>,
     #[serde(default)]
     retired_operations: BTreeSet<String>,
+    #[serde(default)]
+    scanned: BTreeSet<String>,
+    #[serde(default)]
+    quarantined: BTreeSet<String>,
 }
 #[derive(Clone)]
 pub struct Store {
@@ -97,6 +101,7 @@ pub struct Store {
     guild_quota: u64,
     global_quota: u64,
     slots: u32,
+    scanner: Arc<dyn crate::scan::Scanner>,
 }
 impl Store {
     pub fn new(root: impl AsRef<Path>, max_upload: u64, guild_quota: u64) -> Result<Self> {
@@ -123,7 +128,56 @@ impl Store {
             guild_quota,
             global_quota: u64::MAX,
             slots: 8,
+            scanner: Arc::new(crate::scan::ClamScan),
         })
+    }
+    /// Dependency injection for trusted local simulators. Runtime always uses ClamScan.
+    pub fn with_scanner(mut self, scanner:Arc<dyn crate::scan::Scanner>)->Self{
+        self.scanner=scanner;self
+    }
+    fn clean(s:&State,sha:&str)->Result<()>{
+        if s.scanned.contains(sha)&&!s.quarantined.contains(sha){Ok(())}else{Err(Error::Forbidden)}
+    }
+    fn scan_file(&self,path:&Path,sha:&str,size:u64)->Result<()>{
+        {
+            let _lock=self.lock()?;
+            let s=self.state()?;
+            if s.quarantined.contains(sha){return Err(Error::Forbidden)}
+        }
+        let verdict=self.scanner.scan(path,size);
+        if digest(File::open(path)?)? != (sha.to_owned(),size){return Err(Error::Storage)}
+        let _lock=self.lock()?;let mut s=self.state()?;
+        match verdict{
+            crate::scan::Verdict::Clean=>{
+                if s.quarantined.contains(sha){return Err(Error::Forbidden)}
+                s.scanned.insert(sha.to_owned());self.save(&s)
+            },
+            crate::scan::Verdict::Quarantined=>{
+                s.scanned.remove(sha);s.quarantined.insert(sha.to_owned());self.save(&s)?;Err(Error::Forbidden)
+            },
+            crate::scan::Verdict::Unavailable=>Err(Error::Provider)
+        }
+    }
+    pub fn storage_health(&self,guild:&str)->Result<serde_json::Value>{
+        let _lock=self.lock()?;let s=self.state()?;
+        let mut global=0u64;let mut local=0u64;
+        for (g,n) in s.uploads.values().filter(|u|u.completed.is_none()).map(|u|(&u.principal.guild_id,u.request.size_bytes))
+            .chain(s.refs.values().map(|r|(&r.guild,r.asset.size_bytes))){
+            global=global.checked_add(n).ok_or(Error::Limit)?;
+            if g==guild{local=local.checked_add(n).ok_or(Error::Limit)?;}
+        }
+        let mut physical=0u64;
+        for dir in ["chunks","blobs"]{
+            for entry in fs::read_dir(self.root.join(dir))?{
+                let entry=entry?;if !entry.file_type()?.is_file(){return Err(Error::Storage)}
+                physical=physical.checked_add(entry.metadata()?.len()).ok_or(Error::Limit)?;
+            }
+        }
+        Ok(serde_json::json!({"guild_reserved_bytes":local.to_string(),"guild_budget_bytes":self.guild_quota.to_string(),
+            "global_reserved_bytes":global.to_string(),"global_budget_bytes":self.global_quota.to_string(),
+            "physical_bytes":physical.to_string(),"filesystem_available_bytes":fs2::available_space(&self.root)?.to_string(),
+            "scanner_available":self.scanner.available(),"quarantined_content_count":s.quarantined.len(),
+            "unscanned_refs":s.refs.values().filter(|r|r.guild==guild&&Self::clean(&s,&r.asset.checksum).is_err()).count()}))
     }
     /// Conservative aggregate logical quota, including reserved upload sizes.
     /// The configured budget must additionally reserve temporary spool capacity.
@@ -435,6 +489,7 @@ impl Store {
             }
             authorize(gate, &Self::check_upload(u, p)?)?;
             if let Some(a) = &u.completed {
+                Self::clean(&s,&a.checksum)?;
                 return Ok(a.clone());
             }
             if u.offset != u.request.size_bytes {
@@ -453,9 +508,11 @@ impl Store {
         if size != request.size_bytes || request.sha256.as_ref().is_some_and(|v| *v != sha) {
             return Err(Error::Invalid);
         }
+        self.scan_file(&part,&sha,size)?;
         let native = probe.verify(&part, request.kind)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
+        Self::clean(&s,&sha)?;
         let u = s.uploads.get_mut(&id).ok_or(Error::NotFound)?;
         authorize(gate, &Self::check_upload(u, p)?)?;
         if let Some(a) = &u.completed {
@@ -515,7 +572,7 @@ impl Store {
             .values()
             .find(|v| v.principal == *p && v.operation == operation)
         {
-            Some(v) if v.identity == identity => Ok(Some(v.asset.clone())),
+            Some(v) if v.identity == identity => {Self::clean(&s,&v.asset.checksum)?;Ok(Some(v.asset.clone()))},
             Some(_) => Err(Error::Conflict),
             None => Ok(None),
         }
@@ -545,6 +602,7 @@ impl Store {
                 lease: None,
             },
         )?;
+        Self::clean(&s,&i.asset.checksum)?;
         Ok(i.asset.clone())
     }
     /// A metadata row for an accepted C upload must refer to its exact receipt.
@@ -574,6 +632,7 @@ impl Store {
         if r.guild != p.guild_id || r.kind != Kind::Original || !s.imports.contains_key(&id) {
             return Err(Error::NotFound);
         }
+        Self::clean(&s,&r.asset.checksum)?;
         Ok(r.asset.clone())
     }
     pub fn quarantine(&self) -> Result<tempfile::NamedTempFile> {
@@ -610,9 +669,11 @@ impl Store {
         if size == 0 || size > self.max_upload {
             return Err(Error::Limit);
         }
+        self.scan_file(path,&sha,size)?;
         let native = probe.verify(path, Kind::Original)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
+        Self::clean(&s,&sha)?;
         authorize(gate, &check)?;
         if s.retired_operations.contains(&Self::op_hash(p, operation)) {
             return Err(Error::Forbidden);
@@ -678,6 +739,7 @@ impl Store {
         if r.guild != access.principal.guild_id {
             return Err(Error::NotFound);
         }
+        Self::clean(&s,&r.asset.checksum)?;
         let metadata = r.asset.clone();
         let file = File::open(self.blob(&metadata.checksum)?)?;
         if file.metadata()?.len() != metadata.size_bytes {
@@ -988,9 +1050,18 @@ pub struct GuardedReader {
     file: File,
     pub metadata: Asset,
 }
+impl GuardedReader {
+    fn scan_still_clean(&self)->bool{
+        (||->Result<()>{
+            let _lock=self.store.lock()?;
+            let s=self.store.state()?;
+            Store::clean(&s,&self.metadata.checksum)
+        })().is_ok()
+    }
+}
 impl Read for GuardedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if now() >= self.expires || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
+        if now() >= self.expires || !self.scan_still_clean() || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "media access expired",
@@ -1003,7 +1074,7 @@ impl Read for GuardedReader {
 }
 impl Seek for GuardedReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if now() >= self.expires || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
+        if now() >= self.expires || !self.scan_still_clean() || authorize(self.gate.as_ref(), &self.access.check()).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "media access expired",

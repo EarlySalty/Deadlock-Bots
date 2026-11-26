@@ -36,8 +36,8 @@ function review(items){
 }
 function owner(v,uncertain,dlq){
  $('owner').hidden=false;const out=$('config'),c=v.config||{},f=node('form');
- const fields=[['submit_channel_id','Einreichungskanal-ID'],['announce_channel_id','Ankündigungskanal-ID'],['license_url','Lizenz-URL'],['poll_hours','Poll-Stunden'],['max_upload_bytes','Max. Upload-Bytes']];
- const entries={};for(const [k,label] of fields){const [l,e]=field(label,c[k]??'',{required:''});f.append(l);entries[k]=e;}
+ const fields=[['submit_channel_id','Einreichungskanal-ID'],['announce_channel_id','Ankündigungskanal-ID'],['team_channel_id','Privater Team-Kanal (optional)'],['license_url','Lizenz-URL'],['poll_hours','Poll-Stunden'],['max_upload_bytes','Max. Upload-Bytes']];
+ const entries={};for(const [k,label] of fields){const [l,e]=field(label,c[k]??'',k==='team_channel_id'?{}:{required:''});f.append(l);entries[k]=e;}
  const save=node('button','Konfiguration speichern',{type:'submit'});f.append(save);
  f.onsubmit=e=>{e.preventDefault();const b={revision:v.revision};for(const [k] of fields)b[k]=['poll_hours','max_upload_bytes'].includes(k)?Number(entries[k].value):entries[k].value.trim();if(!Number.isSafeInteger(b.poll_hours)||!Number.isSafeInteger(b.max_upload_bytes))return status('Zahlen prüfen.');mutate('/community-clips/owner/config',b);};
  out.append(f,button('Panel für aktuelle Revision veröffentlichen',()=>{if(confirm('Panel aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});}),button('Entferntes altes Panel bestätigen',()=>{if(confirm('Altes Panel wurde tatsächlich entfernt?'))mutate('/community-clips/owner/retire-panel',{});}));

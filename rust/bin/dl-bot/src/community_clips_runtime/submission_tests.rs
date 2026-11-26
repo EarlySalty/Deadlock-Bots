@@ -221,7 +221,7 @@ async fn native_discord_upload_to_reviewed_catalog() {
         )
         .unwrap(),
     );
-    let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap();
+    let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
     let worker = Arc::new(e::worker::MediaWorker {
         store: store.clone(),
         probe: e::probe::Sandbox {
@@ -282,7 +282,7 @@ async fn native_discord_upload_to_reviewed_catalog() {
         assert_eq!(receipt, (true, false));
         // Simulate a restart of the durable store and replay an expired URL.
         let store =
-            e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap();
+            e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
         runtime.worker = Arc::new(e::worker::MediaWorker {
             store,
             probe: e::probe::Sandbox {
@@ -365,4 +365,10 @@ async fn native_discord_upload_to_reviewed_catalog() {
         .unwrap();
     assert_eq!(count, 2);
     server.abort();
+}
+
+struct FixtureScanner;
+impl e::scan::Scanner for FixtureScanner {
+ fn scan(&self,_:&std::path::Path,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
+ fn available(&self)->bool{true}
 }

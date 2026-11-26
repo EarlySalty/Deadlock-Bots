@@ -120,20 +120,18 @@ pub(crate) async fn queue(
     if description.len() > 5000 {
         return Err(Error::Invalid);
     }
-    // The attested upload belongs to this exact project revision; no caller-provided asset refs.
-    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND project_id=$2 AND project_revision=$3 AND upload_id=$4 AND kind='final_video' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=$1 AND r.asset_ref=verified_uploads.asset_ref)) AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND project_id=$2 AND project_revision=$3 AND upload_id=$5 AND kind='thumbnail' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=$1 AND r.asset_ref=verified_uploads.asset_ref)))")
-        .bind(g).bind(project).bind(revision).bind(req.upload_id).bind(req.thumbnail_upload_id).fetch_one(&mut **tx).await.map_err(db)?;
-    if !valid {
-        return Err(Error::Media);
-    }
+    // Identity is frozen from the verified rows; browser revision is still CAS.
+    let binding:Option<(Option<Vec<u8>>,)> = sqlx::query_as("SELECT u.content_identity FROM community_clips.verified_uploads u WHERE u.guild_id=$1 AND u.project_id=$2 AND u.upload_id=$4 AND u.kind='final_video' AND community_clips.upload_current($1,$2,$3,$4) AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM community_clips.verified_uploads t WHERE t.guild_id=$1 AND t.project_id=$2 AND t.upload_id=$5 AND t.kind='thumbnail' AND t.content_identity IS NOT DISTINCT FROM u.content_identity AND community_clips.upload_current($1,$2,$3,$5)))")
+        .bind(g).bind(project).bind(revision).bind(req.upload_id).bind(req.thumbnail_upload_id).fetch_optional(&mut **tx).await.map_err(db)?;
+    let (identity,)=binding.ok_or(Error::Media)?;
     let id = Uuid::new_v4();
     let metadata = json!({"title":req.title,"description":description,"tags":tags,"visibility":"private","scheduled_at":req.scheduled_at});
     sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES($1,$2,$3,encode(sha256(convert_to($4::jsonb::text,'UTF8')),'hex'),$5,'queued',$6)")
         .bind(g).bind(id).bind(project).bind(&manifest).bind(&req.target_channel_ref).bind(format!("{a}:{key}")).execute(&mut **tx).await.map_err(db)?;
     // Publication state is a revisioned project mutation.
     let next:i64=sqlx::query_scalar("UPDATE community_clips.projects SET state='publishing',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 RETURNING revision").bind(g).bind(project).fetch_one(&mut **tx).await.map_err(db)?;
-    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility,scheduled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(req.scheduled_at).execute(&mut **tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility,scheduled_at,content_identity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(req.scheduled_at).bind(identity).execute(&mut **tx).await.map_err(db)?;
     sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) SELECT i.guild_id,$3,c.clip_id,c.grant_id,row_number() OVER (ORDER BY i.position)::integer,c.credit_snapshot,a.revision FROM community_clips.project_items i JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.project_id=$2 AND i.included")
         .bind(g).bind(project).bind(id).execute(&mut **tx).await.map_err(db)?;
     editor::emit(

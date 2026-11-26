@@ -92,7 +92,7 @@ async function refresh(force=false){
     st.clips=cp.items;st.clipCursor=cp.next_cursor;st.projects=pp.items;st.projectCursor=pp.next_cursor;st.context=ctx;
     st.selected=new Set([...st.selected].filter(id=>st.clips.some(c=>c.clip_id===id)));
     if(authChanged||rightsChanged){st.mediaSessions.clear();st.itemDrafts.clear();st.selected.clear();if(rightsChanged)status('Rechte oder Sichtbarkeit geändert. Medien und lokale Entwürfe wurden aus Sicherheitsgründen zurückgesetzt.');}
-    if(ctx)for(const [k,s] of st.mediaSessions)if(s.project!==ctx.project.project_id||s.revision!==ctx.project.revision)st.mediaSessions.delete(k);
+    if(ctx)for(const [k,s] of st.mediaSessions)if(s.project!==ctx.project.project_id)st.mediaSessions.delete(k);
     render();
   }catch(e){if(epoch!==st.epoch||req!==st.readEpoch)return;report(e);if(!st.boot){$('content').hidden=true;if(e.status!==401&&e.status!==403){clear('retry');$('retry').append(button('Erneut laden',()=>refresh(true)));}}else{st.stale=true;disableWrites();}}
 }
@@ -205,7 +205,7 @@ function renderProject(){
 function renderFinal(panel,p,clips,x,allReady){
   panel.append(node('h3','Finales Video und Veröffentlichung'));
   const allow=canMedia()&&st.boot.capabilities.publish===true&&p.state==='ready'&&allReady;
-  if(!allow)panel.append(node('p','Für die Veröffentlichung sind ein freigegebenes Projekt, aktive Rechte, native Medien und eine verifizierte Datei derselben Revision erforderlich.'));
+  if(!allow)panel.append(node('p','Für die Veröffentlichung sind ein freigegebenes Projekt, aktive Rechte, native Medien und eine verifizierte Datei mit unveränderter Inhalts- und Rechtebindung erforderlich.'));
   for(const [kind,label,accept] of [['final_video','Finales MP4','video/mp4'],['thumbnail','Thumbnail','image/*']]){
     const file=input('file','',{accept});file.dataset.write='1';file.disabled=!allow;
     file.addEventListener('change',markDirty);
@@ -240,7 +240,7 @@ async function upload(p,kind,file){
   try{
     // Session and key retained for the same File in this page after interruption.
     let entry=st.mediaSessions.get(kind);
-    if(!entry||entry.file!==file||entry.project!==p.project_id||entry.revision!==p.revision){entry={file,project:p.project_id,revision:p.revision,key:api.key(),session:null,chunkKeys:new Map(),completeKey:api.key()};st.mediaSessions.set(kind,entry);}
+    if(!entry||entry.file!==file||entry.project!==p.project_id||(!entry.session&&entry.revision!==p.revision)){entry={file,project:p.project_id,revision:p.revision,key:api.key(),session:null,chunkKeys:new Map(),completeKey:api.key()};st.mediaSessions.set(kind,entry);}
     if(!entry.session)entry.session=await api.mutate(path,'POST',{kind,revision:p.revision,filename:file.name,size_bytes:String(file.size)},entry.key);
     const u=entry.session.upload_id;if(!uuid(u))throw new Error('upload id');
     const base=path+'/'+u;

@@ -131,11 +131,15 @@ pub async fn upload(pool: &PgPool, g: &Snowflake, a: UploadAttestation) -> Resul
     .await
     .map_err(db)?
     .ok_or(Error::NotFound)?;
-    cas(
-        a.project_revision,
-        u64::try_from(row.try_get::<i64, _>("revision").map_err(db)?)
-            .map_err(|_| Error::Storage)?,
-    )?;
+    let current:i64=row.try_get("revision").map_err(db)?;
+    let identity:Option<Vec<u8>>=sqlx::query_scalar("SELECT community_clips.project_content_identity($1,$2)")
+        .bind(g.as_str()).bind(a.project_id).fetch_one(&mut *tx).await.map_err(db)?;
+    let identity=identity.ok_or(Error::Rights)?;
+    // Exact-revision trusted attestations remain compatible; stale uploads need
+    // the immutable creation proof recorded by E, never a client-supplied hash.
+    let proof:Option<Vec<u8>>=sqlx::query_scalar("SELECT content_identity FROM community_clips.upload_revision_proofs WHERE guild_id=$1 AND project_id=$2 AND revision=$3")
+        .bind(g.as_str()).bind(a.project_id).bind(rev).fetch_optional(&mut *tx).await.map_err(db)?;
+    if proof.as_ref().is_some_and(|b|b!=&identity) || (rev!=current && proof.is_none()) {return Err(Error::Rights);}
     if matches!(
         row.try_get::<String, _>("state").map_err(db)?.as_str(),
         "blocked" | "published" | "publishing"
@@ -143,10 +147,10 @@ pub async fn upload(pool: &PgPool, g: &Snowflake, a: UploadAttestation) -> Resul
         return Err(Error::Rights);
     }
     let allowed: bool = sqlx::query_scalar("SELECT community_clips.project_use_gate($1,$2,$3)")
-        .bind(g.as_str()).bind(a.project_id).bind(rev).fetch_one(&mut *tx).await.map_err(db)?;
+        .bind(g.as_str()).bind(a.project_id).bind(current).fetch_one(&mut *tx).await.map_err(db)?;
     if !allowed {return Err(Error::Rights);}
-    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).execute(&mut *tx).await.map_err(db)?;
-    let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND upload_id=$2 AND project_id=$3 AND project_revision=$4 AND kind=$5 AND asset_ref=$6 AND sha256=$7 AND bytes=$8)").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).fetch_one(&mut *tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).bind(&identity).execute(&mut *tx).await.map_err(db)?;
+    let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND upload_id=$2 AND project_id=$3 AND project_revision=$4 AND kind=$5 AND asset_ref=$6 AND sha256=$7 AND bytes=$8 AND content_identity=$9)").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).bind(&identity).fetch_one(&mut *tx).await.map_err(db)?;
     if !same {
         return Err(Error::Rights);
     }

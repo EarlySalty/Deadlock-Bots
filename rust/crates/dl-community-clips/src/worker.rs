@@ -29,7 +29,7 @@ impl Worker {
         Self { pool }
     }
     pub async fn lease_valid(&self, d: &Delivery) -> Result<bool, Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.outbox o JOIN community_clips.guild_settings s USING(guild_id) WHERE o.guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter AND s.enabled)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.outbox o JOIN community_clips.guild_settings s USING(guild_id) WHERE o.guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter AND (s.enabled OR o.event_type='team.alert'))")
           .bind(d.event.guild_id.as_str()).bind(d.event.event_id).bind(d.generation).fetch_one(&self.pool).await.map_err(db)
     }
     pub async fn run_once(
@@ -37,8 +37,11 @@ impl Worker {
         guild: &Snowflake,
         consumer: &dyn Consumer,
     ) -> Result<bool, Error> {
-        let row=sqlx::query("SELECT o.* FROM community_clips.claim_outbox($1,60) o WHERE EXISTS(SELECT 1 FROM community_clips.guild_settings s WHERE s.guild_id=$1 AND s.enabled)")
-          .bind(guild.as_str()).fetch_optional(&self.pool).await.map_err(db)?;
+        self.run_once_mode(guild,consumer,true).await
+    }
+    pub async fn run_once_mode(&self,guild:&Snowflake,consumer:&dyn Consumer,active:bool)->Result<bool,Error>{
+        let row=sqlx::query("SELECT * FROM community_clips.claim_outbox_mode($1,60,$2)")
+          .bind(guild.as_str()).bind(active).fetch_optional(&self.pool).await.map_err(db)?;
         let Some(r) = row else { return Ok(false) };
         let d = Delivery {
             event: Envelope {

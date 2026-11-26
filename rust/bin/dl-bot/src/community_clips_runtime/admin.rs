@@ -89,7 +89,7 @@ async fn complete(State(h):State<Host>,Query(q):Query<Complete>,headers:HeaderMa
     let t=token();let csrf=csrf_hash(&csrf_token(&h,&t));
     if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) SELECT $1,$2,$3,$4 WHERE NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$3))")
         .bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).bind(identity.discord_id).bind(csrf).execute(&h.runtime.pool).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
-    let destination=if h.editorial {if h.runtime.active(){format!("/community-clips/{}/",h.runtime.guild)}else{"/community-clips/owner/publication-incidents".into()}}else{"/community-clips/self/".into()};
+    let destination=if h.editorial {if h.runtime.active(){format!("/community-clips/{}/",h.runtime.guild)}else{"/community-clips/team/".into()}}else{"/community-clips/self/".into()};
     let r=issue(Redirect::to(&destination).into_response(),"__Host-ccs_session",&t,28800);
     issue(r,"__Host-ccs_oauth","",0)
 }
@@ -211,7 +211,7 @@ fn build(h:Host,media:Option<(Arc<e::export::Signer>,u64)>)->Result<Router,()>{
             .route("/community-clips/self/status",get(self_status)).route("/community-clips/self/withdraw/{id}",post(withdraw)).route("/community-clips/self/revoke/{id}",post(revoke));
     }
     let mut protected=common.with_state(h.clone()).layer(middleware::from_fn(self_guard));
-    if h.editorial {protected=protected.merge(super::owner::publication_operator_router(runtime.clone()));}
+    if h.editorial {protected=protected.merge(super::owner::publication_operator_router(runtime.clone())).merge(super::team::router(runtime.clone())).merge(super::owner::safety_router(runtime.clone()));}
     if h.editorial && runtime.active(){
         let (signer,max_zip)=media.ok_or(())?;
         let api=e::api::MediaApi{worker:runtime.worker.clone(),gate:runtime.authority.clone(),authority:runtime.authority.clone(),central:runtime.central.clone(),signer,max_zip_bytes:max_zip};

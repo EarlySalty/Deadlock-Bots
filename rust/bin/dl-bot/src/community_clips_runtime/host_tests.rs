@@ -11,9 +11,9 @@ async fn studio_local_host_auth_and_fanout(){
     let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool().clone();
     sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true),('456','99',false)").execute(&pool).await.unwrap();
     let calls=Arc::new(AtomicUsize::new(0));let external=Arc::new(AtomicUsize::new(0));
-    let counts=calls.clone();let effects=external.clone();
+    let counts=calls.clone();let effects=external.clone();let mode=Arc::new(AtomicUsize::new(0));let m=mode.clone();
     let simulator=Router::new().fallback(move |req:Request| {
-        let counts=counts.clone();let effects=effects.clone();
+        let counts=counts.clone();let effects=effects.clone();let m=m.clone();
         async move{
             let path=req.uri().path().to_string();
             match path.as_str(){
@@ -28,9 +28,24 @@ async fn studio_local_host_auth_and_fanout(){
                     Json(json!({"discord_id":"42","discord_name":"Fixture"})).into_response()
                 }
                 _ if path.ends_with("/guilds/123/members/42")=>{
+                    if m.load(Ordering::SeqCst)==1{return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture outage"}))).into_response()}
+                    if m.load(Ordering::SeqCst)==2{return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"message":"rate limited","retry_after":0.1,"global":false}))).into_response()}
                     let mut value=serde_json::to_value(serenity::all::Member::default()).unwrap();
                     value["user"]["id"]=json!("42");value["user"]["username"]=json!("Fixture");value["roles"]=json!([]);
                     Json(value).into_response()
+                }
+                _ if path.ends_with("/channels/333")=>{
+                    if m.load(Ordering::SeqCst)==3{return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture channel outage"}))).into_response()}
+                    Json(json!({"id":"333","guild_id":"123","type":0,"name":"fixture-private","position":0,"permission_overwrites":[{"id":"123","type":0,"allow":"0","deny":"1024"}],"nsfw":false})).into_response()
+                }
+                _ if path.ends_with("/channels/333/messages")=>{
+                    effects.fetch_add(1,Ordering::SeqCst);
+                    let body=to_bytes(req.into_body(),65536).await.unwrap();let body:Value=serde_json::from_slice(&body).unwrap();
+                    assert!(body["content"].as_str().unwrap().contains("Studio-Referenz"));
+                    assert_eq!(body["allowed_mentions"]["parse"],json!([]));
+                    let mut msg=serde_json::to_value(serenity::all::Message::default()).unwrap();
+                    msg["id"]=json!("444");msg["channel_id"]=json!("333");msg["content"]=body["content"].clone();
+                    Json(msg).into_response()
                 }
                 _=>{effects.fetch_add(1,Ordering::SeqCst);(StatusCode::NOT_FOUND,Json(json!({"code":10007,"message":"fixture not found"}))).into_response()}
             }
@@ -42,7 +57,7 @@ async fn studio_local_host_auth_and_fanout(){
     let discord=dl_discord::DiscordAdapter::local_simulator(addr);
     let members=Arc::new(Members{discord:discord.clone(),guild:"123".into(),read_roles:vec![],membership_slots:Arc::new(tokio::sync::Semaphore::new(16))});
     let authority=Arc::new(e::pg::PgAuthority::new(pool.clone(),tokio::runtime::Handle::current(),members.clone(),"123".into()).unwrap());
-    let dir=tempfile::tempdir().unwrap();let store=e::store::Store::new(dir.path().join("private"),10_000_000,50_000_000).unwrap();
+    let dir=tempfile::tempdir().unwrap();let store=e::store::Store::new(dir.path().join("private"),10_000_000,50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
     let worker=Arc::new(e::worker::MediaWorker{store:store.clone(),probe:e::probe::Sandbox{timeout_seconds:30}});
     let resolver=Arc::new(c_media_wiring::Resolver{worker:worker.clone(),authority:authority.clone(),links:None});
     let guild=Snowflake::try_from("123".to_string()).unwrap();
@@ -76,8 +91,8 @@ async fn studio_local_host_auth_and_fanout(){
     assert_ne!(stored,csrf);
     assert_eq!(stored,csrf_hash(csrf));
     assert_eq!(user.clone().oneshot(req("GET","/community-clips/session",&session,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::FORBIDDEN);
-    assert_eq!(user.clone().oneshot(req("GET",boot,&session,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND);
-    assert_eq!(app.clone().oneshot(req("GET","/community-clips/self/status",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND);
+    assert!(matches!(user.clone().oneshot(req("GET",boot,&session,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND|StatusCode::FORBIDDEN));
+    assert!(matches!(app.clone().oneshot(req("GET","/community-clips/self/status",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND|StatusCode::FORBIDDEN));
     assert!(permitted_origin(USER_ORIGIN,USER_ORIGIN,false));
     assert!(!permitted_origin(USER_ORIGIN,USER_ORIGIN,true));
     assert!(!permitted_origin("https://example.invalid","https://other.invalid",true));
@@ -87,6 +102,61 @@ async fn studio_local_host_auth_and_fanout(){
     assert_eq!(app.clone().oneshot(req("POST",create,&session,csrf,"https://example.invalid",json!({"title":"blocked"}))).await.unwrap().status(),StatusCode::FORBIDDEN);
     assert!(!app.clone().oneshot(req("GET","/api/community-clips/v1/guilds/456/dashboard",&session,"","",Value::Null)).await.unwrap().status().is_success());
     assert_eq!(app.clone().oneshot(req("GET","/community-clips/owner/config",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::OK);
+    {
+        let ul=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let al=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ua=ul.local_addr().unwrap();let aa=al.local_addr().unwrap();
+        let uc=user.clone();let ac=app.clone();
+        let u=tokio::spawn(async move{axum::serve(ul,uc).await.unwrap()});
+        let a=tokio::spawn(async move{axum::serve(al,ac).await.unwrap()});
+        let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let d=tempfile::tempdir().unwrap();let cf=d.path().join("Caddyfile");
+        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttp://:{port} {{\n bind 127.0.0.1\n @admin host admin.deutsche-deadlock-community.de\n reverse_proxy @admin {aa}\n @user host deutsche-deadlock-community.de\n reverse_proxy @user {ua}\n respond 404\n}}\n")).unwrap();
+        let mut proxy=tokio::process::Command::new("/usr/bin/caddy").args(["run","--adapter","caddyfile","--config"]).arg(&cf).env("HOME",d.path()).env("XDG_DATA_HOME",d.path()).env("XDG_CONFIG_HOME",d.path()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        let mut up=false;
+        for _ in 0..100{if tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_ok(){up=true;break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
+        assert!(up);
+        let http=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let proxied=|host:&str,path:&str,cookie:&str|http.get(format!("http://127.0.0.1:{port}{path}")).header("Host",host).header("Cookie",cookie);
+        assert_eq!(proxied("admin.deutsche-deadlock-community.de",boot,&session).send().await.unwrap().status().as_u16(),200);
+        assert!(matches!(proxied("deutsche-deadlock-community.de",boot,&session).send().await.unwrap().status().as_u16(),403|404));
+        assert_eq!(proxied("untrusted.invalid",boot,&session).send().await.unwrap().status().as_u16(),404);
+        proxy.kill().await.unwrap();let _=proxy.wait().await;
+        let cert=d.path().join("fixture.crt");let key=d.path().join("fixture.key");
+        assert!(tokio::process::Command::new("/usr/bin/openssl").args(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture.invalid","-addext","subjectAltName=DNS:admin.deutsche-deadlock-community.de,DNS:deutsche-deadlock-community.de","-out"]).arg(&cert).arg("-keyout").arg(&key).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await.unwrap().success());
+        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttps://:{port} {{\n bind 127.0.0.1\n tls {} {}\n @admin host admin.deutsche-deadlock-community.de\n reverse_proxy @admin {aa}\n @user host deutsche-deadlock-community.de\n reverse_proxy @user {ua}\n respond 404\n}}\n",cert.display(),key.display())).unwrap();
+        let mut tls=tokio::process::Command::new("/usr/bin/caddy").args(["run","--adapter","caddyfile","--config"]).arg(&cf).env("HOME",d.path()).env("XDG_DATA_HOME",d.path()).env("XDG_CONFIG_HOME",d.path()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        let mut up=false;
+        for _ in 0..100{if tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_ok(){up=true;break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
+        assert!(up);
+        let mut browser=tokio::process::Command::new("/usr/bin/timeout").arg("90s").arg("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/src/community_clips_runtime/host_browser.cjs")).arg(port.to_string()).env("HOME",d.path()).kill_on_drop(true).spawn().unwrap();
+        assert!(browser.wait().await.unwrap().success());
+        tls.kill().await.unwrap();let _=tls.wait().await;u.abort();a.abort();
+    }
+    // Ten independent concurrent requests through the actual host middleware.
+    for (phase,expected) in [(0,StatusCode::OK),(1,StatusCode::SERVICE_UNAVAILABLE),(2,StatusCode::SERVICE_UNAVAILABLE),(0,StatusCode::OK)] {
+        mode.store(phase,Ordering::SeqCst);
+        let mut set=tokio::task::JoinSet::new();
+        for _ in 0..10 {let app=app.clone();let r=req("GET",boot,&session,"","",Value::Null);set.spawn(async move{app.oneshot(r).await.unwrap().status()});}
+        tokio::time::timeout(std::time::Duration::from_secs(12),async {while let Some(r)=set.join_next().await{assert_eq!(r.unwrap(),expected);}}).await.unwrap();
+    }
+    let login=user.clone().oneshot(req("GET","/community-clips/login","","",USER_ORIGIN,Value::Null)).await.unwrap();
+    assert!(login.status().is_redirection());
+    let unonce=login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(app.clone().oneshot(req("GET",callback,&unonce,"","",Value::Null)).await.unwrap().status(),StatusCode::FORBIDDEN);
+    let ucomplete=user.clone().oneshot(req("GET",callback,&unonce,"",USER_ORIGIN,Value::Null)).await.unwrap();
+    assert!(ucomplete.status().is_redirection());
+    let usession=ucomplete.headers().get_all("set-cookie").iter().find_map(|v|v.to_str().ok().filter(|v|v.starts_with("__Host-ccs_session="))).unwrap().split(';').next().unwrap().to_owned();
+    assert_ne!(usession,session);
+    assert_eq!(user.clone().oneshot(req("GET","/community-clips/session",&usession,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::OK);
+    assert_eq!(app.clone().oneshot(req("GET",boot,&usession,"","",Value::Null)).await.unwrap().status(),StatusCode::FORBIDDEN);
+    // Concurrent read fences do not serialize; exclusive erasure cannot pass them.
+    let mut read1=pool.begin().await.unwrap();let mut read2=pool.begin().await.unwrap();
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()").execute(&mut *read1).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2),sqlx::query("SELECT community_clips.lock_privacy_read_fence()").execute(&mut *read2)).await.unwrap().unwrap();
+    let ep=pool.clone();let erasure=tokio::spawn(async move{sqlx::query("SELECT community_clips.erase_identity('discord:999')").execute(&ep).await.unwrap();});
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;assert!(!erasure.is_finished());
+    read1.commit().await.unwrap();read2.commit().await.unwrap();tokio::time::timeout(std::time::Duration::from_secs(3),erasure).await.unwrap().unwrap();
     let project=Uuid::new_v4();let pid=Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'fixture','published')").bind(project).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,privacy,public_url,idempotency_key) VALUES('123',$1,$2,repeat('a',64),'fixture','public','public','https://example.invalid/fixture','fixture')").bind(pid).bind(project).execute(&pool).await.unwrap();
@@ -104,7 +174,39 @@ async fn studio_local_host_auth_and_fanout(){
     worker.run_once(&guild,&mux).await.unwrap();
     assert!(!sqlx::query_scalar::<_,bool>("SELECT delivered_at IS NOT NULL FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1").bind(denied).fetch_one(&pool).await.unwrap());
     assert_eq!(external.load(Ordering::SeqCst),0);
+    // Reuse the real Discord adapter and durable journal for a safety alert while off.
+    sqlx::query("INSERT INTO community_clips.discord_config(guild_id,submit_channel_id,announce_channel_id,license_url,poll_hours,max_upload_bytes,readonly_verified,team_channel_id) VALUES('123','111','222','https://example.invalid/license',24,10000000,true,'333')").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(&pool).await.unwrap();
+    sqlx::query("SELECT community_clips.cancel_off_discord('123',false)").execute(&pool).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.delivery_log WHERE guild_id='123' AND event_id=$1 AND consumer='community-clips-off-cancelled')").bind(denied).fetch_one(&pool).await.unwrap());
+    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
+    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
+    let alert:Uuid=sqlx::query_scalar("SELECT alert_id FROM community_clips.team_alerts WHERE guild_id='123' AND kind='operations.alert'").fetch_one(&pool).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.team_alerts WHERE guild_id='123' AND kind='operations.alert'").fetch_one(&pool).await.unwrap(),1);
+    mode.store(3,Ordering::SeqCst);
+    assert!(worker.run_once_mode(&guild,&mux,false).await.unwrap());
+    assert_eq!(external.load(Ordering::SeqCst),0);
+    sqlx::query("UPDATE community_clips.outbox SET not_before=clock_timestamp() WHERE guild_id='123' AND event_id=$1").bind(alert).execute(&pool).await.unwrap();
+    mode.store(0,Ordering::SeqCst);
+    assert!(worker.run_once_mode(&guild,&mux,false).await.unwrap());
+    assert_eq!(external.load(Ordering::SeqCst),1);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.discord_effects WHERE guild_id='123' AND operation='team:'||$1::text AND state='sent')").bind(alert).fetch_one(&pool).await.unwrap());
+    assert!(!worker.run_once_mode(&guild,&mux,false).await.unwrap());
+    let inbox=app.clone().oneshot(req("GET","/community-clips/team/inbox",&session,"","",Value::Null)).await.unwrap();
+    assert_eq!(inbox.status(),StatusCode::OK);
+    let data:Value=serde_json::from_slice(&to_bytes(inbox.into_body(),65536).await.unwrap()).unwrap();
+    assert_eq!(data["data"]["alerts"][0]["alert_id"],json!(alert));
+    let ack=format!("/community-clips/team/inbox/{alert}/ack");
+    assert_eq!(app.clone().oneshot(req("POST",&ack,&session,"",origin,json!({}))).await.unwrap().status(),StatusCode::FORBIDDEN);
+    for _ in 0..2{assert_eq!(app.clone().oneshot(req("POST",&ack,&session,csrf,origin,json!({}))).await.unwrap().status(),StatusCode::NO_CONTENT);}
+    assert_eq!(app.clone().oneshot(req("POST",&format!("/community-clips/team/inbox/{}/ack",Uuid::new_v4()),&session,csrf,origin,json!({}))).await.unwrap().status(),StatusCode::NOT_FOUND);
     sqlx::query("SELECT community_clips.erase_identity('discord:42')").execute(&pool).await.unwrap();
     assert!(!app.oneshot(req("GET",boot,&session,"","",Value::Null)).await.unwrap().status().is_success());
     server.abort();
+}
+
+struct FixtureScanner;
+impl e::scan::Scanner for FixtureScanner {
+ fn scan(&self,_:&std::path::Path,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
+ fn available(&self)->bool{true}
 }

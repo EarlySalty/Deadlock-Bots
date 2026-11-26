@@ -5,6 +5,7 @@ pub mod export;
 pub mod ingress;
 pub mod pg;
 pub mod probe;
+pub mod scan;
 pub mod store;
 pub mod worker;
 

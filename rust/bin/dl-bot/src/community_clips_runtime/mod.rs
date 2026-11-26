@@ -9,6 +9,7 @@ mod admin;
 mod fanout;
 mod review;
 mod owner;
+mod team;
 use std::sync::Arc;
 use dl_community_clips as a;
 use dl_community_clips_media as e;
@@ -113,10 +114,15 @@ impl Runtime {
                 // Privacy and local retirement stay reachable when activation is off.
                 if tokio::time::Instant::now()>=next_retention {
                     if me.lifecycle.tick().await.is_err(){tracing::warn!("CCS retention tick unavailable");}
+                    if team::monitor(&me).await.is_err(){tracing::warn!("CCS private health monitor unavailable");}
                     next_retention=tokio::time::Instant::now()+std::time::Duration::from_secs(60);
                 }
+                // Off cancels ordinary announcement/DM obligations durably; safety
+                // alerts continue through the same fenced journal.
+                if sqlx::query("SELECT community_clips.cancel_off_discord($1,$2)").bind(&me.guild).bind(me.active()).execute(&me.pool).await.is_ok(){
+                    if worker.run_once_mode(&guild,&mux,me.active()).await.is_err(){tracing::warn!("CCS outbox tick unavailable");}
+                }else{tracing::warn!("CCS off-policy gate unavailable");}
                 if me.active(){
-                    if worker.run_once(&guild,&mux).await.is_err(){tracing::warn!("CCS outbox tick unavailable");}
                     if me.import_original_once().await.is_err(){tracing::warn!("CCS original import pending");}
                 }
                 let _=lock.rollback().await;

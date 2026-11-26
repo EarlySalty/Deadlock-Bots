@@ -36,7 +36,7 @@ impl Consumer for Mux{
         // Unknown events are not silently acknowledged. D reads DB projections;
         // its SSE refresh is not an external consumer and needs no fake send.
         let consumers:&[&str]=match d.event_type.as_str(){
-            "discord.announce"|"creator.notify"=>&["community-clips-discord"],
+            "discord.announce"|"creator.notify"|"team.alert"=>&["community-clips-discord"],
             "publication.public"=>&["community-clips-media-retention","community-clips-ledger"],
             "retention.due"=>&["community-clips-media-retention"],
             "grant.changed"|"source.upserted"|"clip.blocked"|"project.changed"|"export.ready"|

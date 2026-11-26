@@ -14,7 +14,7 @@ fn db(_: sqlx::Error) -> Error {
 fn effect(key: &str) -> Result<Effect, Error> {
     match key.split_once(':').map(|(kind, _)| kind) {
         Some("panel") => Ok(Effect::Panel),
-        Some("announce") => Ok(Effect::Announcement),
+        Some("announce" | "team") => Ok(Effect::Announcement),
         Some("poll") => Ok(Effect::Poll),
         Some("dm") => Ok(Effect::Dm),
         _ => Err(Error::Invalid),
