@@ -458,6 +458,69 @@ fn native_policy() -> String {
         .replace("destinations = [\"isolated-storage\"]", "destinations = [\"isolated-storage\",\"native-test\"]")
 }
 
+#[tokio::test]
+async fn a21_native_source_actual_ledger_transaction() {
+    use a21_brain_contracts::resource_authority::{ResourceBinding, RuntimeResource};
+    use a21_brain_job::native_second_brain::regular::authority::{
+        install_review_schema, patch_count_revision, run_patch_count_cycle, PatchCountPlan,
+    };
+    use sqlx::postgres::{PgConnectOptions,PgPoolOptions};
+    assert_eq!(std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),Ok("throwaway-only"));
+    let url=std::env::var("CENTRAL_TEST_DSN").or_else(|_|std::env::var("DATABASE_URL")).unwrap();
+    let opts:PgConnectOptions=url.parse().unwrap();
+    assert_eq!(opts.get_database(),Some("dlcentral_test_a21_native"));
+    let start=0;
+    let end=604800;
+    let revision=patch_count_revision(start,end,2).unwrap();
+    let policy=native_policy().replace("deadlock.synthetic.source","deadlock.synthetic.patch-count")
+        .replace(&"a".repeat(64),&revision)
+        .replace("{operation=\"snapshot\",stage=\"pre_store\"",
+            "{operation=\"native_source\",stage=\"materialize\",service=\"company-brain-native\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"},{operation=\"snapshot\",stage=\"pre_store\"");
+    let f=fixture(Some(&policy),true,CACHE_MS).await;
+    let owner=f.db.pool();
+    install_review_schema(owner).await.unwrap();
+    sqlx::raw_sql("INSERT INTO brain.patch_events(legacy_patch_snapshot_id,patch_external_id,source_kind,posted_at,line_index,entity_type,change_type,raw_line,normalized_line,confidence,event_hash,created_at)
+        SELECT 1,'fixture','fixture',to_timestamp(t),t,'fixture','fixture','restricted-fixture-canary','restricted-fixture-canary',1,t::text,now()
+        FROM unnest(ARRAY[0,1,604800]) t;
+        CREATE ROLE brain_native_worker LOGIN PASSWORD 'fixture-native-worker';
+        GRANT USAGE ON SCHEMA brain,brain_feeder_native,brain_authority TO brain_native_worker;
+        GRANT SELECT(posted_at) ON brain.patch_events TO brain_native_worker;
+        GRANT SELECT ON brain_feeder_native.publisher_control TO brain_native_worker;
+        GRANT SELECT,INSERT ON brain_feeder_native.digest_runs,brain_feeder_native.digest_attempts,brain_feeder_native.publish_intents,brain_feeder_native.plan_runs,brain_feeder_native.model_errors,brain_feeder_native.source_receipts TO brain_native_worker;
+        GRANT USAGE ON ALL SEQUENCES IN SCHEMA brain_feeder_native TO brain_native_worker;
+        GRANT EXECUTE ON FUNCTION brain_authority.consume_runtime(text,text,text,text),brain_authority.runtime_bound(text,text) TO brain_native_worker;
+        UPDATE brain_feeder_native.publisher_control SET writer='native',generation=3 WHERE singleton;")
+        .execute(owner).await.unwrap();
+    let db:String=sqlx::query_scalar("SELECT current_database()").fetch_one(owner).await.unwrap();
+    let worker=PgPoolOptions::new().max_connections(2).connect_with(opts.database(&db).username("brain_native_worker").password("fixture-native-worker")).await.unwrap();
+    let plan=PatchCountPlan { request_id:"native-actual-1".into(),session_id:"native-actual-session".into(),release_id:"fixture-release".into(),manifest_sha256:"b".repeat(64),
+        resource:RuntimeResource {resource:ResourceBinding{resource_id:"deadlock.synthetic.patch-count".into(),profile_id:"fixture.private".into(),revision_sha256:revision},generation:0}};
+    let origin=format!("http://{}",f.addr);
+    let first=run_patch_count_cycle(&worker,start,end,&origin,NATIVE_TEST_TOKEN,plan.clone()).await.unwrap();
+    assert_eq!((first.input_count,first.output_count,first.partial),(2,1,true));
+    let raw:String=sqlx::query_scalar("SELECT canonical_snapshot::text FROM brain_feeder_native.digest_runs WHERE id=$1").bind(first.id).fetch_one(owner).await.unwrap();
+    assert!(!raw.contains("restricted-fixture-canary"));
+    assert!(run_patch_count_cycle(&worker,start,end,&origin,NATIVE_TEST_TOKEN,plan.clone()).await.is_err());
+    let mut next=plan.clone();next.request_id="native-actual-2".into();
+    let replay=run_patch_count_cycle(&worker,start,end,&origin,NATIVE_TEST_TOKEN,next).await.unwrap();
+    assert_eq!((first.id,&first.digest),(replay.id,&replay.digest));
+    assert_ne!(first.attempt,replay.attempt);
+    // Same registered revision no longer matches the materialized aggregate.
+    sqlx::query("UPDATE brain.patch_events SET posted_at=to_timestamp(2) WHERE line_index=604800").execute(owner).await.unwrap();
+    let mut bad=plan.clone();bad.request_id="native-actual-changed".into();
+    assert!(run_patch_count_cycle(&worker,start,end,&origin,NATIVE_TEST_TOKEN,bad).await.is_err());
+    let mut bad=plan.clone();bad.request_id="native-actual-generation".into();bad.resource.generation=1;
+    assert!(run_patch_count_cycle(&worker,start,end,&origin,NATIVE_TEST_TOKEN,bad).await.is_err());
+    let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM brain_feeder_native.digest_runs),(SELECT count(*) FROM brain_feeder_native.digest_attempts),(SELECT count(*) FROM brain_feeder_native.source_receipts),(SELECT count(*) FROM brain_authority.permit WHERE runtime_consumed_xid IS NOT NULL)").fetch_one(owner).await.unwrap();
+    assert_eq!(counts,(1,2,2,6));
+    let errors:i64=sqlx::query_scalar("SELECT count(*) FROM brain_feeder_native.model_errors WHERE reason='egress_denied'").fetch_one(owner).await.unwrap();
+    assert_eq!(errors,2);
+    assert!(f.sent.lock().unwrap().is_empty());
+    assert!(sqlx::query("SELECT raw_line FROM brain.patch_events").fetch_one(&worker).await.is_err());
+    assert!(sqlx::query("SELECT brain_authority.runtime_resources_current('{}'::jsonb)").fetch_one(&worker).await.is_err());
+    worker.close().await;
+}
+
 fn native_request(id: &str) -> dl_access_gate::resource::RuntimeRequest {
     use dl_access_gate::resource::*;
     RuntimeRequest {
