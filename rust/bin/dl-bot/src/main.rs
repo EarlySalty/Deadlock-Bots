@@ -1545,7 +1545,22 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .with_runtime_gate(
                 dl_access_gate::resource::PROVIDER_SERVICE,
                 dl_core::runtime_config::secret_value("COMPANY_BRAIN_PROVIDER_GATE_TOKEN"),
-            )?,
+            )?
+            .with_runtime_gate(
+                "company-brain-dashboard-browser",
+                dl_core::runtime_config::secret_value("COMPANY_BRAIN_DASHBOARD_BROWSER_GATE_TOKEN"),
+            )?
+            .with_runtime_gate(
+                "company-brain-operator-browser",
+                dl_core::runtime_config::secret_value("COMPANY_BRAIN_OPERATOR_BROWSER_GATE_TOKEN"),
+            )?
+            .with_runtime_gate(
+                "company-brain-review-browser",
+                dl_core::runtime_config::secret_value("COMPANY_BRAIN_REVIEW_BROWSER_GATE_TOKEN"),
+            )?
+            .with_browser_attest_key(dl_core::runtime_config::secret_value(
+                "COMPANY_BRAIN_BROWSER_ATTEST_KEY",
+            ))?,
     );
     mcp::spawn_retention_purge(central_pool.clone(), &operating.runtime.start)?;
     let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);

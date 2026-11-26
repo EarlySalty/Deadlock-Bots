@@ -22,6 +22,9 @@ const REVIEW_TEST_TOKEN: &str = "synthetic-review-test-token-0000000";
 const PUBLISHER_TEST_TOKEN: &str = "synthetic-publisher-test-token-0000";
 const ROUTE_TEST_TOKEN: &str = "synthetic-public-route-test-token-0";
 const LIFECYCLE_TEST_TOKEN: &str = "synthetic-lifecycle-test-token-0000";
+const BROWSER_TEST_TOKEN: &str = "synthetic-browser-test-token-0000000";
+const BROWSER_REVIEW_TOKEN: &str = "synthetic-browser-review-token-0000";
+const BROWSER_ATTEST_KEY: &str = "synthetic-browser-attest-key-00000000";
 const PROVIDER_TEST_TOKEN: &str = "synthetic-provider-test-token-000000";
 const RESTORE_TEST_TOKEN: &str = "synthetic-restore-test-token-00000";
 
@@ -281,6 +284,10 @@ async fn fixture_inner(
         .execute(&pool)
         .await
         .expect("provider egress fence");
+    sqlx::raw_sql(include_str!("browser_session_fence.sql"))
+        .execute(&pool)
+        .await
+        .expect("browser session fence");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -298,6 +305,18 @@ async fn fixture_inner(
             Some(NATIVE_TEST_TOKEN.into()),
         )
         .expect("native fixture gate")
+        .with_browser_attest_key(Some(BROWSER_ATTEST_KEY.into()))
+        .unwrap()
+        .with_runtime_gate(
+            "company-brain-dashboard-browser",
+            Some(BROWSER_TEST_TOKEN.into()),
+        )
+        .unwrap()
+        .with_runtime_gate(
+            "company-brain-review-browser",
+            Some(BROWSER_REVIEW_TOKEN.into()),
+        )
+        .unwrap()
         .with_runtime_gate(
             dl_access_gate::resource::PROVIDER_SERVICE,
             Some(PROVIDER_TEST_TOKEN.into()),
@@ -891,6 +910,280 @@ async fn provider_egress_rechecks_generation_after_durable_claim() {
     let replay: ProviderReceipt = provider_post(&fixture, &req).await.json().await.unwrap();
     assert_eq!(replay.state, ProviderEffectState::Unknown);
     assert!(fixture.sent.lock().unwrap().is_empty());
+}
+
+fn browser_policy() -> String {
+    human_runtime_policy()
+        .replace(
+            "company-brain-dashboard-human",
+            "company-brain-dashboard-browser",
+        )
+        .replace(
+            "company-brain-operator-human",
+            "company-brain-operator-browser",
+        )
+        .replace("company-brain-review-human", "company-brain-review-browser")
+}
+
+fn browser_proof(
+    id: &str,
+    session: &str,
+    csrf: &str,
+    user: u64,
+    op: dl_access_gate::resource::RuntimeOperation,
+) -> dl_access_gate::resource::RuntimeBrowserProof {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    let mut request = native_request(id);
+    let hash = hex::encode(Sha256::digest(session));
+    request.session_id = format!("dashboard.{hash}");
+    request.human_actor_sha256 = Some(hex::encode(Sha256::digest(format!(
+        "company-brain-browser-v1:{hash}:{user}"
+    ))));
+    request.binding.operation = op;
+    request.binding.stage = if op == RuntimeOperation::Review {
+        Stage::Effect
+    } else {
+        Stage::Prefilter
+    };
+    request.binding.service = op.browser_service().unwrap().into();
+    request.binding.recipient = "human-actor".into();
+    RuntimeBrowserProof {
+        request,
+        session_token: session.into(),
+        csrf_token: csrf.into(),
+    }
+}
+
+async fn seed_browser_session(
+    fixture: &Fixture,
+    proof: &dl_access_gate::resource::RuntimeBrowserProof,
+    user: u64,
+    signed: bool,
+    expired: bool,
+) {
+    use sha2::{Digest, Sha256};
+    let now = chrono::Utc::now().timestamp();
+    let attestation = if signed {
+        dl_webcore::session::SessionCodec::new(Some(BROWSER_ATTEST_KEY.into())).sign(
+            &std::collections::BTreeMap::from([
+                ("kind".into(), json!("company-brain-browser-v1")),
+                ("user_id".into(), json!(user.to_string())),
+                (
+                    "session_sha256".into(),
+                    json!(hex::encode(Sha256::digest(&proof.session_token))),
+                ),
+                (
+                    "csrf_sha256".into(),
+                    json!(hex::encode(Sha256::digest(&proof.csrf_token))),
+                ),
+                ("exp".into(), json!(now + 3600)),
+            ]),
+        )
+    } else {
+        None
+    };
+    let data = json!({"user_id":user,"username":"fixture","display_name":"fixture","reason":"fixture","access_level":"full","csrf_token":proof.csrf_token,"created_at":now,"last_seen_at":now,"expires_at":if expired{now-1}else{now+3600},"oauth_attestation":attestation});
+    dl_central_db::kv::set(
+        fixture.db.pool(),
+        "dl_dashboard_admin_session",
+        &proof.session_token,
+        &data.to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn browser_authority_live_session_actor_and_revocation() {
+    use dl_access_gate::resource::*;
+    let fixture = fixture(Some(&browser_policy()), true, CACHE_MS).await;
+    let session = "s".repeat(43);
+    let csrf = "z".repeat(43);
+    let proof = browser_proof(
+        "browser-one",
+        &session,
+        &csrf,
+        102,
+        RuntimeOperation::Dashboard,
+    );
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            NATIVE_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        401
+    );
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    seed_browser_session(&fixture, &proof, 102, false, false).await;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    seed_browser_session(&fixture, &proof, 102, true, true).await;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    seed_browser_session(&fixture, &proof, 102, true, false).await;
+    let mut changed = proof.clone();
+    changed.csrf_token = "d".repeat(43);
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_TEST_TOKEN,
+            &changed
+        )
+        .await
+        .status(),
+        403
+    );
+    changed = proof.clone();
+    changed.request.human_actor_sha256 = Some("d".repeat(64));
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_TEST_TOKEN,
+            &changed
+        )
+        .await
+        .status(),
+        403
+    );
+    let response = resource_post(
+        &fixture,
+        BROWSER_RUNTIME_AUTHORIZE_PATH,
+        BROWSER_TEST_TOKEN,
+        &proof,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let d: RuntimeDecision = response.json().await.unwrap();
+    assert!(d.matches_at(&proof.request, chrono::Utc::now().timestamp_millis() as u64));
+    let wire = serde_json::to_string(&proof.request).unwrap();
+    assert!(!wire.contains(&session));
+    assert!(!wire.contains(&csrf));
+    dl_central_db::kv::delete(fixture.db.pool(), "dl_dashboard_admin_session", &session)
+        .await
+        .unwrap();
+    let consumed: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&d.decision_id)
+        .bind(&d.policy_epoch)
+        .bind(&d.policy_digest)
+        .bind(&wire)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert!(!consumed);
+    let review = browser_proof(
+        "browser-review",
+        &"r".repeat(43),
+        &"t".repeat(43),
+        102,
+        RuntimeOperation::Review,
+    );
+    seed_browser_session(&fixture, &review, 102, true, false).await;
+    let response = resource_post(
+        &fixture,
+        BROWSER_RUNTIME_AUTHORIZE_PATH,
+        BROWSER_REVIEW_TOKEN,
+        &review,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let d: RuntimeDecision = response.json().await.unwrap();
+    let wire = serde_json::to_string(&review.request).unwrap();
+    let mut tx = fixture.db.pool().begin().await.unwrap();
+    let consumed: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&d.decision_id)
+        .bind(&d.policy_epoch)
+        .bind(&d.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(consumed);
+    let bound: bool = sqlx::query_scalar("SELECT brain_authority.runtime_bound($1,$2)")
+        .bind(&d.decision_id)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(bound);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_REVIEW_TOKEN,
+            &review
+        )
+        .await
+        .status(),
+        403
+    );
+    let mut wrong = review.clone();
+    wrong.request.request_id = "browser-wrong-session".into();
+    wrong.session_token = session;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_REVIEW_TOKEN,
+            &wrong
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["6"]}));
+    let mut revoked = review;
+    revoked.request.request_id = "browser-revoked".into();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            BROWSER_RUNTIME_AUTHORIZE_PATH,
+            BROWSER_REVIEW_TOKEN,
+            &revoked
+        )
+        .await
+        .status(),
+        403
+    );
 }
 
 fn human_runtime_policy() -> String {

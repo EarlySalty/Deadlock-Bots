@@ -31,9 +31,11 @@ pub use delegation::{
     delegated_authorize_post, delegated_delivery_post, delegated_receipt_post,
     delegated_recovery_post,
 };
+mod browser;
 mod fence;
 mod policy;
 mod profiles;
+pub use browser::browser_runtime_authorize_post;
 mod provider;
 mod record;
 pub use provider::{provider_dispatch_post, provider_receipt_post};

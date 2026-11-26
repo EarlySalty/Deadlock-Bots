@@ -61,6 +61,7 @@ pub struct McpState {
     resource_gate_token: Option<String>,
     delegated_gate_token: Option<String>,
     runtime_gate_tokens: std::collections::BTreeMap<String, String>,
+    browser_attest_key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -143,6 +144,7 @@ impl McpState {
             resource_gate_token: None,
             delegated_gate_token: None,
             runtime_gate_tokens: std::collections::BTreeMap::new(),
+            browser_attest_key: None,
         })
     }
 
@@ -235,7 +237,11 @@ impl McpState {
                 Restore,
             ]
             .iter()
-            .any(|op| op.service() == Some(service) || op.human_service() == Some(service))
+            .any(|op| {
+                op.service() == Some(service)
+                    || op.human_service() == Some(service)
+                    || op.browser_service() == Some(service)
+            })
         {
             bail!("unknown runtime service");
         }
@@ -255,6 +261,19 @@ impl McpState {
         Ok(self)
     }
 
+    /// Separate key used to verify native OAuth session provenance, not a bearer.
+    pub fn with_browser_attest_key(mut self, key: Option<String>) -> Result<Self> {
+        if key
+            .as_ref()
+            .is_some_and(|k| k.len() < 32 || k.len() > 4096 || k.chars().any(char::is_whitespace))
+        {
+            bail!("invalid browser attestation key");
+        }
+        self.browser_attest_key = key;
+        self.ensure_distinct_tokens()?;
+        Ok(self)
+    }
+
     fn ensure_distinct_tokens(&self) -> Result<()> {
         let tokens = [
             Some(self.auth_token.as_str()),
@@ -262,6 +281,7 @@ impl McpState {
             self.gate_token.as_deref(),
             self.resource_gate_token.as_deref(),
             self.delegated_gate_token.as_deref(),
+            self.browser_attest_key.as_deref(),
         ];
         let tokens: Vec<&str> = tokens
             .into_iter()
@@ -330,6 +350,10 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::PROVIDER_RECEIPT_PATH,
             post(gate::provider_receipt_post),
+        )
+        .route(
+            dl_access_gate::resource::BROWSER_RUNTIME_AUTHORIZE_PATH,
+            post(gate::browser_runtime_authorize_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

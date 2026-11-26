@@ -65,6 +65,7 @@ struct Inner {
     oauth: OAuthClient,
     states: OAuthStateStore,
     sessions: SessionStore,
+    browser_session_codec: dl_webcore::session::SessionCodec,
     lookup: Arc<dyn MemberLookup>,
     names: Arc<dyn NameResolver>,
     ai: Option<Arc<dyn dl_ai::ChatProvider>>,
@@ -122,7 +123,7 @@ impl DashboardApp {
         names: Arc<dyn NameResolver>,
         ai: Option<Arc<dyn dl_ai::ChatProvider>>,
     ) -> Result<Self, DashboardDbError> {
-        Self::build(cfg, pool, lookup, names, ai, true).await
+        Self::build(cfg, pool, lookup, names, ai, true, None).await
     }
 
     async fn build(
@@ -132,6 +133,7 @@ impl DashboardApp {
         names: Arc<dyn NameResolver>,
         ai: Option<Arc<dyn dl_ai::ChatProvider>>,
         lagebild_enabled: bool,
+        browser_attestation_key: Option<String>,
     ) -> Result<Self, DashboardDbError> {
         let oauth = OAuthClient::new(
             cfg.discord_client_id.clone(),
@@ -150,6 +152,13 @@ impl DashboardApp {
                 oauth,
                 states,
                 sessions,
+                browser_session_codec: dl_webcore::session::SessionCodec::new(
+                    browser_attestation_key.filter(|key| {
+                        key.len() >= 32
+                            && key.len() <= 4096
+                            && !key.chars().any(char::is_whitespace)
+                    }),
+                ),
                 lookup,
                 names,
                 ai,
@@ -172,7 +181,16 @@ impl DashboardApp {
         } else {
             None
         };
-        Self::build(cfg, pool, lookup, names, ai, lagebild_enabled).await
+        Self::build(
+            cfg,
+            pool,
+            lookup,
+            names,
+            ai,
+            lagebild_enabled,
+            dl_core::runtime_config::secret_value("COMPANY_BRAIN_BROWSER_ATTEST_KEY"),
+        )
+        .await
     }
 
     fn cfg(&self) -> &DashboardConfig {
@@ -1003,7 +1021,7 @@ async fn own_login_complete(
     let session_id = match app
         .inner
         .sessions
-        .create(
+        .create_oauth(
             NewSession {
                 user_id,
                 username: user.username.clone(),
@@ -1012,6 +1030,7 @@ async fn own_login_complete(
                 access_level: level,
             },
             now,
+            &app.inner.browser_session_codec,
         )
         .await
     {
@@ -2424,6 +2443,125 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[tokio::test]
+    async fn native_oauth_callback_attests_only_live_browser_session() {
+        use sha2::{Digest, Sha256};
+        let key = "synthetic-native-browser-attest-key-000000";
+        let api = mock_discord(json!([])).await;
+        let mut cfg = twitch_link_cfg(&api);
+        cfg.owner_user_id = 4242;
+        let dir = tempfile::tempdir().unwrap();
+        cfg.data_dir = dir.path().to_path_buf();
+        let db = dl_central_db::testing::test_pool().await.unwrap();
+        let app = DashboardApp::build(
+            cfg,
+            db.pool().clone(),
+            Arc::new(NoMemberLookup),
+            Arc::new(NoNameResolver),
+            None,
+            false,
+            Some(key.into()),
+        )
+        .await
+        .unwrap();
+        let router = router(app.clone());
+        let login = router
+            .clone()
+            .oneshot(loopback_get("/auth/discord/login"))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::FOUND);
+        let state = query_param(
+            login
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "state",
+        );
+        assert!(!state.is_empty());
+        let response = router
+            .clone()
+            .oneshot(loopback_get(&format!(
+                "/auth/discord/callback?state={state}&code=controlled-code"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let session_id = cookie.strip_prefix("master_dash_session=").unwrap();
+        let headers = headers_with("cookie", cookie);
+        let session = app.session_from_headers(&headers).await.unwrap().unwrap();
+        assert_eq!(session.user_id, 4242);
+        let raw = dl_central_db::kv::get(db.pool(), "dl_dashboard_admin_session", session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let row: Value = serde_json::from_str(&raw).unwrap();
+        let codec = dl_webcore::session::SessionCodec::new(Some(key.into()));
+        let proof = codec
+            .verify(row["oauth_attestation"].as_str().unwrap(), now_unix())
+            .unwrap();
+        assert_eq!(proof["kind"], "company-brain-browser-v1");
+        assert_eq!(proof["user_id"], "4242");
+        assert_eq!(
+            proof["session_sha256"],
+            hex::encode(Sha256::digest(session_id))
+        );
+        assert_eq!(
+            proof["csrf_sha256"],
+            hex::encode(Sha256::digest(&session.csrf_token))
+        );
+        // A different SessionStore loaded before logout cannot resurrect the row.
+        let stale = SessionStore::persistent(db.pool().clone(), 3600, now_unix_f64())
+            .await
+            .unwrap();
+        app.inner.sessions.remove(session_id).await.unwrap();
+        assert!(stale
+            .touch(session_id, now_unix_f64())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            dl_central_db::kv::get(db.pool(), "dl_dashboard_admin_session", session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(app
+            .inner
+            .sessions
+            .import(
+                session_id,
+                NewSession {
+                    user_id: 4242,
+                    username: "import".into(),
+                    display_name: "import".into(),
+                    reason: "twitch_dashboard_import".into(),
+                    access_level: AccessLevel::Full
+                },
+                None,
+                now_unix_f64()
+            )
+            .await
+            .unwrap());
+        let raw = dl_central_db::kv::get(db.pool(), "dl_dashboard_admin_session", session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let row: Value = serde_json::from_str(&raw).unwrap();
+        assert!(row.get("oauth_attestation").is_none());
+    }
+
     fn twitch_link_cfg(api_base: &str) -> DashboardConfig {
         let api_base = api_base.to_string();
         DashboardConfig::from_lookup(move |key| match key {
@@ -3355,6 +3493,7 @@ mod visual_brain_route_tests {
                 cfg,
                 pool,
                 sessions,
+                browser_session_codec: None,
                 lookup: Arc::new(BrokerMemberLookup::new("http://127.0.0.1:1")),
                 names: Arc::new(BrokerNameResolver::new("http://127.0.0.1:1")),
                 ai: None,

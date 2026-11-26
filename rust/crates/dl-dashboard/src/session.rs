@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use dl_webcore::session::SessionCodec;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::config::AccessLevel;
@@ -33,6 +35,7 @@ pub struct Session {
     pub created_at: f64,
     pub last_seen_at: f64,
     pub expires_at: f64,
+    oauth_attestation: Option<String>,
 }
 
 impl Session {
@@ -85,8 +88,28 @@ impl SessionStore {
 
     /// Legt eine neue Session an und liefert ihre opake ID.
     pub async fn create(&self, new: NewSession, now: f64) -> DashboardDbResult<String> {
+        self.create_inner(new, now, None).await
+    }
+
+    /// Only the completed native OAuth callback may request this attestation.
+    /// SSO imports and generic session creation cannot produce it.
+    pub(crate) async fn create_oauth(
+        &self,
+        new: NewSession,
+        now: f64,
+        codec: &SessionCodec,
+    ) -> DashboardDbResult<String> {
+        self.create_inner(new, now, Some(codec)).await
+    }
+
+    async fn create_inner(
+        &self,
+        new: NewSession,
+        now: f64,
+        codec: Option<&SessionCodec>,
+    ) -> DashboardDbResult<String> {
         let session_id = token::session_token();
-        let session = Session {
+        let mut session = Session {
             user_id: new.user_id,
             username: new.username,
             display_name: new.display_name,
@@ -96,7 +119,31 @@ impl SessionStore {
             created_at: now,
             last_seen_at: now,
             expires_at: now + self.ttl_secs,
+            oauth_attestation: None,
         };
+        if session.has_full_access() {
+            if let Some(codec) = codec {
+                // Fixed absolute lifetime, independent of the ordinary sliding session TTL.
+                let exp = (now + self.ttl_secs.min(3600.0)).floor() as i64;
+                let payload = std::collections::BTreeMap::from([
+                    ("kind".into(), serde_json::json!("company-brain-browser-v1")),
+                    (
+                        "user_id".into(),
+                        serde_json::json!(session.user_id.to_string()),
+                    ),
+                    (
+                        "session_sha256".into(),
+                        serde_json::json!(hex::encode(Sha256::digest(&session_id))),
+                    ),
+                    (
+                        "csrf_sha256".into(),
+                        serde_json::json!(hex::encode(Sha256::digest(&session.csrf_token))),
+                    ),
+                    ("exp".into(), serde_json::json!(exp)),
+                ]);
+                session.oauth_attestation = codec.sign(&payload);
+            }
+        }
         {
             let mut map = self.guard();
             prune_expired(&mut map, now);
@@ -130,6 +177,7 @@ impl SessionStore {
             created_at: now,
             last_seen_at: now,
             expires_at: expires_at.unwrap_or(now + self.ttl_secs),
+            oauth_attestation: None,
         };
         {
             let mut map = self.guard();
@@ -146,6 +194,42 @@ impl SessionStore {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Ok(None);
+        }
+        if let Some(pool) = self.pool.as_ref() {
+            // The persistent row, not a cache, decides validity. Lock/update
+            // existing rows only: logout/overwrite cannot be undone by stale cache.
+            let mut tx = pool.begin().await?;
+            let raw: Option<String> =
+                sqlx::query_scalar("SELECT v FROM bot.kv_store WHERE ns=$1 AND k=$2 FOR UPDATE")
+                    .bind(SESSION_KV_NAMESPACE)
+                    .bind(session_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(mut session) = raw
+                .and_then(|v| serde_json::from_str::<PersistedSession>(&v).ok())
+                .and_then(PersistedSession::into_session)
+            else {
+                tx.rollback().await?;
+                self.guard().remove(session_id);
+                return Ok(None);
+            };
+            if session.expires_at <= now {
+                tx.rollback().await?;
+                self.guard().remove(session_id);
+                return Ok(None);
+            }
+            session.last_seen_at = now;
+            session.expires_at = now + self.ttl_secs;
+            let payload = serde_json::to_string(&PersistedSession::from(&session))?;
+            sqlx::query("UPDATE bot.kv_store SET v=$3 WHERE ns=$1 AND k=$2")
+                .bind(SESSION_KV_NAMESPACE)
+                .bind(session_id)
+                .bind(payload)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            self.guard().insert(session_id.to_owned(), session.clone());
+            return Ok(Some(session));
         }
         let result = {
             let mut map = self.guard();
@@ -206,6 +290,8 @@ struct PersistedSession {
     created_at: f64,
     last_seen_at: f64,
     expires_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_attestation: Option<String>,
 }
 
 impl From<&Session> for PersistedSession {
@@ -220,6 +306,7 @@ impl From<&Session> for PersistedSession {
             created_at: session.created_at,
             last_seen_at: session.last_seen_at,
             expires_at: session.expires_at,
+            oauth_attestation: session.oauth_attestation.clone(),
         }
     }
 }
@@ -241,6 +328,7 @@ impl PersistedSession {
             created_at: self.created_at,
             last_seen_at: self.last_seen_at,
             expires_at: self.expires_at,
+            oauth_attestation: self.oauth_attestation,
         })
     }
 }

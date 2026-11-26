@@ -432,6 +432,39 @@ impl RuntimeOperation {
 
 pub const HUMAN_RUNTIME_AUTHORIZE_PATH: &str = "/gate/v2/human-runtime-authorize";
 
+/// Raw browser credentials are ephemeral and intentionally do not implement Debug.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeBrowserProof {
+    pub request: RuntimeRequest,
+    pub session_token: String,
+    pub csrf_token: String,
+}
+
+impl RuntimeBrowserProof {
+    pub fn valid(&self) -> bool {
+        self.request.browser_ingress()
+            && [&self.session_token, &self.csrf_token].iter().all(|s| {
+                s.len() == 43
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+    }
+}
+
+pub const BROWSER_RUNTIME_AUTHORIZE_PATH: &str = "/gate/v2/browser-runtime-authorize";
+
+impl RuntimeOperation {
+    pub fn browser_service(self) -> Option<&'static str> {
+        match self {
+            Self::Dashboard => Some("company-brain-dashboard-browser"),
+            Self::Operator => Some("company-brain-operator-browser"),
+            Self::Review => Some("company-brain-review-browser"),
+            _ => None,
+        }
+    }
+}
+
 impl RuntimeRequest {
     pub fn valid(&self) -> bool {
         self.schema_version == AUTHORITY_VERSION
@@ -477,6 +510,20 @@ impl RuntimeRequest {
             && self.human_actor_sha256.as_ref().is_some_and(|actor| {
                 lower_hex(actor, 64) && self.session_id == format!("discord.{actor}")
             })
+    }
+
+    pub fn browser_ingress(&self) -> bool {
+        self.valid()
+            && self.binding.operation.browser_service() == Some(self.binding.service.as_str())
+            && self.binding.recipient == "human-actor"
+            && self
+                .session_id
+                .strip_prefix("dashboard.")
+                .is_some_and(|s| lower_hex(s, 64))
+            && self
+                .human_actor_sha256
+                .as_ref()
+                .is_some_and(|s| lower_hex(s, 64))
     }
 
     pub fn native_service(&self) -> bool {

@@ -356,6 +356,52 @@ impl FencePublisher {
         })
     }
 
+    pub(super) async fn browser_session(
+        &self,
+        proof: &dl_access_gate::resource::RuntimeBrowserProof,
+    ) -> Option<(i64, String, String)> {
+        sqlx::query_as(
+            "SELECT user_id,attestation,proof_hash FROM brain_authority.browser_session($1,$2)",
+        )
+        .bind(&proof.session_token)
+        .bind(&proof.csrf_token)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()?
+    }
+
+    pub(super) async fn issue_browser_runtime(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+        proof: &dl_access_gate::resource::RuntimeBrowserProof,
+        proof_hash: &str,
+    ) -> bool {
+        let Some((policy, digest)) = self.sync().await else {
+            return false;
+        };
+        if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
+            return false;
+        }
+        let Ok(expiry) = i64::try_from(decision.expires_at_ms) else {
+            return false;
+        };
+        sqlx::query_scalar::<_, bool>(
+            "SELECT brain_authority.issue_browser_runtime_permit($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(&decision.decision_id)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(wire)
+        .bind(expiry)
+        .bind(&proof.session_token)
+        .bind(&proof.csrf_token)
+        .bind(proof_hash)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
+    }
+
     pub(super) async fn claim_provider(
         &self,
         decision: &dl_access_gate::resource::RuntimeDecision,
