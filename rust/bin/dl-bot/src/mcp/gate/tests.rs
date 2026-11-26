@@ -271,6 +271,275 @@ async fn resource_post(
         .expect("fixture response")
 }
 
+// Agent21: exact Brain client and the native gate fixture in one process.
+// Only synthetic resources, disposable DB, loopback and rollback-only staging.
+#[tokio::test]
+async fn a21_typed_authority_import_staging_contract() {
+    use a21_brain_contracts::{
+        resource_authority::Stage,
+        source::SourcePolicy,
+        value::{Observed, UnknownReason},
+        RequestDeadline, SourceVisibility,
+    };
+    use a21_brain_job::knowledge_ingest::{
+        self as ingest,
+        authority_admission::{exercise_rollback_only, request_for, Admission},
+        Approval, ApprovalAuthority, Classification, Entry, Manifest, Provenance,
+    };
+    use a21_brain_policy::resource_authority::ResourceAuthorityClient;
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+        Ok("throwaway-only")
+    );
+    let url = std::env::var("DATABASE_URL").unwrap();
+    assert!(url.ends_with("/dlcentral_test_a21_authority"));
+    let stage_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "synthetic git fixture failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/EarlySalty/Deadlock-Brain.git",
+    ]);
+    std::fs::create_dir_all(repo.path().join("knowledge/public")).unwrap();
+    std::fs::create_dir_all(repo.path().join("knowledge/company")).unwrap();
+    let rows = [
+        (
+            "deadlock.synthetic.public",
+            "knowledge/public/a.md",
+            "fixture.public",
+            "# Synthetic public\n",
+            Classification::Public,
+            Some("fixture-public".to_string()),
+        ),
+        (
+            "deadlock.synthetic.private",
+            "knowledge/company/b.md",
+            "fixture.private",
+            "# Synthetic protected canary\n",
+            Classification::Confidential,
+            None,
+        ),
+    ];
+    for (_, path, _, body, _, _) in &rows {
+        std::fs::write(repo.path().join(path), body).unwrap();
+    }
+    git(&["add", "knowledge"]);
+    git(&[
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let manifest = Manifest {
+        contract_version: ingest::CONTRACT.into(),
+        commit: commit.clone(),
+        release_id: "synthetic-fixture".into(),
+        policy_revision: "a".repeat(64),
+        entries: rows
+            .iter()
+            .map(|(id, path, profile, body, class, alias)| Entry {
+                resource_id: (*id).into(),
+                path: (*path).into(),
+                profile: (*profile).into(),
+                content_sha256: hex::encode(Sha256::digest(body.as_bytes())),
+                classification: *class,
+                provenance: vec![Provenance {
+                    source_repo: "Synthetic".into(),
+                    source_commit: commit.clone(),
+                    source_path: (*path).into(),
+                }],
+                public_id: alias.clone(),
+            })
+            .collect(),
+    };
+    let request = request_for(&manifest, "staging-ok", "synthetic-stage").unwrap();
+    let mut policy_text=format!("{POLICY}\n[strict_import]\nenabled = true\nshadow = false\nallow_activation = true\nrelease_id = \"{}\"\nmanifest_sha256 = \"{}\"\n",request.release_id,request.manifest_sha256);
+    for resource in &request.resources {
+        policy_text.push_str(&format!(
+            "[strict_import.resources.\"{}\"]\nprofile_id = \"{}\"\nrevision_sha256 = \"{}\"\n",
+            resource.resource_id, resource.profile_id, resource.revision_sha256
+        ));
+    }
+    let f = fixture(Some(&policy_text), true, CACHE_MS).await;
+    let origin = format!("http://{}", f.addr);
+    struct FixtureClassification;
+    impl ApprovalAuthority for FixtureClassification {
+        fn approve(&self, m: &Manifest, e: &Entry) -> anyhow::Result<Approval> {
+            let public = e.classification == Classification::Public;
+            Ok(Approval {
+                contract_version: ingest::CONTRACT.into(),
+                commit: m.commit.clone(),
+                release_id: m.release_id.clone(),
+                policy_revision: m.policy_revision.clone(),
+                entry: e.clone(),
+                policy: SourcePolicy {
+                    visibility: if public {
+                        SourceVisibility::Public
+                    } else {
+                        SourceVisibility::Private
+                    },
+                    allowed_scopes: std::collections::BTreeSet::from(["synthetic.scope".into()]),
+                    authorization_ref: Observed::known("synthetic-classification-only".into()),
+                    license: Observed::unknown(UnknownReason::NotPresent),
+                    publication_allowed: public,
+                    provider_egress_allowed: false,
+                    raw_retention_allowed: false,
+                },
+            })
+        }
+    }
+    exercise_rollback_only(
+        &stage_pool,
+        origin.clone(),
+        RESOURCE_TEST_TOKEN.into(),
+        repo.path().into(),
+        manifest.clone(),
+        "staging-ok".into(),
+        FixtureClassification,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    let no_temp: bool = sqlx::query_scalar("SELECT to_regclass('pg_temp.a21_quarantine') IS NULL")
+        .fetch_one(&stage_pool)
+        .await
+        .unwrap();
+    assert!(no_temp);
+    // Duplicate admission and an altered manifest are denied by actual gate.
+    let m = manifest.clone();
+    let o = origin.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = ResourceAuthorityClient::new(&o, RESOURCE_TEST_TOKEN.into()).unwrap();
+        let deadline = RequestDeadline::after(Duration::from_secs(20));
+        assert!(Admission::begin(&c, &deadline, &m, "staging-ok", "synthetic-stage").is_err());
+        let mut bad = m.clone();
+        bad.entries[0].content_sha256 = "f".repeat(64);
+        assert!(Admission::begin(&c, &deadline, &bad, "tampered", "synthetic-stage").is_err());
+        let chain =
+            Admission::begin(&c, &deadline, &m, "exact-transition", "synthetic-stage").unwrap();
+        let mut changed = m.clone();
+        changed.entries[0].provenance[0].source_path = "other.md".into();
+        assert!(chain.advance(&changed, Stage::PreStore).is_err());
+        let chain = Admission::begin(&c, &deadline, &m, "wrong-stage", "synthetic-stage").unwrap();
+        assert!(chain.advance(&m, Stage::PreActivate).is_err());
+        let chain = Admission::begin(&c, &deadline, &m, "expired", "synthetic-stage").unwrap();
+        std::thread::sleep(Duration::from_millis(5100));
+        assert!(chain.advance(&m, Stage::PreStore).is_err());
+    })
+    .await
+    .unwrap();
+    // A second raw recheck on the same server permit loses the race.
+    let raw: dl_access_gate::resource::ResourceRequest = serde_json::from_value(
+        serde_json::to_value(request_for(&manifest, "raw-race", "synthetic-stage").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let response = resource_post(
+        &f,
+        dl_access_gate::resource::AUTHORIZE_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &raw,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let decision: dl_access_gate::resource::ResourceDecision = response.json().await.unwrap();
+    let mut next = raw;
+    next.stage = dl_access_gate::resource::Stage::PreStore;
+    let recheck = dl_access_gate::resource::RecheckRequest {
+        previous_decision_id: decision.decision_id,
+        policy_epoch: decision.policy_epoch,
+        policy_digest: decision.policy_digest,
+        request: next,
+    };
+    let (a, b) = tokio::join!(
+        resource_post(
+            &f,
+            dl_access_gate::resource::RECHECK_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &recheck
+        ),
+        resource_post(
+            &f,
+            dl_access_gate::resource::RECHECK_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &recheck
+        )
+    );
+    assert!(matches!(
+        (a.status().as_u16(), b.status().as_u16()),
+        (200, 403) | (403, 200)
+    ));
+    // Revoke after the staged writes and before PreActivate. Rollback is
+    // mandatory even if the authority no longer admits the request.
+    let policy_file = f.dir.path().join("access-gate.toml");
+    let revoked_file = policy_file.clone();
+    let revoked = exercise_rollback_only(
+        &stage_pool,
+        origin.clone(),
+        RESOURCE_TEST_TOKEN.into(),
+        repo.path().into(),
+        manifest.clone(),
+        "staging-revoked".into(),
+        FixtureClassification,
+        move || {
+            std::fs::remove_file(revoked_file)?;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(revoked.is_err());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('pg_temp.a21_quarantine') IS NULL")
+            .fetch_one(&stage_pool)
+            .await
+            .unwrap()
+    );
+    // Reinstalling an identical policy creates a new epoch; do not
+    // treat a prior final-stage permit as a storage transaction fence.
+    std::fs::write(&policy_file, policy_text).unwrap();
+    let m = manifest.clone();
+    let o = origin.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = ResourceAuthorityClient::new(&o, RESOURCE_TEST_TOKEN.into()).unwrap();
+        let d = RequestDeadline::after(Duration::from_secs(20));
+        let admission = Admission::begin(&c, &d, &m, "no-atomic-fence", "synthetic-stage")
+            .unwrap()
+            .advance(&m, Stage::PreStore)
+            .unwrap()
+            .advance(&m, Stage::PreActivate)
+            .unwrap();
+        assert!(admission.require_atomic_activation(&m).is_err());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn resource_authority_binds_manifest_epoch_and_consumes_recheck_once() {
     use dl_access_gate::resource::*;
