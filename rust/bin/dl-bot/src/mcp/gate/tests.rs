@@ -761,15 +761,25 @@ async fn a21_typed_authority_import_staging_contract() {
 /// Real max-size request and full Git -> Gate -> projection transaction.
 #[tokio::test]
 async fn a21_full_4096_manifest_fenced_projection() {
-    a21_full_manifest(4096).await;
+    a21_full_manifest(4096, None).await;
 }
 
 #[tokio::test]
 async fn a21_full_647_manifest_fenced_projection() {
-    a21_full_manifest(647).await;
+    a21_full_manifest(647, None).await;
 }
 
-async fn a21_full_manifest(size: usize) {
+mod a21_projection_fault;
+#[tokio::test]
+async fn a21_commit_fault_before_server_commit() {
+    a21_full_manifest(2, Some(a21_projection_fault::Fault::BeforeCommit)).await;
+}
+#[tokio::test]
+async fn a21_commit_fault_after_server_commit() {
+    a21_full_manifest(2, Some(a21_projection_fault::Fault::AfterServerCommit)).await;
+}
+
+async fn a21_full_manifest(size: usize, fault: Option<a21_projection_fault::Fault>) {
     use a21_brain_contracts::{
         resource_authority::Stage,
         source::SourcePolicy,
@@ -944,8 +954,14 @@ async fn a21_full_manifest(size: usize) {
     .unwrap();
     let preparation_ms = begin.elapsed().as_millis();
     let start = std::time::Instant::now();
+    let proxy = if let Some(mode) = fault {
+        Some(a21_projection_fault::start(&writer, mode).await.unwrap())
+    } else {
+        None
+    };
+    let write_pool = proxy.as_ref().map_or(&writer, |p| &p.pool);
     let receipt = ingest::pg_projection::persist_authorized(
-        &writer,
+        write_pool,
         &prepared,
         &ClassificationFixture,
         &decision,
@@ -954,7 +970,49 @@ async fn a21_full_manifest(size: usize) {
     .await
     .unwrap();
     let write_ms = start.elapsed().as_millis();
+    if let Some(proxy) = &proxy {
+        assert!(
+            proxy.fired.load(std::sync::atomic::Ordering::SeqCst),
+            "actual commit fault not injected"
+        );
+        proxy.pool.close().await;
+    }
+    if fault == Some(a21_projection_fault::Fault::BeforeCommit) {
+        assert_eq!(receipt, ingest::pg_projection::CommitKnowledge::Unknown);
+        assert_eq!(
+            ingest::pg_projection::resolve_projection_commit(&writer, &decision).await,
+            ingest::pg_projection::CommitKnowledge::Unknown
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.releases")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_authority.projection_receipt")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT consumed_xid IS NULL FROM brain_authority.permit WHERE id=$1"
+        )
+        .bind(&decision.decision_id)
+        .fetch_one(pool)
+        .await
+        .unwrap());
+        eprintln!(
+            "A21 actual TCP close before COMMIT: unknown, no projection or receipt, no replay"
+        );
+        return;
+    }
     assert_eq!(receipt, ingest::pg_projection::CommitKnowledge::Committed);
+    if fault.is_some() {
+        eprintln!("A21 actual TCP close after server COMMIT, before acknowledgement: exact receipt recovered");
+    }
     assert_eq!(
         ingest::pg_projection::resolve_projection_commit(&writer, &decision).await,
         ingest::pg_projection::CommitKnowledge::Committed
