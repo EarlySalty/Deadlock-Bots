@@ -27,7 +27,10 @@ use tokio::sync::Mutex;
 mod bits;
 mod decide;
 mod delegation;
-pub use delegation::{delegated_authorize_post, delegated_delivery_post, delegated_receipt_post};
+pub use delegation::{
+    delegated_authorize_post, delegated_delivery_post, delegated_receipt_post,
+    delegated_recovery_post,
+};
 mod fence;
 mod policy;
 mod profiles;
@@ -127,9 +130,7 @@ impl GateState {
                 settings.decision_timeout,
             )
         });
-        if resource_fence.is_none() {
-            policy::spawn_reload(store.clone(), settings.reload_interval);
-        }
+        policy::spawn_reload(store.clone(), settings.reload_interval);
         Self {
             owner_id: settings.owner_id,
             policy: store,
@@ -465,7 +466,7 @@ pub async fn authorize_post(
     let Some(ids) = validate(&request) else {
         return invalid();
     };
-    let epoch = gate.policy.current().map(|p| p.epoch.clone());
+    let epoch = gate.policy.current().map(|p| p.receipt_epoch.clone());
     let deadline = tokio::time::Instant::now() + gate.decision_timeout;
     let verdict = match tokio::time::timeout_at(deadline, decide(&st, &gate, &request, &ids)).await
     {
@@ -510,9 +511,11 @@ async fn settle(
     let mut receipt_required = false;
     let reason = match (&gate.recorder, allowed) {
         (Some(recorder), true) => {
-            if let Some(epoch) =
-                epoch.filter(|epoch| gate.policy.current().is_some_and(|p| p.epoch == *epoch))
-            {
+            if let Some(epoch) = epoch.filter(|epoch| {
+                gate.policy
+                    .current()
+                    .is_some_and(|p| p.receipt_epoch == *epoch)
+            }) {
                 receipt_required = recorder.prepare(decision, epoch, deadline).await;
             }
             Reason::RecordUnavailable
@@ -555,29 +558,50 @@ pub async fn receipt_post(
     let Ok(receipt) = serde_json::from_str::<ReceiptRequest>(&body) else {
         return invalid();
     };
-    if !lower_hex(&receipt.decision_id, 32) || validate(&receipt.request).is_none() {
+    let Some(ids) = validate(&receipt.request) else {
+        return invalid();
+    };
+    if !lower_hex(&receipt.decision_id, 32) {
         return invalid();
     }
     let Some(recorder) = gate.recorder.as_ref() else {
         return json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"}));
     };
-    let Some(policy) = gate.policy.current() else {
-        return json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"}));
-    };
-    match tokio::time::timeout(
-        gate.decision_timeout,
-        recorder.acknowledge(&receipt, &policy.epoch),
-    )
-    .await
-    {
-        Ok(Some(result))
+    let result = tokio::time::timeout(gate.decision_timeout, async {
+        if let Some(policy) = gate.policy.current() {
+            let verdict = decide(&st, &gate, &receipt.request, &ids).await;
+            if verdict.reason != Reason::Allowed {
+                return recorder.pending_refusal(&receipt, verdict.reason).await;
+            }
             if gate
                 .policy
                 .current()
-                .is_some_and(|p| p.epoch == policy.epoch) =>
-        {
-            answer(&result)
+                .is_some_and(|p| p.receipt_epoch == policy.receipt_epoch)
+            {
+                if let Some(result) = recorder
+                    .acknowledge(&receipt, &policy.receipt_epoch, &verdict)
+                    .await
+                {
+                    if gate
+                        .policy
+                        .current()
+                        .is_some_and(|p| p.receipt_epoch == policy.receipt_epoch)
+                    {
+                        return Some(result);
+                    }
+                }
+            }
         }
+        let reason = if gate.policy.current().is_none() {
+            Reason::AccessFileUnavailable
+        } else {
+            Reason::RecordUnavailable
+        };
+        recorder.pending_refusal(&receipt, reason).await
+    })
+    .await;
+    match result {
+        Ok(Some(result)) => answer(&result),
         _ => json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"})),
     }
 }

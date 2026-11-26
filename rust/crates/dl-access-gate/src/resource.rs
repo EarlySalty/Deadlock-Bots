@@ -8,8 +8,11 @@ pub const DELEGATED_SERVICE: &str = "company-brain-delegated";
 pub const DELEGATED_AUTHORIZE_PATH: &str = "/gate/v2/delegated-authorize";
 pub const DELEGATED_DELIVER_PATH: &str = "/gate/v2/delegated-deliver";
 pub const DELEGATED_RECEIPT_PATH: &str = "/gate/v2/delegated-receipt";
+pub const DELEGATED_RECOVERY_PATH: &str = "/gate/v2/delegated-recovery";
 pub const SYNTHETIC_DELIVERY_CONTENT: &str = "Synthetic authority output fixture.";
 pub const PROTECTED_SCOPE: &str = "company.protected";
+pub const PROJECTED_SYNTHETIC_PREFIX: &str = "deadlock.synthetic.";
+pub const PROJECTED_READ_DESTINATION: &str = "synthetic-projection-dm";
 pub const MAX_RESOURCES: usize = 4096;
 pub const MAX_PERMIT_MS: u64 = 5_000;
 
@@ -97,6 +100,14 @@ pub struct DeliveryReceipt {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct DeliveryRecovery {
+    pub decision_id: Option<String>,
+    pub request_hash: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RecheckRequest {
     pub previous_decision_id: String,
     pub policy_epoch: String,
@@ -165,35 +176,50 @@ impl ResourceRequest {
                 .all(|w| w[0].resource_id < w[1].resource_id)
     }
 
+    pub fn projected_read(&self) -> bool {
+        self.destination == PROJECTED_READ_DESTINATION
+            && self.operation == Operation::Read
+            && matches!(
+                self.stage,
+                Stage::Prefilter | Stage::Materialize | Stage::Deliver
+            )
+            && self.resources.len() == 1
+            && self.resources[0]
+                .resource_id
+                .strip_prefix(PROJECTED_SYNTHETIC_PREFIX)
+                .is_some_and(canonical_name)
+    }
+
     pub fn valid_delegated(&self) -> bool {
         // Only an isolated synthetic request is admissible in this revision.
         self.schema_version == AUTHORITY_VERSION
-            && matches!(
-                (self.operation, self.stage),
-                (
-                    Operation::List
-                        | Operation::Search
-                        | Operation::Graph
-                        | Operation::Metadata
-                        | Operation::Cache,
-                    Stage::Prefilter
-                ) | (
-                    Operation::Read
-                        | Operation::Citation
-                        | Operation::Graph
-                        | Operation::Metadata
-                        | Operation::Cache,
-                    Stage::Materialize
-                ) | (
-                    Operation::Read | Operation::Citation | Operation::Metadata,
-                    Stage::Deliver
-                )
-            )
+            && (self.projected_read()
+                || (self.destination == "synthetic-dm"
+                    && matches!(
+                        (self.operation, self.stage),
+                        (
+                            Operation::List
+                                | Operation::Search
+                                | Operation::Graph
+                                | Operation::Metadata
+                                | Operation::Cache,
+                            Stage::Prefilter
+                        ) | (
+                            Operation::Read
+                                | Operation::Citation
+                                | Operation::Graph
+                                | Operation::Metadata
+                                | Operation::Cache,
+                            Stage::Materialize
+                        ) | (
+                            Operation::Read | Operation::Citation | Operation::Metadata,
+                            Stage::Deliver
+                        )
+                    )))
             && canonical_name(&self.request_id)
             && canonical_name(&self.session_id)
             && canonical_name(&self.release_id)
             && canonical_name(&self.purpose)
-            && self.destination == "synthetic-dm"
             && self.provider == "local-only"
             && self.guild_id.as_ref().is_some_and(|s| canonical_name(s))
             && self
@@ -205,7 +231,10 @@ impl ResourceRequest {
             && !self.resources.is_empty()
             && self.resources.len() <= MAX_RESOURCES
             && self.resources.iter().all(|r| {
-                r.resource_id.starts_with("fixture.")
+                (self.projected_read()
+                    || r.resource_id
+                        .strip_prefix("fixture.")
+                        .is_some_and(canonical_name))
                     && canonical_name(&r.resource_id)
                     && canonical_name(&r.profile_id)
                     && lower_hex(&r.revision_sha256, 64)
@@ -291,6 +320,40 @@ mod tests {
             provider: "local-only".into(),
             destination: "isolated-storage".into(),
         }
+    }
+
+    #[test]
+    fn projected_read_is_a_distinct_exact_namespace_and_stage_contract() {
+        let mut r = request();
+        r.operation = Operation::Read;
+        r.destination = PROJECTED_READ_DESTINATION.into();
+        r.purpose = "protected-read".into();
+        r.session_id = "discord.202".into();
+        r.guild_id = Some("1".into());
+        r.delegated_user_id = Some("102".into());
+        r.recipient_id = Some("102".into());
+        r.resources[0].resource_id = "deadlock.synthetic.guide".into();
+        for stage in [Stage::Prefilter, Stage::Materialize, Stage::Deliver] {
+            r.stage = stage;
+            assert!(r.valid_delegated());
+            assert!(r.projected_read());
+            assert!(!r.valid_import());
+        }
+        let mut wrong = r.clone();
+        wrong.destination = "synthetic-dm".into();
+        assert!(!wrong.valid_delegated());
+        let mut wrong = r.clone();
+        wrong.resources[0].resource_id = "fixture.a".into();
+        assert!(!wrong.valid_delegated());
+        let mut wrong = r.clone();
+        wrong.recipient_id = Some("103".into());
+        assert!(!wrong.valid_delegated());
+        let mut wrong = r.clone();
+        wrong.stage = Stage::ProviderEgress;
+        assert!(!wrong.valid_delegated());
+        let mut wrong = r.clone();
+        wrong.operation = Operation::Export;
+        assert!(!wrong.valid_delegated());
     }
 
     #[test]

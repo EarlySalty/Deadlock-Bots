@@ -1,4 +1,4 @@
-use dl_access_gate::resource::{canonical_name, Operation, ResourceRequest, INGEST_SERVICE};
+use dl_access_gate::resource::{canonical_name, Operation, ResourceRequest, Stage, INGEST_SERVICE};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +12,8 @@ pub(super) struct Profile {
     #[serde(default)]
     deny: Vec<Selector>,
     operations: Vec<Operation>,
+    #[serde(default)]
+    projected_read_stages: Vec<Stage>,
     purposes: BTreeSet<String>,
     destinations: BTreeSet<String>,
     providers: BTreeSet<String>,
@@ -94,6 +96,17 @@ impl Profile {
                 .iter()
                 .enumerate()
                 .all(|(i, op)| !self.operations[..i].contains(op))
+            && self.projected_read_stages.len() <= 3
+            && self
+                .projected_read_stages
+                .iter()
+                .enumerate()
+                .all(|(i, stage)| {
+                    matches!(
+                        stage,
+                        Stage::Prefilter | Stage::Materialize | Stage::Deliver
+                    ) && !self.projected_read_stages[..i].contains(stage)
+                })
             && names_valid(&self.purposes)
             && names_valid(&self.destinations)
             && names_valid(&self.providers)
@@ -103,6 +116,7 @@ impl Profile {
     fn allows(&self, request: &ResourceRequest, subject: &Subject<'_>) -> bool {
         self.enabled
             && self.operations.contains(&request.operation)
+            && (!request.projected_read() || self.projected_read_stages.contains(&request.stage))
             && self.purposes.contains(&request.purpose)
             && self.destinations.contains(&request.destination)
             && self.providers.contains(&request.provider)
