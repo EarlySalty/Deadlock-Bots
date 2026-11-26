@@ -10,8 +10,8 @@ use axum::{
     response::Response,
 };
 use dl_access_gate::{
-    AccessRequest, AccessResponse, ActionClass, AuthorizeRequest, AuthorizeResponse, MemberStatus,
-    OutcomeRequest, OutcomeResponse, Reason,
+    AccessRequest, AccessResponse, ActionClass, AuthorizeProposal, AuthorizeRequest,
+    AuthorizeResponse, MemberStatus, OutcomeRequest, OutcomeResponse, Reason, ReceiptRequest,
 };
 use dl_core::runtime_config::StartOptions;
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 mod bits;
 mod decide;
 mod delegation;
-pub use delegation::delegated_authorize_post;
+pub use delegation::{delegated_authorize_post, delegated_delivery_post, delegated_receipt_post};
 mod fence;
 mod policy;
 mod profiles;
@@ -133,9 +133,7 @@ impl GateState {
         Self {
             owner_id: settings.owner_id,
             policy: store,
-            recorder: settings
-                .pool
-                .map(|pool| record::Recorder::start(pool, settings.decision_timeout)),
+            recorder: settings.pool.map(record::Recorder::start),
             ttl: settings.ttl,
             lookup_timeout: settings.lookup_timeout,
             decision_timeout: settings.decision_timeout,
@@ -467,6 +465,7 @@ pub async fn authorize_post(
     let Some(ids) = validate(&request) else {
         return invalid();
     };
+    let epoch = gate.policy.current().map(|p| p.epoch.clone());
     let deadline = tokio::time::Instant::now() + gate.decision_timeout;
     let verdict = match tokio::time::timeout_at(deadline, decide(&st, &gate, &request, &ids)).await
     {
@@ -478,7 +477,7 @@ pub async fn authorize_post(
             place_ok: false,
         },
     };
-    answer(&settle(&gate, request, &ids, verdict, deadline).await)
+    answer(&settle(&gate, request, &ids, verdict, deadline, epoch).await)
 }
 
 fn as_db(id: Option<u64>) -> Option<i64> {
@@ -491,7 +490,8 @@ async fn settle(
     ids: &Ids,
     verdict: Verdict,
     deadline: tokio::time::Instant,
-) -> AuthorizeResponse {
+    epoch: Option<String>,
+) -> AuthorizeProposal {
     let decision_id = hex::encode(rand::random::<[u8; 16]>());
     let allowed = verdict.reason == Reason::Allowed;
     let decision = record::Decision {
@@ -507,13 +507,15 @@ async fn settle(
         confirm_required: verdict.confirm_required,
         place_ok: verdict.place_ok,
     };
+    let mut receipt_required = false;
     let reason = match (&gate.recorder, allowed) {
         (Some(recorder), true) => {
-            if recorder.allow(decision, deadline).await {
-                Reason::Allowed
-            } else {
-                Reason::RecordUnavailable
+            if let Some(epoch) =
+                epoch.filter(|epoch| gate.policy.current().is_some_and(|p| p.epoch == *epoch))
+            {
+                receipt_required = recorder.prepare(decision, epoch, deadline).await;
             }
+            Reason::RecordUnavailable
         }
         (None, true) => {
             tracing::warn!("access gate allow not recorded, no database");
@@ -529,13 +531,54 @@ async fn settle(
         }
     };
     let allowed = reason == Reason::Allowed;
-    AuthorizeResponse {
-        decision_id,
-        allowed,
-        reason,
-        confirm_required: verdict.confirm_required,
-        shadow: verdict.shadow,
-        place_ok: allowed && verdict.place_ok,
+    AuthorizeProposal {
+        decision: AuthorizeResponse {
+            decision_id,
+            allowed,
+            reason,
+            confirm_required: verdict.confirm_required,
+            shadow: verdict.shadow,
+            place_ok: allowed && verdict.place_ok,
+        },
+        receipt_required,
+    }
+}
+
+pub async fn receipt_post(
+    State(st): State<Arc<McpState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let Some(gate) = gate_for(&st, &headers) else {
+        return unauthorized();
+    };
+    let Ok(receipt) = serde_json::from_str::<ReceiptRequest>(&body) else {
+        return invalid();
+    };
+    if !lower_hex(&receipt.decision_id, 32) || validate(&receipt.request).is_none() {
+        return invalid();
+    }
+    let Some(recorder) = gate.recorder.as_ref() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"}));
+    };
+    let Some(policy) = gate.policy.current() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"}));
+    };
+    match tokio::time::timeout(
+        gate.decision_timeout,
+        recorder.acknowledge(&receipt, &policy.epoch),
+    )
+    .await
+    {
+        Ok(Some(result))
+            if gate
+                .policy
+                .current()
+                .is_some_and(|p| p.epoch == policy.epoch) =>
+        {
+            answer(&result)
+        }
+        _ => json_response(StatusCode::FORBIDDEN, json!({"error":"receipt_refused"})),
     }
 }
 

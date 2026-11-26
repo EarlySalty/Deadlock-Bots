@@ -100,6 +100,7 @@ impl McpState {
             Some(timeout) => Some(DiscordHttp {
                 client: reqwest::Client::builder()
                     .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .context("MCP: reqwest-Client")?,
                 timeout,
@@ -248,6 +249,7 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(dl_access_gate::ACCESS_PATH, post(gate::access_post))
         .route(dl_access_gate::AUTHORIZE_PATH, post(gate::authorize_post))
         .route(dl_access_gate::OUTCOME_PATH, post(gate::outcome_post))
+        .route(dl_access_gate::RECEIPT_PATH, post(gate::receipt_post))
         .route(
             dl_access_gate::resource::AUTHORIZE_RESOURCE_PATH,
             post(gate::resource_authorize_post),
@@ -259,6 +261,14 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::DELEGATED_AUTHORIZE_PATH,
             post(gate::delegated_authorize_post),
+        )
+        .route(
+            dl_access_gate::resource::DELEGATED_DELIVER_PATH,
+            post(gate::delegated_delivery_post),
+        )
+        .route(
+            dl_access_gate::resource::DELEGATED_RECEIPT_PATH,
+            post(gate::delegated_receipt_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

@@ -123,6 +123,35 @@ async fn decide_with_deadline(
     }
 }
 
+fn register_request(
+    seen: &mut (String, std::collections::HashSet<String>),
+    epoch: &str,
+    id: &str,
+) -> bool {
+    if seen.0 != epoch {
+        *seen = (epoch.into(), std::collections::HashSet::new());
+    }
+    seen.1.len() < MAX_SEEN && seen.1.insert(id.into())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    #[test]
+    fn replay_capacity_refuses_new_ids_and_old_ids_without_eviction() {
+        let mut seen = (String::new(), std::collections::HashSet::new());
+        for i in 0..MAX_SEEN {
+            assert!(register_request(&mut seen, "epoch-a", &format!("req-{i}")));
+        }
+        assert_eq!(seen.1.len(), MAX_SEEN);
+        assert!(!register_request(&mut seen, "epoch-a", "overflow"));
+        assert!(!register_request(&mut seen, "epoch-a", "req-0"));
+        assert_eq!(seen.1.len(), MAX_SEEN);
+        assert!(register_request(&mut seen, "epoch-b", "overflow"));
+        assert_eq!(seen.1.len(), 1);
+    }
+}
+
 async fn decide(
     gate: &GateState,
     request: ResourceRequest,
@@ -164,10 +193,7 @@ async fn decide(
         {
             return None;
         }
-        if seen.0 != policy.epoch {
-            *seen = (policy.epoch.clone(), std::collections::HashSet::new());
-        }
-        if seen.1.len() >= MAX_SEEN || !seen.1.insert(request.request_id.clone()) {
+        if !register_request(&mut seen, &policy.epoch, &request.request_id) {
             return None;
         }
     }

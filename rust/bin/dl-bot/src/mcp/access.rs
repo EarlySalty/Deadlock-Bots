@@ -6,11 +6,11 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const VIEW: u64 = 1 << 10;
+#[cfg(test)]
+pub(crate) use dl_core::discord_permissions::SEND_DEPENDENT;
+pub(crate) use dl_core::discord_permissions::{SEND, VIEW};
 pub(crate) const HISTORY: u64 = 1 << 16;
 pub(crate) const ADMIN: u64 = 1 << 3;
-pub(crate) const SEND: u64 = 1 << 11;
-pub(crate) const SEND_DEPENDENT: u64 = (1 << 12) | (1 << 14) | (1 << 15) | (1 << 17);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Access {
@@ -256,19 +256,9 @@ pub(crate) fn effective_permissions_in_guild_snapshot(
     if let Some((deny, allow)) = member {
         permissions = (permissions & !deny) | allow;
     }
-    permissions = implicit_denies(permissions);
+    permissions = dl_core::discord_permissions::implicit_channel_denies(permissions);
     if access.timed_out {
         permissions &= VIEW | HISTORY;
     }
     Some(permissions)
-}
-
-fn implicit_denies(permissions: u64) -> u64 {
-    if permissions & VIEW == 0 {
-        0
-    } else if permissions & SEND == 0 {
-        permissions & !SEND_DEPENDENT
-    } else {
-        permissions
-    }
 }

@@ -788,11 +788,7 @@ fn apply_overwrite_bits(base: u64, overwrite: &PermissionOverwriteSpec) -> u64 {
 }
 
 fn normalize_channel_permissions(permissions: u64) -> u64 {
-    if Permissions::from_bits_truncate(permissions).contains(Permissions::VIEW_CHANNEL) {
-        permissions
-    } else {
-        0
-    }
+    dl_core::discord_permissions::implicit_channel_denies(permissions)
 }
 
 fn subject_label(model: &GuildModel, target_kind: TargetKind, target_id: DiscordId) -> String {
@@ -896,6 +892,22 @@ pub(crate) fn diff_json(change: &DiffChange) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn channel_diff_does_not_treat_send_dependent_bits_as_open_without_send() {
+        use dl_core::discord_permissions::{SEND, SEND_DEPENDENT, VIEW};
+        assert_eq!(
+            super::normalize_channel_permissions(VIEW | SEND_DEPENDENT),
+            VIEW
+        );
+        assert_eq!(
+            super::normalize_channel_permissions(VIEW | SEND | SEND_DEPENDENT),
+            VIEW | SEND | SEND_DEPENDENT
+        );
+        assert_eq!(
+            super::normalize_channel_permissions(SEND | SEND_DEPENDENT),
+            0
+        );
+    }
     use super::*;
     use crate::model::{ChannelKind, OverwriteKey, RoleSpec};
 
