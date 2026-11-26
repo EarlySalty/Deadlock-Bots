@@ -43,7 +43,11 @@ async fn ccs_nonowner_runtime_export_erasure_on_off_before_unlink() {
     sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,revision,idempotency_key) VALUES('123',gen_random_uuid(),'33333333-3333-4333-8333-333333333333','grant','twitch:9876543210','twitch:9876543210','auto','fixture-v1',now(),1,'fixture-grant')").execute(&restricted).await.unwrap();
     let exported=export_user_data(&restricted,42,1700000000).await.expect("nonowner Rust export");
     let tables=&exported["tables"];
-    assert_eq!(tables["community_clips.audit.actor_id"].as_array().unwrap().len(),2);
+    let audit=tables["community_clips.audit.actor_id"].as_array().unwrap();
+    // The grant projection emits one additional audit for the verified Twitch identity.
+    assert_eq!(audit.len(),3);
+    assert_eq!(audit.iter().filter(|row|row["action"]=="own-fixture").count(),2);
+    assert_eq!(audit.iter().filter(|row|row["action"]=="grant" && row["guild_id"]=="123").count(),1);
     assert_eq!(tables["community_clips.editorial_receipts.actor_id"].as_array().unwrap().len(),2);
     assert!(tables["community_clips.guild_settings.owner_id"].as_array().unwrap().is_empty());
     assert!(!tables["community_clips.editorial_receipts.actor_id"].to_string().contains("private-fixture"));
