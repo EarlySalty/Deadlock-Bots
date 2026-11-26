@@ -206,6 +206,24 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(until)
     }
+    /// Visible bounded same-session quota wait. This does not renew or revive
+    /// the lease. F retains the session and checks the provider offset on resume.
+    pub async fn quota_wait(&self,guild:&Snowflake,id:Uuid,generation:i64,token:Uuid,attempt:i32)->Result<Value,Error>{
+        if !(1..=3).contains(&attempt){return Err(Error::Invalid)}
+        let mut tx=self.lock(guild).await?;
+        let g=guild.as_str();
+        let r=lease(&mut tx,g,id,generation,token).await?;
+        let phase:Option<String>=r.try_get("phase").map_err(db)?;
+        let allowed:bool=sqlx::query_scalar("SELECT community_clips.publication_use_gate($1,$2)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+        if phase.as_deref()!=Some("upload")||!allowed{return Err(Error::Rights)}
+        let (previous,until):(i32,Option<DateTime<Utc>>)=sqlx::query_as("SELECT quota_attempt,quota_until FROM community_clips.publication_lease_history WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND effect_started").bind(g).bind(id).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+        if previous==attempt{return Ok(json!({"accepted":true,"duplicate":true,"retry_not_before":until}))}
+        if previous+1!=attempt{return Err(Error::Rights)}
+        let until:DateTime<Utc>=sqlx::query_scalar("UPDATE community_clips.publication_lease_history SET quota_attempt=$4,quota_until=clock_timestamp()+($4*30)*interval '1 second' WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 RETURNING quota_until").bind(g).bind(id).bind(generation).bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
+        editor::emit(&mut tx,g,&id.to_string(),"publication.processing",json!({"publication_id":id,"processing_status":"quota_wait","reason_code":"quota_chunk","retry_not_before":until,"lease_generation":generation})).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!({"accepted":true,"duplicate":false,"retry_not_before":until}))
+    }
     /// Leases exactly one operation. Expired upload/public intents are uncertain,
     /// not automatically re-uploaded or publicly released again.
     pub async fn claim(&self, guild: &Snowflake) -> Result<Value, Error> {
@@ -294,7 +312,7 @@ impl Publisher {
                 .map_err(db)?;
         let phase: Option<String> = row.try_get("phase").map_err(db)?;
         if allowed && phase.is_some() {
-            let n = sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND token_hash=$4")
+            let n = sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND token_hash=$4 AND (quota_until IS NULL OR quota_until<=clock_timestamp())")
                 .bind(guild.as_str()).bind(id).bind(gen).bind(Sha256::digest(token.as_bytes()).to_vec())
                 .execute(&mut *tx).await.map_err(db)?.rows_affected();
             if n != 1 { return Err(Error::Rights); }

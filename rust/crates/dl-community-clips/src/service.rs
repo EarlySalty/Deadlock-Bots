@@ -94,6 +94,7 @@ impl Service {
             )
             .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
             .route("/internal/master/v1/community-clips/publish-reviews",get(publish_reviews).post(publish_review_result))
+            .route("/internal/master/v1/community-clips/publish-jobs/{id}/quota-wait",post(publish_quota_wait))
             .route(
                 "/internal/master/v1/community-clips/publish-jobs/{id}/gate",
                 post(publish_gate),
@@ -396,6 +397,15 @@ async fn publish_review_result(State(s):State<Service>,value:Result<Json<ReviewR
     respond(async{
         let v=body(value)?;
         crate::publishing::Publisher::new(s.central.pool.clone()).review_result(&s.guild,v.review_id,v.publication_id,v.generation,&v.video_id,v.visibility.as_deref(),&v.processing).await
+    }.await)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaWait{lease_token:Uuid,lease_generation:i64,attempt:i32}
+async fn publish_quota_wait(State(s):State<Service>,Path(id):Path<Uuid>,value:Result<Json<QuotaWait>,JsonRejection>)->HttpResponse{
+    respond(async{
+        let v=body(value)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).quota_wait(&s.guild,id,v.lease_generation,v.lease_token,v.attempt).await
     }.await)
 }
 #[derive(Deserialize)]
