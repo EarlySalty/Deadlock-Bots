@@ -115,9 +115,23 @@ async fn studio_local_host_auth_and_fanout(){
     assert_eq!(app.clone().oneshot(req("POST",create,&session,csrf,"https://example.invalid",json!({"title":"blocked"}))).await.unwrap().status(),StatusCode::FORBIDDEN);
     assert!(!app.clone().oneshot(req("GET","/api/community-clips/v1/guilds/456/dashboard",&session,"","",Value::Null)).await.unwrap().status().is_success());
     assert_eq!(app.clone().oneshot(req("GET","/community-clips/owner/config",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::OK);
-    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
-    // Leave the alert available for UI ACK; defer delivery until the retry test below.
-    sqlx::query("UPDATE community_clips.outbox SET not_before=clock_timestamp()+interval '1 hour' WHERE guild_id='123' AND event_type='team.alert'").execute(&pool).await.unwrap();
+    // Real E storage reservations, not a manually asserted health flag.
+    // Only the fixture authorizer is synthetic; the store, monitor, episode,
+    // inbox, retry and Discord delivery below are actual production functions.
+    let reserved=runtime.worker.store.clone();
+    tokio::task::spawn_blocking(move||{
+        let p=e::Principal{guild_id:"123".into(),actor_id:"discord:42".into()};
+        let project=Uuid::new_v4();let gate=ReservationFixtureGate(project);
+        for _ in 0..5 {
+            reserved.create(&p,e::store::CreateUpload{project_id:project,project_revision:1,
+                kind:e::Kind::FinalVideo,filename:"fixture.mp4".into(),size_bytes:9_100_000,
+                sha256:None,operation_key:Uuid::new_v4()},&gate).unwrap();
+        }
+        assert_eq!(reserved.storage_health("123").unwrap()["guild_reserved_bytes"],"45500000");
+    }).await.unwrap();
+    super::super::team::monitor(&runtime).await.unwrap();
+    super::super::team::monitor(&runtime).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT active FROM community_clips.health_episodes WHERE guild_id='123' AND code='storage_budget'").fetch_one(&pool).await.unwrap());
     {
         let ul=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let al=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -196,8 +210,8 @@ async fn studio_local_host_auth_and_fanout(){
     sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(&pool).await.unwrap();
     sqlx::query("SELECT community_clips.cancel_off_discord('123',false)").execute(&pool).await.unwrap();
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.delivery_log WHERE guild_id='123' AND event_id=$1 AND consumer='community-clips-off-cancelled')").bind(denied).fetch_one(&pool).await.unwrap());
-    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
-    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
+    super::super::team::monitor(&runtime).await.unwrap();
+    super::super::team::monitor(&runtime).await.unwrap();
     let alert:Uuid=sqlx::query_scalar("SELECT alert_id FROM community_clips.team_alerts WHERE guild_id='123' AND kind='operations.alert'").fetch_one(&pool).await.unwrap();
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.team_alerts WHERE guild_id='123' AND kind='operations.alert'").fetch_one(&pool).await.unwrap(),1);
     mode.store(3,Ordering::SeqCst);
@@ -219,9 +233,28 @@ async fn studio_local_host_auth_and_fanout(){
     assert_eq!(app.clone().oneshot(req("POST",&ack,&session,"",origin,json!({}))).await.unwrap().status(),StatusCode::FORBIDDEN);
     for _ in 0..2{assert_eq!(app.clone().oneshot(req("POST",&ack,&session,csrf,origin,json!({}))).await.unwrap().status(),StatusCode::NO_CONTENT);}
     assert_eq!(app.clone().oneshot(req("POST",&format!("/community-clips/team/inbox/{}/ack",Uuid::new_v4()),&session,csrf,origin,json!({}))).await.unwrap().status(),StatusCode::NOT_FOUND);
+    // The reservations aged during the browser test. Real storage reconciliation
+    // releases them and the actual monitor closes the existing health episode.
+    let reserved=runtime.worker.store.clone();
+    tokio::task::spawn_blocking(move||{
+        reserved.reconcile(e::store::now(),1).unwrap();
+        assert_eq!(reserved.storage_health("123").unwrap()["guild_reserved_bytes"],"0");
+    }).await.unwrap();
+    super::super::team::monitor(&runtime).await.unwrap();
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT active FROM community_clips.health_episodes WHERE guild_id='123' AND code='storage_budget'").fetch_one(&pool).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) WHERE a.guild_id='123' AND h.code='storage_budget'").fetch_one(&pool).await.unwrap(),1);
     sqlx::query("SELECT community_clips.erase_identity('discord:42')").execute(&pool).await.unwrap();
     assert!(!app.oneshot(req("GET",boot,&session,"","",Value::Null)).await.unwrap().status().is_success());
     server.abort();
+}
+
+struct ReservationFixtureGate(Uuid);
+impl e::Gate for ReservationFixtureGate {
+    fn allowed(&self,c:&e::Check<'_>)->e::Result<()>{
+        if c.principal.guild_id=="123" && c.principal.actor_id=="discord:42"
+            && c.action==e::Action::Upload && c.resource==self.0 && c.revision==Some(1)
+            && c.asset.is_none() && c.lease.is_none(){Ok(())}else{Err(e::Error::Forbidden)}
+    }
 }
 
 struct FixtureScanner;

@@ -10,6 +10,19 @@ async fn ccs_nonowner_runtime_export_erasure_on_off_before_unlink() {
     let admin=db.pool();
     // Only in a private fixture cluster created by the acceptance harness.
     assert!(sqlx::query_scalar::<_,String>("SELECT current_database()").fetch_one(admin).await.unwrap().starts_with("dlcentral_test_"));
+    // The fixture's superuser migrated the entire legacy schema. Model the
+    // pre-existing legacy runtime DML rights explicitly in this throwaway DB;
+    // do NOT grant any Community Clip Studio schema/object privileges here.
+    // The new CCS grants must come exclusively from its actual migrations.
+    for schema in ["core","coaching","scrim","steam","turnier","patchnotes","activity",
+        "voice","tierlist","moderation","bot","clips","content","brain","server_config",
+        "community","knowledge","community_points"] {
+        sqlx::raw_sql(&format!("GRANT USAGE ON SCHEMA {schema} TO deadlock;
+            GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA {schema} TO deadlock;
+            GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO deadlock;
+            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO deadlock;"))
+            .execute(admin).await.unwrap();
+    }
     let restricted=PgPoolOptions::new().max_connections(2)
       .after_connect(|conn,_|Box::pin(async move {
           sqlx::query("SET ROLE deadlock").execute(conn).await?;
@@ -17,6 +30,7 @@ async fn ccs_nonowner_runtime_export_erasure_on_off_before_unlink() {
       })).connect_with((*admin.connect_options()).clone()).await.unwrap();
     let role:(String,bool,bool)=sqlx::query_as("SELECT current_user::text,(SELECT rolsuper FROM pg_roles WHERE rolname=current_user), (SELECT pg_get_userbyid(datdba)=current_user FROM pg_database WHERE datname=current_database())").fetch_one(&restricted).await.unwrap();
     assert_eq!(role,("deadlock".into(),false,false));
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT pg_get_userbyid(nspowner)=current_user FROM pg_namespace WHERE nspname='community_clips'").fetch_one(&restricted).await.unwrap());
     for (g,owner,enabled) in [("123","88",true),("456","99",false)]{
         sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES($1,$2)").bind(g).bind(owner).execute(&restricted).await.unwrap();
         sqlx::query("INSERT INTO community_clips.license_versions VALUES($1,'fixture-v1','fixture-only',sha256(convert_to('fixture-only','UTF8')),now())").bind(g).execute(&restricted).await.unwrap();
