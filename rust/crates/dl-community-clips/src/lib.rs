@@ -8,6 +8,7 @@ pub mod editorial_api;
 pub mod media;
 pub mod mock;
 pub mod publishing;
+pub mod publication_operator;
 pub mod rights;
 pub mod service;
 pub mod store;

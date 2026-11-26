@@ -611,6 +611,258 @@ async fn central_ingestion_project_publication_and_erasure() {
     );
 }
 
+// The actual shared host router and the same verified_session/CSRF guard;
+// only the external membership provider is a fixture.
+struct OperatorFixtureMembers;
+#[async_trait::async_trait]
+impl dl_community_clips::publication_operator::OperatorMembers for OperatorFixtureMembers {
+    async fn fresh_roles(&self,guild:&str,id:&str)->Result<Vec<String>,Error>{
+        if guild!="123" || id=="999"{return Err(Error::Forbidden)}
+        Ok(if id=="43"{vec!["77".into()]}else{vec![]})
+    }
+}
+fn operator_fixture(pool:&PgPool,enabled:bool)->axum::Router{
+    dl_community_clips::publication_operator::router(pool.clone(),"123".into(),std::sync::Arc::new(OperatorFixtureMembers),enabled)
+}
+fn fixture_session(guild:&str,id:&str)->dl_community_clips::dashboard::VerifiedSession{
+    let mut a=actor(guild);
+    a.discord_user_id=Some(Snowflake::try_from(id.to_owned()).unwrap());
+    a.actor_id=CreatorId::try_from(format!("discord:{id}")).unwrap();
+    dl_community_clips::dashboard::VerifiedSession{actor:a,csrf_token:"fixture-csrf".into(),expected_origin:"https://fixture.invalid".into()}
+}
+async fn operator_post(router:&axum::Router,id:Uuid,generation:i64,action:&str,session:Option<dl_community_clips::dashboard::VerifiedSession>,csrf:&str)->(axum::http::StatusCode,serde_json::Value){
+    use axum::{body::{Body,to_bytes},http::Request};
+    use tower::ServiceExt;
+    let mut request=Request::builder().method("POST").uri(format!("/community-clips/owner/publication-incidents/{id}/action"))
+        .header("Content-Type","application/json").header("Origin","https://fixture.invalid").header("X-CSRF-Token",csrf);
+    if let Some(s)=session{request=request.extension(s)}
+    let response=router.clone().oneshot(request.body(Body::from(serde_json::json!({"generation":generation,"action":action}).to_string())).unwrap()).await.unwrap();
+    let status=response.status();
+    let data=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap_or(serde_json::Value::Null);
+    (status,data)
+}
+// A valid frozen fixture with rights and target binding, not a mock gate.
+async fn recovery_fixture(pool:&PgPool,guild:&str,visibility:&str)->(Uuid,Uuid,Uuid){
+    use serde_json::json;
+    let g=actor(guild);
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'],moderator_role_id='77' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
+    let key=Uuid::new_v4().to_string();
+    let grant=Store::new(pool.clone()).grant(&g,GrantCommand{mode:Mode::Auto,license_version:"fixture-v1".into(),history_from:None,accept:true},&key).await.unwrap();
+    let source=Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES($1,'twitch',$2,'123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").bind(guild).bind(&source).execute(pool).await.unwrap();
+    let clip=Uuid::new_v4();let project=Uuid::new_v4();let id=Uuid::new_v4();let upload=Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES($1,$2,'twitch',$3,$4,'{}','active','selected','ready')").bind(guild).bind(clip).bind(source).bind(grant).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES($1,$2,'fixture','publishing')").bind(guild).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.project_items(guild_id,item_id,project_id,clip_id,position) VALUES($1,$2,$3,$4,1)").bind(guild).bind(Uuid::new_v4()).bind(project).bind(clip).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES($1,$2,$3,1,'final_video','fixture',encode(sha256(decode(repeat('00',10),'hex')),'hex'),10)").bind(guild).bind(upload).bind(project).execute(pool).await.unwrap();
+    let manifest=json!({"revision":1,"items":[{"clip_id":clip,"asset_ref":"fixture","checksum":"a".repeat(64)}]});
+    sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES($1,$2,$3,encode(sha256(convert_to($4::jsonb::text,'UTF8')),'hex'),'target','queued',$5)").bind(guild).bind(id).bind(project).bind(&manifest).bind(key).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility) VALUES($1,$2,1,$3,$4,$5,$6)").bind(guild).bind(id).bind(upload).bind(manifest).bind(json!({"title":"Fixture","description":"Credits:\nSynthetic","tags":[],"visibility":"private","scheduled_at":null})).bind(visibility).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) VALUES($1,$2,$3,$4,1,'{}',1)").bind(guild).bind(id).bind(clip).bind(grant).execute(pool).await.unwrap();
+    (id,project,grant)
+}
+fn fixture_result(guild:&str,job:&serde_json::Value,video:&str,visibility:&str,processing:&str)->Event{
+    Event{version:1,event_id:Uuid::new_v4(),request_id:Uuid::new_v4().to_string(),guild_id:actor(guild).guild_id,occurred_at:chrono::Utc::now(),payload:serde_json::json!({"publication_id":job["publication_id"],"lease_generation":job["lease_generation"],"lease_token":job["lease_token"],"video_id":video,"visibility":visibility,"processing_status":processing})}
+}
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn operator_http_terminal_reconciliation_and_conflicts(){
+    use dl_community_clips::{publishing::Publisher,central::Central,service::Service};
+    use axum::{body::{Body,to_bytes},extract::ConnectInfo,http::{Request,StatusCode}};
+    use tower::ServiceExt;
+    use serde_json::{json,Value};
+    let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool();
+    setup(pool,"123").await;setup(pool,"456").await;
+    let publisher=Publisher::new(pool.clone());let g=actor("123").guild_id;
+    let (id,project,_)=recovery_fixture(pool,"123","private").await;
+    let router=operator_fixture(pool,true);
+    let post=|gen,action,session,csrf|operator_post(&router,id,gen,action,session,csrf);
+    assert_eq!(post(0,"retry",None,"fixture-csrf").await.0,StatusCode::UNAUTHORIZED);
+    assert_eq!(post(0,"retry",Some(fixture_session("123","42")),"wrong").await.0,StatusCode::FORBIDDEN);
+    assert_eq!(post(0,"retry",Some(fixture_session("456","42")),"fixture-csrf").await.0,StatusCode::FORBIDDEN);
+    assert_eq!(post(0,"retry",Some(fixture_session("123","999")),"fixture-csrf").await.0,StatusCode::FORBIDDEN);
+    assert_eq!(post(0,"retry",Some(fixture_session("123","44")),"fixture-csrf").await.0,StatusCode::FORBIDDEN);
+    assert_eq!(post(0,"retry",Some(fixture_session("123","43")),"fixture-csrf").await.0,StatusCode::OK);
+    assert!(!post(0,"retry",Some(fixture_session("123","42")),"fixture-csrf").await.0.is_success());
+    let job=publisher.claim(&g).await.unwrap()[0].clone();
+    let gen=job["lease_generation"].as_i64().unwrap();
+    let token:Uuid=serde_json::from_value(job["lease_token"].clone()).unwrap();
+    assert!(publisher.gate(&g,id,gen,token).await.unwrap());
+    // Expire a lease after the mutation marker. A new upload may not be leased.
+    sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    let generation=gen+1;
+    let e=fixture_result("123",&job,"ResolveABCD","private","succeeded");
+    assert_eq!(publisher.result(e).await.unwrap()["evidence_only"],true);
+    assert!(!post(generation,"resolve",Some(fixture_session("123","42")),"fixture-csrf").await.0.is_success());
+    assert_eq!(post(generation,"escalate",Some(fixture_session("123","43")),"fixture-csrf").await.0,StatusCode::OK);
+    let (status,r)=post(generation,"inspect",Some(fixture_session("123","42")),"fixture-csrf").await;
+    assert_eq!(status,StatusCode::OK);let review:Uuid=serde_json::from_value(r["data"]["review_id"].clone()).unwrap();
+    publisher.review_result(&g,review,id,generation,Some("ResolveABCD"),Some("private"),"succeeded").await.unwrap();
+    // Global host-off must not release a publication even with DB enabled.
+    let off=operator_fixture(pool,false);
+    let (_,r)=operator_post(&off,id,generation,"resolve",Some(fixture_session("123","42")),"fixture-csrf").await;
+    assert_eq!(r["data"]["fence_retained"],true);
+    let (status,r)=post(generation,"resolve",Some(fixture_session("123","42")),"fixture-csrf").await;
+    assert_eq!(status,StatusCode::OK);assert_eq!(r["data"]["fence_retained"],false);
+    assert_eq!(r["data"]["mutation_fence_retained"],true);
+    let result:(String,String)=sqlx::query_as("SELECT p.state,pr.state FROM community_clips.publications p JOIN community_clips.projects pr USING(guild_id,project_id) WHERE p.publication_id=$1 AND pr.project_id=$2").bind(id).bind(project).fetch_one(pool).await.unwrap();
+    assert_eq!(result,("private".into(),"published".into()));
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    assert!(!post(generation,"resolve",Some(fixture_session("123","42")),"fixture-csrf").await.0.is_success());
+    // Distinct tenants concurrently report the same provider identity through
+    // their actual authenticated HTTP routers. One owner, one conflict.
+    let (a,_,_)=recovery_fixture(pool,"123","private").await;
+    let (b,_,_)=recovery_fixture(pool,"456","private").await;
+    let ga=actor("123").guild_id;let gb=actor("456").guild_id;
+    let ja=publisher.claim(&ga).await.unwrap()[0].clone();let jb=publisher.claim(&gb).await.unwrap()[0].clone();
+    for (g,id,j) in [(&ga,a,&ja),(&gb,b,&jb)]{
+        assert!(publisher.gate(g,id,j["lease_generation"].as_i64().unwrap(),serde_json::from_value(j["lease_token"].clone()).unwrap()).await.unwrap())
+    }
+    let token="fixture-remote-race-token-123456789";
+    let make=|guild:Snowflake|Service::new(Central::new(pool.clone()),guild,token).unwrap().publisher_router();
+    let req=|e:Event|Request::builder().method("POST").uri("/internal/master/v1/community-clips/publish-results").header("X-Internal-Token",token).header("Content-Type","application/json").extension(ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap())).body(Body::from(serde_json::to_vec(&e).unwrap())).unwrap();
+    let (ra,rb)=tokio::join!(make(ga).oneshot(req(fixture_result("123",&ja,"RemoteRace1","private","succeeded"))),make(gb).oneshot(req(fixture_result("456",&jb,"RemoteRace1","private","succeeded"))));
+    let mut flags=vec![];
+    for response in [ra.unwrap(),rb.unwrap()]{
+        assert_eq!(response.status(),StatusCode::OK);
+        let data:Value=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+        flags.push(data["data"]["evidence_only"]==true);
+    }
+    flags.sort();assert_eq!(flags,vec![false,true]);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publications WHERE video_id='RemoteRace1'").fetch_one(pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.rights_incidents WHERE publication_id IN ($1,$2) AND reason_code='remote_identity_conflict'").bind(a).bind(b).fetch_one(pool).await.unwrap(),1);
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn cross_a_f_init_quota_and_off_result(){
+    use dl_community_clips::{publishing::Publisher,central::Central,service::Service};
+    use axum::{body::{Body,to_bytes},extract::ConnectInfo,http::{Request,StatusCode}};
+    use tower::ServiceExt;
+    use serde_json::Value;
+    let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool();
+    setup(pool,"123").await;
+    let publisher=Publisher::new(pool.clone());let g=actor("123").guild_id;
+    let (id,_,_)=recovery_fixture(pool,"123","private").await;
+    let job=publisher.claim(&g).await.unwrap()[0].clone();
+    let service=Service::new(Central::new(pool.clone()),g.clone(),"synthetic-publisher-token-0123456789").unwrap();
+    let app=service.clone().publisher_router();
+    let binary=std::env::var("CCS_FIX03_F_BINARY").expect("cross-process fixture must run");
+    assert!(binary.starts_with("/var/tmp/ccs-fix03-continuation-20261126/"));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}/",listener.local_addr().unwrap());
+    let server=tokio::spawn(async move{axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()});
+    let fixture=job.to_string();
+    let output=tokio::task::spawn_blocking(move||std::process::Command::new(binary)
+        .args(["community_publish::tests::cross_a_f_init_quota_http","--ignored","--exact","--nocapture"])
+        .env("CCS_FIX03_A_BASE",base).env("CCS_FIX03_JOB_JSON",fixture).output().unwrap()).await.unwrap();
+    server.abort();
+    assert!(output.status.success(),"F quota stdout={} stderr={}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let wait:(String,bool)=sqlx::query_as("SELECT p.state,i.retry_not_before>clock_timestamp()+interval '14 minutes' FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+    assert_eq!(wait,("queued".into(),true));
+    sqlx::query("UPDATE community_clips.publication_intents SET retry_not_before=clock_timestamp()-interval '1 second' WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    let next=publisher.claim(&g).await.unwrap()[0].clone();
+    assert!(next["lease_generation"].as_i64().unwrap()>job["lease_generation"].as_i64().unwrap());
+    assert!(publisher.gate(&g,id,next["lease_generation"].as_i64().unwrap(),serde_json::from_value(next["lease_token"].clone()).unwrap()).await.unwrap());
+    let event=fixture_result("123",&next,"QuotaOffABC","private","succeeded");
+    let req=||Request::builder().method("POST").uri("/internal/master/v1/community-clips/publish-results").header("X-Internal-Token","synthetic-publisher-token-0123456789").header("Content-Type","application/json").extension(ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap())).body(Body::from(serde_json::to_vec(&event).unwrap())).unwrap();
+    let off=service.clone().publisher_privacy_router();
+    for (route,duplicate) in [(off,false),(service.publisher_router(),true)]{
+        let response=route.oneshot(req()).await.unwrap();assert_eq!(response.status(),StatusCode::OK);
+        let data:Value=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+        assert_eq!(data["data"]["evidence_only"],true);assert_eq!(data["data"]["duplicate"],duplicate);
+    }
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE event_type='discord.announce'").fetch_one(pool).await.unwrap(),0);
+    println!("cross A/F quota-init: one rejected init, no chunks; delayed new generation; off-only result and replay fenced");
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn cross_a_f_operator_resume_same_object(){
+    use dl_community_clips::{publishing::Publisher,central::Central,service::Service};
+    use axum::Extension;
+    let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool();
+    setup(pool,"123").await;
+    let publisher=Publisher::new(pool.clone());let g=actor("123").guild_id;
+    let (id,project,_)=recovery_fixture(pool,"123","public").await;
+    let job=publisher.claim(&g).await.unwrap()[0].clone();
+    let generation=job["lease_generation"].as_i64().unwrap();
+    assert!(publisher.gate(&g,id,generation,serde_json::from_value(job["lease_token"].clone()).unwrap()).await.unwrap());
+    sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    let app=Service::new(Central::new(pool.clone()),g.clone(),"synthetic-publisher-token-0123456789").unwrap().publisher_router()
+        .merge(operator_fixture(pool,true).layer(Extension(fixture_session("123","42"))));
+    let binary=std::env::var("CCS_FIX03_F_BINARY").expect("cross-process fixture must run");
+    assert!(binary.starts_with("/var/tmp/ccs-fix03-continuation-20261126/"));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}/",listener.local_addr().unwrap());
+    let server=tokio::spawn(async move{axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()});
+    let fixture=job.to_string();
+    let output=tokio::task::spawn_blocking(move||std::process::Command::new(binary)
+        .args(["community_publish::tests::cross_a_f_operator_resume_http","--ignored","--exact","--nocapture"])
+        .env("CCS_FIX03_A_BASE",base).env("CCS_FIX03_JOB_JSON",fixture).env("CCS_FIX03_POLICY_GENERATION",(generation+1).to_string()).output().unwrap()).await.unwrap();
+    server.abort();
+    assert!(output.status.success(),"F resume stdout={} stderr={}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let states:(String,String)=sqlx::query_as("SELECT p.state,pr.state FROM community_clips.publications p JOIN community_clips.projects pr USING(guild_id,project_id) WHERE p.publication_id=$1 AND pr.project_id=$2").bind(id).bind(project).fetch_one(pool).await.unwrap();
+    assert_eq!(states,("public".into(),"published".into()));
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_resume_requests WHERE publication_id=$1 AND acknowledged_at IS NOT NULL").bind(id).fetch_one(pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_quarantines WHERE publication_id=$1 AND released_at IS NOT NULL").bind(id).fetch_one(pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE event_type='discord.announce'").fetch_one(pool).await.unwrap(),1);
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    println!("cross A/F resume: same remote object, archive before durable ACK, new generation, one simulator publish");
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn cross_a_f_operator_compensate_and_erase(){
+    use dl_community_clips::{publishing::Publisher,central::Central,service::Service};
+    use axum::{Json,Extension,http::StatusCode};
+    use serde_json::{json,Value};
+    let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool();
+    setup(pool,"123").await;
+    let publisher=Publisher::new(pool.clone());let a=actor("123");let g=a.guild_id.clone();
+    let (id,_,grant)=recovery_fixture(pool,"123","public").await;
+    let first=publisher.claim(&g).await.unwrap()[0].clone();
+    assert!(publisher.gate(&g,id,first["lease_generation"].as_i64().unwrap(),serde_json::from_value(first["lease_token"].clone()).unwrap()).await.unwrap());
+    publisher.result(fixture_result("123",&first,"PolicyABCDE","private","succeeded")).await.unwrap();
+    let job=publisher.claim(&g).await.unwrap()[0].clone();
+    assert_eq!(job["phase"],"publish");
+    Store::new(pool.clone()).revoke(&a,grant,"policy-revoke").await.unwrap();
+    let gen:i64=sqlx::query_scalar("SELECT lease_generation FROM community_clips.publications WHERE publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+    let approve_pool=pool.clone();
+    let operator=operator_fixture(pool,true).layer(Extension(fixture_session("123","42")));
+    let app=Service::new(Central::new(pool.clone()),g.clone(),"synthetic-publisher-token-0123456789").unwrap().publisher_router()
+        .merge(operator).route("/fixture-approve",axum::routing::post(move|Json(body):Json<Value>|{
+            let pool=approve_pool.clone();async move{
+                // Test harness only: the runtime roles cannot insert approvals.
+                let Some(request)=body["request_id"].as_str().and_then(|s|Uuid::parse_str(s).ok()) else{return StatusCode::BAD_REQUEST};
+                if sqlx::query("INSERT INTO community_clips.publication_policy_approvals(guild_id,request_id,cutoff) VALUES('123',$1,clock_timestamp())").bind(request).execute(&pool).await.is_ok(){StatusCode::NO_CONTENT}else{StatusCode::CONFLICT}
+            }
+        }));
+    let binary=std::env::var("CCS_FIX03_F_BINARY").expect("cross-process fixture must run");
+    assert!(binary.starts_with("/var/tmp/ccs-fix03-continuation-20261126/"));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}/",listener.local_addr().unwrap());
+    let server=tokio::spawn(async move{axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()});
+    let fixture=job.to_string();
+    let output=tokio::task::spawn_blocking(move||std::process::Command::new(binary)
+        .args(["community_publish::tests::cross_a_f_operator_policy_http","--ignored","--exact","--nocapture"])
+        .env("CCS_FIX03_A_BASE",base).env("CCS_FIX03_JOB_JSON",fixture).env("CCS_FIX03_POLICY_GENERATION",gen.to_string()).output().unwrap()).await.unwrap();
+    server.abort();
+    assert!(output.status.success(),"F policy stdout={} stderr={}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let receipts:Vec<String>=sqlx::query_scalar("SELECT d.result FROM community_clips.publication_policy_receipts d JOIN community_clips.publication_policy_requests r USING(guild_id,request_id) WHERE r.publication_id=$1 ORDER BY d.result").bind(id).fetch_all(pool).await.unwrap();
+    assert_eq!(receipts,vec!["compensated","erased"]);
+    assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_quarantines WHERE publication_id=$1").bind(id).fetch_one(pool).await.unwrap(),1);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE event_type='discord.announce'").fetch_one(pool).await.unwrap(),0);
+    println!("cross A/F policy: actual operator HTTP, simulator DELETE once, durable erase/ACK replay");
+}
+
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
 async fn publication_terminal_transition_matrix(){
