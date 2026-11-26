@@ -35,6 +35,7 @@ pub struct StrictImport {
     release_id: String,
     manifest_sha256: String,
     resources: BTreeMap<String, StrictResource>,
+    profiles: BTreeMap<String, super::profiles::Profile>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -42,20 +43,43 @@ pub struct StrictImport {
 struct StrictResource {
     profile_id: String,
     revision_sha256: String,
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 impl StrictImport {
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled && !self.shadow
+    }
+
     fn valid(&self) -> bool {
         use dl_access_gate::resource::{canonical_name, lower_hex};
         canonical_name(&self.release_id)
             && lower_hex(&self.manifest_sha256, 64)
+            && super::profiles::valid(&self.profiles)
             && !self.resources.is_empty()
             && self.resources.len() <= 4096
             && self.resources.iter().all(|(id, r)| {
                 canonical_name(id)
-                    && canonical_name(&r.profile_id)
+                    && self.profiles.contains_key(&r.profile_id)
                     && lower_hex(&r.revision_sha256, 64)
+                    && self.resource_chain(id).is_some()
             })
+    }
+
+    fn resource_chain<'a>(&'a self, id: &'a str) -> Option<Vec<&'a StrictResource>> {
+        let mut next = Some(id);
+        let mut chain = Vec::new();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = next {
+            if chain.len() >= 17 || !visited.insert(id) {
+                return None;
+            }
+            let entry = self.resources.get(id)?;
+            chain.push(entry);
+            next = entry.parent.as_deref();
+        }
+        Some(chain)
     }
 
     pub fn approves(&self, request: &dl_access_gate::resource::ResourceRequest) -> bool {
@@ -70,6 +94,18 @@ impl StrictImport {
                 self.resources.get(&binding.resource_id).is_some_and(|r| {
                     r.profile_id == binding.profile_id
                         && r.revision_sha256 == binding.revision_sha256
+                        && self
+                            .resource_chain(&binding.resource_id)
+                            .is_some_and(|chain| {
+                                chain.iter().all(|ancestor| {
+                                    super::profiles::allows(
+                                        &self.profiles,
+                                        &ancestor.profile_id,
+                                        request,
+                                        &super::profiles::Subject::import(),
+                                    )
+                                })
+                            })
                 })
             })
     }
@@ -121,7 +157,6 @@ pub struct Connector {
 
 #[derive(Clone, Debug, Default)]
 pub struct Capability {
-    pub area: Option<String>,
     pub mask: u64,
     pub roles: BTreeSet<String>,
     pub owner_only: bool,
@@ -134,19 +169,9 @@ pub struct Capability {
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub connectors: BTreeMap<String, Connector>,
-    pub areas: BTreeMap<String, BTreeSet<String>>,
     pub capabilities: BTreeMap<String, Capability>,
     pub strict_import: Option<StrictImport>,
     pub epoch: String,
-}
-
-impl Policy {
-    pub fn area_channels(&self, capability: &Capability) -> Option<&BTreeSet<String>> {
-        capability
-            .area
-            .as_ref()
-            .and_then(|area| self.areas.get(area))
-    }
 }
 
 fn snowflake(raw: &str) -> Result<String> {
@@ -191,7 +216,6 @@ fn capability(
         .map(|role| snowflake(role).with_context(|| format!("capability {name} role {role}")))
         .collect::<Result<BTreeSet<_>>>()?;
     Ok(Capability {
-        area: raw.area,
         mask,
         roles,
         owner_only: raw.owner_only,
@@ -239,7 +263,6 @@ pub fn parse(text: &str) -> Result<Policy> {
     );
     Ok(Policy {
         connectors,
-        areas,
         capabilities,
         strict_import: raw.strict_import,
         epoch: String::new(),

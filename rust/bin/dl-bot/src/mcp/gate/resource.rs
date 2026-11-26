@@ -20,8 +20,9 @@ use std::{
 };
 use tokio::time::Instant;
 
-const MAX_BODY: usize = 64 * 1024;
-const MAX_OUTSTANDING: usize = 4096;
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const MAX_OUTSTANDING: usize = 16;
+const MAX_SEEN: usize = 4096;
 
 pub(super) struct IssuedPermit {
     decision: ResourceDecision,
@@ -60,11 +61,7 @@ fn now_ms() -> Option<u64> {
 }
 
 async fn fresh_snapshot(gate: &GateState) -> Option<(Arc<policy::Policy>, String)> {
-    let store = gate.policy.clone();
-    tokio::task::spawn_blocking(move || store.reload())
-        .await
-        .ok()?;
-    gate.policy.snapshot()
+    gate.resource_fence.as_ref()?.sync().await
 }
 
 fn is_approved(policy: &policy::Policy, request: &ResourceRequest) -> bool {
@@ -170,7 +167,7 @@ async fn decide(
         if seen.0 != policy.epoch {
             *seen = (policy.epoch.clone(), std::collections::HashSet::new());
         }
-        if seen.1.len() >= MAX_OUTSTANDING || !seen.1.insert(request.request_id.clone()) {
+        if seen.1.len() >= MAX_SEEN || !seen.1.insert(request.request_id.clone()) {
             return None;
         }
     }
@@ -190,7 +187,7 @@ async fn decide(
             internal: true,
             target_user_id: None,
             target_role_id: None,
-            args_hash: hash,
+            args_hash: hash.clone(),
             args_redacted: None,
         },
         user_id: None,
@@ -227,6 +224,9 @@ async fn decide(
         issued_at_ms: now,
         expires_at_ms: now.checked_add(MAX_PERMIT_MS)?,
     };
+    if !gate.resource_fence.as_ref()?.issue(&decision, &hash).await {
+        return None;
+    }
     let mut permits = gate.resource_permits.lock().await;
     let stamp = Instant::now();
     permits

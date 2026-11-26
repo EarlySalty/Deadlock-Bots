@@ -2,22 +2,13 @@ use dl_access_gate::{
     AuthorizeRequest, OutcomeRequest, MAX_OUTCOME_DETAIL_CHARS, MAX_REDACTED_ARGS_BYTES,
 };
 use serde_json::{json, Map, Value};
-use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::time::Duration;
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
 };
 
 const QUEUE: usize = 1024;
-const PENDING: u8 = 0;
-const DELIVERED: u8 = 1;
-const ABANDONED: u8 = 2;
 pub(super) const REVOKE_ATTEMPTS: u32 = 20;
 const SECRET_MARKERS: &[&str] = &[
     "token",
@@ -74,22 +65,23 @@ impl Recorder {
     }
 
     pub async fn allow(&self, decision: Decision, deadline: Instant) -> bool {
-        let claim = Arc::new(AtomicU8::new(PENDING));
         let (done, finished) = oneshot::channel();
+        let (ack, confirmed) = oneshot::channel();
         tokio::spawn(store_allow(
             self.pool.clone(),
             decision,
-            claim.clone(),
             self.revoke_every,
             done,
+            confirmed,
         ));
-        if tokio::time::timeout_at(deadline, finished).await.is_err() {
-            tracing::warn!("access gate allow not recorded before the decision timeout");
+        if !matches!(
+            tokio::time::timeout_at(deadline, finished).await,
+            Ok(Ok(true))
+        ) || Instant::now() >= deadline
+        {
+            return false;
         }
-        match claim.compare_exchange(PENDING, ABANDONED, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => false,
-            Err(state) => state == DELIVERED,
-        }
+        ack.send(()).is_ok()
     }
 
     pub async fn record_issued(&self, decision: &Decision) -> bool {
@@ -178,20 +170,16 @@ async fn write_loop(pool: sqlx::PgPool, mut receiver: mpsc::Receiver<Entry>) {
 async fn store_allow(
     pool: sqlx::PgPool,
     decision: Decision,
-    claim: Arc<AtomicU8>,
     revoke_every: Duration,
-    done: oneshot::Sender<()>,
+    done: oneshot::Sender<bool>,
+    confirmed: oneshot::Receiver<()>,
 ) {
     let inserted = insert(&pool, &decision).await;
-    if let Err(error) = &inserted {
-        tracing::warn!(%error, "access gate allow not recorded");
+    if inserted.is_err() {
+        tracing::warn!("access gate allow not recorded");
     }
-    let delivered = inserted.is_ok()
-        && claim
-            .compare_exchange(PENDING, DELIVERED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-    let _ = done.send(());
-    if !delivered {
+    let acknowledged = done.send(inserted.is_ok()).is_ok() && confirmed.await.is_ok();
+    if inserted.is_err() || !acknowledged {
         revoke(&pool, &decision.decision_id, revoke_every).await;
     }
 }

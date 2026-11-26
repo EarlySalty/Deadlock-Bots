@@ -206,6 +206,24 @@ pub(crate) async fn access(st: &McpState, requested_user: Option<u64>) -> Result
 }
 
 pub(crate) fn effective_permissions(channel: &Value, access: &Access) -> Option<u64> {
+    let guild = channel.get("guild_id")?.as_str()?;
+    effective_permissions_in_guild_snapshot(channel, access, guild)
+}
+
+/// The snapshot must originate from the identified guild's authoritative cache.
+pub(crate) fn effective_permissions_in_guild_snapshot(
+    channel: &Value,
+    access: &Access,
+    guild: &str,
+) -> Option<u64> {
+    if guild != access.guild
+        || channel
+            .get("guild_id")
+            .is_some_and(|id| id.as_str() != Some(guild))
+    {
+        return None;
+    }
+    let overwrites = channel.get("permission_overwrites")?.as_array()?;
     if access.base & ADMIN != 0 && access.user_id.is_some() {
         return Some(u64::MAX);
     }
@@ -217,7 +235,7 @@ pub(crate) fn effective_permissions(channel: &Value, access: &Access) -> Option<
     let mut role_allow = 0;
     let mut member = None;
     let mut seen = HashSet::new();
-    for overwrite in channel.get("permission_overwrites")?.as_array()? {
+    for overwrite in overwrites {
         let kind = overwrite.get("type")?.as_u64()?;
         let id = overwrite.get("id")?.as_str()?;
         if kind > 1 || !seen.insert((kind, id)) {
@@ -253,24 +271,4 @@ fn implicit_denies(permissions: u64) -> u64 {
     } else {
         permissions
     }
-}
-
-pub(crate) fn role_can_view(channel: &Value, roles: &GuildRoles, role: Option<&str>) -> bool {
-    let info = role.and_then(|role| roles.roles.get(role));
-    if role.is_some() && info.is_none() {
-        return true;
-    }
-    let bits = roles.everyone | info.map_or(0, |info| info.bits);
-    if bits & ADMIN != 0 {
-        return true;
-    }
-    let probe = Access {
-        user_id: None,
-        guild: roles.guild.to_string(),
-        roles: role.map(str::to_owned).into_iter().collect(),
-        base: bits,
-        timed_out: false,
-        top_position: 0,
-    };
-    effective_permissions(channel, &probe).is_none_or(|permissions| permissions & VIEW != 0)
 }
