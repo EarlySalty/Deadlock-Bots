@@ -104,6 +104,8 @@ async fn actual_a_renew_and_e_guarded_media() {
  let mut r=b.open("123",publication,&proof,&binding).unwrap();
  let mut actual=vec![];r.read_to_end(&mut actual).unwrap();assert_eq!(actual,expected);
  }).await.unwrap();
+ // Simulate the publisher's mandatory pre-mutation gate before reporting staging.
+ assert!(publisher.gate(&g,publication,generation,token).await.unwrap());
  // A's confirmed private staging result transitions into a fresh poll lease.
  let event=dl_community_clips::contract::Event{version:1,event_id:Uuid::new_v4(),request_id:"fixture-poll".into(),guild_id:g.clone(),occurred_at:Utc::now(),payload:json!({"publication_id":publication,"lease_generation":generation,"lease_token":token,"visibility":"private","processing_status":"processing","video_id":"FixtureABCD"})};
  publisher.result(event).await.unwrap();
