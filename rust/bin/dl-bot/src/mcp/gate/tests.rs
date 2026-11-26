@@ -403,6 +403,9 @@ async fn a21_typed_authority_import_staging_contract() {
     };
     let request = request_for(&manifest, "staging-ok", "synthetic-stage").unwrap();
     let mut policy_text=format!("{POLICY}\n[strict_import]\nenabled = true\nshadow = false\nallow_activation = true\nrelease_id = \"{}\"\nmanifest_sha256 = \"{}\"\n",request.release_id,request.manifest_sha256);
+    for profile in ["fixture.public", "fixture.private"] {
+        policy_text.push_str(&format!("[strict_import.profiles.\"{profile}\"]\nenabled = true\nallow = [{{kind = \"service\", id = \"company-brain-ingest\"}}]\noperations = [\"import\"]\npurposes = [\"company-brain-ingest\"]\ndestinations = [\"isolated-storage\"]\nproviders = [\"local-only\"]\n"));
+    }
     for resource in &request.resources {
         policy_text.push_str(&format!(
             "[strict_import.resources.\"{}\"]\nprofile_id = \"{}\"\nrevision_sha256 = \"{}\"\n",
@@ -545,7 +548,7 @@ async fn a21_typed_authority_import_staging_contract() {
     );
     // Reinstalling an identical policy creates a new epoch; do not
     // treat a prior final-stage permit as a storage transaction fence.
-    std::fs::write(&policy_file, policy_text).unwrap();
+    std::fs::write(&policy_file, &policy_text).unwrap();
     let m = manifest.clone();
     let o = origin.clone();
     tokio::task::spawn_blocking(move || {
@@ -561,6 +564,364 @@ async fn a21_typed_authority_import_staging_contract() {
     })
     .await
     .unwrap();
+
+    // Phase 2: real projection DML and actual authority tables in the SAME
+    // database as the native Gate's FencePublisher, not the earlier temp DB.
+    use ingest::authority_admission::{install_projection_fixture, prepare_fixture_admission};
+    use ingest::pg_projection::{
+        persist_authorized, persist_authorized_expiry_fixture, resolve_activation,
+    };
+    let pool = f.db.pool();
+    install_projection_fixture(pool).await.unwrap();
+    let acquire = |id: &str| {
+        let m = manifest.clone();
+        let o = origin.clone();
+        let r = repo.path().to_owned();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let c = ResourceAuthorityClient::new(&o, RESOURCE_TEST_TOKEN.into()).unwrap();
+            let d = RequestDeadline::after(Duration::from_secs(20));
+            prepare_fixture_admission(&c, &d, &r, &m, &id, &FixtureClassification).unwrap()
+        })
+    };
+    let (prepared, expired) = acquire("commit-expiry").await.unwrap();
+    assert!(persist_authorized_expiry_fixture(
+        pool,
+        &prepared,
+        &FixtureClassification,
+        &expired,
+        None
+    )
+    .await
+    .is_err());
+    assert!(resolve_activation(pool, &expired).await.unwrap().is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.releases")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0
+    );
+    // Rollback after actual consume due to a storage constraint failure.
+    let (prepared, decision) = acquire("rollback-then-retry").await.unwrap();
+    sqlx::query("ALTER TABLE brain_knowledge.protected_documents ADD CONSTRAINT fixture_reject CHECK(false)").execute(pool).await.unwrap();
+    assert!(
+        persist_authorized(pool, &prepared, &FixtureClassification, &decision, None)
+            .await
+            .is_err()
+    );
+    assert!(resolve_activation(pool, &decision).await.unwrap().is_none());
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT consumed_xid IS NULL FROM brain_authority.permit WHERE id=$1"
+    )
+    .bind(&decision.decision_id)
+    .fetch_one(pool)
+    .await
+    .unwrap());
+    sqlx::query("ALTER TABLE brain_knowledge.protected_documents DROP CONSTRAINT fixture_reject")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Block actual release INSERT after consume. Removing the actual Gate
+    // policy and requesting authorization forces FencePublisher to attempt
+    // the epoch update concurrently, but it cannot publish before commit.
+    sqlx::raw_sql("CREATE FUNCTION brain_knowledge.fixture_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1987654321::bigint); RETURN NEW; END $$;
+        CREATE TRIGGER fixture_hold BEFORE INSERT ON brain_knowledge.releases FOR EACH ROW EXECUTE FUNCTION brain_knowledge.fixture_hold();").execute(pool).await.unwrap();
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1987654321::bigint)")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (committed,())=tokio::time::timeout(Duration::from_secs(4),async{
+        tokio::join!(persist_authorized(pool,&prepared,&FixtureClassification,&decision,None),async{
+            loop{
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=1987654321 AND NOT granted)").fetch_one(pool).await.unwrap();
+                if waiting {break;}tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::remove_file(&policy_file).unwrap();
+            let o=origin.clone();
+            let request=dl_access_gate::resource::ResourceRequest{request_id:"concurrent-revoke".into(),..serde_json::from_value(serde_json::to_value(request_for(&manifest,"concurrent-revoke","synthetic-stage").unwrap()).unwrap()).unwrap()};
+            let pending=tokio::spawn(async move{
+                reqwest::Client::builder().no_proxy().build().unwrap()
+                    .post(format!("{o}{}",dl_access_gate::resource::AUTHORIZE_RESOURCE_PATH)).bearer_auth(RESOURCE_TEST_TOKEN).json(&request).send().await.unwrap().status()
+            });
+            // Observe the actual pending publisher via database lock wait.
+            loop {
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT brain_authority.publish_epoch%')").fetch_one(pool).await.unwrap();
+                if waiting {break;}tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let epoch:String=sqlx::query_scalar("SELECT epoch FROM brain_authority.epoch WHERE singleton").fetch_one(pool).await.unwrap();
+            assert_eq!(epoch,decision.policy_epoch);
+            hold.commit().await.unwrap();
+            assert_eq!(pending.await.unwrap().as_u16(),403);
+        })
+    }).await.unwrap();
+    // Simulate lost acknowledgement at the caller: discard the returned
+    // receipt; recover from durable rows, not from the old Gate permit.
+    drop(committed.unwrap());
+    let receipt = resolve_activation(pool, &decision).await.unwrap().unwrap();
+    assert_eq!(receipt.release_id, manifest.release_id);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.registry")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.protected_documents")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM brain_knowledge.public_active")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT enabled FROM brain_authority.epoch WHERE singleton"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap());
+    assert!(persist_authorized(
+        pool,
+        &prepared,
+        &FixtureClassification,
+        &decision,
+        Some(&manifest.release_id)
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        resolve_activation(pool, &decision).await.unwrap().unwrap(),
+        receipt
+    );
+}
+
+/// Real max-size request and full Git -> Gate -> projection transaction.
+#[tokio::test]
+async fn a21_full_4096_manifest_fenced_projection() {
+    use a21_brain_contracts::{
+        resource_authority::Stage,
+        source::SourcePolicy,
+        value::{Observed, UnknownReason},
+        RequestDeadline, SourceVisibility,
+    };
+    use a21_brain_job::knowledge_ingest::{
+        self as ingest,
+        authority_admission::{
+            install_projection_fixture, prepare_fixture_admission, request_for, Admission,
+        },
+        Approval, ApprovalAuthority, Classification, Entry, Manifest, Provenance,
+    };
+    use a21_brain_policy::resource_authority::ResourceAuthorityClient;
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+        Ok("throwaway-only")
+    );
+    assert!(std::env::var("DATABASE_URL")
+        .unwrap()
+        .ends_with("/dlcentral_test_a21_large"));
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "synthetic git failure");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/EarlySalty/Deadlock-Brain.git",
+    ]);
+    for dir in ["knowledge/public", "knowledge/company"] {
+        std::fs::create_dir_all(repo.path().join(dir)).unwrap();
+    }
+    let mut entries = Vec::new();
+    for i in 0..4096 {
+        let public = i % 2 == 0;
+        let path = format!(
+            "knowledge/{}/fixture-{i:04}.md",
+            if public { "public" } else { "company" }
+        );
+        let body = format!(
+            "# Synthetic document {i:04}\n\n{}\n",
+            format!("Synthetic body {i:04}. ").repeat(45)
+        );
+        std::fs::write(repo.path().join(&path), body.as_bytes()).unwrap();
+        entries.push(Entry {
+            resource_id: format!("deadlock.synthetic.large.{i:04}"),
+            path: path.clone(),
+            content_sha256: hex::encode(Sha256::digest(body.as_bytes())),
+            classification: if public {
+                Classification::Public
+            } else {
+                Classification::Confidential
+            },
+            profile: if public {
+                "fixture.public"
+            } else {
+                "fixture.private"
+            }
+            .into(),
+            provenance: vec![Provenance {
+                source_repo: "Synthetic".into(),
+                source_commit: "a".repeat(40),
+                source_path: path,
+            }],
+            public_id: public.then(|| format!("fixture-large-{i:04}")),
+        });
+    }
+    git(&["add", "knowledge"]);
+    git(&[
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "large fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    for e in &mut entries {
+        e.provenance[0].source_commit = commit.clone();
+    }
+    let manifest = Manifest {
+        contract_version: ingest::CONTRACT.into(),
+        commit,
+        release_id: "synthetic-large".into(),
+        policy_revision: "a".repeat(64),
+        entries,
+    };
+    let request = request_for(&manifest, "full-4096", "synthetic-stage").unwrap();
+    assert_eq!(request.resources.len(), 4096);
+    let wire = serde_json::to_vec(&request).unwrap().len();
+    assert!(wire < 2 * 1024 * 1024);
+    let mut over = manifest.clone();
+    over.entries.push(over.entries[0].clone());
+    assert!(request_for(&over, "over", "synthetic-stage").is_err());
+    let mut policy_text=format!("{POLICY}\n[strict_import]\nenabled = true\nshadow = false\nallow_activation = true\nrelease_id = \"{}\"\nmanifest_sha256 = \"{}\"\n",request.release_id,request.manifest_sha256);
+    for profile in ["fixture.public", "fixture.private"] {
+        policy_text.push_str(&format!("[strict_import.profiles.\"{profile}\"]\nenabled = true\nallow = [{{kind = \"service\", id = \"company-brain-ingest\"}}]\noperations = [\"import\"]\npurposes = [\"company-brain-ingest\"]\ndestinations = [\"isolated-storage\"]\nproviders = [\"local-only\"]\n"));
+    }
+    for r in &request.resources {
+        policy_text.push_str(&format!(
+            "[strict_import.resources.\"{}\"]\nprofile_id = \"{}\"\nrevision_sha256 = \"{}\"\n",
+            r.resource_id, r.profile_id, r.revision_sha256
+        ));
+    }
+    assert!(policy_text.len() < 2 * 1024 * 1024);
+    let f = fixture(Some(&policy_text), true, CACHE_MS).await;
+    let pool = f.db.pool();
+    install_projection_fixture(pool).await.unwrap();
+    let origin = format!("http://{}", f.addr);
+    struct ClassificationFixture;
+    impl ApprovalAuthority for ClassificationFixture {
+        fn approve(&self, m: &Manifest, e: &Entry) -> anyhow::Result<Approval> {
+            let public = e.classification == Classification::Public;
+            Ok(Approval {
+                contract_version: ingest::CONTRACT.into(),
+                commit: m.commit.clone(),
+                release_id: m.release_id.clone(),
+                policy_revision: m.policy_revision.clone(),
+                entry: e.clone(),
+                policy: SourcePolicy {
+                    visibility: if public {
+                        SourceVisibility::Public
+                    } else {
+                        SourceVisibility::Private
+                    },
+                    allowed_scopes: std::collections::BTreeSet::from(["synthetic.scope".into()]),
+                    authorization_ref: Observed::known("synthetic-classification-only".into()),
+                    license: Observed::unknown(UnknownReason::NotPresent),
+                    publication_allowed: public,
+                    provider_egress_allowed: false,
+                    raw_retention_allowed: false,
+                },
+            })
+        }
+    }
+    let m = manifest.clone();
+    let o = origin.clone();
+    let r = repo.path().to_owned();
+    let begin = std::time::Instant::now();
+    let (prepared, decision) = tokio::task::spawn_blocking(move || {
+        let client = ResourceAuthorityClient::new(&o, RESOURCE_TEST_TOKEN.into()).unwrap();
+        let deadline = RequestDeadline::after(Duration::from_secs(20));
+        prepare_fixture_admission(
+            &client,
+            &deadline,
+            &r,
+            &m,
+            "full-4096",
+            &ClassificationFixture,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let preparation_ms = begin.elapsed().as_millis();
+    let start = std::time::Instant::now();
+    let receipt = ingest::pg_projection::persist_authorized(
+        pool,
+        &prepared,
+        &ClassificationFixture,
+        &decision,
+        None,
+    )
+    .await
+    .unwrap();
+    let write_ms = start.elapsed().as_millis();
+    assert_eq!(receipt.manifest_sha256, request.manifest_sha256);
+    for (table, expected) in [
+        ("registry", 4096i64),
+        ("public_active", 2048),
+        ("protected_documents", 2048),
+        ("activation_receipts", 1),
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM brain_knowledge.{table}"))
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, expected, "{table}");
+    }
+    // Actual native server refuses incomplete coverage at PreActivate, even
+    // if a subset is allowed at the previous stages.
+    let o = origin.clone();
+    let mut partial = request.clone();
+    partial.request_id = "incomplete-4096".into();
+    partial.resources.pop();
+    tokio::task::spawn_blocking(move || {
+        let c = ResourceAuthorityClient::new(&o, RESOURCE_TEST_TOKEN.into()).unwrap();
+        let d = RequestDeadline::after(Duration::from_secs(20));
+        let permit = c.authorize_import(partial.clone(), &d).unwrap();
+        partial.stage = Stage::PreStore;
+        let store = c.recheck_import(permit, partial.clone(), &d).unwrap();
+        partial.stage = Stage::PreActivate;
+        assert!(c.recheck_import(store, partial, &d).is_err());
+    })
+    .await
+    .unwrap();
+    eprintln!("A21 full manifest: 4096 resources, {wire} request bytes, {} policy bytes, preparation+admission {preparation_ms}ms, fenced storage {write_ms}ms",policy_text.len());
 }
 
 #[tokio::test]
