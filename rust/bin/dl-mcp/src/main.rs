@@ -377,7 +377,7 @@ fn discord_status(error: &anyhow::Error) -> Option<u16> {
 }
 
 fn wait_fits(deadline: tokio::time::Instant, wait: Duration) -> bool {
-    tokio::time::Instant::now() + wait < deadline
+    wait < deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
 async fn discord_call(
@@ -428,7 +428,8 @@ async fn discord_call(
                 .and_then(|v| v.as_f64())
                 .or(hdr_retry)
                 .unwrap_or(1.0);
-            let wait = Duration::from_millis((retry * 1000.0) as u64 + 100);
+            let wait = dl_core::discord_response::retry_delay(retry)
+                .context("Ungültige Discord-Wartezeit")?;
             if attempt > 8 {
                 bail!("Rate-Limit: zu viele Versuche ({url})");
             }
@@ -445,7 +446,7 @@ async fn discord_call(
             tokio::time::sleep(server_wait).await;
             continue;
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text().await.context("Discord-Antwort konnte nicht gelesen werden")?;
         if !status.is_success() {
             return Err(DiscordStatus {
                 status: status.as_u16(),
@@ -453,10 +454,8 @@ async fn discord_call(
             }
             .into());
         }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        return serde_json::from_str(&text).context("Discord-Antwort kein JSON");
+        return dl_core::discord_response::success_body(status.as_u16(), method, &text)
+            .context("Ungültige Discord-Erfolgsantwort");
     }
 }
 

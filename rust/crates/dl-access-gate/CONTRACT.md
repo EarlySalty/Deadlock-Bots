@@ -12,7 +12,7 @@ Every route needs `Authorization: Bearer <token>`. The token is the Infisical se
 
 ## Operating values
 
-All timings live in `[runtime.start]` of dl-bot's `bot.toml`. dl-core's config validation is the only place that checks ranges; its single source is `dl_core::runtime_config::START_BOUNDS`, and a dl-core test fails when the range or shipped column below drifts from it or from `config/bot.toml`. A present value outside its range, or a decision timeout below the lookup timeout, rejects the whole `bot.toml`: every binary that loads that file refuses to start, not only dl-bot (today dl-bot, dl-web, dl-community-points-sync, dl-knowledge, dl-verbinder, dl-central-migrate, dl-mcp and dl-config-check). Only a missing key switches a function off, as the last column says.
+All timings live in `[runtime.start]` of dl-bot's `bot.toml`. dl-core's config validation is the only place that checks ranges; its single source is `dl_core::runtime_config::START_BOUNDS`, and a dl-core test fails when the range or shipped column below drifts from it or from `config/bot.toml`. A present value outside its range, or a decision timeout below the lookup timeout, rejects the whole `bot.toml`: every binary that loads that file refuses to start, not only dl-bot (today dl-bot, dl-web, dl-community-points-sync, dl-knowledge, dl-verbinder, dl-central-migrate and dl-config-check). Only a missing key switches a function off, as the last column says.
 
 | Key | Range | Shipped value in `config/bot.toml` | Missing key |
 |---|---|---|---|
@@ -91,7 +91,7 @@ Answer:
 
 `place_ok` is true for a non-internal result. For an internal result it is true in a DM channel with the asker, or in a guild channel bound to the capability's area where neither @everyone nor the verified base role can view and every role and member that can view holds the capability. Members are checked through their view overwrites; a channel with more than 25 member overwrites that allow viewing is never a safe place, and a user with such an overwrite who is the owner or no longer a guild member is skipped. A channel with a role overwrite for a role missing from the cached guild roles is never a safe place, and the role cache is refreshed on the next lookup. Otherwise false.
 
-Decision order: access file, caller, connector enabled, capability enabled, public, identity, owner, membership, timeout, `owner_only`, Administrator, mapping, rights, hierarchy, place, record. A public capability is allowed right there, without identity, membership, timeout, rights or hierarchy checks. A user id counts as identity only with a Discord `origin`. The owner is allowed right after identity, without membership, timeout, rights or hierarchy checks. Both still go through place and record. Every step shares one deadline of `access_gate_decision_timeout_ms`. When a step before the record runs over, the answer is `lookup_failed` with `confirm_required = true`, `shadow = true` and `place_ok = false`. When the record write of an allow fails or runs over, the answer is `record_unavailable` with `place_ok = false` and the `confirm_required` and `shadow` the decision had (see Record).
+Decision order: access file, caller, connector enabled, capability mapping, capability enabled, public, identity, owner, membership, timeout, `owner_only`, Administrator, rights, hierarchy, place, record. A public capability is allowed right there, without identity, membership, timeout, rights or hierarchy checks. A user id counts as identity only with a Discord `origin`. The owner is allowed right after identity, without membership, timeout, rights or hierarchy checks. Both still go through place and record. Every step shares one deadline of `access_gate_decision_timeout_ms`. When a step before the record runs over, the answer is `lookup_failed` with `confirm_required = true`, `shadow = true` and `place_ok = false`. When the record write of an allow fails or runs over, the answer is `record_unavailable` with `place_ok = false` and the `confirm_required` and `shadow` the decision had (see Record).
 
 ### `POST /gate/v1/outcome`
 
@@ -111,7 +111,7 @@ Request: `decision_id` (32 lower-case hex characters), `caller` (the caller of t
 | `lookup_failed` | Discord lookup failed or timed out |
 | `timed_out` | the user is timed out and the class is not `read` |
 | `owner_only` | only the owner holds the capability |
-| `unmapped` | the capability is not in the access file; only Administrator and owner hold it |
+| `unmapped` | the capability is not in the access file; all callers are refused |
 | `missing_right` | no granting permission bit or role |
 | `hierarchy` | a target member or role is at or above the asker's highest role, or the target is the owner; a target user who is not a guild member is not ranked and passes |
 | `target_lookup_failed` | the target could not be resolved |
@@ -123,7 +123,7 @@ Callers must treat an unknown reason as a refusal; new reasons may be added.
 
 ## Access file
 
-`access-gate.toml` next to dl-bot's operating config (`bot.toml`). Only the gate reads it; it is reloaded within `access_gate_reload_ms` of a change. A malformed file is refused and the last good one stays active. A file that is deleted or unreadable while dl-bot runs also keeps the last good one active; it does not revoke anything until dl-bot restarts, and after a restart without a file every decision is `access_file_unavailable`. Template: `config/access-gate.toml`.
+`access-gate.toml` next to dl-bot's operating config (`bot.toml`). Only the gate reads it; it is reloaded within `access_gate_reload_ms` of a change. A malformed, missing or unreadable file invalidates the current policy on reload; decisions then return `access_file_unavailable` until a valid file is loaded. The v1 polling interval still bounds detection, not effect-time revocation. Template: `config/access-gate.toml`.
 
 ```toml
 schema_version = 1
@@ -146,7 +146,7 @@ shadow = true
 public = false
 ```
 
-Administrator holds every capability that is not `owner_only`; the owner holds everything. `schema_version` must be 1 and unknown keys are refused. A connector must set both `enabled` and `shadow`. A capability's `shadow` and `enabled` default to true, `owner_only` and `public` to false, and `confirm` to true for any class but `read`. A capability may name only a declared area and known permission names, never `administrator`; a public capability may not be `owner_only` and may not list permissions or roles. Role and channel ids must be canonical positive Discord ids that fit a signed 64-bit integer; names are 1 to 128 characters of `a-z`, `0-9`, `.`, `_` and `-`, the same rule the record table checks.
+For mapped legacy v1 capabilities only, Administrator holds every capability that is not `owner_only`; the configured owner shortcut still applies. Unmapped capabilities are denied for both. A nonempty permission mask requires every named bit, or an explicitly listed role. These legacy shortcuts are not a protected-resource authorization contract. `schema_version` must be 1 and unknown keys are refused. A connector must set both `enabled` and `shadow`. A capability's `shadow` and `enabled` default to true, `owner_only` and `public` to false, and `confirm` to true for any class but `read`. A capability may name only a declared area and known permission names, never `administrator`; a public capability may not be `owner_only` and may not list permissions or roles. Role and channel ids must be canonical positive Discord ids that fit a signed 64-bit integer; names are 1 to 128 characters of `a-z`, `0-9`, `.`, `_` and `-`, the same rule the record table checks.
 
 ## Record
 

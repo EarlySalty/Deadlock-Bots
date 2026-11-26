@@ -21,6 +21,58 @@ struct RawPolicy {
     areas: BTreeMap<String, RawArea>,
     #[serde(default)]
     capabilities: BTreeMap<String, RawCapability>,
+    #[serde(default)]
+    strict_import: Option<StrictImport>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictImport {
+    enabled: bool,
+    shadow: bool,
+    #[serde(default)]
+    allow_activation: bool,
+    release_id: String,
+    manifest_sha256: String,
+    resources: BTreeMap<String, StrictResource>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictResource {
+    profile_id: String,
+    revision_sha256: String,
+}
+
+impl StrictImport {
+    fn valid(&self) -> bool {
+        use dl_access_gate::resource::{canonical_name, lower_hex};
+        canonical_name(&self.release_id)
+            && lower_hex(&self.manifest_sha256, 64)
+            && !self.resources.is_empty()
+            && self.resources.len() <= 4096
+            && self.resources.iter().all(|(id, r)| {
+                canonical_name(id)
+                    && canonical_name(&r.profile_id)
+                    && lower_hex(&r.revision_sha256, 64)
+            })
+    }
+
+    pub fn approves(&self, request: &dl_access_gate::resource::ResourceRequest) -> bool {
+        self.enabled
+            && !self.shadow
+            && request.valid_import()
+            && request.release_id == self.release_id
+            && request.manifest_sha256 == self.manifest_sha256
+            && (request.stage != dl_access_gate::resource::Stage::PreActivate
+                || (self.allow_activation && request.resources.len() == self.resources.len()))
+            && request.resources.iter().all(|binding| {
+                self.resources.get(&binding.resource_id).is_some_and(|r| {
+                    r.profile_id == binding.profile_id
+                        && r.revision_sha256 == binding.revision_sha256
+                })
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,6 +136,8 @@ pub struct Policy {
     pub connectors: BTreeMap<String, Connector>,
     pub areas: BTreeMap<String, BTreeSet<String>>,
     pub capabilities: BTreeMap<String, Capability>,
+    pub strict_import: Option<StrictImport>,
+    pub epoch: String,
 }
 
 impl Policy {
@@ -179,10 +233,16 @@ pub fn parse(text: &str) -> Result<Policy> {
         let parsed = capability(&name, raw_capability, &areas)?;
         capabilities.insert(name, parsed);
     }
+    ensure!(
+        raw.strict_import.as_ref().is_none_or(StrictImport::valid),
+        "invalid strict import registry"
+    );
     Ok(Policy {
         connectors,
         areas,
         capabilities,
+        strict_import: raw.strict_import,
+        epoch: String::new(),
     })
 }
 
@@ -190,6 +250,7 @@ pub struct PolicyStore {
     path: PathBuf,
     current: RwLock<Option<(Arc<Policy>, [u8; 32])>>,
     last_problem: Mutex<Option<String>>,
+    reload_lock: Mutex<()>,
 }
 
 impl PolicyStore {
@@ -198,6 +259,7 @@ impl PolicyStore {
             path,
             current: RwLock::new(None),
             last_problem: Mutex::new(None),
+            reload_lock: Mutex::new(()),
         }
     }
 
@@ -219,6 +281,14 @@ impl PolicyStore {
             .and_then(|guard| guard.as_ref().map(|(policy, _)| policy.clone()))
     }
 
+    pub fn snapshot(&self) -> Option<(Arc<Policy>, String)> {
+        self.current.read().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(policy, digest)| (policy.clone(), hex::encode(digest)))
+        })
+    }
+
     fn known_digest(&self) -> Option<[u8; 32]> {
         self.current
             .read()
@@ -226,12 +296,38 @@ impl PolicyStore {
             .and_then(|guard| guard.as_ref().map(|(_, digest)| *digest))
     }
 
+    fn invalidate(&self) {
+        if let Ok(mut current) = self.current.write() {
+            *current = None;
+        }
+    }
+
     pub fn reload(&self) {
-        let text = match std::fs::read_to_string(&self.path) {
+        let Ok(_reload) = self.reload_lock.lock() else {
+            self.invalidate();
+            return;
+        };
+        let read = || -> std::io::Result<String> {
+            use std::io::Read;
+            const MAX_POLICY_BYTES: usize = 2 * 1024 * 1024;
+            let mut text = String::new();
+            std::fs::File::open(&self.path)?
+                .take((MAX_POLICY_BYTES + 1) as u64)
+                .read_to_string(&mut text)?;
+            if text.len() > MAX_POLICY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "policy exceeds size bound",
+                ));
+            }
+            Ok(text)
+        };
+        let text = match read() {
             Ok(text) => text,
             Err(error) => {
+                self.invalidate();
                 if self.first_report(format!("unreadable {:?}", error.kind())) {
-                    tracing::warn!(path = %self.path.display(), %error, "access file unreadable, keeping last good state");
+                    tracing::warn!(path = %self.path.display(), %error, "access file unreadable, access denied");
                 }
                 return;
             }
@@ -242,15 +338,17 @@ impl PolicyStore {
         }
         match parse(&text) {
             Ok(policy) => self.install(policy, digest),
-            Err(error) => {
+            Err(_) => {
+                self.invalidate();
                 if self.first_report(format!("refused {}", hex::encode(digest))) {
-                    tracing::warn!(path = %self.path.display(), error = %format!("{error:#}"), "access file refused, keeping last good state");
+                    tracing::warn!("access file refused, access denied");
                 }
             }
         }
     }
 
-    fn install(&self, policy: Policy, digest: [u8; 32]) {
+    fn install(&self, mut policy: Policy, digest: [u8; 32]) {
+        policy.epoch = hex::encode(rand::random::<[u8; 16]>());
         let capabilities = policy.capabilities.len();
         match self.current.write() {
             Ok(mut guard) => {
@@ -271,11 +369,12 @@ pub fn spawn_reload(store: Arc<PolicyStore>, interval: Duration) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let store = store.clone();
-            if tokio::task::spawn_blocking(move || store.reload())
+            let reload_store = store.clone();
+            if tokio::task::spawn_blocking(move || reload_store.reload())
                 .await
                 .is_err()
             {
+                store.invalidate();
                 tracing::error!("access file reload task failed");
             }
         }

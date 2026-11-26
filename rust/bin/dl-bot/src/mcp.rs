@@ -59,6 +59,7 @@ pub struct McpState {
     public_cache: tokio::sync::Mutex<Option<public::CachedFacts>>,
     gate: Option<Arc<gate::GateState>>,
     gate_token: Option<String>,
+    resource_gate_token: Option<String>,
 }
 
 #[derive(Debug)]
@@ -137,6 +138,7 @@ impl McpState {
             public_cache: tokio::sync::Mutex::new(None),
             gate: None,
             gate_token: None,
+            resource_gate_token: None,
         })
     }
 
@@ -193,11 +195,23 @@ impl McpState {
         Ok(self)
     }
 
+    pub fn with_resource_gate(mut self, token: Option<String>) -> Result<Self> {
+        self.resource_gate_token = token;
+        self.ensure_distinct_tokens()?;
+        if self.resource_gate_token.as_ref().is_some_and(|value| {
+            value.len() < 32 || value.len() > 4096 || value.chars().any(char::is_whitespace)
+        }) {
+            bail!("Resource gate requires a distinct service credential");
+        }
+        Ok(self)
+    }
+
     fn ensure_distinct_tokens(&self) -> Result<()> {
         let tokens = [
             Some(self.auth_token.as_str()),
             self.public_token.as_deref(),
             self.gate_token.as_deref(),
+            self.resource_gate_token.as_deref(),
         ];
         let tokens: Vec<&str> = tokens.into_iter().flatten().collect();
         if tokens.iter().any(|token| token.is_empty()) {
@@ -222,6 +236,14 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(dl_access_gate::ACCESS_PATH, post(gate::access_post))
         .route(dl_access_gate::AUTHORIZE_PATH, post(gate::authorize_post))
         .route(dl_access_gate::OUTCOME_PATH, post(gate::outcome_post))
+        .route(
+            dl_access_gate::resource::AUTHORIZE_RESOURCE_PATH,
+            post(gate::resource_authorize_post),
+        )
+        .route(
+            dl_access_gate::resource::RECHECK_RESOURCE_PATH,
+            post(gate::resource_recheck_post),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -715,7 +737,7 @@ pub(crate) fn discord_status(error: &anyhow::Error) -> Option<u16> {
 }
 
 fn wait_fits(deadline: tokio::time::Instant, wait: Duration) -> bool {
-    tokio::time::Instant::now() + wait < deadline
+    wait < deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
 pub(crate) async fn discord_call_within(
@@ -772,7 +794,8 @@ pub(crate) async fn discord_call_within(
                 .and_then(|v| v.as_f64())
                 .or(hdr_retry)
                 .unwrap_or(1.0);
-            let wait = Duration::from_millis((retry * 1000.0) as u64 + 100);
+            let wait = dl_core::discord_response::retry_delay(retry)
+                .context("Ungültige Discord-Wartezeit")?;
             if attempt > 8 {
                 bail!("Rate-Limit: zu viele Versuche ({url})");
             }
@@ -789,7 +812,10 @@ pub(crate) async fn discord_call_within(
             tokio::time::sleep(server_wait).await;
             continue;
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp
+            .text()
+            .await
+            .context("Discord-Antwort konnte nicht gelesen werden")?;
         if !status.is_success() {
             return Err(DiscordHttpError {
                 status: status.as_u16(),
@@ -800,10 +826,8 @@ pub(crate) async fn discord_call_within(
             }
             .into());
         }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        return serde_json::from_str(&text).context("Discord-Antwort kein JSON");
+        return dl_core::discord_response::success_body(status.as_u16(), method, &text)
+            .context("Ungültige Discord-Erfolgsantwort");
     }
 }
 
@@ -2021,6 +2045,37 @@ mod tests {
             listener.accept().is_err(),
             "no request may leave the process"
         );
+    }
+
+    #[tokio::test]
+    async fn discord_empty_and_truncated_success_are_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener");
+        let addr = listener.local_addr().expect("mock address");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for response in [
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n[".as_slice(),
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".as_slice(),
+            ] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = [0; 4096];
+                socket.read(&mut request).await.expect("read request");
+                socket.write_all(response).await.expect("response");
+                socket.shutdown().await.expect("close");
+            }
+        });
+        let mut state = state(Some("internal")).expect("state");
+        state.discord_api = format!("http://{addr}");
+        let empty = discord_call(&state, "GET", "/empty", &[], None, None).await;
+        let truncated = discord_call(&state, "GET", "/truncated", &[], None, None).await;
+        let deleted = discord_call(&state, "DELETE", "/message", &[], None, None).await;
+        server.await.expect("mock complete");
+        assert!(empty.is_err(), "{empty:?}");
+        assert!(truncated.is_err(), "{truncated:?}");
+        assert_eq!(deleted.expect("no content"), Value::Null);
     }
 
     #[tokio::test]

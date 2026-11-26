@@ -1509,7 +1509,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     Some(central_pool.clone()),
                     &operating.runtime.start,
                 )?,
-            )?,
+            )?
+            .with_resource_gate(dl_core::runtime_config::secret_value(
+                "COMPANY_BRAIN_INGEST_GATE_TOKEN",
+            ))?,
     );
     mcp::spawn_retention_purge(central_pool.clone(), &operating.runtime.start)?;
     let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);

@@ -92,6 +92,10 @@ impl Recorder {
         }
     }
 
+    pub async fn record_issued(&self, decision: &Decision) -> bool {
+        insert(&self.pool, decision).await.is_ok()
+    }
+
     pub fn refusal(&self, decision: Decision) {
         if self
             .queue

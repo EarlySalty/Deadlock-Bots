@@ -28,6 +28,8 @@ mod bits;
 mod decide;
 mod policy;
 mod record;
+mod resource;
+pub use resource::{resource_authorize_post, resource_recheck_post};
 
 const CACHE_LIMIT: usize = 4096;
 
@@ -95,6 +97,8 @@ pub struct GateState {
     roles: Mutex<Option<Stamped<Arc<GuildRoles>>>>,
     members: Mutex<HashMap<u64, Stamped<Option<Arc<Access>>>>>,
     channels: Mutex<HashMap<u64, Stamped<Arc<Value>>>>,
+    resource_permits: Mutex<HashMap<String, resource::IssuedPermit>>,
+    resource_seen: Mutex<(String, std::collections::HashSet<String>)>,
 }
 
 struct Verdict {
@@ -121,6 +125,8 @@ impl GateState {
             roles: Mutex::new(None),
             members: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
+            resource_permits: Mutex::new(HashMap::new()),
+            resource_seen: Mutex::new((String::new(), std::collections::HashSet::new())),
         }
     }
 
@@ -510,6 +516,9 @@ async fn decide(st: &McpState, gate: &GateState, request: &AuthorizeRequest, ids
         return refused(Reason::ConnectorDisabled, connector.shadow);
     }
     let capability = policy.capabilities.get(&request.capability);
+    if request.capability.starts_with("company.") || capability.is_none() {
+        return refused(Reason::Unmapped, true);
+    }
     let shadow = connector.shadow || capability.is_none_or(|capability| capability.shadow);
     let confirm_required = capability
         .and_then(|capability| capability.confirm)
@@ -649,7 +658,10 @@ pub async fn outcome_post(
     let Ok(request) = serde_json::from_str::<OutcomeRequest>(&body) else {
         return invalid();
     };
-    if !lower_hex(&request.decision_id, 32) || !name_ok(&request.caller) {
+    if !lower_hex(&request.decision_id, 32)
+        || !name_ok(&request.caller)
+        || request.caller == dl_access_gate::resource::INGEST_SERVICE
+    {
         return invalid();
     }
     let queued = gate

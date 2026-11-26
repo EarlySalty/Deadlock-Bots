@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::time::Duration;
 
+pub mod resource;
+
 pub const ACCESS_PATH: &str = "/gate/v1/access";
 pub const AUTHORIZE_PATH: &str = "/gate/v1/authorize";
 pub const OUTCOME_PATH: &str = "/gate/v1/outcome";

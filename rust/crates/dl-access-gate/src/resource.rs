@@ -1,0 +1,274 @@
+use serde::{Deserialize, Serialize};
+
+pub const AUTHORITY_VERSION: u32 = 2;
+pub const AUTHORIZE_RESOURCE_PATH: &str = "/gate/v2/authorize";
+pub const RECHECK_RESOURCE_PATH: &str = "/gate/v2/recheck";
+pub const INGEST_SERVICE: &str = "company-brain-ingest";
+pub const PROTECTED_SCOPE: &str = "company.protected";
+pub const MAX_RESOURCES: usize = 64;
+pub const MAX_PERMIT_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    List,
+    Search,
+    Read,
+    Summarize,
+    Edit,
+    Import,
+    Export,
+    Publish,
+    Execute,
+    Administer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    PreIngest,
+    PreStore,
+    PreActivate,
+    Prefilter,
+    Materialize,
+    Deliver,
+    ProviderEgress,
+    Effect,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBinding {
+    pub resource_id: String,
+    pub profile_id: String,
+    pub revision_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRequest {
+    pub schema_version: u32,
+    pub request_id: String,
+    pub session_id: String,
+    pub operation: Operation,
+    pub stage: Stage,
+    pub purpose: String,
+    pub resources: Vec<ResourceBinding>,
+    pub manifest_sha256: String,
+    pub release_id: String,
+    pub guild_id: Option<String>,
+    pub delegated_user_id: Option<String>,
+    pub recipient_id: Option<String>,
+    pub provider: String,
+    pub destination: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecheckRequest {
+    pub previous_decision_id: String,
+    pub policy_epoch: String,
+    pub policy_digest: String,
+    pub request: ResourceRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceDecision {
+    pub schema_version: u32,
+    pub allowed: bool,
+    pub reason: String,
+    pub service: String,
+    pub decision_id: String,
+    pub policy_epoch: String,
+    pub policy_digest: String,
+    pub request: ResourceRequest,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+pub fn canonical_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+pub fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl ResourceRequest {
+    pub fn valid_import(&self) -> bool {
+        self.schema_version == AUTHORITY_VERSION
+            && self.operation == Operation::Import
+            && matches!(
+                self.stage,
+                Stage::PreIngest | Stage::PreStore | Stage::PreActivate
+            )
+            && canonical_name(&self.request_id)
+            && canonical_name(&self.session_id)
+            && canonical_name(&self.release_id)
+            && self.purpose == INGEST_SERVICE
+            && self.destination == "isolated-storage"
+            && self.provider == "local-only"
+            && self.guild_id.is_none()
+            && self.delegated_user_id.is_none()
+            && self.recipient_id.is_none()
+            && lower_hex(&self.manifest_sha256, 64)
+            && !self.resources.is_empty()
+            && self.resources.len() <= MAX_RESOURCES
+            && self.resources.iter().all(|r| {
+                canonical_name(&r.resource_id)
+                    && canonical_name(&r.profile_id)
+                    && lower_hex(&r.revision_sha256, 64)
+            })
+            && self
+                .resources
+                .windows(2)
+                .all(|w| w[0].resource_id < w[1].resource_id)
+    }
+
+    pub fn follows(&self, old: &Self) -> bool {
+        let next = match old.stage {
+            Stage::PreIngest => Stage::PreStore,
+            Stage::PreStore => Stage::PreActivate,
+            _ => return false,
+        };
+        let mut expected = old.clone();
+        expected.stage = next;
+        self == &expected
+    }
+}
+
+impl ResourceDecision {
+    pub fn matches_at(&self, request: &ResourceRequest, now_ms: u64) -> bool {
+        self.schema_version == AUTHORITY_VERSION
+            && self.allowed
+            && self.reason == "allowed"
+            && self.service == INGEST_SERVICE
+            && lower_hex(&self.decision_id, 32)
+            && lower_hex(&self.policy_epoch, 32)
+            && lower_hex(&self.policy_digest, 64)
+            && &self.request == request
+            && request.valid_import()
+            && self.issued_at_ms <= now_ms
+            && now_ms < self.expires_at_ms
+            && self
+                .expires_at_ms
+                .checked_sub(self.issued_at_ms)
+                .is_some_and(|ttl| ttl > 0 && ttl <= MAX_PERMIT_MS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> ResourceRequest {
+        ResourceRequest {
+            schema_version: AUTHORITY_VERSION,
+            request_id: "fixture-request".into(),
+            session_id: "fixture-session".into(),
+            operation: Operation::Import,
+            stage: Stage::PreIngest,
+            purpose: INGEST_SERVICE.into(),
+            resources: vec![ResourceBinding {
+                resource_id: "fixture.a".into(),
+                profile_id: "fixture.private".into(),
+                revision_sha256: "a".repeat(64),
+            }],
+            manifest_sha256: "b".repeat(64),
+            release_id: "fixture-release".into(),
+            guild_id: None,
+            delegated_user_id: None,
+            recipient_id: None,
+            provider: "local-only".into(),
+            destination: "isolated-storage".into(),
+        }
+    }
+
+    #[test]
+    fn only_exact_local_import_is_admissible() {
+        let base = request();
+        assert!(base.valid_import());
+        for op in [
+            Operation::List,
+            Operation::Search,
+            Operation::Read,
+            Operation::Summarize,
+            Operation::Edit,
+            Operation::Export,
+            Operation::Publish,
+            Operation::Execute,
+            Operation::Administer,
+        ] {
+            let mut request = base.clone();
+            request.operation = op;
+            assert!(!request.valid_import());
+        }
+        let mut request = base.clone();
+        request.delegated_user_id = Some("123".into());
+        assert!(!request.valid_import());
+        let mut request = base.clone();
+        request.guild_id = Some("456".into());
+        assert!(!request.valid_import());
+        let mut request = base.clone();
+        request.recipient_id = Some("123".into());
+        assert!(!request.valid_import());
+        let mut request = base.clone();
+        request.provider = "external".into();
+        assert!(!request.valid_import());
+        let mut request = base.clone();
+        request.resources.push(request.resources[0].clone());
+        assert!(!request.valid_import());
+        let mut request = base.clone();
+        request.destination = "public".into();
+        assert!(!request.valid_import());
+    }
+
+    #[test]
+    fn exact_response_and_transition_are_required() {
+        let base = request();
+        let mut decision = ResourceDecision {
+            schema_version: AUTHORITY_VERSION,
+            allowed: true,
+            reason: "allowed".into(),
+            service: INGEST_SERVICE.into(),
+            decision_id: "c".repeat(32),
+            policy_epoch: "d".repeat(32),
+            policy_digest: "e".repeat(64),
+            request: base.clone(),
+            issued_at_ms: 100,
+            expires_at_ms: 110,
+        };
+        assert!(decision.matches_at(&base, 101));
+        assert!(!decision.matches_at(&base, 99));
+        assert!(!decision.matches_at(&base, 110));
+        let mut next = base.clone();
+        next.stage = Stage::PreStore;
+        assert!(next.follows(&base));
+        next.stage = Stage::PreActivate;
+        assert!(!next.follows(&base));
+        next.stage = Stage::PreStore;
+        next.resources[0].revision_sha256 = "f".repeat(64);
+        assert!(!next.follows(&base));
+        decision.reason = "unknown".into();
+        assert!(!decision.matches_at(&base, 101));
+    }
+
+    #[test]
+    fn wire_rejects_unknown_and_duplicate_fields() {
+        let json = serde_json::to_string(&request()).expect("fixture");
+        for prefix in [r#"{"schema_version":2,"#, r#"{"caller":"owner","#] {
+            assert!(
+                serde_json::from_str::<ResourceRequest>(&format!("{prefix}{}", &json[1..]))
+                    .is_err()
+            );
+        }
+    }
+}

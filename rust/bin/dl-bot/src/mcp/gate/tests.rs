@@ -14,6 +14,7 @@ const PURGE_SECS: u64 = 21_600;
 const RETENTION_DAYS: u64 = 180;
 
 const RETIRED_BITS: [u32; 1] = [47];
+const RESOURCE_TEST_TOKEN: &str = "synthetic-resource-test-token-000000";
 
 fn named(name: &str) -> u64 {
     bits::bit(name).unwrap_or_else(|| panic!("known permission {name}"))
@@ -68,7 +69,8 @@ fn roles() -> Value {
     json!([
         {"id":"1","permissions":"0","position":0},
         {"id":"3","permissions":VIEW.to_string(),"position":1},
-        {"id":"5","permissions":named("manage_events").to_string(),"position":10},
+        {"id":"5","permissions":(named("manage_events") | named("create_events")).to_string(),"position":10},
+        {"id":"9","permissions":named("create_events").to_string(),"position":10},
         {"id":"6","permissions":ban.to_string(),"position":20},
         {"id":"7","permissions":(ADMIN | ban).to_string(),"position":30},
         {"id":"8","permissions":ban.to_string(),"position":30}
@@ -115,6 +117,7 @@ fn base_members() -> HashMap<u64, Value> {
         (106, vec!["3", "8"]),
         (110, vec!["3", "6"]),
         (111, vec!["3"]),
+        (112, vec!["3", "9"]),
     ]
     .into_iter()
     .map(|(id, roles)| (id, json!({"user":{"id":id.to_string()},"roles":roles})))
@@ -187,7 +190,9 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
     assert!(settings.is_some(), "gate settings");
     let state = state
         .with_gate(Some("gate-token".into()), settings)
-        .expect("gate state");
+        .expect("gate state")
+        .with_resource_gate(Some(RESOURCE_TEST_TOKEN.into()))
+        .expect("resource gate state");
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -202,6 +207,202 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         dir,
         db,
     }
+}
+
+fn resource_policy() -> String {
+    format!(
+        r#"{POLICY}
+
+[strict_import]
+enabled = true
+shadow = false
+allow_activation = true
+release_id = "fixture-release"
+manifest_sha256 = "{}"
+
+[strict_import.resources."fixture.a"]
+profile_id = "fixture.private"
+revision_sha256 = "{}"
+"#,
+        "b".repeat(64),
+        "a".repeat(64)
+    )
+}
+
+fn resource_request(id: &str) -> dl_access_gate::resource::ResourceRequest {
+    use dl_access_gate::resource::*;
+    ResourceRequest {
+        schema_version: AUTHORITY_VERSION,
+        request_id: id.into(),
+        session_id: "fixture-session".into(),
+        operation: Operation::Import,
+        stage: Stage::PreIngest,
+        purpose: INGEST_SERVICE.into(),
+        resources: vec![ResourceBinding {
+            resource_id: "fixture.a".into(),
+            profile_id: "fixture.private".into(),
+            revision_sha256: "a".repeat(64),
+        }],
+        manifest_sha256: "b".repeat(64),
+        release_id: "fixture-release".into(),
+        guild_id: None,
+        delegated_user_id: None,
+        recipient_id: None,
+        provider: "local-only".into(),
+        destination: "isolated-storage".into(),
+    }
+}
+
+async fn resource_post(
+    fixture: &Fixture,
+    path: &str,
+    token: &str,
+    body: &impl serde::Serialize,
+) -> reqwest::Response {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("fixture client")
+        .post(format!("http://{}{path}", fixture.addr))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .expect("fixture response")
+}
+
+#[tokio::test]
+async fn resource_authority_binds_manifest_epoch_and_consumes_recheck_once() {
+    use dl_access_gate::resource::*;
+    let policy = resource_policy();
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let request = resource_request("first");
+    let denied = resource_post(&fixture, AUTHORIZE_RESOURCE_PATH, "gate-token", &request).await;
+    assert_eq!(denied.status(), 401);
+    let response = resource_post(
+        &fixture,
+        AUTHORIZE_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &request,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let decision: ResourceDecision = response.json().await.expect("permit");
+    let replay = resource_post(
+        &fixture,
+        AUTHORIZE_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &request,
+    )
+    .await;
+    assert_eq!(replay.status(), 403);
+    let mut next = request.clone();
+    next.stage = Stage::PreStore;
+    let recheck = RecheckRequest {
+        previous_decision_id: decision.decision_id,
+        policy_epoch: decision.policy_epoch,
+        policy_digest: decision.policy_digest,
+        request: next.clone(),
+    };
+    let (a, b) = tokio::join!(
+        resource_post(
+            &fixture,
+            RECHECK_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &recheck
+        ),
+        resource_post(
+            &fixture,
+            RECHECK_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &recheck
+        )
+    );
+    let (allowed, denied) = if a.status() == 200 { (a, b) } else { (b, a) };
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(denied.status(), 403);
+    let stored: ResourceDecision = allowed.json().await.expect("store permit");
+    let mut activate = next;
+    activate.stage = Stage::PreActivate;
+    let activation = RecheckRequest {
+        previous_decision_id: stored.decision_id,
+        policy_epoch: stored.policy_epoch,
+        policy_digest: stored.policy_digest,
+        request: activate,
+    };
+    std::fs::remove_file(fixture.dir.path().join("access-gate.toml")).expect("policy revoke");
+    let revoked = resource_post(
+        &fixture,
+        RECHECK_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &activation,
+    )
+    .await;
+    assert_eq!(revoked.status(), 403);
+}
+
+#[tokio::test]
+async fn resource_authority_refuses_unregistered_mixed_and_untrusted_context() {
+    use dl_access_gate::resource::*;
+    let policy = resource_policy();
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let base = resource_request("negative");
+    let mut requests = Vec::new();
+    let mut wrong = base.clone();
+    wrong.resources[0].revision_sha256 = "f".repeat(64);
+    requests.push(wrong);
+    let mut wrong = base.clone();
+    wrong.resources.push(ResourceBinding {
+        resource_id: "fixture.b".into(),
+        profile_id: "fixture.private".into(),
+        revision_sha256: "a".repeat(64),
+    });
+    requests.push(wrong);
+    let mut wrong = base.clone();
+    wrong.manifest_sha256 = "f".repeat(64);
+    requests.push(wrong);
+    let mut wrong = base.clone();
+    wrong.guild_id = Some("1".into());
+    wrong.delegated_user_id = Some("999".into());
+    requests.push(wrong);
+    let mut wrong = base.clone();
+    wrong.provider = "external".into();
+    requests.push(wrong);
+    let mut wrong = base.clone();
+    wrong.operation = Operation::Search;
+    requests.push(wrong);
+    for request in requests {
+        assert_eq!(
+            resource_post(
+                &fixture,
+                AUTHORIZE_RESOURCE_PATH,
+                RESOURCE_TEST_TOKEN,
+                &request
+            )
+            .await
+            .status(),
+            403
+        );
+    }
+    std::fs::write(
+        fixture.dir.path().join("access-gate.toml"),
+        policy.replace(
+            "enabled = true\nshadow = false\nallow_activation",
+            "enabled = false\nshadow = false\nallow_activation",
+        ),
+    )
+    .expect("disabled policy");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            AUTHORIZE_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &base
+        )
+        .await
+        .status(),
+        403
+    );
 }
 
 fn request(user: Option<&str>, capability: &str, class: ActionClass) -> AuthorizeRequest {
@@ -453,6 +654,7 @@ async fn decision_table() {
     let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
     let write = |user| request(Some(user), "discord.event.write", ActionClass::Write);
     checked(&reason(&fixture, &write("100")).await, Reason::MissingRight);
+    checked(&reason(&fixture, &write("112")).await, Reason::MissingRight);
     let streamer = reason(&fixture, &write("101")).await;
     checked(&streamer, Reason::Allowed);
     assert!(streamer.confirm_required && streamer.shadow && streamer.place_ok);
@@ -501,7 +703,8 @@ async fn decision_table() {
     );
     let unmapped = |user| request(Some(user), "discord.unknown.thing", ActionClass::Write);
     checked(&reason(&fixture, &unmapped("106")).await, Reason::Unmapped);
-    checked(&reason(&fixture, &unmapped("103")).await, Reason::Allowed);
+    checked(&reason(&fixture, &unmapped("103")).await, Reason::Unmapped);
+    checked(&reason(&fixture, &unmapped("999")).await, Reason::Unmapped);
     let owner_thing = |user| request(Some(user), "owner.thing", ActionClass::Destructive);
     checked(
         &reason(&fixture, &owner_thing("103")).await,
@@ -710,11 +913,10 @@ async fn eventually(fixture: &Fixture, request: &AuthorizeRequest, expected: Rea
 }
 
 #[tokio::test]
-async fn malformed_file_keeps_the_last_good_one() {
+async fn malformed_or_missing_file_revokes_access() {
     let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
     let file = fixture.dir.path().join("access-gate.toml");
     let write = request(Some("101"), "discord.event.write", ActionClass::Write);
-    let settle = Duration::from_millis(RELOAD_MS * 4);
     std::fs::write(
         &file,
         format!(
@@ -726,8 +928,7 @@ async fn malformed_file_keeps_the_last_good_one() {
         ),
     )
     .expect("bad policy");
-    tokio::time::sleep(settle).await;
-    checked(&reason(&fixture, &write).await, Reason::Allowed);
+    eventually(&fixture, &write, Reason::AccessFileUnavailable).await;
     std::fs::write(
         &file,
         POLICY.replace(
@@ -738,8 +939,9 @@ async fn malformed_file_keeps_the_last_good_one() {
     .expect("changed policy");
     eventually(&fixture, &write, Reason::ConnectorDisabled).await;
     std::fs::remove_file(&file).expect("remove policy");
-    tokio::time::sleep(settle).await;
-    checked(&reason(&fixture, &write).await, Reason::ConnectorDisabled);
+    eventually(&fixture, &write, Reason::AccessFileUnavailable).await;
+    std::fs::write(&file, POLICY).expect("restored policy");
+    eventually(&fixture, &write, Reason::Allowed).await;
 }
 
 #[test]

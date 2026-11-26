@@ -9,7 +9,7 @@ pub const MAX_MEMBER_OVERWRITES: usize = 25;
 pub fn holds(capability: &Capability, roles: &[String], bits: u64) -> bool {
     !capability.owner_only
         && (bits & ADMIN != 0
-            || bits & capability.mask != 0
+            || (capability.mask != 0 && bits & capability.mask == capability.mask)
             || roles.iter().any(|role| capability.roles.contains(role)))
 }
 
@@ -19,9 +19,6 @@ pub fn grant(capability: Option<&Capability>, class: ActionClass, access: &Acces
     }
     if capability.is_some_and(|capability| capability.owner_only) {
         return Reason::OwnerOnly;
-    }
-    if access.base & ADMIN != 0 {
-        return Reason::Allowed;
     }
     let Some(capability) = capability else {
         return Reason::Unmapped;
