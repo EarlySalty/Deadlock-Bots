@@ -223,18 +223,19 @@ impl McpState {
     /// Optional credentials for fixed machine identities; no resource grant.
     pub fn with_runtime_gate(mut self, service: &str, token: Option<String>) -> Result<Self> {
         use dl_access_gate::resource::RuntimeOperation::*;
-        if ![
-            NativeSource,
-            Dashboard,
-            Operator,
-            Review,
-            Publisher,
-            PublicRoute,
-            Withdraw,
-            Restore,
-        ]
-        .iter()
-        .any(|op| op.service() == Some(service) || op.human_service() == Some(service))
+        if service != dl_access_gate::resource::PROVIDER_SERVICE
+            && ![
+                NativeSource,
+                Dashboard,
+                Operator,
+                Review,
+                Publisher,
+                PublicRoute,
+                Withdraw,
+                Restore,
+            ]
+            .iter()
+            .any(|op| op.service() == Some(service) || op.human_service() == Some(service))
         {
             bail!("unknown runtime service");
         }
@@ -321,6 +322,14 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::HUMAN_RUNTIME_AUTHORIZE_PATH,
             post(gate::human_runtime_authorize_post),
+        )
+        .route(
+            dl_access_gate::resource::PROVIDER_DISPATCH_PATH,
+            post(gate::provider_dispatch_post),
+        )
+        .route(
+            dl_access_gate::resource::PROVIDER_RECEIPT_PATH,
+            post(gate::provider_receipt_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

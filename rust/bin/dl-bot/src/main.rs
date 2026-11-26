@@ -1541,6 +1541,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .with_runtime_gate(
                 "company-brain-native",
                 dl_core::runtime_config::secret_value("COMPANY_BRAIN_NATIVE_GATE_TOKEN"),
+            )?
+            .with_runtime_gate(
+                dl_access_gate::resource::PROVIDER_SERVICE,
+                dl_core::runtime_config::secret_value("COMPANY_BRAIN_PROVIDER_GATE_TOKEN"),
             )?,
     );
     mcp::spawn_retention_purge(central_pool.clone(), &operating.runtime.start)?;

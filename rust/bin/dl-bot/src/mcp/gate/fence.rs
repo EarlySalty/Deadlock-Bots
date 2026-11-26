@@ -356,6 +356,111 @@ impl FencePublisher {
         })
     }
 
+    pub(super) async fn claim_provider(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+        endpoint_hash: &str,
+    ) -> bool {
+        let Some((policy, digest)) = self.sync().await else {
+            return false;
+        };
+        if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
+            return false;
+        }
+        let Ok(expiry) = i64::try_from(decision.expires_at_ms) else {
+            return false;
+        };
+        sqlx::query_scalar::<_, bool>("SELECT brain_authority.claim_provider($1,$2,$3,$4,$5,$6)")
+            .bind(&decision.decision_id)
+            .bind(&decision.policy_epoch)
+            .bind(&decision.policy_digest)
+            .bind(wire)
+            .bind(endpoint_hash)
+            .bind(expiry)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(super) async fn provider_receipt(
+        &self,
+        query: &dl_access_gate::resource::ProviderReceiptQuery,
+    ) -> dl_access_gate::resource::ProviderReceipt {
+        use dl_access_gate::resource::{ProviderEffectState, ProviderReceipt};
+        let result: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT state,response_hash FROM brain_authority.provider_receipt($1,$2)",
+        )
+        .bind(&query.request_id)
+        .bind(&query.request_sha256)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let response_sha256 =
+            result.and_then(|(state, hash)| (state == "accepted").then_some(hash).flatten());
+        ProviderReceipt {
+            request_id: query.request_id.clone(),
+            request_sha256: query.request_sha256.clone(),
+            state: if response_sha256.is_some() {
+                ProviderEffectState::Accepted
+            } else {
+                ProviderEffectState::Unknown
+            },
+            response_sha256,
+        }
+    }
+
+    pub(super) async fn provider_effect<F>(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+        endpoint_hash: &str,
+        query: &dl_access_gate::resource::ProviderReceiptQuery,
+        effect: F,
+    ) -> Option<()>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        // Only the caller that received the new claim acknowledgement may enter.
+        // Recovery never calls this method. The epoch lock fences retire/reload.
+        let mut tx = self.pool.begin().await.ok()?;
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await
+            .ok()?;
+        let current: bool =
+            sqlx::query_scalar("SELECT brain_authority.provider_dispatch_current($1,$2,$3)")
+                .bind(&decision.decision_id)
+                .bind(wire)
+                .bind(endpoint_hash)
+                .fetch_one(&mut *tx)
+                .await
+                .ok()?;
+        if !current {
+            return None;
+        }
+        let response = effect.await;
+        let state = if response.is_some() {
+            "accepted"
+        } else {
+            "unknown"
+        };
+        let stored: bool =
+            sqlx::query_scalar("SELECT brain_authority.finish_provider($1,$2,$3,$4)")
+                .bind(&decision.decision_id)
+                .bind(&query.request_sha256)
+                .bind(state)
+                .bind(response)
+                .fetch_one(&mut *tx)
+                .await
+                .ok()?;
+        if !stored {
+            return None;
+        }
+        tx.commit().await.ok()
+    }
+
     pub(super) async fn issue_runtime(
         &self,
         decision: &dl_access_gate::resource::RuntimeDecision,

@@ -40,6 +40,8 @@ pub struct StrictImport {
     manifest_sha256: String,
     resources: BTreeMap<String, StrictResource>,
     profiles: BTreeMap<String, super::profiles::Profile>,
+    #[serde(default)]
+    provider_routes: Vec<ProviderRoute>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -51,6 +53,76 @@ struct StrictResource {
     parent: Option<String>,
     #[serde(default)]
     runtime_public: bool,
+    #[serde(default)]
+    provider_aggregate: Option<ProviderAggregate>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderRoute {
+    binding: dl_access_gate::resource::RuntimeBinding,
+    endpoint: String,
+}
+
+impl ProviderRoute {
+    fn valid(&self) -> bool {
+        use dl_access_gate::resource::{RuntimeOperation, PROVIDER_SERVICE};
+        self.binding.valid()
+            && self.binding.operation == RuntimeOperation::ProviderEgress
+            && self.binding.service == PROVIDER_SERVICE
+            && self.url().is_some()
+    }
+
+    // This revision deliberately supports only an explicitly configured loopback
+    // recipient. External HTTPS, redirects, DNS and request-provided URLs are denied.
+    fn url(&self) -> Option<reqwest::Url> {
+        let url = reqwest::Url::parse(&self.endpoint).ok()?;
+        (url.as_str() == self.endpoint
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some()
+            && url.path() != "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(url)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProviderAggregateClass {
+    Public,
+    InternalAggregate,
+    Confidential,
+    Restricted,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderAggregate {
+    classification: ProviderAggregateClass,
+    cohort: u64,
+    metric: dl_access_gate::resource::ProviderMetricKind,
+    value: u64,
+}
+
+impl ProviderAggregate {
+    fn permits(&self, metric: &dl_access_gate::resource::ProviderMetric) -> bool {
+        use dl_access_gate::resource::MIN_PROVIDER_CELL;
+        matches!(
+            self.classification,
+            ProviderAggregateClass::Public | ProviderAggregateClass::InternalAggregate
+        ) && self.cohort <= 1_000_000_000
+            && self.value >= MIN_PROVIDER_CELL
+            && self
+                .cohort
+                .checked_sub(self.value)
+                .is_some_and(|n| n >= MIN_PROVIDER_CELL)
+            && self.metric == metric.metric
+            && self.value == metric.value
+    }
 }
 
 impl StrictImport {
@@ -62,6 +134,13 @@ impl StrictImport {
         use dl_access_gate::resource::{canonical_name, lower_hex};
         canonical_name(&self.release_id)
             && lower_hex(&self.manifest_sha256, 64)
+            && self.provider_routes.len() <= 32
+            && self.provider_routes.iter().enumerate().all(|(i, r)| {
+                r.valid()
+                    && !self.provider_routes[..i]
+                        .iter()
+                        .any(|p| p.binding == r.binding || p.url() == r.url())
+            })
             && super::profiles::valid(&self.profiles)
             && !self.resources.is_empty()
             && self.resources.len() <= 4096
@@ -147,6 +226,49 @@ impl StrictImport {
                         })
                 })
             })
+    }
+
+    pub(super) fn provider_endpoint(
+        &self,
+        dispatch: &dl_access_gate::resource::ProviderDispatch,
+    ) -> Option<reqwest::Url> {
+        use dl_access_gate::resource::PROVIDER_SERVICE;
+        if !dispatch.valid()
+            || !self.approves_runtime(
+                &dispatch.request,
+                &super::profiles::Subject::service(PROVIDER_SERVICE),
+            )
+        {
+            return None;
+        }
+        let bytes = dispatch.payload().ok()?;
+        if hex::encode(Sha256::digest(&bytes)) != dispatch.request.payload_sha256 {
+            return None;
+        }
+        for (resource, metric) in dispatch.request.resources.iter().zip(&dispatch.metrics) {
+            let id = &resource.resource.resource_id;
+            let chain = self.resource_chain(id)?;
+            // Ancestors must explicitly admit the same aggregate class boundary;
+            // a classified or unregistered ancestor never inherits egress.
+            let entry = chain.first()?.provider_aggregate.as_ref()?;
+            if !entry.permits(metric)
+                || chain.iter().any(|r| {
+                    r.provider_aggregate.as_ref().is_none_or(|a| {
+                        !matches!(
+                            a.classification,
+                            ProviderAggregateClass::Public
+                                | ProviderAggregateClass::InternalAggregate
+                        )
+                    })
+                })
+            {
+                return None;
+            }
+        }
+        self.provider_routes
+            .iter()
+            .find(|r| r.binding == dispatch.request.binding)?
+            .url()
     }
 
     fn bindings_allowed(
