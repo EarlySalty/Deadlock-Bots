@@ -111,7 +111,7 @@ async fn studio_local_host_auth_and_fanout(){
         let a=tokio::spawn(async move{axum::serve(al,ac).await.unwrap()});
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let d=tempfile::tempdir().unwrap();let cf=d.path().join("Caddyfile");
-        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttp://:{port} {{\n bind 127.0.0.1\n @admin host admin.deutsche-deadlock-community.de\n reverse_proxy @admin {aa}\n @user host deutsche-deadlock-community.de\n reverse_proxy @user {ua}\n respond 404\n}}\n")).unwrap();
+        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttp://:{port} {{\n bind 127.0.0.1\n @admin host admin.deutsche-deadlock-community.de\n handle @admin {{\n  reverse_proxy {aa}\n }}\n @user host deutsche-deadlock-community.de\n handle @user {{\n  reverse_proxy {ua}\n }}\n handle {{\n  respond 404\n }}\n}}\n")).unwrap();
         let mut proxy=tokio::process::Command::new("/usr/bin/caddy").args(["run","--adapter","caddyfile","--config"]).arg(&cf).env("HOME",d.path()).env("XDG_DATA_HOME",d.path()).env("XDG_CONFIG_HOME",d.path()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let mut up=false;
         for _ in 0..100{if tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_ok(){up=true;break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
@@ -124,7 +124,7 @@ async fn studio_local_host_auth_and_fanout(){
         proxy.kill().await.unwrap();let _=proxy.wait().await;
         let cert=d.path().join("fixture.crt");let key=d.path().join("fixture.key");
         assert!(tokio::process::Command::new("/usr/bin/openssl").args(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture.invalid","-addext","subjectAltName=DNS:admin.deutsche-deadlock-community.de,DNS:deutsche-deadlock-community.de","-out"]).arg(&cert).arg("-keyout").arg(&key).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await.unwrap().success());
-        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttps://:{port} {{\n bind 127.0.0.1\n tls {} {}\n @admin host admin.deutsche-deadlock-community.de\n reverse_proxy @admin {aa}\n @user host deutsche-deadlock-community.de\n reverse_proxy @user {ua}\n respond 404\n}}\n",cert.display(),key.display())).unwrap();
+        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttps://:{port} {{\n bind 127.0.0.1\n tls {} {}\n @admin host admin.deutsche-deadlock-community.de\n handle @admin {{\n  reverse_proxy {aa}\n }}\n @user host deutsche-deadlock-community.de\n handle @user {{\n  reverse_proxy {ua}\n }}\n handle {{\n  respond 404\n }}\n}}\n",cert.display(),key.display())).unwrap();
         let mut tls=tokio::process::Command::new("/usr/bin/caddy").args(["run","--adapter","caddyfile","--config"]).arg(&cf).env("HOME",d.path()).env("XDG_DATA_HOME",d.path()).env("XDG_CONFIG_HOME",d.path()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let mut up=false;
         for _ in 0..100{if tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_ok(){up=true;break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
