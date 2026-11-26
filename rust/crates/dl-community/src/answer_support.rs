@@ -247,9 +247,11 @@ pub(crate) mod test_brain {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use dl_brain::brain_api::decided_reply;
     use dl_brain::{
         AiAnswerer, BrainError, BrainOutcome, ConversationReply, DialogSpeaker, DiscordAnswerTask,
-        DiscordConversation, DiscordConversationRequest, InviteCheckInOutcome, NoticeTarget,
+        DiscordConversation, DiscordConversationRequest, InviteIntent, InviteTurnAction,
+        InviteTurnDecision, NoticeTarget,
     };
     use tokio::sync::Notify;
 
@@ -264,18 +266,29 @@ pub(crate) mod test_brain {
             }))
     }
 
-    pub(crate) fn check_in_reply(outcome: InviteCheckInOutcome) -> ScriptedReply {
-        Ok(ConversationReply::Judged { outcome })
+    pub(crate) fn decided(
+        intent: InviteIntent,
+        action: InviteTurnAction,
+        text: Option<&str>,
+    ) -> ScriptedReply {
+        Ok(ConversationReply::Decided {
+            decision: InviteTurnDecision {
+                intent,
+                action,
+                text: text.map(str::to_string),
+            },
+        })
     }
 
     #[derive(Default)]
     pub(crate) struct ScriptedBrain {
         replies: Mutex<VecDeque<ScriptedReply>>,
-        check_ins: Mutex<VecDeque<ScriptedReply>>,
+        turns: Mutex<VecDeque<ScriptedReply>>,
         notices: Mutex<VecDeque<ScriptedReply>>,
         default_reply: Option<ConversationReply>,
         gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
         pub(crate) calls: Arc<AtomicUsize>,
+        unscripted_turns: UnscriptedTurns,
         pub(crate) bodies: Arc<Mutex<Vec<String>>>,
         pub(crate) requests: Mutex<Vec<DiscordConversationRequest>>,
     }
@@ -299,17 +312,6 @@ pub(crate) mod test_brain {
             })
         }
 
-        pub(crate) fn always_with_check_ins(
-            text: &str,
-            check_ins: Vec<ScriptedReply>,
-        ) -> Arc<Self> {
-            Arc::new(Self {
-                check_ins: Mutex::new(check_ins.into()),
-                default_reply: Some(ConversationReply::answered(text)),
-                ..Self::default()
-            })
-        }
-
         pub(crate) fn failing() -> Arc<Self> {
             Self::replying(vec![Err(BrainError::Backend("scripted".into()))])
         }
@@ -318,6 +320,10 @@ pub(crate) mod test_brain {
             let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
             *self.gate.lock().expect("gate") = Some(gate.clone());
             gate
+        }
+
+        pub(crate) fn script_turns(&self, replies: Vec<ScriptedReply>) {
+            self.turns.lock().expect("turns").extend(replies);
         }
 
         pub(crate) fn script_notices(&self, replies: Vec<ScriptedReply>) {
@@ -329,10 +335,21 @@ pub(crate) mod test_brain {
         }
     }
 
+    #[derive(Default)]
+    struct UnscriptedTurns(AtomicUsize);
+
+    impl Drop for UnscriptedTurns {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert_eq!(self.0.load(Ordering::SeqCst), 0, "Brain-Zug ohne Skript");
+            }
+        }
+    }
+
     fn delivered(target: &NoticeTarget) -> ConversationReply {
         let message_id = match target {
             NoticeTarget::Reply { message_id, .. } => message_id + 200_000,
-            NoticeTarget::DirectMessage => 300_000,
+            NoticeTarget::DirectMessage {} => 300_000,
         };
         ConversationReply::Delivered {
             content: "Brain-Status".into(),
@@ -347,9 +364,8 @@ pub(crate) mod test_brain {
             }
             | DiscordConversation::Faq { question, history } => (question, history.as_slice()),
             DiscordConversation::PassiveHelp { message, .. }
-            | DiscordConversation::VoiceHint { message }
-            | DiscordConversation::InviteLounge { message }
-            | DiscordConversation::InviteCheckIn { message } => (message, [].as_slice()),
+            | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
+            DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),
             DiscordConversation::InviteNotice { notice } => {
                 return serde_json::to_string(&notice.update).unwrap_or_default();
             }
@@ -430,13 +446,16 @@ pub(crate) mod test_brain {
                 let scripted = self.notices.lock().expect("notices").pop_front();
                 return scripted.unwrap_or_else(|| Ok(delivered(&notice.target)));
             }
-            if matches!(request.task, DiscordConversation::InviteCheckIn { .. }) {
-                return self
-                    .check_ins
-                    .lock()
-                    .expect("check_ins")
-                    .pop_front()
-                    .unwrap_or(Ok(ConversationReply::Silent));
+            if matches!(request.task, DiscordConversation::InviteTurn { .. }) {
+                let scripted = self.turns.lock().expect("turns").pop_front();
+                let Some(reply) = scripted else {
+                    self.unscripted_turns.0.fetch_add(1, Ordering::SeqCst);
+                    panic!("Brain-Zug ohne Skript: {:?}", request.task);
+                };
+                return reply.map(|reply| match reply {
+                    ConversationReply::Decided { decision } => decided_reply(decision),
+                    other => other,
+                });
             }
             self.replies
                 .lock()

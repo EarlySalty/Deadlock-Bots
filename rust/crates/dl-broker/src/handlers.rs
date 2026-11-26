@@ -741,6 +741,10 @@ pub async fn send_message(
                             &format!("channel {channel_id} not found"),
                         ),
                     ),
+                    Err(PortError::MessageNotFound) => (
+                        404,
+                        error_body(&rid, Some(&idem), "not_found", "reply target not found"),
+                    ),
                     Err(err) => {
                         tracing::error!(%err, channel_id, "send_message fehlgeschlagen");
                         (
@@ -2379,6 +2383,9 @@ pub(crate) mod tests {
             reply: &ChannelReply,
             content: &str,
         ) -> Result<u64, PortError> {
+            if reply.message_id == 404 {
+                return Err(PortError::MessageNotFound);
+            }
             let mut calls = self
                 .channel_reply_calls
                 .lock()
@@ -2640,6 +2647,15 @@ pub(crate) mod tests {
         assert_eq!(send("stray", stray_mentions).await.status(), 400);
         let denied = r#"{"channel_id":43,"content":"x","reply_to_message_id":55}"#;
         assert_eq!(send("denied", denied).await.status(), 403);
+        let deleted = r#"{"channel_id":42,"content":"<@7> x","reply_to_message_id":404,"allowed_user_ids":[7]}"#;
+        for _ in 0..2 {
+            let response = send("invite-lounge:404:reply", deleted).await;
+            assert_eq!(response.status(), 404);
+            let bytes = axum::body::to_bytes(response.into_body(), 10000).await.expect("body");
+            let data: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(data["error"]["code"], "not_found");
+            assert_eq!(data["error"]["message"], "reply target not found");
+        }
         assert_eq!(
             *port.channel_reply_calls.lock().expect("calls"),
             vec![(

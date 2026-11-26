@@ -11,9 +11,10 @@ use brain_client::{
 use brain_contracts::bot_tasks::{
     BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, TaskFailure, MAX_CHAT_LINES,
     MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
-    MAX_READABLE_CHANNELS,
+    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
+use brain_contracts::invite::{InviteChatLine, InviteTurn, InviteTurnAction, InviteTurnDecision};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -245,6 +246,24 @@ fn bounded_chat(entries: &[ChatEntry]) -> Vec<ChatLine> {
     lines
 }
 
+pub fn bounded_turn(turn: &InviteTurn) -> InviteTurn {
+    let line = |line: &InviteChatLine| {
+        let text: String = line.text.chars().take(MAX_CHAT_LINE_CHARS).collect();
+        (!text.trim().is_empty()).then_some(InviteChatLine {
+            speaker: line.speaker,
+            text,
+        })
+    };
+    let mut recent: Vec<InviteChatLine> = turn.recent.iter().filter_map(line).collect();
+    recent.drain(..recent.len().saturating_sub(MAX_CHAT_LINES));
+    InviteTurn {
+        message: turn.message.chars().take(MAX_TASK_TEXT_CHARS).collect(),
+        reply_to: turn.reply_to.as_ref().and_then(line),
+        recent,
+        member: turn.member.clone(),
+    }
+}
+
 fn follows_up(task: &DiscordConversation) -> bool {
     match task {
         DiscordConversation::Concierge { history, .. }
@@ -258,9 +277,8 @@ fn conversation_text(task: &DiscordConversation) -> &str {
         DiscordConversation::Concierge { question, .. }
         | DiscordConversation::Faq { question, .. } => question,
         DiscordConversation::PassiveHelp { message, .. }
-        | DiscordConversation::VoiceHint { message }
-        | DiscordConversation::InviteLounge { message }
-        | DiscordConversation::InviteCheckIn { message } => message,
+        | DiscordConversation::VoiceHint { message } => message,
+        DiscordConversation::InviteTurn { turn } => &turn.message,
         DiscordConversation::InviteNotice { .. } => "",
     }
 }
@@ -273,9 +291,8 @@ fn conversation_task(
         && matches!(
             task,
             DiscordConversation::VoiceHint { .. }
-                | DiscordConversation::InviteLounge { .. }
                 | DiscordConversation::InviteNotice { .. }
-                | DiscordConversation::InviteCheckIn { .. }
+                | DiscordConversation::InviteTurn { .. }
         )
     {
         return Err(classified_backend_error("anfrage"));
@@ -312,14 +329,11 @@ fn conversation_task(
         DiscordConversation::VoiceHint { message } => ConversationTask::DiscordVoiceHint {
             message: message.clone(),
         },
-        DiscordConversation::InviteLounge { message } => ConversationTask::DiscordInviteLounge {
-            message: message.clone(),
-        },
         DiscordConversation::InviteNotice { notice } => ConversationTask::DiscordInviteNotice {
             notice: notice.clone(),
         },
-        DiscordConversation::InviteCheckIn { message } => ConversationTask::DiscordInviteCheckIn {
-            reply: message.clone(),
+        DiscordConversation::InviteTurn { turn } => ConversationTask::DiscordInviteTurn {
+            turn: bounded_turn(turn),
         },
     })
 }
@@ -342,9 +356,9 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
             message_id,
         }),
         BotTaskResult::Conversation {
-            reply: BotReply::Judged { outcome },
+            reply: BotReply::Decided { decision },
             ..
-        } => Ok(ConversationReply::Judged { outcome }),
+        } => Ok(decided_reply(decision)),
         BotTaskResult::Conversation { .. } => Ok(ConversationReply::Silent),
         BotTaskResult::Failed {
             failure: TaskFailure::DeliveryRejected,
@@ -353,6 +367,21 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
         BotTaskResult::Failed { failure, .. } => Err(classified_backend_error(failure.as_str())),
         _ => Err(classified_backend_error("vertrag")),
     }
+}
+
+pub fn decided_reply(decision: InviteTurnDecision) -> ConversationReply {
+    if !decision.valid() {
+        tracing::warn!(
+            klasse = "vertrag",
+            action = decision.action.as_str(),
+            "Brain-Entscheidung verletzt den Vertrag und wird verworfen"
+        );
+        return ConversationReply::Silent;
+    }
+    if decision.action == InviteTurnAction::Silent {
+        return ConversationReply::Silent;
+    }
+    ConversationReply::Decided { decision }
 }
 
 fn backend_error() -> BrainError {
@@ -1020,6 +1049,251 @@ mod tests {
     }
 
     #[test]
+    fn invite_turn_is_bounded_before_it_leaves_the_bot() {
+        let line = |text: &str| InviteChatLine {
+            speaker: crate::InviteSpeaker::Other,
+            text: text.into(),
+        };
+        let mut recent = vec![line("  ")];
+        recent.extend(
+            (0..MAX_CHAT_LINES + 3)
+                .map(|index| line(&format!("{index}{}", "z".repeat(MAX_CHAT_LINE_CHARS)))),
+        );
+        let turn = InviteTurn {
+            message: "x".repeat(MAX_TASK_TEXT_CHARS + 5),
+            reply_to: Some(line(&"y".repeat(MAX_CHAT_LINE_CHARS + 5))),
+            recent,
+            member: crate::InviteMemberState {
+                phase: crate::InviteRequestPhase::None,
+                has_friend_code: false,
+                code_in_message: false,
+                already_invited: false,
+                last_update: None,
+            },
+        };
+        let bounded = bounded_turn(&turn);
+        assert!(bounded.valid());
+        assert_eq!(bounded.message.chars().count(), MAX_TASK_TEXT_CHARS);
+        assert_eq!(bounded.recent.len(), MAX_CHAT_LINES);
+        assert!(bounded.recent[0].text.starts_with('3'));
+        assert!(bounded
+            .recent
+            .iter()
+            .all(|line| line.text.chars().count() == MAX_CHAT_LINE_CHARS));
+        assert_eq!(
+            bounded
+                .reply_to
+                .as_ref()
+                .map(|line| line.text.chars().count()),
+            Some(MAX_CHAT_LINE_CHARS)
+        );
+        assert_eq!(bounded_turn(&bounded), bounded);
+        let request = BotTaskRequest {
+            contract_version: BOT_TASK_VERSION.to_owned(),
+            request_id: "bounds-2".to_owned(),
+            identity: BotIdentity::Discord {
+                guild_id: None,
+                channel_id: 1,
+                user_id: 2,
+            },
+            task: BotTask::Conversation(
+                conversation_task(&DiscordConversation::InviteTurn { turn }, Vec::new())
+                    .expect("Aufgabe"),
+            ),
+        };
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    // The actual pinned async client must accept only the exact response for
+    // the sent guild/channel/actor + turn, not a foreign or incompatible reply.
+    #[tokio::test]
+    async fn agent21_h9_actual_invite_turn_and_notice_wire() {
+        use crate::{
+            InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteRequestPhase,
+            InviteSpeaker, NoticeTarget,
+        };
+        use brain_contracts::bot_tasks::BotTaskResponse;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let turn = InviteTurn {
+            message: "Einladung bitte".into(),
+            recent: vec![InviteChatLine {
+                speaker: InviteSpeaker::Member,
+                text: "Hallo".into(),
+            }],
+            reply_to: None,
+            member: InviteMemberState {
+                phase: InviteRequestPhase::None,
+                has_friend_code: true,
+                code_in_message: false,
+                already_invited: false,
+                last_update: None,
+            },
+        };
+        let decision = InviteTurnDecision {
+            intent: InviteIntent::WantsInvite,
+            action: InviteTurnAction::Invite,
+            text: None,
+        };
+        let notice = InviteNotice {
+            idempotency_key: "fixture-h9-reply-1".into(),
+            update: InviteLoungeUpdate::Reply {},
+            target: NoticeTarget::Reply {
+                channel_id: 12,
+                message_id: 14,
+            },
+            already_invited: false,
+            answer: Some("Hier ist die Antwort".into()),
+        };
+        let cases = [0, 1, 2, 3, 4, 5, 6, 7];
+        for case in cases {
+            let task = if case >= 6 {
+                DiscordConversation::InviteNotice {
+                    notice: notice.clone(),
+                }
+            } else {
+                DiscordConversation::InviteTurn { turn: turn.clone() }
+            };
+            let expected_turn = turn.clone();
+            let expected_notice = notice.clone();
+            let expected_decision = decision.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
+            let endpoint = format!("http://{}", listener.local_addr().expect("fixture address"));
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("read timeout");
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("request line");
+                assert_eq!(line.trim_end(), "POST /v1/task HTTP/1.1");
+                let mut len = None;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).expect("header");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').expect("header");
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = Some(value.trim().parse::<usize>().expect("length"));
+                    }
+                }
+                let mut body = vec![0; len.expect("content length")];
+                reader.read_exact(&mut body).expect("body");
+                let request: BotTaskRequest = serde_json::from_slice(&body).expect("wire contract");
+                assert!(request.validate().is_ok());
+                assert!(matches!(
+                    &request.identity,
+                    BotIdentity::Discord {
+                        guild_id: Some(11),
+                        channel_id: 12,
+                        user_id: 13
+                    }
+                ));
+                match &request.task {
+                    BotTask::Conversation(ConversationTask::DiscordInviteTurn { turn })
+                        if case < 6 =>
+                    {
+                        assert_eq!(turn, &expected_turn)
+                    }
+                    BotTask::Conversation(ConversationTask::DiscordInviteNotice { notice })
+                        if case >= 6 =>
+                    {
+                        assert_eq!(notice, &expected_notice)
+                    }
+                    _ => panic!("wrong wire task"),
+                }
+                let cap = request.task.capability();
+                let result = match case {
+                    4 | 5 | 7 => BotTaskResult::Failed {
+                        capability: cap,
+                        failure: if case == 5 {
+                            TaskFailure::Timeout
+                        } else {
+                            TaskFailure::DeliveryRejected
+                        },
+                    },
+                    _ => BotTaskResult::Conversation {
+                        capability: if case == 2 {
+                            brain_client::BotCapability::DiscordFaq
+                        } else {
+                            cap
+                        },
+                        reply: if case == 6 {
+                            BotReply::Delivered {
+                                content: "<@13> Hier ist die Antwort".into(),
+                                message_id: Some(77),
+                            }
+                        } else {
+                            BotReply::Decided {
+                                decision: if case == 3 {
+                                    InviteTurnDecision {
+                                        intent: InviteIntent::WantsInvite,
+                                        action: InviteTurnAction::AskFriendCode,
+                                        text: Some("Welcher Code?".into()),
+                                    }
+                                } else {
+                                    expected_decision
+                                },
+                            }
+                        },
+                        model: None,
+                        usage: brain_client::TaskUsage::default(),
+                    },
+                };
+                let mut response = BotTaskResponse::new(&request, result);
+                if case == 1 {
+                    response.request_id = "foreign-fixture".into();
+                }
+                let body = serde_json::to_vec(&response).expect("response");
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).expect("headers");
+                stream.write_all(&body).expect("body");
+            });
+            let answerer = BrainApiAnswerer::new(
+                &endpoint,
+                "fixture-brain-bearer",
+                Duration::from_secs(3),
+                "h9-fixture".into(),
+                BTreeSet::from(["bot.public".into()]),
+            )
+            .expect("client");
+            let reply = answerer
+                .converse(&DiscordConversationRequest {
+                    user_id: 13,
+                    channel_id: 12,
+                    guild_id: Some(11),
+                    task,
+                    images: AttachedImages::default(),
+                })
+                .await;
+            server.join().expect("server");
+            match case {
+                0 => assert_eq!(
+                    reply.expect("valid decision"),
+                    ConversationReply::Decided {
+                        decision: decision.clone()
+                    }
+                ),
+                4 | 7 => assert_eq!(
+                    reply.expect("terminal rejection"),
+                    ConversationReply::Rejected
+                ),
+                6 => assert_eq!(
+                    reply.expect("delivery receipt"),
+                    ConversationReply::Delivered {
+                        content: "<@13> Hier ist die Antwort".into(),
+                        message_id: Some(77)
+                    }
+                ),
+                _ => assert!(reply.is_err(), "foreign or failed response was accepted"),
+            }
+        }
+    }
+
+    #[test]
     fn only_answered_conversation_results_reach_discord() {
         let capability = brain_client::BotCapability::DiscordFaq;
         let result = |reply| BotTaskResult::Conversation {
@@ -1032,14 +1306,39 @@ mod tests {
             project_conversation(result(BotReply::answered("Antwort"))).ok(),
             Some(ConversationReply::answered("Antwort"))
         );
+        let decision = crate::InviteTurnDecision {
+            intent: crate::InviteIntent::WantsInvite,
+            action: crate::InviteTurnAction::Invite,
+            text: None,
+        };
         assert_eq!(
-            project_conversation(result(BotReply::Judged {
-                outcome: brain_contracts::invite::InviteCheckInOutcome::NotArrived,
+            project_conversation(result(BotReply::Decided {
+                decision: decision.clone(),
             }))
             .ok(),
-            Some(ConversationReply::Judged {
-                outcome: brain_contracts::invite::InviteCheckInOutcome::NotArrived,
-            })
+            Some(ConversationReply::Decided { decision })
+        );
+        assert_eq!(
+            project_conversation(result(BotReply::Decided {
+                decision: crate::InviteTurnDecision {
+                    intent: crate::InviteIntent::Unrelated,
+                    action: crate::InviteTurnAction::Silent,
+                    text: None,
+                },
+            }))
+            .ok(),
+            Some(ConversationReply::Silent)
+        );
+        assert_eq!(
+            project_conversation(result(BotReply::Decided {
+                decision: crate::InviteTurnDecision {
+                    intent: crate::InviteIntent::WantsInvite,
+                    action: crate::InviteTurnAction::AskFriendCode,
+                    text: None,
+                },
+            }))
+            .ok(),
+            Some(ConversationReply::Silent)
         );
         assert_eq!(
             project_conversation(result(BotReply::Delivered {

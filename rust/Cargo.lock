@@ -446,9 +446,9 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=5b5de88d27d0d3d61c61221028c4e520166f8a19#5b5de88d27d0d3d61c61221028c4e520166f8a19"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
 dependencies = [
- "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=5b5de88d27d0d3d61c61221028c4e520166f8a19)",
+ "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
  "reqwest",
  "serde_json",
  "thiserror 1.0.69",
@@ -471,7 +471,7 @@ dependencies = [
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=5b5de88d27d0d3d61c61221028c4e520166f8a19#5b5de88d27d0d3d61c61221028c4e520166f8a19"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1555,7 +1555,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "brain-client",
- "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=5b5de88d27d0d3d61c61221028c4e520166f8a19)",
+ "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
  "chrono",
  "chrono-tz",
  "image",
@@ -1822,6 +1822,8 @@ dependencies = [
  "dl-broker",
  "dl-central-db",
  "dl-changelog",
+ "http",
+ "reqwest",
  "serde",
  "serde_json",
  "serenity",
@@ -8049,7 +8051,7 @@ dependencies = [
 [[package]]
 name = "uplink-infisical-transport"
 version = "0.1.1"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=5b5de88d27d0d3d61c61221028c4e520166f8a19#5b5de88d27d0d3d61c61221028c4e520166f8a19"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
 dependencies = [
  "reqwest",
 ]
