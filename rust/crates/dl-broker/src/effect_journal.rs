@@ -1,0 +1,118 @@
+//! Durable external-effect admission for Broker mutations.
+//! A committed STARTED row precedes the external call. An abandoned STARTED
+//! row remains unknown forever until an explicitly authorized reconciliation
+//! contract exists. No lease takeover, raw payload or bearer URL persistence.
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+
+pub(crate) struct EffectJournal {
+    pool: PgPool,
+}
+
+pub(crate) struct EffectPermit {
+    action: String,
+    key_hash: String,
+    payload_hash: String,
+}
+
+pub(crate) enum Admission {
+    Execute(EffectPermit),
+    Confirmed,
+    Unknown,
+    Conflict,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+impl EffectJournal {
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub(crate) async fn begin(&self, action: &str, operation_key: &str, payload_hash: &str)
+        -> Result<Admission, sqlx::Error>
+    {
+        let key_hash = digest(operation_key.as_bytes());
+        // Autocommit on the pool: do not hand out execution authority before
+        // the durable write has completed. An uncertain DB result is a denial.
+        let inserted = sqlx::query(
+            "INSERT INTO bot.broker_effect_receipts(action,operation_key_hash,payload_hash,state)
+             VALUES($1,$2,$3,'started') ON CONFLICT(action,operation_key_hash) DO NOTHING"
+        ).bind(action).bind(&key_hash).bind(payload_hash)
+            .execute(&self.pool).await?.rows_affected();
+        if inserted == 1 {
+            return Ok(Admission::Execute(EffectPermit {
+                action: action.to_owned(), key_hash, payload_hash: payload_hash.to_owned(),
+            }));
+        }
+        let (stored_hash, state): (String, String) = sqlx::query_as(
+            "SELECT payload_hash,state FROM bot.broker_effect_receipts WHERE action=$1 AND operation_key_hash=$2"
+        ).bind(action).bind(&key_hash).fetch_one(&self.pool).await?;
+        if stored_hash != payload_hash {
+            return Ok(Admission::Conflict);
+        }
+        Ok(if state == "confirmed" { Admission::Confirmed } else { Admission::Unknown })
+    }
+
+    pub(crate) async fn settle(&self, permit: EffectPermit, status: u16, body: &Value)
+        -> Result<bool, sqlx::Error>
+    {
+        // A generic HTTP error does not prove that the side effect did not run.
+        let confirmed = (200..300).contains(&status) && body["ok"].as_bool() == Some(true);
+        let state = if confirmed { "confirmed" } else { "unknown" };
+        let response_hash = digest(body.to_string().as_bytes());
+        let affected = sqlx::query(
+            "UPDATE bot.broker_effect_receipts
+             SET state=$4,settled_at=statement_timestamp(),response_status=$5,response_hash=$6
+             WHERE action=$1 AND operation_key_hash=$2 AND payload_hash=$3 AND state='started'"
+        ).bind(permit.action).bind(permit.key_hash).bind(permit.payload_hash)
+            .bind(state).bind(i32::from(status)).bind(response_hash)
+            .execute(&self.pool).await?.rows_affected();
+        Ok(affected == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn agent18_durable_effect_restart_race_and_binding() {
+        let db = dl_central_db::testing::test_pool().await.expect("authorized throwaway database");
+        let pool = db.pool().clone();
+        let a = EffectJournal::new(pool.clone());
+        let b = EffectJournal::new(pool.clone());
+        let h = digest(b"recipient A and exact payload");
+        let other = digest(b"recipient B");
+        let (first, second) = tokio::join!(a.begin("discord.send_message", "operation-a", &h),
+            b.begin("discord.send_message", "operation-a", &h));
+        let permit = match (first.unwrap(), second.unwrap()) {
+            (Admission::Execute(p), Admission::Unknown) | (Admission::Unknown, Admission::Execute(p)) => p,
+            _ => panic!("only one committed admission"),
+        };
+        drop(a);
+        drop(b);
+        // A fresh process/store cannot take over an abandoned operation.
+        let fresh = EffectJournal::new(pool.clone());
+        assert!(matches!(fresh.begin("discord.send_message","operation-a",&h).await.unwrap(), Admission::Unknown));
+        assert!(matches!(fresh.begin("discord.send_message","operation-a",&other).await.unwrap(), Admission::Conflict));
+        // Only a matching in-flight receipt can settle.
+        assert!(fresh.settle(permit, 200, &json!({"ok":true,"result":{"invite_url":"synthetic secret"}})).await.unwrap());
+        assert!(matches!(fresh.begin("discord.send_message","operation-a",&h).await.unwrap(), Admission::Confirmed));
+        let state: (String,String) = sqlx::query_as("SELECT state,response_hash FROM bot.broker_effect_receipts WHERE action=$1 AND operation_key_hash=$2")
+            .bind("discord.send_message").bind(digest(b"operation-a")).fetch_one(&pool).await.unwrap();
+        assert_eq!(state.0, "confirmed");
+        assert_eq!(state.1.len(), 64);
+        let Admission::Execute(p) = fresh.begin("discord.send_message","operation-b",&h).await.unwrap() else { panic!("new operation"); };
+        assert!(fresh.settle(p, 502, &json!({"ok":false})).await.unwrap());
+        let restarted = EffectJournal::new(pool.clone());
+        assert!(matches!(restarted.begin("discord.send_message","operation-b",&h).await.unwrap(), Admission::Unknown));
+        let Admission::Execute(p) = restarted.begin("discord.send_message","operation-c",&h).await.unwrap() else { panic!("new operation"); };
+        drop(p); // simulate cancellation after admission, no settled receipt
+        assert!(matches!(fresh.begin("discord.send_message","operation-c",&h).await.unwrap(), Admission::Unknown));
+    }
+}

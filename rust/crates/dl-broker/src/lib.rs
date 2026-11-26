@@ -11,6 +11,7 @@
 
 pub mod clips;
 mod handlers;
+mod effect_journal;
 mod idempotency;
 pub mod payload;
 pub mod port;
@@ -66,6 +67,9 @@ pub struct BrokerState {
     pub channel_info: Arc<dyn ChannelInfoPort>,
     pub token: String,
     pub store: IdempotencyStore,
+    // Mandatory for production mutations. The memory-only constructor remains
+    // for legacy unit tests, never a runtime fallback.
+    effect_journal: Option<effect_journal::EffectJournal>,
     pub channel_allowlist: Allowlist,
     pub guild_allowlist: Allowlist,
     pub role_allowlist: Allowlist,
@@ -104,6 +108,26 @@ impl BrokerState {
         token: String,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<SharedBroker, String> {
+        Self::new_inner(port, channel_info, token, lookup, None)
+    }
+
+    pub fn new_durable_with_channel_info(
+        port: Arc<dyn DiscordPort>,
+        channel_info: Arc<dyn ChannelInfoPort>,
+        token: String,
+        lookup: impl Fn(&str) -> Option<String>,
+        pool: sqlx::PgPool,
+    ) -> Result<SharedBroker, String> {
+        Self::new_inner(port, channel_info, token, lookup, Some(effect_journal::EffectJournal::new(pool)))
+    }
+
+    fn new_inner(
+        port: Arc<dyn DiscordPort>,
+        channel_info: Arc<dyn ChannelInfoPort>,
+        token: String,
+        lookup: impl Fn(&str) -> Option<String>,
+        effect_journal: Option<effect_journal::EffectJournal>,
+    ) -> Result<SharedBroker, String> {
         let token = token.trim().to_string();
         if token.is_empty() {
             return Err("master broker token must not be empty".to_string());
@@ -113,6 +137,7 @@ impl BrokerState {
             channel_info,
             token,
             store: IdempotencyStore::new(IdempotencyConfig::from_env(&lookup)),
+            effect_journal,
             coaching_wake: Arc::new(tokio::sync::Notify::new()),
             channel_allowlist: Allowlist::from_env(
                 &lookup,
@@ -415,6 +440,37 @@ pub(crate) fn payload_hash(payload: &Map<String, Value>) -> String {
     hex::encode(sha2::Sha256::digest(encoded.as_bytes()))
 }
 
+/// Runtime durable path. Never persist or replay raw results (some contain
+/// bearer invites); caller must reconcile confirmed/unknown outcomes using the
+/// original operation identity, not create another key.
+async fn run_durable_effect<F, Fut>(
+    journal: &effect_journal::EffectJournal,
+    rid: &str,
+    action: &str,
+    idem_key: &str,
+    hash: &str,
+    operation: F,
+) -> Response
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = (u16, Value)>,
+{
+    use effect_journal::Admission;
+    let permit = match journal.begin(action, idem_key, hash).await {
+        Ok(Admission::Execute(permit)) => permit,
+        Ok(Admission::Confirmed) => return respond(409, error_body(rid, Some(idem_key), "idempotency_effect_confirmed", "effect already recorded; reconcile the original operation")),
+        Ok(Admission::Unknown) => return respond(409, error_body(rid, Some(idem_key), "idempotency_outcome_unknown", "prior execution may have taken effect; reconciliation required")),
+        Ok(Admission::Conflict) => return respond(409, error_body(rid, Some(idem_key), "idempotency_conflict", "idempotency key already used with different payload")),
+        Err(_) => return respond(503, error_body(rid, Some(idem_key), "effect_journal_unavailable", "cannot establish durable effect admission")),
+    };
+    let (status, body) = operation().await;
+    // Do not confirm or expose a result until its receipt has been committed.
+    if !matches!(journal.settle(permit, status, &body).await, Ok(true)) {
+        return respond(503, error_body(rid, Some(idem_key), "idempotency_outcome_unknown", "effect receipt could not be confirmed; reconcile the original operation"));
+    }
+    respond(status, body)
+}
+
 /// Idempotenz-Rahmen wie `_run_idempotent_action`.
 pub(crate) async fn run_idempotent<F, Fut>(
     state: &BrokerState,
@@ -428,6 +484,13 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = (u16, Value)>,
 {
+    if let Some(journal) = &state.effect_journal {
+        return run_durable_effect(journal, rid, action, idem_key, hash, operation).await;
+    }
+    // Production must not run a mutation on a process-local journal.
+    if !cfg!(test) {
+        return respond(503, error_body(rid, Some(idem_key), "effect_journal_unavailable", "durable effect admission is required"));
+    }
     use idempotency::Decision;
 
     let decision = match state.store.begin(action, idem_key, hash).await {
