@@ -299,6 +299,28 @@ async fn run(args: Args) -> Result<()> {
         config.legacy_state_directory.as_deref()
     };
     let mut state = store.load_or_import(legacy, unit)?;
+    if state.pending.as_ref().is_some_and(|p| p.attempt_started) {
+        if !args.notification_test {
+            state.observe(&invocation);
+            store.save(&state)?;
+        }
+        // A persisted attempt is never followed by another mutation. A lost
+        // HTTP acknowledgement is resolved only by the exact durable receipt.
+        let credential=args.credential.as_deref().context("Bestehender Credential-Pfad fehlt.")?;
+        let pending=state.pending.as_ref().context("Meldung fehlt.")?;
+        if pending.channel_id != Some(config.channel_id) {
+            bail!("Der ursprüngliche Meldeempfänger ist nicht eindeutig bestätigt; keine Wiederholung.");
+        }
+        let token=secrets::broker_token(&config,credential).await?;
+        if secrets::reconcile(&config,pending,&token).await? {
+            state.confirm(now()?);
+            store.save(&state)?;
+            println!("Bestehender Versandbeleg bestätigt; Meldezustand gespeichert.");
+        } else {
+            println!("Der frühere Versand ist nicht bestätigt; keine automatische Wiederholung.");
+        }
+        return Ok(());
+    }
     if args.notification_test && test_attempt_reserved(&state) {
         println!("Die einmalige Botlogs-Testmeldung wurde bereits versucht.");
         return Ok(());
@@ -333,6 +355,8 @@ async fn run(args: Args) -> Result<()> {
             ),
             content,
             included: state.unreported,
+            channel_id: Some(config.channel_id),
+            attempt_started: false,
         });
         // Dieselbe Idempotenz-ID und derselbe Text bleiben nach unbestätigtem
         // Versand erhalten. Bestätigte Sendungen und mögliche ACK-Verluste werden
@@ -350,6 +374,11 @@ async fn run(args: Args) -> Result<()> {
     if !state.eligible(attempt_time) {
         return Ok(());
     }
+    let pending=state.pending.as_mut().context("Meldung fehlt.")?;
+    if pending.channel_id != Some(config.channel_id) || pending.attempt_started {
+        bail!("Der ursprüngliche Meldeempfänger oder Versandzustand ist unklar; keine Wiederholung.");
+    }
+    pending.attempt_started=true;
     state.reserve_attempt(attempt_time);
     store.save(&state)?;
     secrets::send(
@@ -409,6 +438,8 @@ mod tests {
             key: "synthetic-key".into(),
             content: devfeed_content(false, 0),
             included: 1,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         state.reserve_attempt(100);
         state.confirm(100);
@@ -422,6 +453,8 @@ mod tests {
             key: "synthetic-key-2".into(),
             content: devfeed_content(false, 1),
             included: 2,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         state.reserve_attempt(86_500);
         state.confirm(86_500);
