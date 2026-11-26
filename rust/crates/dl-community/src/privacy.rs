@@ -2321,6 +2321,132 @@ fn scrub_text_target_refs(text: &str, target_refs: &[String]) -> String {
     scrubbed
 }
 
+// The audit table predates strict argument minimization. Handle exact known
+// subject references in historical opaque JSON keys, values and free text,
+// without ever exporting the underlying third-party payload. Semantic names,
+// encoded identifiers and irreversible commitments require separate review.
+fn gate_legacy_ref_matches(
+    args: Option<&Value>,
+    detail: Option<&str>,
+    refs: &[String],
+) -> (bool, bool) {
+    let args_match = args.is_some_and(|args| {
+        let serialized = args.to_string();
+        scrub_text_target_refs(&serialized, refs) != serialized
+    });
+    let detail_match = detail.is_some_and(|detail| {
+        let is_commitment = detail.strip_prefix("sha256:").is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        !is_commitment && detail != "erased" && scrub_text_target_refs(detail, refs) != detail
+    });
+    (args_match, detail_match)
+}
+
+const GATE_LEGACY_REF_BATCH: i64 = 256;
+type GateLegacyRefRow = (
+    String,
+    chrono::DateTime<chrono::Utc>,
+    Option<Value>,
+    Option<String>,
+);
+
+const GATE_LEGACY_REF_SELECT: &str = "
+ SELECT decision_id,decided_at,args_redacted,outcome_detail
+ FROM bot.access_gate_decisions
+ WHERE decision_id > $2 AND EXISTS (
+   SELECT 1 FROM unnest($1::text[]) AS target(ref)
+   WHERE target.ref <> '' AND (
+     strpos(args_redacted::text,target.ref)>0 OR strpos(outcome_detail,target.ref)>0
+   )
+ )
+ ORDER BY decision_id LIMIT $3";
+
+async fn redact_gate_legacy_refs(
+    tx: &mut Transaction<'_, Postgres>,
+    relations: &HashSet<&'static str>,
+    refs: &[String],
+) -> Result<BTreeMap<String, i64>, sqlx::Error> {
+    let mut counts = BTreeMap::new();
+    if !relations.contains("bot.access_gate_decisions") {
+        return Ok(counts);
+    }
+    let mut after = String::new();
+    let query = format!("{GATE_LEGACY_REF_SELECT} FOR UPDATE");
+    loop {
+        let rows: Vec<GateLegacyRefRow> = sqlx::query_as(&query)
+            .bind(refs)
+            .bind(&after)
+            .bind(GATE_LEGACY_REF_BATCH)
+            .fetch_all(&mut **tx)
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (id, _, args, detail) in rows {
+            let (args_match, detail_match) =
+                gate_legacy_ref_matches(args.as_ref(), detail.as_deref(), refs);
+            if args_match || detail_match {
+                sqlx::query(
+                    "UPDATE bot.access_gate_decisions SET
+                       args_redacted=CASE WHEN $2 THEN '{\"withheld\":true}'::jsonb ELSE args_redacted END,
+                       outcome_detail=CASE WHEN $3 THEN 'erased' ELSE outcome_detail END
+                     WHERE decision_id=$1"
+                ).bind(&id).bind(args_match).bind(detail_match).execute(&mut **tx).await?;
+                if args_match {
+                    *counts
+                        .entry("access_gate_decisions.args_redacted".into())
+                        .or_insert(0) += 1;
+                }
+                if detail_match {
+                    *counts
+                        .entry("access_gate_decisions.outcome_detail".into())
+                        .or_insert(0) += 1;
+                }
+            }
+            after = id;
+        }
+    }
+    Ok(counts)
+}
+
+async fn export_gate_legacy_refs(
+    pool: &PgPool,
+    refs: &[String],
+    user_key: &str,
+) -> CommunityDbResult<Value> {
+    let mut projected = Vec::new();
+    let mut after = String::new();
+    loop {
+        let rows: Vec<GateLegacyRefRow> = sqlx::query_as(GATE_LEGACY_REF_SELECT)
+            .bind(refs)
+            .bind(&after)
+            .bind(GATE_LEGACY_REF_BATCH)
+            .fetch_all(pool)
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (id, decided_at, args, detail) in rows {
+            let (args_match, detail_match) =
+                gate_legacy_ref_matches(args.as_ref(), detail.as_deref(), refs);
+            if args_match || detail_match {
+                projected.push(serde_json::json!({
+                    "subject_ref":user_key,
+                    "decided_at":decided_at,
+                    "argument_reference":args_match,
+                    "outcome_reference":detail_match,
+                }));
+            }
+            after = id;
+        }
+    }
+    Ok(Value::Array(projected))
+}
+
 async fn redact_match_result_ref_last_errors(
     tx: &mut Transaction<'_, Postgres>,
     relations: &HashSet<&'static str>,
@@ -3972,6 +4098,7 @@ pub async fn delete_user_data(
     }
 
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
+    counts.extend(redact_gate_legacy_refs(&mut tx, &relations, &target_refs).await?);
 
     for (key, value) in
         redact_json_user_columns(&mut tx, &relations, &user_key, &target_refs).await?
@@ -4210,6 +4337,12 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
     let mut tbl = serde_json::Map::new();
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
+    if relations.contains("bot.access_gate_decisions") {
+        tbl.insert(
+            "access_gate_decisions.legacy_subject_refs".into(),
+            export_gate_legacy_refs(pool, &target_refs, &user_key).await?,
+        );
+    }
 
     if relations.contains("community.scout_privacy_epochs") {
         let epochs: Vec<Value> = sqlx::query_scalar(
@@ -5108,9 +5241,22 @@ mod tests {
     #[tokio::test]
     async fn gate_export_discloses_only_the_requesting_subject() {
         let db = mk_db().await;
+        // Historical fixture predates the new minimization trigger.
+        sqlx::query(
+            "ALTER TABLE bot.access_gate_decisions DISABLE TRIGGER access_gate_audit_minimization",
+        )
+        .execute(db.pool())
+        .await
+        .expect("test-only historical fixture");
         sqlx::query("INSERT INTO bot.access_gate_decisions(decision_id,caller,origin,user_id,channel_id,dm,capability,class,internal,target_user_id,target_role_id,args_hash,args_redacted,allowed,reason,shadow,confirm_required,place_ok,outcome,outcome_detail,outcome_at) VALUES($1,'brain','discord_message',42,123,false,'fixture.read','read',true,99,888,$2,$3,true,'allowed',true,false,false,'error','other-person-canary',now())")
             .bind("a".repeat(32)).bind("b".repeat(64)).bind(serde_json::json!({"secret":"canary"}))
-            .execute(db.pool()).await.unwrap();
+            .execute(db.pool()).await.expect("historical row");
+        sqlx::query(
+            "ALTER TABLE bot.access_gate_decisions ENABLE TRIGGER access_gate_audit_minimization",
+        )
+        .execute(db.pool())
+        .await
+        .expect("restore trigger");
         for (uid, col, other) in [
             (42, "user_id", "target_user_id"),
             (99, "target_user_id", "user_id"),
@@ -5137,6 +5283,122 @@ mod tests {
                 assert!(rows[0].get(key).is_none(), "{key}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn gate_legacy_third_party_refs_are_projected_erased_and_cannot_be_reinserted() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42),(99),(100)")
+            .execute(db.pool())
+            .await
+            .expect("subjects");
+        let insert = "INSERT INTO bot.access_gate_decisions(
+            decision_id,caller,origin,user_id,channel_id,dm,capability,class,internal,
+            target_user_id,args_hash,args_redacted,allowed,reason,shadow,confirm_required,
+            place_ok,outcome,outcome_detail,outcome_at)
+            VALUES($1,'brain','discord_message',$2,123,false,'fixture.read','read',true,
+            $3,$4,$5,true,'allowed',true,false,false,'error',$6,now())";
+        let args = serde_json::json!({"42":{"name":"other-canary"},"notes":["<@42>",42]});
+        let unrelated = serde_json::json!({"notes":"unrelated 142"});
+        let rejected = sqlx::query(insert)
+            .bind("d".repeat(32))
+            .bind(99_i64)
+            .bind(100_i64)
+            .bind("b".repeat(64))
+            .bind(&args)
+            .bind("legacy <@42>")
+            .execute(db.pool())
+            .await;
+        assert!(rejected.is_err(), "raw new JSON must not be admitted");
+        sqlx::query(
+            "ALTER TABLE bot.access_gate_decisions DISABLE TRIGGER access_gate_audit_minimization",
+        )
+        .execute(db.pool())
+        .await
+        .expect("test-only historical fixture");
+        for (id, actor, payload, detail) in [
+            ("a", 99_i64, args.clone(), "legacy <@42> other-canary"),
+            ("b", 99_i64, unrelated.clone(), "unrelated 142"),
+            ("c", 42_i64, serde_json::json!({"own":"note"}), "own"),
+        ] {
+            sqlx::query(insert)
+                .bind(id.repeat(32))
+                .bind(actor)
+                .bind(100_i64)
+                .bind("b".repeat(64))
+                .bind(payload)
+                .bind(detail)
+                .execute(db.pool())
+                .await
+                .expect("historical row");
+        }
+        sqlx::query(
+            "ALTER TABLE bot.access_gate_decisions ENABLE TRIGGER access_gate_audit_minimization",
+        )
+        .execute(db.pool())
+        .await
+        .expect("restore trigger");
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("subject export");
+        let projected = exported["tables"]["access_gate_decisions.legacy_subject_refs"]
+            .as_array()
+            .expect("projected legacy references");
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["subject_ref"], "42");
+        assert_eq!(projected[0]["argument_reference"], true);
+        assert_eq!(projected[0]["outcome_reference"], true);
+        assert!(!projected[0].to_string().contains("other-canary"));
+        assert_eq!(projected[0].as_object().expect("projection").len(), 4);
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("subject erasure");
+        let rows: Vec<(String,Option<Value>,Option<String>)> = sqlx::query_as(
+            "SELECT decision_id,args_redacted,outcome_detail FROM bot.access_gate_decisions ORDER BY decision_id"
+        ).fetch_all(db.pool()).await.expect("stored audit rows");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "a".repeat(32),
+                    Some(serde_json::json!({"withheld":true})),
+                    Some("erased".into())
+                ),
+                (
+                    "b".repeat(32),
+                    Some(unrelated),
+                    Some("unrelated 142".into())
+                ),
+            ]
+        );
+        let rejected = sqlx::query(
+            "UPDATE bot.access_gate_decisions SET args_redacted=$1 WHERE decision_id=$2",
+        )
+        .bind(args)
+        .bind("a".repeat(32))
+        .execute(db.pool())
+        .await;
+        assert!(rejected.is_err(), "cannot restore raw erased JSON");
+        let rejected = sqlx::query(
+            "UPDATE bot.access_gate_decisions SET outcome_detail=$1 WHERE decision_id=$2",
+        )
+        .bind("raw <@42>")
+        .bind("a".repeat(32))
+        .execute(db.pool())
+        .await;
+        assert!(rejected.is_err(), "cannot restore raw erased detail");
+        let remaining = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("post-erasure export");
+        assert_eq!(
+            remaining["tables"]["access_gate_decisions.legacy_subject_refs"],
+            serde_json::json!([])
+        );
+        let missing: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns WHERE table_schema='bot' AND table_name='access_gate_decisions'
+             EXCEPT SELECT column_name FROM core.privacy_field_registry WHERE schema_name='bot' AND table_name='access_gate_decisions'"
+        ).fetch_all(db.pool()).await.expect("complete field registry");
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[tokio::test]

@@ -2960,7 +2960,7 @@ async fn stored_eventually(
 }
 
 #[tokio::test]
-async fn allows_are_stored_before_the_answer_and_text_loses_nul() {
+async fn allows_are_stored_before_the_answer_with_minimized_audit_content() {
     let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
     let mut allowed = request(Some("101"), "discord.event.write", ActionClass::Write);
     allowed.args_redacted = json!({"na\u{0}me":"Tur\u{0}nier","list":["a\u{0}b"]})
@@ -2973,7 +2973,7 @@ async fn allows_are_stored_before_the_answer_and_text_loses_nul() {
         .expect("allow row exists when the answer arrives");
     assert!(is_allowed);
     assert_eq!(why, "allowed");
-    assert_eq!(args, Some(json!({"name":"Turnier","list":["ab"]})));
+    assert_eq!(args, Some(json!({"withheld":true})));
     fixture
         .client
         .outcome(&OutcomeRequest {
@@ -2987,11 +2987,19 @@ async fn allows_are_stored_before_the_answer_and_text_loses_nul() {
     let (_, _, _, detail) =
         stored_eventually(&fixture, &answer.decision_id, |row| row.3.is_some()).await;
     let detail = detail.expect("detail");
-    assert!(!detail.contains('\0'));
-    assert_eq!(
-        detail.chars().count(),
-        dl_access_gate::MAX_OUTCOME_DETAIL_CHARS
+    use sha2::{Digest, Sha256};
+    let expected = format!(
+        "access-gate-outcome-v1\0a{}",
+        "x".repeat(dl_access_gate::MAX_OUTCOME_DETAIL_CHARS - 1)
     );
+    assert_eq!(
+        detail,
+        format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(expected.as_bytes()))
+        )
+    );
+    assert!(!detail.contains(&"x".repeat(8)));
     let refused = reason(
         &fixture,
         &request(Some("100"), "discord.event.write", ActionClass::Write),
@@ -3015,13 +3023,18 @@ async fn audit_outcome_is_durable_idempotent_and_privacy_lock_refuses() {
         detail: Some("fixture".into()),
     };
     assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    use sha2::{Digest, Sha256};
+    let expected = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(b"access-gate-outcome-v1\0fixture"))
+    );
     assert_eq!(
         stored(&fixture, &decision.decision_id)
             .await
-            .unwrap()
+            .expect("stored audit")
             .3
             .as_deref(),
-        Some("fixture")
+        Some(expected.as_str())
     );
     assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
     outcome.detail = Some("conflict".into());
@@ -3032,6 +3045,8 @@ async fn audit_outcome_is_durable_idempotent_and_privacy_lock_refuses() {
     .execute(fixture.db.pool())
     .await
     .unwrap();
+    outcome.detail = Some("fixture".into());
+    assert!(!fixture.client.outcome(&outcome).await.unwrap().queued);
     let denied = reason(&fixture, &req).await;
     checked(&denied, Reason::RecordUnavailable);
     let count: i64 =
@@ -3703,37 +3718,27 @@ fn shipped_access_file_is_valid() {
 }
 
 #[test]
-fn redaction_hides_secret_keys_and_bounds_size() {
-    let value = json!({"name":"x","nested":[{"Api_Key":"s","note":"ok"}],"token":"s"});
-    assert_eq!(
-        record::bounded(value.as_object()),
-        Some(
-            json!({"name":"x","nested":[{"Api_Key":"[redacted]","note":"ok"}],"token":"[redacted]"})
-        )
-    );
-    for key in [
-        "auth",
-        "session",
-        "bearer",
-        "pass",
-        "pwd",
-        "otp",
-        "jwt",
-        "signature",
+fn audit_minimization_hides_arbitrary_keys_values_and_bounds_size() {
+    for value in [
+        json!({"name":"third-party","nested":[{"Api_Key":"s","note":"<@42>"}],"token":"s"}),
+        json!({"42":{"ordinary":"sensitive"}}),
+        json!({"nested":[{"ab":"one","a\u{0}b":"two"}]}),
+        json!({"text":"x".repeat(5000)}),
     ] {
-        let mut map = serde_json::Map::new();
-        map.insert(key.into(), json!("sensitive"));
-        assert_eq!(record::bounded(Some(&map)).unwrap()[key], "[redacted]");
+        assert_eq!(
+            record::bounded(value.as_object()),
+            Some(json!({"withheld":true}))
+        );
     }
-    let collision = json!({"nested":[{"ab":"one","a\u{0}b":"two"}]});
+    assert_eq!(record::bounded(None), None);
+    assert_eq!(record::bounded_detail(Some("\0".into())), None);
     assert_eq!(
-        record::bounded(collision.as_object()),
-        Some(json!({"redacted":true,"reason":"key_collision"}))
+        record::bounded_detail(Some("a\0b".into())),
+        record::bounded_detail(Some("ab".into()))
     );
-    let big = json!({"text":"x".repeat(5000)});
-    assert_eq!(
-        record::bounded(big.as_object()).and_then(|value| value.get("truncated").cloned()),
-        Some(json!(true))
+    assert_ne!(
+        record::bounded_detail(Some("a".into())),
+        record::bounded_detail(Some("b".into()))
     );
 }
 

@@ -1,6 +1,6 @@
 use dl_access_gate::{
     AuthorizeRequest, AuthorizeResponse, OutcomeRequest, Reason, ReceiptRequest,
-    MAX_OUTCOME_DETAIL_CHARS, MAX_REDACTED_ARGS_BYTES,
+    MAX_OUTCOME_DETAIL_CHARS,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -12,24 +12,6 @@ use tokio::{
 
 // A process-local admission ceiling, not a durability or throughput promise.
 const QUEUE: usize = 1024;
-const SECRET_MARKERS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "key",
-    "authorization",
-    "cookie",
-    "credential",
-    "auth",
-    "session",
-    "bearer",
-    "pass",
-    "pwd",
-    "otp",
-    "jwt",
-    "signature",
-];
 
 pub struct Decision {
     pub decision_id: String,
@@ -73,7 +55,7 @@ impl Recorder {
         }
     }
 
-    pub async fn prepare(&self, decision: Decision, epoch: String, deadline: Instant) -> bool {
+    pub async fn prepare(&self, mut decision: Decision, epoch: String, deadline: Instant) -> bool {
         let Ok(slot) = self.audit_slots.clone().try_acquire_owned() else {
             return false;
         };
@@ -89,6 +71,10 @@ impl Recorder {
         let Some(binding) = request_binding(&decision.request) else {
             return false;
         };
+        // The exact request digest was computed before discarding opaque arguments.
+        if decision.request.args_redacted.is_some() {
+            decision.request.args_redacted = Some(Map::new());
+        }
         let pending = Pending {
             expires,
             binding,
@@ -186,7 +172,10 @@ impl Recorder {
         insert(&self.pool, decision).await.is_ok()
     }
 
-    pub fn refusal(&self, decision: Decision) -> bool {
+    pub fn refusal(&self, mut decision: Decision) -> bool {
+        if decision.request.args_redacted.is_some() {
+            decision.request.args_redacted = Some(Map::new());
+        }
         // The refusal itself remains a refusal even when recording is unavailable.
         match self.queue.try_send(Entry::Refusal(Box::new(decision))) {
             Ok(()) => true,
@@ -213,53 +202,26 @@ fn without_nul(text: &str) -> String {
     text.replace('\0', "")
 }
 
-fn redact(value: &Value) -> Option<Value> {
-    Some(match value {
-        Value::Object(map) => Value::Object(redact_map(map)?),
-        Value::Array(items) => Value::Array(items.iter().map(redact).collect::<Option<Vec<_>>>()?),
-        Value::String(text) => Value::String(without_nul(text)),
-        other => other.clone(),
-    })
-}
-
-fn redact_map(map: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let mut result = Map::new();
-    for (key, value) in map {
-        let key = without_nul(key);
-        let lowered = key.to_ascii_lowercase();
-        let value = if SECRET_MARKERS.iter().any(|marker| lowered.contains(marker)) {
-            json!("[redacted]")
-        } else {
-            redact(value)?
-        };
-        if result.insert(key, value).is_some() {
-            return None;
-        }
-    }
-    Some(result)
-}
-
+// Arbitrary caller JSON may contain third-party identities in any key/value.
+// No allowlist can be inferred from secret-looking keys. Persist presence only.
 pub fn bounded(value: Option<&Map<String, Value>>) -> Option<Value> {
-    let Some(redacted) = redact_map(value?) else {
-        return Some(json!({"redacted":true,"reason":"key_collision"}));
-    };
-    let redacted = Value::Object(redacted);
-    let bytes = redacted.to_string().len();
-    if bytes > MAX_REDACTED_ARGS_BYTES {
-        return Some(json!({"truncated":true,"bytes":bytes}));
-    }
-    Some(redacted)
+    value.map(|_| json!({"withheld": true}))
 }
 
+// Preserve the prior bounded-detail equality semantics without persisting raw
+// free text. This commitment is not anonymous data or proof of execution.
 pub fn bounded_detail(detail: Option<String>) -> Option<String> {
-    detail
-        .map(|text| {
-            without_nul(&text)
-                .chars()
-                .take(MAX_OUTCOME_DETAIL_CHARS)
-                .collect::<String>()
-        })
-        .filter(|text| !text.is_empty())
+    let normalized = without_nul(&detail?)
+        .chars()
+        .take(MAX_OUTCOME_DETAIL_CHARS)
+        .collect::<String>();
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"access-gate-outcome-v1\0");
+    hash.update(normalized.as_bytes());
+    Some(format!("sha256:{}", hex::encode(hash.finalize())))
 }
 
 async fn write_loop(pool: sqlx::PgPool, mut receiver: mpsc::Receiver<Entry>) {
@@ -339,16 +301,38 @@ async fn insert_with_state(
 }
 
 async fn attach(pool: &sqlx::PgPool, outcome: OutcomeRequest) -> sqlx::Result<u64> {
-    sqlx::query(
-        "UPDATE bot.access_gate_decisions SET outcome = $3, outcome_detail = $4, outcome_at = coalesce(outcome_at, now()) WHERE decision_id = $1 AND caller = $2 AND delivery_state='acknowledged' AND (outcome IS NULL OR (outcome = $3 AND outcome_detail IS NOT DISTINCT FROM $4))",
+    let mut tx = pool.begin().await?;
+    let Some((user_id, target_user_id)): Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT user_id,target_user_id FROM bot.access_gate_decisions WHERE decision_id=$1 AND caller=$2 AND delivery_state='acknowledged'",
+    )
+    .bind(&outcome.decision_id)
+    .bind(&outcome.caller)
+    .fetch_optional(&mut *tx)
+    .await? else {
+        return Ok(0);
+    };
+    // Match the lock order of insertion, receipt promotion and subject erasure.
+    // Do not take the decision-row lock before the privacy locks.
+    let subjects: std::collections::BTreeSet<i64> =
+        [user_id, target_user_id].into_iter().flatten().collect();
+    for user in subjects {
+        if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user).await? {
+            return Ok(0);
+        }
+    }
+    let done = sqlx::query(
+        "UPDATE bot.access_gate_decisions SET outcome = $3, outcome_detail = $4, outcome_at = coalesce(outcome_at, now()) WHERE decision_id = $1 AND caller = $2 AND delivery_state='acknowledged' AND (outcome IS NULL OR (outcome = $3 AND outcome_detail IS NOT DISTINCT FROM $4)) AND user_id IS NOT DISTINCT FROM $5 AND target_user_id IS NOT DISTINCT FROM $6",
     )
     .bind(&outcome.decision_id)
     .bind(&outcome.caller)
     .bind(outcome.status.as_str())
     .bind(bounded_detail(outcome.detail))
-    .execute(pool)
-    .await
-    .map(|done| done.rows_affected())
+    .bind(user_id)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(done.rows_affected())
 }
 
 pub async fn purge_loop(pool: sqlx::PgPool, retention: Retention) {
