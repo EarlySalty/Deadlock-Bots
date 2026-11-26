@@ -60,7 +60,7 @@ pub struct McpState {
     gate_token: Option<String>,
     resource_gate_token: Option<String>,
     delegated_gate_token: Option<String>,
-    native_gate_token: Option<String>,
+    runtime_gate_tokens: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -142,7 +142,7 @@ impl McpState {
             gate_token: None,
             resource_gate_token: None,
             delegated_gate_token: None,
-            native_gate_token: None,
+            runtime_gate_tokens: std::collections::BTreeMap::new(),
         })
     }
 
@@ -220,12 +220,35 @@ impl McpState {
         Ok(self)
     }
 
-    #[cfg(test)]
-    fn with_synthetic_native_gate(mut self, token: String) -> Result<Self> {
-        if token.len() < 32 || token.len() > 4096 || token.chars().any(char::is_whitespace) {
-            bail!("invalid native credential");
+    /// Optional credentials for fixed machine identities; no resource grant.
+    pub fn with_runtime_gate(mut self, service: &str, token: Option<String>) -> Result<Self> {
+        use dl_access_gate::resource::RuntimeOperation::*;
+        if ![
+            NativeSource,
+            Operator,
+            Review,
+            Publisher,
+            PublicRoute,
+            Withdraw,
+            Restore,
+        ]
+        .iter()
+        .any(|op| op.service() == Some(service))
+        {
+            bail!("unknown runtime service");
         }
-        self.native_gate_token = Some(token);
+        if let Some(token) = token {
+            if token.len() < 32 || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+                bail!("invalid runtime credential");
+            }
+            if self
+                .runtime_gate_tokens
+                .insert(service.to_owned(), token)
+                .is_some()
+            {
+                bail!("duplicate runtime service");
+            }
+        }
         self.ensure_distinct_tokens()?;
         Ok(self)
     }
@@ -237,9 +260,12 @@ impl McpState {
             self.gate_token.as_deref(),
             self.resource_gate_token.as_deref(),
             self.delegated_gate_token.as_deref(),
-            self.native_gate_token.as_deref(),
         ];
-        let tokens: Vec<&str> = tokens.into_iter().flatten().collect();
+        let tokens: Vec<&str> = tokens
+            .into_iter()
+            .flatten()
+            .chain(self.runtime_gate_tokens.values().map(String::as_str))
+            .collect();
         if tokens.iter().any(|token| token.is_empty()) {
             bail!("MCP-Schlüssel ist leer");
         }

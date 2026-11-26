@@ -17,6 +17,12 @@ const RETIRED_BITS: [u32; 1] = [47];
 const RESOURCE_TEST_TOKEN: &str = "synthetic-resource-test-token-000000";
 const DELEGATED_TEST_TOKEN: &str = "synthetic-delegated-test-token-00000";
 const NATIVE_TEST_TOKEN: &str = "synthetic-native-test-token-0000000";
+const OPERATOR_TEST_TOKEN: &str = "synthetic-operator-test-token-00000";
+const REVIEW_TEST_TOKEN: &str = "synthetic-review-test-token-0000000";
+const PUBLISHER_TEST_TOKEN: &str = "synthetic-publisher-test-token-0000";
+const ROUTE_TEST_TOKEN: &str = "synthetic-public-route-test-token-0";
+const LIFECYCLE_TEST_TOKEN: &str = "synthetic-lifecycle-test-token-0000";
+const RESTORE_TEST_TOKEN: &str = "synthetic-restore-test-token-00000";
 
 fn named(name: &str) -> u64 {
     bits::bit(name).unwrap_or_else(|| panic!("known permission {name}"))
@@ -242,6 +248,10 @@ async fn fixture_inner(
     if projected {
         seed_projected(&pool).await;
     }
+    sqlx::raw_sql(include_str!("runtime_service_fence.sql"))
+        .execute(&pool)
+        .await
+        .expect("runtime service fence");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -254,8 +264,23 @@ async fn fixture_inner(
         .expect("resource gate state")
         .with_synthetic_delegated_gate(DELEGATED_TEST_TOKEN.into())
         .expect("delegated fixture gate")
-        .with_synthetic_native_gate(NATIVE_TEST_TOKEN.into())
-        .expect("native fixture gate");
+        .with_runtime_gate(
+            dl_access_gate::resource::NATIVE_SERVICE,
+            Some(NATIVE_TEST_TOKEN.into()),
+        )
+        .expect("native fixture gate")
+        .with_runtime_gate("company-brain-operator", Some(OPERATOR_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate("company-brain-review", Some(REVIEW_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate("company-brain-publisher", Some(PUBLISHER_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate("company-brain-public-route", Some(ROUTE_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate("company-brain-lifecycle", Some(LIFECYCLE_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate("company-brain-restore", Some(RESTORE_TEST_TOKEN.into()))
+        .unwrap();
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -650,6 +675,7 @@ async fn runtime_authority_durable_lifecycle_primitive() {
     let pool = fixture.db.pool();
     let mut invalidation = native_request("invalidate");
     invalidation.binding.operation = RuntimeOperation::Invalidate;
+    invalidation.binding.service = "company-brain-lifecycle".into();
     invalidation.binding.stage = Stage::Effect;
     let wire = serde_json::to_string(&invalidation).unwrap();
     let id = "8".repeat(32);
@@ -707,6 +733,7 @@ async fn runtime_authority_durable_lifecycle_primitive() {
     let mut withdrawal = current.clone();
     withdrawal.request_id = "withdraw".into();
     withdrawal.binding.operation = RuntimeOperation::Withdraw;
+    withdrawal.binding.service = "company-brain-lifecycle".into();
     withdrawal.binding.stage = Stage::Effect;
     let wire = serde_json::to_string(&withdrawal).unwrap();
     let id = "9".repeat(32);
@@ -752,6 +779,239 @@ async fn runtime_authority_durable_lifecycle_primitive() {
         .status(),
         403
     );
+}
+
+fn runtime_services_policy(public: bool) -> String {
+    let mut policy = native_policy().replace("deadlock.synthetic.source", "activity.weekly_pulse");
+    let services = [
+        "company-brain-operator",
+        "company-brain-review",
+        "company-brain-publisher",
+        "company-brain-public-route",
+        "company-brain-lifecycle",
+        "company-brain-restore",
+    ];
+    let more_allow = services
+        .iter()
+        .map(|s| format!(", {{kind=\"service\",id=\"{s}\"}}"))
+        .collect::<String>();
+    policy = policy.replace(
+        "{kind = \"service\", id = \"company-brain-native\"}]",
+        &format!("{{kind = \"service\", id = \"company-brain-native\"}}{more_allow}]"),
+    );
+    let specs = [
+        ("operator", "materialize", services[0]),
+        ("review", "effect", services[1]),
+        ("publisher", "effect", services[2]),
+        ("public_publish", "effect", services[2]),
+        ("public_route", "deliver", services[3]),
+        ("invalidate", "effect", services[4]),
+        ("withdraw", "effect", services[4]),
+        ("delete", "effect", services[4]),
+        ("restore", "effect", services[5]),
+    ];
+    let more_bindings = specs.iter().map(|(op,stage,service)| format!(",{{operation=\"{op}\",stage=\"{stage}\",service=\"{service}\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"}}")).collect::<String>();
+    policy = policy.replace(
+        "destination=\"native-test\"}]\npurposes",
+        &format!("destination=\"native-test\"}}{more_bindings}]\npurposes"),
+    );
+    if public {
+        policy.push_str("\nruntime_public = true\n");
+    }
+    policy
+}
+
+#[tokio::test]
+async fn runtime_authority_fixed_service_scopes_and_retirement() {
+    use dl_access_gate::resource::*;
+    let fixture = fixture(Some(&runtime_services_policy(true)), true, CACHE_MS).await;
+    let request = |id: &str, op: RuntimeOperation, stage: Stage, generation: u64| {
+        let mut r = native_request(id);
+        r.binding.operation = op;
+        r.binding.stage = stage;
+        r.binding.service = op.service().unwrap().into();
+        r.resources[0].resource.resource_id = "activity.weekly_pulse".into();
+        r.resources[0].generation = generation;
+        r
+    };
+    let fixture_ref = &fixture;
+    let authorize = |r: RuntimeRequest, token: &'static str| async move {
+        resource_post(fixture_ref, RUNTIME_AUTHORIZE_PATH, token, &r).await
+    };
+    let native = request(
+        "regular-source",
+        RuntimeOperation::NativeSource,
+        Stage::Prefilter,
+        0,
+    );
+    let d: RuntimeDecision = authorize(native.clone(), NATIVE_TEST_TOKEN)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ops = [
+        (
+            RuntimeOperation::Operator,
+            Stage::Materialize,
+            OPERATOR_TEST_TOKEN,
+        ),
+        (RuntimeOperation::Review, Stage::Effect, REVIEW_TEST_TOKEN),
+        (
+            RuntimeOperation::Publisher,
+            Stage::Effect,
+            PUBLISHER_TEST_TOKEN,
+        ),
+        (
+            RuntimeOperation::PublicPublish,
+            Stage::Effect,
+            PUBLISHER_TEST_TOKEN,
+        ),
+        (
+            RuntimeOperation::PublicRoute,
+            Stage::Deliver,
+            ROUTE_TEST_TOKEN,
+        ),
+        (RuntimeOperation::Restore, Stage::Effect, RESTORE_TEST_TOKEN),
+        (
+            RuntimeOperation::Delete,
+            Stage::Effect,
+            LIFECYCLE_TEST_TOKEN,
+        ),
+    ];
+    for (i, (op, stage, token)) in ops.into_iter().enumerate() {
+        let r = request(&format!("scope-{i}"), op, stage, 0);
+        assert_eq!(authorize(r.clone(), NATIVE_TEST_TOKEN).await.status(), 401);
+        let response = authorize(r.clone(), token).await;
+        assert_eq!(response.status(), 200, "{op:?}");
+        let decision: RuntimeDecision = response.json().await.unwrap();
+        assert_eq!(decision.request, r);
+    }
+    let mut legacy = resource_request("legacy-before");
+    legacy.resources[0].resource_id = "activity.weekly_pulse".into();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            AUTHORIZE_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &legacy
+        )
+        .await
+        .status(),
+        200
+    );
+    let invalidation = request(
+        "invalidate-real",
+        RuntimeOperation::Invalidate,
+        Stage::Effect,
+        0,
+    );
+    let response = authorize(invalidation.clone(), LIFECYCLE_TEST_TOKEN).await;
+    assert_eq!(response.status(), 200);
+    let id: RuntimeDecision = response.json().await.unwrap();
+    let pool = fixture.db.pool();
+    let mut tx = pool.begin().await.unwrap();
+    let wire = serde_json::to_string(&native).unwrap();
+    let ok: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&d.decision_id)
+        .bind(&d.policy_epoch)
+        .bind(&d.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(ok);
+    let invalidation_wire = serde_json::to_string(&invalidation).unwrap();
+    let other = pool.clone();
+    let concurrent = tokio::spawn(async move {
+        let mut tx = other.begin().await.unwrap();
+        let ok: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+            .bind(&id.decision_id)
+            .bind(&id.policy_epoch)
+            .bind(&id.policy_digest)
+            .bind(&invalidation_wire)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(ok);
+        let ok: bool = sqlx::query_scalar("SELECT brain_authority.retire_runtime($1,$2)")
+            .bind(&id.decision_id)
+            .bind(&invalidation_wire)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(ok);
+        tx.commit().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !concurrent.is_finished(),
+        "invalidation must wait for the live read transaction"
+    );
+    tx.commit().await.unwrap();
+    concurrent.await.unwrap();
+    legacy.request_id = "legacy-after".into();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            AUTHORIZE_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &legacy
+        )
+        .await
+        .status(),
+        403
+    );
+    let stale = request("stale", RuntimeOperation::NativeSource, Stage::Prefilter, 0);
+    assert_eq!(authorize(stale, NATIVE_TEST_TOKEN).await.status(), 403);
+    let current = request(
+        "current",
+        RuntimeOperation::NativeSource,
+        Stage::Prefilter,
+        1,
+    );
+    assert_eq!(authorize(current, NATIVE_TEST_TOKEN).await.status(), 200);
+    let withdraw = request(
+        "withdraw-real",
+        RuntimeOperation::Withdraw,
+        Stage::Effect,
+        1,
+    );
+    let response = authorize(withdraw.clone(), LIFECYCLE_TEST_TOKEN).await;
+    assert_eq!(response.status(), 200);
+    let decision: RuntimeDecision = response.json().await.unwrap();
+    let wire = serde_json::to_string(&withdraw).unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let ok: bool = sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+        .bind(&decision.decision_id)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(ok);
+    let ok: bool = sqlx::query_scalar("SELECT brain_authority.retire_runtime($1,$2)")
+        .bind(&decision.decision_id)
+        .bind(&wire)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(ok);
+    tx.commit().await.unwrap();
+    let restore = request(
+        "restore-retired",
+        RuntimeOperation::Restore,
+        Stage::Effect,
+        2,
+    );
+    assert_eq!(authorize(restore, RESTORE_TEST_TOKEN).await.status(), 403);
+    let route = request(
+        "route-retired",
+        RuntimeOperation::PublicRoute,
+        Stage::Deliver,
+        2,
+    );
+    assert_eq!(authorize(route, ROUTE_TEST_TOKEN).await.status(), 403);
 }
 
 fn resource_request(id: &str) -> dl_access_gate::resource::ResourceRequest {
