@@ -361,6 +361,25 @@ impl FencePublisher {
         decision: &dl_access_gate::resource::RuntimeDecision,
         wire: &str,
     ) -> bool {
+        self.issue_runtime_inner(decision, wire, None).await
+    }
+
+    pub(super) async fn issue_human_runtime(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+        challenge: &str,
+    ) -> bool {
+        self.issue_runtime_inner(decision, wire, Some(challenge))
+            .await
+    }
+
+    async fn issue_runtime_inner(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+        challenge: Option<&str>,
+    ) -> bool {
         let Some((policy, digest)) = self.sync().await else {
             return false;
         };
@@ -381,16 +400,20 @@ impl FencePublisher {
         let Some(mut connection) = state.connection.take() else {
             return false;
         };
-        let result = sqlx::query_scalar::<_, bool>(
-            "SELECT brain_authority.issue_runtime_permit($1,$2,$3,$4,$5)",
-        )
+        let mut query = sqlx::query_scalar::<_, bool>(if challenge.is_some() {
+            "SELECT brain_authority.issue_human_runtime_permit($1,$2,$3,$4,$5,$6)"
+        } else {
+            "SELECT brain_authority.issue_runtime_permit($1,$2,$3,$4,$5)"
+        })
         .bind(&decision.decision_id)
         .bind(&decision.policy_epoch)
         .bind(&decision.policy_digest)
         .bind(wire)
-        .bind(expiry)
-        .fetch_one(&mut connection)
-        .await;
+        .bind(expiry);
+        if let Some(challenge) = challenge {
+            query = query.bind(challenge);
+        }
+        let result = query.fetch_one(&mut connection).await;
         match result {
             Ok(issued) => {
                 state.connection = Some(connection);

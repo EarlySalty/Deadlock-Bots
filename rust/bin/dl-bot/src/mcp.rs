@@ -225,6 +225,7 @@ impl McpState {
         use dl_access_gate::resource::RuntimeOperation::*;
         if ![
             NativeSource,
+            Dashboard,
             Operator,
             Review,
             Publisher,
@@ -233,7 +234,7 @@ impl McpState {
             Restore,
         ]
         .iter()
-        .any(|op| op.service() == Some(service))
+        .any(|op| op.service() == Some(service) || op.human_service() == Some(service))
         {
             bail!("unknown runtime service");
         }
@@ -316,6 +317,10 @@ pub fn router(state: Arc<McpState>) -> Router {
         .route(
             dl_access_gate::resource::RUNTIME_AUTHORIZE_PATH,
             post(gate::runtime_authorize_post),
+        )
+        .route(
+            dl_access_gate::resource::HUMAN_RUNTIME_AUTHORIZE_PATH,
+            post(gate::human_runtime_authorize_post),
         )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)

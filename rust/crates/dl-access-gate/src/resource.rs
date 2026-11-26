@@ -403,7 +403,34 @@ pub struct RuntimeRequest {
     pub manifest_sha256: String,
     /// Hash of the exact source selector, snapshot, route, review or outbound payload.
     pub payload_sha256: String,
+    /// Commitment to the verified guild/user/DM channel. Raw IDs stay out of the permit wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_actor_sha256: Option<String>,
 }
+
+/// Ephemeral proof: the Gate retrieves the actual Discord message and current member.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeHumanProof {
+    pub request: RuntimeRequest,
+    pub guild_id: String,
+    pub user_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+}
+
+impl RuntimeOperation {
+    pub fn human_service(self) -> Option<&'static str> {
+        match self {
+            Self::Dashboard => Some("company-brain-dashboard-human"),
+            Self::Operator => Some("company-brain-operator-human"),
+            Self::Review => Some("company-brain-review-human"),
+            _ => None,
+        }
+    }
+}
+
+pub const HUMAN_RUNTIME_AUTHORIZE_PATH: &str = "/gate/v2/human-runtime-authorize";
 
 impl RuntimeRequest {
     pub fn valid(&self) -> bool {
@@ -437,7 +464,19 @@ impl RuntimeRequest {
     /// Machine identity only. The resource registry and profiles must still
     /// explicitly authorize this exact operation, stage and binding.
     pub fn service_ingress(&self) -> bool {
-        self.valid() && self.binding.operation.service() == Some(self.binding.service.as_str())
+        self.valid()
+            && self.human_actor_sha256.is_none()
+            && self.binding.operation.service() == Some(self.binding.service.as_str())
+    }
+
+    /// A structurally valid human request is not yet proof of a human.
+    pub fn human_ingress(&self) -> bool {
+        self.valid()
+            && self.binding.operation.human_service() == Some(self.binding.service.as_str())
+            && self.binding.recipient == "human-actor"
+            && self.human_actor_sha256.as_ref().is_some_and(|actor| {
+                lower_hex(actor, 64) && self.session_id == format!("discord.{actor}")
+            })
     }
 
     pub fn native_service(&self) -> bool {
