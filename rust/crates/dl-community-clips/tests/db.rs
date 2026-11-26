@@ -613,6 +613,61 @@ async fn central_ingestion_project_publication_and_erasure() {
 
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
+async fn publication_terminal_transition_matrix(){
+    use dl_community_clips::publishing::Publisher;
+    use serde_json::{json,Value};
+    use chrono::Utc;
+    let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool();
+    setup(pool,"123").await;
+    let a=actor("123");let g=a.guild_id.clone();
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'] WHERE guild_id='123'").execute(pool).await.unwrap();
+    let grant=Store::new(pool.clone()).grant(&a,GrantCommand{mode:Mode::Auto,license_version:"fixture-v1".into(),history_from:None,accept:true},"matrix-grant").await.unwrap();
+    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES('123','twitch','matrix','123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").execute(pool).await.unwrap();
+    let clip=Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','matrix',$2,'{}','active','selected','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
+    let publisher=Publisher::new(pool.clone());
+    for (idx,mode,expected_pub,expected_project) in [(0,"private","private","published"),(1,"unlisted","private","published"),(2,"public","public","published"),(3,"failed","failed","editing"),(4,"cancelled","cancelled","editing"),(5,"rejected","failed","blocked")]{
+        let project=Uuid::new_v4();let id=Uuid::new_v4();let upload=Uuid::new_v4();let item=Uuid::new_v4();
+        let requested=if matches!(mode,"private"|"unlisted"|"public"){mode}else{"public"};
+        sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'fixture','publishing')").bind(project).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.project_items(guild_id,item_id,project_id,clip_id,position) VALUES('123',$1,$2,$3,1)").bind(item).bind(project).bind(clip).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1)").bind(upload).bind(project).execute(pool).await.unwrap();
+        let manifest=json!({"revision":1,"items":[{"clip_id":clip,"asset_ref":"fixture","checksum":"a".repeat(64)}]});
+        sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES('123',$1,$2,encode(sha256(convert_to($3::jsonb::text,'UTF8')),'hex'),'target','queued',$4)").bind(id).bind(project).bind(&manifest).bind(format!("matrix-{idx}")).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility) VALUES('123',$1,1,$2,$3,'{}',$4)").bind(id).bind(upload).bind(manifest).bind(requested).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) VALUES('123',$1,$2,$3,1,'{}',1)").bind(id).bind(clip).bind(grant).execute(pool).await.unwrap();
+        if mode=="cancelled"{
+            publisher.operator_action(&g,"42",&[],id,0,"cancel").await.unwrap();
+        }else{
+            let job=publisher.claim(&g).await.unwrap()[0].clone();
+            assert_eq!(job["publication_id"],json!(id));
+            let gen=job["lease_generation"].as_i64().unwrap();
+            let token:Uuid=serde_json::from_value(job["lease_token"].clone()).unwrap();
+            let video=format!("FixtureAB{idx:02}");
+            if mode!="failed"{assert!(publisher.gate(&g,id,gen,token).await.unwrap());}
+            let event=|job:&Value,visibility:&str,status:&str,video:Option<&str>|Event{version:1,event_id:Uuid::new_v4(),request_id:Uuid::new_v4().to_string(),guild_id:g.clone(),occurred_at:Utc::now(),payload:json!({"publication_id":id,"lease_generation":job["lease_generation"],"lease_token":job["lease_token"],"visibility":visibility,"processing_status":status,"video_id":video})};
+            let status=if matches!(mode,"failed"|"rejected"){"failed"}else{"succeeded"};
+            publisher.result(event(&job,"private",status,if mode=="failed"{None}else{Some(&video)})).await.unwrap();
+            if matches!(mode,"public"|"unlisted"){
+                let job=publisher.claim(&g).await.unwrap()[0].clone();
+                assert_eq!(job["phase"],"publish");
+                assert!(publisher.gate(&g,id,job["lease_generation"].as_i64().unwrap(),serde_json::from_value(job["lease_token"].clone()).unwrap()).await.unwrap());
+                publisher.result(event(&job,mode,"succeeded",Some(&video))).await.unwrap();
+            }
+        }
+        let (p,pr):(String,String)=sqlx::query_as("SELECT p.state,pr.state FROM community_clips.publications p JOIN community_clips.projects pr USING(guild_id,project_id) WHERE p.guild_id='123' AND p.publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!((p.as_str(),pr.as_str()),(expected_pub,expected_project),"mode={mode}");
+        if matches!(mode,"failed"|"cancelled"){
+            let gen:i64=sqlx::query_scalar("SELECT lease_generation FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+            assert!(publisher.operator_action(&g,"42",&[],id,gen,"edit").await.is_ok());
+        }
+    }
+    let public:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type='discord.announce'").fetch_one(pool).await.unwrap();
+    assert_eq!(public,1);
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
 async fn expired_effect_lease_blocks_project_and_deduplicates_incidents(){
     use dl_community_clips::publishing::Publisher;
     use sha2::{Digest,Sha256};
