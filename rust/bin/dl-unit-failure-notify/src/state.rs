@@ -46,7 +46,9 @@ pub struct Pending {
     pub attempt_started: bool,
 }
 
-fn legacy_attempt_started() -> bool { true }
+fn legacy_attempt_started() -> bool {
+    true
+}
 
 impl State {
     pub fn observe(&mut self, invocation: &str) {
@@ -319,14 +321,23 @@ mod tests {
     }
     #[test]
     fn agent18_f16_legacy_pending_is_not_a_fresh_attempt() {
-        let pending: Pending=serde_json::from_str(r#"{"key":"old-key","content":"old message","included":1}"#).unwrap();
+        let pending: Pending =
+            serde_json::from_str(r#"{"key":"old-key","content":"old message","included":1}"#)
+                .unwrap();
         assert!(pending.attempt_started);
-        assert_eq!(pending.channel_id,None);
-        let pending=Pending{key:"stable".into(),content:"fixed".into(),included:1,channel_id:Some(42),attempt_started:true};
-        let restored:Pending=serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert_eq!(pending.channel_id, None);
+        let pending = Pending {
+            key: "stable".into(),
+            content: "fixed".into(),
+            included: 1,
+            channel_id: Some(42),
+            attempt_started: true,
+        };
+        let restored: Pending =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
         assert!(restored.attempt_started);
-        assert_eq!(restored.channel_id,Some(42));
-        assert_eq!(restored.key,"stable");
+        assert_eq!(restored.channel_id, Some(42));
+        assert_eq!(restored.key, "stable");
     }
 
     #[test]

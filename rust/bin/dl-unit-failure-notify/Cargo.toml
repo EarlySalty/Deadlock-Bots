@@ -22,3 +22,8 @@ uplink-infisical-transport = { path = "../../vendor/uplink-infisical-transport" 
 
 [dev-dependencies]
 tempfile.workspace = true
+dl-broker.workspace = true
+dl-central-db = { workspace = true, features = ["testing"] }
+axum.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true

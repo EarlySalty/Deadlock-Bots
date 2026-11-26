@@ -306,15 +306,16 @@ async fn run(args: Args) -> Result<()> {
         }
         // A persisted attempt is never followed by another mutation. A lost
         // HTTP acknowledgement is resolved only by the exact durable receipt.
-        let credential=args.credential.as_deref().context("Bestehender Credential-Pfad fehlt.")?;
-        let pending=state.pending.as_ref().context("Meldung fehlt.")?;
+        let credential = args
+            .credential
+            .as_deref()
+            .context("Bestehender Credential-Pfad fehlt.")?;
+        let pending = state.pending.as_ref().context("Meldung fehlt.")?;
         if pending.channel_id != Some(config.channel_id) {
             bail!("Der ursprüngliche Meldeempfänger ist nicht eindeutig bestätigt; keine Wiederholung.");
         }
-        let token=secrets::broker_token(&config,credential).await?;
-        if secrets::reconcile(&config,pending,&token).await? {
-            state.confirm(now()?);
-            store.save(&state)?;
+        let token = secrets::broker_token(&config, credential).await?;
+        if deliver_pending(&config, &store, &mut state, &token, now()?).await? {
             println!("Bestehender Versandbeleg bestätigt; Meldezustand gespeichert.");
         } else {
             println!("Der frühere Versand ist nicht bestätigt; keine automatische Wiederholung.");
@@ -374,24 +375,54 @@ async fn run(args: Args) -> Result<()> {
     if !state.eligible(attempt_time) {
         return Ok(());
     }
-    let pending=state.pending.as_mut().context("Meldung fehlt.")?;
-    if pending.channel_id != Some(config.channel_id) || pending.attempt_started {
-        bail!("Der ursprüngliche Meldeempfänger oder Versandzustand ist unklar; keine Wiederholung.");
+    if deliver_pending(&config, &store, &mut state, &token, attempt_time).await? {
+        println!("Ausfallmeldung wurde bestätigt und der Meldezustand gespeichert.");
     }
-    pending.attempt_started=true;
-    state.reserve_attempt(attempt_time);
-    store.save(&state)?;
-    secrets::send(
-        &config,
-        state.pending.as_ref().context("Meldung fehlt.")?,
-        &token,
-    )
-    .await?;
-    state.confirm(now()?);
-    store.save(&state)?;
-    println!("Ausfallmeldung wurde bestätigt und der Meldezustand gespeichert.");
     Ok(())
 }
+
+/// Both runtime paths use the same persisted operation. A restart may only
+/// reconcile a reserved attempt, never issue a second mutation.
+async fn deliver_pending(
+    config: &Config,
+    store: &state::Store,
+    state: &mut state::State,
+    token: &str,
+    attempt_time: u64,
+) -> Result<bool> {
+    let pending = state.pending.as_mut().context("Meldung fehlt.")?;
+    if pending.channel_id != Some(config.channel_id) {
+        bail!("Der ursprüngliche Meldeempfänger ist unklar; keine Wiederholung.");
+    }
+    if pending.attempt_started {
+        if !secrets::reconcile(config, pending, token).await? {
+            return Ok(false);
+        }
+    } else {
+        if !state.eligible(attempt_time) {
+            return Ok(false);
+        }
+        state
+            .pending
+            .as_mut()
+            .context("Meldung fehlt.")?
+            .attempt_started = true;
+        state.reserve_attempt(attempt_time);
+        store.save(state)?;
+        secrets::send(
+            config,
+            state.pending.as_ref().context("Meldung fehlt.")?,
+            token,
+        )
+        .await?;
+    }
+    state.confirm(now()?);
+    store.save(state)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod a21_receipt_http;
 
 fn safe_cause(diagnostic: Result<&'static str>) -> &'static str {
     diagnostic.unwrap_or("Die Ursache konnte aus dem begrenzten Journal dieser Dienstinstanz nicht sicher ermittelt werden. Das lokale Journal muss geprüft werden.")

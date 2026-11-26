@@ -2020,7 +2020,11 @@ name = "dl-unit-failure-notify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "clap",
+ "dl-broker",
+ "dl-central-db",
  "fs2",
  "hex",
  "libc",
@@ -2028,6 +2032,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "tokio",
  "uplink-infisical-transport 0.1.0",

@@ -130,21 +130,43 @@ pub async fn broker_token(config: &Config, path: &Path) -> Result<Zeroizing<Stri
 }
 
 pub async fn send(config: &Config, pending: &crate::state::Pending, token: &str) -> Result<()> {
-    let reply=broker_request(config,pending,token,false).await?;
-    if reply.pointer("/result/message_id").and_then(serde_json::Value::as_u64).filter(|id| *id>0).is_none()
-        || reply.pointer("/result/channel_id").and_then(serde_json::Value::as_u64) != pending.channel_id {
+    let reply = broker_request(config, pending, token, false).await?;
+    if reply
+        .pointer("/result/message_id")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id > 0)
+        .is_none()
+        || reply
+            .pointer("/result/channel_id")
+            .and_then(serde_json::Value::as_u64)
+            != pending.channel_id
+    {
         bail!("Broker hat den Nachrichtenversand nicht bestätigt; der Meldezustand bleibt offen.");
     }
     Ok(())
 }
 
-pub async fn reconcile(config: &Config, pending: &crate::state::Pending, token: &str) -> Result<bool> {
-    let reply=broker_request(config,pending,token,true).await?;
-    Ok(reply.pointer("/result/receipt_status").and_then(serde_json::Value::as_str)==Some("confirmed"))
+pub async fn reconcile(
+    config: &Config,
+    pending: &crate::state::Pending,
+    token: &str,
+) -> Result<bool> {
+    let reply = broker_request(config, pending, token, true).await?;
+    Ok(reply
+        .pointer("/result/receipt_status")
+        .and_then(serde_json::Value::as_str)
+        == Some("confirmed"))
 }
 
-async fn broker_request(config: &Config, pending: &crate::state::Pending, token: &str, receipt: bool) -> Result<serde_json::Value> {
-    let channel=pending.channel_id.filter(|id| *id==config.channel_id)
+async fn broker_request(
+    config: &Config,
+    pending: &crate::state::Pending,
+    token: &str,
+    receipt: bool,
+) -> Result<serde_json::Value> {
+    let channel = pending
+        .channel_id
+        .filter(|id| *id == config.channel_id)
         .context("Ursprünglicher Meldeempfänger ist nicht bestätigt.")?;
     let mut token_header = reqwest::header::HeaderValue::from_str(token.trim())
         .map_err(|_| anyhow::anyhow!("Bestehender Broker-Zugang ist ungültig."))?;
@@ -159,7 +181,8 @@ async fn broker_request(config: &Config, pending: &crate::state::Pending, token:
     let response = client
         .post(format!(
             "{}/internal/master/v1/discord/send-message{}",
-            config.broker_origin, if receipt { "/receipt" } else { "" }
+            config.broker_origin,
+            if receipt { "/receipt" } else { "" }
         ))
         .header("X-Internal-Token", token_header)
         .header("X-Idempotency-Key", &pending.key)
@@ -178,7 +201,11 @@ async fn broker_request(config: &Config, pending: &crate::state::Pending, token:
         anyhow::anyhow!("Broker-Bestätigung ist ungültig; der Meldezustand bleibt offen.")
     })?;
     if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
-        || reply.get("idempotency_key").and_then(serde_json::Value::as_str) != Some(pending.key.as_str()) {
+        || reply
+            .get("idempotency_key")
+            .and_then(serde_json::Value::as_str)
+            != Some(pending.key.as_str())
+    {
         bail!("Broker hat die ursprüngliche Operation nicht bestätigt; der Meldezustand bleibt offen.");
     }
     Ok(reply)
@@ -234,13 +261,11 @@ mod tests {
                 }
             }
             let request = String::from_utf8(bytes).unwrap();
-            assert!(
-                request.starts_with(if receipt {
-                    "POST /internal/master/v1/discord/send-message/receipt HTTP/1.1\r\n"
-                } else {
-                    "POST /internal/master/v1/discord/send-message HTTP/1.1\r\n"
-                })
-            );
+            assert!(request.starts_with(if receipt {
+                "POST /internal/master/v1/discord/send-message/receipt HTTP/1.1\r\n"
+            } else {
+                "POST /internal/master/v1/discord/send-message HTTP/1.1\r\n"
+            }));
             let lower = request.to_lowercase();
             assert!(lower.contains("\r\nx-internal-token: synthetic-token\r\n"));
             assert!(lower.contains("\r\nx-idempotency-key: stable-test-key\r\n"));
@@ -266,13 +291,20 @@ mod tests {
             channel_id: Some(42),
             attempt_started: false,
         };
-        let result = if receipt { reconcile(&config,&pending,"synthetic-token").await }
-            else { send(&config,&pending,"synthetic-token").await.map(|_| true) };
+        let result = if receipt {
+            reconcile(&config, &pending, "synthetic-token").await
+        } else {
+            send(&config, &pending, "synthetic-token")
+                .await
+                .map(|_| true)
+        };
         worker.join().unwrap();
         result
     }
 
-    async fn mock(status: u16, body: &'static str) -> Result<bool> { mock_request(status,body,false).await }
+    async fn mock(status: u16, body: &'static str) -> Result<bool> {
+        mock_request(status, body, false).await
+    }
 
     #[tokio::test]
     async fn agent18_f16_reconcile_only_exact_confirmed_receipt() {
@@ -280,7 +312,7 @@ mod tests {
         assert!(!mock_request(200,r#"{"ok":true,"idempotency_key":"stable-test-key","result":{"receipt_status":"unknown"}}"#,true).await.unwrap());
         assert!(!mock_request(200,r#"{"ok":true,"idempotency_key":"stable-test-key","result":{"receipt_status":"not_confirmed"}}"#,true).await.unwrap());
         assert!(mock_request(200,r#"{"ok":true,"idempotency_key":"different-key","result":{"receipt_status":"confirmed"}}"#,true).await.is_err());
-        assert!(mock_request(503,r#"{"ok":false}"#,true).await.is_err());
+        assert!(mock_request(503, r#"{"ok":false}"#, true).await.is_err());
     }
 
     #[tokio::test]
