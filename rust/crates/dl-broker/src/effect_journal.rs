@@ -81,6 +81,43 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn agent18_runtime_durable_effect_denies_replay_conflict_and_unavailable_db() {
+        let db = dl_central_db::testing::test_pool().await.expect("authorized throwaway database");
+        let pool = db.pool().clone();
+        let journal = EffectJournal::new(pool.clone());
+        let h = digest(b"recipient A");
+        let other = digest(b"recipient B");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = crate::run_durable_effect(&journal, "req-a", "discord.send_message", "key-a", &h, || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({"ok":true}))
+        }).await;
+        assert_eq!(first.status().as_u16(), 200);
+        let restarted = EffectJournal::new(pool.clone());
+        for hash in [&h, &other] {
+            let response = crate::run_durable_effect(&restarted, "req-b", "discord.send_message", "key-a", hash, || async {
+                panic!("a replay or conflict must not reach the effect closure");
+            }).await;
+            assert_eq!(response.status().as_u16(), 409);
+        }
+        let failed = crate::run_durable_effect(&journal, "req-c", "discord.send_message", "key-b", &h, || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (502, json!({"ok":false}))
+        }).await;
+        assert_eq!(failed.status().as_u16(), 502);
+        let unknown = crate::run_durable_effect(&restarted, "req-d", "discord.send_message", "key-b", &h, || async {
+            panic!("an uncertain outcome must not be repeated");
+        }).await;
+        assert_eq!(unknown.status().as_u16(), 409);
+        pool.close().await;
+        let unavailable = crate::run_durable_effect(&restarted, "req-e", "discord.send_message", "key-c", &h, || async {
+            panic!("missing journal must not allow an effect");
+        }).await;
+        assert_eq!(unavailable.status().as_u16(), 503);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn agent18_durable_effect_restart_race_and_binding() {
         let db = dl_central_db::testing::test_pool().await.expect("authorized throwaway database");
         let pool = db.pool().clone();
