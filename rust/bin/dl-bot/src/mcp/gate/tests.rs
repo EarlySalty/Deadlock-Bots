@@ -22,6 +22,7 @@ const REVIEW_TEST_TOKEN: &str = "synthetic-review-test-token-0000000";
 const PUBLISHER_TEST_TOKEN: &str = "synthetic-publisher-test-token-0000";
 const ROUTE_TEST_TOKEN: &str = "synthetic-public-route-test-token-0";
 const LIFECYCLE_TEST_TOKEN: &str = "synthetic-lifecycle-test-token-0000";
+const PROVIDER_TEST_TOKEN: &str = "synthetic-provider-test-token-000000";
 const RESTORE_TEST_TOKEN: &str = "synthetic-restore-test-token-00000";
 
 fn named(name: &str) -> u64 {
@@ -190,6 +191,19 @@ async fn fixture_inner(
         let lose = mock_lose.clone();
         async move {
             let path = request.uri().path().to_owned();
+            if path.starts_with("/provider/") && request.method() == axum::http::Method::POST {
+                use sha2::{Digest, Sha256};
+                assert_eq!(request.headers().get("content-type").unwrap(), "application/json");
+                assert!(request.headers().get("authorization").is_none());
+                assert!(request.uri().query().is_none());
+                let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
+                let data: Value = serde_json::from_slice(&bytes).unwrap();
+                sent.lock().unwrap().push(json!({"route":path,"body":data}));
+                if lose.load(std::sync::atomic::Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                return axum::Json(json!({"payload_sha256":hex::encode(Sha256::digest(&bytes)), "receipt_id":"a".repeat(32)})).into_response();
+            }
             if path == "/channels/202/messages" && request.method() == axum::http::Method::POST {
                 let bytes = axum::body::to_bytes(request.into_body(), 4096)
                     .await
@@ -215,7 +229,14 @@ async fn fixture_inner(
     let dir = tempfile::tempdir().expect("test dir");
     let file = dir.path().join("access-gate.toml");
     if let Some(policy) = policy {
-        std::fs::write(&file, policy).expect("test policy");
+        std::fs::write(
+            &file,
+            policy.replace(
+                "http://127.0.0.1:1/provider/",
+                &format!("http://{mock_addr}/provider/"),
+            ),
+        )
+        .expect("test policy");
     }
     let db = dl_central_db::testing::test_pool()
         .await
@@ -261,6 +282,10 @@ async fn fixture_inner(
         .execute(&pool)
         .await
         .expect("human runtime fence");
+    sqlx::raw_sql(include_str!("provider_egress.sql"))
+        .execute(&pool)
+        .await
+        .expect("provider egress fence");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -278,6 +303,11 @@ async fn fixture_inner(
             Some(NATIVE_TEST_TOKEN.into()),
         )
         .expect("native fixture gate")
+        .with_runtime_gate(
+            dl_access_gate::resource::PROVIDER_SERVICE,
+            Some(PROVIDER_TEST_TOKEN.into()),
+        )
+        .unwrap()
         .with_runtime_gate("company-brain-operator", Some(OPERATOR_TEST_TOKEN.into()))
         .unwrap()
         .with_runtime_gate("company-brain-review", Some(REVIEW_TEST_TOKEN.into()))
@@ -706,6 +736,336 @@ fn native_request(id: &str) -> dl_access_gate::resource::RuntimeRequest {
         payload_sha256: "c".repeat(64),
         human_actor_sha256: None,
     }
+}
+
+fn provider_policy() -> String {
+    let primary = r#"{operation="provider_egress",stage="provider_egress",service="company-brain-provider-egress",purpose="aggregate-review",recipient="local-primary",provider="fixture-primary",destination="provider-test",model="fixture-model"}"#;
+    let fallback = r#"{operation="provider_egress",stage="provider_egress",service="company-brain-provider-egress",purpose="aggregate-review",recipient="local-fallback",provider="fixture-fallback",destination="provider-test",model="fixture-alternate"}"#;
+    let mut policy = resource_policy()
+        .replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]", "allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"service\",id=\"company-brain-provider-egress\"}]")
+        .replace("operations = [\"import\"]", &format!("operations = [\"import\"]\nruntime_bindings = [{primary},{fallback}]"))
+        .replace("purposes = [\"company-brain-ingest\"]", "purposes = [\"company-brain-ingest\",\"aggregate-review\"]")
+        .replace("destinations = [\"isolated-storage\"]", "destinations = [\"isolated-storage\",\"provider-test\"]")
+        .replace("providers = [\"local-only\"]", "providers = [\"local-only\",\"fixture-primary\",\"fixture-fallback\"]")
+        .replace("[strict_import.profiles.\"fixture.base\"]", &format!("provider_routes = [{{binding={primary},endpoint=\"http://127.0.0.1:1/provider/primary\"}},{{binding={fallback},endpoint=\"http://127.0.0.1:1/provider/fallback\"}}]\n\n[strict_import.profiles.\"fixture.base\"]"));
+    policy.push_str("\nprovider_aggregate = {classification=\"internal_aggregate\",cohort=40,metric=\"quality_count\",value=17}\n");
+    for (id, class, cohort, value) in [
+        ("fixture.b", "public", 40, 17),
+        ("fixture.small", "public", 20, 17),
+        ("fixture.secret", "confidential", 40, 17),
+        ("fixture.private", "restricted", 40, 17),
+    ] {
+        policy.push_str(&format!("\n[strict_import.resources.\"{id}\"]\nprofile_id=\"fixture.private\"\nrevision_sha256=\"{}\"\nprovider_aggregate={{classification=\"{class}\",cohort={cohort},metric=\"quality_count\",value={value}}}\n", "a".repeat(64)));
+    }
+    policy
+}
+
+fn provider_request(id: &str, resource_id: &str) -> dl_access_gate::resource::ProviderDispatch {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    let mut request = native_request(id);
+    request.resources[0].resource.resource_id = resource_id.into();
+    request.binding = RuntimeBinding {
+        operation: RuntimeOperation::ProviderEgress,
+        stage: Stage::ProviderEgress,
+        service: PROVIDER_SERVICE.into(),
+        purpose: "aggregate-review".into(),
+        recipient: "local-primary".into(),
+        provider: "fixture-primary".into(),
+        destination: "provider-test".into(),
+        model: Some("fixture-model".into()),
+    };
+    let metrics = vec![ProviderMetric {
+        metric: ProviderMetricKind::QualityCount,
+        value: 17,
+    }];
+    request.payload_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&metrics).unwrap()));
+    ProviderDispatch { request, metrics }
+}
+
+async fn provider_post(
+    fixture: &Fixture,
+    d: &dl_access_gate::resource::ProviderDispatch,
+) -> reqwest::Response {
+    resource_post(
+        fixture,
+        dl_access_gate::resource::PROVIDER_DISPATCH_PATH,
+        PROVIDER_TEST_TOKEN,
+        d,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn provider_egress_exact_dto_and_durable_effect() {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+    let fixture = fixture(Some(&provider_policy()), true, CACHE_MS).await;
+    let req = provider_request("provider-first", "fixture.a");
+    assert_eq!(
+        resource_post(&fixture, PROVIDER_DISPATCH_PATH, NATIVE_TEST_TOKEN, &req)
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        resource_post(
+            &fixture,
+            RUNTIME_AUTHORIZE_PATH,
+            PROVIDER_TEST_TOKEN,
+            &req.request
+        )
+        .await
+        .status(),
+        403
+    );
+    for key in [
+        "purpose",
+        "recipient",
+        "provider",
+        "model",
+        "destination",
+        "revision",
+        "manifest",
+        "profile",
+        "generation",
+        "payload",
+    ] {
+        let mut bad = req.clone();
+        match key {
+            "purpose" => bad.request.binding.purpose = "other".into(),
+            "recipient" => bad.request.binding.recipient = "other".into(),
+            "provider" => bad.request.binding.provider = "other".into(),
+            "model" => bad.request.binding.model = Some("other".into()),
+            "destination" => bad.request.binding.destination = "other".into(),
+            "revision" => bad.request.resources[0].resource.revision_sha256 = "e".repeat(64),
+            "manifest" => bad.request.manifest_sha256 = "e".repeat(64),
+            "profile" => bad.request.resources[0].resource.profile_id = "fixture.base".into(),
+            "generation" => bad.request.resources[0].generation = 1,
+            "payload" => bad.request.payload_sha256 = "e".repeat(64),
+            _ => unreachable!(),
+        }
+        let status = provider_post(&fixture, &bad).await.status();
+        // A generation mismatch is a rejected durable claim (unknown, never accepted).
+        if key == "generation" {
+            assert_eq!(status, 200);
+        } else {
+            assert_eq!(status, 403, "{key}");
+        }
+    }
+    let mut changed = req.clone();
+    changed.metrics[0].value = 18;
+    changed.request.payload_sha256 = hex::encode(Sha256::digest(changed.payload().unwrap()));
+    assert_eq!(provider_post(&fixture, &changed).await.status(), 403);
+    for resource in ["fixture.small", "fixture.secret", "fixture.private"] {
+        assert_eq!(
+            provider_post(&fixture, &provider_request("provider-denied", resource))
+                .await
+                .status(),
+            403
+        );
+    }
+    let mut injected = serde_json::to_value(&req).unwrap();
+    injected["metrics"][0]["raw_comment"] = json!("DENIED_METADATA_CANARY");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            PROVIDER_DISPATCH_PATH,
+            PROVIDER_TEST_TOKEN,
+            &injected
+        )
+        .await
+        .status(),
+        403
+    );
+    assert!(fixture.sent.lock().unwrap().is_empty());
+    let result = provider_post(&fixture, &req).await;
+    assert_eq!(result.status(), 200);
+    let receipt: ProviderReceipt = result.json().await.unwrap();
+    assert_eq!(receipt.state, ProviderEffectState::Accepted);
+    let query = ProviderReceiptQuery {
+        request_id: req.request.request_id.clone(),
+        request_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&req.request).unwrap())),
+    };
+    assert!(receipt.matches(&query));
+    assert_eq!(
+        *fixture.sent.lock().unwrap(),
+        vec![json!({"route":"/provider/primary","body":[{"metric":"quality_count","value":17}]})]
+    );
+    let replay: ProviderReceipt = provider_post(&fixture, &req).await.json().await.unwrap();
+    assert_eq!(replay, receipt);
+    let mut duplicate = req.clone();
+    duplicate.request.request_id = "provider-duplicate".into();
+    duplicate.request.session_id = "different-session".into();
+    let replay: ProviderReceipt = provider_post(&fixture, &duplicate)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay.state, ProviderEffectState::Unknown);
+    let mut fallback = duplicate;
+    fallback.request.binding.provider = "fixture-fallback".into();
+    fallback.request.binding.recipient = "local-fallback".into();
+    fallback.request.binding.model = Some("fixture-alternate".into());
+    let replay: ProviderReceipt = provider_post(&fixture, &fallback)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay.state, ProviderEffectState::Unknown);
+    let recovered: ProviderReceipt =
+        resource_post(&fixture, PROVIDER_RECEIPT_PATH, PROVIDER_TEST_TOKEN, &query)
+            .await
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(recovered, receipt);
+    fixture.lose_send_ack.store(true, Ordering::SeqCst);
+    let unknown = provider_request("provider-unknown", "fixture.b");
+    let result: ProviderReceipt = provider_post(&fixture, &unknown)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result.state, ProviderEffectState::Unknown);
+    let replay: ProviderReceipt = provider_post(&fixture, &unknown)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay.state, ProviderEffectState::Unknown);
+    let mut alternative = unknown.clone();
+    alternative.request.request_id = "provider-fallback".into();
+    alternative.request.binding = fallback.request.binding;
+    let replay: ProviderReceipt = provider_post(&fixture, &alternative)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay.state, ProviderEffectState::Unknown);
+    assert_eq!(fixture.sent.lock().unwrap().len(), 2);
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM brain_authority.provider_attempt ORDER BY request_id",
+    )
+    .fetch_all(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(states, vec!["accepted", "unknown"]);
+}
+
+#[tokio::test]
+async fn provider_egress_real_tcp_loss_is_not_replayed() {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/provider/primary", listener.local_addr().unwrap());
+    let policy = provider_policy().replace("http://127.0.0.1:1/provider/primary", &endpoint);
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let request = provider_request("provider-tcp-loss", "fixture.a");
+    let expected = request.payload().unwrap();
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        loop {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+            assert!(received.len() < 8192);
+            if let Some(header_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                if received.len() >= header_end + 4 + expected.len() {
+                    assert_eq!(&received[header_end + 4..], expected.as_slice());
+                    let headers = std::str::from_utf8(&received[..header_end])
+                        .unwrap()
+                        .to_lowercase();
+                    assert!(!headers.contains("authorization:"));
+                    assert!(!headers.contains("fixture.a"));
+                    break;
+                }
+            }
+        }
+        // A real TCP peer closes after receiving the complete payload, without
+        // acknowledging it. No synthetic HTTP failure code or fake timeout.
+        drop(stream);
+        listener
+    });
+    let response: ProviderReceipt = provider_post(&fixture, &request)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response.state, ProviderEffectState::Unknown);
+    let listener = tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .unwrap()
+        .unwrap();
+    let query = ProviderReceiptQuery {
+        request_id: request.request.request_id.clone(),
+        request_sha256: hex::encode(Sha256::digest(
+            serde_json::to_vec(&request.request).unwrap(),
+        )),
+    };
+    let recovery: ProviderReceipt =
+        resource_post(&fixture, PROVIDER_RECEIPT_PATH, PROVIDER_TEST_TOKEN, &query)
+            .await
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(response, recovery);
+    let replay: ProviderReceipt = provider_post(&fixture, &request)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay, recovery);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM brain_authority.provider_attempt WHERE request_id='provider-tcp-loss'",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "unknown");
+}
+
+#[tokio::test]
+async fn provider_egress_rechecks_generation_after_durable_claim() {
+    use dl_access_gate::resource::*;
+    let fixture = fixture(Some(&provider_policy()), true, CACHE_MS).await;
+    // Deterministic isolated injection between claim and final dispatch:
+    // retire the resource inside the claim commit, so the old wire cannot pass
+    // the final authority check. No actual provider send is allowed.
+    sqlx::raw_sql(r#"
+        CREATE FUNCTION brain_authority.test_retire_before_dispatch() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO brain_authority.resource_lifecycle(resource_id,generation,terminal,decision_id)
+            VALUES('fixture.a',1,true,NEW.decision_id);
+            RETURN NEW;
+        END; $$;
+        CREATE TRIGGER test_retire_before_dispatch AFTER INSERT ON brain_authority.provider_attempt
+        FOR EACH ROW EXECUTE FUNCTION brain_authority.test_retire_before_dispatch();
+    "#).execute(fixture.db.pool()).await.unwrap();
+    let req = provider_request("provider-retired", "fixture.a");
+    let response: ProviderReceipt = provider_post(&fixture, &req).await.json().await.unwrap();
+    assert_eq!(response.state, ProviderEffectState::Unknown);
+    assert!(fixture.sent.lock().unwrap().is_empty());
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM brain_authority.provider_attempt WHERE request_id='provider-retired'",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "attempted");
+    let replay: ProviderReceipt = provider_post(&fixture, &req).await.json().await.unwrap();
+    assert_eq!(replay.state, ProviderEffectState::Unknown);
+    assert!(fixture.sent.lock().unwrap().is_empty());
 }
 
 fn human_runtime_policy() -> String {

@@ -529,6 +529,95 @@ impl RuntimeDecision {
     }
 }
 
+pub const PROVIDER_SERVICE: &str = "company-brain-provider-egress";
+pub const PROVIDER_DISPATCH_PATH: &str = "/gate/v2/provider-dispatch";
+pub const PROVIDER_RECEIPT_PATH: &str = "/gate/v2/provider-receipt";
+pub const MIN_PROVIDER_CELL: u64 = 10;
+pub const MAX_PROVIDER_METRICS: usize = 64;
+
+/// Closed, numeric-only external DTO. No free text, names, IDs, revisions,
+/// cohort sizes, provenance, timestamps, or arbitrary metadata on the wire.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderMetricKind {
+    QualityCount,
+    ReviewCount,
+    CoverageCount,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderMetric {
+    pub metric: ProviderMetricKind,
+    pub value: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDispatch {
+    pub request: RuntimeRequest,
+    /// One exact registry-approved metric per resource, in resource order.
+    pub metrics: Vec<ProviderMetric>,
+}
+
+impl ProviderDispatch {
+    pub fn valid(&self) -> bool {
+        let r = &self.request;
+        r.valid()
+            && r.binding.operation == RuntimeOperation::ProviderEgress
+            && r.binding.service == PROVIDER_SERVICE
+            && r.human_actor_sha256.is_none()
+            && self.metrics.len() == r.resources.len()
+            && self.metrics.len() <= MAX_PROVIDER_METRICS
+            && self
+                .metrics
+                .iter()
+                .all(|m| m.value >= MIN_PROVIDER_CELL && m.value <= 1_000_000_000)
+    }
+
+    /// The only bytes that can reach the receiver.
+    pub fn payload(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&self.metrics)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderReceiptQuery {
+    pub request_id: String,
+    pub request_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderEffectState {
+    Accepted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderReceipt {
+    pub request_id: String,
+    pub request_sha256: String,
+    pub state: ProviderEffectState,
+    pub response_sha256: Option<String>,
+}
+
+impl ProviderReceipt {
+    pub fn matches(&self, query: &ProviderReceiptQuery) -> bool {
+        self.request_id == query.request_id
+            && self.request_sha256 == query.request_sha256
+            && match self.state {
+                ProviderEffectState::Accepted => self
+                    .response_sha256
+                    .as_ref()
+                    .is_some_and(|s| lower_hex(s, 64)),
+                ProviderEffectState::Unknown => self.response_sha256.is_none(),
+            }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

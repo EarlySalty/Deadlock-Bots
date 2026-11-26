@@ -34,7 +34,9 @@ pub use delegation::{
 mod fence;
 mod policy;
 mod profiles;
+mod provider;
 mod record;
+pub use provider::{provider_dispatch_post, provider_receipt_post};
 mod runtime;
 pub use runtime::{human_runtime_authorize_post, runtime_authorize_post};
 mod resource;
