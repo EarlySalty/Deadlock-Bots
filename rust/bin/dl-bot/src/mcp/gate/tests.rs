@@ -761,25 +761,40 @@ async fn a21_typed_authority_import_staging_contract() {
 /// Real max-size request and full Git -> Gate -> projection transaction.
 #[tokio::test]
 async fn a21_full_4096_manifest_fenced_projection() {
-    a21_full_manifest(4096, None).await;
+    a21_full_manifest(4096, None, false).await;
 }
 
 #[tokio::test]
 async fn a21_full_647_manifest_fenced_projection() {
-    a21_full_manifest(647, None).await;
+    a21_full_manifest(647, None, false).await;
 }
 
 mod a21_projection_fault;
 #[tokio::test]
 async fn a21_commit_fault_before_server_commit() {
-    a21_full_manifest(2, Some(a21_projection_fault::Fault::BeforeCommit)).await;
+    a21_full_manifest(2, Some(a21_projection_fault::Fault::BeforeCommit), false).await;
 }
 #[tokio::test]
 async fn a21_commit_fault_after_server_commit() {
-    a21_full_manifest(2, Some(a21_projection_fault::Fault::AfterServerCommit)).await;
+    a21_full_manifest(
+        2,
+        Some(a21_projection_fault::Fault::AfterServerCommit),
+        false,
+    )
+    .await;
 }
 
-async fn a21_full_manifest(size: usize, fault: Option<a21_projection_fault::Fault>) {
+mod a21_physical_restore;
+#[tokio::test]
+async fn a21_physical_backup_restore_epoch_and_receipt() {
+    a21_full_manifest(2, None, true).await;
+}
+
+async fn a21_full_manifest(
+    size: usize,
+    fault: Option<a21_projection_fault::Fault>,
+    physical_restore: bool,
+) {
     use a21_brain_contracts::{
         resource_authority::Stage,
         source::SourcePolicy,
@@ -1035,6 +1050,12 @@ async fn a21_full_manifest(size: usize, fault: Option<a21_projection_fault::Faul
                 .await
                 .unwrap();
         assert_eq!(count, expected, "{table}");
+    }
+    if physical_restore {
+        a21_physical_restore::exercise(pool, &f.dir.path().join("access-gate.toml"))
+            .await
+            .unwrap();
+        return;
     }
     // Actual native server refuses incomplete coverage at PreActivate, even
     // if a subset is allowed at the previous stages.
