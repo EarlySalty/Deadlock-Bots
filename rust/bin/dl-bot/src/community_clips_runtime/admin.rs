@@ -203,6 +203,10 @@ pub async fn start(runtime:Runtime)->Result<(),()>{
 #[path="host_tests.rs"]
 mod host_tests;
 
+#[cfg(test)]
+#[path="review017.rs"]
+mod review017;
+
 fn build(h:Host,media:Option<(Arc<e::export::Signer>,u64)>)->Result<Router,()>{
     let runtime=h.runtime.clone();
     let mut common=Router::new().route("/community-clips/session",get(csrf)).route("/community-clips/logout",post(logout));

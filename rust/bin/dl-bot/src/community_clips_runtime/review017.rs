@@ -1,0 +1,310 @@
+//! One connected REVIEW-017 run. No seeded grants, clips, jobs, results or effects.
+//! External endpoints are synthetic. A/C/D/E run in this host process, B/F in
+//! their own test binaries using a separate full-migration DB and runtime roles.
+use super::*;
+use super::super::{Members,LocalCentral,a_media_consumer::Lifecycle,c_media_wiring,fanout,submission_tests};
+use axum::{body::to_bytes,extract::Request as AxRequest};
+use serde_json::{json,Value};
+use std::{path::{Path as FsPath,PathBuf},sync::Mutex,time::Duration};
+
+const PREFIX:&str="/api/community-clips/v1/guilds/123";
+const ORIGIN:&str="https://admin.deutsche-deadlock-community.de";
+const HOST:&str="admin.deutsche-deadlock-community.de";
+const REMOTE_ID:&str="Review017AB";
+#[derive(Default)]
+struct Effects{
+    token:usize,helix:usize,download:usize,callback:usize,reply:usize,
+    start:usize,resume:usize,chunk:usize,inspect:usize,visibility_write:usize,channel:usize,
+    announcement:usize,dm_open:usize,dm:usize,poll:usize,
+    remote_public:bool,uploaded:bool,bytes:Vec<u8>,unexpected:Vec<String>,
+}
+fn message(id:u64,channel:&str,body:&Value)->Value{
+    let mut v=serde_json::to_value(serenity::all::Message::default()).unwrap();
+    v["id"]=json!(id.to_string());v["channel_id"]=json!(channel);
+    v["content"]=body["content"].clone();
+    if !v["content"].is_string(){v["content"]=json!("")}
+    v
+}
+fn stage(n:u32,evidence:impl std::fmt::Display){println!("CCS017 STAGE {n:02} {evidence}");}
+async fn serve(app:Router)->(String,tokio::task::JoinHandle<()>){
+    let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=l.local_addr().unwrap();
+    let task=tokio::spawn(async move{axum::serve(l,app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()});
+    (format!("http://{addr}"),task)
+}
+async fn child(binary:&str,filter:&str,values:&[(&str,&str)]){
+    let p=std::env::var(binary).unwrap();
+    assert!(p.starts_with("/var/tmp/ccs-"));
+    let status=tokio::process::Command::new(p).args([filter,"--ignored","--nocapture","--test-threads=1"])
+        .envs(values.iter().copied()).kill_on_drop(true).status().await.unwrap();
+    assert!(status.success(),"child {filter}: {status}");
+}
+async fn wait_count(pool:&sqlx::PgPool,query:&str,n:i64){
+    let until=tokio::time::Instant::now()+Duration::from_secs(90);
+    loop{
+        if sqlx::query_scalar::<_,i64>(query).fetch_one(pool).await.unwrap()==n{return}
+        assert!(tokio::time::Instant::now()<until,"timeout {query}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+fn mkvideo(path:&FsPath,color:&str){
+    assert!(std::process::Command::new("ffmpeg").args(["-nostdin","-loglevel","error","-f","lavfi","-i",&format!("color=size=1280x720:rate=10:color={color}"),"-t","0.5","-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-y"]).arg(path).status().unwrap().success());
+}
+struct Scanner;
+impl e::scan::Scanner for Scanner{
+    fn scan(&self,_:&FsPath,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
+    fn available(&self)->bool{true}
+}
+struct Client{http:reqwest::Client,base:String,cookie:String,csrf:String}
+impl Client{
+    fn req(&self,method:&str,path:&str)->reqwest::RequestBuilder{
+        self.http.request(method.parse().unwrap(),format!("{}{path}",self.base))
+            .header("Host",HOST).header("Origin",ORIGIN).header("Cookie",&self.cookie)
+            .header("X-CSRF-Token",&self.csrf).header("Idempotency-Key",Uuid::new_v4().to_string())
+    }
+    async fn data(&self,method:&str,path:&str,body:Value)->Value{
+        let r=self.req(method,path).json(&body).send().await.unwrap();let status=r.status();
+        let b=r.text().await.unwrap();assert!(status.is_success(),"{method} {path}: {status} {b}");
+        serde_json::from_str::<Value>(&b).unwrap()["data"].clone()
+    }
+    async fn bytes(&self,path:&str)->Vec<u8>{
+        let r=self.req("GET",path).send().await.unwrap();let status=r.status();
+        let b=r.bytes().await.unwrap();assert!(status.is_success(),"GET {path}: {status}");b.to_vec()
+    }
+}
+#[tokio::test(flavor="multi_thread",worker_threads=6)]
+#[ignore="requires isolated REVIEW-017 orchestrator and two fully migrated private DBs"]
+async fn review017_connected_workflow(){
+    let dsn=std::env::var("CCS017_A_DSN").unwrap();
+    assert!(dsn.starts_with("postgresql://deadlock@localhost/")&&dsn.contains("ccs-review017-"));
+    let pool=sqlx::postgres::PgPoolOptions::new().max_connections(20).connect(&dsn).await.unwrap();
+    let role:(String,bool)=sqlx::query_as("SELECT current_user::text,(SELECT rolsuper FROM pg_roles WHERE rolname=current_user)").fetch_one(&pool).await.unwrap();
+    assert_eq!(role,("deadlock".into(),false));
+    let dir=PathBuf::from(std::env::var("CCS017_DIR").unwrap());
+    assert!(dir.starts_with("/tmp/ccs-review017-"));
+    let gateway=std::env::var("CCS017_GATEWAY").unwrap();
+    assert!(gateway.starts_with("ws://127.0.0.1:"));
+    let v1=dir.join("source1.mp4");let v2=dir.join("source2.mp4");
+    mkvideo(&v1,"blue");mkvideo(&v2,"red");
+    let originals=Arc::new([std::fs::read(&v1).unwrap(),std::fs::read(&v2).unwrap()]);
+    let effects=Arc::new(Mutex::new(Effects::default()));
+    let sim_effects=effects.clone();let sim_originals=originals.clone();let sim_dir=dir.clone();let sim_gateway=gateway.clone();
+    let sim=Router::new().fallback(move |req:AxRequest|{
+        let e=sim_effects.clone();let originals=sim_originals.clone();let dir=sim_dir.clone();let gateway=sim_gateway.clone();
+        async move{
+            let path=req.uri().path().to_owned();let query=req.uri().query().unwrap_or("").to_owned();
+            let method=req.method().as_str().to_owned();let headers=req.headers().clone();
+            let body=to_bytes(req.into_body(),16*1024*1024).await.unwrap();
+            let value=serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            let mut e=e.lock().unwrap();
+            match (method.as_str(),path.as_str()){
+                ("GET",p) if p.ends_with("/gateway")=>Json(json!({"url":gateway})).into_response(),
+                ("GET",p) if p.ends_with("/gateway/bot")=>Json(json!({"url":gateway,"shards":1,"session_start_limit":{"total":1000,"remaining":1000,"reset_after":60000,"max_concurrency":1}})).into_response(),
+                ("POST","/twitch/token")=>{e.token+=1;Json(json!({"access_token":"fixture-twitch-token","expires_in":3600,"token_type":"bearer"})).into_response()},
+                ("GET","/helix/clips")=>{
+                    assert_eq!(headers["authorization"],"Bearer fixture-twitch-token");assert!(query.contains("broadcaster_id=321"));
+                    e.helix+=1;
+                    Json(json!({"data":[{"id":"review017helix","url":"https://clips.twitch.tv/review017helix","broadcaster_id":"321","broadcaster_name":"ccsfixture","game_id":"2132205352","created_at":(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"title":"Review017 captured metadata","duration":30.0,"view_count":1}],"pagination":{}})).into_response()
+                }
+                ("POST","/internal/v1/discord/initiate")=>Json(json!({"authorize_url":"https://discord.com/oauth2/authorize?state=fixture","state_id":"fixture"})).into_response(),
+                ("POST","/internal/v1/discord/consume-result")=>Json(json!({"discord_id":"42","discord_name":"FixtureOwner"})).into_response(),
+                ("GET",p) if p.ends_with("/guilds/123/members/42")||p.ends_with("/guilds/123/members/321")=>{
+                    let mut m=submission_tests::member(p.rsplit('/').next().unwrap());m["guild_id"]=json!("123");Json(m).into_response()
+                }
+                ("GET",p) if p.starts_with("/attachments/")||p.starts_with("/ephemeral-attachments/")=>{
+                    e.download+=1;let idx=usize::from(p.starts_with("/attachments/"));([("content-type","video/mp4")],originals[idx].clone()).into_response()
+                }
+                ("POST",p) if p.contains("/interactions/")&&p.ends_with("/callback")=>{e.callback+=1;StatusCode::NO_CONTENT.into_response()},
+                (_,p) if p.contains("/webhooks/")=>{
+                    if value["content"].as_str().is_some_and(|s|s.contains("zur Prüfung eingereicht")){e.reply+=1;}
+                    Json(message(987,"456",&value)).into_response()
+                }
+                ("GET",p) if p.ends_with("/channels/789")=>Json(json!({"id":"789","guild_id":"123","type":0,"name":"fixture-announcements","position":0,"permission_overwrites":[],"nsfw":false})).into_response(),
+                ("POST",p) if p.ends_with("/users/@me/channels")=>{
+                    assert!(e.remote_public);assert_eq!(value["recipient_id"],"321");e.dm_open+=1;
+                    Json(json!({"id":"888","type":1,"recipients":[{"id":"321","username":"Fixture","discriminator":"0","avatar":null}]})).into_response()
+                }
+                ("POST",p) if p.ends_with("/channels/789/messages")||p.ends_with("/channels/888/messages")=>{
+                    assert!(e.remote_public);assert_eq!(value["allowed_mentions"]["parse"],json!([]));
+                    assert!(value["content"].as_str().unwrap().contains(REMOTE_ID));
+                    assert!(value["content"].as_str().unwrap().contains("Studio-Referenz"));
+                    if p.ends_with("/888/messages"){
+                        assert!(value["components"].to_string().contains("dm_optout:global"));e.dm+=1;
+                        Json(message(901,"888",&value)).into_response()
+                    }else if value.get("poll").is_some(){
+                        assert_eq!(value["poll"]["answers"].as_array().unwrap().len(),2);e.poll+=1;
+                        Json(message(902,"789",&value)).into_response()
+                    }else{e.announcement+=1;Json(message(900,"789",&value)).into_response()}
+                }
+                ("GET","/youtube/v3/channels")=>{
+                    assert_eq!(headers["authorization"],"Bearer synthetic-youtube-token");e.channel+=1;
+                    Json(json!({"items":[{"id":"UC-test","contentDetails":{"relatedPlaylists":{"uploads":"playlist"}}}]})).into_response()
+                }
+                ("POST","/upload/youtube/v3/videos")=>{
+                    assert_eq!(value["status"]["privacyStatus"],"private");assert!(!e.remote_public);e.start+=1;
+                    let base=std::fs::read_to_string(dir.join("sim-base")).unwrap();
+                    (StatusCode::OK,[("location",format!("{base}/upload/youtube/v3/videos?upload_id=review017"))]).into_response()
+                }
+                ("PUT","/upload/youtube/v3/videos")=>{
+                    assert!(query.contains("upload_id=review017"));
+                    let range=headers["content-range"].to_str().unwrap();
+                    if range.starts_with("bytes */"){e.resume+=1;assert!(!e.uploaded);StatusCode::PERMANENT_REDIRECT.into_response()}
+                    else{
+                        assert!(!e.uploaded);let expected=std::fs::read(dir.join("final.mp4")).unwrap();
+                        assert_eq!(body.as_ref(),expected.as_slice());assert_eq!(range,format!("bytes 0-{}/{}",expected.len()-1,expected.len()));
+                        e.bytes=body.to_vec();e.uploaded=true;e.chunk+=1;
+                        Json(json!({"id":REMOTE_ID,"status":{"privacyStatus":"private"}})).into_response()
+                    }
+                }
+                ("GET","/youtube/v3/videos")=>{
+                    assert!(e.uploaded);assert!(query.contains(REMOTE_ID));e.inspect+=1;
+                    Json(json!({"items":[{"id":REMOTE_ID,"snippet":{"channelId":"UC-test"},"status":{"privacyStatus":if e.remote_public{"public"}else{"private"},"uploadStatus":"processed"},"processingDetails":{"processingStatus":"succeeded"}}]})).into_response()
+                }
+                ("PUT","/youtube/v3/videos")=>{
+                    assert!(e.uploaded);assert!(!e.remote_public);assert_eq!(value["id"],REMOTE_ID);assert_eq!(value["status"]["privacyStatus"],"public");
+                    e.remote_public=true;e.visibility_write+=1;Json(json!({"id":REMOTE_ID,"status":{"privacyStatus":"public"}})).into_response()
+                }
+                _=>{e.unexpected.push(format!("{method} {path}"));(StatusCode::NOT_FOUND,Json(json!({"code":10007,"message":"fixture not found"}))).into_response()}
+            }
+        }
+    });
+    let (sim_base,sim_task)=serve(sim).await;std::fs::write(dir.join("sim-base"),&sim_base).unwrap();
+    let addr:SocketAddr=sim_base.strip_prefix("http://").unwrap().parse().unwrap();
+    let discord=dl_discord::DiscordAdapter::local_simulator(addr);
+    discord.http.set_application_id(serenity::all::ApplicationId::new(7));discord.link_dm_gate(pool.clone());
+    let members=Arc::new(Members{discord:discord.clone(),guild:"123".into(),read_roles:vec![],membership_slots:Arc::new(tokio::sync::Semaphore::new(16))});
+    let authority=Arc::new(e::pg::PgAuthority::new(pool.clone(),tokio::runtime::Handle::current(),members.clone(),"123".into()).unwrap());
+    let store=e::store::Store::new(dir.join("private-media"),10_000_000,50_000_000).unwrap().with_scanner(Arc::new(Scanner));
+    let worker=Arc::new(e::worker::MediaWorker{store:store.clone(),probe:e::probe::Sandbox{timeout_seconds:30}});
+    let resolver=Arc::new(c_media_wiring::Resolver{worker:worker.clone(),authority:authority.clone(),links:None});
+    let guild=Snowflake::try_from("123".to_string()).unwrap();
+    let central=Arc::new(LocalCentral{pool:pool.clone(),guild:guild.clone(),handle:tokio::runtime::Handle::current()});
+    let lifecycle=Lifecycle{authority:authority.clone(),store,orphan_ttl:3600,upload_ttl:3600};
+    let runtime=Runtime{guild:"123".into(),pool:pool.clone(),discord:discord.clone(),members,authority,worker,resolver,central,lifecycle:lifecycle.clone(),enabled:true};
+    let (a_source,source_task)=serve(a::service::Service::new(a::central::Central::new(pool.clone()),guild.clone(),"review017-source-token-only-aaaaaaaa").unwrap().router()).await;
+    let (a_publish,publish_task)=serve(a::service::Service::new(a::central::Central::new(pool.clone()),guild.clone(),"review017-publish-token-only-bbbbbbb").unwrap().publisher_router_with_assets(runtime.publisher_assets())).await;
+    let app=build(Host{runtime:runtime.clone(),relay:dl_webcore::dashboard::DashboardClient::new(sim_base.clone(),Some("fixture-relay-token-only-aaaaaaaaaaa".into()),None),origin:ORIGIN.into(),editorial:true},Some((Arc::new(e::export::Signer::new(vec![7;32]).unwrap()),10_000_000))).unwrap();
+    let (admin,admin_task)=serve(app).await;
+    // Real B session/router -> A service -> B durable grant; actual Helix scan -> actual B delivery.
+    child("CCS017_B_DASH_BINARY","review017_promotion_child",&[("CCS017_A_SOURCE",&a_source),("CCS017_B_MODE","grant")]).await;
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.effective_grants WHERE guild_id='123' AND creator_id='twitch:321' AND status='active'").fetch_one(&pool).await.unwrap(),1);
+    child("CCS017_B_SOCIAL_BINARY","review017_capture_child",&[("CCS017_SIM",&sim_base)]).await;
+    child("CCS017_B_DASH_BINARY","review017_promotion_child",&[("CCS017_A_SOURCE",&a_source),("CCS017_B_MODE","deliver")]).await;
+    let twitch_clip:Uuid=sqlx::query_scalar("SELECT clip_id FROM community_clips.guild_clips WHERE guild_id='123' AND source_id='review017helix' AND provider='twitch' AND rights='active'").fetch_one(&pool).await.unwrap();
+    // Native Discord originals from the SAME verified linked person; no unauthorized Twitch download.
+    // Gateway fixture delivers wire frames, real Serenity client/Handler dispatches the modal.
+    let events:Vec<Value>=[("ephemeral-attachments",0usize),("attachments",1usize)].into_iter().enumerate().map(|(i,(path,idx))|
+        {let m=submission_tests::member("321");json!({"type":5,"id":(654+i).to_string(),"application_id":"7","data":submission_tests::fixture(originals[idx].len(),path),"guild_id":"123","channel_id":"456","token":"fixture-only","version":1,"locale":"de","guild_locale":"de","entitlements":[],"attachment_size_limit":10000000,"member":m,"user":m["user"]})}).collect();
+    std::fs::write(dir.join("gateway-events.json"),serde_json::to_vec(&events).unwrap()).unwrap();
+    let mut gw=dl_discord::gateway::build_loopback_gateway(addr,discord.clone(),submission_tests::router(&runtime,addr),pool.clone()).await.unwrap();
+    let manager=gw.shard_manager.clone();
+    let gateway_task=tokio::spawn(async move{gw.start().await.unwrap()});
+    wait_count(&pool,"SELECT count(*) FROM community_clips.pending_submissions WHERE guild_id='123' AND actor_id='discord:321' AND clip_id IS NULL",2).await;
+    for _ in 0..100 {if effects.lock().unwrap().reply==2{break} tokio::time::sleep(Duration::from_millis(50)).await;}
+    {let e=effects.lock().unwrap();assert_eq!((e.token,e.helix,e.download,e.callback,e.reply),(1,1,2,2,2));}
+    stage(3,format!("Twitch clip {twitch_clip}, 2 original upload receipts, actual gateway/REST/Helix"));
+    let http=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let login=http.get(format!("{admin}/community-clips/login")).header("Host",HOST).send().await.unwrap();
+    assert!(login.status().is_redirection());let nonce=login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let cb=http.get(format!("{admin}/community-clips/oauth-complete?state_id=fixture")).header("Host",HOST).header("Cookie",nonce).send().await.unwrap();
+    assert!(cb.status().is_redirection());
+    let cookie=cb.headers().get_all("set-cookie").iter().find_map(|v|v.to_str().ok().filter(|v|v.starts_with("__Host-ccs_session="))).unwrap().split(';').next().unwrap().to_owned();
+    let mut c=Client{http,base:admin,cookie,csrf:String::new()};
+    let dash=c.data("GET",&format!("{PREFIX}/dashboard"),Value::Null).await;c.csrf=dash["csrf_token"].as_str().unwrap().to_owned();
+    let catalog=c.data("GET",&format!("{PREFIX}/clips"),Value::Null).await;
+    assert!(catalog.to_string().contains(&twitch_clip.to_string()));
+    let pending=c.data("GET","/community-clips/review",Value::Null).await;
+    let ids:Vec<String>=pending["items"].as_array().unwrap().iter().map(|r|r["operation_id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(ids.len(),2);
+    stage(4,"D catalog captured Twitch clip plus quarantine review queue");
+    let mut clips=Vec::new();
+    for op in ids{
+        let preview=c.bytes(&format!("/community-clips/review/{op}/preview")).await;
+        assert!(originals.iter().any(|b|b==&preview));
+        let approved=c.data("POST",&format!("/community-clips/review/{op}/approve"),json!({"confirmed_deadlock":true})).await;
+        clips.push(approved["clip_id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(clips[0],clips[1]);stage(5,format!("reviewed native originals {}",clips.join(",")));
+    for _ in 0..2 {runtime.import_original_once().await.unwrap();}
+    wait_count(&pool,"SELECT count(*) FROM community_clips.guild_clips WHERE guild_id='123' AND provider='upload' AND asset='ready' AND rights='active'",2).await;
+    for id in &clips {
+        let raw=c.bytes(&format!("{PREFIX}/clips/{id}/preview")).await;assert!(originals.iter().any(|b|b==&raw));
+    }
+    stage(6,"actual E native media attestation and D preview exact original bytes");
+    let p=c.data("POST",&format!("{PREFIX}/projects"),json!({"title":"REVIEW-017 synthetic highlights"})).await;
+    let project=p["project_id"].as_str().unwrap().to_owned();let mut rev=p["revision"].as_u64().unwrap();let mut items=Vec::new();
+    for id in &clips{
+        let item=c.data("POST",&format!("{PREFIX}/projects/{project}/items"),json!({"clip_id":id,"revision":rev,"note":"fixture cut"})).await;
+        items.push(item["item_id"].as_str().unwrap().to_owned());
+        rev+=1;
+    }
+    let ready=c.data("PATCH",&format!("{PREFIX}/projects/{project}"),json!({"revision":rev,"state":"ready"})).await;rev=ready["revision"].as_u64().unwrap();
+    stage(7,format!("actual D editor project {project} revision {rev}"));
+    let export=c.data("POST",&format!("{PREFIX}/projects/{project}/exports"),json!({"revision":rev})).await;
+    let exid=export["export_id"].as_str().unwrap();
+    let zip=c.bytes(&format!("{PREFIX}/exports/{exid}/download")).await;
+    std::fs::write(dir.join("export.zip"),&zip).unwrap();
+    // Simulated human cutter uses the exact exported native assets, verifies manifest
+    // and produces the final video with ffmpeg (not a synthetic unrelated upload).
+    let python=r#"import pathlib,sys,zipfile,json,hashlib,subprocess
+d=pathlib.Path(sys.argv[1]); ids=json.loads(sys.argv[2]); proof=sys.argv[3]
+with zipfile.ZipFile(d/'export.zip') as z:
+ m=z.read('manifest.json'); assert hashlib.sha256(m).hexdigest()==proof
+ doc=json.loads(m); assert [i['clip_id'] for i in doc['items']]==ids
+ for n,i in enumerate(doc['items'],1):
+  raw=z.read(f'clips/{n:03}.mp4'); assert hashlib.sha256(raw).hexdigest()==i['checksum']
+  assert raw in [(d/'source1.mp4').read_bytes(),(d/'source2.mp4').read_bytes()]
+  (d/f'cut{n}.mp4').write_bytes(raw)
+ assert len(doc['items'])==2
+(d/'concat.txt').write_text("file 'cut1.mp4'\nfile 'cut2.mp4'\n")
+subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1','-i',str(d/'concat.txt'),'-c','copy','-y',str(d/'final.mp4')],check=True)
+"#;
+    assert!(tokio::process::Command::new("python3").arg("-c").arg(python).arg(&dir).arg(serde_json::to_string(&clips).unwrap()).arg(export["manifest_hash"].as_str().unwrap()).status().await.unwrap().success());
+    stage(8,format!("export {exid}, manifest {} and two original digests verified",export["manifest_hash"]));
+    let bytes=std::fs::read(dir.join("final.mp4")).unwrap();
+    let sha=e::sha256(&bytes);
+    let upload_path=format!("{PREFIX}/projects/{project}/uploads");
+    let up=c.data("POST",&upload_path,json!({"revision":rev,"kind":"final_video","filename":"final.mp4","size_bytes":bytes.len().to_string(),"sha256":sha})).await;
+    let upload=up["upload_id"].as_str().unwrap();let path=format!("{upload_path}/{upload}");
+    let r=c.req("PATCH",&path).header("Content-Type","application/offset+octet-stream").header("Upload-Offset","0").body(bytes.clone()).send().await.unwrap();
+    assert!(r.status().is_success(),"final chunk {}",r.status());
+    let complete=c.data("POST",&format!("{path}/complete"),Value::Null).await;assert_eq!(complete["verified"],true);
+    stage(9,format!("final upload {upload}, bytes {}, sha256 {sha}",bytes.len()));
+    let result=c.data("POST",&format!("{PREFIX}/projects/{project}/publish"),json!({"revision":rev,"upload_id":upload,"thumbnail_upload_id":null,"title":"REVIEW-017 synthetic highlights","intro":"fixture","confirmed_item_ids":items,"target_channel_ref":"fixture","visibility":"public","scheduled_at":null,"checklist":{"credits":true,"pitch":true,"content_review":true}})).await;
+    let publication=result["publication_id"].as_str().unwrap().to_owned();let pid=Uuid::parse_str(&publication).unwrap();
+    let publish_child=async |phase:&str| {
+        // actual F claim/gates/media HTTP/resumable uploader/journal and result processing
+        child("CCS017_B_SOCIAL_BINARY","review017_publisher_child",&[("CCS017_A_PUBLISH",&a_publish),("CCS017_SIM",&sim_base),("CCS017_PUBLICATION",&publication),("CCS017_F_PHASE",phase)]).await;
+    };
+    publish_child("upload").await;
+    let state:(String,String,Option<String>,Option<String>)=sqlx::query_as("SELECT state,privacy,video_id,public_url FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap();
+    assert_eq!(state,("ready_to_publish".into(),"private".into(),Some(REMOTE_ID.into()),None));
+    {let e=effects.lock().unwrap();assert!(e.uploaded&&!e.remote_public);assert_eq!((e.start,e.resume,e.chunk,e.visibility_write,e.announcement,e.dm,e.poll),(1,1,1,0,0,0,0));assert_eq!(e.bytes,bytes);}
+    stage(10,format!("actual private resumable upload, A ready_to_publish, {publication}, {REMOTE_ID}, zero fanout"));
+    publish_child("publish").await;
+    let state:(String,String,Option<String>,Option<String>)=sqlx::query_as("SELECT state,privacy,video_id,public_url FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap();
+    assert_eq!(state,("public".into(),"public".into(),Some(REMOTE_ID.into()),Some(format!("https://www.youtube.com/watch?v={REMOTE_ID}"))));
+    stage(11,format!("same remote object verified public {REMOTE_ID}"));
+    let mux=fanout::Mux::new(pool.clone(),discord.clone(),lifecycle);
+    let fan=a::worker::Worker::new(pool.clone());
+    // Actual outbox loop drains all due events; no synthetic result or fanout rows.
+    for _ in 0..100{
+        if !fan.run_once(&guild,&mux).await.unwrap(){break}
+    }
+    let rows:Vec<(String,String,Option<String>)>=sqlx::query_as("SELECT operation,state,message_id FROM community_clips.discord_effects WHERE guild_id='123' AND operation LIKE $1 ORDER BY operation").bind(format!("%{publication}%")).fetch_all(&pool).await.unwrap();
+    println!("CCS017 effects {rows:?}");
+    let check=|key:String,msg:&str|assert!(rows.iter().any(|(k,s,m)|k==&key&&s=="sent"&&m.as_deref()==Some(msg)),"missing effect {key}");
+    check(format!("announce:{publication}"),"900");stage(12,"Discord REST announcement + durable sent receipt");
+    check(format!("dm:{publication}:discord:321"),"901");stage(13,"Creator DM to verified linked creator, global opt-out button and durable receipt");
+    check(format!("poll:{publication}"),"902");stage(14,"Discord native poll two candidates and durable receipt");
+    {
+        let e=effects.lock().unwrap();
+        assert_eq!((e.start,e.resume,e.chunk,e.visibility_write,e.announcement,e.dm_open,e.dm,e.poll),(1,1,1,1,1,1,1,1));
+        assert!(e.inspect>=3);assert!(e.unexpected.is_empty(),"{:?}",e.unexpected);
+        println!("CCS017 COUNTS {}",json!({"twitch_token":e.token,"helix":e.helix,"discord_download":e.download,"discord_callback":e.callback,"discord_reply":e.reply,"youtube_init":e.start,"youtube_resume":e.resume,"youtube_chunk":e.chunk,"youtube_inspect":e.inspect,"youtube_visibility":e.visibility_write,"youtube_channels":e.channel,"discord_announcement":e.announcement,"discord_dm_open":e.dm_open,"discord_dm":e.dm,"discord_poll":e.poll}));
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1 AND delivered_at IS NOT NULL").bind(&publication).fetch_one(&pool).await.unwrap(),2);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
+    println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
+    manager.shutdown_all().await;gateway_task.abort();sim_task.abort();source_task.abort();publish_task.abort();admin_task.abort();pool.close().await;
+}

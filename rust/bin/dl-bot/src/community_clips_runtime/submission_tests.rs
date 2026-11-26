@@ -71,7 +71,7 @@ impl e::ingress::Fetch for LoopbackFetch {
         Ok(())
     }
 }
-fn member(id: &str) -> Value {
+pub(super) fn member(id: &str) -> Value {
     let mut m = serde_json::to_value(serenity::all::Member::default()).unwrap();
     m["user"]["id"] = json!(id);
     m["user"]["username"] = json!("Fixture");
@@ -79,7 +79,7 @@ fn member(id: &str) -> Value {
     m["roles"] = json!([]);
     m
 }
-fn modal(
+pub(super) fn modal(
     data: Value,
     interaction: &str,
     guild: &str,
@@ -107,7 +107,7 @@ fn actor(id: &str) -> a::rights::Actor {
         auto_eligible: false,
     }
 }
-fn router(runtime: &Runtime, addr: std::net::SocketAddr) -> Arc<dl_discord::InteractionRouter> {
+pub(super) fn router(runtime: &Runtime, addr: std::net::SocketAddr) -> Arc<dl_discord::InteractionRouter> {
     let mut router = dl_discord::InteractionRouter::new();
     c::register_c(
         &mut router,
@@ -121,7 +121,7 @@ fn router(runtime: &Runtime, addr: std::net::SocketAddr) -> Arc<dl_discord::Inte
     );
     Arc::new(router)
 }
-fn fixture(bytes: usize, path: &str) -> Value {
+pub(super) fn fixture(bytes: usize, path: &str) -> Value {
     let mut data: Value =
         serde_json::from_str(include_str!("../../../../fixtures/ccs-native-modal.json")).unwrap();
     data["resolved"]["attachments"]["432"]["size"] = json!(bytes);

@@ -842,6 +842,31 @@ pub async fn build_client(
         .await
 }
 
+/// Test-only local Gateway client using the same production Handler.
+#[cfg(feature = "testing")]
+pub async fn build_loopback_gateway(
+    addr: std::net::SocketAddr, adapter: Arc<DiscordAdapter>,
+    router: Arc<InteractionRouter>, pool: sqlx::PgPool,
+) -> serenity::Result<serenity::Client> {
+    assert!(addr.ip().is_loopback());
+    let http=serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+        .proxy(format!("http://{addr}")).ratelimiter_disabled(true).build();
+    let invite_tracker=Arc::new(InviteTracker::with_health(pool.clone(),adapter.invite_snapshot_health()));
+    adapter.link_invite_tracker(invite_tracker.clone());
+    let client=serenity::client::ClientBuilder::new_with_http(http,GatewayIntents::GUILDS|GatewayIntents::GUILD_MEMBERS)
+        .application_id(serenity::all::ApplicationId::new(7))
+        .event_handler(Handler{
+            adapter:adapter.clone(), dispatcher:Arc::new(Dispatcher::new()), router,
+            invite_tracker,core_user_sync:Arc::new(CoreUserSync::new(pool)),reaction_roles:None,
+            presence_status:"fixture".into(),recording_readiness:Arc::new(AtomicBool::new(false)),
+            recording_guild_id:123,
+        }).await?;
+    // Never accept Serenity's fallback production gateway on a fixture error.
+    assert!(client.ws_url.lock().await.starts_with("ws://127.0.0.1:"));
+    adapter.link_cache(client.cache.clone());
+    Ok(client)
+}
+
 /// Baut die zweite, auf Voice-Aufnahme beschränkte Gateway-Identität.
 pub async fn build_voice_worker_client(
     token: &str,
