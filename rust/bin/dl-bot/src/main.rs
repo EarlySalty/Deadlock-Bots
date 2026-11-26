@@ -1398,13 +1398,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         &dl_core::config::process_bot_config()?.snapshot(),
     );
     twitch_invites.reset_voice_clock().await?;
-    let broker = dl_broker::BrokerState::new_with_channel_info(
+    let broker = dl_broker::BrokerState::new_durable_with_channel_info(
         adapter.clone(),
         Arc::new(BrokerChannelInfoGlue {
             adapter: adapter.clone(),
         }),
         broker_token.clone(),
         operating_value,
+        central_pool.clone(),
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     let coaching_wake = broker.coaching_wake.clone();
