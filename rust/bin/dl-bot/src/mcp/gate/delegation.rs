@@ -282,60 +282,7 @@ async fn resolve(
         return None;
     }
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&request).ok()?));
-    let raw_channel = gate
-        .bounded(discord_call_within(
-            st,
-            Some(gate.lookup_timeout),
-            "GET",
-            &format!("/channels/{channel}"),
-            &[],
-            None,
-            None,
-        ))
-        .await
-        .ok()?;
-    if raw_channel["id"].as_str() != Some(proof.channel_id.as_str())
-        || !decide::dm_with(&raw_channel, user)
-    {
-        return None;
-    }
-    let raw_message = gate
-        .bounded(discord_call_within(
-            st,
-            Some(gate.lookup_timeout),
-            "GET",
-            &format!("/channels/{channel}/messages/{message}"),
-            &[],
-            None,
-            None,
-        ))
-        .await
-        .ok()?;
-    if raw_message["id"].as_str() != Some(proof.message_id.as_str())
-        || raw_message["channel_id"].as_str() != Some(proof.channel_id.as_str())
-        || raw_message["author"]["id"].as_str() != request.delegated_user_id.as_deref()
-        || raw_message["author"]
-            .get("bot")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        || raw_message["author"]
-            .get("system")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        || !raw_message["webhook_id"].is_null()
-        || !raw_message["edited_timestamp"].is_null()
-        || raw_message["type"].as_u64() != Some(0)
-        || raw_message["content"].as_str() != Some(format!("!brain-authorize {hash}").as_str())
-    {
-        return None;
-    }
-    let timestamp =
-        chrono::DateTime::parse_from_rfc3339(raw_message["timestamp"].as_str()?).ok()?;
-    let stamp = u64::try_from(timestamp.timestamp_millis()).ok()?;
-    let now = now_ms()?;
-    let snowflake_stamp = (message >> 22).checked_add(1420070400000)?;
-    if stamp.abs_diff(snowflake_stamp) > 1000 || stamp > now || now - stamp >= 30_000 {
-        return None;
-    }
-    let member = gate.fresh_member(st, user).await.ok()??;
+    let (member, stamp) = verify_discord_human(st, gate, user, channel, message, &hash).await?;
     let subject = profiles::Subject::verified(DELEGATED_SERVICE, &member, guild, verified)?;
     if !policy
         .strict_import
@@ -412,4 +359,74 @@ async fn resolve(
         return None;
     }
     Some(decision)
+}
+
+/// Resolve the challenge from the authenticated Discord API, never the caller's body.
+/// A fresh member lookup is mandatory, not the positive role cache.
+pub(super) async fn verify_discord_human(
+    st: &McpState,
+    gate: &GateState,
+    user: u64,
+    channel: u64,
+    message: u64,
+    hash: &str,
+) -> Option<(Arc<crate::mcp::access::Access>, u64)> {
+    let raw_channel = gate
+        .bounded(discord_call_within(
+            st,
+            Some(gate.lookup_timeout),
+            "GET",
+            &format!("/channels/{channel}"),
+            &[],
+            None,
+            None,
+        ))
+        .await
+        .ok()?;
+    if raw_channel["id"].as_str() != Some(channel.to_string().as_str())
+        || !decide::dm_with(&raw_channel, user)
+    {
+        return None;
+    }
+    let raw_message = gate
+        .bounded(discord_call_within(
+            st,
+            Some(gate.lookup_timeout),
+            "GET",
+            &format!("/channels/{channel}/messages/{message}"),
+            &[],
+            None,
+            None,
+        ))
+        .await
+        .ok()?;
+    if raw_message["id"].as_str() != Some(message.to_string().as_str())
+        || raw_message["channel_id"].as_str() != Some(channel.to_string().as_str())
+        || raw_message["author"]["id"].as_str() != Some(user.to_string().as_str())
+        || raw_message["author"]
+            .get("bot")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        || raw_message["author"]
+            .get("system")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        || !raw_message["webhook_id"].is_null()
+        || !raw_message["edited_timestamp"].is_null()
+        || raw_message["type"].as_u64() != Some(0)
+        || raw_message["content"].as_str() != Some(format!("!brain-authorize {hash}").as_str())
+    {
+        return None;
+    }
+    let timestamp =
+        chrono::DateTime::parse_from_rfc3339(raw_message["timestamp"].as_str()?).ok()?;
+    let stamp = u64::try_from(timestamp.timestamp_millis()).ok()?;
+    let now = now_ms()?;
+    let snowflake_stamp = (message >> 22).checked_add(1420070400000)?;
+    if stamp.abs_diff(snowflake_stamp) > 1000 || stamp > now || now - stamp >= 30_000 {
+        return None;
+    }
+    let member = gate.fresh_member(st, user).await.ok()??;
+    if member.user_id != Some(user) {
+        return None;
+    }
+    Some((member, stamp))
 }

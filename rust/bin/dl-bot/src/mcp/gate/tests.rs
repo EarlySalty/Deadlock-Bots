@@ -252,6 +252,10 @@ async fn fixture_inner(
         .execute(&pool)
         .await
         .expect("runtime service fence");
+    sqlx::raw_sql(include_str!("runtime_human_fence.sql"))
+        .execute(&pool)
+        .await
+        .expect("human runtime fence");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -280,6 +284,21 @@ async fn fixture_inner(
         .with_runtime_gate("company-brain-lifecycle", Some(LIFECYCLE_TEST_TOKEN.into()))
         .unwrap()
         .with_runtime_gate("company-brain-restore", Some(RESTORE_TEST_TOKEN.into()))
+        .unwrap()
+        .with_runtime_gate(
+            "company-brain-dashboard-human",
+            Some("synthetic-dashboard-human-token-000".into()),
+        )
+        .unwrap()
+        .with_runtime_gate(
+            "company-brain-operator-human",
+            Some("synthetic-operator-human-token-0000".into()),
+        )
+        .unwrap()
+        .with_runtime_gate(
+            "company-brain-review-human",
+            Some("synthetic-review-human-token-000000".into()),
+        )
         .unwrap();
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
@@ -510,7 +529,158 @@ fn native_request(id: &str) -> dl_access_gate::resource::RuntimeRequest {
         release_id: "fixture-release".into(),
         manifest_sha256: "b".repeat(64),
         payload_sha256: "c".repeat(64),
+        human_actor_sha256: None,
     }
+}
+
+fn human_runtime_policy() -> String {
+    native_policy()
+        .replace("{kind = \"service\", id = \"company-brain-native\"}", "{kind = \"service\", id = \"company-brain-native\"},{kind=\"user\",id=\"102\"}")
+        .replace("runtime_bindings = [", "runtime_bindings = [{operation=\"dashboard\",stage=\"prefilter\",service=\"company-brain-dashboard-human\",purpose=\"native-test\",recipient=\"human-actor\",provider=\"local-only\",destination=\"native-test\"},{operation=\"operator\",stage=\"deliver\",service=\"company-brain-operator-human\",purpose=\"native-test\",recipient=\"human-actor\",provider=\"local-only\",destination=\"native-test\"},{operation=\"review\",stage=\"effect\",service=\"company-brain-review-human\",purpose=\"native-test\",recipient=\"human-actor\",provider=\"local-only\",destination=\"native-test\"},")
+}
+
+fn human_runtime_proof(
+    fixture: &Fixture,
+    op: dl_access_gate::resource::RuntimeOperation,
+    stage: dl_access_gate::resource::Stage,
+    seq: u64,
+    author: &str,
+) -> dl_access_gate::resource::RuntimeHumanProof {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    let mut request = native_request(&format!("human-{seq}"));
+    let actor = hex::encode(Sha256::digest("company-brain-human-v1:1:102:202"));
+    request.session_id = format!("discord.{actor}");
+    request.human_actor_sha256 = Some(actor);
+    request.binding.operation = op;
+    request.binding.stage = stage;
+    request.binding.service = op.human_service().unwrap().into();
+    request.binding.recipient = "human-actor".into();
+    let now = chrono::Utc::now();
+    let message_id = (((now.timestamp_millis() as u64 - 1420070400000) << 22) | seq).to_string();
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&request).unwrap()));
+    fixture.messages.lock().unwrap().insert(format!("/channels/202/messages/{message_id}"), json!({
+        "id":message_id,"channel_id":"202","author":{"id":author,"bot":false},
+        "type":0,"timestamp":now.to_rfc3339(),"edited_timestamp":null,"content":format!("!brain-authorize {hash}")
+    }));
+    RuntimeHumanProof {
+        request,
+        guild_id: "1".into(),
+        user_id: "102".into(),
+        channel_id: "202".into(),
+        message_id,
+    }
+}
+
+#[tokio::test]
+async fn runtime_authority_human_actor_challenge_and_legacy_issuer() {
+    use dl_access_gate::resource::*;
+    let fixture = fixture(Some(&human_runtime_policy()), true, CACHE_MS).await;
+    let dashboard = "synthetic-dashboard-human-token-000";
+    let op = "synthetic-operator-human-token-0000";
+    let review = "synthetic-review-human-token-000000";
+    for (seq, operation, stage, token) in [
+        (1, RuntimeOperation::Dashboard, Stage::Prefilter, dashboard),
+        (2, RuntimeOperation::Operator, Stage::Deliver, op),
+        (3, RuntimeOperation::Review, Stage::Effect, review),
+    ] {
+        let proof = human_runtime_proof(&fixture, operation, stage, seq, "102");
+        assert_eq!(
+            resource_post(&fixture, RUNTIME_AUTHORIZE_PATH, token, &proof.request)
+                .await
+                .status(),
+            403
+        );
+        assert_eq!(
+            resource_post(
+                &fixture,
+                HUMAN_RUNTIME_AUTHORIZE_PATH,
+                NATIVE_TEST_TOKEN,
+                &proof
+            )
+            .await
+            .status(),
+            401
+        );
+        let mut altered = proof.clone();
+        altered.request.payload_sha256 = "d".repeat(64);
+        assert_eq!(
+            resource_post(&fixture, HUMAN_RUNTIME_AUTHORIZE_PATH, token, &altered)
+                .await
+                .status(),
+            403
+        );
+        altered = proof.clone();
+        altered.user_id = "110".into();
+        assert_eq!(
+            resource_post(&fixture, HUMAN_RUNTIME_AUTHORIZE_PATH, token, &altered)
+                .await
+                .status(),
+            403
+        );
+        let response = resource_post(&fixture, HUMAN_RUNTIME_AUTHORIZE_PATH, token, &proof).await;
+        assert_eq!(response.status(), 200);
+        let d: RuntimeDecision = response.json().await.unwrap();
+        assert!(d.matches_at(&proof.request, chrono::Utc::now().timestamp_millis() as u64));
+        let wire = serde_json::to_string(&proof.request).unwrap();
+        let mut tx = fixture.db.pool().begin().await.unwrap();
+        let consumed: bool =
+            sqlx::query_scalar("SELECT brain_authority.consume_runtime($1,$2,$3,$4)")
+                .bind(&d.decision_id)
+                .bind(&d.policy_epoch)
+                .bind(&d.policy_digest)
+                .bind(&wire)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(consumed);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            resource_post(&fixture, HUMAN_RUNTIME_AUTHORIZE_PATH, token, &proof)
+                .await
+                .status(),
+            403
+        );
+        // Even a role retaining access to the seven-argument legacy function cannot mint a permit.
+        let old: bool =
+            sqlx::query_scalar("SELECT brain_authority.issue_permit($1,$2,$3,$4,$5,$6,$7)")
+                .bind("a".repeat(32))
+                .bind(&d.policy_epoch)
+                .bind(&d.policy_digest)
+                .bind("b".repeat(64))
+                .bind(&proof.request.manifest_sha256)
+                .bind(&proof.request.release_id)
+                .bind(chrono::Utc::now().timestamp_millis() + 4000)
+                .fetch_one(fixture.db.pool())
+                .await
+                .unwrap();
+        assert!(!old);
+    }
+    let wrong_author =
+        human_runtime_proof(&fixture, RuntimeOperation::Review, Stage::Effect, 4, "110");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            HUMAN_RUNTIME_AUTHORIZE_PATH,
+            review,
+            &wrong_author
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["6"]}));
+    let revoked = human_runtime_proof(&fixture, RuntimeOperation::Review, Stage::Effect, 5, "102");
+    assert_eq!(
+        resource_post(&fixture, HUMAN_RUNTIME_AUTHORIZE_PATH, review, &revoked)
+            .await
+            .status(),
+        403
+    );
 }
 
 #[tokio::test]
