@@ -11,6 +11,7 @@ pub mod discord_response;
 pub mod http_auth;
 pub mod observability;
 pub mod operating_config;
+pub mod optional_file;
 pub mod pyfloat;
 pub mod runtime_config;
 pub mod settings_catalog;
