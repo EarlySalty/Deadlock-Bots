@@ -368,11 +368,11 @@ impl Publisher {
             }
             "resolve" if matches!(state.as_str(),"uncertain"|"failed"|"cancelled"|"private"|"public") || quarantined => {
                 let observed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publication_reviews WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND observed_video_id=$4 AND observed_at>=clock_timestamp()-interval '5 minutes' AND visibility IS NOT NULL AND processing<>'unknown')").bind(g).bind(id).bind(generation).bind(&video).fetch_one(&mut *tx).await.map_err(db)?;
-                let identity_conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.rights_incidents WHERE guild_id=$1 AND publication_id=$2 AND reason_code='remote_identity_conflict' AND resolved_at IS NULL)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+                let identity_conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.rights_incidents WHERE guild_id=$1 AND publication_id=$2 AND reason_code IN ('remote_identity_conflict','review_observation_conflict','result_event_conflict') AND resolved_at IS NULL)").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
                 if !observed||identity_conflict{return Err(Error::Rights)}
                 // A fresh explicit operator action may finalize a confirmed
                 // terminal effect, but cannot resurrect a mutation lease.
-                let review:Option<(Uuid,String,String)>=sqlx::query_as("SELECT r.review_id,r.visibility,r.processing FROM community_clips.publication_reviews r WHERE r.guild_id=$1 AND r.publication_id=$2 AND r.generation=$3 AND r.observed_video_id=$4 AND r.observed_at>=clock_timestamp()-interval '5 minutes' AND r.visibility IS NOT NULL AND r.processing<>'unknown' AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.received_at>r.observed_at) ORDER BY r.observed_at DESC LIMIT 1")
+                let review:Option<(Uuid,String,String)>=sqlx::query_as("SELECT r.review_id,r.visibility,r.processing FROM community_clips.publication_reviews r WHERE r.guild_id=$1 AND r.publication_id=$2 AND r.generation=$3 AND r.observed_video_id=$4 AND r.observed_at>=clock_timestamp()-interval '5 minutes' AND r.visibility IS NOT NULL AND r.processing<>'unknown' AND NOT EXISTS(SELECT 1 FROM community_clips.publication_reviews newer WHERE newer.guild_id=r.guild_id AND newer.publication_id=r.publication_id AND newer.generation=r.generation AND newer.requested_at>r.requested_at) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.received_at>r.observed_at) ORDER BY r.observed_at DESC LIMIT 1")
                     .bind(g).bind(id).bind(generation).bind(&video).fetch_optional(&mut *tx).await.map_err(db)?;
                 let (review_id,visibility,processing)=review.ok_or(Error::Rights)?;
                 let recovered:bool=enabled && state=="uncertain" && processing=="succeeded" &&
@@ -466,13 +466,21 @@ impl Publisher {
         let row=sqlx::query("SELECT r.observed_at,r.visibility,r.processing,r.video_id AS requested_video_id,r.observed_video_id,p.video_id AS current_video_id,p.platform FROM community_clips.publication_reviews r JOIN community_clips.publications p USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.review_id=$2 AND r.publication_id=$3 AND r.generation=$4 AND r.generation=p.lease_generation")
             .bind(g).bind(review).bind(id).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
         let requested:Option<String>=row.try_get("requested_video_id").map_err(db)?;
-        if requested.as_deref().is_some_and(|v|Some(v)!=video){return Err(Error::Rights)}
+        if requested.as_deref().is_some_and(|v|Some(v)!=video){
+            mark_conflict(&mut tx,g,id,"remote_identity_conflict").await?;
+            tx.commit().await.map_err(db)?;
+            return Err(Error::Rights)
+        }
         let observed:Option<DateTime<Utc>>=row.try_get("observed_at").map_err(db)?;
         if observed.is_some(){
             let v:Option<String>=row.try_get("visibility").map_err(db)?;
             let p:Option<String>=row.try_get("processing").map_err(db)?;
             let seen:Option<String>=row.try_get("observed_video_id").map_err(db)?;
-            if v.as_deref()!=visibility||p.as_deref()!=Some(processing)||seen.as_deref()!=video{return Err(Error::Rights)}
+            if v.as_deref()!=visibility||p.as_deref()!=Some(processing)||seen.as_deref()!=video{
+                mark_conflict(&mut tx,g,id,"review_observation_conflict").await?;
+                tx.commit().await.map_err(db)?;
+                return Err(Error::Rights)
+            }
             return Ok(json!({"accepted":true,"duplicate":true}))
         }
         let current:Option<String>=row.try_get("current_video_id").map_err(db)?;
@@ -495,7 +503,7 @@ impl Publisher {
     }
     pub async fn resume_jobs(&self,guild:&Snowflake)->Result<Value,Error>{
         let mut tx=self.lock(guild).await?;
-        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('review_id',r.review_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'minimum_generation',r.generation+2,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref) FROM community_clips.publication_resume_requests r JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_reviews v ON (v.guild_id,v.review_id)=(r.guild_id,r.review_id) WHERE r.guild_id=$1 AND r.acknowledged_at IS NULL AND p.lease_generation=r.generation AND p.video_id=r.video_id AND v.observed_at>=clock_timestamp()-interval '5 minutes' AND community_clips.publication_terminal_recovery_gate(r.guild_id,r.publication_id) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.received_at>v.observed_at) ORDER BY r.requested_at LIMIT 1").bind(guild.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
+        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('review_id',r.review_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'minimum_generation',r.generation+2,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref) FROM community_clips.publication_resume_requests r JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_reviews v ON (v.guild_id,v.review_id)=(r.guild_id,r.review_id) WHERE r.guild_id=$1 AND r.acknowledged_at IS NULL AND p.lease_generation=r.generation AND p.video_id=r.video_id AND v.observed_at>=clock_timestamp()-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM community_clips.publication_reviews newer WHERE newer.guild_id=v.guild_id AND newer.publication_id=v.publication_id AND newer.generation=v.generation AND newer.requested_at>v.requested_at) AND community_clips.publication_terminal_recovery_gate(r.guild_id,r.publication_id) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.received_at>v.observed_at) ORDER BY r.requested_at LIMIT 1").bind(guild.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(json!(jobs))
     }
@@ -507,7 +515,7 @@ impl Publisher {
         let video:String=r.try_get("video_id").map_err(db)?;
         let current_video:Option<String>=r.try_get("current_video").map_err(db)?;
         if current!=generation||current_video.as_deref()!=Some(video.as_str()){return Err(Error::Rights)}
-        let allowed:bool=sqlx::query_scalar("SELECT community_clips.publication_terminal_recovery_gate($1,$2) AND EXISTS(SELECT 1 FROM community_clips.publication_reviews v WHERE v.guild_id=$1 AND v.review_id=$3 AND v.generation=$4 AND v.observed_at>=clock_timestamp()-interval '5 minutes' AND v.visibility='private' AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=v.guild_id AND e.publication_id=v.publication_id AND e.received_at>v.observed_at))").bind(g).bind(id).bind(review).bind(generation).fetch_one(&mut *tx).await.map_err(db)?;
+        let allowed:bool=sqlx::query_scalar("SELECT community_clips.publication_terminal_recovery_gate($1,$2) AND EXISTS(SELECT 1 FROM community_clips.publication_reviews v WHERE v.guild_id=$1 AND v.review_id=$3 AND v.generation=$4 AND v.observed_at>=clock_timestamp()-interval '5 minutes' AND v.visibility='private' AND NOT EXISTS(SELECT 1 FROM community_clips.publication_reviews newer WHERE newer.guild_id=v.guild_id AND newer.publication_id=v.publication_id AND newer.generation=v.generation AND newer.requested_at>v.requested_at) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=v.guild_id AND e.publication_id=v.publication_id AND e.received_at>v.observed_at))").bind(g).bind(id).bind(review).bind(generation).fetch_one(&mut *tx).await.map_err(db)?;
         if !allowed{return Err(Error::Rights)}
         let next:String=r.try_get("next_state").map_err(db)?;let revision:i64=r.try_get("project_revision").map_err(db)?;let project:Uuid=r.try_get("project_id").map_err(db)?;
         let changed=sqlx::query("UPDATE community_clips.projects SET state='publishing',revision=$3 WHERE guild_id=$1 AND project_id=$2 AND state='blocked' AND revision=$3-1").bind(g).bind(project).bind(revision).execute(&mut *tx).await.map_err(db)?.rows_affected();
@@ -527,7 +535,7 @@ impl Publisher {
     /// Only separately approved tasks are delivered; no route can approve them.
     pub async fn policy_jobs(&self,guild:&Snowflake)->Result<Value,Error>{
         let (mut tx,_)=self.lock_any(guild).await?;
-        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('request_id',r.request_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'action',r.action,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref,'cutoff',a.cutoff) FROM community_clips.publication_policy_requests r JOIN community_clips.publication_policy_approvals a USING(guild_id,request_id) JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_quarantines q USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.action IN ('erase','compensate') AND r.source_generation=q.generation AND p.lease_generation=r.generation AND p.state IN ('uncertain','cancelled','failed','private','public') AND (r.action='erase' OR (p.state IN ('uncertain','cancelled','failed') AND r.video_id=p.video_id AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.observed_visibility IN ('public','unlisted')))) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_policy_receipts d WHERE (d.guild_id,d.request_id)=(r.guild_id,r.request_id)) ORDER BY r.requested_at LIMIT 1")
+        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('request_id',r.request_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'action',r.action,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref,'cutoff',a.cutoff) FROM community_clips.publication_policy_requests r JOIN community_clips.publication_policy_approvals a USING(guild_id,request_id) JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_quarantines q USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.action IN ('erase','compensate') AND q.released_at IS NULL AND r.source_generation=q.generation AND p.lease_generation=r.generation AND p.state IN ('uncertain','cancelled','failed','private','public') AND (r.action='erase' OR (p.state IN ('uncertain','cancelled','failed') AND r.video_id=p.video_id AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.observed_visibility IN ('public','unlisted')))) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_policy_receipts d WHERE (d.guild_id,d.request_id)=(r.guild_id,r.request_id)) ORDER BY r.requested_at LIMIT 1")
             .bind(guild.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(json!(jobs))
@@ -582,6 +590,13 @@ impl Publisher {
         let previous:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload_hash FROM community_clips.publish_result_receipts WHERE guild_id=$1 AND event_id=$2").bind(g).bind(event.event_id).fetch_optional(&mut *tx).await.map_err(db)?;
         if let Some(old) = previous {
             if old != fingerprint {
+                // Only a valid historical proof for the original job can
+                // create a durable incident from a contradictory event ID.
+                let authentic:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publication_evidence e JOIN community_clips.publication_lease_history h USING(guild_id,publication_id,generation) WHERE e.guild_id=$1 AND e.event_id=$2 AND e.publication_id=$3 AND e.generation=$4 AND h.token_hash=$5)").bind(g).bind(event.event_id).bind(id).bind(payload.lease_generation).bind(Sha256::digest(payload.lease_token.as_bytes()).to_vec()).fetch_one(&mut *tx).await.map_err(db)?;
+                if authentic{
+                    mark_conflict(&mut tx,g,id,"result_event_conflict").await?;
+                    tx.commit().await.map_err(db)?;
+                }
                 return Err(Error::Rights);
             }
             let flags: Option<(bool,bool)> = sqlx::query_as("SELECT evidence_only,retry_safe FROM community_clips.publication_evidence WHERE guild_id=$1 AND event_id=$2")
@@ -730,6 +745,15 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(json!({"accepted":true,"duplicate":false,"state":state}))
     }
+}
+async fn mark_conflict(tx:&mut Transaction<'_,Postgres>,g:&str,id:Uuid,reason:&str)->Result<(),Error>{
+    sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES($1,$2,$3,$4)").bind(g).bind(Uuid::new_v4()).bind(id).bind(reason).execute(&mut **tx).await.map_err(db)?;
+    let changed=sqlx::query("UPDATE community_clips.publications SET state='uncertain',lease_generation=lease_generation+1 WHERE guild_id=$1 AND publication_id=$2 AND state IN ('queued','uploading','processing','ready_to_publish')").bind(g).bind(id).execute(&mut **tx).await.map_err(db)?.rows_affected();
+    if changed>0{
+        sqlx::query("UPDATE community_clips.publication_intents SET phase=NULL,lease_until=NULL,lease_token_hash=NULL WHERE guild_id=$1 AND publication_id=$2").bind(g).bind(id).execute(&mut **tx).await.map_err(db)?;
+    }
+    editor::emit(tx,g,&id.to_string(),"publication.uncertain",json!({"publication_id":id,"processing_status":"unknown","reason_code":reason})).await?;
+    editor::audit(tx,g,"system:publisher",id,"publication.conflict").await
 }
 async fn finalize_public(tx:&mut Transaction<'_,Postgres>,g:&str,id:Uuid,url:&str,request:&str)->Result<(),Error>{
             let project:Uuid=sqlx::query_scalar("UPDATE community_clips.projects pr SET state='published',revision=revision+1 FROM community_clips.publications p WHERE p.guild_id=$1 AND p.publication_id=$2 AND (pr.guild_id,pr.project_id)=(p.guild_id,p.project_id) RETURNING pr.project_id").bind(g).bind(id).fetch_one(&mut **tx).await.map_err(db)?;

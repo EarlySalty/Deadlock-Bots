@@ -561,8 +561,10 @@ async fn central_ingestion_project_publication_and_erasure() {
     assert!(publisher.review_result(&actor("456").guild_id,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.is_err());
     assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.unwrap()["duplicate"],false);
     assert_eq!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("public"),"succeeded").await.unwrap()["duplicate"],true);
-    assert!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("private"),"succeeded").await.is_err());
     assert_eq!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.unwrap()["fence_retained"],true);
+    assert!(publisher.review_result(&g,review_id,publication,fenced_generation,Some("FixtureABCD"),Some("private"),"succeeded").await.is_err());
+    assert!(publisher.operator_action(&g,"42",&[],publication,fenced_generation,"resolve").await.is_err());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.rights_incidents WHERE publication_id=$1 AND reason_code='review_observation_conflict' AND resolved_at IS NULL").bind(publication).fetch_one(pool).await.unwrap(),1);
     assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty());
     let observed: Option<String> = sqlx::query_scalar(
         "SELECT observed_visibility FROM community_clips.publication_evidence WHERE publication_id=$1 AND evidence_only",
