@@ -75,6 +75,7 @@ impl Service {
             // Evidence-only result handling remains available with activation off.
             .route("/internal/master/v1/community-clips/publish-results", post(publish_evidence))
             .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
+            .route("/internal/master/v1/community-clips/publish-policy",get(publish_policy).post(publish_policy_ack))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
@@ -93,7 +94,9 @@ impl Service {
                 post(publish_result),
             )
             .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
+            .route("/internal/master/v1/community-clips/publish-policy",get(publish_policy).post(publish_policy_ack))
             .route("/internal/master/v1/community-clips/publish-reviews",get(publish_reviews).post(publish_review_result))
+            .route("/internal/master/v1/community-clips/publish-resume",get(publish_resume).post(publish_resume_ack))
             .route("/internal/master/v1/community-clips/publish-jobs/{id}/quota-wait",post(publish_quota_wait))
             .route(
                 "/internal/master/v1/community-clips/publish-jobs/{id}/gate",
@@ -385,6 +388,30 @@ async fn publish_evidence(
         let e = body(value)?;
         e.validate(&s.guild)?;
         crate::publishing::Publisher::new(s.central.pool.clone()).evidence(e).await
+    }.await)
+}
+async fn publish_resume(State(s):State<Service>)->HttpResponse{
+    respond(crate::publishing::Publisher::new(s.central.pool.clone()).resume_jobs(&s.guild).await)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeAck{publication_id:Uuid,review_id:Uuid,generation:i64,source_generation:i64}
+async fn publish_resume_ack(State(s):State<Service>,value:Result<Json<ResumeAck>,JsonRejection>)->HttpResponse{
+    respond(async{
+        let v=body(value)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).resume_ack(&s.guild,v.publication_id,v.review_id,v.generation,v.source_generation).await
+    }.await)
+}
+async fn publish_policy(State(s):State<Service>)->HttpResponse{
+    respond(crate::publishing::Publisher::new(s.central.pool.clone()).policy_jobs(&s.guild).await)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyAck{request_id:Uuid,publication_id:Uuid,generation:i64,source_generation:i64,result:String}
+async fn publish_policy_ack(State(s):State<Service>,value:Result<Json<PolicyAck>,JsonRejection>)->HttpResponse{
+    respond(async{
+        let v=body(value)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).policy_ack(&s.guild,v.request_id,v.publication_id,v.generation,v.source_generation,&v.result).await
     }.await)
 }
 async fn publish_reviews(State(s):State<Service>)->HttpResponse{
