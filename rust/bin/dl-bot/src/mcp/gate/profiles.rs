@@ -1,4 +1,6 @@
-use dl_access_gate::resource::{canonical_name, Operation, ResourceRequest, Stage, INGEST_SERVICE};
+use dl_access_gate::resource::{
+    canonical_name, Operation, ResourceRequest, RuntimeBinding, Stage, INGEST_SERVICE,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +14,8 @@ pub(super) struct Profile {
     #[serde(default)]
     deny: Vec<Selector>,
     operations: Vec<Operation>,
+    #[serde(default)]
+    runtime_bindings: Vec<RuntimeBinding>,
     #[serde(default)]
     projected_read_stages: Vec<Stage>,
     purposes: BTreeSet<String>,
@@ -33,6 +37,13 @@ pub(super) struct Subject<'a> {
 }
 
 impl<'a> Subject<'a> {
+    pub(super) fn service(service: &'a str) -> Self {
+        Self {
+            service,
+            member: None,
+        }
+    }
+
     pub(super) fn import() -> Self {
         Self {
             service: INGEST_SERVICE,
@@ -89,13 +100,19 @@ impl Profile {
             && self.allow.len() <= 64
             && self.deny.len() <= 64
             && self.allow.iter().chain(&self.deny).all(Selector::valid)
-            && !self.operations.is_empty()
+            && (!self.operations.is_empty() || !self.runtime_bindings.is_empty())
             && self.operations.len() <= 14
             && self
                 .operations
                 .iter()
                 .enumerate()
                 .all(|(i, op)| !self.operations[..i].contains(op))
+            && self.runtime_bindings.len() <= 64
+            && self
+                .runtime_bindings
+                .iter()
+                .enumerate()
+                .all(|(i, b)| b.valid() && !self.runtime_bindings[..i].contains(b))
             && self.projected_read_stages.len() <= 3
             && self
                 .projected_read_stages
@@ -111,6 +128,20 @@ impl Profile {
             && names_valid(&self.destinations)
             && names_valid(&self.providers)
             && self.parents.len() <= 64
+    }
+
+    fn allows_runtime(&self, binding: &RuntimeBinding, subject: &Subject<'_>) -> bool {
+        self.enabled
+            && binding.service == subject.service
+            && self.runtime_bindings.contains(binding)
+            && self.purposes.contains(&binding.purpose)
+            && self.destinations.contains(&binding.destination)
+            && self.providers.contains(&binding.provider)
+            && !self.deny.iter().any(|s| match s {
+                Selector::Service { id } => id == subject.service,
+                other => other.matches(subject),
+            })
+            && self.allow.iter().any(|s| s.matches(subject))
     }
 
     fn allows(&self, request: &ResourceRequest, subject: &Subject<'_>) -> bool {
@@ -173,6 +204,28 @@ pub(super) fn allows(
             return false;
         };
         if !profile.allows(request, subject) {
+            return false;
+        }
+        pending.extend(profile.parents.iter().map(String::as_str));
+    }
+    true
+}
+pub(super) fn allows_runtime(
+    profiles: &BTreeMap<String, Profile>,
+    id: &str,
+    binding: &RuntimeBinding,
+    subject: &Subject<'_>,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(profile) = profiles.get(id) else {
+            return false;
+        };
+        if !profile.allows_runtime(binding, subject) {
             return false;
         }
         pending.extend(profile.parents.iter().map(String::as_str));

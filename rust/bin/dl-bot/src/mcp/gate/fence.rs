@@ -346,6 +346,50 @@ impl FencePublisher {
         })
     }
 
+    pub(super) async fn issue_runtime(
+        &self,
+        decision: &dl_access_gate::resource::RuntimeDecision,
+        wire: &str,
+    ) -> bool {
+        let Some((policy, digest)) = self.sync().await else {
+            return false;
+        };
+        if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
+            return false;
+        }
+        let Ok(expiry) = i64::try_from(decision.expires_at_ms) else {
+            return false;
+        };
+        let mut state = self.state.lock().await;
+        if state.conflict
+            || !state.published.as_ref().is_some_and(|p| {
+                p.enabled && p.epoch == decision.policy_epoch && p.digest == digest
+            })
+        {
+            return false;
+        }
+        let Some(mut connection) = state.connection.take() else {
+            return false;
+        };
+        let result = sqlx::query_scalar::<_, bool>(
+            "SELECT brain_authority.issue_runtime_permit($1,$2,$3,$4,$5)",
+        )
+        .bind(&decision.decision_id)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(wire)
+        .bind(expiry)
+        .fetch_one(&mut connection)
+        .await;
+        match result {
+            Ok(issued) => {
+                state.connection = Some(connection);
+                issued
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(super) async fn issue(&self, decision: &ResourceDecision, request_hash: &str) -> bool {
         if decision.request.stage != Stage::PreActivate {
             return true;
