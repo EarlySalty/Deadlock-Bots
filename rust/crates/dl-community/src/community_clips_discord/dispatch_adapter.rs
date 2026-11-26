@@ -24,7 +24,7 @@ pub fn error_reply(err: Error) -> Response {
     Response::Ephemeral(match err {
         Error::Forbidden | Error::Disabled => "Die Einreichung ist hier nicht verfügbar.",
         Error::StaleLicense => "Die Nutzungsbedingungen haben sich geändert. Öffne das Formular erneut.",
-        Error::Invalid => "Bitte bestätige die Rechte und gib genau einen gültigen Link oder eine Originaldatei sowie Credits an.",
+        Error::Invalid => "Bitte lade eine gültige Originaldatei hoch, gib Credits an und bestätige die Rechte. Links werden derzeit nicht unterstützt. Falls der Upload abgelaufen ist, lade die Originaldatei erneut hoch.",
         Error::Retry | Error::Backend => "Die Einreichung ist derzeit nicht verfügbar. Bitte versuche es später erneut.",
         Error::Uncertain => "Der Status deiner Einreichung ist unklar. Bitte wende dich an das Team, bevor du erneut einreichst.",
     })

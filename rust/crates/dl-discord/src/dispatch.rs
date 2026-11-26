@@ -803,6 +803,46 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+
+    #[test]
+    fn serenity_legacy_modal_inputs_are_preserved() {
+        // Actual legacy modal namespace and the same ActionRow/InputText
+        // deserialization used by dispatch_modal.
+        for custom_id in ["clip_submit_modal_v1", "aimod:denysubmit:case-1", "ticket:reason"] {
+            let data: serenity::all::ModalInteractionData = serde_json::from_value(json!({
+                "custom_id": custom_id,
+                "components": [{"type": 1, "components": [
+                    {"type": 4, "custom_id": "reason", "style": 1, "label": "Grund", "value": "Testtext"}
+                ]}]
+            })).unwrap();
+            assert_eq!(data.custom_id, custom_id);
+            assert!(data.ccs_native_data_json().is_none());
+            match &data.components[0].components[0] {
+                serenity::all::ActionRowComponent::InputText(input) => {
+                    assert_eq!(input.custom_id, "reason");
+                    assert_eq!(input.value.as_deref(), Some("Testtext"));
+                }
+                _ => panic!("legacy text input lost"),
+            }
+        }
+    }
+
+    #[test]
+    fn serenity_native_modal_keeps_upload_checkbox_and_redacts_url() {
+        let raw: Value = serde_json::from_str(include_str!("../../../fixtures/ccs-native-modal.json")).unwrap();
+        let data: serenity::all::ModalInteractionData = serde_json::from_value(raw.clone()).unwrap();
+        assert!(data.components.is_empty());
+        let retained: Value = serde_json::from_str(data.ccs_native_data_json().unwrap()).unwrap();
+        assert_eq!(retained, raw);
+        assert_eq!(retained["components"][0]["component"]["type"], 19);
+        assert_eq!(retained["components"][3]["component"]["values"], json!(["accept"]));
+        assert!(!format!("{data:?}").contains("hm=fixture"));
+        assert!(!serde_json::to_string(&data).unwrap().contains("hm=fixture"));
+        let mut oversized = raw;
+        oversized["padding"] = json!("x".repeat(65537));
+        assert!(serde_json::from_value::<serenity::all::ModalInteractionData>(oversized).is_err());
+    }
+
     #[test]
     fn message_data_baut_flags_und_felder() {
         let reply = BridgeReply {

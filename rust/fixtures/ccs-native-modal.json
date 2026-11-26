@@ -1,0 +1,52 @@
+{
+  "custom_id": "ccs:v1:form:ddc-v1",
+  "components": [
+    {
+      "type": 18,
+      "component": {
+        "type": 19,
+        "custom_id": "file",
+        "values": [
+          "432"
+        ]
+      }
+    },
+    {
+      "type": 18,
+      "component": {
+        "type": 4,
+        "custom_id": "credit",
+        "value": "Creator"
+      }
+    },
+    {
+      "type": 18,
+      "component": {
+        "type": 4,
+        "custom_id": "platform",
+        "value": "twitch"
+      }
+    },
+    {
+      "type": 18,
+      "component": {
+        "type": 22,
+        "custom_id": "rights_confirmation",
+        "values": [
+          "accept"
+        ]
+      }
+    }
+  ],
+  "resolved": {
+    "attachments": {
+      "432": {
+        "id": "432",
+        "url": "https://cdn.discordapp.com/ephemeral-attachments/1/432/original.mp4?ex=ffffffff&is=69000000&hm=fixture",
+        "size": 500,
+        "filename": "original.mp4",
+        "content_type": "video/mp4"
+      }
+    }
+  }
+}

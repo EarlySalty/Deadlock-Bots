@@ -117,7 +117,7 @@ impl Actor {
 pub fn panel(s: &Settings) -> Result<Value, Error> {
     s.submission_gate(&s.guild_id)?;
     Ok(
-        json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Bitte lies die Nutzungsbedingungen.",
+        json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Bitte lade die Originaldatei hoch. Link-Einreichungen werden derzeit nicht unterstützt. Bitte lies die Nutzungsbedingungen.",
         "allowed_mentions":safe_mentions(),
         "components":[{"type":1,"components":[
             {"type":2,"style":1,"label":"Clip einsenden","custom_id":PANEL_ID},
@@ -139,8 +139,7 @@ pub fn modal(s: &Settings, a: &Actor) -> Result<Value, Error> {
     Ok(json!({"type":9,"data":{
     "custom_id":format!("ccs:v1:form:{}",s.license_version),"title":"Deadlock-Clip einsenden",
     "components":[
-        label("Clip-Link (oder Datei)",input("link",false,1000)),
-        label("Originaldatei (oder Link)",json!({"type":19,"custom_id":"file","min_values":0,"max_values":1,"required":false})),
+        label("Originaldatei hochladen",json!({"type":19,"custom_id":"file","min_values":1,"max_values":1,"required":true})),
         label("Creator / Credit",input("credit",true,100)),
         label("Plattform (z. B. Twitch / YouTube)",input("platform",true,32)),
         {"type":18,"label":"Rechte und Nutzungsbedingungen",
@@ -267,23 +266,6 @@ pub fn decode_form(data: &Value) -> Result<Form, Error> {
     Ok(form)
 }
 
-fn provider(link: &str) -> Result<String, Error> {
-    if !https(link) {
-        return Err(Error::Invalid);
-    }
-    let u = Url::parse(link).map_err(|_| Error::Invalid)?;
-    if u.port().is_some() {
-        return Err(Error::Invalid);
-    }
-    match u.host_str() {
-        Some("clips.twitch.tv" | "www.twitch.tv" | "twitch.tv" | "m.twitch.tv") => {
-            Ok("twitch".into())
-        }
-        Some("www.youtube.com" | "youtube.com" | "youtu.be") => Ok("youtube".into()),
-        Some("medal.tv" | "www.medal.tv") => Ok("medal".into()),
-        _ => Err(Error::Invalid),
-    }
-}
 /// E/A own quarantine, authoritative media/source checks and submission idempotency.
 /// An identical operation key must return the same upload/submission on retry;
 /// differing bodies under same key must conflict. Actor and tenant verified again at backend.
@@ -318,21 +300,14 @@ pub async fn submit(
     }
     let key = format!("discord:submission:{}", a.interaction_id);
     let source = match (f.link, f.attachment) {
-        (Some(link), None) => Source {
-            provider: provider(&link)?,
-            url: Some(link),
-            upload_id: None,
-        },
+        (Some(_), _) => return Err(Error::Invalid),
         (None, Some(attachment)) => {
             if !snowflake(&attachment.id)
                 || attachment.bytes == 0
                 || attachment.bytes > s.max_upload_bytes
                 || !https(&attachment.url)
                 || !Url::parse(&attachment.url).is_ok_and(|u| {
-                    matches!(
-                        u.host_str(),
-                        Some("cdn.discordapp.com" | "media.discordapp.net")
-                    ) && u.port().is_none()
+                    matches!(u.host_str(), Some("cdn.discordapp.com")) && u.port().is_none()
                 })
             {
                 return Err(Error::Invalid);

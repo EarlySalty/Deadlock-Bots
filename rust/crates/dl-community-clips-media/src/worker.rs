@@ -220,6 +220,7 @@ impl MediaWorker {
         {
             return Ok(a);
         }
+        crate::ingress::discord_fresh(&u, crate::store::now())?;
         let mut t = self.store.quarantine()?;
         fetch.fetch(
             &u,

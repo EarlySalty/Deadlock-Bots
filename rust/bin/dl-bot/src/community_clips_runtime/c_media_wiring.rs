@@ -38,6 +38,10 @@ impl c::dispatch_adapter::MediaImport for DiscordImporter {
         let channel=actor.channel_id.clone();
         let attachment=attachment.clone();
         tokio::task::spawn_blocking(move||{
+            // Reject malformed resolved paths before allocating a durable receipt.
+            // Do not enforce expiry here: a previously persisted import can replay
+            // without touching the CDN, even after its signed URL expires.
+            e::ingress::discord_original(&attachment.url,&attachment.id)?;
             let op=gate.begin_discord(&p,&key,&channel,&attachment.id,attachment.bytes)?;
             let asset=worker.import_discord(&p,&key,&attachment.id,&attachment.url,attachment.bytes,fetch.as_ref(),gate.as_ref())?;
             gate.record_discord(&p,op,&asset)?;
@@ -57,6 +61,7 @@ pub struct Resolver{
 impl a::submission::Resolver for Resolver{
     async fn resolve(&self,actor:&a::rights::Actor,input:&a::submission::Submission)->Result<a::submission::CanonicalSubmission,a::contract::Error>{
         if !actor.member || !input.rights_confirmation || input.source.provider=="upload"{return Err(a::contract::Error::Forbidden)}
+        let links=self.links.as_ref().ok_or(a::contract::Error::Media)?;
         let url=input.source.url.as_ref().ok_or(a::contract::Error::Invalid)?;
         let (provider,_)=e::ingress::provider_link(url).map_err(a_error)?;
         let expected=match provider{
@@ -66,7 +71,7 @@ impl a::submission::Resolver for Resolver{
             e::ingress::Provider::Discord=>return Err(a::contract::Error::Invalid),
         };
         if expected!=input.source.provider{return Err(a::contract::Error::Invalid)}
-        let result=self.links.as_ref().ok_or(a::contract::Error::Media)?.resolve(actor,input).await?;
+        let result=links.resolve(actor,input).await?;
         if result.provider!=expected || result.game_id!=a::rights::DEADLOCK_GAME_ID || result.source_id.is_empty(){return Err(a::contract::Error::Media)}
         Ok(result)
     }

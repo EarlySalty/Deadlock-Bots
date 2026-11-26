@@ -136,20 +136,37 @@ async fn submission(
     h: HeaderMap,
     b: Result<Json<crate::submission::Submission>, JsonRejection>,
 ) -> HttpResponse {
-    response(
-        async {
-            let a = actor(&g, a)?;
-            let input = body(b)?;
-            if !a.member || a.discord_user_id.is_none() || !input.rights_confirmation {
-                return Err(Error::Forbidden);
-            }
-            let key = key(&h)?;
-            let resolver = resolver.ok_or(Error::Storage)?.0;
-            let resolved = resolver.resolve_operation(&a, key, &input).await?;
-            crate::submission::submit(&e.pool, &a, key, &input, resolved).await
+    let validated = (|| {
+        let a = actor(&g, a)?;
+        let input = body(b)?;
+        if !a.member || a.discord_user_id.is_none() || !input.rights_confirmation {
+            return Err(Error::Forbidden);
         }
-        .await,
-    )
+        Ok((a, input, key(&h)?))
+    })();
+    let (a, input, key) = match validated {
+        Ok(v) => v,
+        Err(err) => return response(Err(err)),
+    };
+    // No third-party source policy has been approved for manual submissions.
+    // Reject before resolver lookup, even when the host has no resolver mounted.
+    // Verified Twitch own-manual ingestion uses a separate service route.
+    if input.source.provider != "upload" || input.source.url.is_some() {
+        let mut error = Error::Media.body(Uuid::new_v4().to_string());
+        error.code = "unsupported_source".into();
+        error.message = "Link-Einreichungen werden derzeit nicht unterstützt. Bitte lade die Originaldatei über Discord hoch.".into();
+        let mut r = (StatusCode::UNPROCESSABLE_ENTITY, Json(error)).into_response();
+        r.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return r;
+    }
+    response(async {
+        let resolver = resolver.ok_or(Error::Storage)?.0;
+        let resolved = resolver.resolve_operation(&a, key, &input).await?;
+        crate::submission::submit(&e.pool, &a, key, &input, resolved).await
+    }.await)
 }
 async fn settings(
     State(e): State<Editor>,
