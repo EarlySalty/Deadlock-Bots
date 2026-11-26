@@ -270,6 +270,10 @@ pub fn router(state: Arc<McpState>) -> Router {
             dl_access_gate::resource::DELEGATED_RECEIPT_PATH,
             post(gate::delegated_receipt_post),
         )
+        .route(
+            dl_access_gate::resource::DELEGATED_RECOVERY_PATH,
+            post(gate::delegated_recovery_post),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }

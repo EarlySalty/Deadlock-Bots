@@ -34,6 +34,8 @@ pub struct StrictImport {
     allow_activation: bool,
     #[serde(default)]
     allow_delegated_synthetic: bool,
+    #[serde(default)]
+    allow_projected_synthetic_read: bool,
     release_id: String,
     manifest_sha256: String,
     resources: BTreeMap<String, StrictResource>,
@@ -101,7 +103,11 @@ impl StrictImport {
         subject: &super::profiles::Subject<'_>,
     ) -> bool {
         self.is_enabled()
-            && self.allow_delegated_synthetic
+            && (if request.projected_read() {
+                self.allow_projected_synthetic_read
+            } else {
+                self.allow_delegated_synthetic
+            })
             && request.valid_delegated()
             && request.release_id == self.release_id
             && request.manifest_sha256 == self.manifest_sha256
@@ -195,6 +201,7 @@ pub struct Policy {
     pub capabilities: BTreeMap<String, Capability>,
     pub strict_import: Option<StrictImport>,
     pub epoch: String,
+    pub receipt_epoch: String,
 }
 
 fn snowflake(raw: &str) -> Result<String> {
@@ -289,6 +296,7 @@ pub fn parse(text: &str) -> Result<Policy> {
         capabilities,
         strict_import: raw.strict_import,
         epoch: String::new(),
+        receipt_epoch: String::new(),
     })
 }
 
@@ -349,6 +357,14 @@ impl PolicyStore {
     }
 
     pub fn reload(&self) {
+        self.reload_inner(false);
+    }
+
+    pub(super) fn reload_for_takeover(&self) {
+        self.reload_inner(true);
+    }
+
+    fn reload_inner(&self, rotate: bool) {
         let Ok(_reload) = self.reload_lock.lock() else {
             self.invalidate();
             return;
@@ -380,6 +396,17 @@ impl PolicyStore {
         };
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         if self.known_digest() == Some(digest) {
+            if rotate {
+                if let Ok(mut current) = self.current.write() {
+                    if let Some((policy, known)) = current.as_mut() {
+                        if *known == digest {
+                            let mut next = (**policy).clone();
+                            next.epoch = hex::encode(rand::random::<[u8; 16]>());
+                            *policy = Arc::new(next);
+                        }
+                    }
+                }
+            }
             return;
         }
         match parse(&text) {
@@ -395,6 +422,7 @@ impl PolicyStore {
 
     fn install(&self, mut policy: Policy, digest: [u8; 32]) {
         policy.epoch = hex::encode(rand::random::<[u8; 16]>());
+        policy.receipt_epoch = hex::encode(rand::random::<[u8; 16]>());
         let capabilities = policy.capabilities.len();
         match self.current.write() {
             Ok(mut guard) => {

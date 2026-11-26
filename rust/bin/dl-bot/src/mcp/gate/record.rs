@@ -113,17 +113,39 @@ impl Recorder {
         &self,
         receipt: &ReceiptRequest,
         epoch: &str,
+        verdict: &super::Verdict,
     ) -> Option<AuthorizeResponse> {
         let binding = request_binding(&receipt.request)?;
+        let mut tx = self.pool.begin().await.ok()?;
+        let subjects: std::collections::BTreeSet<i64> = [
+            receipt.request.user_id.as_deref(),
+            receipt.request.target_user_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::parse::<i64>)
+        .collect::<Result<_, _>>()
+        .ok()?;
+        for user in subjects {
+            if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user)
+                .await
+                .ok()?
+            {
+                return None;
+            }
+        }
         let row: (bool, bool, bool) = sqlx::query_as(
             "UPDATE bot.access_gate_decisions SET delivery_state='acknowledged', allowed=true, reason='allowed', place_ok=proposed_place_ok
             WHERE decision_id=$1 AND caller=$2 AND receipt_binding=$3 AND receipt_epoch=$4
               AND delivery_state IN ('pending','acknowledged') AND receipt_until>clock_timestamp()
+              AND confirm_required=$5 AND shadow=$6 AND proposed_place_ok=$7
             RETURNING confirm_required,shadow,place_ok")
             .bind(&receipt.decision_id).bind(&receipt.request.caller).bind(binding).bind(epoch)
-            .fetch_optional(&self.pool).await.map_err(|error| {
+            .bind(verdict.confirm_required).bind(verdict.shadow).bind(verdict.place_ok)
+            .fetch_optional(&mut *tx).await.map_err(|error| {
                 tracing::warn!(code=?error.as_database_error().and_then(|e|e.code()),"audit receipt database refusal");
             }).ok()??;
+        tx.commit().await.ok()?;
         Some(AuthorizeResponse {
             decision_id: receipt.decision_id.clone(),
             allowed: true,
@@ -131,6 +153,26 @@ impl Recorder {
             confirm_required: row.0,
             shadow: row.1,
             place_ok: row.2,
+        })
+    }
+
+    pub async fn pending_refusal(
+        &self,
+        receipt: &ReceiptRequest,
+        reason: Reason,
+    ) -> Option<AuthorizeResponse> {
+        let binding = request_binding(&receipt.request)?;
+        let (confirm_required,shadow):(bool,bool)=sqlx::query_as(
+            "SELECT confirm_required,shadow FROM bot.access_gate_decisions WHERE decision_id=$1 AND caller=$2 AND receipt_binding=$3 AND delivery_state IN ('pending','acknowledged') AND receipt_until>clock_timestamp()")
+            .bind(&receipt.decision_id).bind(&receipt.request.caller).bind(binding)
+            .fetch_optional(&self.pool).await.ok()??;
+        Some(AuthorizeResponse {
+            decision_id: receipt.decision_id.clone(),
+            allowed: false,
+            reason,
+            confirm_required,
+            shadow,
+            place_ok: false,
         })
     }
 

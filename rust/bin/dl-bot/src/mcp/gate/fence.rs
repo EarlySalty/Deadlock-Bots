@@ -85,7 +85,6 @@ impl FencePublisher {
         let new_session = state.connection.is_none();
         if new_session {
             state.connection = Some(self.acquire().await?);
-            self.store.invalidate();
         }
         let mut connection = state.connection.take()?;
         let observed = Self::current(&mut connection).await.ok()?;
@@ -105,9 +104,15 @@ impl FencePublisher {
             state.published = observed.clone();
         }
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.reload())
-            .await
-            .ok()?;
+        tokio::task::spawn_blocking(move || {
+            if new_session {
+                store.reload_for_takeover();
+            } else {
+                store.reload();
+            }
+        })
+        .await
+        .ok()?;
         let snapshot = self.store.snapshot();
         let target = match &snapshot {
             Some((policy, digest)) => Published {
@@ -203,15 +208,56 @@ impl FencePublisher {
         }
     }
 
-    pub(super) async fn deliver_once<F>(
+    pub(super) async fn claim_projected_read(
+        &self,
+        decision: &ResourceDecision,
+        key: &str,
+    ) -> bool {
+        let Some((policy, digest)) = self.sync().await else {
+            return false;
+        };
+        if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
+            return false;
+        }
+        let (Ok(wire), Ok(expiry)) = (
+            serde_json::to_string(&decision.request),
+            i64::try_from(decision.expires_at_ms),
+        ) else {
+            return false;
+        };
+        sqlx::query_scalar::<_, bool>(
+            "SELECT brain_authority.claim_projected_read($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(&decision.decision_id)
+        .bind(key)
+        .bind(wire)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(expiry)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(super) async fn lookup_delivery(&self, key: &str, hash: &str) -> Option<(String, String)> {
+        sqlx::query_as("SELECT decision_id,state FROM brain_authority.delivery_lookup($1,$2)")
+            .bind(key)
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()?
+    }
+
+    pub(super) async fn deliver_once<F, E>(
         &self,
         decision: &ResourceDecision,
         key: &str,
         hash: &str,
-        effect: F,
+        effect: E,
     ) -> Option<String>
     where
         F: std::future::Future<Output = Option<String>>,
+        E: FnOnce(Option<String>) -> F,
     {
         let (policy, digest) = self.sync().await?;
         if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
@@ -238,16 +284,30 @@ impl FencePublisher {
             .execute(&mut *tx)
             .await
             .ok()?;
-        let current: bool = sqlx::query_scalar("SELECT brain_authority.delivery_current($1,$2)")
-            .bind(&decision.decision_id)
-            .bind(hash)
-            .fetch_one(&mut *tx)
-            .await
-            .ok()?;
-        if !current {
-            return Some("unknown".into());
-        }
-        let response = effect.await;
+        let body = if decision.request.projected_read() {
+            let wire = serde_json::to_string(&decision.request).ok()?;
+            let body: Option<String> =
+                sqlx::query_scalar("SELECT brain_authority.projected_delivery_body($1,$2)")
+                    .bind(&decision.decision_id)
+                    .bind(wire)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .ok()?;
+            Some(body?)
+        } else {
+            let current: bool =
+                sqlx::query_scalar("SELECT brain_authority.delivery_current($1,$2)")
+                    .bind(&decision.decision_id)
+                    .bind(hash)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .ok()?;
+            if !current {
+                return Some("unknown".into());
+            }
+            None
+        };
+        let response = effect(body).await;
         let state = if response.is_some() {
             "accepted"
         } else {
