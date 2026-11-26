@@ -189,7 +189,9 @@ async fn studio_local_host_auth_and_fanout(){
     sqlx::query("UPDATE community_clips.outbox SET not_before=clock_timestamp() WHERE guild_id='123' AND event_id=$1").bind(alert).execute(&pool).await.unwrap();
     mode.store(0,Ordering::SeqCst);
     assert!(worker.run_once_mode(&guild,&mux,false).await.unwrap());
-    assert_eq!(external.load(Ordering::SeqCst),1);
+    let status:Vec<(String,String,i64)>=sqlx::query_as("SELECT operation,state,generation FROM community_clips.discord_effects WHERE guild_id='123'").fetch_all(&pool).await.unwrap();
+    let pending:Vec<(String,i32,i64,bool)>=sqlx::query_as("SELECT event_type,attempts,lease_generation,delivered_at IS NOT NULL FROM community_clips.outbox WHERE guild_id='123'").fetch_all(&pool).await.unwrap();
+    assert_eq!(external.load(Ordering::SeqCst),1,"effects={status:?}, outbox={pending:?}, channel={:?}",discord.http.get_channel(serenity::all::ChannelId::new(333)).await);
     assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.discord_effects WHERE guild_id='123' AND operation='team:'||$1::text AND state='sent')").bind(alert).fetch_one(&pool).await.unwrap());
     assert!(!worker.run_once_mode(&guild,&mux,false).await.unwrap());
     let inbox=app.clone().oneshot(req("GET","/community-clips/team/inbox",&session,"","",Value::Null)).await.unwrap();
