@@ -448,7 +448,13 @@ async fn central_ingestion_project_publication_and_erasure() {
         queued
     );
     let publication: Uuid = serde_json::from_value(queued["publication_id"].clone()).unwrap();
+    let first = publisher.claim(&g).await.unwrap()[0].clone();
+    // Advance the disposable database lease clock rather than sleeping >5 min.
+    sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id=$1 AND publication_id=$2").bind(g.as_str()).bind(publication).execute(pool).await.unwrap();
+    let first_token:Uuid=serde_json::from_value(first["lease_token"].clone()).unwrap();
+    assert!(publisher.renew(&g,publication,first["lease_generation"].as_i64().unwrap(),first_token,"upload").await.is_err());
     let job = publisher.claim(&g).await.unwrap()[0].clone();
+    assert!(job["lease_generation"].as_i64().unwrap()>first["lease_generation"].as_i64().unwrap());
     assert_eq!(job["phase"], "upload");
     assert_eq!(job["metadata"]["visibility"], "private");
     let generation = job["lease_generation"].as_i64().unwrap();
@@ -461,6 +467,13 @@ async fn central_ingestion_project_publication_and_erasure() {
         .gate(&g, publication, generation + 1, token)
         .await
         .is_err());
+    assert_eq!(publisher.quota_wait(&g,publication,generation,token,1).await.unwrap()["duplicate"],false);
+    assert_eq!(publisher.quota_wait(&g,publication,generation,token,1).await.unwrap()["duplicate"],true);
+    assert!(publisher.quota_wait(&g,publication,generation,token,3).await.is_err());
+    assert!(publisher.quota_wait(&g,publication,generation,first_token,2).await.is_err());
+    assert!(publisher.gate(&g,publication,generation,token).await.is_err());
+    sqlx::query("UPDATE community_clips.publication_lease_history SET quota_until=clock_timestamp()-interval '1 second' WHERE guild_id=$1 AND publication_id=$2 AND generation=$3").bind(g.as_str()).bind(publication).bind(generation).execute(pool).await.unwrap();
+    assert!(publisher.gate(&g,publication,generation,token).await.unwrap());
     let mk_result = |job: &Value, visibility: &str| Event {
         version: 1,
         event_id: Uuid::new_v4(),
@@ -483,6 +496,34 @@ async fn central_ingestion_project_publication_and_erasure() {
         .gate(&g, publication, generation, token)
         .await
         .unwrap());
+    // Optional cross-process test: actual A router, actual F Worker/HttpBroker
+    // and local HTTP YouTube simulator. The fixture callback revokes rights
+    // between external visibility mutation and the F result POST.
+    if let Ok(binary)=std::env::var("CCS_FIX03_F_BINARY"){
+        assert!(binary.starts_with("/var/tmp/ccs-fix03-continuation-20261126/"));
+        let service=dl_community_clips::service::Service::new(central.clone(),g.clone(),"synthetic-publisher-token-0123456789").unwrap();
+        let revoke_pool=pool.clone();
+        let revoke_actor=a.clone();
+        let app=service.publisher_router().route("/fixture-revoke",axum::routing::post(move||{
+            let s=Store::new(revoke_pool.clone());let a=revoke_actor.clone();
+            async move {if s.revoke(&a,grant,"revoke-old").await.is_ok(){axum::http::StatusCode::NO_CONTENT}else{axum::http::StatusCode::CONFLICT}}
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}/",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move{
+            axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()
+        });
+        let fixture_job=job.to_string();
+        let output=tokio::task::spawn_blocking(move||std::process::Command::new(binary)
+            .args(["community_publish::tests::cross_a_f_revoked_public_result","--ignored","--exact","--nocapture"])
+            .env("CCS_FIX03_A_BASE",base).env("CCS_FIX03_JOB_JSON",fixture_job).output().unwrap()).await.unwrap();
+        server.abort();
+        assert!(output.status.success(),"F fixture stdout={} stderr={}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.publication_evidence WHERE guild_id=$1 AND publication_id=$2 AND evidence_only AND observed_visibility='public'").bind(g.as_str()).bind(publication).fetch_one(pool).await.unwrap();
+        assert_eq!(n,1);
+        println!("cross A/F: actual HTTP broker + YouTube simulator, revoked result and duplicate accepted once");
+    }
     // Revoke between last gate and the mocked result: preserve evidence, never announce.
     store.revoke(&a, grant, "revoke-old").await.unwrap();
     let late = mk_result(&job, "public");
@@ -560,6 +601,31 @@ async fn central_ingestion_project_publication_and_erasure() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn expired_effect_lease_blocks_project_and_deduplicates_incidents(){
+    use dl_community_clips::publishing::Publisher;
+    use sha2::{Digest,Sha256};
+    let db=dl_central_db::test_pool().await.unwrap();
+    let pool=db.pool();
+    setup(pool,"123").await;
+    let g=actor("123").guild_id;
+    let project=Uuid::new_v4();let id=Uuid::new_v4();let upload=Uuid::new_v4();let token=Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'fixture','publishing')").bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1)").bind(upload).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key,lease_generation) VALUES('123',$1,$2,repeat('a',64),'fixture','uploading','lease',1)").bind(id).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility,phase,lease_token_hash,lease_until) VALUES('123',$1,1,$2,'{}','{}','public','upload',$3,clock_timestamp()-interval '1 second')").bind(id).bind(upload).bind(Sha256::digest(token.as_bytes()).to_vec()).execute(pool).await.unwrap();
+    sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id='123' AND publication_id=$1").bind(id).execute(pool).await.unwrap();
+    let publisher=Publisher::new(pool.clone());
+    assert!(publisher.renew(&g,id,1,token,"upload").await.is_err());
+    for _ in 0..2{assert!(publisher.claim(&g).await.unwrap().as_array().unwrap().is_empty())}
+    let (state,gen):(String,i64)=sqlx::query_as("SELECT state,lease_generation FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+    assert_eq!((state.as_str(),gen),("uncertain",2));
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM community_clips.projects WHERE guild_id='123' AND project_id=$1").bind(project).fetch_one(pool).await.unwrap(),"blocked");
+    for _ in 0..2{sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES('123',$1,$2,'lease_expired_uncertain')").bind(Uuid::new_v4()).bind(id).execute(pool).await.unwrap();}
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.rights_incidents WHERE guild_id='123' AND publication_id=$1 AND reason_code='lease_expired_uncertain' AND resolved_at IS NULL").bind(id).fetch_one(pool).await.unwrap(),1);
 }
 
 #[tokio::test]
