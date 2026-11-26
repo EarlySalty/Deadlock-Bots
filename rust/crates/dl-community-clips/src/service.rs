@@ -72,6 +72,9 @@ impl Service {
         Router::new()
             .route("/internal/master/v1/community-clips/privacy/publisher-events", get(publisher_erasure_events))
             .route("/internal/master/v1/community-clips/privacy/publisher-ack", post(publisher_erasure_ack))
+            // Evidence-only result handling remains available with activation off.
+            .route("/internal/master/v1/community-clips/publish-results", post(publish_evidence))
+            .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
@@ -89,6 +92,7 @@ impl Service {
                 "/internal/master/v1/community-clips/publish-results",
                 post(publish_result),
             )
+            .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
             .route(
                 "/internal/master/v1/community-clips/publish-jobs/{id}/gate",
                 post(publish_gate),
@@ -371,6 +375,15 @@ async fn publish_result(
         }
         .await,
     )
+}
+async fn publish_evidence(
+    State(s): State<Service>, value: Result<Json<Event>, JsonRejection>,
+) -> HttpResponse {
+    respond(async {
+        let e = body(value)?;
+        e.validate(&s.guild)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).evidence(e).await
+    }.await)
 }
 #[derive(Deserialize)]
 struct LeaseProof {

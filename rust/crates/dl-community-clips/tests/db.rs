@@ -483,9 +483,18 @@ async fn central_ingestion_project_publication_and_erasure() {
         .gate(&g, publication, generation, token)
         .await
         .unwrap());
-    // Revoke between last gate and the mocked result. Never report public.
+    // Revoke between last gate and the mocked result: preserve evidence, never announce.
     store.revoke(&a, grant, "revoke-old").await.unwrap();
-    assert!(publisher.result(mk_result(&job, "public")).await.is_err());
+    let late = mk_result(&job, "public");
+    let mut wrong = late.clone();
+    wrong.payload["lease_token"] = json!(Uuid::new_v4());
+    assert!(publisher.result(wrong).await.is_err());
+    assert_eq!(publisher.result(late.clone()).await.unwrap()["evidence_only"], true);
+    assert_eq!(publisher.result(late).await.unwrap()["duplicate"], true);
+    let observed: Option<String> = sqlx::query_scalar(
+        "SELECT observed_visibility FROM community_clips.publication_evidence WHERE publication_id=$1 AND evidence_only",
+    ).bind(publication).fetch_one(pool).await.unwrap();
+    assert_eq!(observed.as_deref(), Some("public"));
     assert_eq!(
         editor.publication(&a, publication).await.unwrap()["state"],
         "uncertain"
