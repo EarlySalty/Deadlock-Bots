@@ -496,7 +496,7 @@ async fn a21_typed_authority_import_staging_contract() {
     };
     use a21_brain_job::knowledge_ingest::{
         self as ingest,
-        authority_admission::{exercise_rollback_only, request_for, Admission},
+        authority_admission::{exercise_rollback_only, request_for, Admission, RollbackFixture},
         Approval, ApprovalAuthority, Classification, Entry, Manifest, Provenance,
     };
     use a21_brain_policy::resource_authority::ResourceAuthorityClient;
@@ -632,11 +632,13 @@ async fn a21_typed_authority_import_staging_contract() {
     }
     exercise_rollback_only(
         &stage_pool,
-        origin.clone(),
-        RESOURCE_TEST_TOKEN.into(),
-        repo.path().into(),
-        manifest.clone(),
-        "staging-ok".into(),
+        RollbackFixture {
+            origin: origin.clone(),
+            credential: RESOURCE_TEST_TOKEN.into(),
+            repo: repo.path().into(),
+            manifest: manifest.clone(),
+            request_id: "staging-ok".into(),
+        },
         FixtureClassification,
         || Ok(()),
     )
@@ -717,11 +719,13 @@ async fn a21_typed_authority_import_staging_contract() {
     let revoked_file = policy_file.clone();
     let revoked = exercise_rollback_only(
         &stage_pool,
-        origin.clone(),
-        RESOURCE_TEST_TOKEN.into(),
-        repo.path().into(),
-        manifest.clone(),
-        "staging-revoked".into(),
+        RollbackFixture {
+            origin: origin.clone(),
+            credential: RESOURCE_TEST_TOKEN.into(),
+            repo: repo.path().into(),
+            manifest: manifest.clone(),
+            request_id: "staging-revoked".into(),
+        },
         FixtureClassification,
         move || {
             std::fs::remove_file(revoked_file)?;
@@ -935,24 +939,31 @@ async fn a21_typed_authority_import_staging_contract() {
 /// Real max-size request and full Git -> Gate -> projection transaction.
 #[tokio::test]
 async fn a21_full_4096_manifest_fenced_projection() {
-    a21_full_manifest(4096, None, false).await;
+    a21_full_manifest(4096, None, false, false).await;
 }
 
 #[tokio::test]
 async fn a21_full_647_manifest_fenced_projection() {
-    a21_full_manifest(647, None, false).await;
+    a21_full_manifest(647, None, false, false).await;
 }
 
 mod a21_projection_fault;
 #[tokio::test]
 async fn a21_commit_fault_before_server_commit() {
-    a21_full_manifest(2, Some(a21_projection_fault::Fault::BeforeCommit), false).await;
+    a21_full_manifest(
+        2,
+        Some(a21_projection_fault::Fault::BeforeCommit),
+        false,
+        false,
+    )
+    .await;
 }
 #[tokio::test]
 async fn a21_commit_fault_after_server_commit() {
     a21_full_manifest(
         2,
         Some(a21_projection_fault::Fault::AfterServerCommit),
+        false,
         false,
     )
     .await;
@@ -961,13 +972,20 @@ async fn a21_commit_fault_after_server_commit() {
 mod a21_physical_restore;
 #[tokio::test]
 async fn a21_physical_backup_restore_epoch_and_receipt() {
-    a21_full_manifest(2, None, true).await;
+    a21_full_manifest(2, None, true, false).await;
+}
+
+mod a21_projected_consumer;
+#[tokio::test]
+async fn a21_actual_writer_projected_read_materialize_deliver() {
+    a21_full_manifest(2, None, false, true).await;
 }
 
 async fn a21_full_manifest(
     size: usize,
     fault: Option<a21_projection_fault::Fault>,
     physical_restore: bool,
+    projected_read: bool,
 ) {
     use a21_brain_contracts::{
         resource_authority::Stage,
@@ -1088,10 +1106,23 @@ async fn a21_full_manifest(
             r.resource_id, r.profile_id, r.revision_sha256
         ));
     }
+    if projected_read {
+        policy_text=policy_text.replace("allow_activation = true","allow_activation = true\nallow_projected_synthetic_read = true")
+            .replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]", "allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"role\",id=\"6\"}]")
+            .replace("operations = [\"import\"]","operations = [\"import\",\"read\"]\nprojected_read_stages = [\"prefilter\",\"materialize\",\"deliver\"]")
+            .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"synthetic-read\"]")
+            .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-projection-dm\"]");
+    }
     assert!(policy_text.len() < 2 * 1024 * 1024);
     let f = fixture(Some(&policy_text), true, CACHE_MS).await;
     let pool = f.db.pool();
     install_projection_fixture(pool).await.unwrap();
+    if projected_read {
+        sqlx::raw_sql(include_str!("projected_read.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
     let (writer, reader) = ingest::authority_admission::fixture_projection_roles(pool)
         .await
         .unwrap();
@@ -1224,6 +1255,10 @@ async fn a21_full_manifest(
                 .await
                 .unwrap();
         assert_eq!(count, expected, "{table}");
+    }
+    if projected_read {
+        a21_projected_consumer::exercise(&f, &writer, &request, &manifest, repo.path()).await;
+        return;
     }
     if physical_restore {
         a21_physical_restore::exercise(pool, &f.dir.path().join("access-gate.toml"))
