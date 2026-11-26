@@ -625,6 +625,15 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         request: &DiscordConversationRequest,
     ) -> Result<ConversationReply, BrainError> {
+        // The pinned older producer did not require the notice target channel
+        // to match the Discord identity. Reject before any request or images.
+        if let DiscordConversation::InviteNotice { notice } = &request.task {
+            if let crate::NoticeTarget::Reply { channel_id, .. } = notice.target {
+                if channel_id != request.channel_id {
+                    return Err(classified_backend_error("vertrag"));
+                }
+            }
+        }
         tokio::time::timeout(self.timeout, async {
             let _permit = self
                 .admission

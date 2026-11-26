@@ -8,7 +8,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "brain-contracts 0.1.0",
- "brain-policy",
+ "brain-policy 0.1.0",
  "brain-storage",
  "reqwest",
  "scraper 0.20.0",
@@ -444,6 +444,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-api"
+version = "0.1.0"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
+dependencies = [
+ "axum",
+ "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "brain-kernel",
+ "brain-policy 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "brain-client"
 version = "0.1.0"
 source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
@@ -483,6 +499,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-kernel"
+version = "0.1.0"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
+dependencies = [
+ "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "brain-policy 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "serde_json",
+]
+
+[[package]]
 name = "brain-policy"
 version = "0.1.0"
 dependencies = [
@@ -491,6 +517,17 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "brain-policy"
+version = "0.1.0"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f#397d00a1ecff01cca322103554f0a375ceaa303f"
+dependencies = [
+ "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "hex",
  "sha2 0.10.9",
  "thiserror 1.0.69",
 ]
@@ -1512,7 +1549,7 @@ dependencies = [
  "async-trait",
  "axum",
  "brain-contracts 0.1.0",
- "brain-policy",
+ "brain-policy 0.1.0",
  "chrono",
  "dl-access-gate",
  "dl-activity",
@@ -1554,8 +1591,12 @@ name = "dl-brain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "brain-api",
  "brain-client",
  "brain-contracts 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
+ "brain-kernel",
+ "brain-policy 0.1.0 (git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=397d00a1ecff01cca322103554f0a375ceaa303f)",
  "chrono",
  "chrono-tz",
  "image",
@@ -3447,7 +3488,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -5486,7 +5527,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.40",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -5524,7 +5565,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -7220,7 +7261,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -8442,7 +8483,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
