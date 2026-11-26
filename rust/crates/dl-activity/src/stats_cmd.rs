@@ -698,6 +698,20 @@ impl StatsReply {
     }
 }
 
+/// This prefix transport only has ChannelSender, never an actor-bound private
+/// output capability. Neither Discord role flags nor a self-target authorize
+/// publication to the originating channel.
+const PROTECTED_ACTIVITY_UNAVAILABLE: &str = "Personenbezogene Aktivitätsdaten sind über diesen Kanal nicht verfügbar.";
+
+fn requires_protected_activity_delivery(command: &str) -> bool {
+    matches!(command,
+        "!useranalysis" | "!ua" | "!analyze" | "!myactivity"
+        | "!messagestats" | "!msgstats" | "!memberevents" | "!mevents"
+        | "!checkping" | "!smartping" | "!tleaderboard" | "!tlb" | "!texttop"
+        | "!serverstats"
+    )
+}
+
 pub struct ActivityStatsCommands {
     store: ActivityStatsStore,
     port: Arc<dyn NamePort>,
@@ -721,6 +735,14 @@ impl ActivityStatsCommands {
         can_manage_guild: bool,
     ) -> Option<StatsReply> {
         let root = content.split_whitespace().next()?.to_lowercase();
+        // Fail closed before target parsing, name resolution, DB reads or a ping
+        // effect. The existing public prefix transport cannot prove a private
+        // recipient or a fresh operation-specific authorization. Retain the
+        // renderers for future typed central-authority integration, not an
+        // independent ACL or a caller-supplied "authorized" boolean.
+        if requires_protected_activity_delivery(&root) {
+            return Some(StatsReply::text(PROTECTED_ACTIVITY_UNAVAILABLE));
+        }
         match root.as_str() {
             "!useranalysis" | "!ua" | "!analyze" => {
                 Some(self.useranalysis(content, guild_id, author_id).await)
@@ -1271,7 +1293,8 @@ impl ActivityStatsCommands {
 }
 
 /// `MessageEvent`-Subscriber für die Aktivitäts-/Text-Stats-Befehle.
-/// Kein generelles Admin-Gate — nur `!serverstats` prüft `author_is_admin`.
+/// Personenbezogene Befehle sind bis zu einem autorisierten privaten
+/// Ausgabepfad fail-closed (auch bei gesetzten Rollenflags).
 pub fn spawn_command(
     commands: Arc<ActivityStatsCommands>,
     dispatcher: &Dispatcher,
@@ -1320,6 +1343,39 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "testing")]
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn agent18_activity_public_prefix_never_resolves_or_reads_subjects() {
+        struct ForbiddenNames;
+        #[async_trait::async_trait]
+        impl NamePort for ForbiddenNames {
+            async fn resolve_names(&self, _: &[u64]) -> HashMap<u64, String> {
+                panic!("protected name lookup must not run");
+            }
+            async fn guild_name(&self, _: u64) -> Option<String> {
+                panic!("protected guild lookup must not run");
+            }
+        }
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://fixture:fixture@127.0.0.1:1/fixture")
+            .unwrap();
+        pool.close().await;
+        let commands = ActivityStatsCommands::new(pool, Arc::new(ForbiddenNames));
+        for root in ["!useranalysis", "!ua", "!analyze", "!myactivity", "!messagestats",
+            "!msgstats", "!memberevents", "!mevents", "!checkping", "!smartping",
+            "!tleaderboard", "!tlb", "!texttop", "!serverstats"] {
+            for (guild, actor, admin, manage) in [(1, 42, false, false), (1, 99, false, true), (2, 99, true, true)] {
+                for args in ["", " <@42>", " <@77> -1", " 999"] {
+                    let result = commands.reply_for(&format!("{}{args}", root.to_uppercase()), guild, actor, admin, manage, manage)
+                        .await.expect("recognized protected prefix");
+                    assert_eq!(result.content.as_deref(), Some(PROTECTED_ACTIVITY_UNAVAILABLE));
+                    assert!(result.embeds.is_empty());
+                    assert!(result.post_send.is_none());
+                }
+            }
+        }
+        assert!(commands.reply_for("!unrelated", 1, 42, true, true, true).await.is_none());
+    }
 
     #[test]
     fn format_trenner() {
@@ -1542,13 +1598,15 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "testing")]
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
-    async fn serverstats_erlaubt_manage_guild_ohne_admin() -> Result<(), Box<dyn std::error::Error>>
+    async fn serverstats_manage_guild_allein_erlaubt_keine_veroeffentlichung() -> Result<(), Box<dyn std::error::Error>>
     {
         let (_db, pool) = stats_test_db().await?;
         let reply = commands(pool)
             .reply_for("!serverstats", 1, 42, false, false, true)
             .await;
-        assert!(reply.is_some());
+        let reply = reply.expect("protected command denial");
+        assert_eq!(reply.content.as_deref(), Some(PROTECTED_ACTIVITY_UNAVAILABLE));
+        assert!(reply.embeds.is_empty());
         Ok(())
     }
 
@@ -1563,10 +1621,8 @@ mod tests {
         let day = now.weekday().num_days_from_monday();
         seed_ping_pattern(&pool, hour, day).await?;
 
-        let reply = commands(pool.clone())
-            .reply_for("!smartping <@42>", 1, 99, false, true, false)
-            .await
-            .expect("reply");
+        // Preserve the private renderer contract without exposing it via the public prefix.
+        let reply = commands(pool.clone()).smartping("!smartping <@42>").await;
         let expected = format!("<@42> {SMARTPING_PING_MESSAGE_PLACEHOLDER}");
         assert_eq!(reply.content.as_deref(), Some(expected.as_str()));
         let row = ping_row(&pool).await?;
@@ -1578,7 +1634,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "testing")]
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
-    async fn smartping_sendfehler_verbraucht_rate_limit_nicht(
+    async fn smartping_public_denial_verbraucht_rate_limit_nicht(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (_db, pool) = stats_test_db().await?;
         let now = chrono::Utc::now().naive_utc();
