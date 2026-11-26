@@ -11,12 +11,20 @@ async fn studio_local_host_auth_and_fanout(){
     let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool().clone();
     sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true),('456','99',false)").execute(&pool).await.unwrap();
     let calls=Arc::new(AtomicUsize::new(0));let external=Arc::new(AtomicUsize::new(0));
-    let counts=calls.clone();let effects=external.clone();let mode=Arc::new(AtomicUsize::new(0));let m=mode.clone();
+    let counts=calls.clone();let effects=external.clone();let mode=Arc::new(AtomicUsize::new(0));let m=mode.clone();let member_calls=Arc::new(AtomicUsize::new(0));let mc=member_calls.clone();let fixture_pool=pool.clone();
     let simulator=Router::new().fallback(move |req:Request| {
-        let counts=counts.clone();let effects=effects.clone();let m=m.clone();
+        let counts=counts.clone();let effects=effects.clone();let m=m.clone();let mc=mc.clone();let fp=fixture_pool.clone();
         async move{
             let path=req.uri().path().to_string();
             match path.as_str(){
+                // Test-only simulator control, bound to loopback, never in product router.
+                "/fixture/control/0"|"/fixture/control/1"|"/fixture/control/2"=>{
+                    let phase=path.rsplit('/').next().unwrap().parse::<usize>().unwrap();
+                    m.store(phase,Ordering::SeqCst);
+                    sqlx::query("UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='123'").execute(&fp).await.unwrap();
+                    Json(json!({"member_calls":mc.load(Ordering::SeqCst)})).into_response()
+                }
+                "/fixture/stats"=>Json(json!({"member_calls":mc.load(Ordering::SeqCst)})).into_response(),
                 "/internal/v1/discord/initiate"=>{
                     if req.headers().get("X-Internal-Token").and_then(|v|v.to_str().ok())!=Some("fixture-relay-token-only-aaaaaaaaaaa"){return StatusCode::FORBIDDEN.into_response()}
                     counts.fetch_add(1,Ordering::SeqCst);
@@ -28,6 +36,7 @@ async fn studio_local_host_auth_and_fanout(){
                     Json(json!({"discord_id":"42","discord_name":"Fixture"})).into_response()
                 }
                 _ if path.ends_with("/guilds/123/members/42")=>{
+                    mc.fetch_add(1,Ordering::SeqCst);
                     if m.load(Ordering::SeqCst)==1{return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture outage"}))).into_response()}
                     if m.load(Ordering::SeqCst)==2{return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"message":"rate limited","retry_after":0.1,"global":false}))).into_response()}
                     let mut value=serde_json::to_value(serenity::all::Member::default()).unwrap();
@@ -102,6 +111,9 @@ async fn studio_local_host_auth_and_fanout(){
     assert_eq!(app.clone().oneshot(req("POST",create,&session,csrf,"https://example.invalid",json!({"title":"blocked"}))).await.unwrap().status(),StatusCode::FORBIDDEN);
     assert!(!app.clone().oneshot(req("GET","/api/community-clips/v1/guilds/456/dashboard",&session,"","",Value::Null)).await.unwrap().status().is_success());
     assert_eq!(app.clone().oneshot(req("GET","/community-clips/owner/config",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::OK);
+    sqlx::query("SELECT community_clips.health_episode('123','storage_budget',true)").execute(&pool).await.unwrap();
+    // Leave the alert available for UI ACK; defer delivery until the retry test below.
+    sqlx::query("UPDATE community_clips.outbox SET not_before=clock_timestamp()+interval '1 hour' WHERE guild_id='123' AND event_type='team.alert'").execute(&pool).await.unwrap();
     {
         let ul=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let al=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -129,8 +141,9 @@ async fn studio_local_host_auth_and_fanout(){
         let mut up=false;
         for _ in 0..100{if tokio::net::TcpStream::connect(("127.0.0.1",port)).await.is_ok(){up=true;break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
         assert!(up);
-        let mut browser=tokio::process::Command::new("/usr/bin/timeout").arg("90s").arg("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/src/community_clips_runtime/host_browser.cjs")).arg(port.to_string()).env("HOME",d.path()).kill_on_drop(true).spawn().unwrap();
+        let mut browser=tokio::process::Command::new("/usr/bin/timeout").arg("210s").arg("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/src/community_clips_runtime/host_browser.cjs")).arg(port.to_string()).arg(addr.port().to_string()).env("HOME",d.path()).kill_on_drop(true).spawn().unwrap();
         assert!(browser.wait().await.unwrap().success());
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.audit WHERE guild_id='123' AND action='team_alert.ack'").fetch_one(&pool).await.unwrap(),1);
         tls.kill().await.unwrap();let _=tls.wait().await;u.abort();a.abort();
     }
     // Ten independent concurrent requests through the actual host middleware.
