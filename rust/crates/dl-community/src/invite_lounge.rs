@@ -523,7 +523,6 @@ impl InviteLoungeWatcher {
                 code,
                 existing_hint.unwrap_or(false),
                 now,
-                (self.clock_millis)(),
             );
             if wants_hint
                 && existing_hint.is_none()
@@ -994,7 +993,11 @@ impl InviteLoungeWatcher {
         };
         request.phase = Phase::Expired;
         let message_id = request.message_id;
-        expired.last_result = Some("Verspätete Bitte ohne Versand beendet".into());
+        expired.last_result = Some(if previous.status.wait.is_some() {
+            "Wartefenster beendet; Versandausgang nicht bestätigt".into()
+        } else {
+            "Verspätete Bitte ohne Versand beendet".into()
+        });
         if self
             .store
             .compare_exchange(user_id, Some(previous), &expired)
@@ -1021,10 +1024,7 @@ impl InviteLoungeWatcher {
         };
         let since = previous.dispatch_started_at_millis.unwrap_or(0) / 1000;
         let progress = self.store.steam_progress(code, since).await?;
-        match after_progress(wait, progress, now) {
-            Step::Dispatch => self.send_invite(user_id, previous, now).await,
-            step => self.settle(user_id, previous, step).await,
-        }
+        self.settle(user_id, previous, after_progress(wait, progress, now)).await
     }
 
     async fn settle(&self, user_id: u64, previous: &LoungeState, step: Step) -> Result<(), String> {
@@ -1167,7 +1167,7 @@ impl InviteLoungeWatcher {
             .await;
         let outcome = match &result {
             Ok(text) => text.clone(),
-            Err(err) => format!("Fehlgeschlagen: {err}"),
+            Err(_) => "Versandausgang unbekannt; keine automatische Wiederholung".into(),
         };
         let finished_at = (self.clock_millis)();
         let step = after_invite(classify_invite_reply(&result), finished_at / 1000);
@@ -1416,9 +1416,16 @@ fn update_state(
     code: Option<String>,
     existing_hint: bool,
     now: i64,
-    now_millis: i64,
 ) -> bool {
     state.last_seen = event.message_id;
+    // Neither elapsed wall time nor a new chat message is a terminal
+    // dispatch result. Preserve the original recipient while reconciling.
+    if state.request.as_ref().is_some_and(|request| {
+        request.phase == Phase::Dispatching
+            || (request.phase == Phase::Pending && state.status.wait.is_some())
+    }) {
+        return false;
+    }
     let request_before = state.request.as_ref().map(|request| request.message_id);
     let has_message_code = code.is_some();
     let code_changed = code
@@ -1436,13 +1443,7 @@ fn update_state(
                 .last_dispatch_finished_at_millis
                 .is_some_and(|finished| event.created_at_millis <= finished);
         let replace = state.request.as_ref().is_none_or(|request| {
-            let active_dispatch = request.phase == Phase::Dispatching
-                && state
-                    .dispatch_started_at_millis
-                    .is_some_and(|started| now_millis.saturating_sub(started) < 120_000);
-            !active_dispatch
-                && !arrived_during_dispatch
-                && (direct || request.phase == Phase::WaitingForCode)
+            !arrived_during_dispatch && (direct || request.phase == Phase::WaitingForCode)
         });
         if replace {
             let continuing_direct = state
@@ -1535,7 +1536,6 @@ fn apply_step(state: &mut LoungeState, step: Step) -> Option<Notice> {
         Step::Finish(notice) => (Phase::Attempted, None, None, notice),
         Step::Wait { wait, at, notice } => (Phase::Pending, Some(wait), Some(at), notice),
         Step::Expire => (Phase::Expired, None, None, None),
-        Step::Dispatch => return None,
     };
     let request = state.request.as_mut()?;
     request.phase = phase;

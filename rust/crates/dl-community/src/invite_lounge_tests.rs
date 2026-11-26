@@ -700,7 +700,7 @@ async fn audit_und_dispatch_task_blocken_und_antwort_bleibt_erhalten() {
 }
 
 #[tokio::test]
-async fn steam_ausfall_bleibt_still_offen_und_versucht_spaeter_erneut() {
+async fn steam_ausfall_bleibt_unbekannt_ohne_erneuten_versand() {
     let (watcher, store, port, invite, brain) = setup_scripted();
     invite.fail.store(true, Ordering::SeqCst);
     watcher
@@ -719,7 +719,7 @@ async fn steam_ausfall_bleibt_still_offen_und_versucht_spaeter_erneut() {
     assert!(state
         .last_result
         .expect("Ergebnis gespeichert")
-        .contains("Fehlgeschlagen"));
+        .contains("Versandausgang unbekannt"));
     assert_eq!(
         state.request.expect("Bitte vorhanden").phase,
         Phase::Pending
@@ -733,15 +733,22 @@ async fn steam_ausfall_bleibt_still_offen_und_versucht_spaeter_erneut() {
         .poll_due(NOW + RETRY_SECONDS)
         .await
         .expect("Testzustand und Testports erfüllen den erwarteten Vertrag");
-    assert_eq!(invite.calls.lock().await.len(), 2);
+    assert_eq!(invite.calls.lock().await.len(), 1);
     assert!(notices(&brain).is_empty());
     assert!(status_updates(&brain).is_empty());
+    // A positive ledger observation may reconcile the original attempt,
+    // but never a fresh dispatch, including after a changed chat code.
+    watcher
+        .handle_message(message(2, NOW + RETRY_SECONDS + 1, "Kannst du mich auch einladen? 222222222"), NOW + RETRY_SECONDS + 1, Some(false))
+        .await.unwrap();
+    assert_eq!(store.load(USER).await.unwrap().unwrap().friend_code.as_deref(), Some("123456789"));
     invite.fail.store(false, Ordering::SeqCst);
+    store.progress.lock().await.outcome = Some(SteamOutcome::Sent);
     watcher
         .poll_due(NOW + 2 * RETRY_SECONDS)
         .await
         .expect("Testzustand und Testports erfüllen den erwarteten Vertrag");
-    assert_eq!(invite.calls.lock().await.len(), 3);
+    assert_eq!(invite.calls.lock().await.len(), 1);
     assert_eq!(
         status_updates(&brain),
         vec![InviteLoungeUpdate::Status {
@@ -1717,7 +1724,10 @@ async fn postgres_zustand_claim_und_bekannter_freundescode() {
 
 #[tokio::test]
 async fn direkte_bitte_waehrend_dispatch_startet_keinen_zweiten_versuch() {
-    let (watcher, store, _, invite) = setup();
+    let (mut watcher, store, _, invite) = setup();
+    let clock = Arc::new(AtomicI64::new(NOW * 1000));
+    let reader = clock.clone();
+    watcher.clock_millis = Arc::new(move || reader.load(Ordering::SeqCst));
     invite.hold.store(true, Ordering::SeqCst);
     let initial = watcher.handle_message(
         message(1, NOW, "Kannst du mich einladen? 123456789"),
@@ -1726,10 +1736,11 @@ async fn direkte_bitte_waehrend_dispatch_startet_keinen_zweiten_versuch() {
     );
     let during = async {
         invite.started.notified().await;
+        clock.store((NOW + 121) * 1000, Ordering::SeqCst);
         watcher
             .handle_message(
-                message(2, NOW + 1, "Kannst du mich auch einladen?"),
-                NOW + 1,
+                message(2, NOW + 121, "Kannst du mich auch einladen? 222222222"),
+                NOW + 121,
                 Some(false),
             )
             .await
@@ -1745,6 +1756,7 @@ async fn direkte_bitte_waehrend_dispatch_startet_keinen_zweiten_versuch() {
         .expect("Testzustand und Testports erfüllen den erwarteten Vertrag")
         .expect("Testzustand und Testports erfüllen den erwarteten Vertrag");
     assert_eq!(state.last_seen, 2);
+    assert_eq!(state.friend_code.as_deref(), Some("123456789"));
     assert_eq!(
         state
             .request

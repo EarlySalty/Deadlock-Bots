@@ -287,7 +287,6 @@ pub(super) enum Step {
         at: i64,
         notice: Option<Notice>,
     },
-    Dispatch,
     Expire,
 }
 
@@ -300,7 +299,7 @@ pub(super) fn after_invite(reply: InviteReply, now: i64) -> Step {
     match reply {
         InviteReply::FriendRequest => delivery(Some(Notice::FriendRequest)),
         InviteReply::Busy => delivery(None),
-        InviteReply::Unreachable => Step::Wait {
+        InviteReply::Unreachable | InviteReply::Unclear => Step::Wait {
             wait: SteamWait::Retry,
             at: now + RETRY_SECONDS,
             notice: None,
@@ -309,7 +308,6 @@ pub(super) fn after_invite(reply: InviteReply, now: i64) -> Step {
         InviteReply::AlreadyInvited => Step::Finish(Some(Notice::AlreadyInvited)),
         InviteReply::InvalidCode => Step::Finish(Some(Notice::InvalidCode)),
         InviteReply::Rejected => Step::Finish(Some(Notice::Rejected)),
-        InviteReply::Unclear => Step::Finish(None),
     }
 }
 
@@ -319,16 +317,20 @@ pub(super) fn after_progress(wait: SteamWait, progress: SteamProgress, now: i64)
         Some(SteamOutcome::AlreadyHasGame) => Step::Finish(Some(Notice::AlreadyInvited)),
         Some(SteamOutcome::Rejected) => Step::Finish(Some(Notice::Rejected)),
         Some(SteamOutcome::Expired) => Step::Finish(Some(Notice::NotAccepted)),
+        None if progress.invited && !progress.open => Step::Finish(Some(Notice::Invite)),
+        // The legacy Retry state now means reconciliation only: a missing
+        // record is not evidence that Steam did not accept the mutation.
+        None if wait == SteamWait::Retry => Step::Wait {
+            wait,
+            at: now + RETRY_SECONDS,
+            notice: None,
+        },
         None if progress.open => Step::Wait {
             wait: SteamWait::Delivery,
             at: now + FOLLOW_UP_SECONDS,
             notice: None,
         },
-        None if progress.invited => Step::Finish(Some(Notice::Invite)),
-        None => match wait {
-            SteamWait::Retry => Step::Dispatch,
-            SteamWait::Delivery => Step::Finish(None),
-        },
+        None => Step::Finish(None),
     }
 }
 
@@ -458,20 +460,16 @@ mod tests {
             open: true,
             ..SteamProgress::default()
         };
-        for wait in [SteamWait::Delivery, SteamWait::Retry] {
+        assert_eq!(
+            after_progress(SteamWait::Delivery, open, NOW),
+            Step::Wait { wait: SteamWait::Delivery, at: NOW + FOLLOW_UP_SECONDS, notice: None }
+        );
+        for progress in [open, SteamProgress::default()] {
             assert_eq!(
-                after_progress(wait, open, NOW),
-                Step::Wait {
-                    wait: SteamWait::Delivery,
-                    at: NOW + FOLLOW_UP_SECONDS,
-                    notice: None
-                }
+                after_progress(SteamWait::Retry, progress, NOW),
+                Step::Wait { wait: SteamWait::Retry, at: NOW + RETRY_SECONDS, notice: None }
             );
         }
-        assert_eq!(
-            after_progress(SteamWait::Retry, SteamProgress::default(), NOW),
-            Step::Dispatch
-        );
     }
 
     #[test]
