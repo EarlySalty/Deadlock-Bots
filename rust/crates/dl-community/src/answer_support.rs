@@ -314,6 +314,7 @@ pub(crate) mod test_brain {
             Self::replying(vec![Err(BrainError::Backend("scripted".into()))])
         }
 
+        #[cfg(feature = "testing")]
         pub(crate) fn gate_first_call(&self) -> (Arc<Notify>, Arc<Notify>) {
             let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
             *self.gate.lock().expect("gate") = Some(gate.clone());

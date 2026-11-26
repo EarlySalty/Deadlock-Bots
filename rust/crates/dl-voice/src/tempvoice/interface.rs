@@ -787,12 +787,15 @@ impl PanelHandler {
         }
     }
 
-    async fn owned_lane_of(&self, interaction: &BridgeInteraction) -> Result<u64, BridgeReply> {
+    async fn owned_lane_of(
+        &self,
+        interaction: &BridgeInteraction,
+    ) -> Result<u64, Box<BridgeReply>> {
         let Some(lane) = self.lane_of(interaction).await else {
-            return Err(BridgeReply::ephemeral_text(NOT_IN_LANE));
+            return Err(Box::new(BridgeReply::ephemeral_text(NOT_IN_LANE)));
         };
         if !self.can_manage_lane(interaction, lane).await {
-            return Err(BridgeReply::ephemeral_text(NOT_OWNER));
+            return Err(Box::new(BridgeReply::ephemeral_text(NOT_OWNER)));
         }
         Ok(lane)
     }
@@ -825,12 +828,12 @@ impl PanelHandler {
         &self,
         lane: u64,
         expected: Option<ModerationContext>,
-    ) -> Result<(), BridgeReply> {
+    ) -> Result<(), Box<BridgeReply>> {
         if let Some(expected) = expected {
             if self.moderation_context(lane).await != expected {
-                return Err(BridgeReply::ephemeral_text(
+                return Err(Box::new(BridgeReply::ephemeral_text(
                     "Der Call oder sein Owner hat sich geändert. Öffne die Aktion bitte neu.",
-                ));
+                )));
             }
         }
         Ok(())
@@ -840,7 +843,7 @@ impl PanelHandler {
         &self,
         interaction: &BridgeInteraction,
         expected: Option<ModerationContext>,
-    ) -> Result<Option<u64>, BridgeReply> {
+    ) -> Result<Option<u64>, Box<BridgeReply>> {
         if expected.is_some() {
             let lane = self.owned_lane_of(interaction).await?;
             self.check_moderation_context(lane, expected).await?;
@@ -920,15 +923,17 @@ impl PanelHandler {
     async fn ranked_owned_lane_of(
         &self,
         interaction: &BridgeInteraction,
-    ) -> Result<u64, BridgeReply> {
+    ) -> Result<u64, Box<BridgeReply>> {
         let lane = self.owned_lane_of(interaction).await?;
         if self.engine.lane_snapshot(lane).await.is_none() {
-            return Err(BridgeReply::ephemeral_text(NOT_IN_LANE));
+            return Err(Box::new(BridgeReply::ephemeral_text(NOT_IN_LANE)));
         }
         if self.engine.lane_is_ranked(lane).await {
             Ok(lane)
         } else {
-            Err(BridgeReply::ephemeral_text(TV_RANK_GATE_ONLY_RANKED))
+            Err(Box::new(BridgeReply::ephemeral_text(
+                TV_RANK_GATE_ONLY_RANKED,
+            )))
         }
     }
 
@@ -1199,7 +1204,7 @@ impl InteractionHandler for PanelHandler {
             "tv_rank_gate" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 if engine.rank_gate_active(lane).await {
                     return match engine.clear_rank_gate(interaction.guild_id, lane).await {
@@ -1219,7 +1224,7 @@ impl InteractionHandler for PanelHandler {
             "tv_rank_gate_rank" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(rank) = interaction.values.first().cloned() else {
                     return BridgeReply::ephemeral_text(TV_RANK_GATE_INVALID);
@@ -1248,7 +1253,7 @@ impl InteractionHandler for PanelHandler {
             "tv_rank_gate_tolerance" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(tolerance) = interaction
                     .values
@@ -1278,7 +1283,7 @@ impl InteractionHandler for PanelHandler {
             "tv_rank_gate_confirm" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let pending = self
                     .pending_rank_gate
@@ -1482,7 +1487,7 @@ impl InteractionHandler for PanelHandler {
             "tv_prefs_apply_lane" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let default = match self
                     .engine
@@ -1556,7 +1561,7 @@ impl InteractionHandler for PanelHandler {
             "tv_region_de" | "tv_region_e" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let region = if interaction.custom_id == "tv_region_de" {
                     "DE"
@@ -1603,7 +1608,7 @@ impl InteractionHandler for PanelHandler {
             // ── Limit ─────────────────────────────────────────────────
             "tv_limit_btn" => {
                 if let Err(reply) = self.owned_lane_of(&interaction).await {
-                    return reply;
+                    return *reply;
                 }
                 BridgeReply {
                     modal: Some(ModalSpec {
@@ -1626,7 +1631,7 @@ impl InteractionHandler for PanelHandler {
             "tv_limit_modal" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(requested) = interaction
                     .options
@@ -1653,7 +1658,7 @@ impl InteractionHandler for PanelHandler {
             "tv_kick" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let custom_id = self.moderation_context(lane).await.custom_id("tv_kick_sel");
                 self.member_select(&interaction, lane, &custom_id, "Wen kicken?")
@@ -1663,13 +1668,13 @@ impl InteractionHandler for PanelHandler {
                 let _moderation = engine.moderation_operations.lock().await;
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 if let Err(reply) = self
                     .check_moderation_context(lane, expected_moderation)
                     .await
                 {
-                    return reply;
+                    return *reply;
                 }
                 let Some(target) = Self::selected_user(&interaction) else {
                     return BridgeReply::ephemeral_text("Keine Auswahl.");
@@ -1743,7 +1748,7 @@ impl InteractionHandler for PanelHandler {
                     .await
                 {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 if let Some(lane) = owned_lane {
                     if self
@@ -1827,7 +1832,7 @@ impl InteractionHandler for PanelHandler {
                     .await
                 {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let owner_id = match owned_lane {
                     Some(lane) => self.lane_owner_id(lane, interaction.user_id).await,
@@ -1844,7 +1849,7 @@ impl InteractionHandler for PanelHandler {
             "tv_tpl_duo" | "tv_tpl_trio" | "tv_tpl_reset" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let (base_name, limit) = match interaction.custom_id.as_str() {
                     "tv_tpl_duo" => ("Duo Call".to_string(), 2),
@@ -1879,7 +1884,7 @@ impl InteractionHandler for PanelHandler {
             },
             "tv_preset_save" => {
                 if let Err(reply) = self.owned_lane_of(&interaction).await {
-                    return reply;
+                    return *reply;
                 }
                 BridgeReply {
                     modal: Some(ModalSpec {
@@ -1902,7 +1907,7 @@ impl InteractionHandler for PanelHandler {
             "tv_preset_save_modal" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(name) = interaction
                     .options
@@ -1961,7 +1966,7 @@ impl InteractionHandler for PanelHandler {
             "tv_preset_load" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some((_, category_id)) = engine.lane_snapshot(lane).await else {
                     return BridgeReply::ephemeral_text(NOT_IN_LANE);
@@ -2001,7 +2006,7 @@ impl InteractionHandler for PanelHandler {
             "tv_preset_pick" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(name) = interaction.values.first() else {
                     return BridgeReply::ephemeral_text("Keine Auswahl.");
@@ -2203,7 +2208,7 @@ impl InteractionHandler for PanelHandler {
             "tv_mode_switch_select" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(mode) = interaction.values.first().cloned() else {
                     return BridgeReply::ephemeral_text("Keine Auswahl.");
@@ -2235,7 +2240,7 @@ impl InteractionHandler for PanelHandler {
             crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(lfg) = &self.lfg else {
                     return BridgeReply::ephemeral_text(
@@ -2344,7 +2349,7 @@ impl InteractionHandler for PanelHandler {
             "tv_tag_filter" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let f = engine.store.lane_tag_filter(lane).await;
                 BridgeReply {
@@ -2385,7 +2390,7 @@ impl InteractionHandler for PanelHandler {
             "tv_tagf_age" | "tv_tagf_tone" | "tv_tagf_rb" => {
                 let lane = match self.owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
-                    Err(reply) => return reply,
+                    Err(reply) => return *reply,
                 };
                 let Some(value) = interaction.values.first().cloned() else {
                     return BridgeReply::ephemeral_text("Keine Auswahl.");
@@ -2952,14 +2957,17 @@ mod tests {
             role_id: u64,
             connect: Option<bool>,
         ) -> Result<(), String> {
-            if self.region_update_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .region_update_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err("Discord verweigert den Sprachfilter".to_string());
             }
             if role_id == crate::tempvoice::engine::ENGLISH_ONLY_ROLE_ID {
-                self.channel_regions
-                    .lock()
-                    .expect("test mutex")
-                    .insert(channel_id, if connect == Some(false) { "DE" } else { "EU" }.to_string());
+                self.channel_regions.lock().expect("test mutex").insert(
+                    channel_id,
+                    if connect == Some(false) { "DE" } else { "EU" }.to_string(),
+                );
             }
             Ok(())
         }
