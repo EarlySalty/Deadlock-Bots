@@ -4436,7 +4436,8 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         );
         let lounge_key = crate::invite_lounge::privacy_kv_key(user_id);
         let [requests_ns, cooldown_ns] = crate::invite_lounge::PRIVACY_KV_NAMESPACES;
-        let request = kv_value(pool, requests_ns, &lounge_key).await?
+        let request = kv_value(pool, requests_ns, &lounge_key)
+            .await?
             .and_then(crate::invite_lounge::privacy_export_state);
         kv_out.insert(
             "invite_lounge".into(),
@@ -5119,6 +5120,37 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn agent21_invite_database_export_is_subject_bound_and_typed() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        for (id, code, canary) in [
+            (42, "123456789", "RAW_RESULT_CANARY"),
+            (99, "987654321", "OTHER_SUBJECT_CANARY"),
+        ] {
+            let state = serde_json::json!({"last_seen":id,"friend_code":code,"last_result":canary});
+            sqlx::query("INSERT INTO bot.kv_store(ns,k,v) VALUES ('invite_lounge:requests',$1,$2),('invite_lounge:cooldown',$1,'100')")
+                .bind(format!("user:{id}")).bind(state.to_string())
+                .execute(db.pool()).await.unwrap();
+        }
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .unwrap();
+        let invite = &exported["kv"]["invite_lounge"];
+        assert_eq!(invite["requests"]["friend_code"], "123456789");
+        assert_eq!(invite["requests"]["last_seen"], 42);
+        assert_eq!(invite["cooldown"], 100);
+        let json = exported.to_string();
+        for forbidden in ["RAW_RESULT_CANARY", "OTHER_SUBJECT_CANARY", "987654321"] {
+            assert!(!json.contains(forbidden), "{forbidden}");
+        }
+        assert!(invite["requests"].get("outbox").is_none());
+        assert!(invite["requests"].get("last_result").is_none());
     }
 
     #[tokio::test]
@@ -9834,8 +9866,12 @@ mod tests {
         assert_eq!(s.counts.get("kv_voice_nudge").copied(), Some(1));
         assert_eq!(s.counts.get("kv_onboarding_dm").copied(), Some(2));
         assert_eq!(s.counts.get("kv_invite_lounge").copied(), Some(2));
-        let other_lounge: i64 = sqlx::query_scalar("SELECT count(*) FROM bot.kv_store WHERE ns='invite_lounge:requests' AND k='user:99'")
-            .fetch_one(db.pool()).await.expect("other lounge retained");
+        let other_lounge: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM bot.kv_store WHERE ns='invite_lounge:requests' AND k='user:99'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("other lounge retained");
         assert_eq!(other_lounge, 1);
         assert_eq!(
             s.counts.get("kv_native_onboarding_completed").copied(),
