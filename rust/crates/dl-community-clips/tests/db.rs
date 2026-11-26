@@ -448,6 +448,8 @@ async fn central_ingestion_project_publication_and_erasure() {
         queued
     );
     let publication: Uuid = serde_json::from_value(queued["publication_id"].clone()).unwrap();
+    assert_eq!(publisher.operator_action(&g,"42",&[],publication,0,"retry").await.unwrap()["action"],"retry");
+    assert!(publisher.operator_action(&g,"42",&[],publication,0,"retry").await.is_err());
     let first = publisher.claim(&g).await.unwrap()[0].clone();
     // Advance the disposable database lease clock rather than sleeping >5 min.
     sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id=$1 AND publication_id=$2").bind(g.as_str()).bind(publication).execute(pool).await.unwrap();
@@ -565,6 +567,11 @@ async fn central_ingestion_project_publication_and_erasure() {
         "SELECT observed_visibility FROM community_clips.publication_evidence WHERE publication_id=$1 AND evidence_only",
     ).bind(publication).fetch_one(pool).await.unwrap();
     assert_eq!(observed.as_deref(), Some("public"));
+    // Global provider identity must not be reused under a different tenant
+    // or target alias even if both are otherwise valid publication rows.
+    let foreign_project=Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('456',$1,'foreign','publishing')").bind(foreign_project).execute(pool).await.unwrap();
+    assert!(sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key,video_id) VALUES('456',$1,$2,repeat('a',64),'different-alias','private','duplicate','FixtureABCD')").bind(Uuid::new_v4()).bind(foreign_project).execute(pool).await.is_err());
     assert_eq!(
         editor.publication(&a, publication).await.unwrap()["state"],
         "uncertain"
