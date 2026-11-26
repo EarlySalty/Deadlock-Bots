@@ -1722,17 +1722,26 @@ async fn a21_physical_backup_restore_epoch_and_receipt() {
     a21_full_manifest(2, None, true, false).await;
 }
 
+mod a21_public_runtime;
 mod a21_projected_consumer;
 #[tokio::test]
 async fn a21_actual_writer_projected_read_materialize_deliver() {
     a21_full_manifest(2, None, false, true).await;
 }
 
-async fn a21_full_manifest(
+#[tokio::test]
+async fn a21_actual_public_runtime_projection() {
+    a21_full_manifest_mode(2,None,false,false,true).await;
+}
+async fn a21_full_manifest(size:usize,fault:Option<a21_projection_fault::Fault>,physical_restore:bool,projected_read:bool) {
+    a21_full_manifest_mode(size,fault,physical_restore,projected_read,false).await;
+}
+async fn a21_full_manifest_mode(
     size: usize,
     fault: Option<a21_projection_fault::Fault>,
     physical_restore: bool,
     projected_read: bool,
+    public_runtime: bool,
 ) {
     use a21_brain_contracts::{
         resource_authority::Stage,
@@ -1860,10 +1869,17 @@ async fn a21_full_manifest(
             .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"synthetic-read\"]")
             .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-projection-dm\"]");
     }
+    if public_runtime {
+        policy_text=policy_text.replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]","allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"service\",id=\"company-brain-publisher\"},{kind=\"service\",id=\"company-brain-public-route\"},{kind=\"service\",id=\"company-brain-lifecycle\"}]")
+        .replace("operations = [\"import\"]","operations = [\"import\"]\nruntime_bindings = [{operation=\"public_publish\",stage=\"effect\",service=\"company-brain-publisher\",purpose=\"public-knowledge-publication\",recipient=\"public-route-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"public_route\",stage=\"prefilter\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"public_route\",stage=\"deliver\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"invalidate\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"}]")
+        .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"public-knowledge-publication\",\"public-knowledge-route\",\"projection-retirement\"]")
+        .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"local-http\"]");
+        policy_text=policy_text.replace("profile_id = \"fixture.public\"","runtime_public = true\nprofile_id = \"fixture.public\"");
+    }
     assert!(policy_text.len() < 2 * 1024 * 1024);
-    let f = fixture_inner(Some(&policy_text), true, options(CACHE_MS,DECISION_MS), false, projected_read).await;
+    let f = fixture_inner(Some(&policy_text), true, options(CACHE_MS,DECISION_MS), false, projected_read||public_runtime).await;
     let pool = f.db.pool();
-    if !projected_read {
+    if !projected_read && !public_runtime {
         install_projection_fixture(pool).await.unwrap();
     }
     let (writer, reader) = ingest::authority_admission::fixture_projection_roles(pool)
@@ -1998,6 +2014,10 @@ async fn a21_full_manifest(
                 .await
                 .unwrap();
         assert_eq!(count, expected, "{table}");
+    }
+    if public_runtime {
+        a21_public_runtime::exercise(&f,&request,&manifest,&reader).await;
+        return;
     }
     if projected_read {
         a21_projected_consumer::exercise(&f, &writer, &request, &manifest, repo.path()).await;
