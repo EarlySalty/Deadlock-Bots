@@ -305,6 +305,16 @@ impl FencePublisher {
             if !current {
                 return Some("unknown".into());
             }
+            let wire = serde_json::to_string(&decision.request).ok()?;
+            let current: bool =
+                sqlx::query_scalar("SELECT brain_authority.legacy_resources_current($1)")
+                    .bind(wire)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .ok()?;
+            if !current {
+                return Some("unknown".into());
+            }
             None
         };
         let response = effect(body).await;
@@ -390,10 +400,27 @@ impl FencePublisher {
         }
     }
 
+    pub(super) async fn legacy_current(
+        &self,
+        request: &dl_access_gate::resource::ResourceRequest,
+    ) -> bool {
+        let Ok(wire) = serde_json::to_string(request) else {
+            return false;
+        };
+        sqlx::query_scalar::<_, bool>("SELECT brain_authority.legacy_resources_current($1)")
+            .bind(wire)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+    }
+
     pub(super) async fn issue(&self, decision: &ResourceDecision, request_hash: &str) -> bool {
         if decision.request.stage != Stage::PreActivate {
-            return true;
+            return self.legacy_current(&decision.request).await;
         }
+        let Ok(wire) = serde_json::to_string(&decision.request) else {
+            return false;
+        };
         let Some((policy, digest)) = self.sync().await else {
             return false;
         };
@@ -415,7 +442,7 @@ impl FencePublisher {
             return false;
         };
         let result = sqlx::query_scalar::<_, bool>(
-            "SELECT brain_authority.issue_permit($1,$2,$3,$4,$5,$6,$7)",
+            "SELECT brain_authority.issue_permit($1,$2,$3,$4,$5,$6,$7,$8)",
         )
         .bind(&decision.decision_id)
         .bind(&decision.policy_epoch)
@@ -424,6 +451,7 @@ impl FencePublisher {
         .bind(&decision.request.manifest_sha256)
         .bind(&decision.request.release_id)
         .bind(expiry)
+        .bind(wire)
         .fetch_one(&mut connection)
         .await;
         match result {

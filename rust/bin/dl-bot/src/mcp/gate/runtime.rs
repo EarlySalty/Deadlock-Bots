@@ -8,7 +8,6 @@ use axum::{
 use dl_access_gate::{
     resource::{
         RuntimeDecision, RuntimeOperation, RuntimeRequest, AUTHORITY_VERSION, MAX_PERMIT_MS,
-        NATIVE_SERVICE,
     },
     ActionClass, AuthorizeRequest, Origin,
 };
@@ -35,7 +34,6 @@ pub async fn runtime_authorize_post(
         .iter()
         .count()
         != 1
-        || !bearer_matches(&headers, st.native_gate_token.as_deref())
     {
         return unauthorized();
     }
@@ -48,6 +46,14 @@ pub async fn runtime_authorize_post(
     let Ok(request) = serde_json::from_str::<RuntimeRequest>(&body) else {
         return deny();
     };
+    if !bearer_matches(
+        &headers,
+        st.runtime_gate_tokens
+            .get(&request.binding.service)
+            .map(String::as_str),
+    ) {
+        return unauthorized();
+    }
     match tokio::time::timeout(gate.decision_timeout, decide(gate, request)).await {
         Ok(Some(decision)) => answer(&decision),
         _ => deny(),
@@ -55,11 +61,12 @@ pub async fn runtime_authorize_post(
 }
 
 async fn decide(gate: &GateState, request: RuntimeRequest) -> Option<RuntimeDecision> {
-    // No production or general operator identity is provisioned in this revision.
-    if !request.native_fixture() {
+    // Authentication was performed against the fixed scope, not an asserted user.
+    if !request.service_ingress() {
         return None;
     }
-    let subject = profiles::Subject::service(NATIVE_SERVICE);
+    let service = request.binding.operation.service()?;
+    let subject = profiles::Subject::service(service);
     let fence = gate.resource_fence.as_ref()?;
     let (policy, digest) = fence.sync().await?;
     let approved = |p: &super::policy::Policy| {
@@ -76,12 +83,21 @@ async fn decide(gate: &GateState, request: RuntimeRequest) -> Option<RuntimeDeci
     let (capability, class) = match request.binding.operation {
         RuntimeOperation::NativeSource => ("company.brain.native_source", ActionClass::Read),
         RuntimeOperation::Snapshot => ("company.brain.snapshot", ActionClass::Write),
-        _ => return None,
+        RuntimeOperation::Operator => ("company.brain.operator", ActionClass::Read),
+        RuntimeOperation::Review => ("company.brain.review", ActionClass::Write),
+        RuntimeOperation::Publisher => ("company.brain.publisher", ActionClass::Write),
+        RuntimeOperation::PublicRoute => ("company.brain.public_route", ActionClass::Read),
+        RuntimeOperation::PublicPublish => ("company.brain.public_publish", ActionClass::Write),
+        RuntimeOperation::Withdraw => ("company.brain.withdraw", ActionClass::Destructive),
+        RuntimeOperation::Delete => ("company.brain.delete", ActionClass::Destructive),
+        RuntimeOperation::Invalidate => ("company.brain.invalidate", ActionClass::Write),
+        RuntimeOperation::Restore => ("company.brain.restore", ActionClass::Write),
+        RuntimeOperation::Dashboard | RuntimeOperation::ProviderEgress => return None,
     };
     let audit = record::Decision {
         decision_id: id.clone(),
         request: AuthorizeRequest {
-            caller: NATIVE_SERVICE.into(),
+            caller: service.into(),
             origin: Origin::None,
             user_id: None,
             channel_id: None,

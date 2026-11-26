@@ -311,10 +311,28 @@ pub enum RuntimeOperation {
     Publisher,
     ProviderEgress,
     PublicRoute,
+    PublicPublish,
     Withdraw,
     Delete,
     Invalidate,
     Restore,
+}
+
+impl RuntimeOperation {
+    /// Fixed authenticated service identities; never a claim of a dashboard user.
+    pub fn service(self) -> Option<&'static str> {
+        Some(match self {
+            Self::NativeSource | Self::Snapshot => NATIVE_SERVICE,
+            Self::Operator => "company-brain-operator",
+            Self::Review => "company-brain-review",
+            Self::Publisher | Self::PublicPublish => "company-brain-publisher",
+            Self::PublicRoute => "company-brain-public-route",
+            Self::Withdraw | Self::Delete | Self::Invalidate => "company-brain-lifecycle",
+            Self::Restore => "company-brain-restore",
+            // Human dashboard identity and external-provider dispatch need separate proof.
+            Self::Dashboard | Self::ProviderEgress => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -340,7 +358,7 @@ impl RuntimeBinding {
                 self.stage,
                 Stage::Prefilter | Stage::Materialize | Stage::Deliver
             ),
-            Review | Publisher | Withdraw | Delete | Invalidate | Restore => {
+            Review | Publisher | PublicPublish | Withdraw | Delete | Invalidate | Restore => {
                 self.stage == Stage::Effect
             }
             PublicRoute => matches!(self.stage, Stage::Prefilter | Stage::Deliver),
@@ -416,7 +434,17 @@ impl RuntimeRequest {
             ) || self.resources.len() == 1)
     }
 
-    /// The only currently supported service ingress, explicitly synthetic.
+    /// Machine identity only. The resource registry and profiles must still
+    /// explicitly authorize this exact operation, stage and binding.
+    pub fn service_ingress(&self) -> bool {
+        self.valid() && self.binding.operation.service() == Some(self.binding.service.as_str())
+    }
+
+    pub fn native_service(&self) -> bool {
+        self.service_ingress() && self.binding.service == NATIVE_SERVICE
+    }
+
+    /// Narrow compatibility predicate for the phase-6 checkpoint-1 fixture.
     pub fn native_fixture(&self) -> bool {
         self.valid()
             && self.binding.service == NATIVE_SERVICE

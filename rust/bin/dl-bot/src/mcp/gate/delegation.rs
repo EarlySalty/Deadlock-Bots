@@ -278,6 +278,9 @@ async fn resolve(
     }
     let fence = gate.resource_fence.as_ref()?;
     let (policy, digest) = fence.sync().await?;
+    if !fence.legacy_current(&request).await {
+        return None;
+    }
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&request).ok()?));
     let raw_channel = gate
         .bounded(discord_call_within(
@@ -400,6 +403,9 @@ async fn resolve(
         expires_at_ms,
     };
     if !gate.recorder.as_ref()?.record_issued(&audit).await {
+        return None;
+    }
+    if !fence.legacy_current(&decision.request).await {
         return None;
     }
     if decision.request.projected_read() && !fence.claim_projected_read(&decision, &key).await {

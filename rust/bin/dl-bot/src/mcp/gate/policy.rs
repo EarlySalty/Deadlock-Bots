@@ -49,6 +49,8 @@ struct StrictResource {
     revision_sha256: String,
     #[serde(default)]
     parent: Option<String>,
+    #[serde(default)]
+    runtime_public: bool,
 }
 
 impl StrictImport {
@@ -128,6 +130,11 @@ impl StrictImport {
                 self.resources.get(&b.resource_id).is_some_and(|entry| {
                     entry.profile_id == b.profile_id
                         && entry.revision_sha256 == b.revision_sha256
+                        && (!matches!(
+                            request.binding.operation,
+                            dl_access_gate::resource::RuntimeOperation::PublicRoute
+                                | dl_access_gate::resource::RuntimeOperation::PublicPublish
+                        ) || entry.runtime_public)
                         && self.resource_chain(&b.resource_id).is_some_and(|chain| {
                             chain.iter().all(|ancestor| {
                                 super::profiles::allows_runtime(
