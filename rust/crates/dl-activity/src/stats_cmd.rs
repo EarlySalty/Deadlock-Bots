@@ -485,8 +485,8 @@ impl ActivityStatsStore {
 
     /// Letzte Events eines Users (neueste zuerst): `(event_type, timestamp)`.
     /// `display_name` wird mitselektiert (Query-Form wie im Original), aber im
-    /// Output nicht genutzt. `limit` geht roh in `LIMIT` (SQLite: 0 = keine
-    /// Zeilen, negativ = kein Limit) — der Aufrufer klemmt vorher auf 50.
+    /// Output nicht genutzt. Beide Grenzen erzwingen 0..=50; ein negativer
+    /// Wert darf niemals eine unbeschränkte Historienabfrage auslösen.
     async fn member_events_recent(
         &self,
         user_id: u64,
@@ -499,6 +499,7 @@ impl ActivityStatsStore {
         ) else {
             return Vec::new();
         };
+        let limit = limit.clamp(0, 50);
         sqlx::query!(
             r#"
             SELECT event_type AS "event_type!",
@@ -1070,10 +1071,11 @@ impl ActivityStatsCommands {
         let target = target.unwrap_or(author_id);
         let name = self.resolve_one(target).await;
 
-        // Query klemmt auf 50; der Footer zeigt das ROHE limit (Original-Diskrepanz).
+        // Query und Footer verwenden dieselbe begrenzte Anzahl.
+        let limit = limit.clamp(0, 50);
         let events = self
             .store
-            .member_events_recent(target, guild_id, limit.min(50))
+            .member_events_recent(target, guild_id, limit)
             .await;
         if events.is_empty() {
             return StatsReply::text(format!("❌ Keine Events für {name} gefunden."));
@@ -1461,6 +1463,23 @@ mod tests {
             author_created_at: 0,
             author_joined_at: None,
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "testing")]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn member_events_limit_ist_begrenzt_auch_bei_negativen_werten() -> Result<(), Box<dyn std::error::Error>> {
+        let (_db, pool) = stats_test_db().await?;
+        sqlx::query("INSERT INTO activity.member_events(id, user_id, guild_id, event_type, occurred_at) SELECT i, 42, 1, 'join', NOW() FROM generate_series(1, 60) AS i")
+            .execute(&pool).await?;
+        let store = ActivityStatsStore::new(pool);
+        assert!(store.member_events_recent(42, 1, i64::MIN).await.is_empty());
+        assert!(store.member_events_recent(42, 1, -1).await.is_empty());
+        assert!(store.member_events_recent(42, 1, 0).await.is_empty());
+        assert_eq!(store.member_events_recent(42, 1, 10).await.len(), 10);
+        assert_eq!(store.member_events_recent(42, 1, i64::MAX).await.len(), 50);
+        assert!(store.member_events_recent(42, 2, 50).await.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
