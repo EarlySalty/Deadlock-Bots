@@ -3946,7 +3946,7 @@ pub async fn delete_user_data(
     // locks are still held, revoke and suppress re-import before unlinking.
     // Optional schema keeps existing pre-Studio databases compatible.
     let clips_erasure: bool = sqlx::query_scalar(
-        "SELECT to_regprocedure('community_clips.erase_identity(text)') IS NOT NULL",
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')",
     )
     .fetch_one(&mut *tx)
     .await?;

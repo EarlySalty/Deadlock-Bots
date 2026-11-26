@@ -15,7 +15,7 @@ pub fn handled_columns()->impl Iterator<Item=(&'static str,&'static str)>{
  FIELDS.iter().map(|f|(f.relation,f.column))
 }
 pub async fn erase(tx:&mut Transaction<'_,Postgres>,subjects:&[String])->Result<i64,sqlx::Error>{
- let available:bool=sqlx::query_scalar("SELECT to_regprocedure('community_clips.erase_identity(text)') IS NOT NULL").fetch_one(&mut **tx).await?;
+ let available:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')").fetch_one(&mut **tx).await?;
  if !available{return Ok(0)}
  let mut count=0i64;
  for subject in subjects{
@@ -26,6 +26,8 @@ pub async fn erase(tx:&mut Transaction<'_,Postgres>,subjects:&[String])->Result<
 }
 pub async fn export(pool:&PgPool,discord_id:i64)->Result<serde_json::Map<String,Value>,sqlx::Error>{
  let mut out=serde_json::Map::new();
+ let available:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')").fetch_one(pool).await?;
+ if !available{return Ok(out)}
  let mut subjects=vec![format!("discord:{discord_id}")];
  let linked:bool=sqlx::query_scalar("SELECT to_regclass('core.discord_platform_connections') IS NOT NULL").fetch_one(pool).await?;
  if linked{
@@ -33,8 +35,6 @@ pub async fn export(pool:&PgPool,discord_id:i64)->Result<serde_json::Map<String,
    subjects.extend(ids.into_iter().map(|id|format!("twitch:{id}")));
  }
  for f in FIELDS{
-   let exists:bool=sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(f.relation).fetch_one(pool).await?;
-   if !exists{continue}
    let mut rows=Vec::<Value>::new();
    if f.raw_owner{
       rows=sqlx::query_scalar(f.projection).bind(discord_id.to_string()).fetch_all(pool).await?;
@@ -81,4 +81,3 @@ mod tests {
     }
  }
 }
-

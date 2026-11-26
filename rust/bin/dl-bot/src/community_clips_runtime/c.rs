@@ -95,4 +95,3 @@ pub fn register_c<M: c::dispatch_adapter::MediaImport + 'static>(
         c::dispatch_adapter::SubmissionBridge { media, consent },
     );
 }
-
