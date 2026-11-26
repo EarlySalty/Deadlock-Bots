@@ -3147,6 +3147,161 @@ async fn audit_receipt_is_exact_and_durable_and_old_clients_are_refused() {
 }
 
 #[tokio::test]
+async fn audit_final_http_reply_loss_stays_refused_and_receipt_recovers() {
+    use dl_access_gate::{AuthorizeProposal, ReceiptRequest, AUTHORIZE_PATH, RECEIPT_PATH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_post(stream: &mut tokio::net::TcpStream, path: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let (header_end, body_len) = loop {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.expect("read HTTP request");
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+            assert!(bytes.len() < 32768);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = std::str::from_utf8(&bytes[..end]).expect("HTTP headers");
+                assert_eq!(
+                    header.lines().next(),
+                    Some(format!("POST {path} HTTP/1.1").as_str())
+                );
+                let length = header
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then_some(value.trim())
+                    })
+                    .expect("bounded Content-Length")
+                    .parse::<usize>()
+                    .expect("length");
+                assert!(length < 16384);
+                break (end + 4, length);
+            }
+        };
+        while bytes.len() < header_end + body_len {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.expect("read HTTP body");
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+            assert!(bytes.len() <= header_end + body_len);
+        }
+        assert_eq!(bytes.len(), header_end + body_len);
+        bytes.split_off(header_end)
+    }
+
+    let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("relay listener");
+    let addr = listener.local_addr().expect("relay address");
+    let target = fixture.addr;
+    let relay = tokio::spawn(async move {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("relay HTTP");
+        let (mut first, _) = listener.accept().await.expect("proposal connection");
+        let request = read_post(&mut first, AUTHORIZE_PATH).await;
+        let proposal = http
+            .post(format!("http://{target}{AUTHORIZE_PATH}"))
+            .bearer_auth("gate-token")
+            .header("content-type", "application/json")
+            .body(request)
+            .send()
+            .await
+            .expect("actual Gate proposal");
+        assert_eq!(proposal.status(), StatusCode::OK);
+        let body = proposal.bytes().await.expect("actual proposal body");
+        let parsed: AuthorizeProposal = serde_json::from_slice(&body).expect("proposal");
+        assert!(parsed.receipt_required && !parsed.decision.allowed);
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        first
+            .write_all(headers.as_bytes())
+            .await
+            .expect("forward headers");
+        first
+            .write_all(&body)
+            .await
+            .expect("forward pending proposal");
+        first.shutdown().await.expect("close first connection");
+        drop(first);
+        let (mut second, _) = listener.accept().await.expect("receipt connection");
+        let request = read_post(&mut second, RECEIPT_PATH).await;
+        let receipt: ReceiptRequest = serde_json::from_slice(&request).expect("exact receipt");
+        assert_eq!(receipt.decision_id, parsed.decision.decision_id);
+        let final_answer = http
+            .post(format!("http://{target}{RECEIPT_PATH}"))
+            .bearer_auth("gate-token")
+            .header("content-type", "application/json")
+            .body(request)
+            .send()
+            .await
+            .expect("actual Gate final response");
+        assert_eq!(final_answer.status(), StatusCode::OK);
+        let actual: AuthorizeResponse = final_answer.json().await.expect("actual final response");
+        assert!(actual.allowed);
+        assert_eq!(actual.decision_id, receipt.decision_id);
+        // The upstream response has been produced after its actual COMMIT.
+        // Drop the downstream TCP connection without sending any response bytes.
+        drop(second);
+        receipt
+    });
+    let client = GateClient::new(
+        &format!("http://{addr}"),
+        "gate-token",
+        Duration::from_secs(10),
+    )
+    .expect("actual Gate client");
+    let req = request(Some("101"), "discord.event.write", ActionClass::Write);
+    assert_eq!(client.verdict(&req).await, dl_access_gate::Verdict::Refused);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), relay)
+        .await
+        .expect("relay completed")
+        .expect("observed actual receipt");
+    let state: (String, bool, bool) = sqlx::query_as(
+        "SELECT delivery_state,allowed,outcome IS NULL FROM bot.access_gate_decisions WHERE decision_id=$1",
+    ).bind(&receipt.decision_id).fetch_one(fixture.db.pool()).await.expect("committed receipt");
+    assert_eq!(state, ("acknowledged".into(), true, true));
+    let mut changed = receipt.clone();
+    changed.request.args_hash = "f".repeat(64);
+    assert_eq!(
+        resource_post(&fixture, RECEIPT_PATH, "gate-token", &changed)
+            .await
+            .status(),
+        403
+    );
+    let recovered: AuthorizeResponse =
+        resource_post(&fixture, RECEIPT_PATH, "gate-token", &receipt)
+            .await
+            .json()
+            .await
+            .expect("exact receipt recovery");
+    assert!(recovered.allowed);
+    assert_eq!(recovered.decision_id, receipt.decision_id);
+    // A formerly acknowledged receipt still cannot authorize after role removal.
+    fixture
+        .members
+        .lock()
+        .expect("member state")
+        .insert(101, json!({"user":{"id":"101"},"roles":["3"]}));
+    let refused: AuthorizeResponse = resource_post(&fixture, RECEIPT_PATH, "gate-token", &receipt)
+        .await
+        .json()
+        .await
+        .expect("fresh policy refusal");
+    assert!(!refused.allowed);
+    assert_eq!(refused.reason, Reason::MissingRight);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bot.access_gate_decisions WHERE outcome IS NOT NULL",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("no execution evidence");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn receipt_rechecks_role_and_privacy_before_promoting_pending() {
     use dl_access_gate::{AuthorizeProposal, ReceiptRequest, RECEIPT_PATH};
     let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
