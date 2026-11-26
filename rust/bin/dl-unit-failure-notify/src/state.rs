@@ -38,7 +38,15 @@ pub struct Pending {
     pub key: String,
     pub content: String,
     pub included: u64,
+    /// Recipient is immutable once the operation has been stored.
+    #[serde(default)]
+    pub channel_id: Option<u64>,
+    /// Legacy pending records may already have executed. Never assume fresh.
+    #[serde(default = "legacy_attempt_started")]
+    pub attempt_started: bool,
 }
+
+fn legacy_attempt_started() -> bool { true }
 
 impl State {
     pub fn observe(&mut self, invocation: &str) {
@@ -299,6 +307,8 @@ mod tests {
             key: "synthetic-key".into(),
             content: "sicher".into(),
             included: 2,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         assert!(state.eligible(1_000));
         assert_eq!(state.confirmed.len(), 0);
@@ -307,6 +317,18 @@ mod tests {
         assert_eq!(state.unreported, 1);
         assert!(!state.eligible(1_001));
     }
+    #[test]
+    fn agent18_f16_legacy_pending_is_not_a_fresh_attempt() {
+        let pending: Pending=serde_json::from_str(r#"{"key":"old-key","content":"old message","included":1}"#).unwrap();
+        assert!(pending.attempt_started);
+        assert_eq!(pending.channel_id,None);
+        let pending=Pending{key:"stable".into(),content:"fixed".into(),included:1,channel_id:Some(42),attempt_started:true};
+        let restored:Pending=serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(restored.attempt_started);
+        assert_eq!(restored.channel_id,Some(42));
+        assert_eq!(restored.key,"stable");
+    }
+
     #[test]
     fn persisted_pending_and_counts_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -318,6 +340,8 @@ mod tests {
             key: "same-key".into(),
             content: "sicher".into(),
             included: 1,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         store.save(&state).unwrap();
         drop(store);
@@ -444,6 +468,8 @@ mod tests {
             key: "stable-key".into(),
             content: "sicher".into(),
             included: 1,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         state.reserve_attempt(1_000);
         assert!(state.confirmed.is_empty());
@@ -465,6 +491,8 @@ mod tests {
             key: "stable-key".into(),
             content: "sicher".into(),
             included: 1,
+            channel_id: Some(42),
+            attempt_started: false,
         });
         state.reserve_attempt(1_000);
         state.confirm(1_005);

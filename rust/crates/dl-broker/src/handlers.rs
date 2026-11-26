@@ -586,6 +586,40 @@ fn channel_reply(payload: &Map<String, Value>) -> Result<Option<ChannelReply>, S
     }))
 }
 
+/// Restricted operational receipt for the simple channel-message consumer.
+    /// Reuses the existing transport/recipient check; never reads message bodies
+    /// or exposes message IDs, DMs, other actions or a list of operations.
+pub async fn send_message_receipt(
+    State(state): State<SharedBroker>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let (rid,payload,idem) = match begin_action(&state,&peer,&headers,&body) {
+        Ok(v) => v, Err(resp) => return resp,
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(),"channel_id"|"content"|"idempotency_key")) {
+        return bad_request(&rid,"simple channel receipt required");
+    }
+    let content=match payload::required_content(&payload) { Ok(v)=>v,Err(e)=>return bad_request(&rid,&e) };
+    let channel=match payload::positive_int(&payload,"channel_id") { Ok(v)=>v,Err(e)=>return bad_request(&rid,&e) };
+    if let Err(resp)=allowlist_check(&rid,Some(&idem),"channel",channel,&state.channel_allowlist) {
+        return resp;
+    }
+    let op=simple_channel_message_operation(channel,&content);
+    let Some(journal)=&state.effect_journal else {
+        return respond(503,error_body(&rid,Some(&idem),"effect_journal_unavailable","receipt unavailable"));
+    };
+    match journal.message_receipt(&idem,&payload_hash(&op)).await {
+        Ok(status)=>respond(200,success_body(&rid,Some(&idem),json!({"receipt_status":status}))),
+        Err(_)=>respond(503,error_body(&rid,Some(&idem),"effect_journal_unavailable","receipt unavailable")),
+    }
+}
+
+fn simple_channel_message_operation(channel: u64, content: &str) -> Map<String,Value> {
+    Map::from_iter([("channel_id".into(),json!(channel)),("content".into(),json!(content))])
+}
+
 pub async fn send_message(
     State(state): State<SharedBroker>,
     peer: Peer,
@@ -653,11 +687,11 @@ pub async fn send_message(
         }
     }
 
-    let mut op = Map::new();
-    op.insert("content".into(), json!(content));
-    if let Some(c) = channel_id {
-        op.insert("channel_id".into(), json!(c));
-    }
+    let mut op = if let Some(c) = channel_id {
+        simple_channel_message_operation(c,&content)
+    } else {
+        Map::from_iter([("content".into(),json!(content))])
+    };
     if let Some(u) = user_id {
         op.insert("user_id".into(), json!(u));
     }
@@ -3075,6 +3109,35 @@ pub(crate) mod tests {
 
     fn peer(addr: &str) -> Result<Peer, std::net::AddrParseError> {
         Ok(ConnectInfo(addr.parse()?))
+    }
+
+    #[tokio::test]
+    async fn agent18_f16_receipt_handler_is_bound_to_channel_payload_and_token() {
+        let db=dl_central_db::testing::test_pool().await.unwrap();
+        let (_,port)=reaction_test_state("42").unwrap();
+        let state=crate::BrokerState::new_durable_with_channel_info(
+            port.clone(),Arc::new(MockChannelInfoPort),"secret".into(),
+            |key| (key=="MASTER_BROKER_ALLOWED_CHANNEL_IDS").then(||"42".into()),
+            db.pool().clone()).unwrap();
+        let journal=state.effect_journal.as_ref().unwrap();
+        let hash=payload_hash(&simple_channel_message_operation(42,"fixed"));
+        let crate::effect_journal::Admission::Execute(permit)=journal.begin("discord.send_message","stable",&hash).await.unwrap() else {panic!("admit")};
+        assert!(journal.settle(permit,200,&json!({"ok":true,"result":{"message_id":123,"channel_id":42}})).await.unwrap());
+        let body=axum::body::Bytes::from_static(br#"{"channel_id":42,"content":"fixed"}"#);
+        let addr=peer("127.0.0.1:12345").unwrap();
+        assert_eq!(send_message_receipt(State(state.clone()),addr,HeaderMap::new(),body.clone()).await.status(),401);
+        let response=send_message_receipt(State(state.clone()),addr,action_headers("stable").unwrap(),body).await;
+        assert_eq!(response.status(),200);
+        let raw=to_bytes(response.into_body(),4096).await.unwrap();
+        let parsed:Value=serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["result"],json!({"receipt_status":"confirmed"}));
+        let changed=axum::body::Bytes::from_static(br#"{"channel_id":42,"content":"changed"}"#);
+        let response=send_message_receipt(State(state.clone()),addr,action_headers("stable").unwrap(),changed).await;
+        let raw=to_bytes(response.into_body(),4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["result"],json!({"receipt_status":"not_confirmed"}));
+        let foreign=axum::body::Bytes::from_static(br#"{"channel_id":43,"content":"fixed"}"#);
+        assert_eq!(send_message_receipt(State(state),addr,action_headers("stable").unwrap(),foreign).await.status(),403);
+        assert!(port.channel_reply_calls.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -57,19 +57,41 @@ impl EffectJournal {
         Ok(if state == "confirmed" { Admission::Confirmed } else { Admission::Unknown })
     }
 
+    /// Read-only reconciliation: no mutation, raw result, or operation enumeration.
+    /// A legacy success without an actual positive message ID is still unknown.
+    pub(crate) async fn message_receipt(&self, operation_key: &str, payload_hash: &str)
+        -> Result<&'static str, sqlx::Error>
+    {
+        let row: Option<(String,String,Option<i64>)> = sqlx::query_as(
+            "SELECT payload_hash,state,confirmed_message_id FROM bot.broker_effect_receipts
+             WHERE action='discord.send_message' AND operation_key_hash=$1"
+        ).bind(digest(operation_key.as_bytes())).fetch_optional(&self.pool).await?;
+        Ok(match row {
+            Some((hash,state,Some(id))) if hash == payload_hash && state == "confirmed" && id > 0 => "confirmed",
+            Some((hash,_,_)) if hash == payload_hash => "unknown",
+            // Deliberately do not distinguish wrong payload from absence.
+            _ => "not_confirmed",
+        })
+    }
+
     pub(crate) async fn settle(&self, permit: EffectPermit, status: u16, body: &Value)
         -> Result<bool, sqlx::Error>
     {
         // A generic HTTP error does not prove that the side effect did not run.
-        let confirmed = (200..300).contains(&status) && body["ok"].as_bool() == Some(true);
+        let message_id = if permit.action == "discord.send_message" {
+            body.pointer("/result/message_id").and_then(Value::as_i64).filter(|id| *id > 0)
+        } else { None };
+        let confirmed = (200..300).contains(&status) && body["ok"].as_bool() == Some(true)
+            && (permit.action != "discord.send_message" || message_id.is_some());
+        let message_id = if confirmed { message_id } else { None };
         let state = if confirmed { "confirmed" } else { "unknown" };
         let response_hash = digest(body.to_string().as_bytes());
         let affected = sqlx::query(
             "UPDATE bot.broker_effect_receipts
-             SET state=$4,settled_at=statement_timestamp(),response_status=$5,response_hash=$6
+             SET state=$4,settled_at=statement_timestamp(),response_status=$5,response_hash=$6,confirmed_message_id=$7
              WHERE action=$1 AND operation_key_hash=$2 AND payload_hash=$3 AND state='started'"
         ).bind(permit.action).bind(permit.key_hash).bind(permit.payload_hash)
-            .bind(state).bind(i32::from(status)).bind(response_hash)
+            .bind(state).bind(i32::from(status)).bind(response_hash).bind(message_id)
             .execute(&self.pool).await?.rows_affected();
         Ok(affected == 1)
     }
@@ -81,6 +103,23 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn agent18_f16_message_receipt_requires_exact_positive_id() {
+        let db=dl_central_db::testing::test_pool().await.unwrap();
+        let journal=EffectJournal::new(db.pool().clone());
+        let h=digest(b"channel and content");
+        let other=digest(b"other channel");
+        assert_eq!(journal.message_receipt("key",&h).await.unwrap(),"not_confirmed");
+        let Admission::Execute(p)=journal.begin("discord.send_message","key",&h).await.unwrap() else { panic!("admit"); };
+        assert_eq!(journal.message_receipt("key",&h).await.unwrap(),"unknown");
+        assert!(journal.settle(p,200,&json!({"ok":true,"result":{"message_id":123}})).await.unwrap());
+        assert_eq!(journal.message_receipt("key",&h).await.unwrap(),"confirmed");
+        assert_eq!(journal.message_receipt("key",&other).await.unwrap(),"not_confirmed");
+        let Admission::Execute(p)=journal.begin("discord.send_message","no-id",&h).await.unwrap() else { panic!("admit"); };
+        assert!(journal.settle(p,200,&json!({"ok":true})).await.unwrap());
+        assert_eq!(journal.message_receipt("no-id",&h).await.unwrap(),"unknown");
+    }
+
+    #[tokio::test]
     async fn agent18_runtime_durable_effect_denies_replay_conflict_and_unavailable_db() {
         let db = dl_central_db::testing::test_pool().await.expect("authorized throwaway database");
         let pool = db.pool().clone();
@@ -90,7 +129,7 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let first = crate::run_durable_effect(&journal, "req-a", "discord.send_message", "key-a", &h, || async {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (200, json!({"ok":true}))
+            (200, json!({"ok":true,"result":{"message_id":123}}))
         }).await;
         assert_eq!(first.status().as_u16(), 200);
         let restarted = EffectJournal::new(pool.clone());
@@ -138,7 +177,7 @@ mod tests {
         assert!(matches!(fresh.begin("discord.send_message","operation-a",&h).await.unwrap(), Admission::Unknown));
         assert!(matches!(fresh.begin("discord.send_message","operation-a",&other).await.unwrap(), Admission::Conflict));
         // Only a matching in-flight receipt can settle.
-        assert!(fresh.settle(permit, 200, &json!({"ok":true,"result":{"invite_url":"synthetic secret"}})).await.unwrap());
+        assert!(fresh.settle(permit, 200, &json!({"ok":true,"result":{"message_id":123,"invite_url":"synthetic secret"}})).await.unwrap());
         assert!(matches!(fresh.begin("discord.send_message","operation-a",&h).await.unwrap(), Admission::Confirmed));
         let state: (String,String) = sqlx::query_as("SELECT state,response_hash FROM bot.broker_effect_receipts WHERE action=$1 AND operation_key_hash=$2")
             .bind("discord.send_message").bind(digest(b"operation-a")).fetch_one(&pool).await.unwrap();

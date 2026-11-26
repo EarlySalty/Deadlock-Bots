@@ -215,6 +215,10 @@ pub fn router(state: SharedBroker) -> Router {
             post(handlers::send_message),
         )
         .route(
+            "/internal/master/v1/discord/send-message/receipt",
+            post(handlers::send_message_receipt),
+        )
+        .route(
             "/internal/master/v1/discord/create-channel",
             post(handlers::create_channel),
         )
@@ -467,6 +471,10 @@ where
     // Do not confirm or expose a result until its receipt has been committed.
     if !matches!(journal.settle(permit, status, &body).await, Ok(true)) {
         return respond(503, error_body(rid, Some(idem_key), "idempotency_outcome_unknown", "effect receipt could not be confirmed; reconcile the original operation"));
+    }
+    if action == "discord.send_message" && (200..300).contains(&status)
+        && (body["ok"].as_bool() != Some(true) || body.pointer("/result/message_id").and_then(Value::as_i64).is_none_or(|id| id <= 0)) {
+        return respond(503,error_body(rid,Some(idem_key),"idempotency_outcome_unknown","message receipt not confirmed"));
     }
     respond(status, body)
 }
