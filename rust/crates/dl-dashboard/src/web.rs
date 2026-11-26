@@ -3493,7 +3493,7 @@ mod visual_brain_route_tests {
                 cfg,
                 pool,
                 sessions,
-                browser_session_codec: None,
+                browser_session_codec: dl_webcore::session::SessionCodec::new(None),
                 lookup: Arc::new(BrokerMemberLookup::new("http://127.0.0.1:1")),
                 names: Arc::new(BrokerNameResolver::new("http://127.0.0.1:1")),
                 ai: None,
