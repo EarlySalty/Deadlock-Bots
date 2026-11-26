@@ -6,6 +6,10 @@ use serde_json::{json,Value};
 use std::sync::atomic::{AtomicUsize,Ordering};
 use tower::ServiceExt;
 
+// Reuse the same actual Rust privacy test in the full host fixture.
+#[path = "../../../../crates/dl-community/tests/ccs_privacy_runtime.rs"]
+mod nonowner_privacy;
+
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn studio_local_host_auth_and_fanout(){
     let db=dl_central_db::test_pool().await.unwrap();let pool=db.pool().clone();
