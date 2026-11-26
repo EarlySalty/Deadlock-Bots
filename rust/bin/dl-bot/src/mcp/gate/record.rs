@@ -708,4 +708,145 @@ mod capacity_tests {
             .is_some());
         await_state(db.pool(), &id, "acknowledged").await;
     }
+
+    // Relay the real PostgreSQL protocol without inspecting credentials. The
+    // only dropped message is CommandComplete for a successful COMMIT.
+    async fn drop_commit_reply(pool: &sqlx::PgPool) -> (sqlx::PgPool, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let options = pool.connect_options();
+        assert_eq!(
+            std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+            Ok("throwaway-only")
+        );
+        assert_eq!(options.get_host(), "127.0.0.1");
+        assert!((40000..=65535).contains(&options.get_port()));
+        assert!(options.get_database().is_some_and(
+            |name| name.starts_with(&format!("dlcentral_test_{}_", std::process::id()))
+        ));
+        let upstream = ("127.0.0.1", options.get_port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("relay listener");
+        let port = listener.local_addr().expect("relay address").port();
+        let relay = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.expect("audit connects");
+            let server = tokio::net::TcpStream::connect(upstream)
+                .await
+                .expect("isolated PG server");
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let forward = async {
+                tokio::io::copy(&mut client_read, &mut server_write)
+                    .await
+                    .expect("forward client");
+            };
+            let intercept = async {
+                loop {
+                    let tag = server_read.read_u8().await.expect("PG message tag");
+                    let size = server_read.read_u32().await.expect("PG message length");
+                    assert!((4..=1024 * 1024).contains(&size));
+                    let mut bytes = vec![0; (size - 4) as usize];
+                    server_read
+                        .read_exact(&mut bytes)
+                        .await
+                        .expect("PG message body");
+                    if tag == b'C' && bytes == b"COMMIT\0" {
+                        // Actual server COMMIT completed; never forward its result.
+                        return;
+                    }
+                    client_write.write_u8(tag).await.expect("forward tag");
+                    client_write.write_u32(size).await.expect("forward size");
+                    client_write.write_all(&bytes).await.expect("forward body");
+                }
+            };
+            tokio::select! {
+                () = intercept => {},
+                () = forward => panic!("connection closed before COMMIT response"),
+            }
+        });
+        let relay_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(
+                (*options)
+                    .clone()
+                    .port(port)
+                    .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+            );
+        (relay_pool, relay)
+    }
+
+    #[tokio::test]
+    async fn audit_real_tcp_commit_reply_loss_and_exact_recovery() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("throwaway DB");
+        let epoch = "a".repeat(32);
+        let (pool, relay) = drop_commit_reply(db.pool()).await;
+        let recorder = Recorder::start(pool);
+        assert!(
+            !recorder
+                .prepare(
+                    decision(1, true),
+                    epoch.clone(),
+                    Instant::now() + Duration::from_secs(10)
+                )
+                .await
+        );
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay observed real COMMIT")
+            .expect("relay completed");
+        let id = decision(1, true).decision_id;
+        let state: (String, bool, bool) = sqlx::query_as(
+            "SELECT delivery_state,allowed,outcome IS NULL FROM bot.access_gate_decisions WHERE decision_id=$1"
+        ).bind(&id).fetch_one(db.pool()).await.expect("committed row after lost reply");
+        assert_eq!(state, ("pending".into(), false, true));
+
+        // New connection, matching receipt. Lose the actual commit result again.
+        let (pool, relay) = drop_commit_reply(db.pool()).await;
+        let recorder = Recorder::start(pool);
+        let receipt = ReceiptRequest {
+            decision_id: id.clone(),
+            request: decision(1, true).request,
+        };
+        let verdict = super::super::Verdict {
+            reason: Reason::Allowed,
+            shadow: false,
+            confirm_required: false,
+            place_ok: false,
+        };
+        assert!(recorder
+            .acknowledge(&receipt, &epoch, &verdict)
+            .await
+            .is_none());
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay observed real receipt COMMIT")
+            .expect("relay completed");
+        let state: (String, bool, bool) = sqlx::query_as(
+            "SELECT delivery_state,allowed,outcome IS NULL FROM bot.access_gate_decisions WHERE decision_id=$1"
+        ).bind(&id).fetch_one(db.pool()).await.expect("committed receipt after lost reply");
+        assert_eq!(state, ("acknowledged".into(), true, true));
+
+        let recorder = Recorder::start(db.pool().clone());
+        let mut changed = receipt.clone();
+        changed.request.args_hash = "f".repeat(64);
+        assert!(recorder
+            .acknowledge(&changed, &epoch, &verdict)
+            .await
+            .is_none());
+        assert!(recorder
+            .acknowledge(&receipt, &"b".repeat(32), &verdict)
+            .await
+            .is_none());
+        assert!(recorder
+            .acknowledge(&receipt, &epoch, &verdict)
+            .await
+            .is_some());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM bot.access_gate_decisions")
+            .fetch_one(db.pool())
+            .await
+            .expect("one durable decision");
+        assert_eq!(count, 1);
+    }
 }
