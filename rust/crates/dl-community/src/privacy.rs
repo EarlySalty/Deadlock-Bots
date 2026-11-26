@@ -3480,16 +3480,31 @@ async fn select_rows_i64(
     select_rows_lookup(pool, spec, LookupValue::I64(value)).await
 }
 
+fn subject_export_sql(spec: TableSpec) -> String {
+    let columns = if spec.relation == "bot.access_gate_decisions" {
+        // Never expose the other subject, free-form arguments, target, channel,
+        // correlation identifiers, or caller-controlled outcome details.
+        match spec.col {
+            "user_id" => "user_id, decided_at, capability, class, allowed, reason, shadow, confirm_required, outcome",
+            "target_user_id" => "target_user_id, decided_at, capability, class, allowed, reason, shadow, outcome",
+            _ => "NULL::text AS refused",
+        }
+    } else {
+        "*"
+    };
+    format!(
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT {columns} FROM {} WHERE {}) t",
+        spec.relation,
+        spec.lookup_predicate()
+    )
+}
+
 async fn select_rows_lookup(
     pool: &PgPool,
     spec: TableSpec,
     value: LookupValue<'_>,
 ) -> Result<Vec<Value>, CommunityDbError> {
-    let sql = format!(
-        "SELECT row_to_json(t)::text AS row_json FROM (SELECT * FROM {} WHERE {}) t",
-        spec.relation,
-        spec.lookup_predicate()
-    );
+    let sql = subject_export_sql(spec);
     let query = sqlx::query(&sql);
     let rows = match value {
         LookupValue::I64(value) => query.bind(value).fetch_all(pool).await?,
@@ -5088,6 +5103,40 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn gate_export_discloses_only_the_requesting_subject() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO bot.access_gate_decisions(decision_id,caller,origin,user_id,channel_id,dm,capability,class,internal,target_user_id,target_role_id,args_hash,args_redacted,allowed,reason,shadow,confirm_required,place_ok,outcome,outcome_detail,outcome_at) VALUES($1,'brain','discord_message',42,123,false,'fixture.read','read',true,99,888,$2,$3,true,'allowed',true,false,false,'error','other-person-canary',now())")
+            .bind("a".repeat(32)).bind("b".repeat(64)).bind(serde_json::json!({"secret":"canary"}))
+            .execute(db.pool()).await.unwrap();
+        for (uid, col, other) in [
+            (42, "user_id", "target_user_id"),
+            (99, "target_user_id", "user_id"),
+        ] {
+            let spec = *USER_TABLES
+                .iter()
+                .find(|s| s.relation == "bot.access_gate_decisions" && s.col == col)
+                .unwrap();
+            let rows = select_rows_user(db.pool(), spec, uid, &uid.to_string())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][col], uid);
+            for key in [
+                other,
+                "channel_id",
+                "target_role_id",
+                "args_hash",
+                "args_redacted",
+                "outcome_detail",
+                "decision_id",
+                "caller",
+            ] {
+                assert!(rows[0].get(key).is_none(), "{key}");
+            }
+        }
     }
 
     #[tokio::test]

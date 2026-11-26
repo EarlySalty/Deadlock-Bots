@@ -88,7 +88,7 @@ impl Profile {
             && self.deny.len() <= 64
             && self.allow.iter().chain(&self.deny).all(Selector::valid)
             && !self.operations.is_empty()
-            && self.operations.len() <= 10
+            && self.operations.len() <= 14
             && self
                 .operations
                 .iter()

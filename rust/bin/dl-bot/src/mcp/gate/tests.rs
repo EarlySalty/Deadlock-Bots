@@ -15,6 +15,7 @@ const RETENTION_DAYS: u64 = 180;
 
 const RETIRED_BITS: [u32; 1] = [47];
 const RESOURCE_TEST_TOKEN: &str = "synthetic-resource-test-token-000000";
+const DELEGATED_TEST_TOKEN: &str = "synthetic-delegated-test-token-00000";
 
 fn named(name: &str) -> u64 {
     bits::bit(name).unwrap_or_else(|| panic!("known permission {name}"))
@@ -60,6 +61,7 @@ struct Fixture {
     client: GateClient,
     addr: std::net::SocketAddr,
     members: Members,
+    messages: Arc<StdMutex<HashMap<String, Value>>>,
     dir: tempfile::TempDir,
     db: dl_central_db::testing::TestDb,
 }
@@ -156,12 +158,19 @@ async fn fixture(policy: Option<&str>, recorder: bool, cache_ms: u64) -> Fixture
 async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOptions) -> Fixture {
     let members: Members = Arc::new(StdMutex::new(base_members()));
     let mock_members = members.clone();
+    let messages = Arc::new(StdMutex::new(HashMap::<String, Value>::new()));
+    let mock_messages = messages.clone();
     let mock = Router::new().fallback(move |request: axum::extract::Request| {
         let members = mock_members.clone();
+        let messages = mock_messages.clone();
         async move {
             let path = request.uri().path().to_owned();
             if path.ends_with("/members/110") || path.ends_with("/members/111") {
                 tokio::time::sleep(Duration::from_millis(SLOW_MS)).await;
+            }
+            let message = messages.lock().expect("messages").get(&path).cloned();
+            if let Some(message) = message {
+                return axum::Json(message).into_response();
             }
             mock_answer(&path, &members)
         }
@@ -189,6 +198,10 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .execute(&pool)
         .await
         .expect("isolated authority schema");
+    sqlx::raw_sql(include_str!("fence_v2.sql"))
+        .execute(&pool)
+        .await
+        .expect("delegation schema");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -198,7 +211,9 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .with_gate(Some("gate-token".into()), settings)
         .expect("gate state")
         .with_resource_gate(Some(RESOURCE_TEST_TOKEN.into()))
-        .expect("resource gate state");
+        .expect("resource gate state")
+        .with_synthetic_delegated_gate(DELEGATED_TEST_TOKEN.into())
+        .expect("delegated fixture gate");
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -210,6 +225,7 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         client,
         addr,
         members,
+        messages,
         dir,
         db,
     }
@@ -292,6 +308,248 @@ async fn resource_post(
         .send()
         .await
         .expect("fixture response")
+}
+
+fn delegated_policy() -> String {
+    resource_policy().replace("allow_activation = true","allow_activation = true\nallow_delegated_synthetic = true")
+        .replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]", "allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"role\",id=\"6\"}]")
+        .replace("operations = [\"import\"]","operations = [\"import\",\"read\",\"search\",\"graph\",\"metadata\",\"citation\",\"cache\"]")
+        .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"synthetic-read\"]")
+        .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-dm\"]")
+}
+
+fn challenge(
+    fixture: &Fixture,
+    request: dl_access_gate::resource::ResourceRequest,
+    seq: u64,
+    author: &str,
+) -> dl_access_gate::resource::DelegatedRequest {
+    use sha2::{Digest, Sha256};
+    let now = chrono::Utc::now();
+    let message_id = (((now.timestamp_millis() as u64 - 1420070400000) << 22) | seq).to_string();
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&request).unwrap()));
+    fixture.messages.lock().unwrap().insert(format!("/channels/202/messages/{message_id}"), json!({
+        "id":message_id,"channel_id":"202","author":{"id":author,"bot":false},
+        "type":0,"timestamp":now.to_rfc3339(),"edited_timestamp":null,"content":format!("!brain-authorize {hash}")
+    }));
+    dl_access_gate::resource::DelegatedRequest {
+        request,
+        message_id,
+        channel_id: "202".into(),
+    }
+}
+
+#[tokio::test]
+async fn delegated_authority_binds_discord_authorship_recipient_operation_and_epoch() {
+    use dl_access_gate::resource::*;
+    let policy = delegated_policy();
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let mut request = resource_request("delegated-first");
+    request.operation = Operation::Read;
+    request.stage = Stage::Materialize;
+    request.session_id = "discord.202".into();
+    request.purpose = "synthetic-read".into();
+    request.destination = "synthetic-dm".into();
+    request.guild_id = Some("1".into());
+    request.delegated_user_id = Some("102".into());
+    request.recipient_id = Some("102".into());
+    let proof = challenge(&fixture, request.clone(), 1, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        401
+    );
+    let mut wrong = proof.clone();
+    wrong.request.operation = Operation::Citation;
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &wrong
+        )
+        .await
+        .status(),
+        403
+    );
+    let forged = challenge(&fixture, request.clone(), 2, "103");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &forged
+        )
+        .await
+        .status(),
+        403
+    );
+    let response = resource_post(
+        &fixture,
+        DELEGATED_AUTHORIZE_PATH,
+        DELEGATED_TEST_TOKEN,
+        &proof,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let allowed: ResourceDecision = response.json().await.unwrap();
+    assert!(allowed.matches_delegated_at(&request, chrono::Utc::now().timestamp_millis() as u64));
+    assert!(!allowed.matches_at(&request, chrono::Utc::now().timestamp_millis() as u64));
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    std::fs::write(
+        fixture.dir.path().join("access-gate.toml"),
+        format!("{policy}\n# rotate\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    for (i, (operation, stage)) in [
+        (Operation::Search, Stage::Prefilter),
+        (Operation::Graph, Stage::Materialize),
+        (Operation::Metadata, Stage::Deliver),
+        (Operation::Citation, Stage::Deliver),
+        (Operation::Cache, Stage::Prefilter),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = request.clone();
+        req.operation = operation;
+        req.stage = stage;
+        req.request_id = format!("delegated-{i}");
+        let proof = challenge(&fixture, req, (i + 10) as u64, "102");
+        assert_eq!(
+            resource_post(
+                &fixture,
+                DELEGATED_AUTHORIZE_PATH,
+                DELEGATED_TEST_TOKEN,
+                &proof
+            )
+            .await
+            .status(),
+            200
+        );
+    }
+    let mut egress = request.clone();
+    egress.operation = Operation::Summarize;
+    egress.stage = Stage::ProviderEgress;
+    egress.provider = "external".into();
+    let proof = challenge(&fixture, egress, 20, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["3"]}));
+    let proof = challenge(&fixture, request.clone(), 21, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    fixture
+        .members
+        .lock()
+        .unwrap()
+        .insert(102, json!({"user":{"id":"102"},"roles":["6"]}));
+    let proof = challenge(&fixture, request, 22, "102");
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_AUTHORIZE_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn resource_publisher_restart_serializes_claim_and_rotates_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.toml");
+    std::fs::write(&path, resource_policy()).unwrap();
+    let db = dl_central_db::testing::test_pool().await.unwrap();
+    let pool = db.pool().clone();
+    sqlx::raw_sql(include_str!("fence.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let start = || {
+        fence::FencePublisher::start(
+            pool.clone(),
+            Arc::new(policy::PolicyStore::new(path.clone())),
+            Duration::from_secs(3600),
+            Duration::from_secs(2),
+        )
+    };
+    let a = start();
+    let (first, _) = a.sync().await.unwrap();
+    let b = start();
+    assert!(b.sync().await.is_none());
+    drop(a);
+    let (next, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(value) = b.sync().await {
+                break value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(next.epoch, first.epoch);
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT enabled FROM brain_authority.epoch WHERE singleton AND epoch=$1",
+    )
+    .bind(&next.epoch)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(enabled);
 }
 
 #[tokio::test]
@@ -781,6 +1039,46 @@ async fn allows_are_stored_before_the_answer_and_text_loses_nul() {
     let (is_allowed, why, _, _) = stored_eventually(&fixture, &refused.decision_id, |_| true).await;
     assert!(!is_allowed);
     assert_eq!(why, "missing_right");
+}
+
+#[tokio::test]
+async fn audit_outcome_is_durable_idempotent_and_privacy_lock_refuses() {
+    let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
+    let req = request(Some("101"), "discord.event.write", ActionClass::Write);
+    let decision = reason(&fixture, &req).await;
+    let mut outcome = OutcomeRequest {
+        decision_id: decision.decision_id.clone(),
+        caller: "brain".into(),
+        status: dl_access_gate::OutcomeStatus::Ok,
+        detail: Some("fixture".into()),
+    };
+    assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    assert_eq!(
+        stored(&fixture, &decision.decision_id)
+            .await
+            .unwrap()
+            .3
+            .as_deref(),
+        Some("fixture")
+    );
+    assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    outcome.detail = Some("conflict".into());
+    assert!(!fixture.client.outcome(&outcome).await.unwrap().queued);
+    sqlx::query(
+        "INSERT INTO core.user_privacy(user_id,opted_out,updated_at) VALUES(101,true,now())",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let denied = reason(&fixture, &req).await;
+    checked(&denied, Reason::RecordUnavailable);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM bot.access_gate_decisions WHERE decision_id=$1")
+            .bind(&denied.decision_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
