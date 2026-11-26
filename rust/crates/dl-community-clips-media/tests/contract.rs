@@ -201,7 +201,7 @@ fn ssrf_rejects_local_and_mixed_dns() {
     ])
     .is_err());
     assert!(discord_original(
-        "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=abc",
+        "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=ffffffff",
         "22"
     )
     .is_ok());
@@ -549,7 +549,7 @@ fn c_receipt_and_a_attestation_retry() {
             &p,
             key,
             "22",
-            "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=abc",
+            "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=ffffffff",
             bytes.len() as u64,
             &f,
             g.as_ref(),
@@ -560,7 +560,7 @@ fn c_receipt_and_a_attestation_retry() {
             &p,
             key,
             "22",
-            "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=renewed",
+            "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=1",
             bytes.len() as u64,
             &FakeFetch(vec![]),
             g.as_ref(),
@@ -879,4 +879,111 @@ fn bounded_slots_and_global_reservations() {
     drop(a);
     assert!(s.slot().is_ok());
     drop(b);
+}
+#[test]
+fn shared_native_modal_cdn_paths_and_expiry() {
+    let data: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/ccs-native-modal.json")).unwrap();
+    let a = &data["resolved"]["attachments"]["432"];
+    let raw = a["url"].as_str().unwrap();
+    for url in [
+        raw.to_owned(),
+        raw.replace("ephemeral-attachments", "attachments"),
+    ] {
+        let parsed = discord_original(&url, "432").unwrap();
+        assert!(e::ingress::discord_fresh(&parsed, 1_800_000_000).is_ok());
+        assert!(e::ingress::discord_fresh(&parsed, 0xffffffff).is_err());
+    }
+    for invalid in [
+        raw.replace("cdn.discordapp.com", "cdn.discordapp.com.evil.test"),
+        raw.replace("cdn.discordapp.com", "cdn.discordapp.com@evil.test"),
+        raw.replace("cdn.discordapp.com", "media.discordapp.net"),
+        raw.replace("cdn.discordapp.com", "cdn.discordapp.com:443"),
+        raw.replace("/1/432/", "/1/../1/432/"),
+        raw.replace("/1/432/", "/1/%2e%2e/1/432/"),
+        raw.replace("/1/432/", "/1/433/"),
+        raw.replace("original.mp4", "foo%2fbar.mp4"),
+        raw.replace("original.mp4", "foo%252fbar.mp4"),
+        raw.replace("original.mp4", "foo%00bar.mp4"),
+        format!("{raw}&ex=ffffffff"),
+        raw.replace("ex=ffffffff", "ex=nothex"),
+    ] {
+        assert!(discord_original(&invalid, "432").is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn native_modal_original_persisted_before_expiry_and_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = principal("100");
+    let g = Authority::new();
+    let bytes = fs::read(&fixtures().landscape).unwrap();
+    let data: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/ccs-native-modal.json")).unwrap();
+    let raw = data["resolved"]["attachments"]["432"]["url"]
+        .as_str()
+        .unwrap();
+    let expired = raw.replace("ex=ffffffff", "ex=1");
+    for (key, url) in [
+        ("discord:submission:111", raw.to_owned()),
+        (
+            "discord:submission:112",
+            raw.replace("ephemeral-attachments", "attachments"),
+        ),
+    ] {
+        let w = MediaWorker {
+            store: store(&dir),
+            probe: sandbox(),
+        };
+        assert!(w
+            .import_discord(
+                &p,
+                key,
+                "432",
+                &expired,
+                bytes.len() as u64,
+                &FakeFetch(bytes.clone()),
+                g.as_ref()
+            )
+            .is_err());
+        let a = w
+            .import_discord(
+                &p,
+                key,
+                "432",
+                &url,
+                bytes.len() as u64,
+                &FakeFetch(bytes.clone()),
+                g.as_ref(),
+            )
+            .unwrap();
+        drop(w);
+        let reopened = MediaWorker {
+            store: store(&dir),
+            probe: sandbox(),
+        };
+        let b = reopened
+            .import_discord(
+                &p,
+                key,
+                "432",
+                &expired,
+                bytes.len() as u64,
+                &FakeFetch(vec![]),
+                g.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(a.asset_ref, b.asset_ref);
+        assert!(reopened
+            .import_discord(
+                &principal("999"),
+                key,
+                "432",
+                &expired,
+                bytes.len() as u64,
+                &FakeFetch(vec![]),
+                g.as_ref()
+            )
+            .is_err());
+    }
 }

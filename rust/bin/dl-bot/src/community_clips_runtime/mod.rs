@@ -1,6 +1,8 @@
 //! Central host wiring. All new behavior explicitly configured; no operator router.
 mod c;
 mod c_media_wiring;
+#[cfg(test)]
+mod submission_tests;
 mod d_media_wiring;
 mod a_media_consumer;
 mod admin;

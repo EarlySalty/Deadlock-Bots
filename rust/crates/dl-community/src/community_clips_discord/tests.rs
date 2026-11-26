@@ -27,8 +27,13 @@ fn actor() -> Actor {
 fn form() -> Form {
     Form {
         license_version: "ddc-v1".into(),
-        link: Some("https://clips.twitch.tv/example".into()),
-        attachment: None,
+        link: None,
+        attachment: Some(Attachment {
+            id: "432".into(),
+            url: "https://cdn.discordapp.com/ephemeral-attachments/1/432/original.mp4?ex=ffffffff"
+                .into(),
+            bytes: 500,
+        }),
         credit: "Creator".into(),
         platform: "twitch".into(),
         confirmed: true,
@@ -166,15 +171,17 @@ fn panel_modal_one_unchecked_checkbox_and_upload() {
     );
     let m = modal(&s, &a).unwrap();
     let rows = m["data"]["components"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r["component"]["custom_id"] != "link"));
     assert_eq!(
         rows.iter().filter(|r| r["component"]["type"] == 22).count(),
         1
     );
-    assert_eq!(rows[4]["component"]["options"].as_array().unwrap().len(), 1);
-    assert_eq!(rows[4]["component"]["options"][0]["default"], false);
-    assert_eq!(rows[4]["component"]["required"], true);
-    assert_eq!(rows[1]["component"]["type"], 19);
+    assert_eq!(rows[3]["component"]["options"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[3]["component"]["options"][0]["default"], false);
+    assert_eq!(rows[3]["component"]["required"], true);
+    assert_eq!(rows[0]["component"]["type"], 19);
+    assert_eq!(rows[0]["component"]["required"], true);
     let mut s = s;
     s.legally_approved = false;
     assert_eq!(modal(&s, &a), Err(Error::Disabled));
@@ -208,7 +215,7 @@ async fn submission_v1_and_idempotency() {
     let body = serde_json::to_value(db.values().next().unwrap()).unwrap();
     assert_eq!(
         body,
-        json!({"source":{"provider":"twitch","url":"https://clips.twitch.tv/example"},"credit":{"name":"Creator","platform":"twitch"},"rights_confirmation":true,"license_version":"ddc-v1"})
+        json!({"source":{"provider":"upload","upload_id":CLIP},"credit":{"name":"Creator","platform":"twitch"},"rights_confirmation":true,"license_version":"ddc-v1"})
     );
 }
 #[tokio::test]
@@ -242,7 +249,7 @@ async fn upload_validates_metadata_before_port_and_never_follows_user_url() {
     f.link = None;
     f.attachment = Some(Attachment {
         id: "432".into(),
-        url: "https://cdn.discordapp.com/ephemeral-attachments/x/y/video.mp4".into(),
+        url: "https://cdn.discordapp.com/ephemeral-attachments/1/432/video.mp4".into(),
         bytes: 500,
     });
     let mut bad = f.clone();
@@ -386,20 +393,17 @@ impl dispatch_adapter::SettingsPort for Settings {
     }
 }
 fn raw_form(upload: bool) -> Value {
-    let mut data = json!({"custom_id":"ccs:v1:form:ddc-v1","components":[
-        {"type":18,"component":{"type":4,"custom_id":"link","value":if upload {""} else {"https://clips.twitch.tv/example"}}},
-        {"type":18,"component":{"type":19,"custom_id":"file","values":if upload {json!(["432"])}else{json!([])}}},
-        {"type":18,"component":{"type":4,"custom_id":"credit","value":"Creator"}},
-        {"type":18,"component":{"type":4,"custom_id":"platform","value":"twitch"}},
-        {"type":18,"component":{"type":22,"custom_id":"rights_confirmation","values":["accept"]}}
-    ]});
-    if upload {
-        data["resolved"] = json!({"attachments":{"432":{"id":"432","url":"https://cdn.discordapp.com/ephemeral-attachments/1/432/original.mp4?ex=fixture","size":500,"filename":"untrusted.exe","content_type":"untrusted"}}});
+    let mut data: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/ccs-native-modal.json")).unwrap();
+    if !upload {
+        data["components"][0]["component"] =
+            json!({"type":4,"custom_id":"link","value":"https://clips.twitch.tv/example"});
+        data["resolved"] = json!({});
     }
     data
 }
 #[tokio::test]
-async fn native_dispatch_routes_legacy_untouched_and_decodes_link() {
+async fn native_dispatch_routes_legacy_untouched_and_rejects_link() {
     use dispatch_adapter::{dispatch, Response};
     let s = settings();
     let a = actor();
@@ -420,13 +424,13 @@ async fn native_dispatch_routes_legacy_untouched_and_decodes_link() {
     let id = raw["custom_id"].as_str().unwrap();
     assert_eq!(
         dispatch(&a, id, Some(&raw), &s, &m).await,
-        Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!")
+        dispatch_adapter::error_reply(Error::Invalid)
     );
     assert_eq!(
         dispatch(&a, id, Some(&raw), &s, &m).await,
-        Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!")
+        dispatch_adapter::error_reply(Error::Invalid)
     );
-    assert_eq!(m.submissions.lock().unwrap().len(), 1);
+    assert_eq!(m.submissions.lock().unwrap().len(), 0);
     assert_eq!(*m.uploads.lock().unwrap(), 0);
 }
 #[tokio::test]
@@ -443,7 +447,7 @@ async fn native_dispatch_rejects_spoofed_or_missing_resolved_attachment_and_miss
         dispatch_adapter::error_reply(Error::Invalid)
     );
     raw = raw_form(true);
-    raw["components"][4]["component"]["values"] = json!([]);
+    raw["components"][3]["component"]["values"] = json!([]);
     assert_eq!(
         dispatch(&a, id, Some(&raw), &s, &m).await,
         dispatch_adapter::error_reply(Error::Invalid)
