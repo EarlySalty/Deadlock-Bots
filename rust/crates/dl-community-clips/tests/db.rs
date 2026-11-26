@@ -1425,6 +1425,8 @@ async fn cross_a_f_active_visibility_monitor() {
     assert!(publisher.visibility_result(&g,new_task,id,4,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.is_err());
     sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(pool).await.unwrap();
     assert!(publisher.visibility_jobs(&g).await.is_err());
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=true,target_channels=ARRAY['fixture-target'] WHERE guild_id='123'").execute(pool).await.unwrap();
+    assert!(publisher.visibility_result(&g,new_task,id,4,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.is_err());
     server.abort();
 }
 
@@ -1497,5 +1499,8 @@ async fn studio_sse_committed_tenant_invalidation() {
     sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(pool).await.unwrap();
     assert_eq!(app.clone().oneshot(request("123",Some(session))).await.unwrap().status(),StatusCode::FORBIDDEN);
     drop(app);
-    println!("actual SSE: authenticated, same connection, committed invalidation, rollback/foreign tenant silent, off denied");
+    // TestDb's synchronous Drop joins a separate teardown thread; close
+    // while this async runtime can still process the SSE task cancellation.
+    tokio::time::timeout(Duration::from_secs(5),pool.close()).await.expect("SSE listener must release pool on shutdown");
+    println!("actual SSE: authenticated, same connection, committed invalidation, rollback/foreign tenant silent, off denied, pool closed");
 }
