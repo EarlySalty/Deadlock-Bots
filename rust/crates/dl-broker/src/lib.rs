@@ -441,6 +441,14 @@ where
     };
 
     match decision {
+        Decision::Uncertain => respond(
+            409,
+            error_body(rid, Some(idem_key), "idempotency_outcome_unknown", "prior execution may have taken effect; reconciliation required"),
+        ),
+        Decision::Capacity => respond(
+            503,
+            error_body(rid, Some(idem_key), "idempotency_capacity", "cannot safely retain another execution"),
+        ),
         Decision::Cached(status, mut body) => {
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("cached".to_string(), json!(true));

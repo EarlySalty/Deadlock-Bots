@@ -3,6 +3,8 @@
 //! - Wiederholung mit gleichem Payload-Hash → gecachte Antwort, `cached: true`.
 //! - Wiederholung mit anderem Payload → 409 idempotency_conflict.
 //! - Läuft dieselbe Aktion noch → Warten auf das Ergebnis (Timeout → 504).
+//! - Unklarer Ausgang (abgelaufen/5xx) sperrt denselben Schlüssel bis zur
+//!   Reconciliation; dieser Store ist noch prozesslokal, nicht crash-dauerhaft.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,6 +68,7 @@ struct Inflight {
 struct Inner {
     records: HashMap<String, Record>,
     inflight: HashMap<String, Inflight>,
+    uncertain: HashMap<String, String>,
 }
 
 /// Opaque, single-use authority to settle one exact execution generation.
@@ -83,6 +86,10 @@ pub enum Decision {
     Cached(u16, Value),
     /// Eine andere Anfrage läuft — auf deren Ergebnis warten.
     Pending(watch::Receiver<Option<(u16, Value)>>),
+    /// The previous execution may already have produced an external effect.
+    Uncertain,
+    /// No room to retain another in-flight/uncertain effect safely.
+    Capacity,
 }
 
 pub struct IdempotencyStore {
@@ -131,6 +138,16 @@ impl IdempotencyStore {
             return Ok(Decision::Pending(inflight.rx.clone()));
         }
 
+        if let Some(previous_hash) = inner.uncertain.get(&cache_key) {
+            if previous_hash != payload_hash {
+                return Err("idempotency key already used with different payload".to_string());
+            }
+            return Ok(Decision::Uncertain);
+        }
+        // Never evict an uncertain operation just to admit a new mutation.
+        if inner.inflight.len() + inner.uncertain.len() >= self.config.max_entries {
+            return Ok(Decision::Capacity);
+        }
         let (tx, rx) = watch::channel(None);
         let generation = Arc::new(());
         inner.inflight.insert(
@@ -173,7 +190,10 @@ impl IdempotencyStore {
             .remove(&permit.cache_key)
             .expect("matched generation under lock");
 
-        if cache_response {
+        if status >= 500 {
+            // Generic upstream/transport errors do not prove non-execution.
+            inner.uncertain.insert(permit.cache_key, inflight.payload_hash);
+        } else if cache_response {
             inner.records.insert(
                 permit.cache_key,
                 Record {
@@ -211,6 +231,7 @@ impl IdempotencyStore {
             .collect();
         for key in expired {
             if let Some(state) = inner.inflight.remove(&key) {
+                inner.uncertain.insert(key.clone(), state.payload_hash);
                 let idem = key.split_once(':').map(|(_, k)| k).unwrap_or("");
                 let _ = state.tx.send(Some((
                     500,
@@ -222,7 +243,7 @@ impl IdempotencyStore {
                         "result": null,
                         "error": {
                             "code": "idempotency_expired",
-                            "message": "idempotent operation expired before completion",
+                            "message": "execution generation expired; external outcome may require reconciliation",
                         },
                     }),
                 )));
@@ -304,11 +325,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fehlschlaege_werden_nicht_gecacht() {
+    async fn definitive_client_rejection_can_retry() {
         let store = store();
         let permit = execute(&store, "k1", "h1").await;
         store
-            .settle(permit, 502, &json!({"ok": false}), false)
+            .settle(permit, 400, &json!({"ok": false}), false)
             .await;
         // Nächster Versuch mit gleichem Key darf erneut ausführen
         assert!(matches!(
@@ -332,46 +353,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_generation_cannot_complete_new_same_payload_waiters() {
+    async fn expired_generation_cannot_restart_or_complete_unrelated_waiters() {
         let store = store();
         let old = execute(&store, "k1", "same").await;
         let Decision::Pending(mut old_waiter) = store.begin("a", "k1", "same").await.unwrap()
-        else {
-            panic!("expected old pending");
-        };
+        else { panic!("expected old pending"); };
         expire(&store, "k1").await;
-        let new = execute(&store, "k1", "same").await;
+        assert!(matches!(store.begin("a", "k1", "same").await.unwrap(), Decision::Uncertain));
         old_waiter.changed().await.unwrap();
         assert_eq!(old_waiter.borrow().as_ref().unwrap().0, 500);
-        let Decision::Pending(mut new_waiter) = store.begin("a", "k1", "same").await.unwrap()
-        else {
-            panic!("expected new pending");
-        };
+        assert!(store.begin("a", "k1", "different").await.is_err());
+        let active = execute(&store, "k2", "new").await;
+        let Decision::Pending(mut waiter) = store.begin("a", "k2", "new").await.unwrap()
+        else { panic!("expected unrelated pending"); };
         assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
-        assert!(!new_waiter.has_changed().unwrap());
-        assert!(new_waiter.borrow().is_none());
+        assert!(!waiter.has_changed().unwrap());
         let body = json!({"new":true});
-        assert!(store.settle(new, 200, &body, true).await);
-        new_waiter.changed().await.unwrap();
-        assert_eq!(new_waiter.borrow().as_ref().unwrap().1, body);
-        assert!(
-            matches!(store.begin("a", "k1", "same").await.unwrap(), Decision::Cached(200, v) if v == body)
-        );
+        assert!(store.settle(active, 200, &body, true).await);
+        waiter.changed().await.unwrap();
+        assert_eq!(waiter.borrow().as_ref().unwrap().1, body);
+        assert!(matches!(store.begin("a", "k1", "same").await.unwrap(), Decision::Uncertain));
     }
 
     #[tokio::test]
-    async fn expired_different_payload_cannot_overwrite_new_cache() {
+    async fn uncertain_gateway_error_cannot_retry_or_evict() {
         let store = store();
-        let old = execute(&store, "k1", "old").await;
-        expire(&store, "k1").await;
-        let new = execute(&store, "k1", "new").await;
-        let body = json!({"new":true});
-        assert!(store.settle(new, 200, &body, true).await);
-        assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
-        assert!(store.begin("a", "k1", "old").await.is_err());
-        assert!(
-            matches!(store.begin("a", "k1", "new").await.unwrap(), Decision::Cached(200, v) if v == body)
-        );
+        for key in ["k1", "k2"] {
+            let permit = execute(&store, key, "h").await;
+            assert!(store.settle(permit, 502, &json!({"error":"unknown"}), false).await);
+            assert!(matches!(store.begin("a", key, "h").await.unwrap(), Decision::Uncertain));
+        }
+        assert!(matches!(store.begin("a", "k3", "h").await.unwrap(), Decision::Capacity));
+        assert!(store.begin("a", "k1", "other").await.is_err());
+        assert!(matches!(store.begin("a", "k1", "h").await.unwrap(), Decision::Uncertain));
     }
 
     #[tokio::test]
@@ -380,18 +394,11 @@ mod tests {
         let old = execute(&store, "k1", "h").await;
         expire(&store, "k1").await;
         assert!(!store.settle(old, 200, &json!({"old":true}), true).await);
-        let active = execute(&store, "k1", "h").await;
+        assert!(matches!(store.begin("a", "k1", "h").await.unwrap(), Decision::Uncertain));
+        let active = execute(&store, "k2", "h").await;
         let other = IdempotencyStore::new(store.config.clone());
-        let foreign = execute(&other, "k1", "h").await;
-        assert!(
-            !store
-                .settle(foreign, 200, &json!({"foreign":true}), true)
-                .await
-        );
-        assert!(
-            store
-                .settle(active, 200, &json!({"active":true}), true)
-                .await
-        );
+        let foreign = execute(&other, "k2", "h").await;
+        assert!(!store.settle(foreign, 200, &json!({"foreign":true}), true).await);
+        assert!(store.settle(active, 200, &json!({"active":true}), true).await);
     }
 }
