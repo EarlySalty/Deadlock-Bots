@@ -151,7 +151,7 @@ async fn submit_inner(
     }
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
     if exists {
-        return Err(Error::Rights);
+        return Err(Error::DuplicateSource);
     }
     let grant = Uuid::new_v4();
     let clip = Uuid::new_v4();

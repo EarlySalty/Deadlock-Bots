@@ -274,8 +274,9 @@ try{
   api=new Client(guildFromPath(location.pathname));st.recoveredKey=remembered();
   await refresh(true);
   // A bounded SSE invalidation stream is re-authorized on each reconnect.
-  if(typeof EventSource!=='undefined'){events=new EventSource(api.base+'/dashboard/events');events.addEventListener('refresh',()=>{lastSignal=Date.now();if(!document.hidden)refresh();});events.onerror=()=>{};}
-  timer=setInterval(()=>{if(!document.hidden&&Date.now()-lastSignal>10000)refresh();},10000);
+  // Bounded polling alternative: no 5-second reconnect loop or overlapping reads.
+  const poll=async()=>{if(!document.hidden)await refresh();timer=setTimeout(poll,20000+Math.random()*10000);};
+  timer=setTimeout(poll,20000+Math.random()*10000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
-  addEventListener('pagehide',()=>{events?.close();clearInterval(timer);});
+  addEventListener('pagehide',()=>{events?.close();clearTimeout(timer);});
 }catch(e){status('Community Clip Studio nicht verfügbar.');$('mode').textContent='Kein Zugriff';}

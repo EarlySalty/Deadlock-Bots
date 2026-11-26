@@ -32,6 +32,16 @@ impl Store {
         }
         Ok(tx)
     }
+    /// Shared privacy and tenant locks: readers coexist; existing exclusive
+    /// writers/erasure still fence every snapshot. Never upgrade this lock.
+    pub(crate) async fn read_lock(&self, guild: &Snowflake) -> Result<Transaction<'static, Postgres>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT community_clips.lock_privacy_read_fence()").execute(&mut *tx).await.map_err(db)?;
+        let found = sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE")
+            .bind(guild.as_str()).fetch_optional(&mut *tx).await.map_err(db)?;
+        if found.is_none() { return Err(Error::NotFound); }
+        Ok(tx)
+    }
     pub async fn grant(&self, actor: &Actor, cmd: GrantCommand, key: &str) -> Result<Uuid, Error> {
         valid_key(key)?;
         let creator = actor.creator_id.as_ref().ok_or(Error::Forbidden)?;

@@ -1012,9 +1012,10 @@ async fn scoped_submission_media_and_worker_receipt() {
             .unwrap(),
         result
     );
-    assert!(submission::submit(pool, &a, "submit-2", &input, resolved)
-        .await
-        .is_err());
+    let duplicate = submission::submit(pool, &a, "submit-2", &input, resolved).await.unwrap_err();
+    assert!(matches!(duplicate, Error::DuplicateSource));
+    assert_eq!(duplicate.status(),409);
+    assert_eq!(duplicate.body("fixture".into()).code,"duplicate_source");
     let clip: Uuid = serde_json::from_value(result["clip_id"].clone()).unwrap();
     let grant: Uuid = serde_json::from_value(result["grant_id"].clone()).unwrap();
     let scoped:Option<String>=sqlx::query_scalar("SELECT scope_source_id FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();

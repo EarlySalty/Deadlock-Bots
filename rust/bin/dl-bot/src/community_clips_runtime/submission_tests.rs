@@ -210,6 +210,7 @@ async fn native_discord_upload_to_reviewed_catalog() {
         discord: discord.clone(),
         guild: "123".into(),
         read_roles: vec![],
+        membership_slots:Arc::new(tokio::sync::Semaphore::new(16)),
     });
     let authority = Arc::new(
         e::pg::PgAuthority::new(

@@ -1,7 +1,7 @@
 -- Execute as non-owner deadlock on a private fully migrated DB.
 BEGIN;
 INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('100','42'),('200','99');
-INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) VALUES('100',decode('01','hex'),'42','fixture'),('200',decode('02','hex'),'99','foreign');
+INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) VALUES('100',decode('01','hex'),'42','sha256:'||repeat('a',64)),('200',decode('02','hex'),'99','sha256:'||repeat('b',64));
 INSERT INTO community_clips.audit(guild_id,audit_id,actor_id,action,subject_id) VALUES('100',gen_random_uuid(),'discord:42','fixture',gen_random_uuid()),('200',gen_random_uuid(),'discord:99','other',gen_random_uuid());
 INSERT INTO community_clips.command_receipts VALUES('100','discord:42','fixture','fixture',gen_random_uuid(),1,2);
 INSERT INTO community_clips.media_submission_receipts(guild_id,operation_id,operation_key,actor_hash,channel_id,attachment_id,expected_bytes,expires_at)

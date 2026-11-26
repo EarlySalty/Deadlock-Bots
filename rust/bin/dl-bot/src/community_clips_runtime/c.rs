@@ -11,7 +11,7 @@ fn from_a(e: a::contract::Error) -> c::Error {
     use a::contract::Error::*;
     match e {
         Unauthenticated | Forbidden | NotFound => c::Error::Forbidden,
-        Conflict(_) | Rights | Invalid | Media => c::Error::Invalid,
+        Conflict(_) | DuplicateSource | Rights | Invalid | Media => c::Error::Invalid,
         RateLimited => c::Error::Retry,
         // Commit/response failure is not proof that the submission did not happen.
         Storage => c::Error::Uncertain,

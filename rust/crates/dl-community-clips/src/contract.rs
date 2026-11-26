@@ -244,6 +244,8 @@ pub enum Error {
     Conflict(u64),
     #[error("rights or operation conflict")]
     Rights,
+    #[error("source already submitted")]
+    DuplicateSource,
     #[error("invalid request")]
     Invalid,
     #[error("invalid media")]
@@ -259,7 +261,7 @@ impl Error {
             Self::Unauthenticated => 401,
             Self::Forbidden => 403,
             Self::NotFound => 404,
-            Self::Conflict(_) | Self::Rights => 409,
+            Self::Conflict(_) | Self::Rights | Self::DuplicateSource => 409,
             Self::Invalid | Self::Media => 422,
             Self::RateLimited => 429,
             Self::Storage => 503,
@@ -272,6 +274,7 @@ impl Error {
             Self::NotFound => "not_found",
             Self::Conflict(_) => "conflict",
             Self::Rights => "rights_conflict",
+            Self::DuplicateSource => "duplicate_source",
             Self::Invalid => "invalid_request",
             Self::Media => "invalid_media",
             Self::RateLimited => "rate_limited",

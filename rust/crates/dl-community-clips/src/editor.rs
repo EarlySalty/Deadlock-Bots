@@ -144,14 +144,17 @@ impl Editor {
         actor: &Actor,
         op: Operation,
     ) -> Result<Transaction<'_, Postgres>, Error> {
-        let mut tx = crate::store::Store::new(self.pool.clone())
-            .lock(&actor.guild_id)
-            .await?;
+        let store = crate::store::Store::new(self.pool.clone());
+        let mut tx = if matches!(op, Operation::Read) {
+            store.read_lock(&actor.guild_id).await?
+        } else {
+            store.lock(&actor.guild_id).await?
+        };
         let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(actor.actor_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
         if erased {
             return Err(Error::Forbidden);
         }
-        let row=sqlx::query("SELECT enabled,owner_id,moderator_role_id,cutter_role_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
+        let row=sqlx::query("SELECT enabled,owner_id,moderator_role_id,cutter_role_id FROM community_clips.guild_settings WHERE guild_id=$1")
             .bind(actor.guild_id.as_str()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
         let policy = Policy {
             guild_id: actor.guild_id.clone(),

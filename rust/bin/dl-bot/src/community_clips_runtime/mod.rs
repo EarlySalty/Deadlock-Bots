@@ -21,6 +21,7 @@ pub struct Members {
     discord: Arc<DiscordAdapter>,
     guild: String,
     read_roles: Vec<String>,
+    membership_slots: Arc<tokio::sync::Semaphore>,
 }
 #[async_trait::async_trait]
 impl e::pg::Members for Members {
@@ -28,7 +29,16 @@ impl e::pg::Members for Members {
         if guild!=self.guild || !e::snowflake(guild) || !e::snowflake(discord_id){return Err(e::Error::Forbidden);}
         let g=guild.parse::<u64>().map_err(|_|e::Error::Forbidden)?;
         let u=discord_id.parse::<u64>().map_err(|_|e::Error::Forbidden)?;
-        let member=self.discord.http.get_member(serenity::all::GuildId::new(g),serenity::all::UserId::new(u)).await.map_err(|_|e::Error::Forbidden)?;
+        // No reusable positive-role cache: revocations must not grant stale access.
+        let _slot=self.membership_slots.try_acquire().map_err(|_|e::Error::Provider)?;
+        let reply=tokio::time::timeout(std::time::Duration::from_secs(3),
+            self.discord.http.get_member(serenity::all::GuildId::new(g),serenity::all::UserId::new(u)))
+            .await.map_err(|_|e::Error::Provider)?;
+        let member=match reply{
+            Ok(m)=>m,
+            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r))) if r.status_code.as_u16()==404 && r.error.code==10007=>return Err(e::Error::Forbidden),
+            Err(_)=>return Err(e::Error::Provider)
+        };
         if member.guild_id.get()!=g || member.user.id.get()!=u{return Err(e::Error::Forbidden);}
         let roles:Vec<String>=member.roles.iter().map(|r|r.get().to_string()).collect();
         let dashboard_read=roles.iter().any(|r|self.read_roles.contains(r));
@@ -66,7 +76,7 @@ impl Runtime {
         let read_roles=super::operating_value("COMMUNITY_CLIPS_READ_ROLE_IDS").unwrap_or_default()
           .split(',').filter(|s|!s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
         if read_roles.iter().any(|s|!e::snowflake(s)){return None;}
-        let members=Arc::new(Members{discord:discord.clone(),guild:guild.clone(),read_roles});
+        let members=Arc::new(Members{discord:discord.clone(),guild:guild.clone(),read_roles,membership_slots:Arc::new(tokio::sync::Semaphore::new(16))});
         let authority=Arc::new(e::pg::PgAuthority::new(pool.clone(),tokio::runtime::Handle::current(),members.clone(),guild.clone()).ok()?);
         let store=tokio::task::spawn_blocking(move|| e::store::Store::new(root,max,quota)?.with_limits(global,slots)).await.ok()?.ok()?;
         let worker=Arc::new(e::worker::MediaWorker{store:store.clone(),probe:e::probe::Sandbox{timeout_seconds:probe_timeout}});
@@ -141,7 +151,7 @@ impl e::worker::OriginalResolver for NoProvider {
 struct LocalCentral{pool:PgPool,guild:a::contract::Snowflake,handle:tokio::runtime::Handle}
 fn ae(err:a::contract::Error)->e::Error{
     use a::contract::Error::*;
-    match err{Unauthenticated|Forbidden|Rights=>e::Error::Forbidden,NotFound=>e::Error::NotFound,Conflict(_)=>e::Error::Conflict,Invalid|Media=>e::Error::Invalid,RateLimited=>e::Error::Limit,Storage=>e::Error::Storage}
+    match err{Unauthenticated|Forbidden|Rights=>e::Error::Forbidden,NotFound=>e::Error::NotFound,Conflict(_)|DuplicateSource=>e::Error::Conflict,Invalid|Media=>e::Error::Invalid,RateLimited=>e::Error::Limit,Storage=>e::Error::Storage}
 }
 impl e::worker::Central for LocalCentral {
     fn sources(&self,_:&str)->e::Result<Vec<e::worker::Source>>{Err(e::Error::Forbidden)}

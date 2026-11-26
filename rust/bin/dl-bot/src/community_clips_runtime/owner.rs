@@ -105,7 +105,7 @@ async fn assign(State(r):State<Runtime>,Extension(s):Extension<VerifiedSession>,
 #[async_trait::async_trait]
 impl a::publication_operator::OperatorMembers for super::Members {
     async fn fresh_roles(&self,guild:&str,actor:&str)->Result<Vec<String>,a::contract::Error>{
-        self.fresh(guild,actor).await.map(|m|m.roles).map_err(|_|a::contract::Error::Forbidden)
+        self.fresh(guild,actor).await.map(|m|m.roles).map_err(|e|if matches!(e,e::Error::Provider){a::contract::Error::Storage}else{a::contract::Error::Forbidden})
     }
 }
 pub fn publication_operator_router(r:Runtime)->Router{

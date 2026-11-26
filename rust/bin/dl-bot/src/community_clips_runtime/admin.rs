@@ -9,9 +9,33 @@ use uuid::Uuid;
 use std::{sync::Arc,net::SocketAddr};
 
 #[derive(Clone)]
-struct Host { runtime:Runtime, relay:dl_webcore::dashboard::DashboardClient, origin:String }
+struct Host { runtime:Runtime, relay:dl_webcore::dashboard::DashboardClient, origin:String, editorial:bool }
 fn token()->String {format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple())}
 fn hash(value:&str)->Vec<u8>{Sha256::digest(value.as_bytes()).to_vec()}
+const USER_ORIGIN:&str="https://deutsche-deadlock-community.de";
+fn canonical_origin(origin:&str)->bool{
+    let Ok(u)=reqwest::Url::parse(origin) else{return false};
+    u.scheme()=="https" && u.host_str().is_some_and(|h|h.contains('.') && h.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'-'))
+        && origin==u.origin().ascii_serialization() && u.username().is_empty() && u.password().is_none() && u.port().is_none()
+}
+fn permitted_origin(origin:&str,allow:&str,editorial:bool)->bool{
+    canonical_origin(origin) && (editorial==(origin!=USER_ORIGIN)) && allow.split(',').any(|v|v.trim()==origin)
+}
+fn bound_hash(h:&Host,purpose:&str,value:&str)->Vec<u8>{
+    hash(&format!("ccs-v2:{purpose}\0{}\0{value}",h.origin))
+}
+fn csrf_token(h:&Host,secret:&str)->String{
+    format!("{:x}",Sha256::digest(format!("ccs-csrf-v2\0{}\0{secret}",h.origin).as_bytes()))
+}
+fn csrf_hash(token:&str)->String{format!("sha256:{:x}",Sha256::digest(token.as_bytes()))}
+async fn host_guard(State(h):State<Host>,req:Request,next:Next)->Response{
+    let host=h.origin.strip_prefix("https://").unwrap_or("");
+    // Dedicated loopback listener. Proxy must preserve Host; never trust X-Forwarded-Host.
+    let all=req.headers().get_all(header::HOST);
+    let mut values=all.iter();
+    if values.next().and_then(|v|v.to_str().ok())!=Some(host)||values.next().is_some(){return fail()}
+    next.run(req).await
+}
 fn cookie(h:&HeaderMap,name:&str)->Option<String>{
     let mut found=None;
     for line in h.get_all(header::COOKIE){
@@ -34,12 +58,13 @@ fn issue(mut r:Response,name:&str,value:&str,age:u64)->Response{
     r
 }
 fn fail()->Response{(StatusCode::FORBIDDEN,"Community-Anmeldung nicht verfügbar").into_response()}
+fn unavailable()->Response{(StatusCode::SERVICE_UNAVAILABLE,[(header::RETRY_AFTER,"15"),(header::CACHE_CONTROL,"no-store")],"Mitgliedschaftsprüfung vorübergehend nicht verfügbar").into_response()}
 async fn login(State(h):State<Host>)->Response{
     let Some(flow)=h.relay.discord_initiate(&format!("{}/community-clips/oauth-complete",h.origin),"community-clips").await else{return fail()};
     if !flow.authorize_url.starts_with("https://discord.com/") || flow.state_id.is_empty() || flow.state_id.len()>512{return fail()}
     let t=token();
     if sqlx::query("INSERT INTO community_clips.admin_oauth(guild_id,nonce_hash,state_hash) VALUES($1,$2,$3)")
-        .bind(&h.runtime.guild).bind(hash(&t)).bind(hash(&flow.state_id)).execute(&h.runtime.pool).await.is_err(){return fail()}
+        .bind(&h.runtime.guild).bind(bound_hash(&h,"oauth",&t)).bind(hash(&flow.state_id)).execute(&h.runtime.pool).await.is_err(){return fail()}
     issue(Redirect::to(&flow.authorize_url).into_response(),"__Host-ccs_oauth",&t,600)
 }
 #[derive(Deserialize)] struct Complete{state_id:String}
@@ -52,24 +77,35 @@ async fn complete(State(h):State<Host>,Query(q):Query<Complete>,headers:HeaderMa
     let Some(t)=cookie(&headers,"__Host-ccs_oauth") else{return fail()};
     if q.state_id.len()>512{return fail()}
     let used=sqlx::query("DELETE FROM community_clips.admin_oauth WHERE guild_id=$1 AND nonce_hash=$2 AND state_hash=$3 AND expires_at>clock_timestamp()")
-      .bind(&h.runtime.guild).bind(hash(&t)).bind(hash(&q.state_id)).execute(&h.runtime.pool).await;
+      .bind(&h.runtime.guild).bind(bound_hash(&h,"oauth",&t)).bind(hash(&q.state_id)).execute(&h.runtime.pool).await;
     if !used.is_ok_and(|r|r.rows_affected()==1){return fail()}
     let Some(identity)=h.relay.discord_consume(&q.state_id).await else{return fail()};
-    let member=h.runtime.members.fresh(&h.runtime.guild,&identity.discord_id).await.is_ok();
-    if !member && !historical(&h,&identity.discord_id).await{return fail()}
-    let t=token();let csrf=token();
+    match h.runtime.members.fresh(&h.runtime.guild,&identity.discord_id).await {
+        Ok(_)=>(),
+        Err(_) if !h.editorial && historical(&h,&identity.discord_id).await=>(),
+        Err(e::Error::Provider)=>return unavailable(),
+        Err(_)=>return fail(),
+    }
+    let t=token();let csrf=csrf_hash(&csrf_token(&h,&t));
     if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) SELECT $1,$2,$3,$4 WHERE NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$3))")
-        .bind(&h.runtime.guild).bind(hash(&t)).bind(identity.discord_id).bind(csrf).execute(&h.runtime.pool).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
-    let destination=if member && h.runtime.active(){format!("/community-clips/{}/",h.runtime.guild)}else{"/community-clips/self/status".into()};
+        .bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).bind(identity.discord_id).bind(csrf).execute(&h.runtime.pool).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
+    let destination=if h.editorial {if h.runtime.active(){format!("/community-clips/{}/",h.runtime.guild)}else{"/community-clips/owner/publication-incidents".into()}}else{"/community-clips/self/".into()};
     let r=issue(Redirect::to(&destination).into_response(),"__Host-ccs_session",&t,28800);
     issue(r,"__Host-ccs_oauth","",0)
 }
 async fn session(State(h):State<Host>,mut req:Request,next:Next)->Response{
     req.extensions_mut().remove::<VerifiedSession>();req.extensions_mut().remove::<Actor>();
     let Some(t)=cookie(req.headers(),"__Host-ccs_session") else{return StatusCode::UNAUTHORIZED.into_response()};
-    let Ok(Some((id,csrf)))=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(hash(&t)).fetch_optional(&h.runtime.pool).await else{return fail()};
-    let member=h.runtime.members.fresh(&h.runtime.guild,&id).await.ok();
-    if member.is_none() && !historical(&h,&id).await{return fail()}
+    let Ok(Some((id,stored_csrf)))=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await else{return fail()};
+    let csrf=csrf_token(&h,&t);
+    if stored_csrf!=csrf_hash(&csrf){return fail()}
+    // User session grants only self rights, independent of membership. Editorial
+    // must fail closed with a distinct transient status and never reuse old roles.
+    let member=if h.editorial{
+        match h.runtime.members.fresh(&h.runtime.guild,&id).await{
+            Ok(m)=>Some(m),Err(e::Error::Provider)=>return unavailable(),Err(_)=>return fail()
+        }
+    }else{None};
     let (Ok(guild_id),Ok(discord_id),Ok(actor_id))=(Snowflake::try_from(h.runtime.guild.clone()),Snowflake::try_from(id.clone()),CreatorId::try_from(format!("discord:{id}"))) else{return fail()};
     let roles=member.as_ref().map(|m|m.roles.clone()).unwrap_or_default().into_iter().map(Snowflake::try_from).collect::<Result<Vec<_>,_>>();
     let Ok(roles)=roles else{return fail()};
@@ -94,6 +130,11 @@ async fn self_guard(mut req:Request,next:Next)->Response{
     r.headers_mut().insert(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"));
     r
 }
+fn self_static(mime:&'static str,body:&'static str)->Response{
+    ([(header::CONTENT_TYPE,mime),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],body).into_response()
+}
+async fn self_page()->Response{self_static("text/html; charset=utf-8",include_str!("../../../../../service/static/community-clips/self.html"))}
+async fn self_js()->Response{self_static("text/javascript; charset=utf-8",include_str!("../../../../../service/static/community-clips/self.mjs"))}
 async fn self_status(State(h):State<Host>,Extension(s):Extension<VerifiedSession>)->Response{
     match a::central::Central::new(h.runtime.pool.clone()).self_community(&s.actor).await{
         Ok(mut v)=>{v["enabled"]=serde_json::json!(false);v["auto_eligible"]=serde_json::json!(false);Json(serde_json::json!({"data":v})).into_response()},
@@ -114,29 +155,47 @@ async fn revoke(State(h):State<Host>,Extension(s):Extension<VerifiedSession>,Pat
 async fn csrf(Extension(s):Extension<VerifiedSession>)->Json<serde_json::Value>{Json(serde_json::json!({"csrf_token":s.csrf_token}))}
 async fn logout(State(h):State<Host>,headers:HeaderMap)->Response{
     if let Some(t)=cookie(&headers,"__Host-ccs_session"){
-        if sqlx::query("DELETE FROM community_clips.admin_sessions WHERE guild_id=$1 AND session_hash=$2").bind(&h.runtime.guild).bind(hash(&t)).execute(&h.runtime.pool).await.is_err(){return fail()}
+        if sqlx::query("DELETE FROM community_clips.admin_sessions WHERE guild_id=$1 AND session_hash=$2").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).execute(&h.runtime.pool).await.is_err(){return fail()}
     }
     issue(StatusCode::NO_CONTENT.into_response(),"__Host-ccs_session","",0)
 }
 pub async fn start(runtime:Runtime)->Result<(),()>{
-    let origin=super::super::operating_value("COMMUNITY_CLIPS_ADMIN_ORIGIN").ok_or(())?;
-    if origin!="https://admin.deutsche-deadlock-community.de"{return Err(())}
-    let addr:SocketAddr=super::super::operating_value("COMMUNITY_CLIPS_ADMIN_BIND").ok_or(())?.parse().map_err(|_|())?;
-    if !addr.ip().is_loopback(){return Err(())}
+    let allow=super::super::operating_value("COMMUNITY_CLIPS_ALLOWED_ORIGINS").ok_or(())?;
+    if allow.split(',').any(|v|!canonical_origin(v.trim())){return Err(())}
+    let user_origin=super::super::operating_value("COMMUNITY_CLIPS_USER_ORIGIN").ok_or(())?;
+    let user_addr:SocketAddr=super::super::operating_value("COMMUNITY_CLIPS_USER_BIND").ok_or(())?.parse().map_err(|_|())?;
+    if !permitted_origin(&user_origin,&allow,false)||!user_addr.ip().is_loopback(){return Err(())}
+    let editorial=match (super::super::operating_value("COMMUNITY_CLIPS_ADMIN_ORIGIN"),super::super::operating_value("COMMUNITY_CLIPS_ADMIN_BIND")){
+        (None,None)=>None,
+        (Some(origin),Some(bind))=>{
+            let addr:SocketAddr=bind.parse().map_err(|_|())?;
+            if !super::super::env_bool_default("COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED",false)
+                ||!permitted_origin(&origin,&allow,true)||!addr.ip().is_loopback()||addr==user_addr{return Err(())}
+            Some((origin,addr))
+        }
+        _=>return Err(())
+    };
     let relay_base=super::super::operating_value("COMMUNITY_CLIPS_OAUTH_RELAY").ok_or(())?;
     let relay_addr:SocketAddr=relay_base.strip_prefix("http://").ok_or(())?.parse().map_err(|_|())?;
     if !relay_addr.ip().is_loopback(){return Err(())}
     let relay_token=super::super::operating_value("COMMUNITY_CLIPS_OAUTH_RELAY_TOKEN").ok_or(())?;
     if relay_token.len()<32{return Err(())}
-    let h=Host{runtime:runtime.clone(),relay:dl_webcore::dashboard::DashboardClient::new(relay_base,Some(relay_token),None),origin};
-    let media=if runtime.active(){
-        let secret=super::super::operating_value("COMMUNITY_CLIPS_MEDIA_SIGNING_KEY").ok_or(())?;
-        let max_zip=super::number("COMMUNITY_CLIPS_MAX_ZIP_BYTES").ok_or(())?;
-        Some((Arc::new(e::export::Signer::new(secret.into_bytes()).map_err(|_|())?),max_zip))
+    let relay=dl_webcore::dashboard::DashboardClient::new(relay_base,Some(relay_token),None);
+    let app=build(Host{runtime:runtime.clone(),relay:relay.clone(),origin:user_origin,editorial:false},None)?;
+    let user_listener=tokio::net::TcpListener::bind(user_addr).await.map_err(|_|())?;
+    let editorial_listener=if let Some((origin,addr))=editorial{
+        let media=if runtime.active(){
+            let secret=super::super::operating_value("COMMUNITY_CLIPS_MEDIA_SIGNING_KEY").ok_or(())?;
+            let max_zip=super::number("COMMUNITY_CLIPS_MAX_ZIP_BYTES").ok_or(())?;
+            Some((Arc::new(e::export::Signer::new(secret.into_bytes()).map_err(|_|())?),max_zip))
+        }else{None};
+        let app=build(Host{runtime,relay,origin,editorial:true},media)?;
+        Some((tokio::net::TcpListener::bind(addr).await.map_err(|_|())?,app))
     }else{None};
-    let app=build(h,media)?;
-    let listener=tokio::net::TcpListener::bind(addr).await.map_err(|_|())?;
-    tokio::spawn(async move{if axum::serve(listener,app).await.is_err(){tracing::warn!("CCS dedicated host stopped");}});
+    tokio::spawn(async move{if axum::serve(user_listener,app).await.is_err(){tracing::warn!("CCS user host stopped");}});
+    if let Some((listener,app))=editorial_listener{
+        tokio::spawn(async move{if axum::serve(listener,app).await.is_err(){tracing::warn!("CCS editorial host stopped");}});
+    }
     Ok(())
 }
 
@@ -146,13 +205,18 @@ mod host_tests;
 
 fn build(h:Host,media:Option<(Arc<e::export::Signer>,u64)>)->Result<Router,()>{
     let runtime=h.runtime.clone();
-    let mut protected=Router::new().route("/community-clips/self/status",get(self_status)).route("/community-clips/session",get(csrf)).route("/community-clips/logout",post(logout)).route("/community-clips/self/withdraw/{id}",post(withdraw)).route("/community-clips/self/revoke/{id}",post(revoke)).with_state(h.clone()).layer(middleware::from_fn(self_guard));
-    protected=protected.merge(super::owner::publication_operator_router(runtime.clone()));
-    if runtime.active(){
+    let mut common=Router::new().route("/community-clips/session",get(csrf)).route("/community-clips/logout",post(logout));
+    if !h.editorial{
+        common=common.route("/community-clips/self/",get(self_page)).route("/community-clips/self/self.mjs",get(self_js))
+            .route("/community-clips/self/status",get(self_status)).route("/community-clips/self/withdraw/{id}",post(withdraw)).route("/community-clips/self/revoke/{id}",post(revoke));
+    }
+    let mut protected=common.with_state(h.clone()).layer(middleware::from_fn(self_guard));
+    if h.editorial {protected=protected.merge(super::owner::publication_operator_router(runtime.clone()));}
+    if h.editorial && runtime.active(){
         let (signer,max_zip)=media.ok_or(())?;
         let api=e::api::MediaApi{worker:runtime.worker.clone(),gate:runtime.authority.clone(),authority:runtime.authority.clone(),central:runtime.central.clone(),signer,max_zip_bytes:max_zip};
         protected=protected.merge(super::d_media_wiring::routes(runtime.pool.clone(),true,api)).merge(super::review::router(runtime.clone())).merge(super::owner::router(runtime.clone()));
     }
-    Ok(Router::new().route("/community-clips/login",get(login)).route("/community-clips/oauth-complete",get(complete)).with_state(h.clone()).merge(protected.layer(middleware::from_fn_with_state(h,session))))
+    Ok(Router::new().route("/community-clips/login",get(login)).route("/community-clips/oauth-complete",get(complete)).with_state(h.clone()).merge(protected.layer(middleware::from_fn_with_state(h.clone(),session))).layer(middleware::from_fn_with_state(h,host_guard)))
 
 }

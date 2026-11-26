@@ -40,7 +40,7 @@ async fn studio_local_host_auth_and_fanout(){
     let addr=listener.local_addr().unwrap();
     let server=tokio::spawn(async move{axum::serve(listener,simulator).await.unwrap()});
     let discord=dl_discord::DiscordAdapter::local_simulator(addr);
-    let members=Arc::new(Members{discord:discord.clone(),guild:"123".into(),read_roles:vec![]});
+    let members=Arc::new(Members{discord:discord.clone(),guild:"123".into(),read_roles:vec![],membership_slots:Arc::new(tokio::sync::Semaphore::new(16))});
     let authority=Arc::new(e::pg::PgAuthority::new(pool.clone(),tokio::runtime::Handle::current(),members.clone(),"123".into()).unwrap());
     let dir=tempfile::tempdir().unwrap();let store=e::store::Store::new(dir.path().join("private"),10_000_000,50_000_000).unwrap();
     let worker=Arc::new(e::worker::MediaWorker{store:store.clone(),probe:e::probe::Sandbox{timeout_seconds:30}});
@@ -50,10 +50,11 @@ async fn studio_local_host_auth_and_fanout(){
     let lifecycle=Lifecycle{authority:authority.clone(),store,orphan_ttl:3600,upload_ttl:3600};
     let runtime=Runtime{guild:"123".into(),pool:pool.clone(),discord:discord.clone(),members,authority,worker,resolver,central,lifecycle:lifecycle.clone(),enabled:true};
     let origin="https://admin.deutsche-deadlock-community.de";
-    let h=Host{runtime:runtime.clone(),relay:dl_webcore::dashboard::DashboardClient::new(format!("http://{addr}"),Some("fixture-relay-token-only-aaaaaaaaaaa".into()),None),origin:origin.into()};
+    let h=Host{runtime:runtime.clone(),relay:dl_webcore::dashboard::DashboardClient::new(format!("http://{addr}"),Some("fixture-relay-token-only-aaaaaaaaaaa".into()),None),origin:origin.into(),editorial:true};
+    let user=build(Host{origin:USER_ORIGIN.into(),editorial:false,..h.clone()},None).unwrap();
     let app=build(h,Some((Arc::new(e::export::Signer::new(vec![7;32]).unwrap()),10_000_000))).unwrap();
     let req=|method:&str,path:&str,cookie:&str,csrf:&str,origin:&str,body:Value|{
-        HttpRequest::builder().method(method).uri(path).header("Cookie",cookie).header("X-CSRF-Token",csrf).header("Origin",origin).header("Content-Type","application/json").body(Body::from(body.to_string())).unwrap()
+        HttpRequest::builder().method(method).uri(path).header("Host",if origin==USER_ORIGIN {"deutsche-deadlock-community.de"}else{"admin.deutsche-deadlock-community.de"}).header("Cookie",cookie).header("X-CSRF-Token",csrf).header("Origin",origin).header("Content-Type","application/json").body(Body::from(body.to_string())).unwrap()
     };
     let boot="/api/community-clips/v1/guilds/123/dashboard";
     assert_eq!(app.clone().oneshot(req("GET",boot,"","","",Value::Null)).await.unwrap().status(),StatusCode::UNAUTHORIZED);
@@ -71,6 +72,16 @@ async fn studio_local_host_auth_and_fanout(){
     let response=app.clone().oneshot(req("GET",boot,&session,"","",Value::Null)).await.unwrap();
     assert_eq!(response.status(),StatusCode::OK);
     let data:Value=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();let csrf=data["data"]["csrf_token"].as_str().unwrap();
+    let stored:String=sqlx::query_scalar("SELECT csrf_token FROM community_clips.admin_sessions WHERE guild_id='123'").fetch_one(&pool).await.unwrap();
+    assert_ne!(stored,csrf);
+    assert_eq!(stored,csrf_hash(csrf));
+    assert_eq!(user.clone().oneshot(req("GET","/community-clips/session",&session,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::FORBIDDEN);
+    assert_eq!(user.clone().oneshot(req("GET",boot,&session,"",USER_ORIGIN,Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND);
+    assert_eq!(app.clone().oneshot(req("GET","/community-clips/self/status",&session,"","",Value::Null)).await.unwrap().status(),StatusCode::NOT_FOUND);
+    assert!(permitted_origin(USER_ORIGIN,USER_ORIGIN,false));
+    assert!(!permitted_origin(USER_ORIGIN,USER_ORIGIN,true));
+    assert!(!permitted_origin("https://example.invalid","https://other.invalid",true));
+    assert!(!canonical_origin("https://example.invalid/path"));
     let create="/api/community-clips/v1/guilds/123/projects";
     assert_eq!(app.clone().oneshot(req("POST",create,&session,"",origin,json!({"title":"blocked"}))).await.unwrap().status(),StatusCode::FORBIDDEN);
     assert_eq!(app.clone().oneshot(req("POST",create,&session,csrf,"https://example.invalid",json!({"title":"blocked"}))).await.unwrap().status(),StatusCode::FORBIDDEN);
