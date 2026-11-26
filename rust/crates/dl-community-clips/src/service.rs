@@ -93,6 +93,7 @@ impl Service {
                 post(publish_result),
             )
             .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
+            .route("/internal/master/v1/community-clips/publish-reviews",get(publish_reviews).post(publish_review_result))
             .route(
                 "/internal/master/v1/community-clips/publish-jobs/{id}/gate",
                 post(publish_gate),
@@ -383,6 +384,18 @@ async fn publish_evidence(
         let e = body(value)?;
         e.validate(&s.guild)?;
         crate::publishing::Publisher::new(s.central.pool.clone()).evidence(e).await
+    }.await)
+}
+async fn publish_reviews(State(s):State<Service>)->HttpResponse{
+    respond(crate::publishing::Publisher::new(s.central.pool.clone()).review_jobs(&s.guild).await)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewResult{review_id:Uuid,publication_id:Uuid,generation:i64,video_id:String,visibility:Option<String>,processing:String}
+async fn publish_review_result(State(s):State<Service>,value:Result<Json<ReviewResult>,JsonRejection>)->HttpResponse{
+    respond(async{
+        let v=body(value)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).review_result(&s.guild,v.review_id,v.publication_id,v.generation,&v.video_id,v.visibility.as_deref(),&v.processing).await
     }.await)
 }
 #[derive(Deserialize)]
