@@ -96,6 +96,7 @@ impl Service {
             .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
             .route("/internal/master/v1/community-clips/publish-policy",get(publish_policy).post(publish_policy_ack))
             .route("/internal/master/v1/community-clips/publish-reviews",get(publish_reviews).post(publish_review_result))
+            .route("/internal/master/v1/community-clips/publish-visibility",get(publish_visibility).post(publish_visibility_result))
             .route("/internal/master/v1/community-clips/publish-resume",get(publish_resume).post(publish_resume_ack))
             .route("/internal/master/v1/community-clips/publish-jobs/{id}/quota-wait",post(publish_quota_wait))
             .route(
@@ -412,6 +413,28 @@ async fn publish_policy_ack(State(s):State<Service>,value:Result<Json<PolicyAck>
     respond(async{
         let v=body(value)?;
         crate::publishing::Publisher::new(s.central.pool.clone()).policy_ack(&s.guild,v.request_id,v.publication_id,v.generation,v.source_generation,&v.result).await
+    }.await)
+}
+async fn publish_visibility(State(s): State<Service>) -> HttpResponse {
+    respond(crate::publishing::Publisher::new(s.central.pool.clone()).visibility_jobs(&s.guild).await)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VisibilityResult {
+    task_id: Uuid,
+    publication_id: Uuid,
+    generation: i64,
+    video_id: String,
+    outcome: String,
+    visibility: Option<String>,
+    processing: Option<String>,
+}
+async fn publish_visibility_result(State(s): State<Service>, value: Result<Json<VisibilityResult>,JsonRejection>) -> HttpResponse {
+    respond(async {
+        let v = body(value)?;
+        crate::publishing::Publisher::new(s.central.pool.clone()).visibility_result(
+            &s.guild,v.task_id,v.publication_id,v.generation,&v.video_id,&v.outcome,
+            v.visibility.as_deref(),v.processing.as_deref()).await
     }.await)
 }
 async fn publish_reviews(State(s):State<Service>)->HttpResponse{

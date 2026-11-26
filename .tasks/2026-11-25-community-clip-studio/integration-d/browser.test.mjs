@@ -42,7 +42,8 @@ function fixture(){
       const path=pathname.slice(base.length);
       const edit=!f.roleDowngrade&&!String(req.headers.cookie||'').includes('reader=1');
       if(req.method==='GET'){
-        if(path==='/dashboard/events'){res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});res.end('retry: 1000\nevent: refresh\ndata: {}\n\n');return;}
+        if(path==='/dashboard/events'){f.sseHits=(f.sseHits||0)+1;if(f.sseDenied)return response(res,null,503);res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});res.end('retry: 1000\nevent: refresh\ndata: {}\n\n');return;}
+        if(path==='/dashboard'&&f.dashboardUnavailable)return response(res,null,503);
         if(path==='/dashboard')return response(res,{guild_id:guild,enabled:true,revision:1,csrf_token:'fixture',media_ready:f.media,target_channels:['fixture-channel'],community_pitch:'Fixture pitch',invite_url:'https://fixture.invalid/invite',standard_hashtags:['#Deadlock'],capabilities:{read:true,edit,download:edit,publish:edit,vote:edit,configure:!!f.owner&&edit}});
         if(path.startsWith('/dashboard/receipts/'))return response(res,{committed:f.receipts.has(path.split('/').pop())});
         if(path==='/clips'){const filter=url.searchParams.get('editorial'),search=url.searchParams.get('search'),tag=url.searchParams.get('tag');f.lastSearch=search;return response(res,{items:f.clips.filter(c=>(!filter||c.editorial===filter)&&(!search||c.source.title.toLowerCase().includes(search.toLowerCase()))&&(!tag||c.tags?.includes(tag))),next_cursor:null});}
@@ -170,6 +171,20 @@ test('live permission loss replaces editable state on fresh SSE/ACL', {timeout:4
   assert.equal(await p.getByRole('button',{name:'Projekt speichern'}).isEnabled(),true);
   f.roleDowngrade=true;await p.getByText('Nur Lesezugriff',{exact:true}).waitFor();
   assert.equal(await p.getByRole('button',{name:'Projekt speichern'}).isEnabled(),false);
+  assert.ok(f.sseHits>=1,'must use native SSE, not only a timer');
+});
+
+test('SSE outage hides stale content, fallback restores only fresh ACL', {timeout:45000},async t=>{
+  const {page,f}=await setup(t);const p=await page({live:true});await open(p);
+  const before=f.sseHits||0;
+  f.dashboardUnavailable=true;f.sseDenied=true;
+  await p.getByText('Zugriff vorübergehend nicht verifiziert',{exact:true}).waitFor();
+  assert.equal(await p.locator('#content').isVisible(),false);
+  assert.equal(await p.getByRole('button',{name:'Projekt speichern'}).isVisible(),false);
+  f.dashboardUnavailable=false;f.roleDowngrade=true;f.sseDenied=false;
+  await p.getByText('Nur Lesezugriff',{exact:true}).waitFor({timeout:32000});
+  assert.equal(await p.getByRole('button',{name:'Projekt speichern'}).isEnabled(),false);
+  assert.ok(f.sseHits>before);
 });
 
 test('reload after lost ACK uses actor receipt without automatically replaying', {timeout:45000},async t=>{

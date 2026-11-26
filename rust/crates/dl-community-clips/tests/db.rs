@@ -1334,3 +1334,168 @@ async fn catalog_search_tags_bulk_and_assignment(){
  let q=ed.clips(&a,ClipFilter{search:Some("NEEDLE".into()),..Default::default()}).await.unwrap();assert_eq!(q["items"],json!([]));
  let replay=ed.command(&a,"annotate",cmd).await.unwrap();assert!(replay["clip_note"].is_null());
 }
+
+#[tokio::test]
+#[ignore = "requires private central DB and actual F test binary"]
+async fn cross_a_f_active_visibility_monitor() {
+    use dl_community_clips::{central::Central, publishing::Publisher, service::Service};
+    use axum::{body::Body, extract::ConnectInfo, http::{Request, StatusCode}};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+    let db=dl_central_db::test_pool().await.unwrap();
+    let pool=db.pool();
+    setup(pool,"123").await;
+    setup(pool,"456").await;
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture-target']").execute(pool).await.unwrap();
+    let project=Uuid::new_v4();
+    let id=Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'visibility fixture','published')")
+        .bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,video_id,privacy,idempotency_key,lease_generation) VALUES('123',$1,$2,repeat('a',64),'fixture-target','public','MonitorABCD','public','monitor-test',3)")
+        .bind(id).bind(project).execute(pool).await.unwrap();
+    let g=actor("123").guild_id;
+    let publisher=Publisher::new(pool.clone());
+    let token="synthetic-publisher-token-0123456789";
+    let service=Service::new(Central::new(pool.clone()),g.clone(),token).unwrap();
+    let app=service.clone().publisher_router();
+    let make_req=|token:&str| Request::builder().uri("/internal/master/v1/community-clips/publish-visibility")
+        .header("X-Internal-Token",token).extension(ConnectInfo("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()))
+        .body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(make_req("wrong-token")).await.unwrap().status(),StatusCode::FORBIDDEN);
+    assert_eq!(service.clone().publisher_privacy_router().oneshot(make_req(token)).await.unwrap().status(),StatusCode::NOT_FOUND);
+    let binary=std::env::var("CCS_FIX03_F_BINARY").expect("actual F test binary");
+    assert!(binary.starts_with("/var/tmp/ccs-fix03-continuation-20261126/"));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}/",listener.local_addr().unwrap());
+    let server=tokio::spawn(async move {axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()});
+    for (mode, outcome, mismatch, unverified) in [
+        ("private","observed",1,0),("public","observed",0,0),
+        ("wrong_channel","denied",0,1),("quota","quota",0,1),
+        ("missing","unknown",0,1),("public","observed",0,0)
+    ] {
+        // Advance the test-only persisted schedule, not the production clock.
+        sqlx::query("UPDATE community_clips.publication_visibility_checks SET next_check=clock_timestamp()-interval '1 second', claimed_at=clock_timestamp()-interval '16 seconds', observed_at=CASE WHEN outcome='quota' THEN clock_timestamp()-interval '16 minutes' ELSE observed_at END WHERE guild_id='123'").execute(pool).await.unwrap();
+        let (bin,base)=(binary.clone(),base.clone());
+        let output=tokio::task::spawn_blocking(move || std::process::Command::new(bin)
+            .args(["community_publish::tests::cross_a_f_visibility_http","--ignored","--exact","--nocapture"])
+            .env("CCS_FIX03_A_BASE",base).env("CCS_FIX05_VISIBILITY_MODE",mode).output().unwrap()).await.unwrap();
+        assert!(output.status.success(),"F visibility {mode} stdout={} stderr={}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        println!("F {mode}: {}",String::from_utf8_lossy(&output.stdout));
+        let row:(String,Option<String>,bool)=sqlx::query_as("SELECT outcome,visibility,claimed_until IS NULL FROM community_clips.publication_visibility_checks WHERE guild_id='123' AND publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!(row.0,outcome);
+        assert_eq!(row.2,true);
+        let health:Value=sqlx::query_scalar("SELECT community_clips.operational_health('123')").fetch_one(pool).await.unwrap();
+        assert_eq!(health["visibility_active_mismatches"],mismatch);
+        assert_eq!(health["visibility_active_unverified"],unverified);
+        assert_eq!(health["visibility"],mismatch+unverified);
+        // Same durable health episode function used by the periodic monitor.
+        for _ in 0..2 {
+            sqlx::query("SELECT community_clips.health_episode('123','visibility',$1)").bind(mismatch+unverified>0).execute(pool).await.unwrap();
+        }
+        let active:bool=sqlx::query_scalar("SELECT active FROM community_clips.health_episodes WHERE guild_id='123' AND code='visibility'").fetch_one(pool).await.unwrap();
+        assert_eq!(active,mismatch+unverified>0);
+        if outcome=="quota" {
+            assert!(publisher.visibility_jobs(&g).await.unwrap().as_array().unwrap().is_empty());
+        }
+        assert!(publisher.visibility_jobs(&actor("456").guild_id).await.unwrap().as_array().unwrap().is_empty());
+        let unchanged:(String,String,i64)=sqlx::query_as("SELECT state,privacy,lease_generation FROM community_clips.publications WHERE publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!(unchanged,("public".into(),"public".into(),3));
+    }
+    let alerts:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.team_alerts WHERE guild_id='123' AND kind='operations.alert'").fetch_one(pool).await.unwrap();
+    assert_eq!(alerts,2); // mismatch and later unavailable episode, not per retry
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE event_type IN ('discord.announce','creator.notify','publication.public')").fetch_one(pool).await.unwrap(),0);
+    let task:Uuid=sqlx::query_scalar("SELECT task_id FROM community_clips.publication_visibility_checks WHERE publication_id=$1").bind(id).fetch_one(pool).await.unwrap();
+    assert_eq!(publisher.visibility_result(&g,task,id,3,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.unwrap()["duplicate"],true);
+    assert!(publisher.visibility_result(&g,task,id,3,"MonitorABCD","observed",Some("private"),Some("succeeded")).await.is_err());
+    assert!(publisher.visibility_result(&actor("456").guild_id,task,id,3,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.is_err());
+    sqlx::query("UPDATE community_clips.publication_visibility_checks SET next_check=clock_timestamp()-interval '1 second', claimed_at=clock_timestamp()-interval '16 seconds' WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    let (one,two)=tokio::join!(publisher.visibility_jobs(&g),publisher.visibility_jobs(&g));
+    let mut jobs=one.unwrap().as_array().unwrap().clone();
+    jobs.extend(two.unwrap().as_array().unwrap().clone());
+    assert_eq!(jobs.len(),1);
+    let fresh:Uuid=serde_json::from_value(jobs[0]["task_id"].clone()).unwrap();
+    assert!(publisher.visibility_result(&g,fresh,id,3,"ForeignABCD","observed",Some("public"),Some("succeeded")).await.is_err());
+    sqlx::query("UPDATE community_clips.publications SET lease_generation=4 WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    assert!(publisher.visibility_result(&g,fresh,id,3,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.is_err());
+    sqlx::query("UPDATE community_clips.publication_visibility_checks SET claimed_until=clock_timestamp()-interval '1 second', claimed_at=clock_timestamp()-interval '16 seconds',next_check=clock_timestamp()-interval '1 second' WHERE publication_id=$1").bind(id).execute(pool).await.unwrap();
+    let new=publisher.visibility_jobs(&g).await.unwrap();
+    let new_task:Uuid=serde_json::from_value(new[0]["task_id"].clone()).unwrap();
+    assert_ne!(new_task,fresh);
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY[]::text[] WHERE guild_id='123'").execute(pool).await.unwrap();
+    assert!(publisher.visibility_result(&g,new_task,id,4,"MonitorABCD","observed",Some("public"),Some("succeeded")).await.is_err());
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(pool).await.unwrap();
+    assert!(publisher.visibility_jobs(&g).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn studio_sse_committed_tenant_invalidation() {
+    use axum::{body::Body,http::{Request,StatusCode}};
+    use dl_community_clips::dashboard::{router,VerifiedSession};
+    use tokio_stream::StreamExt;
+    use tower::ServiceExt;
+    use std::time::Duration;
+    let db=dl_central_db::test_pool().await.unwrap();
+    let pool=db.pool();
+    setup(pool,"123").await;
+    setup(pool,"456").await;
+    let app=router(pool.clone(),true,false);
+    let session=VerifiedSession{actor:actor("123"),csrf_token:"fixture".into(),expected_origin:"https://fixture.invalid".into()};
+    let request=|guild:&str,session:Option<VerifiedSession>| {
+        let mut b=Request::builder().uri(format!("/api/community-clips/v1/guilds/{guild}/dashboard/events"));
+        if let Some(s)=session { b=b.extension(s); }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(app.clone().oneshot(request("123",None)).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(app.clone().oneshot(request("456",Some(session.clone()))).await.unwrap().status(),StatusCode::NOT_FOUND);
+    let mut denied=session.clone();denied.actor.member=false;
+    assert_eq!(app.clone().oneshot(request("123",Some(denied))).await.unwrap().status(),StatusCode::FORBIDDEN);
+    let response=app.clone().oneshot(request("123",Some(session.clone()))).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    assert_eq!(response.headers()["cache-control"],"no-store");
+    assert_eq!(response.headers()["x-accel-buffering"],"no");
+    let mut stream=response.into_body().into_data_stream();
+    let first=tokio::time::timeout(Duration::from_secs(3),stream.next()).await.unwrap().unwrap().unwrap();
+    let first=String::from_utf8_lossy(&first);
+    assert!(first.contains("event: refresh")&&first.contains("data: {}")&&first.contains("retry: 5000"),"{first}");
+    // The hub broadcasts a second invalidation after LISTEN becomes active.
+    let mut synced=false;
+    for _ in 0..3 {
+        let chunk=tokio::time::timeout(Duration::from_secs(4),stream.next()).await.unwrap().unwrap().unwrap();
+        let s=String::from_utf8_lossy(&chunk);
+        if s.contains("event: refresh") {synced=true;assert!(s.contains("data: {}"));break;}
+    }
+    assert!(synced);
+    // Foreign tenant and rolled-back changes must not cause a refresh.
+    sqlx::query("UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='456'").execute(pool).await.unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    sqlx::query("UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='123'").execute(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    let quiet=tokio::time::timeout(Duration::from_millis(2600),async {
+        while let Some(chunk)=stream.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("event: refresh") {return true;}
+        }
+        false
+    }).await;
+    assert!(!matches!(quiet,Ok(true)),"foreign or rolled-back notification leaked");
+    // Real committed database change, while the original stream remains open.
+    let mut tx=pool.begin().await.unwrap();
+    sqlx::query("UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='123'").execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'private fixture title','draft')").bind(Uuid::new_v4()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let changed=tokio::time::timeout(Duration::from_secs(4),async {
+        while let Some(chunk)=stream.next().await {
+            let data=chunk.unwrap();let s=String::from_utf8_lossy(&data);
+            if s.contains("event: refresh") {assert!(s.contains("data: {}"));assert!(!s.contains("private fixture title"));return true;}
+        }
+        false
+    }).await.unwrap();
+    assert!(changed,"no live invalidation");
+    drop(stream);
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'").execute(pool).await.unwrap();
+    assert_eq!(app.clone().oneshot(request("123",Some(session))).await.unwrap().status(),StatusCode::FORBIDDEN);
+    drop(app);
+    println!("actual SSE: authenticated, same connection, committed invalidation, rollback/foreign tenant silent, off denied");
+}

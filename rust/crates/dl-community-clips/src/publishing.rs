@@ -449,6 +449,89 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(result)
     }
+    /// One bounded read-only visibility check per guild. It never grants a
+    /// publication lease, authorizes a remote mutation or exposes an asset.
+    pub async fn visibility_jobs(&self, guild: &Snowflake) -> Result<Value, Error> {
+        let mut tx = self.lock(guild).await?;
+        let g = guild.as_str();
+        let jobs: Vec<Value> = sqlx::query_scalar(
+            "WITH candidate AS (
+              SELECT p.* FROM community_clips.visibility_monitor_subjects p
+              LEFT JOIN community_clips.publication_visibility_checks c USING(guild_id,publication_id)
+              WHERE p.guild_id=$1 AND p.allowed
+                AND (c.publication_id IS NULL OR c.claim_binding IS DISTINCT FROM p.binding OR c.next_check<=clock_timestamp())
+                AND NOT EXISTS(SELECT 1 FROM community_clips.publication_visibility_checks x
+                    WHERE x.guild_id=$1 AND (x.claimed_until>clock_timestamp()
+                     OR x.claimed_at>clock_timestamp()-interval '15 seconds'
+                     OR (x.outcome='quota' AND x.observed_at>clock_timestamp()-interval '15 minutes')))
+              ORDER BY CASE WHEN c.claim_binding=p.binding THEN c.next_check ELSE '-infinity'::timestamptz END,
+                p.publication_id LIMIT 1
+             ), claimed AS (
+              INSERT INTO community_clips.publication_visibility_checks
+                (guild_id,publication_id,task_id,claim_binding,claimed_at,claimed_until,next_check)
+              SELECT guild_id,publication_id,gen_random_uuid(),binding,clock_timestamp(),
+                clock_timestamp()+interval '90 seconds',clock_timestamp()+interval '2 minutes' FROM candidate
+              ON CONFLICT(guild_id,publication_id) DO UPDATE SET task_id=EXCLUDED.task_id,
+                claim_binding=EXCLUDED.claim_binding,claimed_at=EXCLUDED.claimed_at,
+                claimed_until=EXCLUDED.claimed_until,next_check=EXCLUDED.next_check
+              RETURNING guild_id,publication_id,task_id
+             )
+             SELECT jsonb_build_object('task_id',c.task_id,'guild_id',p.guild_id,
+                'publication_id',p.publication_id,'generation',p.lease_generation,
+                'video_id',p.video_id,'target_channel_ref',p.target_channel_ref)
+             FROM candidate p JOIN claimed c USING(guild_id,publication_id)"
+        ).bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!(jobs))
+    }
+
+    /// Accept only the current task and exact current remote binding. An
+    /// observation is diagnostic evidence, never a workflow transition.
+    pub async fn visibility_result(
+        &self, guild: &Snowflake, task: Uuid, id: Uuid, generation: i64,
+        video: &str, outcome: &str, visibility: Option<&str>, processing: Option<&str>,
+    ) -> Result<Value, Error> {
+        if task.is_nil() || id.is_nil() || generation < 0 || !video_id_ok(video)
+            || !matches!(outcome, "observed" | "unknown" | "unavailable" | "quota" | "denied")
+            || (outcome == "observed" && (!matches!(visibility, Some("private" | "unlisted" | "public"))
+                || !matches!(processing, Some("processing" | "succeeded" | "failed"))))
+            || (outcome != "observed" && (visibility.is_some() || processing.is_some())) {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.lock(guild).await?;
+        let g = guild.as_str();
+        let row = sqlx::query(
+            "SELECT c.claimed_until IS NULL AS completed,
+                    coalesce(c.claimed_until>clock_timestamp(),false) AS live,
+                    c.observed_binding=p.binding AS same_observation,c.outcome,c.visibility,c.processing
+             FROM community_clips.publication_visibility_checks c
+             JOIN community_clips.visibility_monitor_subjects p USING(guild_id,publication_id)
+             WHERE c.guild_id=$1 AND c.publication_id=$2 AND c.task_id=$3
+               AND p.lease_generation=$4 AND p.video_id=$5 AND p.allowed AND c.claim_binding=p.binding"
+        ).bind(g).bind(id).bind(task).bind(generation).bind(video)
+         .fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+        if row.try_get::<bool,_>("completed").map_err(db)? {
+            let same = row.try_get::<Option<bool>,_>("same_observation").map_err(db)? == Some(true)
+                && row.try_get::<Option<String>,_>("outcome").map_err(db)?.as_deref() == Some(outcome)
+                && row.try_get::<Option<String>,_>("visibility").map_err(db)?.as_deref() == visibility
+                && row.try_get::<Option<String>,_>("processing").map_err(db)?.as_deref() == processing;
+            if !same { return Err(Error::Rights); }
+            tx.commit().await.map_err(db)?;
+            return Ok(json!({"accepted":true,"duplicate":true}));
+        }
+        if !row.try_get::<bool,_>("live").map_err(db)? { return Err(Error::Rights); }
+        sqlx::query(
+            "UPDATE community_clips.publication_visibility_checks SET
+                observed_binding=claim_binding,observed_at=clock_timestamp(),outcome=$4,
+                visibility=$5,processing=$6,claimed_until=NULL,
+                next_check=clock_timestamp()+CASE WHEN $4 IN ('observed','quota') THEN interval '15 minutes' ELSE interval '2 minutes' END
+             WHERE guild_id=$1 AND publication_id=$2 AND task_id=$3"
+        ).bind(g).bind(id).bind(task).bind(outcome).bind(visibility).bind(processing)
+         .execute(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!({"accepted":true,"duplicate":false}))
+    }
+
     /// Read-only reconciliation tasks; no mutation lease, token or asset URI.
     pub async fn review_jobs(&self,guild:&Snowflake)->Result<Value,Error>{
         let (mut tx,_)=self.lock_any(guild).await?;

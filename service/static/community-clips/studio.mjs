@@ -11,7 +11,7 @@ const group=(...children)=>{const e=node('div',null,{class:'controls'});e.append
 const status=(s)=>{$('status').textContent=s;};
 const clear=(id)=>$(id).replaceChildren();
 const st={boot:null,clips:[],projects:[],clipCursor:null,projectCursor:null,clipPages:1,projectPages:1,selected:new Set(),current:null,filters:{},query:'',context:null,busy:false,pending:null,recoveredKey:null,epoch:0,readEpoch:0,dirty:false,stale:false,mediaSessions:new Map(),itemDrafts:new Map()};
-let api,events,timer,lastSignal=0;
+let api,events,timer,signalTimer,lastSignal=0,refreshing=0,livePending=false,liveActive=false;
 const storageKey=()=> 'ccs:v1:pending:'+api.guild;
 function remembered(){try{const key=sessionStorage.getItem(storageKey());return uuid(key)?key:null;}catch{return null;}}
 function remember(key){try{if(key)sessionStorage.setItem(storageKey(),key);else sessionStorage.removeItem(storageKey());}catch{/* server receipt remains authoritative */}}
@@ -67,6 +67,11 @@ async function readPages(path,filters,count){let cursor=null,items=[];for(let i=
 function checkContext(x){if(!x?.project||x.project.guild_id!==api.guild||!uuid(x.project.project_id)||!revision(x.project.revision)||!Array.isArray(x.project.items)||!Array.isArray(x.clips)||!Array.isArray(x.publications)||!Array.isArray(x.exports)||!Array.isArray(x.uploads))throw new Error('context');return x;}
 function mergePage(old,more,id){const m=new Map(old.map(x=>[x[id],x]));for(const x of more)m.set(x[id],x);return [...m.values()];}
 async function refresh(force=false){
+  refreshing++;
+  try { return await refreshInner(force); }
+  finally { refreshing--; if(livePending)queueLiveRefresh(); }
+}
+async function refreshInner(force=false){
   if(st.busy)return;
   const epoch=st.epoch, req=++st.readEpoch;
   try{
@@ -74,7 +79,9 @@ async function refresh(force=false){
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
-    if(st.pending){if(boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');}return;}
+    if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
+    // An uncertain write is never replayed here, but cannot suppress fresh
+    // rights/redaction reads while its receipt remains unresolved.
     const [c,p,x]=await Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const cp=listPage(c),pp=listPage(p),ctx=x?checkContext(x):null;
@@ -85,7 +92,7 @@ async function refresh(force=false){
     const rightsChanged=st.boot&&[...st.clips,...(st.context?.clips||[])].some(old=>old.rights==='active'&&[...cp.items,...(ctx?.clips||[])].every(fresh=>fresh.clip_id!==old.clip_id||fresh.rights!=='active'));
     const changed=JSON.stringify([st.boot,st.clips,st.projects,st.context])!==JSON.stringify([boot,cp.items,pp.items,ctx]);
     st.boot=boot;
-    if(!force&&!authChanged&&!rightsChanged&&st.dirty&&changed){st.stale=true;status('Neue Änderungen verfügbar. Entwurf bleibt sichtbar; vor dem Speichern neu laden.');disableWrites();return;}
+    if(!force&&!authChanged&&!rightsChanged&&st.dirty&&changed){st.stale=true;$('content').hidden=false;$('mode').textContent=boot.capabilities.edit?'Redaktion · Cutter / Mod / Owner':'Nur Lesezugriff';status('Neue Änderungen verfügbar. Entwurf bleibt sichtbar; vor dem Speichern neu laden.');disableWrites();return;}
     // Do not replace focused input or an open file/video chooser on identical polls.
     if(!force&&!authChanged&&!changed&&!st.stale)return;
     st.stale=false;st.dirty=false;
@@ -94,7 +101,7 @@ async function refresh(force=false){
     if(authChanged||rightsChanged){st.mediaSessions.clear();st.itemDrafts.clear();st.selected.clear();if(rightsChanged)status('Rechte oder Sichtbarkeit geändert. Medien und lokale Entwürfe wurden aus Sicherheitsgründen zurückgesetzt.');}
     if(ctx)for(const [k,s] of st.mediaSessions)if(s.project!==ctx.project.project_id)st.mediaSessions.delete(k);
     render();
-  }catch(e){if(epoch!==st.epoch||req!==st.readEpoch)return;report(e);if(!st.boot){$('content').hidden=true;if(e.status!==401&&e.status!==403){clear('retry');$('retry').append(button('Erneut laden',()=>refresh(true)));}}else{st.stale=true;disableWrites();}}
+  }catch(e){if(epoch!==st.epoch||req!==st.readEpoch)return;report(e);if(!st.boot){$('content').hidden=true;if(e.status!==401&&e.status!==403){clear('retry');$('retry').append(button('Erneut laden',()=>refresh(true)));}}else{st.stale=true;disableWrites();$('content').hidden=true;clear('operations');$('mode').textContent='Zugriff vorübergehend nicht verifiziert';}}
 }
 function disableWrites(){for(const e of $('content').querySelectorAll('[data-write],[data-media]'))e.disabled=true;for(const v of $('content').querySelectorAll('video')){v.removeAttribute('src');v.load();v.remove();}for(const a of $('content').querySelectorAll('a[data-media]'))a.removeAttribute('href');clear('retry');$('retry').append(button('Aktuellen Stand laden (lokalen Entwurf verwerfen)',()=>refresh(true)));}
 function writeButton(label,fn,disabled){const b=button(label,fn,disabled);b.dataset.write='1';return b;}
@@ -270,13 +277,56 @@ function renderPublication(panel,pub){
 $('filters').addEventListener('submit',e=>{e.preventDefault();if(st.pending||st.busy)return;if((st.dirty||st.itemDrafts.size)&&!window.confirm('Lokalen Entwurf verwerfen?'))return;st.itemDrafts.clear();const f=new FormData(e.target);st.filters={};for(const k of ['creator','editorial','rights','provider','tag'])if(f.get(k))st.filters[k]=f.get(k);if(f.get('date'))st.filters.date=f.get('date')+'T00:00:00Z';st.filters.search=String(f.get('search')||'');st.clipPages=1;st.selected.clear();st.dirty=false;refresh(true);});
 async function more(which){if(st.busy||st.pending||st.stale)return;const epoch=st.epoch,req=++st.readEpoch;try{const clips=which==='clips',cursor=clips?st.clipCursor:st.projectCursor;if(!cursor)return;const p=listPage(await api.list('/'+which,clips?st.filters:{},cursor));if(p.items.some(r=>r.guild_id!==api.guild))throw new ApiError(403);if(epoch!==st.epoch||req!==st.readEpoch)return;if(clips){st.clips=mergePage(st.clips,p.items,'clip_id');st.clipCursor=p.next_cursor;st.clipPages++;renderClips();}else{st.projects=mergePage(st.projects,p.items,'project_id');st.projectCursor=p.next_cursor;st.projectPages++;renderProjects();}}catch(e){report(e);}}
 $('more-clips').addEventListener('click',()=>more('clips'));$('more-projects').addEventListener('click',()=>more('projects'));
+// SSE carries only invalidations. Every reconnect and every fresh read crosses
+// the host ACL; event payloads never become state or authorize a write.
+function queueLiveRefresh(){
+  if(!liveActive||document.hidden||!livePending||signalTimer)return;
+  signalTimer=setTimeout(async()=>{
+    signalTimer=null;
+    if(!liveActive||document.hidden||!livePending)return;
+    if(st.busy||refreshing){queueLiveRefresh();return;}
+    livePending=false;
+    await refresh();
+  },150+Math.random()*350);
+}
+function requestLiveRefresh(){livePending=true;queueLiveRefresh();}
+function startLive(){
+  if(liveActive||document.hidden)return;
+  liveActive=true;lastSignal=Date.now();
+  const connect=()=>{
+    if(!liveActive||document.hidden||events||typeof EventSource!=='function')return;
+    const source=new EventSource(api.base+'/dashboard/events');
+    events=source;
+    source.addEventListener('refresh',()=>{
+      if(events!==source||!liveActive)return;
+      lastSignal=Date.now();requestLiveRefresh();
+    });
+    source.onerror=()=>{
+      if(events!==source||!liveActive)return;
+      // Normal bounded SSE EOF reconnects automatically. A rejected or
+      // unavailable endpoint instead triggers a fresh fail-closed API check.
+      if(source.readyState===EventSource.CLOSED){
+        source.close();events=null;requestLiveRefresh();
+      }else if(Date.now()-lastSignal>30000){requestLiveRefresh();}
+    };
+  };
+  connect();
+  const watchdog=()=>{
+    if(!liveActive||document.hidden)return;
+    if(!events||Date.now()-lastSignal>30000){requestLiveRefresh();connect();}
+    timer=setTimeout(watchdog,20000+Math.random()*10000);
+  };
+  timer=setTimeout(watchdog,20000+Math.random()*10000);
+}
+function stopLive(){
+  liveActive=false;livePending=false;events?.close();events=null;
+  clearTimeout(timer);clearTimeout(signalTimer);timer=null;signalTimer=null;
+}
 try{
   api=new Client(guildFromPath(location.pathname));st.recoveredKey=remembered();
   await refresh(true);
-  // A bounded SSE invalidation stream is re-authorized on each reconnect.
-  // Bounded polling alternative: no 5-second reconnect loop or overlapping reads.
-  const poll=async()=>{if(!document.hidden)await refresh();timer=setTimeout(poll,20000+Math.random()*10000);};
-  timer=setTimeout(poll,20000+Math.random()*10000);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
-  addEventListener('pagehide',()=>{events?.close();clearTimeout(timer);});
+  startLive();
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopLive();else{startLive();requestLiveRefresh();}});
+  addEventListener('pagehide',stopLive);
+  addEventListener('pageshow',e=>{if(e.persisted){startLive();requestLiveRefresh();}});
 }catch(e){status('Community Clip Studio nicht verfügbar.');$('mode').textContent='Kein Zugriff';}

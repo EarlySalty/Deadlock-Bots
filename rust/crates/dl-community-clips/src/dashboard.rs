@@ -10,12 +10,14 @@ use axum::{
     extract::{Extension, Path, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{sse::{Event as SseEvent, KeepAlive, Sse}, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::{postgres::PgListener, PgPool, Row};
+use std::{convert::Infallible, sync::{Arc, Mutex}, time::Duration};
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 /// Construct only in the dedicated community host's authenticated middleware.
@@ -31,6 +33,56 @@ pub struct VerifiedSession {
 struct Dashboard {
     editor: Editor,
     media_ready: bool,
+    live: Arc<LiveHub>,
+}
+/// One lazily started LISTEN connection for all SSE tabs of this router.
+/// The shared channel carries guild-only hints, never protected records.
+/// Dropping the router stops the listener and releases its pool connection.
+struct LiveHub {
+    tx: broadcast::Sender<Option<String>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl LiveHub {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(128);
+        Self { tx, task: Mutex::new(None) }
+    }
+    fn subscribe(&self, pool: PgPool) -> Result<broadcast::Receiver<Option<String>>, Error> {
+        let receiver = self.tx.subscribe();
+        let mut task = self.task.lock().map_err(|_| Error::Storage)?;
+        if task.as_ref().is_none_or(|t| t.is_finished()) {
+            let tx = self.tx.clone();
+            *task = Some(tokio::spawn(async move {
+                loop {
+                    if pool.is_closed() { break; }
+                    if let Ok(mut listener) = PgListener::connect_with(&pool).await {
+                        if listener.listen("community_clips_studio").await.is_ok() {
+                            // Close the snapshot/LISTEN gap and recover after any loss.
+                            let _ = tx.send(None);
+                            loop {
+                                match listener.try_recv().await {
+                                    Ok(Some(n)) => { let _ = tx.send(Some(n.payload().to_owned())); }
+                                    Ok(None) => { let _ = tx.send(None); }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    // Missed notifications are invalidations, not lost data.
+                    let _ = tx.send(None);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }));
+        }
+        Ok(receiver)
+    }
+}
+impl Drop for LiveHub {
+    fn drop(&mut self) {
+        if let Ok(task) = self.task.get_mut() {
+            if let Some(task) = task.take() { task.abort(); }
+        }
+    }
 }
 
 /// Explicitly opt in at the dedicated host after configuring its verified
@@ -44,6 +96,7 @@ pub fn router(pool: PgPool, enabled: bool, media_ready: bool) -> Router {
     let state = Dashboard {
         editor: Editor::new(pool.clone()),
         media_ready,
+        live: Arc::new(LiveHub::new()),
     };
     let prefix = "/api/community-clips/v1/guilds/{guild}/dashboard";
     let views = Router::new()
@@ -213,9 +266,9 @@ async fn receipt(
     }.await)
 }
 
-/// Bounded one-event SSE connection: browser reconnects after five seconds,
-/// with fresh session/member/ACL checks. No outbox lease, payload, or receipt
-/// consumption. On each signal the client reloads current revisions.
+/// Bounded, actual SSE stream: commit-triggered invalidations on one shared
+/// DB listener; fresh host session/member/ACL on every reconnect and data read.
+/// A stream is never an authorization or a delivery/outbox consumer.
 async fn events(
     State(s): State<Dashboard>,
     Path(guild): Path<String>,
@@ -224,11 +277,46 @@ async fn events(
     if let Err(e) = allowed(&s, &guild, &session).await {
         return response(Err(e));
     }
-    let mut r = (
-        [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-        "retry: 5000\nevent: refresh\ndata: {}\n\n",
-    )
+    let mut receiver = match s.live.subscribe(s.editor.pool.clone()) {
+        Ok(r) => r,
+        Err(e) => return response(Err(e)),
+    };
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(2);
+    // Keep the hub alive for the lifetime of the body, not indefinitely.
+    let hub = s.live.clone();
+    tokio::spawn(async move {
+        let _hub = hub;
+        let event = || Ok(SseEvent::default().event("refresh").data("{}").retry(Duration::from_secs(5)));
+        if tx.try_send(event()).is_err() { return; }
+        // Jitter the lifetime, so simultaneous tabs do not reconnect together.
+        let lifetime = Duration::from_secs(15 + u64::from(Uuid::new_v4().as_bytes()[0] % 6));
+        let end = tokio::time::sleep(lifetime);
+        tokio::pin!(end);
+        let mut ticks = tokio::time::interval(Duration::from_secs(2));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks.tick().await;
+        let mut dirty = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                _ = &mut end => break,
+                _ = ticks.tick() => {
+                    if dirty && tx.try_send(event()).is_ok() { dirty = false; }
+                }
+                hint = receiver.recv() => match hint {
+                    Ok(Some(g)) if g == guild => dirty = true,
+                    Ok(None) | Err(broadcast::error::RecvError::Lagged(_)) => dirty = true,
+                    Ok(Some(_)) => {},
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    let mut r = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
         .into_response();
+    r.headers_mut().insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
     security(&mut r);
     r
 }
