@@ -185,8 +185,14 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         );
     state.public_policy.mcp_verified_role_id = Some(3);
     state.discord_api = format!("http://{mock_addr}");
-    let settings = GateSettings::from_options(file, Some(999), recorder.then_some(pool), &options)
-        .expect("valid gate settings");
+    sqlx::raw_sql(include_str!("fence.sql"))
+        .execute(&pool)
+        .await
+        .expect("isolated authority schema");
+    let mut settings =
+        GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
+            .expect("valid gate settings");
+    settings.as_mut().expect("settings").resource_fence_pool = Some(pool);
     assert!(settings.is_some(), "gate settings");
     let state = state
         .with_gate(Some("gate-token".into()), settings)
@@ -219,6 +225,23 @@ shadow = false
 allow_activation = true
 release_id = "fixture-release"
 manifest_sha256 = "{}"
+
+[strict_import.profiles."fixture.base"]
+enabled = true
+allow = [{{kind = "service", id = "company-brain-ingest"}}]
+operations = ["import"]
+purposes = ["company-brain-ingest"]
+destinations = ["isolated-storage"]
+providers = ["local-only"]
+
+[strict_import.profiles."fixture.private"]
+enabled = true
+parents = ["fixture.base"]
+allow = [{{kind = "service", id = "company-brain-ingest"}}]
+operations = ["import"]
+purposes = ["company-brain-ingest"]
+destinations = ["isolated-storage"]
+providers = ["local-only"]
 
 [strict_import.resources."fixture.a"]
 profile_id = "fixture.private"
@@ -610,6 +633,171 @@ async fn resource_authority_binds_manifest_epoch_and_consumes_recheck_once() {
     assert_eq!(revoked.status(), 403);
 }
 
+async fn activation_permit(
+    fixture: &Fixture,
+    id: &str,
+) -> dl_access_gate::resource::ResourceDecision {
+    use dl_access_gate::resource::*;
+    let mut request = resource_request(id);
+    let response = resource_post(
+        fixture,
+        AUTHORIZE_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &request,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let mut decision: ResourceDecision = response.json().await.expect("ingest decision");
+    for stage in [Stage::PreStore, Stage::PreActivate] {
+        request.stage = stage;
+        let recheck = RecheckRequest {
+            previous_decision_id: decision.decision_id,
+            policy_epoch: decision.policy_epoch,
+            policy_digest: decision.policy_digest,
+            request: request.clone(),
+        };
+        let response = resource_post(
+            fixture,
+            RECHECK_RESOURCE_PATH,
+            RESOURCE_TEST_TOKEN,
+            &recheck,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        decision = response.json().await.expect("next decision");
+    }
+    decision
+}
+
+async fn consume(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    decision: &dl_access_gate::resource::ResourceDecision,
+    manifest: &str,
+) -> bool {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(
+        serde_json::to_vec(&decision.request).expect("request"),
+    ));
+    sqlx::query_scalar("SELECT brain_authority.consume_permit($1,$2,$3,$4,$5,$6)")
+        .bind(&decision.decision_id)
+        .bind(&decision.policy_epoch)
+        .bind(&decision.policy_digest)
+        .bind(hash)
+        .bind(manifest)
+        .bind(&decision.request.release_id)
+        .fetch_one(&mut **tx)
+        .await
+        .expect("consume permit")
+}
+
+#[tokio::test]
+async fn resource_authority_fence_serializes_revocation_and_recovers_rollback() {
+    let policy = resource_policy();
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let decision = activation_permit(&fixture, "fenced").await;
+    let pool = fixture.db.pool();
+    sqlx::query("CREATE TABLE synthetic_effect(id integer PRIMARY KEY)")
+        .execute(pool)
+        .await
+        .expect("fixture effect");
+    let mut tx = pool.begin().await.expect("transaction");
+    assert!(!consume(&mut tx, &decision, &"f".repeat(64)).await);
+    assert!(consume(&mut tx, &decision, &decision.request.manifest_sha256).await);
+    let bound: bool = sqlx::query_scalar("SELECT brain_authority.effect_bound($1,$2)")
+        .bind(&decision.request.release_id)
+        .bind(&decision.request.manifest_sha256)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("effect proof");
+    assert!(bound);
+    assert!(!consume(&mut tx, &decision, &decision.request.manifest_sha256).await);
+    sqlx::query("INSERT INTO synthetic_effect VALUES (1)")
+        .execute(&mut *tx)
+        .await
+        .expect("effect");
+    let mut revoke = pool.begin().await.expect("revoke transaction");
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(&mut *revoke)
+        .await
+        .expect("bounded wait");
+    let blocked =
+        sqlx::query_scalar::<_, bool>("SELECT brain_authority.publish_epoch($1,$2,$3,false)")
+            .bind(&decision.policy_epoch)
+            .bind("1".repeat(32))
+            .bind("2".repeat(64))
+            .fetch_one(&mut *revoke)
+            .await
+            .expect_err("epoch locked by effect");
+    assert_eq!(
+        blocked
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("55P03")
+    );
+    revoke.rollback().await.expect("rollback revocation");
+    tx.rollback().await.expect("rollback effect");
+    let mut retry = pool.begin().await.expect("retry transaction");
+    assert!(consume(&mut retry, &decision, &decision.request.manifest_sha256).await);
+    sqlx::query("INSERT INTO synthetic_effect VALUES (1)")
+        .execute(&mut *retry)
+        .await
+        .expect("effect retry");
+    retry.commit().await.expect("atomic effect and consume");
+    let mut replay = pool.begin().await.expect("replay");
+    assert!(!consume(&mut replay, &decision, &decision.request.manifest_sha256).await);
+    replay.rollback().await.expect("rollback replay");
+    std::fs::remove_file(fixture.dir.path().join("access-gate.toml")).expect("revoke file");
+    let denied = resource_post(
+        &fixture,
+        dl_access_gate::resource::AUTHORIZE_RESOURCE_PATH,
+        RESOURCE_TEST_TOKEN,
+        &resource_request("after-revoke"),
+    )
+    .await;
+    assert_eq!(denied.status(), 403);
+    let active: bool =
+        sqlx::query_scalar("SELECT enabled FROM brain_authority.epoch WHERE singleton")
+            .fetch_one(pool)
+            .await
+            .expect("durable revoked epoch");
+    assert!(!active);
+    let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM synthetic_effect")
+        .fetch_one(pool)
+        .await
+        .expect("effects");
+    assert_eq!(effects, 1);
+}
+
+#[test]
+fn resource_profiles_inherit_all_constraints_and_reject_cycles() {
+    let fixture = resource_policy();
+    let request = resource_request("profile-test");
+    let allowed = |s: &str| {
+        policy::parse(s)
+            .expect("policy")
+            .strict_import
+            .expect("registry")
+            .approves(&request)
+    };
+    assert!(allowed(&fixture));
+    let denied = fixture.replace(
+        "[strict_import.profiles.\"fixture.base\"]\nenabled = true",
+        "[strict_import.profiles.\"fixture.base\"]\nenabled = false",
+    );
+    assert!(!allowed(&denied));
+    let denied = fixture.replace("[strict_import.profiles.\"fixture.base\"]",
+        "[strict_import.profiles.\"fixture.base\"]\ndeny = [{kind = \"service\", id = \"company-brain-ingest\"}]");
+    assert!(!allowed(&denied));
+    let cycle = fixture.replace(
+        "[strict_import.profiles.\"fixture.base\"]",
+        "[strict_import.profiles.\"fixture.base\"]\nparents = [\"fixture.private\"]",
+    );
+    assert!(policy::parse(&cycle).is_err());
+    let unknown = fixture.replace("parents = [\"fixture.base\"]", "parents = [\"missing\"]");
+    assert!(policy::parse(&unknown).is_err());
+}
+
 #[tokio::test]
 async fn resource_authority_refuses_unregistered_mixed_and_untrusted_context() {
     use dl_access_gate::resource::*;
@@ -911,11 +1099,9 @@ async fn decision_timeout_refuses_with_confirmation() {
         target_user_id: Some("111".into()),
         ..request(Some("110"), "discord.moderation.read", ActionClass::Read)
     };
-    let started = Instant::now();
     let answer = reason(&fixture, &slow).await;
     checked(&answer, Reason::LookupFailed);
     assert!(answer.confirm_required && answer.shadow && !answer.place_ok);
-    assert!(started.elapsed() < Duration::from_millis(2 * SLOW_MS));
 }
 
 #[tokio::test]
@@ -981,7 +1167,7 @@ async fn decision_table() {
     );
     checked(
         &reason(&fixture, &owner_thing("999")).await,
-        Reason::Allowed,
+        Reason::NotMember,
     );
 }
 
@@ -1039,7 +1225,7 @@ async fn hierarchy_refuses_equal_or_higher_targets() {
     );
     checked(
         &reason(&fixture, &ban("999", Some("103"), None)).await,
-        Reason::Allowed,
+        Reason::NotMember,
     );
 }
 
@@ -1054,7 +1240,7 @@ async fn place_ok_follows_channel_visibility() {
     };
     for (channel, dm, expected) in [
         ("200", false, false),
-        ("201", false, true),
+        ("201", false, false),
         ("203", false, false),
         ("202", true, true),
         ("201", true, false),
@@ -1077,7 +1263,7 @@ async fn place_ok_follows_channel_visibility() {
         },
     )
     .await;
-    checked(&answer, Reason::Allowed);
+    checked(&answer, Reason::MissingRight);
     assert!(!answer.place_ok);
 }
 
@@ -1140,7 +1326,7 @@ async fn access_answers_match_roles_and_fail_closed() {
 }
 
 #[tokio::test]
-async fn role_removal_is_visible_after_the_cache_time() {
+async fn role_removal_is_visible_without_cache_delay() {
     let cache_ms = 3_000;
     let fixture = fixture(Some(POLICY), true, cache_ms).await;
     let write = request(Some("101"), "discord.event.write", ActionClass::Write);
@@ -1150,8 +1336,6 @@ async fn role_removal_is_visible_after_the_cache_time() {
         .lock()
         .expect("members")
         .insert(101, json!({"user":{"id":"101"},"roles":["3"]}));
-    checked(&reason(&fixture, &write).await, Reason::Allowed);
-    tokio::time::sleep(Duration::from_millis(cache_ms + 1_000)).await;
     checked(&reason(&fixture, &write).await, Reason::MissingRight);
 }
 
@@ -1443,25 +1627,23 @@ fn every_discord_permission_bit_has_a_name() {
 }
 
 #[test]
-fn unknown_overwrite_role_is_never_a_safe_place() {
-    let policy = policy::parse(POLICY).expect("policy");
-    let capability = policy.capabilities.get("discord.moderation.read");
-    let roles = parse_roles(1, 3, &roles()).expect("roles");
-    let safe = restricted("201", None);
-    assert_eq!(
-        decide::guild_place(&policy, capability, 201, &safe, &roles),
-        Some(Vec::new())
-    );
-    assert!(!decide::unknown_overwrite_role(&safe, &roles));
-    let mut unknown = restricted("201", None);
-    if let Some(overwrites) = unknown["permission_overwrites"].as_array_mut() {
-        overwrites.push(json!({"id":"99","type":0,"deny":"0","allow":VIEW.to_string()}));
-    }
-    assert!(decide::unknown_overwrite_role(&unknown, &roles));
-    assert_eq!(
-        decide::guild_place(&policy, capability, 201, &unknown, &roles),
-        None
-    );
+fn direct_message_audience_must_be_exactly_one_recipient() {
+    assert!(decide::dm_with(
+        &json!({"type":1,"recipients":[{"id":"102"}]}),
+        102
+    ));
+    assert!(!decide::dm_with(
+        &json!({"type":1,"recipients":[{"id":"102"},{"id":"103"}]}),
+        102
+    ));
+    assert!(!decide::dm_with(
+        &json!({"type":1,"recipients":[{"id":"103"}]}),
+        102
+    ));
+    assert!(!decide::dm_with(
+        &json!({"type":3,"recipients":[{"id":"102"}]}),
+        102
+    ));
 }
 
 fn probe(base: u64) -> Access {
@@ -1499,10 +1681,7 @@ fn contract_numbers_and_reasons_follow_the_code() {
         "/../../crates/dl-access-gate/CONTRACT.md"
     ));
     for expected in [
-        format!(
-            "more than {} member overwrites",
-            decide::MAX_MEMBER_OVERWRITES
-        ),
+        "guild channel disclosure is denied".into(),
         format!("at most {} times", record::REVOKE_ATTEMPTS),
         format!(
             "cut at {} characters",

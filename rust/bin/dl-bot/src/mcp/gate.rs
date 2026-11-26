@@ -26,7 +26,9 @@ use tokio::sync::Mutex;
 
 mod bits;
 mod decide;
+mod fence;
 mod policy;
+mod profiles;
 mod record;
 mod resource;
 pub use resource::{resource_authorize_post, resource_recheck_post};
@@ -37,6 +39,7 @@ pub struct GateSettings {
     pub access_file: PathBuf,
     pub owner_id: Option<u64>,
     pub pool: Option<sqlx::PgPool>,
+    pub resource_fence_pool: Option<sqlx::PgPool>,
     pub ttl: Duration,
     pub lookup_timeout: Duration,
     pub decision_timeout: Duration,
@@ -58,6 +61,7 @@ impl GateSettings {
             access_file,
             owner_id,
             pool,
+            resource_fence_pool: None,
             ttl: Duration::from_millis(timings.cache_ttl_ms),
             lookup_timeout: Duration::from_millis(timings.lookup_timeout_ms),
             decision_timeout: Duration::from_millis(timings.decision_timeout_ms),
@@ -97,6 +101,7 @@ pub struct GateState {
     roles: Mutex<Option<Stamped<Arc<GuildRoles>>>>,
     members: Mutex<HashMap<u64, Stamped<Option<Arc<Access>>>>>,
     channels: Mutex<HashMap<u64, Stamped<Arc<Value>>>>,
+    resource_fence: Option<Arc<fence::FencePublisher>>,
     resource_permits: Mutex<HashMap<String, resource::IssuedPermit>>,
     resource_seen: Mutex<(String, std::collections::HashSet<String>)>,
 }
@@ -112,7 +117,17 @@ impl GateState {
     pub fn start(settings: GateSettings) -> Self {
         let store = Arc::new(policy::PolicyStore::new(settings.access_file));
         store.reload();
-        policy::spawn_reload(store.clone(), settings.reload_interval);
+        let resource_fence = settings.resource_fence_pool.map(|pool| {
+            fence::FencePublisher::start(
+                pool,
+                store.clone(),
+                settings.reload_interval,
+                settings.decision_timeout,
+            )
+        });
+        if resource_fence.is_none() {
+            policy::spawn_reload(store.clone(), settings.reload_interval);
+        }
         Self {
             owner_id: settings.owner_id,
             policy: store,
@@ -125,6 +140,7 @@ impl GateState {
             roles: Mutex::new(None),
             members: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
+            resource_fence,
             resource_permits: Mutex::new(HashMap::new()),
             resource_seen: Mutex::new((String::new(), std::collections::HashSet::new())),
         }
@@ -166,6 +182,33 @@ impl GateState {
         let roles = Arc::new(parse_roles(guild, verified, &raw)?);
         *self.roles.lock().await = Some((stamp, roles.clone()));
         Ok((stamp, roles))
+    }
+
+    async fn fresh_member(&self, st: &McpState, user: u64) -> Result<Option<Arc<Access>>> {
+        let (guild, verified) = guild_source(st)?;
+        let lookup = self
+            .bounded(fetch_member(st, guild, user, Some(self.lookup_timeout)))
+            .await?;
+        let MemberLookup::Found(raw) = lookup else {
+            return Ok(None);
+        };
+        let raw_roles = self
+            .bounded(discord_call_within(
+                st,
+                Some(self.lookup_timeout),
+                "GET",
+                &format!("/guilds/{guild}/roles"),
+                &[],
+                None,
+                None,
+            ))
+            .await?;
+        let roles = parse_roles(guild, verified, &raw_roles)?;
+        Ok(Some(Arc::new(member_access(
+            &roles,
+            Some(user),
+            Some(&raw),
+        )?)))
     }
 
     async fn member(&self, st: &McpState, user: u64) -> Result<Option<Arc<Access>>> {
@@ -381,13 +424,9 @@ async fn channel_permissions(
     if raw["guild_id"].as_str() != Some(member.guild.as_str()) {
         return Ok(None);
     }
-    Ok(effective_permissions(&raw, member).map(|mask| {
-        if mask == u64::MAX {
-            bits::names(bits::all_known())
-        } else {
-            bits::names(mask)
-        }
-    }))
+    let mask =
+        effective_permissions(&raw, member).context("Discord channel permissions malformed")?;
+    Ok(Some(permission_names(mask)))
 }
 
 struct Ids {
@@ -519,7 +558,8 @@ async fn decide(st: &McpState, gate: &GateState, request: &AuthorizeRequest, ids
     if request.capability.starts_with("company.") || capability.is_none() {
         return refused(Reason::Unmapped, true);
     }
-    let shadow = connector.shadow || capability.is_none_or(|capability| capability.shadow);
+    let shadow = connector.shadow
+        || capability.is_none_or(|capability| capability.shadow || !capability.public);
     let confirm_required = capability
         .and_then(|capability| capability.confirm)
         .unwrap_or(confirm_default);
@@ -541,7 +581,7 @@ async fn decide(st: &McpState, gate: &GateState, request: &AuthorizeRequest, ids
     if reason != Reason::Allowed {
         return verdict(reason, false);
     }
-    let place_ok = place(st, gate, &policy, capability, request, ids.channel, user).await;
+    let place_ok = place(st, gate, request, ids.channel, user).await;
     verdict(Reason::Allowed, place_ok)
 }
 
@@ -553,10 +593,7 @@ async fn member_reason(
     capability: Option<&policy::Capability>,
     user: u64,
 ) -> Reason {
-    if gate.is_owner(user) {
-        return Reason::Allowed;
-    }
-    let asker = match gate.member(st, user).await {
+    let asker = match gate.fresh_member(st, user).await {
         Ok(Some(asker)) => asker,
         Ok(None) => return Reason::NotMember,
         Err(error) => {
@@ -564,6 +601,20 @@ async fn member_reason(
             return Reason::LookupFailed;
         }
     };
+    let (guild, verified) = match guild_source(st) {
+        Ok(source) => source,
+        Err(_) => return Reason::LookupFailed,
+    };
+    if profiles::Subject::verified(&request.caller, &asker, guild, verified).is_none() {
+        return Reason::MissingRight;
+    }
+    if capability.is_some_and(|cap| cap.owner_only) {
+        return if gate.is_owner(user) && !asker.timed_out {
+            hierarchy(st, gate, &asker, ids).await
+        } else {
+            Reason::OwnerOnly
+        };
+    }
     match decide::grant(capability, request.class, &asker) {
         Reason::Allowed => hierarchy(st, gate, &asker, ids).await,
         refused => refused,
@@ -581,7 +632,7 @@ async fn hierarchy(st: &McpState, gate: &GateState, asker: &Access, ids: &Ids) -
         if gate.is_owner(target) {
             return Reason::Hierarchy;
         }
-        match gate.member(st, target).await {
+        match gate.fresh_member(st, target).await {
             Ok(Some(member)) if !decide::outranks(asker, roles.target_rank(&member.roles)) => {
                 return Reason::Hierarchy
             }
@@ -603,8 +654,6 @@ async fn hierarchy(st: &McpState, gate: &GateState, asker: &Access, ids: &Ids) -
 async fn place(
     st: &McpState,
     gate: &GateState,
-    policy: &policy::Policy,
-    capability: Option<&policy::Capability>,
     request: &AuthorizeRequest,
     channel: Option<u64>,
     user: Option<u64>,
@@ -612,39 +661,27 @@ async fn place(
     if !request.internal {
         return true;
     }
+    if !request.dm {
+        return false;
+    }
     let (Some(channel), Some(user)) = (channel, user) else {
         return false;
     };
-    let Ok(raw) = gate.channel(st, channel).await else {
+    let Ok(raw) = gate
+        .bounded(discord_call_within(
+            st,
+            Some(gate.lookup_timeout),
+            "GET",
+            &format!("/channels/{channel}"),
+            &[],
+            None,
+            None,
+        ))
+        .await
+    else {
         return false;
     };
-    if request.dm {
-        return decide::dm_with(&raw, user);
-    }
-    let Ok((_, roles)) = gate.roles(st).await else {
-        return false;
-    };
-    if decide::unknown_overwrite_role(&raw, &roles) {
-        *gate.roles.lock().await = None;
-        return false;
-    }
-    let Some(viewers) = decide::guild_place(policy, capability, channel, &raw, &roles) else {
-        return false;
-    };
-    let Some(capability) = capability else {
-        return false;
-    };
-    for viewer in viewers {
-        if gate.is_owner(viewer) {
-            continue;
-        }
-        match gate.member(st, viewer).await {
-            Ok(None) => {}
-            Ok(Some(member)) if decide::holds(capability, &member.roles, member.base) => {}
-            _ => return false,
-        }
-    }
-    true
+    raw["id"].as_str() == Some(channel.to_string().as_str()) && decide::dm_with(&raw, user)
 }
 
 pub async fn outcome_post(

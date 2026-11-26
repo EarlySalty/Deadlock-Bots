@@ -24,7 +24,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use dl_core::runtime_config::StartOptions;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 mod access;
 mod gate;
@@ -260,6 +259,9 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 }
 
 fn bearer_matches(headers: &HeaderMap, expected: Option<&str>) -> bool {
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return false;
+    }
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -437,14 +439,7 @@ fn search_messages_schema() -> Value {
     })
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let left = Sha256::digest(a.as_bytes());
-    let right = Sha256::digest(b.as_bytes());
-    left.iter()
-        .zip(right.iter())
-        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
-        == 0
-}
+use dl_core::http_auth::constant_time_eq;
 
 async fn mcp_get(State(st): State<Arc<McpState>>, headers: HeaderMap) -> Response {
     if public_auth(&st, &headers) {
@@ -601,7 +596,7 @@ async fn tools_call(st: &Arc<McpState>, params: &Value) -> Result<Value> {
                         text.len(),
                         path.display()
                     ),
-                    Err(e) => format!("Ergebnis zu groß und Datei-Spill fehlgeschlagen: {e:#}"),
+                    Err(_) => return Ok(tool_error("Ergebnis zu groß und Dateiexport fehlgeschlagen".into())),
                 }
             } else {
                 text
@@ -1045,6 +1040,7 @@ async fn fetch_threads(st: &McpState, guild_id: &str, channel_id: &str) -> Resul
 async fn archived_threads(st: &McpState, channel_id: &str, kind: &str) -> Result<Vec<Value>> {
     let mut threads = Vec::new();
     let mut before: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
     loop {
         let mut query = vec![("limit".to_string(), "100".to_string())];
         if let Some(b) = &before {
@@ -1059,24 +1055,11 @@ async fn archived_threads(st: &McpState, channel_id: &str, kind: &str) -> Result
             }
             Err(error) => return Err(error),
         };
-        let arr = page
-            .get("threads")
-            .and_then(|t| t.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if arr.is_empty() {
-            return Ok(threads);
-        }
-        before = arr
-            .last()
-            .and_then(|t| t["thread_metadata"]["archive_timestamp"].as_str())
-            .map(|s| s.to_string());
+        let (arr, next) = dl_core::discord_response::archived_page(&page, &mut seen)
+            .context("Discord-Archivpagination ungültig")?;
         threads.extend(arr);
-        if !page
-            .get("has_more")
-            .and_then(|h| h.as_bool())
-            .unwrap_or(false)
-        {
+        before = next;
+        if before.is_none() {
             return Ok(threads);
         }
         tokio::time::sleep(Duration::from_millis(PAGE_DELAY_MS)).await;

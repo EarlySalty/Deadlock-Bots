@@ -1,4 +1,6 @@
-use super::access::{effective_permissions, Access, HISTORY, SEND, VIEW};
+use super::access::{
+    effective_permissions, effective_permissions_in_guild_snapshot, Access, HISTORY, SEND, VIEW,
+};
 use super::{discord_call, discord_status, McpState};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -696,7 +698,8 @@ fn public_channels(channels: &[Value], access: &Access) -> Vec<Value> {
     let allowed: HashSet<&str> = channels
         .iter()
         .filter(|c| {
-            effective_permissions(c, access).is_some_and(|p| p & VIEW != 0)
+            effective_permissions_in_guild_snapshot(c, access, &access.guild)
+                .is_some_and(|p| p & VIEW != 0)
                 && matches!(c["type"].as_u64(), Some(0 | 2 | 4 | 5 | 13 | 15 | 16))
         })
         .filter_map(|c| c["id"].as_str())
@@ -881,6 +884,9 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         .context("Öffentliche Gateway-Quelle fehlt")?;
     let guild_number = *guild_number;
     let guild_id = guild_number.to_string();
+    if guild_id != access.guild {
+        bail!("Guild-Zugriff widerspricht Gateway-Quelle");
+    }
     let voice = adapter
         .voice_cache_snapshot(guild_number)
         .context("Gateway-Momentaufnahme ist derzeit unbekannt")?;
@@ -901,7 +907,7 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         .filter(|c| {
             raw.iter()
                 .find(|raw| raw["id"] == c["id"])
-                .and_then(|raw| effective_permissions(raw, access))
+                .and_then(|raw| effective_permissions_in_guild_snapshot(raw, access, &guild_id))
                 .is_some_and(|p| p & HISTORY != 0)
         })
         .map(|c| c["id"].clone())
@@ -1235,7 +1241,9 @@ mod tests {
             .filter(|c| {
                 raw.iter()
                     .find(|r| r["id"] == c["id"])
-                    .and_then(|r| effective_permissions(r, &access))
+                    .and_then(|r| {
+                        effective_permissions_in_guild_snapshot(r, &access, &access.guild)
+                    })
                     .is_some_and(|p| p & HISTORY != 0)
             })
             .map(|c| c["id"].clone())

@@ -5,7 +5,7 @@ pub const AUTHORIZE_RESOURCE_PATH: &str = "/gate/v2/authorize";
 pub const RECHECK_RESOURCE_PATH: &str = "/gate/v2/recheck";
 pub const INGEST_SERVICE: &str = "company-brain-ingest";
 pub const PROTECTED_SCOPE: &str = "company.protected";
-pub const MAX_RESOURCES: usize = 64;
+pub const MAX_RESOURCES: usize = 4096;
 pub const MAX_PERMIT_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

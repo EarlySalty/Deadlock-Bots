@@ -10,6 +10,8 @@ pub enum ResponseError {
     Json(#[from] serde_json::Error),
     #[error("Discord returned an invalid retry delay")]
     Retry,
+    #[error("Discord archived thread pagination invalid or exhausted")]
+    Pagination,
 }
 
 pub fn success_body(status: u16, method: &str, body: &str) -> Result<Value, ResponseError> {
@@ -43,6 +45,37 @@ pub fn retry_delay(seconds: f64) -> Result<std::time::Duration, ResponseError> {
         .ok_or(ResponseError::Retry)
 }
 
+pub fn archived_page(
+    page: &Value,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(Vec<Value>, Option<String>), ResponseError> {
+    let threads = page
+        .get("threads")
+        .and_then(Value::as_array)
+        .ok_or(ResponseError::Pagination)?;
+    let more = page
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .ok_or(ResponseError::Pagination)?;
+    if threads.len() > 100 {
+        return Err(ResponseError::Pagination);
+    }
+    let next = if more {
+        let cursor = threads
+            .last()
+            .and_then(|t| t["thread_metadata"]["archive_timestamp"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or(ResponseError::Pagination)?;
+        if seen.len() >= 100 || !seen.insert(cursor.to_owned()) {
+            return Err(ResponseError::Pagination);
+        }
+        Some(cursor.to_owned())
+    } else {
+        None
+    };
+    Ok((threads.clone(), next))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +96,26 @@ mod tests {
         );
         assert!(success_body(204, "DELETE", "{}").is_err());
         assert!(success_body(404, "GET", "{}").is_err());
+    }
+
+    #[test]
+    fn archived_pages_require_progress_and_explicit_shape() {
+        let mut seen = std::collections::HashSet::new();
+        for page in [
+            serde_json::json!({}),
+            serde_json::json!({"threads":[],"has_more":true}),
+            serde_json::json!({"threads":[{}],"has_more":true}),
+        ] {
+            assert!(archived_page(&page, &mut seen).is_err());
+        }
+        let page = serde_json::json!({"threads":[{"thread_metadata":{"archive_timestamp":"fixture"}}],"has_more":true});
+        assert!(archived_page(&page, &mut seen).is_ok());
+        assert!(archived_page(&page, &mut seen).is_err());
+        assert!(archived_page(
+            &serde_json::json!({"threads":[],"has_more":false}),
+            &mut seen
+        )
+        .is_ok());
     }
 
     #[test]

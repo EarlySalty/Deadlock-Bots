@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8890);
-    let auth_token = std::env::var("DL_MCP_AUTH_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let auth_token = std::env::var("DL_MCP_AUTH_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let default_guild = std::env::var("DL_MCP_GUILD_ID").ok().filter(|s| !s.trim().is_empty());
     let export_dir = std::env::var("DL_MCP_EXPORT_DIR")
         .map(PathBuf::from)
@@ -128,16 +128,12 @@ fn json_response(status: StatusCode, body: Value) -> Response {
         .into_response()
 }
 
-fn auth_ok(st: &AppState, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
-    let Some(expected) = &st.auth_token else { return true };
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(dl_core::http_auth::bearer_token);
-    if bearer == Some(expected.as_str()) {
-        return true;
-    }
-    query.get("token").map(|t| t == expected).unwrap_or(false)
+fn auth_ok(st: &AppState, headers: &HeaderMap, _query: &HashMap<String, String>) -> bool {
+    let Some(expected) = &st.auth_token else { return false };
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 { return false; }
+    headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        .and_then(dl_core::http_auth::bearer_token)
+        .is_some_and(|token| dl_core::http_auth::constant_time_eq(token, expected))
 }
 
 async fn mcp_get() -> Response {
@@ -274,7 +270,7 @@ async fn tools_call(st: &Arc<AppState>, params: &Value) -> Result<Value> {
                         text.len(),
                         path.display()
                     ),
-                    Err(e) => format!("Ergebnis zu groß und Datei-Spill fehlgeschlagen: {e:#}"),
+                    Err(_) => return Ok(tools_call_error("Ergebnis zu groß und Dateiexport fehlgeschlagen".into())),
                 }
             } else {
                 text
@@ -640,6 +636,7 @@ async fn fetch_threads(st: &AppState, guild_id: &str, channel_id: &str) -> Resul
 async fn archived_threads(st: &AppState, channel_id: &str, kind: &str) -> Result<Vec<Value>> {
     let mut threads = Vec::new();
     let mut before: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
     loop {
         let mut query = vec![("limit".to_string(), "100".to_string())];
         if let Some(b) = &before {
@@ -654,18 +651,11 @@ async fn archived_threads(st: &AppState, channel_id: &str, kind: &str) -> Result
             }
             Err(e) => return Err(e),
         };
-        let arr = page.get("threads").and_then(|t| t.as_array()).cloned().unwrap_or_default();
-        if arr.is_empty() {
-            return Ok(threads);
-        }
-        before = arr
-            .last()
-            .and_then(|t| t["thread_metadata"]["archive_timestamp"].as_str())
-            .map(|s| s.to_string());
+        let (arr, next) = dl_core::discord_response::archived_page(&page, &mut seen)
+            .context("Discord-Archivpagination ungültig")?;
         threads.extend(arr);
-        if !page.get("has_more").and_then(|h| h.as_bool()).unwrap_or(false) {
-            return Ok(threads);
-        }
+        before = next;
+        if before.is_none() { return Ok(threads); }
         tokio::time::sleep(Duration::from_millis(PAGE_DELAY_MS)).await;
     }
 }
