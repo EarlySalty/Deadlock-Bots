@@ -25,6 +25,8 @@ use dl_brain_feeder::{
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+mod writer_fence;
+use writer_fence::LegacyFence;
 
 const DEFAULT_WIKI_ROOT: &str = "/home/naniadm/Documents/Deadlock-2nd-Brain";
 const TWITCH_DSN_ENV: &str = "TWITCH_ANALYTICS_DSN";
@@ -187,6 +189,10 @@ async fn main() -> ExitCode {
         }
     };
 
+    let mut fence = match LegacyFence::enter(&pool).await {
+        Ok(fence) => fence,
+        Err(_) => { tracing::error!("Legacy writer fence unavailable"); return ExitCode::FAILURE; }
+    };
     if let Err(error) = dl_ai::usage::initialize(pool.clone(), "dl-brain-feeder") {
         tracing::error!(error, "Verbrauchserfassung konnte nicht gestartet werden");
         return ExitCode::FAILURE;
@@ -195,7 +201,7 @@ async fn main() -> ExitCode {
     let period_end = now;
     let period_start = now - TimeDelta::days(7);
 
-    let outcome = match run(&pool, now, period_start, period_end).await {
+    let outcome = match run(&pool, &mut fence, now, period_start, period_end).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::error!(%error, "Feeder-Lauf abgebrochen");
@@ -204,6 +210,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    if fence.verify().await.is_err() { return ExitCode::FAILURE; }
     if let Err(error) = record_run(&pool, &outcome).await {
         // Das Lauf-Protokoll ist selbst ausgefallen — laut, nicht still.
         tracing::error!(%error, "brain.feeder_runs konnte nicht geschrieben werden");
@@ -217,6 +224,7 @@ async fn main() -> ExitCode {
             outcome,
             run_plan_phase(
                 &pool,
+                &mut fence,
                 now.date_naive(),
                 period_start,
                 period_end,
@@ -228,6 +236,7 @@ async fn main() -> ExitCode {
         outcome
     };
 
+    if fence.verify().await.is_err() || fence.finish().await.is_err() { return ExitCode::FAILURE; }
     match outcome.status {
         "ok" => {
             tracing::info!(
@@ -248,6 +257,7 @@ async fn main() -> ExitCode {
 
 async fn run(
     pool: &PgPool,
+    fence: &mut LegacyFence,
     now: DateTime<Utc>,
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
@@ -256,13 +266,16 @@ async fn run(
     // (17:00–18:00 UTC), also nie über Mitternacht — UTC-Datum == Berlin-Datum.
     let run_date = now.date_naive();
 
+    fence.verify().await?;
     let data = collect_data(pool, run_date, period_start, period_end).await?;
     let rendered = render_digest(&data);
 
     let wiki = wiki_root();
+    fence.verify().await?;
     git_pull(&wiki).context("wiki git pull --ff-only")?;
 
     let relpath = pick_digest_relpath(run_date, |rel| wiki.join(rel).exists());
+    fence.verify().await?;
     write_digest(&wiki, &relpath, &rendered.markdown).context("Digest schreiben")?;
     // Ab hier liegt der Digest auf Platte: Folgefehler dürfen den Pfad nicht mehr
     // verlieren, sonst zeigt das Protokoll fälschlich digest_path = NULL.
@@ -289,6 +302,7 @@ async fn run(
         rendered.iso_week, rendered.gesehen, rendered.relevant
     );
 
+    fence.verify().await?;
     let (committed, pushed, status, error) = publish(&wiki, &relpath, &commit_message);
 
     Ok(RunOutcome {
@@ -706,11 +720,13 @@ async fn load_twitch(start: DateTime<Utc>, end: DateTime<Utc>) -> TwitchSection 
 
 async fn run_plan_phase(
     pool: &PgPool,
+    fence: &mut LegacyFence,
     run_date: NaiveDate,
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
     digest_path: Option<&str>,
 ) -> Result<()> {
+    fence.verify().await?;
     let model = dl_ai::selected_flash_model()
         .context("Gemeinsame Flash-Modellauswahl für den Wochenplan")?;
     let wiki = wiki_root();
@@ -796,6 +812,7 @@ async fn run_plan_phase(
         return Ok(());
     };
     let client = dl_ai::usage::text(client, "brain.plan");
+    fence.verify().await?;
     let Some(response) = call_plan_llm(client.as_ref(), &model, prompt).await else {
         record_plan_failure(
             pool,
@@ -822,8 +839,10 @@ async fn run_plan_phase(
         return Ok(());
     };
 
+    fence.verify().await?;
     persist_and_publish_plan(
         pool,
+        fence,
         &wiki,
         run_date,
         period_start,
@@ -1221,6 +1240,7 @@ fn build_plan_prompt(
 #[allow(clippy::too_many_arguments)]
 async fn persist_and_publish_plan(
     pool: &PgPool,
+    fence: &mut LegacyFence,
     wiki: &Path,
     run_date: NaiveDate,
     period_start: DateTime<Utc>,
@@ -1279,6 +1299,7 @@ async fn persist_and_publish_plan(
         plan.gate.uebernommen,
         plan.gate.verworfen,
     );
+    fence.verify().await?;
     let (committed, pushed, status, error) = publish(wiki, &relpath, &commit_message);
     update_plan_run(pool, run_id, status, committed, pushed, error.as_deref()).await?;
     Ok(())

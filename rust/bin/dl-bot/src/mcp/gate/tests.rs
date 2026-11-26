@@ -165,7 +165,7 @@ async fn fixture(policy: Option<&str>, recorder: bool, cache_ms: u64) -> Fixture
 }
 
 async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOptions) -> Fixture {
-    fixture_inner(policy, recorder, options, false).await
+    fixture_inner(policy, recorder, options, false, false).await
 }
 
 async fn fixture_inner(
@@ -173,6 +173,7 @@ async fn fixture_inner(
     recorder: bool,
     options: StartOptions,
     projected: bool,
+    empty_projection: bool,
 ) -> Fixture {
     let members: Members = Arc::new(StdMutex::new(base_members()));
     let mock_members = members.clone();
@@ -241,13 +242,17 @@ async fn fixture_inner(
         .execute(&pool)
         .await
         .expect("delivery schema");
+    if projected {
+        seed_projected(&pool).await;
+    } else if empty_projection {
+        a21_brain_job::knowledge_ingest::authority_admission::install_projection_fixture(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("projected_read.sql")).execute(&pool).await.unwrap();
+    }
+    // Combined projection v4 precedes both immutable runtime migrations.
     sqlx::raw_sql(include_str!("runtime_fence.sql"))
         .execute(&pool)
         .await
         .expect("runtime authority schema");
-    if projected {
-        seed_projected(&pool).await;
-    }
     sqlx::raw_sql(include_str!("runtime_service_fence.sql"))
         .execute(&pool)
         .await
@@ -419,6 +424,72 @@ fn projected_policy() -> String {
         .replace("synthetic-dm","synthetic-projection-dm")
 }
 
+#[tokio::test]
+async fn a21_runtime_actual_projection_retirement() {
+    use a21_brain_contracts::{resource_authority::*, RequestDeadline};
+    use a21_brain_policy::resource_authority::ResourceAuthorityClient;
+    use a21_brain_job::knowledge_ingest::pg_projection::{install_retirement_fixture,retire_authorized};
+    use sha2::{Digest,Sha256};
+    let policy=projected_policy()
+        .replace("{kind=\"role\",id=\"6\"}]", "{kind=\"role\",id=\"6\"},{kind=\"service\",id=\"company-brain-lifecycle\"},{kind=\"service\",id=\"company-brain-restore\"}]")
+        .replace("projected_read_stages = [\"prefilter\",\"materialize\",\"deliver\"]",
+            "projected_read_stages = [\"prefilter\",\"materialize\",\"deliver\"]\nruntime_bindings = [{operation=\"invalidate\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"withdraw\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"delete\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"restore\",stage=\"effect\",service=\"company-brain-restore\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"}]")
+        .replace("\"synthetic-read\"]","\"synthetic-read\",\"projection-retirement\"]");
+    let f=fixture_inner(Some(&policy),true,options(CACHE_MS,DECISION_MS),true,false).await;
+    let owner=f.db.pool();
+    install_retirement_fixture(owner).await.unwrap();
+    sqlx::raw_sql("CREATE ROLE a21_lifecycle_worker LOGIN PASSWORD 'fixture-lifecycle-worker';
+        GRANT USAGE ON SCHEMA brain_authority TO a21_lifecycle_worker;
+        GRANT EXECUTE ON FUNCTION brain_authority.apply_projection_retirement(text,text,text,text,text) TO a21_lifecycle_worker;")
+        .execute(owner).await.unwrap();
+    let worker=sqlx::postgres::PgPoolOptions::new().max_connections(2)
+        .connect_with((*owner.connect_options()).clone().username("a21_lifecycle_worker").password("fixture-lifecycle-worker")).await.unwrap();
+    let (_,manifest,hash)=projected_manifest();
+    let make=|id:&str,op:RuntimeOperation,generation:u64,rev:u64| {
+        let mut req=RuntimeRequest{schema_version:AUTHORITY_VERSION,request_id:id.into(),session_id:"a21-lifecycle-session".into(),
+            binding:RuntimeBinding{operation:op,stage:Stage::Effect,service:op.service().unwrap().into(),
+                purpose:"projection-retirement".into(),recipient:"projection-store".into(),provider:"local-only".into(),destination:"isolated-storage".into(),model:None},
+            resources:vec![RuntimeResource{resource:ResourceBinding{resource_id:PROJECTED_ID.into(),profile_id:"fixture.private".into(),revision_sha256:hash.clone()},generation}],
+            release_id:"fixture-release".into(),manifest_sha256:manifest.clone(),payload_sha256:String::new()};
+        let payload=json!({"operation":op,"release_id":req.release_id,"resource_id":PROJECTED_ID,"revision":rev,"content_sha256":hash,
+            "manifest_sha256":manifest,"generation":generation,"session_id":req.session_id,"request_id":req.request_id});
+        req.payload_sha256=hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));req
+    };
+    let origin=format!("http://{}",f.addr);
+    let authorize=|req:RuntimeRequest,token:&'static str| {
+        let origin=origin.clone();
+        tokio::task::spawn_blocking(move || ResourceAuthorityClient::new(&origin,token.into()).unwrap()
+            .authorize_runtime(req,&RequestDeadline::after(Duration::from_secs(4))))
+    };
+    let mut read=projected_request("a21-retained-read");
+    for (stage,seq) in [(dl_access_gate::resource::Stage::Prefilter,71),(dl_access_gate::resource::Stage::Materialize,72)] {
+        read.stage=stage;
+        let proof=challenge(&f,read.clone(),seq,"102");
+        assert_eq!(resource_post(&f,dl_access_gate::resource::DELEGATED_AUTHORIZE_PATH,DELEGATED_TEST_TOKEN,&proof).await.status(),200);
+    }
+    let stale=authorize(make("stale-withdraw",RuntimeOperation::Withdraw,0,1),LIFECYCLE_TEST_TOKEN).await.unwrap().unwrap();
+    let bad=authorize(make("wrong-revision",RuntimeOperation::Withdraw,0,2),LIFECYCLE_TEST_TOKEN).await.unwrap().unwrap();
+    assert!(retire_authorized(&worker,&bad,2).await.is_err());
+    assert!(retire_authorized(&worker,&stale,2).await.is_err());
+    let invalid=authorize(make("invalidate",RuntimeOperation::Invalidate,0,1),LIFECYCLE_TEST_TOKEN).await.unwrap().unwrap();
+    assert_eq!(retire_authorized(&worker,&invalid,1).await.unwrap(),2);
+    assert!(retire_authorized(&worker,&stale,1).await.is_err());
+    read.stage=dl_access_gate::resource::Stage::Deliver;
+    let proof=challenge(&f,read,73,"102");
+    assert_eq!(resource_post(&f,dl_access_gate::resource::DELEGATED_DELIVER_PATH,DELEGATED_TEST_TOKEN,&proof).await.status(),403);
+    let current=authorize(make("withdraw",RuntimeOperation::Withdraw,1,1),LIFECYCLE_TEST_TOKEN).await.unwrap().unwrap();
+    assert_eq!(retire_authorized(&worker,&current,1).await.unwrap(),3);
+    assert!(retire_authorized(&worker,&current,1).await.is_err());
+    assert!(authorize(make("restore-terminal",RuntimeOperation::Restore,2,1),RESTORE_TEST_TOKEN).await.unwrap().is_err());
+    assert!(authorize(make("delete-terminal",RuntimeOperation::Delete,2,1),LIFECYCLE_TEST_TOKEN).await.unwrap().is_err());
+    let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM brain_knowledge.protected_documents),(SELECT count(*) FROM brain_knowledge.tombstones),(SELECT count(*) FROM brain_authority.projection_retirement),(SELECT generation FROM brain_authority.resource_lifecycle WHERE resource_id='deadlock.synthetic.guide' AND terminal)").fetch_one(owner).await.unwrap();
+    assert_eq!(counts,(0,1,2,2));
+    assert!(f.sent.lock().unwrap().is_empty());
+    assert!(sqlx::query("DELETE FROM brain_knowledge.registry").execute(&worker).await.is_err());
+    assert!(sqlx::query("SELECT brain_authority.issue_permit('x','x','x','x','x','x',0)").execute(&worker).await.is_err());
+    worker.close().await;
+}
+
 fn projected_request(id: &str) -> dl_access_gate::resource::ResourceRequest {
     use dl_access_gate::resource::*;
     let (_, manifest, hash) = projected_manifest();
@@ -481,6 +552,47 @@ fn native_policy() -> String {
         .replace("operations = [\"import\"]", "operations = [\"import\"]\nruntime_bindings = [{operation=\"native_source\",stage=\"prefilter\",service=\"company-brain-native\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"},{operation=\"snapshot\",stage=\"pre_store\",service=\"company-brain-native\",purpose=\"native-test\",recipient=\"native-worker\",provider=\"local-only\",destination=\"native-test\"}]")
         .replace("purposes = [\"company-brain-ingest\"]", "purposes = [\"company-brain-ingest\",\"native-test\"]")
         .replace("destinations = [\"isolated-storage\"]", "destinations = [\"isolated-storage\",\"native-test\"]")
+}
+
+#[path = "../../../../dl-brain-feeder/src/writer_fence.rs"]
+mod a21_legacy_writer_fence;
+
+#[tokio::test]
+async fn a21_legacy_writer_uses_shared_generation_fence() {
+    use a21_brain_job::native_second_brain::regular::authority::install_review_schema;
+    use a21_legacy_writer_fence::LegacyFence;
+    assert_eq!(std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),Ok("throwaway-only"));
+    let db=dl_central_db::testing::test_pool().await.unwrap();
+    let owner=db.pool();
+    install_review_schema(owner).await.unwrap();
+    sqlx::raw_sql("CREATE ROLE a21_legacy_worker LOGIN PASSWORD 'fixture-legacy-worker';
+        GRANT USAGE ON SCHEMA brain_feeder_native TO a21_legacy_worker;
+        GRANT SELECT ON brain_feeder_native.publisher_control TO a21_legacy_worker;")
+        .execute(owner).await.unwrap();
+    let worker=sqlx::postgres::PgPoolOptions::new().max_connections(2)
+        .connect_with((*owner.connect_options()).clone().username("a21_legacy_worker").password("fixture-legacy-worker")).await.unwrap();
+    assert!(LegacyFence::enter(owner).await.is_err());
+    let mut guard=LegacyFence::enter(&worker).await.unwrap();
+    guard.verify().await.unwrap();
+    assert!(sqlx::query("UPDATE brain_feeder_native.publisher_control SET writer='native',generation=3 WHERE singleton").execute(&worker).await.is_err());
+    let other=owner.clone();
+    let switch=tokio::spawn(async move {
+        sqlx::query("UPDATE brain_feeder_native.publisher_control SET writer='native',generation=3 WHERE singleton")
+            .execute(&other).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!switch.is_finished(),"owner cutover must wait for the actual legacy lease");
+    guard.verify().await.unwrap();
+    guard.finish().await.unwrap();
+    switch.await.unwrap();
+    assert!(LegacyFence::enter(&worker).await.is_err());
+    sqlx::query("UPDATE brain_feeder_native.publisher_control SET writer='legacy',generation=4 WHERE singleton").execute(owner).await.unwrap();
+    let mut fresh=LegacyFence::enter(&worker).await.unwrap();
+    fresh.verify().await.unwrap();
+    fresh.finish().await.unwrap();
+    let events:i64=sqlx::query_scalar("SELECT count(*) FROM brain_feeder_native.writer_events").fetch_one(owner).await.unwrap();
+    assert_eq!(events,2);
+    worker.close().await;
 }
 
 #[tokio::test]
@@ -1749,14 +1861,10 @@ async fn a21_full_manifest(
             .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-projection-dm\"]");
     }
     assert!(policy_text.len() < 2 * 1024 * 1024);
-    let f = fixture(Some(&policy_text), true, CACHE_MS).await;
+    let f = fixture_inner(Some(&policy_text), true, options(CACHE_MS,DECISION_MS), false, projected_read).await;
     let pool = f.db.pool();
-    install_projection_fixture(pool).await.unwrap();
-    if projected_read {
-        sqlx::raw_sql(include_str!("projected_read.sql"))
-            .execute(pool)
-            .await
-            .unwrap();
+    if !projected_read {
+        install_projection_fixture(pool).await.unwrap();
     }
     let (writer, reader) = ingest::authority_admission::fixture_projection_roles(pool)
         .await
@@ -2025,7 +2133,7 @@ async fn resource_authority_maximum_registry_and_concurrent_capacity() {
 async fn projected_read_uses_actual_active_projection_and_independent_stage_proofs() {
     use dl_access_gate::resource::*;
     let policy = projected_policy();
-    let fixture = fixture_inner(Some(&policy), true, options(CACHE_MS, DECISION_MS), true).await;
+    let fixture = fixture_inner(Some(&policy), true, options(CACHE_MS, DECISION_MS), true, false).await;
     let mut request = projected_request("projected-read-chain");
     request.stage = Stage::Materialize;
     let proof = challenge(&fixture, request.clone(), 41, "102");
