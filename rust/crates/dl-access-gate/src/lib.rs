@@ -1,15 +1,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod resource;
 
 pub const ACCESS_PATH: &str = "/gate/v1/access";
 pub const AUTHORIZE_PATH: &str = "/gate/v1/authorize";
+pub const RECEIPT_PATH: &str = "/gate/v1/receipt";
 pub const OUTCOME_PATH: &str = "/gate/v1/outcome";
 pub const MAX_OUTCOME_DETAIL_CHARS: usize = 1000;
 pub const MAX_REDACTED_ARGS_BYTES: usize = 4096;
 pub const MAX_NAME_CHARS: usize = 128;
+pub const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +196,21 @@ pub struct AuthorizeResponse {
     pub place_ok: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthorizeProposal {
+    #[serde(flatten)]
+    pub decision: AuthorizeResponse,
+    #[serde(default)]
+    pub receipt_required: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptRequest {
+    pub decision_id: String,
+    pub request: AuthorizeRequest,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Refused,
@@ -259,8 +276,14 @@ pub enum GateError {
     Transport(#[source] reqwest::Error),
     #[error("access gate answered HTTP {0}")]
     Status(u16),
+    #[error("access gate receipt binding invalid")]
+    ReceiptBinding,
     #[error("access gate answer is malformed")]
-    Malformed(#[source] reqwest::Error),
+    Malformed(#[source] serde_json::Error),
+    #[error("access gate response exceeds limit")]
+    ResponseTooLarge,
+    #[error("access gate request deadline exhausted")]
+    Deadline,
 }
 
 #[derive(Clone)]
@@ -268,6 +291,7 @@ pub struct GateClient {
     http: reqwest::Client,
     base_url: String,
     token: String,
+    timeout: Duration,
 }
 
 impl GateClient {
@@ -279,12 +303,14 @@ impl GateClient {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(GateError::Transport)?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
+            timeout,
         })
     }
 
@@ -293,10 +319,27 @@ impl GateClient {
         path: &str,
         body: &B,
     ) -> Result<R, GateError> {
-        let response = self
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(GateError::Deadline)?;
+        self.post_until(path, body, deadline).await
+    }
+
+    async fn post_until<B: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        deadline: Instant,
+    ) -> Result<R, GateError> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(GateError::Deadline)?;
+        let mut response = self
             .http
             .post(format!("{}{path}", self.base_url))
             .bearer_auth(&self.token)
+            .timeout(remaining)
             .json(body)
             .send()
             .await
@@ -304,7 +347,23 @@ impl GateClient {
         if !response.status().is_success() {
             return Err(GateError::Status(response.status().as_u16()));
         }
-        response.json().await.map_err(GateError::Malformed)
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(GateError::ResponseTooLarge);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(GateError::Transport)? {
+            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                return Err(GateError::ResponseTooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if Instant::now() >= deadline {
+            return Err(GateError::Deadline);
+        }
+        serde_json::from_slice(&bytes).map_err(GateError::Malformed)
     }
 
     pub async fn access(&self, request: &AccessRequest) -> Result<AccessResponse, GateError> {
@@ -315,7 +374,50 @@ impl GateClient {
         &self,
         request: &AuthorizeRequest,
     ) -> Result<AuthorizeResponse, GateError> {
-        self.post(AUTHORIZE_PATH, request).await
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(GateError::Deadline)?;
+        let proposal: AuthorizeProposal =
+            self.post_until(AUTHORIZE_PATH, request, deadline).await?;
+        if !proposal.receipt_required {
+            // Older servers do not implement the durable receipt protocol.
+            if proposal.decision.allowed {
+                return Err(GateError::ReceiptBinding);
+            }
+            return Ok(proposal.decision);
+        }
+        let pending = proposal.decision;
+        if pending.allowed
+            || pending.reason != Reason::RecordUnavailable
+            || pending.place_ok
+            || !resource::lower_hex(&pending.decision_id, 32)
+        {
+            return Err(GateError::ReceiptBinding);
+        }
+        let receipt = ReceiptRequest {
+            decision_id: pending.decision_id.clone(),
+            request: request.clone(),
+        };
+        let final_answer: AuthorizeResponse =
+            self.post_until(RECEIPT_PATH, &receipt, deadline).await?;
+        if final_answer.decision_id != pending.decision_id
+            || final_answer.shadow != pending.shadow
+            || final_answer.confirm_required != pending.confirm_required
+            || (!final_answer.allowed && final_answer.place_ok)
+            || final_answer.allowed != (final_answer.reason == Reason::Allowed)
+        {
+            return Err(GateError::ReceiptBinding);
+        }
+        Ok(final_answer)
+    }
+
+    pub async fn checked_verdict(
+        &self,
+        request: &AuthorizeRequest,
+    ) -> Result<(AuthorizeResponse, Verdict), GateError> {
+        let answer = self.authorize(request).await?;
+        let verdict = answer.verdict();
+        Ok((answer, verdict))
     }
 
     pub async fn verdict(&self, request: &AuthorizeRequest) -> Verdict {

@@ -6,6 +6,9 @@ pub const RECHECK_RESOURCE_PATH: &str = "/gate/v2/recheck";
 pub const INGEST_SERVICE: &str = "company-brain-ingest";
 pub const DELEGATED_SERVICE: &str = "company-brain-delegated";
 pub const DELEGATED_AUTHORIZE_PATH: &str = "/gate/v2/delegated-authorize";
+pub const DELEGATED_DELIVER_PATH: &str = "/gate/v2/delegated-deliver";
+pub const DELEGATED_RECEIPT_PATH: &str = "/gate/v2/delegated-receipt";
+pub const SYNTHETIC_DELIVERY_CONTENT: &str = "Synthetic authority output fixture.";
 pub const PROTECTED_SCOPE: &str = "company.protected";
 pub const MAX_RESOURCES: usize = 4096;
 pub const MAX_PERMIT_MS: u64 = 5_000;
@@ -75,6 +78,21 @@ pub struct DelegatedRequest {
     pub request: ResourceRequest,
     pub message_id: String,
     pub channel_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryReceiptRequest {
+    pub decision_id: String,
+    pub request_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryReceipt {
+    pub decision_id: String,
+    pub request_hash: String,
+    pub state: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

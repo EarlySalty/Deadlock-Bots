@@ -62,6 +62,7 @@ struct Fixture {
     addr: std::net::SocketAddr,
     members: Members,
     messages: Arc<StdMutex<HashMap<String, Value>>>,
+    sent: Arc<StdMutex<Vec<Value>>>,
     dir: tempfile::TempDir,
     db: dl_central_db::testing::TestDb,
 }
@@ -160,11 +161,22 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
     let mock_members = members.clone();
     let messages = Arc::new(StdMutex::new(HashMap::<String, Value>::new()));
     let mock_messages = messages.clone();
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let mock_sent = sent.clone();
     let mock = Router::new().fallback(move |request: axum::extract::Request| {
         let members = mock_members.clone();
         let messages = mock_messages.clone();
+        let sent = mock_sent.clone();
         async move {
             let path = request.uri().path().to_owned();
+            if path == "/channels/202/messages" && request.method() == axum::http::Method::POST {
+                let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                sent.lock().unwrap().push(value);
+                return axum::Json(json!({"id":"123456","channel_id":"202"})).into_response();
+            }
             if path.ends_with("/members/110") || path.ends_with("/members/111") {
                 tokio::time::sleep(Duration::from_millis(SLOW_MS)).await;
             }
@@ -202,6 +214,10 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .execute(&pool)
         .await
         .expect("delegation schema");
+    sqlx::raw_sql(include_str!("fence_v3.sql"))
+        .execute(&pool)
+        .await
+        .expect("delivery schema");
     let mut settings =
         GateSettings::from_options(file, Some(999), recorder.then_some(pool.clone()), &options)
             .expect("valid gate settings");
@@ -214,6 +230,11 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         .expect("resource gate state")
         .with_synthetic_delegated_gate(DELEGATED_TEST_TOKEN.into())
         .expect("delegated fixture gate");
+    // Complete publisher startup before serving test requests; initial takeover
+    // rotates the local epoch, so outstanding proposals must otherwise fail closed.
+    if let Some(fence) = state.gate.as_ref().and_then(|g| g.resource_fence.as_ref()) {
+        let _ = fence.sync().await;
+    }
     let addr = serve(super::super::router(Arc::new(state))).await;
     let client = GateClient::new(
         &format!("http://{addr}"),
@@ -226,6 +247,7 @@ async fn fixture_with(policy: Option<&str>, recorder: bool, options: StartOption
         addr,
         members,
         messages,
+        sent,
         dir,
         db,
     }
@@ -1107,6 +1129,156 @@ fn challenge(
 }
 
 #[tokio::test]
+async fn resource_authority_maximum_registry_and_concurrent_capacity() {
+    use dl_access_gate::resource::*;
+    let mut policy = resource_policy();
+    policy.truncate(policy.find("[strict_import.resources.").unwrap());
+    let mut bindings = Vec::new();
+    for i in 0..MAX_RESOURCES {
+        let id = format!("fixture.r{i:04}");
+        policy.push_str(&format!("\n[strict_import.resources.\"{id}\"]\nprofile_id = \"fixture.private\"\nrevision_sha256 = \"{}\"\n","a".repeat(64)));
+        bindings.push(ResourceBinding {
+            resource_id: id,
+            profile_id: "fixture.private".into(),
+            revision_sha256: "a".repeat(64),
+        });
+    }
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let mut req = resource_request("max-binding");
+    req.resources = bindings;
+    let bytes = serde_json::to_vec(&req).unwrap().len();
+    let start = std::time::Instant::now();
+    let response =
+        resource_post(&fixture, AUTHORIZE_RESOURCE_PATH, RESOURCE_TEST_TOKEN, &req).await;
+    assert_eq!(response.status(), 200);
+    eprintln!(
+        "4096 bindings bytes={bytes} elapsed_ms={}",
+        start.elapsed().as_millis()
+    );
+    let decision: ResourceDecision = response.json().await.unwrap();
+    assert_eq!(decision.request.resources.len(), MAX_RESOURCES);
+    req.resources.push(ResourceBinding {
+        resource_id: "fixture.zzz".into(),
+        profile_id: "fixture.private".into(),
+        revision_sha256: "a".repeat(64),
+    });
+    assert_eq!(
+        resource_post(&fixture, AUTHORIZE_RESOURCE_PATH, RESOURCE_TEST_TOKEN, &req)
+            .await
+            .status(),
+        403
+    );
+    req.resources.truncate(1);
+    let mut jobs = tokio::task::JoinSet::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for i in 0..17 {
+        let mut req = req.clone();
+        req.request_id = format!("concurrent-{i}");
+        let url = format!("http://{}{AUTHORIZE_RESOURCE_PATH}", fixture.addr);
+        let client = client.clone();
+        jobs.spawn(async move {
+            client
+                .post(url)
+                .bearer_auth(RESOURCE_TEST_TOKEN)
+                .json(&req)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    }
+    let mut statuses = Vec::new();
+    while let Some(status) = jobs.join_next().await {
+        statuses.push(status.unwrap());
+    }
+    assert!(statuses.iter().all(|&s| s == 200 || s == 403));
+    let accepted = statuses.iter().filter(|&&s| s == 200).count();
+    eprintln!("17 concurrent additional requests accepted={accepted}");
+    assert!(accepted <= 16 && accepted > 0);
+    assert!(statuses.contains(&403));
+}
+
+#[tokio::test]
+async fn delegated_delivery_uses_exact_dm_and_durable_at_most_once_claim() {
+    use dl_access_gate::resource::*;
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(SYNTHETIC_DELIVERY_CONTENT.as_bytes()));
+    let policy = delegated_policy().replace(&"a".repeat(64), &hash);
+    let fixture = fixture(Some(&policy), true, CACHE_MS).await;
+    let mut request = resource_request("synthetic-delivery-operation");
+    request.operation = Operation::Read;
+    request.stage = Stage::Deliver;
+    request.session_id = "discord.202".into();
+    request.purpose = "synthetic-read".into();
+    request.destination = "synthetic-dm".into();
+    request.guild_id = Some("1".into());
+    request.delegated_user_id = Some("102".into());
+    request.recipient_id = Some("102".into());
+    request.resources[0].revision_sha256 = hash;
+    let proof = challenge(&fixture, request.clone(), 30, "102");
+    let receipt: DeliveryReceipt = resource_post(
+        &fixture,
+        DELEGATED_DELIVER_PATH,
+        DELEGATED_TEST_TOKEN,
+        &proof,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(receipt.state, "accepted");
+    assert_eq!(fixture.sent.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.sent.lock().unwrap()[0]["content"],
+        SYNTHETIC_DELIVERY_CONTENT
+    );
+    assert_eq!(
+        fixture.sent.lock().unwrap()[0]["allowed_mentions"]["parse"],
+        json!([])
+    );
+    assert_eq!(
+        resource_post(
+            &fixture,
+            DELEGATED_DELIVER_PATH,
+            DELEGATED_TEST_TOKEN,
+            &proof
+        )
+        .await
+        .status(),
+        403
+    );
+    let replay = challenge(&fixture, request, 31, "102");
+    let repeat: DeliveryReceipt = resource_post(
+        &fixture,
+        DELEGATED_DELIVER_PATH,
+        DELEGATED_TEST_TOKEN,
+        &replay,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(repeat.state, "unknown");
+    assert_eq!(fixture.sent.lock().unwrap().len(), 1);
+    let receipt_request = DeliveryReceiptRequest {
+        decision_id: receipt.decision_id,
+        request_hash: receipt.request_hash,
+    };
+    let durable: DeliveryReceipt = resource_post(
+        &fixture,
+        DELEGATED_RECEIPT_PATH,
+        DELEGATED_TEST_TOKEN,
+        &receipt_request,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(durable.state, "accepted");
+}
+
+#[tokio::test]
 async fn delegated_authority_binds_discord_authorship_recipient_operation_and_epoch() {
     use dl_access_gate::resource::*;
     let policy = delegated_policy();
@@ -1849,7 +2021,7 @@ async fn audit_outcome_is_durable_idempotent_and_privacy_lock_refuses() {
 }
 
 #[tokio::test]
-async fn late_allow_insert_is_revoked_and_never_shows_as_allowed() {
+async fn late_allow_insert_stays_refused_without_receipt() {
     let fixture = fixture_with(Some(POLICY), true, options(CACHE_MS, LOOKUP_MS)).await;
     let mut lock = fixture.db.pool().begin().await.expect("lock transaction");
     sqlx::query("LOCK TABLE bot.access_gate_decisions IN SHARE MODE")
@@ -1869,6 +2041,86 @@ async fn late_allow_insert_is_revoked_and_never_shows_as_allowed() {
         stored_eventually(&fixture, &answer.decision_id, |row| row.1 != "allowed").await;
     assert!(!is_allowed);
     assert_eq!(why, "record_unavailable");
+    let state: String = sqlx::query_scalar(
+        "SELECT delivery_state FROM bot.access_gate_decisions WHERE decision_id=$1",
+    )
+    .bind(&answer.decision_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "pending");
+    let receipt = dl_access_gate::ReceiptRequest {
+        decision_id: answer.decision_id,
+        request: request(Some("101"), "discord.event.write", ActionClass::Write),
+    };
+    assert_eq!(
+        resource_post(
+            &fixture,
+            dl_access_gate::RECEIPT_PATH,
+            "gate-token",
+            &receipt
+        )
+        .await
+        .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn audit_receipt_is_exact_and_durable_and_old_clients_are_refused() {
+    use dl_access_gate::{AuthorizeProposal, ReceiptRequest, RECEIPT_PATH};
+    let fixture = fixture(Some(POLICY), true, CACHE_MS).await;
+    let req = request(Some("101"), "discord.event.write", ActionClass::Write);
+    let proposal: AuthorizeProposal =
+        resource_post(&fixture, dl_access_gate::AUTHORIZE_PATH, "gate-token", &req)
+            .await
+            .json()
+            .await
+            .unwrap();
+    assert!(proposal.receipt_required);
+    assert!(!proposal.decision.allowed);
+    assert!(!proposal.decision.place_ok);
+    let id = proposal.decision.decision_id;
+    let pending = stored(&fixture, &id).await.unwrap();
+    assert!(!pending.0);
+    let mut receipt = ReceiptRequest {
+        decision_id: id.clone(),
+        request: req,
+    };
+    receipt.request.args_hash = "f".repeat(64);
+    assert_eq!(
+        resource_post(&fixture, RECEIPT_PATH, "gate-token", &receipt)
+            .await
+            .status(),
+        403
+    );
+    receipt.request.args_hash = "0".repeat(64);
+    let outcome = OutcomeRequest {
+        decision_id: id.clone(),
+        caller: "brain".into(),
+        status: dl_access_gate::OutcomeStatus::Ok,
+        detail: None,
+    };
+    assert!(!fixture.client.outcome(&outcome).await.unwrap().queued);
+    for _ in 0..2 {
+        let answer: AuthorizeResponse =
+            resource_post(&fixture, RECEIPT_PATH, "gate-token", &receipt)
+                .await
+                .json()
+                .await
+                .unwrap();
+        assert!(answer.allowed);
+        assert_eq!(answer.decision_id, id);
+    }
+    assert!(fixture.client.outcome(&outcome).await.unwrap().queued);
+    let state: String = sqlx::query_scalar(
+        "SELECT delivery_state FROM bot.access_gate_decisions WHERE decision_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "acknowledged");
 }
 
 #[tokio::test]
@@ -2231,6 +2483,25 @@ fn redaction_hides_secret_keys_and_bounds_size() {
             json!({"name":"x","nested":[{"Api_Key":"[redacted]","note":"ok"}],"token":"[redacted]"})
         )
     );
+    for key in [
+        "auth",
+        "session",
+        "bearer",
+        "pass",
+        "pwd",
+        "otp",
+        "jwt",
+        "signature",
+    ] {
+        let mut map = serde_json::Map::new();
+        map.insert(key.into(), json!("sensitive"));
+        assert_eq!(record::bounded(Some(&map)).unwrap()[key], "[redacted]");
+    }
+    let collision = json!({"nested":[{"ab":"one","a\u{0}b":"two"}]});
+    assert_eq!(
+        record::bounded(collision.as_object()),
+        Some(json!({"redacted":true,"reason":"key_collision"}))
+    );
     let big = json!({"text":"x".repeat(5000)});
     assert_eq!(
         record::bounded(big.as_object()).and_then(|value| value.get("truncated").cloned()),
@@ -2478,7 +2749,7 @@ fn contract_numbers_and_reasons_follow_the_code() {
     ));
     for expected in [
         "guild channel disclosure is denied".into(),
-        format!("at most {} times", record::REVOKE_ATTEMPTS),
+        "pending records stay refused".into(),
         format!(
             "cut at {} characters",
             dl_access_gate::MAX_OUTCOME_DETAIL_CHARS
@@ -2502,7 +2773,6 @@ fn contract_numbers_and_reasons_follow_the_code() {
         "/../../crates/dl-central-db/migrations/20261110180000_access_gate_decisions.sql"
     ));
     for expected in [
-        format!("up to {} times", record::REVOKE_ATTEMPTS),
         format!("Above {} bytes", dl_access_gate::MAX_REDACTED_ARGS_BYTES),
         format!(
             "cut to {} characters",

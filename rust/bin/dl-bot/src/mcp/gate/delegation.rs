@@ -8,7 +8,9 @@ use axum::{
 };
 use dl_access_gate::{
     resource::{
-        DelegatedRequest, ResourceDecision, AUTHORITY_VERSION, DELEGATED_SERVICE, MAX_PERMIT_MS,
+        lower_hex, DelegatedRequest, DeliveryReceipt, DeliveryReceiptRequest, Operation,
+        ResourceDecision, Stage, AUTHORITY_VERSION, DELEGATED_SERVICE, MAX_PERMIT_MS,
+        SYNTHETIC_DELIVERY_CONTENT,
     },
     ActionClass, AuthorizeRequest, Origin,
 };
@@ -56,6 +58,109 @@ pub async fn delegated_authorize_post(
         Ok(Some(decision)) => answer(&decision),
         _ => deny(),
     }
+}
+
+pub async fn delegated_delivery_post(
+    State(st): State<Arc<McpState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !bearer_matches(&headers, st.delegated_gate_token.as_deref()) {
+        return unauthorized();
+    }
+    let Some(gate) = st.gate.as_ref() else {
+        return unauthorized();
+    };
+    let Ok(proof) = serde_json::from_str::<DelegatedRequest>(&body) else {
+        return deny();
+    };
+    match tokio::time::timeout(gate.decision_timeout, deliver(&st, gate, proof)).await {
+        Ok(Some(receipt)) => answer(&receipt),
+        _ => deny(),
+    }
+}
+
+pub async fn delegated_receipt_post(
+    State(st): State<Arc<McpState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !bearer_matches(&headers, st.delegated_gate_token.as_deref()) {
+        return unauthorized();
+    }
+    let Some(fence) = st.gate.as_ref().and_then(|g| g.resource_fence.as_ref()) else {
+        return deny();
+    };
+    let Ok(receipt) = serde_json::from_str::<DeliveryReceiptRequest>(&body) else {
+        return deny();
+    };
+    if !lower_hex(&receipt.decision_id, 32) || !lower_hex(&receipt.request_hash, 64) {
+        return deny();
+    }
+    let state = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fence.delivery_receipt(&receipt.decision_id, &receipt.request_hash),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "unknown".into());
+    answer(&DeliveryReceipt {
+        decision_id: receipt.decision_id,
+        request_hash: receipt.request_hash,
+        state,
+    })
+}
+
+async fn deliver(
+    st: &McpState,
+    gate: &GateState,
+    proof: DelegatedRequest,
+) -> Option<DeliveryReceipt> {
+    let expected = hex::encode(Sha256::digest(SYNTHETIC_DELIVERY_CONTENT.as_bytes()));
+    let r = &proof.request;
+    if r.stage != Stage::Deliver
+        || r.operation != Operation::Read
+        || r.resources.len() != 1
+        || r.resources[0].resource_id != "fixture.a"
+        || r.resources[0].revision_sha256 != expected
+    {
+        return None;
+    }
+    let channel = snowflake_id(&proof.channel_id)?;
+    let key = hex::encode(Sha256::digest(proof.message_id.as_bytes()));
+    let decision = resolve(st, gate, proof).await?;
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&decision.request).ok()?));
+    let fence = gate.resource_fence.as_ref()?;
+    let state=fence.deliver_once(&decision,&key,&hash,async {
+        let (guild,verified)=guild_source(st).ok()?;
+        let user=snowflake_id(decision.request.delegated_user_id.as_deref()?)?;
+        let member=gate.fresh_member(st,user).await.ok()??;
+        let subject=profiles::Subject::verified(DELEGATED_SERVICE,&member,guild,verified)?;
+        let policy=gate.policy.current()?;
+        if policy.epoch!=decision.policy_epoch || !policy.strict_import.as_ref()?.approves_delegated(&decision.request,&subject) { return None; }
+        let raw=gate.bounded(discord_call_within(st,Some(gate.lookup_timeout),"GET",&format!("/channels/{channel}"),&[],None,None)).await.ok()?;
+        if raw["id"].as_str()!=Some(channel.to_string().as_str()) || !decide::dm_with(&raw,user) { return None; }
+        let remaining=decision.expires_at_ms.checked_sub(now_ms()?)?;
+        if remaining==0 {return None;}
+        let http=st.http.as_ref()?;
+        let url=format!("{}/channels/{channel}/messages",st.discord_api);
+        let response=http.client.post(url).timeout(std::time::Duration::from_millis(remaining))
+            .header("Authorization",format!("Bot {}",st.bot_token))
+            .json(&serde_json::json!({"content":SYNTHETIC_DELIVERY_CONTENT,"nonce":&hash[..24],"enforce_nonce":true,
+                "allowed_mentions":{"parse":[]}})).send().await.ok()?;
+        if !response.status().is_success() {return None;}
+        let value:serde_json::Value=response.json().await.ok()?;
+        if value["channel_id"].as_str()!=Some(channel.to_string().as_str()) {return None;}
+        let id=value["id"].as_str()?;
+        snowflake_id(id)?;
+        Some(hex::encode(Sha256::digest(id.as_bytes())))
+    }).await.unwrap_or_else(||"unknown".into());
+    Some(DeliveryReceipt {
+        decision_id: decision.decision_id,
+        request_hash: hash,
+        state,
+    })
 }
 
 async fn resolve(

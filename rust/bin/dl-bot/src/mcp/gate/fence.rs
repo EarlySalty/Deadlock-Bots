@@ -203,6 +203,89 @@ impl FencePublisher {
         }
     }
 
+    pub(super) async fn deliver_once<F>(
+        &self,
+        decision: &ResourceDecision,
+        key: &str,
+        hash: &str,
+        effect: F,
+    ) -> Option<String>
+    where
+        F: std::future::Future<Output = Option<String>>,
+    {
+        let (policy, digest) = self.sync().await?;
+        if policy.epoch != decision.policy_epoch || digest != decision.policy_digest {
+            return None;
+        }
+        let expires = i64::try_from(decision.expires_at_ms).ok()?;
+        let claimed: bool =
+            sqlx::query_scalar("SELECT brain_authority.claim_delivery($1,$2,$3,$4,$5,$6)")
+                .bind(&decision.decision_id)
+                .bind(key)
+                .bind(hash)
+                .bind(&decision.policy_epoch)
+                .bind(&decision.policy_digest)
+                .bind(expires)
+                .fetch_one(&self.pool)
+                .await
+                .ok()?;
+        if !claimed {
+            return None;
+        }
+        // The operation claim commits before any external request. Never replay an ambiguous effect.
+        let mut tx = self.pool.begin().await.ok()?;
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await
+            .ok()?;
+        let current: bool = sqlx::query_scalar("SELECT brain_authority.delivery_current($1,$2)")
+            .bind(&decision.decision_id)
+            .bind(hash)
+            .fetch_one(&mut *tx)
+            .await
+            .ok()?;
+        if !current {
+            return Some("unknown".into());
+        }
+        let response = effect.await;
+        let state = if response.is_some() {
+            "accepted"
+        } else {
+            "unknown"
+        };
+        let stored: bool =
+            sqlx::query_scalar("SELECT brain_authority.finish_delivery($1,$2,$3,$4)")
+                .bind(&decision.decision_id)
+                .bind(hash)
+                .bind(state)
+                .bind(response)
+                .fetch_one(&mut *tx)
+                .await
+                .ok()?;
+        if !stored {
+            return Some("unknown".into());
+        }
+        if tx.commit().await.is_ok() {
+            return Some(state.into());
+        }
+        self.delivery_receipt(&decision.decision_id, hash).await
+    }
+
+    pub(super) async fn delivery_receipt(&self, id: &str, hash: &str) -> Option<String> {
+        let result: Option<String> =
+            sqlx::query_scalar("SELECT brain_authority.delivery_receipt($1,$2)")
+                .bind(id)
+                .bind(hash)
+                .fetch_one(&self.pool)
+                .await
+                .ok()?;
+        Some(if result.as_deref() == Some("accepted") {
+            "accepted".into()
+        } else {
+            "unknown".into()
+        })
+    }
+
     pub(super) async fn issue(&self, decision: &ResourceDecision, request_hash: &str) -> bool {
         if decision.request.stage != Stage::PreActivate {
             return true;
