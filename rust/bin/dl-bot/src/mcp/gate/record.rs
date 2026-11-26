@@ -10,6 +10,7 @@ use tokio::{
     time::Instant,
 };
 
+// A process-local admission ceiling, not a durability or throughput promise.
 const QUEUE: usize = 1024;
 const SECRET_MARKERS: &[&str] = &[
     "token",
@@ -58,7 +59,7 @@ pub struct Retention {
 pub struct Recorder {
     pool: sqlx::PgPool,
     queue: mpsc::Sender<Entry>,
-    allow_slots: Arc<Semaphore>,
+    audit_slots: Arc<Semaphore>,
 }
 
 impl Recorder {
@@ -68,12 +69,12 @@ impl Recorder {
         Self {
             pool,
             queue,
-            allow_slots: Arc::new(Semaphore::new(QUEUE)),
+            audit_slots: Arc::new(Semaphore::new(QUEUE)),
         }
     }
 
     pub async fn prepare(&self, decision: Decision, epoch: String, deadline: Instant) -> bool {
-        let Ok(slot) = self.allow_slots.clone().try_acquire_owned() else {
+        let Ok(slot) = self.audit_slots.clone().try_acquire_owned() else {
             return false;
         };
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -115,6 +116,7 @@ impl Recorder {
         epoch: &str,
         verdict: &super::Verdict,
     ) -> Option<AuthorizeResponse> {
+        let _slot = self.audit_slots.try_acquire().ok()?;
         let binding = request_binding(&receipt.request)?;
         let mut tx = self.pool.begin().await.ok()?;
         let subjects: std::collections::BTreeSet<i64> = [
@@ -161,6 +163,7 @@ impl Recorder {
         receipt: &ReceiptRequest,
         reason: Reason,
     ) -> Option<AuthorizeResponse> {
+        let _slot = self.audit_slots.try_acquire().ok()?;
         let binding = request_binding(&receipt.request)?;
         let (confirm_required,shadow):(bool,bool)=sqlx::query_as(
             "SELECT confirm_required,shadow FROM bot.access_gate_decisions WHERE decision_id=$1 AND caller=$2 AND receipt_binding=$3 AND delivery_state IN ('pending','acknowledged') AND receipt_until>clock_timestamp()")
@@ -177,20 +180,31 @@ impl Recorder {
     }
 
     pub async fn record_issued(&self, decision: &Decision) -> bool {
+        let Ok(_slot) = self.audit_slots.try_acquire() else {
+            return false;
+        };
         insert(&self.pool, decision).await.is_ok()
     }
 
-    pub fn refusal(&self, decision: Decision) {
-        if self
-            .queue
-            .try_send(Entry::Refusal(Box::new(decision)))
-            .is_err()
-        {
-            tracing::warn!("access gate refusal dropped, record queue full");
+    pub fn refusal(&self, decision: Decision) -> bool {
+        // The refusal itself remains a refusal even when recording is unavailable.
+        match self.queue.try_send(Entry::Refusal(Box::new(decision))) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("access gate refusal not queued, record queue full");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("access gate refusal not queued, record writer closed");
+                false
+            }
         }
     }
 
     pub async fn outcome(&self, outcome: OutcomeRequest) -> bool {
+        let Ok(_slot) = self.audit_slots.try_acquire() else {
+            return false;
+        };
         matches!(attach(&self.pool, outcome).await, Ok(1))
     }
 }
@@ -354,5 +368,139 @@ pub async fn purge_loop(pool: sqlx::PgPool, retention: Retention) {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "access gate purge failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use dl_access_gate::{ActionClass, Origin, OutcomeStatus};
+
+    fn decision(id: usize, allowed: bool) -> Decision {
+        Decision {
+            decision_id: format!("{id:032x}"),
+            request: AuthorizeRequest {
+                caller: "brain".into(),
+                origin: Origin::None,
+                user_id: None,
+                channel_id: None,
+                dm: false,
+                capability: "knowledge.public.read".into(),
+                class: ActionClass::Read,
+                internal: false,
+                target_user_id: None,
+                target_role_id: None,
+                args_hash: "0".repeat(64),
+                args_redacted: None,
+            },
+            user_id: None,
+            channel_id: None,
+            target_user_id: None,
+            target_role_id: None,
+            allowed,
+            reason: if allowed { "allowed" } else { "missing_right" },
+            shadow: false,
+            confirm_required: false,
+            place_ok: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_refusal_queue_and_shared_audit_capacity() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("throwaway test DB");
+        let recorder = Recorder::start(db.pool().clone());
+        let mut lock = db.pool().begin().await.expect("table lock transaction");
+        sqlx::query("LOCK TABLE bot.access_gate_decisions IN SHARE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("block audit writes");
+        // One refusal in the worker, exactly QUEUE waiting behind it.
+        assert!(recorder.refusal(decision(1, false)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while recorder.queue.capacity() != QUEUE {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker takes first refusal");
+        for id in 2..=QUEUE + 1 {
+            assert!(recorder.refusal(decision(id, false)));
+        }
+        assert_eq!(recorder.queue.capacity(), 0);
+        assert!(!recorder.refusal(decision(QUEUE + 2, false)));
+
+        // All synchronous audit paths must refuse before obtaining a DB connection.
+        let held = recorder
+            .audit_slots
+            .try_acquire_many(QUEUE as u32)
+            .expect("occupy entire shared audit admission budget");
+        let next = QUEUE + 3;
+        let issued = decision(next, true);
+        let receipt = ReceiptRequest {
+            decision_id: issued.decision_id.clone(),
+            request: issued.request.clone(),
+        };
+        let verdict = super::super::Verdict {
+            reason: Reason::Allowed,
+            shadow: false,
+            confirm_required: false,
+            place_ok: false,
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(
+                !recorder
+                    .prepare(
+                        decision(next + 1, true),
+                        "epoch".into(),
+                        Instant::now() + Duration::from_secs(5)
+                    )
+                    .await
+            );
+            assert!(!recorder.record_issued(&issued).await);
+            assert!(recorder
+                .acknowledge(&receipt, "epoch", &verdict)
+                .await
+                .is_none());
+            assert!(recorder
+                .pending_refusal(&receipt, Reason::RecordUnavailable)
+                .await
+                .is_none());
+            assert!(
+                !recorder
+                    .outcome(OutcomeRequest {
+                        decision_id: issued.decision_id.clone(),
+                        caller: "brain".into(),
+                        status: OutcomeStatus::Ok,
+                        detail: None,
+                    })
+                    .await
+            );
+        })
+        .await
+        .expect("capacity refusal must not wait for DB");
+        drop(held);
+        lock.commit().await.expect("release table lock");
+        assert!(recorder.record_issued(&issued).await);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM bot.access_gate_decisions WHERE delivery_state='refused' AND NOT allowed",
+                ).fetch_one(db.pool()).await.expect("read drained records");
+                if count == (QUEUE + 1) as i64 { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("all admitted refusals drained");
+        let absent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM bot.access_gate_decisions WHERE decision_id IN ($1,$2)",
+        )
+        .bind(format!("{:032x}", QUEUE + 2))
+        .bind(format!("{:032x}", next + 1))
+        .fetch_one(db.pool())
+        .await
+        .expect("check overflow IDs");
+        assert_eq!(absent, 0);
+        drop(recorder);
     }
 }
