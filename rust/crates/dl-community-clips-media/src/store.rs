@@ -1385,10 +1385,17 @@ impl Store {
         if s.refs.contains_key(&asset) || s.deletion_receipts.contains_key(&asset) {
             return Err(Error::Storage);
         }
+        // An unfinished unlink for another logical ref still pins its
+        // shared bytes, including when that ref's policy was suspended
+        // after logical retirement. Only the last authorized ref unlinks.
         let last = !s
             .refs
             .values()
-            .any(|r| r.asset.checksum == pending.checksum);
+            .any(|r| r.asset.checksum == pending.checksum)
+            && !s
+                .pending_deletions
+                .iter()
+                .any(|(id, d)| *id != asset && d.checksum == pending.checksum);
         if last {
             match fs::remove_file(self.blob(&pending.checksum)?) {
                 Ok(()) => {}
@@ -1924,6 +1931,50 @@ mod delta_media_deletion_tests {
         assert!(r.physical_removed);
         assert!(!store.blob(&sha).unwrap().exists());
         assert_eq!(gate.effects.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn other_pending_ref_pins_shared_blob_until_its_own_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let other = Principal {
+            guild_id: "456".into(),
+            actor_id: "service:retention".into(),
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        {
+            let _lock = store.lock().unwrap();
+            let mut state = store.state().unwrap();
+            state.pending_deletions.insert(
+                second,
+                PendingDeletion {
+                    guild_id: other.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            store.save(&state).unwrap();
+        }
+        ref_fixture(&store, &p.guild_id, first, &sha);
+        let gate = Fenced {
+            permit: AtomicBool::new(true),
+            effects: AtomicUsize::new(0),
+        };
+        assert!(store.collect(&p, first, now(), &gate).unwrap());
+        assert!(store.blob(&sha).unwrap().exists());
+        assert!(!store.deletion_receipts(&p.guild_id).unwrap()[0].physical_removed);
+        gate.permit.store(false, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&other, &gate).unwrap(), 0);
+        assert!(store.blob(&sha).unwrap().exists());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&other, &gate).unwrap(), 1);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert!(store.deletion_receipts(&other.guild_id).unwrap()[0].physical_removed);
     }
     #[test]
     fn pending_unlink_survives_reconcile_and_denied_retry() {
