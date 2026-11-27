@@ -2903,3 +2903,115 @@ async fn studio_sse_committed_tenant_invalidation() {
         .expect("SSE listener must release pool on shutdown");
     println!("actual SSE: authenticated, same connection, committed invalidation, rollback/foreign tenant silent, off denied, pool closed");
 }
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn actor_and_creator_minimization_are_independent_and_preserve_evidence() {
+    use dl_community_clips::rights::evidence;
+    let db = dl_central_db::test_pool().await.unwrap();
+    let pool = db.pool();
+    setup(pool, "123").await;
+    let mut a = actor("123");
+    // The submitting actor is deliberately not the guild owner or the creator.
+    a.actor_id = CreatorId::try_from("discord:42420802".to_owned()).unwrap();
+    a.discord_user_id = Some(Snowflake::try_from("42420802".to_owned()).unwrap());
+    let grant = fixture_grant(
+        pool,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "distinct-role-grant",
+    )
+    .await;
+    let event: Uuid = sqlx::query_scalar("SELECT event_id FROM community_clips.grant_events WHERE guild_id='123' AND grant_id=$1 AND kind='grant'").bind(grant).fetch_one(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT community_clips.erase_identity('discord:42420802')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    evidence::mark_erased(&mut tx, "discord:42420802")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(evidence::minimize_erased_batch(pool, 100).await.unwrap(), 0);
+    sqlx::query("INSERT INTO community_clips.grant_minimization_policies(guild_id,role,revision,approved_at,evidence_sha256,active) VALUES('123','actor',1,clock_timestamp(),repeat('a',64),true)").execute(pool).await.unwrap();
+    assert_eq!(evidence::minimize_erased_batch(pool, 100).await.unwrap(), 1);
+    let (actor_raw, creator_raw): (String, String) = sqlx::query_as("SELECT actor_id,creator_id FROM community_clips.grant_events WHERE guild_id='123' AND event_id=$1").bind(event).fetch_one(pool).await.unwrap();
+    assert_eq!(actor_raw, format!("erased:actor:{event}"));
+    assert_eq!(creator_raw, "twitch:123");
+    let active: bool = sqlx::query_scalar("SELECT status='active' FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
+    assert!(active, "actor erasure must not revoke the distinct creator");
+    let mut tx = pool.begin().await.unwrap();
+    evidence::verify_event(&mut tx, "123", event).await.unwrap();
+    tx.commit().await.unwrap();
+    // Creator erasure revokes their grant before creator minimization.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT community_clips.erase_identity('twitch:123')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    evidence::mark_erased(&mut tx, "twitch:123").await.unwrap();
+    tx.commit().await.unwrap();
+    evidence::backfill_batch(pool, 100).await.unwrap();
+    let active: bool = sqlx::query_scalar("SELECT status='active' FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
+    assert!(!active);
+    sqlx::query("INSERT INTO community_clips.grant_minimization_policies(guild_id,role,revision,approved_at,evidence_sha256,active) VALUES('123','creator',1,clock_timestamp(),repeat('a',64),true)").execute(pool).await.unwrap();
+    let pending: Vec<(Uuid,String)> = sqlx::query_as("SELECT event_id,encode(subject_hash,'hex') FROM community_clips.privacy_deliveries WHERE guild_id='123' AND consumer='twitch' AND subject_hash=community_clips.subject_hash('twitch:123') AND acked_at IS NULL")
+        .fetch_all(pool).await.unwrap();
+    assert!(
+        !pending.is_empty(),
+        "Twitch erasure must retain pending ACK"
+    );
+    assert_eq!(evidence::minimize_erased_batch(pool, 100).await.unwrap(), 0);
+    // The actual authenticated central delivery ACK endpoint must commit
+    // the original event_id and subject_hash, never a broad SQL update.
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let token = "synthetic-privacy-test-fixture-token-only";
+    let router = dl_community_clips::service::Service::new(
+        dl_community_clips::central::Central::new(pool.clone()),
+        a.guild_id.clone(),
+        token,
+    )
+    .unwrap()
+    .rights_only_router();
+    for (event_id, subject_hash) in pending {
+        for (hash, expected) in [
+            ("0".repeat(64), StatusCode::NOT_FOUND),
+            (subject_hash.clone(), StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/internal/master/v1/community-clips/privacy/erasure-ack")
+                .header("Content-Type", "application/json")
+                .header("X-Internal-Token", token)
+                .extension(ConnectInfo(
+                    "127.0.0.1:30000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(
+                    serde_json::json!({"event_id":event_id,"subject_hash":hash}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
+        }
+    }
+    assert!(evidence::minimize_erased_batch(pool, 100).await.unwrap() >= 1);
+    let (actor_raw, creator_raw): (String, String) = sqlx::query_as("SELECT actor_id,creator_id FROM community_clips.grant_events WHERE guild_id='123' AND event_id=$1").bind(event).fetch_one(pool).await.unwrap();
+    assert_eq!(actor_raw, format!("erased:actor:{event}"));
+    assert_eq!(creator_raw, format!("erased:creator:{event}"));
+    let mut tx = pool.begin().await.unwrap();
+    evidence::verify_event(&mut tx, "123", event).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(evidence::minimize_erased_batch(pool, 100).await.unwrap(), 0);
+}

@@ -357,14 +357,12 @@ mod tests {
         let mut bad = entries.clone();
         bad[1].sequence = 3;
         assert!(verify(&k, &start, &end, &bad).is_err());
-        assert!(
-            verify(
-                &JournalKeys::new(vec![(2, [8; 32])]).unwrap(),
-                &start,
-                &end,
-                &entries
-            )
-            .is_err()
-        );
+        assert!(verify(
+            &JournalKeys::new(vec![(2, [8; 32])]).unwrap(),
+            &start,
+            &end,
+            &entries
+        )
+        .is_err());
     }
 }
