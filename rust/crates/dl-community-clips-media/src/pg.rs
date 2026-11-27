@@ -423,11 +423,11 @@ impl PgAuthority {
     ) -> Result<Option<RetentionDecision>> {
         let asset = item.asset.to_string();
         let importing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases WHERE guild_id=$1 AND (clip_id=$2 OR clip_id IN (SELECT consumed_clip FROM community_clips.web_media_receipts WHERE guild_id=$1 AND asset_ref=$3 AND consumed_at IS NOT NULL)) AND expires_at>clock_timestamp())").bind(guild).bind(item.resource).bind(item.asset).fetch_one(&mut **tx).await.map_err(db)?;
-        let pinned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.project_items i JOIN community_clips.projects p USING(guild_id,project_id) JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.included AND p.state NOT IN ('published','blocked') AND c.rights='active' AND g.status='active' AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL))) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u JOIN community_clips.projects p USING(guild_id,project_id) WHERE u.guild_id=$1 AND u.asset_ref=$2 AND community_clips.upload_current(p.guild_id,p.project_id,p.revision,u.upload_id) AND p.state NOT IN ('published','blocked')) OR EXISTS(SELECT 1 FROM community_clips.publication_intents i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=$1 AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain') AND (EXISTS(SELECT 1 FROM jsonb_array_elements(i.manifest->'items') m WHERE m->>'asset_ref'=$2) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=i.guild_id AND (u.upload_id=i.upload_id OR u.upload_id=i.thumbnail_upload_id) AND u.asset_ref=$2)))").bind(guild).bind(&asset).fetch_one(&mut **tx).await.map_err(db)?;
+        let pinned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.project_items i JOIN community_clips.projects p USING(guild_id,project_id) JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.included AND p.state IN ('preparing','editing','review','ready','publishing') AND c.rights='active' AND g.status='active' AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL))) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u JOIN community_clips.projects p USING(guild_id,project_id) WHERE u.guild_id=$1 AND u.asset_ref=$2 AND community_clips.upload_current(p.guild_id,p.project_id,p.revision,u.upload_id) AND p.state NOT IN ('published','blocked')) OR EXISTS(SELECT 1 FROM community_clips.publication_intents i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=$1 AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain') AND (EXISTS(SELECT 1 FROM jsonb_array_elements(i.manifest->'items') m WHERE m->>'asset_ref'=$2) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=i.guild_id AND (u.upload_id=i.upload_id OR u.upload_id=i.thumbnail_upload_id) AND u.asset_ref=$2)))").bind(guild).bind(&asset).fetch_one(&mut **tx).await.map_err(db)?;
         let pending_receipt:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND asset_ref=$2 AND NOT consumed AND expires_at>clock_timestamp()) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=$1 AND w.asset_ref=$2 AND w.consumed_at IS NULL AND w.expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint)").bind(guild).bind(item.asset).fetch_one(&mut **tx).await.map_err(db)?;
 
-        let ready:bool=sqlx::query_scalar("SELECT community_clips.privacy_restore_ready() AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL) AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=$1 AND object_ref=$2 AND expires_at>clock_timestamp())")
-            .bind(guild).bind(&asset).fetch_one(&mut **tx).await.map_err(db)?;
+        let ready:bool=sqlx::query_scalar("SELECT community_clips.privacy_restore_ready() AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL) AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds h WHERE h.guild_id=$1 AND h.expires_at>clock_timestamp() AND (h.object_ref IN ($2,$3::uuid::text) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=h.guild_id AND u.asset_ref=$2 AND h.object_ref IN (u.upload_id::text,u.project_id::text))))")
+            .bind(guild).bind(&asset).bind(item.resource).fetch_one(&mut **tx).await.map_err(db)?;
         if !ready || pinned || pending_receipt || importing {
             return Ok(None);
         }
@@ -553,13 +553,14 @@ impl PgAuthority {
             let epoch = i64::try_from(receipt.completed_at).map_err(|_| Error::Invalid)?;
             self.runtime.block_on(async {
                 let mut tx = self.lock(&p, false).await?;
-                sqlx::query("INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed) SELECT $1,$2,$3,$4 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 ON CONFLICT DO NOTHING")
+                sqlx::query("INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed) SELECT $1,$2,$3,$4 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NULL ON CONFLICT DO NOTHING")
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .execute(&mut *tx).await.map_err(db)?;
                 let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_deletion_receipts WHERE guild_id=$1 AND asset_ref=$2 AND completed_epoch=$3 AND physical_removed=$4)")
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .fetch_one(&mut *tx).await.map_err(db)?;
-                permit(same)?;
+                let pruned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NOT NULL AND receipt_pruned_at>=to_timestamp($3::double precision))").bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch as f64).fetch_one(&mut *tx).await.map_err(db)?;
+                permit(same || pruned)?;
                 // Only an actual durable local receipt permits removal of the
                 // reference and checksum. An ACK retry is a no-op.
                 sqlx::query("UPDATE community_clips.sources SET blob_ref=NULL,checksum=NULL WHERE guild_id=$1 AND blob_ref=$2")
@@ -569,6 +570,17 @@ impl PgAuthority {
             })?;
             store.acknowledge_deletion(&receipt)?;
         }
+        // Evidence pruning is separate from unlink and requires the actual
+        // complete privacy ACK observation plus the approved policy.
+        self.runtime.block_on(async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT community_clips.prune_media_deletion_receipts($1,100)",
+            )
+            .bind(&p.guild_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)
+        })?;
         Ok(n)
     }
     /// A outbox generation must still be active. Consumer calls only for

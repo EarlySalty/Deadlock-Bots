@@ -861,7 +861,7 @@ impl Store {
         }
         Ok(result)
     }
-    pub(crate) fn web_scan_proof(
+    pub fn web_scan_proof(
         &self,
         p: &Principal,
         op: Uuid,
@@ -1039,7 +1039,7 @@ impl Store {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_reserved_import(
+    pub(crate) fn finish_reserved_discord_import(
         &self,
         p: &Principal,
         operation: Uuid,
@@ -1063,7 +1063,7 @@ impl Store {
             gate,
             lease,
             Some(spool.id),
-            crate::scan::ScanPolicy::Legacy,
+            crate::scan::ScanPolicy::ReputationRequired,
             None,
         )
     }
