@@ -1,5 +1,8 @@
 -- Expand: raw legacy fences remain authoritative until an approved, verified
 -- cutover. No secret material or implicit opt-in is persisted here.
+-- Reuse the raw expand row as the durable backfill work item. No second raw-ID queue.
+ALTER TABLE core.dm_optout ADD COLUMN protected_version integer CHECK(protected_version>0);
+CREATE INDEX dm_optout_protected_version_idx ON core.dm_optout(protected_version,user_id);
 CREATE TABLE core.dm_suppression_policy (
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
     active_version integer CHECK(active_version > 0),
@@ -90,9 +93,10 @@ BEGIN
  INSERT INTO core.dm_suppression(key_version,subject_tag)
  SELECT v,tag FROM unnest(versions,tags) AS t(v,tag) WHERE v=active
  ON CONFLICT DO NOTHING;
+ UPDATE core.dm_optout SET protected_version=active WHERE user_id=target;
  RETURN true;
 END
-$$;
+$;
 
 -- Only the authorized explicit consent caller may invoke this operation.
 -- An independent still-active legacy preference blocks clearing all fences.

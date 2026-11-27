@@ -176,32 +176,20 @@ pub async fn clear_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<(), Centr
     tx.commit().await?;
     Ok(())
 }
-/// Resume from the previous cursor in a protected job. Each subject commits
-/// independently; a concurrent clear is checked again under its lock. A
-/// complete final sweep under a legacy-writer fence is required before cutover.
-pub async fn backfill_batch(
-    pool: &PgPool,
-    after: i64,
-    limit: i64,
-) -> Result<(i64, u64), CentralDbError> {
+/// Durable resumable expand backfill. The protected_version on each existing
+/// raw row is committed with the protected tag, so interruption needs no
+/// separate raw subject cursor and rows added below any prior cursor are seen.
+pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<u64, CentralDbError> {
     let keys = KEYS.get().ok_or_else(unavailable)?;
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM core.dm_optout WHERE user_id>$1 ORDER BY user_id LIMIT $2",
-    )
-    .bind(after)
-    .bind(limit.clamp(1, 500))
-    .fetch_all(pool)
-    .await?;
-    let mut cursor = after;
+    let ids:Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM core.dm_optout WHERE protected_version IS DISTINCT FROM $1 ORDER BY user_id LIMIT $2")
+        .bind(keys.active).bind(limit.clamp(1,500)).fetch_all(pool).await?;
     let mut done = 0;
     for id in ids {
         let mut tx = pool.begin().await?;
         lock(&mut tx, id).await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1 AND protected_version IS DISTINCT FROM $2)")
+          .bind(id).bind(keys.active).fetch_one(&mut *tx).await?;
         if exists {
             let (versions, tags) = keys.tags(id);
             let wrote: bool = sqlx::query_scalar("SELECT core.dm_suppression_put($1,$2,$3,$4)")
@@ -217,9 +205,8 @@ pub async fn backfill_batch(
             done += 1;
         }
         tx.commit().await?;
-        cursor = id;
     }
-    Ok((cursor, done))
+    Ok(done)
 }
 
 #[cfg(test)]
