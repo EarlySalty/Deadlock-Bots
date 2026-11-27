@@ -312,6 +312,91 @@ impl SubmissionApi {
         self.authority
             .record_verified(p, i, a, &i.provenance()?, policy)
     }
+    pub fn current_intent(&self, p: &Principal, op: Uuid) -> Result<Intent> {
+        self.intent(p, op)
+    }
+    pub fn begin_file(&self, p: &Principal, op: Uuid) -> Result<crate::store::UploadStatus> {
+        let i = self.intent(p, op)?;
+        let (bytes, sha) = manual(&i)?;
+        self.worker.store.create_original(
+            p,
+            CreateUpload {
+                project_id: op,
+                project_revision: i.revision,
+                kind: Kind::Original,
+                filename: "original-media".into(),
+                size_bytes: bytes,
+                sha256: Some(sha),
+                operation_key: op,
+            },
+            &self.gate(p, &i),
+        )
+    }
+    pub fn file_status(&self, p: &Principal, op: Uuid) -> Result<crate::store::UploadStatus> {
+        let i = self.intent(p, op)?;
+        manual(&i)?;
+        self.worker
+            .store
+            .original_status(p, op, i.revision, &self.gate(p, &i))
+    }
+    pub fn append_file(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<crate::store::UploadStatus> {
+        let i = self.intent(p, op)?;
+        manual(&i)?;
+        let gate = self.gate(p, &i);
+        let status = self
+            .worker
+            .store
+            .original_status(p, op, i.revision, &gate)?;
+        self.worker
+            .store
+            .append(p, op, status.upload_id, offset, bytes, &gate)
+    }
+    pub fn complete_file(&self, p: &Principal, op: Uuid) -> Result<Asset> {
+        let i = self.intent(p, op)?;
+        manual(&i)?;
+        let gate = self.gate(p, &i);
+        let status = self
+            .worker
+            .store
+            .original_status(p, op, i.revision, &gate)?;
+        let asset =
+            self.worker
+                .store
+                .complete(p, op, status.upload_id, &self.worker.probe, &gate)?;
+        self.record(p, &i, &asset)?;
+        Ok(asset)
+    }
+    fn provider_identity(i: &Intent) -> Result<String> {
+        Ok(crate::sha256(
+            format!(
+                "ccs-web-provider:{}:{}:{}:{}",
+                i.operation,
+                i.revision,
+                i.rights_binding,
+                i.provenance()?
+            )
+            .as_bytes(),
+        ))
+    }
+    pub fn provider_status(&self, p: &Principal, op: Uuid) -> Result<Option<Asset>> {
+        let i = self.intent(p, op)?;
+        if !matches!(i.source, Source::Provider { .. }) {
+            return Err(Error::Invalid);
+        }
+        self.worker.store.web_import_receipt(
+            p,
+            op,
+            &Self::provider_identity(&i)?,
+            i.revision,
+            &self.gate(p, &i),
+        )
+    }
     pub fn import_provider(&self, p: &Principal, op: Uuid) -> Result<Asset> {
         let i = self.intent(p, op)?;
         let Source::Provider {
@@ -331,16 +416,7 @@ impl SubmissionApi {
             lease: None,
         };
         let _slot = self.worker.store.slot()?;
-        let identity = crate::sha256(
-            format!(
-                "ccs-web-provider:{}:{}:{}:{}",
-                op,
-                i.revision,
-                i.rights_binding,
-                i.provenance()?
-            )
-            .as_bytes(),
-        );
+        let identity = Self::provider_identity(&i)?;
         if let Some(asset) = self
             .worker
             .store

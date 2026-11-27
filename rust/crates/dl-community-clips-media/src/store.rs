@@ -574,6 +574,32 @@ impl Store {
         authorize(gate, &Self::check_upload(u, p)?)?;
         Ok((u.request.project_revision, u.request.kind))
     }
+    /// Read-only resume lookup: operation is bound to the authenticated
+    /// principal, current intent revision and original-media purpose.
+    pub(crate) fn original_status(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        revision: u64,
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let mut candidates = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.principal == *p && u.request.operation_key == op);
+        let (id, u) = candidates.next().ok_or(Error::NotFound)?;
+        if candidates.next().is_some()
+            || u.request.project_id != op
+            || u.request.project_revision != revision
+            || u.request.kind != Kind::Original
+        {
+            return Err(Error::Conflict);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        Ok(Self::status(*id, u))
+    }
     pub fn offset(
         &self,
         p: &Principal,
