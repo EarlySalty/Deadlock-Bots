@@ -16,6 +16,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "delta_privacy_recovery_coordinator.rs"]
+pub mod coordinator;
 #[path = "delta_privacy_scout_journal.rs"]
 pub mod scout_journal;
 #[path = "delta_privacy_twitch_recovery.rs"]

@@ -86,7 +86,7 @@ impl DomainEvent {
             _ => "global",
         }
     }
-    fn domain(&self) -> &'static str {
+    pub(super) fn domain(&self) -> &'static str {
         match self {
             Self::ReimportConsent { .. } | Self::ReimportRevoke { .. } => "reimport_upload",
             _ => "scout",
