@@ -1308,7 +1308,7 @@ async fn studio_local_host_auth_and_fanout() {
         ))
         .await
         .unwrap();
-    assert!(!legacy.status().is_success());
+    assert_eq!(legacy.status(), StatusCode::FORBIDDEN);
     let legacy_body = to_bytes(legacy.into_body(), 65536).await.unwrap();
     let legacy_text = String::from_utf8_lossy(&legacy_body);
     assert!(!legacy_text.contains(&g.to_string()) && !legacy_text.contains(&c.to_string()));
@@ -1491,7 +1491,7 @@ async fn seed_blocked_backup_rows(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid, Uui
     let complete:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.guild_clips c
       JOIN community_clips.effective_grants g USING(guild_id,grant_id)
       JOIN community_clips.grant_events e ON (e.guild_id,e.grant_id,e.revision)=(g.guild_id,g.grant_id,g.revision)
-      JOIN community_clips.sources s USING(guild_id,provider,source_id)
+      JOIN community_clips.sources s ON (s.guild_id,s.provider,s.source_id)=(c.guild_id,c.provider,c.source_id)
       JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(g.guild_id,g.license_version)
       WHERE c.guild_id='123' AND c.clip_id=ANY($1) AND g.creator_id=e.creator_id")
         .bind(vec![ids[0].1,ids[1].1]).fetch_one(&mut *tx).await.unwrap();
