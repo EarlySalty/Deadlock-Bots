@@ -125,17 +125,49 @@ pub async fn offer(pool: &PgPool, actor: &Actor) -> Result<Option<Offer>, Error>
 /// Return only the current verified offer and whether its exact receipt has
 /// been recorded. No raw tombstone, key version, receipt tag or operation ID.
 pub async fn state(pool: &PgPool, actor: &Actor) -> Result<Option<(Offer, bool)>, Error> {
-    let (who, id) = user(actor)?;
-    let g = actor.guild_id.as_str();
     let mut tx = Store::new(pool.clone()).lock(&actor.guild_id).await?;
-    let offer = offer_locked(&mut tx, g, id).await?;
-    let result = if let Some(o) = offer {
-        Some((o, receipt_locked(&mut tx, g, &who, id).await?.is_some()))
-    } else {
-        None
-    };
+    let result = state_locked(&mut tx, actor).await?;
     tx.commit().await.map_err(db)?;
     Ok(result)
+}
+
+/// Snapshot for the self-service status adapter. The caller must hold the
+/// canonical privacy read/write fence and the guild row lock in this same
+/// transaction and supply a freshly authenticated member. Never open a
+/// second transaction or return an offer from another restore generation.
+pub async fn state_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+) -> Result<Option<(Offer, bool)>, Error> {
+    let (who, id) = user(actor)?;
+    if !actor.member {
+        return Ok(None);
+    }
+    let g = actor.guild_id.as_str();
+    // Acquire the existing read fence here as well. Reentrant when the
+    // caller already holds the exclusive fence; no read-to-write upgrade.
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+    )
+    .bind(g)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or(Error::NotFound)?;
+    let offer = offer_locked(tx, g, id).await?;
+    if let Some(o) = offer {
+        let receipt = receipt_locked(tx, g, &who, id).await?;
+        if receipt.as_ref().is_some_and(|r| r.offer() != o) {
+            return Err(Error::Rights);
+        }
+        Ok(Some((o, receipt.is_some())))
+    } else {
+        Ok(None)
+    }
 }
 /// Exact policy and generation displayed before the affirmative action must
 /// be submitted. No implicit grant, no clearing of any erased identifier.
