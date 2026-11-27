@@ -147,10 +147,10 @@ impl SealingKeys {
         }
         Self::new(active, values)
     }
-    fn aad(id: Uuid, kind: Kind, version: i32) -> Result<Vec<u8>, Error> {
+    fn aad(stream: Stream, id: Uuid, kind: Kind, version: i32) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&(
             "ccs:restore:scout:aead:v1",
-            Stream::Central,
+            stream,
             "global",
             id,
             kind,
@@ -171,7 +171,7 @@ impl SealingKeys {
             .fill(&mut nonce)
             .map_err(|_| Error::Storage)?;
         let mut payload = serde_json::to_vec(event).map_err(|_| Error::Invalid)?;
-        let aad = Self::aad(id, event.kind(), self.active)?;
+        let aad = Self::aad(Stream::Central, id, event.kind(), self.active)?;
         self.keys
             .get(&self.active)
             .ok_or(Error::Forbidden)?
@@ -192,8 +192,8 @@ impl SealingKeys {
         Ok(output)
     }
     pub fn open(&self, entry: &Entry) -> Result<ScoutEvent, Error> {
-        if entry.stream != Stream::Central
-            || entry.tenant != "global"
+        if entry.tenant != "global"
+            || (entry.stream == Stream::Twitch && entry.kind == Kind::Ack)
             || entry.sealed_payload.len() < 33
             || entry.sealed_payload.len() > MAX_SEALED
             || entry.sealed_payload[0] != 1
@@ -215,7 +215,12 @@ impl SealingKeys {
             .ok_or(Error::Forbidden)?
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(Self::aad(entry.event_id, entry.kind, version)?),
+                Aad::from(Self::aad(
+                    entry.stream,
+                    entry.event_id,
+                    entry.kind,
+                    version,
+                )?),
                 &mut ciphertext,
             )
             .map_err(|_| Error::Rights)?;
@@ -296,19 +301,34 @@ pub async fn drain(
     sealing: &SealingKeys,
     limit: i64,
 ) -> Result<usize, Error> {
-    if journal.start.stream != Stream::Central || !(1..=256).contains(&limit) {
+    if !(1..=256).contains(&limit) {
         return Err(Error::Invalid);
     }
     // Committed rows are immutable; do not hold the live mutation lock
     // across slow archive filesystem I/O. A concurrent append can only
     // extend the source; file publication is no-clobber.
+    let stream = journal.start.stream;
+    let table = match stream {
+        Stream::Central => "community_clips.privacy_journal_outbox",
+        Stream::Twitch => "public.ccs_privacy_journal_outbox",
+    };
     let (tail, _) = journal.observed_tail()?;
+    let (count, highest): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT count(*),COALESCE(max(sequence),0) FROM {table}"
+    ))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if count != highest || highest < tail {
+        return Err(Error::Rights);
+    }
+
     // Revalidate every already-published event against the live source.
     // A restored or truncated source cannot bless an older archive prefix.
     for entry in journal.entries()? {
         let event = sealing.open(&entry)?;
-        let matched:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_journal_outbox
-          WHERE sequence=$1 AND event_id=$2 AND kind=$3 AND journal_key_version=$4 AND sealed_payload=$5 AND payload_sha256=$6 AND operation_id=$7::uuid)")
+        let matched:bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table}
+          WHERE sequence=$1 AND event_id=$2 AND kind=$3 AND journal_key_version=$4 AND sealed_payload=$5 AND payload_sha256=$6 AND operation_id=$7::uuid)"))
             .bind(entry.sequence).bind(entry.event_id).bind(entry.kind.name()).bind(entry.key_version)
             .bind(&entry.sealed_payload).bind(Sha256::digest(&entry.sealed_payload).to_vec()).bind(event.operation_id())
             .fetch_one(&mut **tx).await.map_err(db)?;
@@ -324,10 +344,10 @@ pub async fn drain(
         Option<i32>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
-    )> = sqlx::query_as(
+    )> = sqlx::query_as(&format!(
         "SELECT sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256
-          FROM community_clips.privacy_journal_outbox WHERE sequence>$1 ORDER BY sequence LIMIT $2",
-    )
+          FROM {table} WHERE sequence>$1 ORDER BY sequence LIMIT $2"
+    ))
     .bind(tail)
     .bind(limit)
     .fetch_all(&mut **tx)
@@ -353,7 +373,7 @@ pub async fn drain(
         let envelope = Entry {
             sequence: n,
             event_id: id,
-            stream: Stream::Central,
+            stream,
             kind,
             tenant: "global".into(),
             previous: [0; 32],
@@ -372,6 +392,57 @@ pub async fn drain(
         appended += 1;
     }
     Ok(appended)
+}
+
+/// Reconstitute the source ledger alongside a successful central domain
+/// replay. The independently stored ciphertext is reused byte-for-byte.
+/// A restored DB can continue the original sequence instead of silently
+/// restarting it. This is never a live mutation/producer path.
+pub async fn restore_source(
+    tx: &mut Transaction<'_, Postgres>,
+    entry: &Entry,
+    event: &ScoutEvent,
+) -> Result<(), Error> {
+    if entry.stream != Stream::Central || entry.tenant != "global" || event.kind() != entry.kind {
+        return Err(Error::Rights);
+    }
+    let operation = event.validate()?;
+    if (matches!(event, ScoutEvent::Request { .. }) && entry.event_id != operation)
+        || (matches!(event, ScoutEvent::Ack { .. }) && entry.event_id == operation)
+    {
+        return Err(Error::Rights);
+    }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('ccs:restore:central-journal:v1',0))",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    let digest = Sha256::digest(&entry.sealed_payload).to_vec();
+    let existing: Option<bool> = sqlx::query_scalar(
+        "SELECT (event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256)
+        IS NOT DISTINCT FROM ($2::uuid,$3::uuid,$4::text,$5::integer,$6::bytea,$7::bytea)
+        FROM community_clips.privacy_journal_outbox WHERE sequence=$1",
+    )
+    .bind(entry.sequence)
+    .bind(entry.event_id)
+    .bind(operation)
+    .bind(entry.kind.name())
+    .bind(entry.key_version)
+    .bind(&entry.sealed_payload)
+    .bind(&digest)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if existing == Some(false) {
+        return Err(Error::Rights);
+    }
+    if existing.is_none() {
+        sqlx::query("INSERT INTO community_clips.privacy_journal_outbox(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256) VALUES($1,$2,$3,$4,$5,$6,$7)")
+       .bind(entry.sequence).bind(entry.event_id).bind(operation).bind(entry.kind.name()).bind(entry.key_version)
+       .bind(&entry.sealed_payload).bind(digest).execute(&mut **tx).await.map_err(db)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

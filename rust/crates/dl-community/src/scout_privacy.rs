@@ -427,8 +427,33 @@ impl ReplayConsumer for ScoutReplay<'_> {
         if !blocked {
             return Err(ReplayError::Forbidden);
         }
+        if entry.stream != Stream::Central {
+            return Err(ReplayError::Forbidden);
+        }
         let event = self.sealing.open(entry)?;
-        let (operation_id, discord_id, epoch, action, activity_since) = match &event {
+        let mut attempt = tx.begin().await.map_err(|_| ReplayError::Storage)?;
+        let result = async {
+            self.apply_domain(&mut attempt, &event).await?;
+            scout_journal::restore_source(&mut attempt, entry, &event).await
+        }
+        .await;
+        match result {
+            Ok(()) => attempt.commit().await.map_err(|_| ReplayError::Storage),
+            Err(error) => {
+                attempt.rollback().await.map_err(|_| ReplayError::Storage)?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl ScoutReplay<'_> {
+    async fn apply_domain(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: &ScoutEvent,
+    ) -> Result<(), ReplayError> {
+        let (operation_id, discord_id, epoch, action, activity_since) = match event {
             ScoutEvent::Request {
                 operation_id,
                 discord_id,
@@ -528,14 +553,14 @@ impl ReplayConsumer for ScoutReplay<'_> {
                     .execute(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
             }
             ScoutEvent::Ack {
-                ref status,
+                status,
                 receipt_key_version,
-                ref receipt_tag,
+                receipt_tag,
                 ..
             } => {
                 if current_epoch < epoch
                     || !self.receipts.verifies(
-                        receipt_key_version,
+                        *receipt_key_version,
                         discord_id,
                         operation_id,
                         epoch,
@@ -549,7 +574,7 @@ impl ReplayConsumer for ScoutReplay<'_> {
                 }
                 if let Some((_, _, _, old_status, old_version, old_tag)) = &stored {
                     if old_status != status
-                        || *old_version != receipt_key_version
+                        || *old_version != *receipt_key_version
                         || old_tag != receipt_tag
                     {
                         return Err(ReplayError::Rights);
@@ -682,7 +707,7 @@ pub(crate) mod tests {
             activity_since: None,
         };
         let make_entry = |event_id: Uuid, event: &ScoutEvent| Entry {
-            sequence: 1,
+            sequence: if event_id == op { 1 } else { 2 },
             event_id,
             stream: Stream::Central,
             kind: event.kind(),
