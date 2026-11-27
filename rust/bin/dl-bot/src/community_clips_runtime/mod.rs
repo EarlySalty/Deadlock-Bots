@@ -256,6 +256,10 @@ impl Runtime {
                 }
                 // Privacy and local retirement stay reachable when activation is off.
                 if tokio::time::Instant::now() >= next_retention {
+                    // Privacy owns irreversible operation retirement, even when CCS is off.
+                    if a::rights::web_intent::expire_pending(&me.pool, 100).await.is_err() {
+                        tracing::warn!("CCS submission intent expiry unavailable");
+                    }
                     if me.lifecycle.tick().await.is_err() {
                         tracing::warn!("CCS retention tick unavailable");
                     }
