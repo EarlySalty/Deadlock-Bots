@@ -501,23 +501,49 @@ kind text NOT NULL CHECK(kind IN ('erase','ack','suppress','consent','revoke','g
 );
 CREATE FUNCTION community_clips.guard_privacy_replay_receipt() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $replay$
+DECLARE first_seq bigint; last_seq bigint;
 BEGIN
- IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+ PERFORM community_clips.lock_privacy_fence();
+ SELECT b.start_sequence,b.end_sequence INTO first_seq,last_seq
+ FROM community_clips.privacy_restore_fence f
  JOIN community_clips.privacy_replay_batches b ON b.restore_id=f.restore_id
- WHERE f.singleton AND f.blocked AND b.restore_id=NEW.restore_id AND b.stream=NEW.stream
- AND NEW.sequence>b.start_sequence AND NEW.sequence<=b.end_sequence)
- THEN RAISE EXCEPTION 'replay receipt outside bound restore range' USING ERRCODE='23514'; END IF;
+ WHERE f.singleton AND f.blocked AND b.restore_id=NEW.restore_id AND b.stream=NEW.stream;
+ IF NOT FOUND OR NEW.event_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR NEW.sequence<=first_seq OR NEW.sequence>last_seq
+ OR NEW.sequence-1<>COALESCE((SELECT max(r.sequence)
+   FROM community_clips.privacy_replay_receipts r
+   WHERE r.restore_id=NEW.restore_id AND r.stream=NEW.stream),first_seq)
+ THEN RAISE EXCEPTION 'replay receipt outside contiguous bound restore range' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END
 $replay$;
 CREATE TRIGGER privacy_replay_receipt_range BEFORE INSERT ON community_clips.privacy_replay_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_replay_receipt();
+CREATE FUNCTION community_clips.guard_privacy_replay_batch() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $batch$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NEW.backup_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR NEW.restore_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR (NEW.start_sequence=0 AND NEW.start_tail<>decode(repeat('00',32),'hex'))
+ OR (NEW.start_sequence=NEW.end_sequence AND NEW.start_tail<>NEW.end_tail)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+   WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id)
+ THEN RAISE EXCEPTION 'replay batch outside bound restore' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $batch$;
+CREATE TRIGGER privacy_replay_batch_bound BEFORE INSERT ON community_clips.privacy_replay_batches
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_replay_batch();
 CREATE TRIGGER immutable_privacy_replay_receipt BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 CREATE TRIGGER immutable_privacy_replay_batch BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_batches
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_privacy_replay_receipt_truncate BEFORE TRUNCATE ON community_clips.privacy_replay_receipts
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_privacy_replay_batch_truncate BEFORE TRUNCATE ON community_clips.privacy_replay_batches
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON community_clips.privacy_replay_batches,community_clips.privacy_replay_receipts FROM PUBLIC;
-REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt() FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt(),community_clips.guard_privacy_replay_batch() FROM PUBLIC;
 -- Proposed separate recovery principal. Never create or assign production
 -- roles from this migration; absence of a provisioned role is fail-closed.
 DO $restore_acl$
@@ -698,3 +724,57 @@ END $reuse$;
 CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community_clips.grant_events
  FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
 REVOKE ALL ON FUNCTION community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;
+
+-- One transactional central journal sequence. This first writer covers
+-- Scout request and bound ACK only; other domains must use this same ledger.
+-- NULL ciphertext is a permanent evidence gap, not an archive event.
+CREATE TABLE community_clips.privacy_journal_outbox (
+ sequence bigint PRIMARY KEY CHECK(sequence>0),
+ event_id uuid NOT NULL UNIQUE CHECK(event_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ kind text NOT NULL CHECK(kind IN ('erase','consent','ack')),
+ journal_key_version integer CHECK(journal_key_version>0),
+ sealed_payload bytea,
+ payload_sha256 bytea,
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(operation_id,kind),
+ CHECK((kind='ack')=(event_id<>operation_id)),
+ CHECK((sealed_payload IS NULL AND journal_key_version IS NULL AND payload_sha256 IS NULL)
+ OR (sealed_payload IS NOT NULL AND journal_key_version IS NOT NULL AND payload_sha256 IS NOT NULL
+ AND octet_length(sealed_payload) BETWEEN 33 AND 1048576
+ AND octet_length(payload_sha256)=32 AND sha256(sealed_payload)=payload_sha256))
+);
+CREATE FUNCTION community_clips.guard_privacy_journal_append() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $journal$
+BEGIN
+ PERFORM pg_advisory_xact_lock(hashtextextended('ccs:restore:central-journal:v1',0));
+ IF NEW.sequence-1<>COALESCE((SELECT max(sequence) FROM community_clips.privacy_journal_outbox),0)
+ THEN RAISE EXCEPTION 'noncontiguous privacy journal append' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $journal$;
+CREATE TRIGGER privacy_journal_append BEFORE INSERT ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_journal_append();
+CREATE TRIGGER privacy_journal_immutable BEFORE UPDATE OR DELETE ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_journal_no_truncate BEFORE TRUNCATE ON community_clips.privacy_journal_outbox
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.privacy_journal_outbox FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_journal_append() FROM PUBLIC;
+DO $journal_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+   GRANT SELECT,INSERT ON community_clips.privacy_journal_outbox TO deadlock;
+   REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.privacy_journal_outbox FROM deadlock;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT SELECT ON community_clips.privacy_journal_outbox TO ccs_privacy_restore;
+ END IF;
+END $journal_acl$;
+-- Ciphertext is still sensitive personal evidence, not a hash or anonymous
+-- data. Until independent backup expiry is implemented, retain for review.
+ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_data_category_check;
+ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_data_category_check
+ CHECK(data_category IN ('user_id','display_name','json_payload','free_text','domain_id','machine_code','machine_timestamp','content_hash','pseudonym','encrypted_payload'));
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+ VALUES ('community_clips','privacy_journal_outbox','sealed_payload','encrypted_payload','manual_review','manual_review','dl-community-clips',
+ 'Restricted AEAD-sealed recovery evidence; independent archive coverage and approved backup expiry required before payload disposal'),
+ ('community_clips','privacy_journal_outbox','payload_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Ciphertext integrity digest, not a raw identity');
