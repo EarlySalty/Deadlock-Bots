@@ -36,6 +36,13 @@ impl Host {
     }
     // Legacy isolated-host fixtures retain their original paths. The same-origin
     // listeners must not share login/callback/session/logout paths or cookies.
+    fn relay_service(&self) -> &'static str {
+        if self.editorial {
+            "community-clips:editorial"
+        } else {
+            "community-clips:self"
+        }
+    }
     fn same_origin_editorial(&self) -> bool {
         self.editorial && self.origin == USER_ORIGIN
     }
@@ -198,12 +205,30 @@ fn unavailable() -> Response {
     )
         .into_response()
 }
-async fn login(State(h): State<Host>) -> Response {
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Login {
+    next: Option<String>,
+}
+fn return_key(h: &Host, next: Option<&str>) -> Option<&'static str> {
+    match (h.editorial, next) {
+        (true, None | Some("studio")) => Some("studio"),
+        (false, None | Some("self")) => Some("self"),
+        (false, Some("submit")) => Some("submit"),
+        (false, Some("vote")) => Some("vote"),
+        (false, Some("privacy")) => Some("privacy"),
+        _ => None,
+    }
+}
+async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
+    let Some(destination) = return_key(&h, q.next.as_deref()) else {
+        return fail();
+    };
     let Some(flow) = h
         .relay
         .discord_initiate(
             &format!("{}{}", h.origin, h.callback_path()),
-            "community-clips",
+            h.relay_service(),
         )
         .await
     else {
@@ -217,11 +242,12 @@ async fn login(State(h): State<Host>) -> Response {
     }
     let t = token();
     if sqlx::query(
-        "INSERT INTO community_clips.admin_oauth(guild_id,nonce_hash,state_hash) VALUES($1,$2,$3)",
+        "INSERT INTO community_clips.admin_oauth(guild_id,nonce_hash,state_hash,return_key) VALUES($1,$2,$3,$4)",
     )
     .bind(&h.runtime.guild)
     .bind(bound_hash(&h, "oauth", &t))
     .bind(hash(&flow.state_id))
+    .bind(destination)
     .execute(&h.runtime.pool)
     .await
     .is_err()
@@ -257,12 +283,21 @@ async fn complete(
     if q.state_id.len() > 512 {
         return fail();
     }
-    let used=sqlx::query("DELETE FROM community_clips.admin_oauth WHERE guild_id=$1 AND nonce_hash=$2 AND state_hash=$3 AND expires_at>clock_timestamp()")
-      .bind(&h.runtime.guild).bind(bound_hash(&h,"oauth",&t)).bind(hash(&q.state_id)).execute(&h.runtime.pool).await;
-    if !used.is_ok_and(|r| r.rows_affected() == 1) {
+    let used=sqlx::query_scalar::<_,String>("DELETE FROM community_clips.admin_oauth WHERE guild_id=$1 AND nonce_hash=$2 AND state_hash=$3 AND expires_at>clock_timestamp() RETURNING return_key")
+      .bind(&h.runtime.guild).bind(bound_hash(&h,"oauth",&t)).bind(hash(&q.state_id)).fetch_optional(&h.runtime.pool).await;
+    let Ok(Some(key)) = used else { return fail() };
+    let Some(destination_key) = return_key(&h, Some(&key)) else {
         return fail();
-    }
-    let Some(identity) = h.relay.discord_consume(&q.state_id).await else {
+    };
+    let Some(identity) = h
+        .relay
+        .discord_consume_ccs(
+            &q.state_id,
+            h.relay_service(),
+            &format!("{}{}", h.origin, h.callback_path()),
+        )
+        .await
+    else {
         return fail();
     };
     match h
@@ -287,7 +322,13 @@ async fn complete(
             "/community-clips/team/".into()
         }
     } else {
-        "/community-clips/self/".into()
+        match destination_key {
+            "submit" => "/community-clips/submit/",
+            "vote" => "/community-clips/vote/",
+            "privacy" => "/community-clips/privacy/",
+            _ => "/community-clips/self/",
+        }
+        .into()
     };
     let r = issue(
         Redirect::to(&destination).into_response(),
@@ -303,7 +344,12 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
     let Some(t) = cookie(req.headers(), h.session_cookie()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Ok(Some((id,stored_csrf)))=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await else{return fail()};
+    let row=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
+    let (id, stored_csrf) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return unavailable(),
+    };
     let csrf = csrf_token(&h, &t);
     if stored_csrf != csrf_hash(&csrf) {
         return fail();
