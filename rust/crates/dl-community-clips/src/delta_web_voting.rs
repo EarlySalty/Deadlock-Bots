@@ -264,8 +264,9 @@ async fn open_locked(
     }
     let duration: i32=sqlx::query_scalar("SELECT duration_seconds FROM community_clips.web_vote_policies WHERE guild_id=$1 AND version=$2 AND approved_at<=clock_timestamp()")
         .bind(g).bind(policy).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
-    let candidates: Vec<(Uuid,i32)>=sqlx::query_as("SELECT i.clip_id,min(i.position) FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id ORDER BY min(i.position)")
+    let candidates: Vec<(Uuid,i32,Uuid)>=sqlx::query_as("SELECT i.clip_id,min(i.position),c.grant_id FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id,c.grant_id ORDER BY min(i.position)")
         .bind(g).bind(publication).fetch_all(&mut **tx).await.map_err(db)?;
+    let candidates = verified_candidates(tx, g, candidates).await?;
     if candidates.len() < 2 {
         return Ok(None);
     }
@@ -389,8 +390,24 @@ async fn eligible(
     id: Uuid,
     pub_id: Uuid,
 ) -> Result<Vec<(Uuid, i32)>, Error> {
-    sqlx::query_as("SELECT DISTINCT v.clip_id,v.position FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
-        .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)
+    let rows: Vec<(Uuid, i32, Uuid)> = sqlx::query_as("SELECT DISTINCT v.clip_id,v.position,c.grant_id FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
+        .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)?;
+    verified_candidates(tx, g, rows).await
+}
+// The SQL predicate is necessary but not sufficient: the canonical PRIVACY
+// verifier authenticates the grant evidence with its versioned keys. Verify
+// each distinct grant inside the existing fenced transaction before using
+// candidate IDs or exposing an aggregate. Missing keys fail closed.
+async fn verified_candidates(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    rows: Vec<(Uuid, i32, Uuid)>,
+) -> Result<Vec<(Uuid, i32)>, Error> {
+    let grants: std::collections::BTreeSet<_> = rows.iter().map(|(_, _, grant)| *grant).collect();
+    for grant in grants {
+        crate::rights::attestation::require_grant(tx, guild, grant).await?;
+    }
+    Ok(rows.into_iter().map(|(id, pos, _)| (id, pos)).collect())
 }
 fn selections(mut ids: Vec<Uuid>, max: i16) -> Result<Vec<Uuid>, Error> {
     if ids.is_empty() || ids.len() > usize::try_from(max).map_err(|_| Error::Storage)? {
