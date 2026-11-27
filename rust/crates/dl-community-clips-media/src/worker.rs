@@ -166,6 +166,7 @@ pub struct Original {
     pub url: String,
     pub expected_bytes: u64,
     pub identity: String,
+    pub source_created_at: Option<String>,
 }
 pub trait OriginalResolver: Send + Sync {
     fn resolve(&self, source: &Source) -> Result<Original>;
@@ -185,6 +186,7 @@ pub struct ProviderEvidence {
     pub game_id: String,
     pub authorized_original_url: String,
     pub expected_bytes: u64,
+    pub source_created_at: Option<String>,
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
     /// Only an explicitly installed authorized direct-byte adapter may opt in.
@@ -337,6 +339,7 @@ impl AuthorizedOriginals {
                 url: url.to_string(),
                 expected_bytes: evidence.expected_bytes,
                 identity: reference.source_id.clone(),
+                source_created_at: evidence.source_created_at,
             },
             scan,
         ))
@@ -621,6 +624,7 @@ mod delta_media_provider_tests {
                 game_id: self.game_id.into(),
                 authorized_original_url: self.url.into(),
                 expected_bytes: self.bytes,
+                source_created_at: Some("2026-01-01T00:00:00Z".into()),
             })
         }
     }

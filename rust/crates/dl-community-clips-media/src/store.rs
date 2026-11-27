@@ -77,6 +77,8 @@ struct Import {
     asset: Asset,
     #[serde(default)]
     scan_policy: Option<crate::scan::ScanPolicy>,
+    #[serde(default)]
+    source_created_at: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Lease {
@@ -770,6 +772,7 @@ impl Store {
                     identity,
                     asset: asset.clone(),
                     scan_policy: Some(crate::scan::ScanPolicy::ReputationRequired),
+                    source_created_at: None,
                 },
             );
         }
@@ -858,6 +861,21 @@ impl Store {
         i.scan_policy
             .filter(|policy| *policy != crate::scan::ScanPolicy::Legacy)
             .ok_or(Error::Provider)
+    }
+    pub(crate) fn web_source_created_at(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        asset: Uuid,
+    ) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let i = s.imports.get(&asset).ok_or(Error::NotFound)?;
+        if i.principal != *p || i.operation != op {
+            return Err(Error::NotFound);
+        }
+        Self::clean(&s, &i.asset.checksum)?;
+        Ok(i.source_created_at.clone())
     }
     /// Actor- and operation-bound C receipt, never a raw path.
     pub fn submission_receipt(
@@ -1001,6 +1019,7 @@ impl Store {
             lease,
             None,
             crate::scan::ScanPolicy::Legacy,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1029,6 +1048,7 @@ impl Store {
             lease,
             Some(spool.id),
             crate::scan::ScanPolicy::Legacy,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1061,6 +1081,7 @@ impl Store {
             Some(lease),
             Some(spool.id),
             policy,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1074,6 +1095,7 @@ impl Store {
         revision: u64,
         gate: &dyn Gate,
         policy: crate::scan::ScanPolicy,
+        source_created_at: String,
     ) -> Result<Asset> {
         if spool.store.root != self.root || policy == crate::scan::ScanPolicy::Legacy {
             return Err(Error::Forbidden);
@@ -1089,6 +1111,7 @@ impl Store {
             None,
             Some(spool.id),
             policy,
+            Some(source_created_at),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1104,6 +1127,7 @@ impl Store {
         lease: Option<&str>,
         reservation: Option<Uuid>,
         scan_policy: crate::scan::ScanPolicy,
+        source_created_at: Option<String>,
     ) -> Result<Asset> {
         let check = Check {
             principal: p,
@@ -1142,6 +1166,7 @@ impl Store {
                 && v.asset.checksum == sha
                 && (scan_policy == crate::scan::ScanPolicy::Legacy
                     || v.scan_policy == Some(scan_policy))
+                && v.source_created_at == source_created_at
             {
                 Ok(v.asset.clone())
             } else {
@@ -1184,6 +1209,7 @@ impl Store {
                 identity: identity.into(),
                 asset: a.clone(),
                 scan_policy: Some(scan_policy),
+                source_created_at,
             },
         );
         self.save(&s)?;

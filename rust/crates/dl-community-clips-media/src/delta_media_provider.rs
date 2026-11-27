@@ -275,6 +275,10 @@ impl ProviderOriginalAdapter for TwitchHelix {
         {
             return Err(Error::Forbidden);
         }
+        let created_at = clip["created_at"]
+            .as_str()
+            .filter(|v| v.len() >= 20 && v.len() <= 40 && v.is_ascii())
+            .ok_or(Error::Provider)?;
         let download = self.get(
             "clips/downloads",
             &[
@@ -305,6 +309,7 @@ impl ProviderOriginalAdapter for TwitchHelix {
             game_id: "2132205352".into(),
             authorized_original_url: url.to_string(),
             expected_bytes: bytes,
+            source_created_at: Some(created_at.to_owned()),
         })
     }
 }
@@ -327,7 +332,7 @@ mod delta_media_helix_tests {
             for (prefix, body) in [
                 (
                     "/helix/clips?id=Clip-id",
-                    r#"{"data":[{"id":"Clip-id","broadcaster_id":"456","creator_id":"789","game_id":"2132205352"}]}"#,
+                    r#"{"data":[{"id":"Clip-id","broadcaster_id":"456","creator_id":"789","game_id":"2132205352","created_at":"2026-01-01T00:00:00Z"}]}"#,
                 ),
                 (
                     "/helix/clips/downloads?broadcaster_id=456&editor_id=456&clip_id=Clip-id",
