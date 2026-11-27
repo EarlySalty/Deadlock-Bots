@@ -13,6 +13,7 @@ chrono = { workspace = true, features = ["serde"] }
 uuid.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+ring = "0.17.14"
 tokio.workspace = true
 tokio-stream = "0.1"
 thiserror.workspace = true
