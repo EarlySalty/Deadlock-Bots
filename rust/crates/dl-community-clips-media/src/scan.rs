@@ -116,6 +116,14 @@ pub trait HashReputation: Send + Sync {
     fn lookup(&self, sha256: &str) -> Reputation;
 }
 
+/// Disabled or unavailable external hash authority. Never performs I/O.
+pub struct UnavailableHash;
+impl HashReputation for UnavailableHash {
+    fn lookup(&self, _: &str) -> Reputation {
+        Reputation::Unavailable
+    }
+}
+
 pub struct VirusTotalHash {
     client: reqwest::blocking::Client,
     base: url::Url,

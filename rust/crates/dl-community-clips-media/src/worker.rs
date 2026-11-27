@@ -166,9 +166,14 @@ pub struct Original {
     pub url: String,
     pub expected_bytes: u64,
     pub identity: String,
+    pub source_created_at: Option<String>,
 }
 pub trait OriginalResolver: Send + Sync {
     fn resolve(&self, source: &Source) -> Result<Original>;
+    fn resolve_with_scan(&self, source: &Source) -> Result<(Original, crate::scan::ScanPolicy)> {
+        self.resolve(source)
+            .map(|o| (o, crate::scan::ScanPolicy::ReputationRequired))
+    }
 }
 
 /// Trusted adapter response, never constructed from website form fields.
@@ -181,8 +186,16 @@ pub struct ProviderEvidence {
     pub game_id: String,
     pub authorized_original_url: String,
     pub expected_bytes: u64,
+    pub source_created_at: Option<String>,
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
+    /// Availability hint only; resolve_original must independently authorize.
+    fn configured_creators(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn supports_creator(&self, _creator: &str) -> bool {
+        false
+    }
     /// Only an explicitly installed authorized direct-byte adapter may opt in.
     /// Merely matching a provider URL or metadata API is insufficient.
     fn verified_direct_bytes(&self) -> bool {
@@ -206,6 +219,13 @@ pub struct AuthorizedOriginals {
     providers: Vec<AuthorizedProvider>,
 }
 impl AuthorizedOriginals {
+    pub fn twitch_creators(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .filter(|p| p.provider == crate::ingress::Provider::Twitch)
+            .flat_map(|p| p.adapter.configured_creators())
+            .collect()
+    }
     pub fn new(providers: Vec<AuthorizedProvider>) -> Result<Self> {
         for (index, entry) in providers.iter().enumerate() {
             if entry.provider == crate::ingress::Provider::Discord
@@ -227,6 +247,9 @@ impl AuthorizedOriginals {
 }
 impl OriginalResolver for AuthorizedOriginals {
     fn resolve(&self, source: &Source) -> Result<Original> {
+        self.resolve_with_scan(source).map(|(o, _)| o)
+    }
+    fn resolve_with_scan(&self, source: &Source) -> Result<(Original, crate::scan::ScanPolicy)> {
         use crate::ingress::{provider_reference, Provider};
         let provider = match source.provider.as_str() {
             "twitch" => Provider::Twitch,
@@ -262,10 +285,24 @@ impl OriginalResolver for AuthorizedOriginals {
             .as_deref()
             .filter(|id| snowflake(id))
             .ok_or(Error::Forbidden)?;
-        self.resolve_reference(&reference, creator, &source.game_id)
+        self.resolve_reference_with_scan(&reference, creator, &source.game_id)
     }
 }
 impl AuthorizedOriginals {
+    pub fn enabled(&self, provider: crate::ingress::Provider) -> bool {
+        self.providers.iter().any(|p| p.provider == provider)
+    }
+    pub fn supports_creator(&self, provider: crate::ingress::Provider, creator: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.provider == provider && p.adapter.supports_creator(creator))
+    }
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|p| p.original_hosts.iter().cloned())
+            .collect()
+    }
     /// For the new I2 port, expected_creator is a provider-specific identity
     /// verified by Privacy, not the old Twitch-only broadcaster field.
     pub fn resolve_reference(
@@ -321,6 +358,7 @@ impl AuthorizedOriginals {
                 url: url.to_string(),
                 expected_bytes: evidence.expected_bytes,
                 identity: reference.source_id.clone(),
+                source_created_at: evidence.source_created_at,
             },
             scan,
         ))
@@ -484,9 +522,13 @@ impl MediaWorker {
             gate,
             Some(lease),
         )? {
+            self.store.web_scan_proof(p, s.clip_id, a.asset_ref)?;
             a
         } else {
-            let original = resolver.resolve(s)?;
+            let (original, policy) = resolver.resolve_with_scan(s)?;
+            if policy == crate::scan::ScanPolicy::Legacy {
+                return Err(Error::Forbidden);
+            }
             // A provider resolver cannot substitute a different clip/video.
             // The returned URL is still constrained by the host allowlist and
             // the pinned HTTPS fetcher (no redirects or private destinations).
@@ -509,15 +551,16 @@ impl MediaWorker {
             if t.as_file().metadata()?.len() != original.expected_bytes {
                 return Err(Error::Invalid);
             }
-            self.store.finish_reserved_import(
+            self.store.finish_reserved_provider_import(
                 p,
                 s.clip_id,
                 &identity,
                 &t,
                 &self.probe,
-                Some(s.revision),
+                s.revision,
                 gate,
-                Some(lease),
+                lease,
+                policy,
             )?
         };
         authorize(gate, &check)?;
@@ -600,6 +643,7 @@ mod delta_media_provider_tests {
                 game_id: self.game_id.into(),
                 authorized_original_url: self.url.into(),
                 expected_bytes: self.bytes,
+                source_created_at: Some("2026-01-01T00:00:00Z".into()),
             })
         }
     }

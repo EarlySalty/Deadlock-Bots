@@ -8,7 +8,8 @@ CREATE TABLE community_clips.publication_schedules (
  settings_revision bigint NOT NULL CHECK(settings_revision>=0),
  permission_revision bigint NOT NULL CHECK(permission_revision>=0),
  binding bytea NOT NULL CHECK(octet_length(binding)=32),
- due_at timestamptz NOT NULL, timezone text NOT NULL CHECK(length(timezone) BETWEEN 1 AND 128),
+ due_at timestamptz, timezone text CHECK(length(timezone) BETWEEN 1 AND 128),
+ CHECK((due_at IS NULL)=(timezone IS NULL)),
  approved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  cancelled_at timestamptz,
  PRIMARY KEY(guild_id,publication_id),
@@ -19,9 +20,11 @@ CREATE TABLE community_clips.publication_schedules (
 CREATE TABLE community_clips.publication_schedule_events (
  guild_id text NOT NULL, publication_id uuid NOT NULL, revision bigint NOT NULL CHECK(revision>0),
  generation bigint NOT NULL CHECK(generation>=0),
- action text NOT NULL CHECK(action IN ('approve','reschedule','cancel')),
+ action text NOT NULL CHECK(action IN ('approve','schedule','reschedule','cancel')),
  binding bytea NOT NULL CHECK(octet_length(binding)=32),
- due_at timestamptz NOT NULL, timezone text NOT NULL,
+ due_at timestamptz, timezone text,
+ operation_id uuid NOT NULL, command_hash bytea NOT NULL CHECK(octet_length(command_hash)=32), result jsonb NOT NULL,
+ UNIQUE(guild_id,operation_id), CHECK((due_at IS NULL)=(timezone IS NULL)),
  occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(guild_id,publication_id,revision),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publication_intents
@@ -38,7 +41,7 @@ LANGUAGE sql STABLE AS $$
  FROM community_clips.publications x JOIN community_clips.publication_intents i USING(guild_id,publication_id)
  JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id)
  LEFT JOIN community_clips.verified_uploads t ON (t.guild_id,t.upload_id)=(i.guild_id,i.thumbnail_upload_id)
- WHERE x.guild_id=g AND x.publication_id=p AND x.video_id IS NOT NULL
+ WHERE x.guild_id=g AND x.publication_id=p AND x.video_id IS NOT NULL AND i.content_identity IS NOT NULL
 $$;
 -- claim: current generation is approval generation; effect: exact next generation.
 -- recovery: a previously approved visibility effect may be confirmed, not reissued.
@@ -120,3 +123,19 @@ REVOKE EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligi
 DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligible(text,uuid,bigint,uuid) TO deadlock;
 END IF; END $$;
+-- Durable I4 PublicConfirmed identity. Existing historical public objects are
+-- not backfilled with synthetic observations or fanout events.
+CREATE TABLE community_clips.publication_public_confirmations (
+ guild_id text NOT NULL, publication_id uuid NOT NULL, event_id uuid NOT NULL,
+ observation_id uuid NOT NULL, video_id text NOT NULL,
+ generation bigint NOT NULL CHECK(generation>0), content_identity bytea NOT NULL CHECK(octet_length(content_identity)=32),
+ public_at timestamptz NOT NULL,
+ PRIMARY KEY(guild_id,publication_id), UNIQUE(guild_id,event_id),
+ FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
+);
+REVOKE ALL ON community_clips.publication_public_confirmations FROM PUBLIC;
+DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT SELECT,INSERT ON community_clips.publication_public_confirmations TO deadlock;
+END IF; END $$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES ('community_clips','publication_public_confirmations','content_identity','content_hash','retain_audit','retain_hash_only','dl-community-clips','opaque frozen publication confirmation');

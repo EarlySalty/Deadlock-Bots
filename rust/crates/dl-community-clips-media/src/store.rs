@@ -77,6 +77,8 @@ struct Import {
     asset: Asset,
     #[serde(default)]
     scan_policy: Option<crate::scan::ScanPolicy>,
+    #[serde(default)]
+    source_created_at: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Lease {
@@ -132,6 +134,7 @@ pub struct Store {
     global_quota: u64,
     slots: u32,
     disk_reserve: u64,
+    new_admission: bool,
     scanner: Arc<dyn crate::scan::Scanner>,
 }
 impl Store {
@@ -160,6 +163,7 @@ impl Store {
             global_quota: u64::MAX,
             slots: 8,
             disk_reserve: 0,
+            new_admission: true,
             scanner: Arc::new(crate::scan::ClamScan),
         })
     }
@@ -270,7 +274,18 @@ impl Store {
         self.disk_reserve = reserve;
         Ok(self)
     }
+    /// Leave existing reads, privacy retirement and reconciliation available.
+    pub fn without_new_admission(mut self) -> Self {
+        self.new_admission = false;
+        self
+    }
+    pub fn admits_new(&self) -> bool {
+        self.new_admission
+    }
     fn require_disk(&self, additional: u64) -> Result<()> {
+        if !self.new_admission {
+            return Err(Error::Storage);
+        }
         if self.disk_reserve != 0
             && fs2::available_space(&self.root)?
                 < self
@@ -283,6 +298,9 @@ impl Store {
         Ok(())
     }
     fn require_disk_admission(&self, s: &State, bytes: u64) -> Result<()> {
+        if !self.new_admission {
+            return Err(Error::Storage);
+        }
         if self.disk_reserve == 0 {
             return Ok(());
         }
@@ -574,6 +592,32 @@ impl Store {
         authorize(gate, &Self::check_upload(u, p)?)?;
         Ok((u.request.project_revision, u.request.kind))
     }
+    /// Read-only resume lookup: operation is bound to the authenticated
+    /// principal, current intent revision and original-media purpose.
+    pub(crate) fn original_status(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        revision: u64,
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let mut candidates = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.principal == *p && u.request.operation_key == op);
+        let (id, u) = candidates.next().ok_or(Error::NotFound)?;
+        if candidates.next().is_some()
+            || u.request.project_id != op
+            || u.request.project_revision != revision
+            || u.request.kind != Kind::Original
+        {
+            return Err(Error::Conflict);
+        }
+        authorize(gate, &Self::check_upload(u, p)?)?;
+        Ok(Self::status(*id, u))
+    }
     pub fn offset(
         &self,
         p: &Principal,
@@ -744,6 +788,7 @@ impl Store {
                     identity,
                     asset: asset.clone(),
                     scan_policy: Some(crate::scan::ScanPolicy::ReputationRequired),
+                    source_created_at: None,
                 },
             );
         }
@@ -832,6 +877,21 @@ impl Store {
         i.scan_policy
             .filter(|policy| *policy != crate::scan::ScanPolicy::Legacy)
             .ok_or(Error::Provider)
+    }
+    pub(crate) fn web_source_created_at(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        asset: Uuid,
+    ) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let i = s.imports.get(&asset).ok_or(Error::NotFound)?;
+        if i.principal != *p || i.operation != op {
+            return Err(Error::NotFound);
+        }
+        Self::clean(&s, &i.asset.checksum)?;
+        Ok(i.source_created_at.clone())
     }
     /// Actor- and operation-bound C receipt, never a raw path.
     pub fn submission_receipt(
@@ -975,6 +1035,7 @@ impl Store {
             lease,
             None,
             crate::scan::ScanPolicy::Legacy,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1003,6 +1064,40 @@ impl Store {
             lease,
             Some(spool.id),
             crate::scan::ScanPolicy::Legacy,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_reserved_provider_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        spool: &ReservedSpool,
+        probe: &Sandbox,
+        revision: u64,
+        gate: &dyn Gate,
+        lease: &str,
+        policy: crate::scan::ScanPolicy,
+    ) -> Result<Asset> {
+        if spool.store.root != self.root
+            || policy == crate::scan::ScanPolicy::Legacy
+            || lease.is_empty()
+        {
+            return Err(Error::Forbidden);
+        }
+        self.finish_import_inner(
+            p,
+            operation,
+            identity,
+            spool.path(),
+            probe,
+            Some(revision),
+            gate,
+            Some(lease),
+            Some(spool.id),
+            policy,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1016,6 +1111,7 @@ impl Store {
         revision: u64,
         gate: &dyn Gate,
         policy: crate::scan::ScanPolicy,
+        source_created_at: String,
     ) -> Result<Asset> {
         if spool.store.root != self.root || policy == crate::scan::ScanPolicy::Legacy {
             return Err(Error::Forbidden);
@@ -1031,6 +1127,7 @@ impl Store {
             None,
             Some(spool.id),
             policy,
+            Some(source_created_at),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1046,6 +1143,7 @@ impl Store {
         lease: Option<&str>,
         reservation: Option<Uuid>,
         scan_policy: crate::scan::ScanPolicy,
+        source_created_at: Option<String>,
     ) -> Result<Asset> {
         let check = Check {
             principal: p,
@@ -1084,6 +1182,7 @@ impl Store {
                 && v.asset.checksum == sha
                 && (scan_policy == crate::scan::ScanPolicy::Legacy
                     || v.scan_policy == Some(scan_policy))
+                && v.source_created_at == source_created_at
             {
                 Ok(v.asset.clone())
             } else {
@@ -1126,6 +1225,7 @@ impl Store {
                 identity: identity.into(),
                 asset: a.clone(),
                 scan_policy: Some(scan_policy),
+                source_created_at,
             },
         );
         self.save(&s)?;
@@ -1270,8 +1370,7 @@ impl Store {
             if pending.guild != p.guild_id {
                 return Err(Error::NotFound);
             }
-            authorize(gate, &check)?;
-            self.finish_deletion(&mut s, asset)?;
+            gate.retention_effect(&check, &mut || self.finish_deletion(&mut s, asset))?;
             return Ok(true);
         }
         let Some(r) = s.refs.get(&asset) else {
@@ -1287,35 +1386,36 @@ impl Store {
         {
             return Ok(false);
         }
-        authorize(gate, &check)?;
         let sha = r.asset.checksum.clone();
-        s.refs.remove(&asset);
-        if let Some(i) = s.imports.remove(&asset) {
-            s.retired_operations
-                .insert(Self::op_hash(&i.principal, i.operation));
-        }
-        let keys: Vec<_> = s
-            .uploads
-            .iter()
-            .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
-            .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
-            .collect();
-        for (id, key) in keys {
-            s.uploads.remove(&id);
-            s.retired_operations.insert(key);
-        }
-        s.leases.retain(|_, l| l.asset != asset && l.expires > at);
-        s.pending_deletions.insert(
-            asset,
-            PendingDeletion {
-                guild: p.guild_id.clone(),
-                checksum: sha,
-            },
-        );
-        // Commit the logical retirement and durable unlink intent before
-        // touching physical bytes. A crash cannot lose the deletion task.
-        self.save(&s)?;
-        self.finish_deletion(&mut s, asset)?;
+        gate.retention_effect(&check, &mut || {
+            s.refs.remove(&asset);
+            if let Some(i) = s.imports.remove(&asset) {
+                s.retired_operations
+                    .insert(Self::op_hash(&i.principal, i.operation));
+            }
+            let keys: Vec<_> = s
+                .uploads
+                .iter()
+                .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
+                .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
+                .collect();
+            for (id, key) in keys {
+                s.uploads.remove(&id);
+                s.retired_operations.insert(key);
+            }
+            s.leases.retain(|_, l| l.asset != asset && l.expires > at);
+            s.pending_deletions.insert(
+                asset,
+                PendingDeletion {
+                    guild: p.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            // Commit the logical retirement and durable unlink intent before
+            // touching physical bytes. A crash cannot lose the deletion task.
+            self.save(&s)?;
+            self.finish_deletion(&mut s, asset)
+        })?;
         Ok(true)
     }
     fn finish_deletion(&self, s: &mut State, asset: Uuid) -> Result<()> {
@@ -1327,10 +1427,17 @@ impl Store {
         if s.refs.contains_key(&asset) || s.deletion_receipts.contains_key(&asset) {
             return Err(Error::Storage);
         }
+        // An unfinished unlink for another logical ref still pins its
+        // shared bytes, including when that ref's policy was suspended
+        // after logical retirement. Only the last authorized ref unlinks.
         let last = !s
             .refs
             .values()
-            .any(|r| r.asset.checksum == pending.checksum);
+            .any(|r| r.asset.checksum == pending.checksum)
+            && !s
+                .pending_deletions
+                .iter()
+                .any(|(id, d)| *id != asset && d.checksum == pending.checksum);
         if last {
             match fs::remove_file(self.blob(&pending.checksum)?) {
                 Ok(()) => {}
@@ -1366,8 +1473,10 @@ impl Store {
         };
         let mut completed = 0;
         for id in ids {
-            if self.collect(p, id, now(), gate)? {
-                completed += 1;
+            match self.collect(p, id, now(), gate) {
+                Ok(true) => completed += 1,
+                Ok(false) | Err(Error::Forbidden) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(completed)
@@ -1768,5 +1877,183 @@ mod delta_media_reservation_tests {
             store.storage_health("123").unwrap()["import_spool_count"],
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod delta_media_deletion_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Fenced {
+        permit: AtomicBool,
+        effects: AtomicUsize,
+    }
+    impl Gate for Fenced {
+        fn allowed(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn retention_effect(
+            &self,
+            c: &Check<'_>,
+            effect: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            assert_eq!(c.action, Action::Retention);
+            if !self.permit.load(Ordering::SeqCst) {
+                return Err(Error::Forbidden);
+            }
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            effect()
+        }
+    }
+    fn ref_fixture(store: &Store, guild: &str, id: Uuid, sha: &str) {
+        let _lock = store.lock().unwrap();
+        let mut state = store.state().unwrap();
+        state.refs.insert(
+            id,
+            Ref {
+                guild: guild.into(),
+                resource: Uuid::new_v4(),
+                kind: Kind::Original,
+                asset: Asset {
+                    asset_ref: id,
+                    checksum: sha.into(),
+                    size_bytes: 7,
+                    native: Native {
+                        width: 1280,
+                        height: 720,
+                        duration_ms: Some(1000),
+                        mime: "video/mp4".into(),
+                    },
+                },
+                due: Some(now()),
+                created: now(),
+            },
+        );
+        store.save(&state).unwrap();
+    }
+    #[test]
+    fn deletion_effect_fence_and_shared_bytes_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let other = Principal {
+            guild_id: "456".into(),
+            actor_id: "service:retention".into(),
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        ref_fixture(&store, &p.guild_id, first, &sha);
+        ref_fixture(&store, &other.guild_id, second, &sha);
+        let gate = Fenced {
+            permit: AtomicBool::new(false),
+            effects: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            store.collect(&p, first, now(), &gate),
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(store.refcount(&sha).unwrap(), 2);
+        assert!(store.deletion_receipts(&p.guild_id).unwrap().is_empty());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert!(store.collect(&p, first, now(), &gate).unwrap());
+        let r = store.deletion_receipts(&p.guild_id).unwrap().pop().unwrap();
+        assert!(!r.physical_removed);
+        assert!(store.blob(&sha).unwrap().exists());
+        assert!(!store.collect(&p, first, now(), &gate).unwrap());
+        store.acknowledge_deletion(&r).unwrap();
+        assert!(store.collect(&other, second, now(), &gate).unwrap());
+        let r = store
+            .deletion_receipts(&other.guild_id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(r.physical_removed);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert_eq!(gate.effects.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn other_pending_ref_pins_shared_blob_until_its_own_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let other = Principal {
+            guild_id: "456".into(),
+            actor_id: "service:retention".into(),
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        {
+            let _lock = store.lock().unwrap();
+            let mut state = store.state().unwrap();
+            state.pending_deletions.insert(
+                second,
+                PendingDeletion {
+                    guild: other.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            store.save(&state).unwrap();
+        }
+        ref_fixture(&store, &p.guild_id, first, &sha);
+        let gate = Fenced {
+            permit: AtomicBool::new(true),
+            effects: AtomicUsize::new(0),
+        };
+        assert!(store.collect(&p, first, now(), &gate).unwrap());
+        assert!(store.blob(&sha).unwrap().exists());
+        assert!(!store.deletion_receipts(&p.guild_id).unwrap()[0].physical_removed);
+        gate.permit.store(false, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&other, &gate).unwrap(), 0);
+        assert!(store.blob(&sha).unwrap().exists());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&other, &gate).unwrap(), 1);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert!(store.deletion_receipts(&other.guild_id).unwrap()[0].physical_removed);
+    }
+    #[test]
+    fn pending_unlink_survives_reconcile_and_denied_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let id = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        {
+            let _lock = store.lock().unwrap();
+            let mut state = store.state().unwrap();
+            state.pending_deletions.insert(
+                id,
+                PendingDeletion {
+                    guild: p.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            store.save(&state).unwrap();
+        }
+        assert_eq!(store.reconcile(now(), 60).unwrap().orphan_blobs, 0);
+        let gate = Fenced {
+            permit: AtomicBool::new(false),
+            effects: AtomicUsize::new(0),
+        };
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 0);
+        assert!(store.blob(&sha).unwrap().exists());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 1);
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 0);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert!(store.deletion_receipts(&p.guild_id).unwrap()[0].physical_removed);
     }
 }

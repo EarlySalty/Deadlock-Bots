@@ -67,6 +67,84 @@ impl OriginalSize for PinnedOriginalSize {
     }
 }
 
+/// Protected host configuration only; never deserialize this from HTTP.
+/// The caller must explicitly enable the approved Helix procedure and obtain
+/// scoped editor credentials. Do not derive hosts or credentials from URLs.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TwitchAccount {
+    client_id: String,
+    access_token: String,
+    broadcaster_id: String,
+    editor_id: String,
+    original_hosts: Vec<String>,
+}
+struct TwitchAccounts {
+    by_broadcaster: std::collections::BTreeMap<String, TwitchHelix>,
+}
+impl ProviderOriginalAdapter for TwitchAccounts {
+    fn configured_creators(&self) -> Vec<String> {
+        self.by_broadcaster.keys().cloned().collect()
+    }
+    fn supports_creator(&self, creator: &str) -> bool {
+        self.by_broadcaster.contains_key(creator)
+    }
+    fn verified_direct_bytes(&self) -> bool {
+        true
+    }
+    fn resolve_original(
+        &self,
+        reference: &ProviderReference,
+        expected_creator: &str,
+    ) -> Result<ProviderEvidence> {
+        self.by_broadcaster
+            .get(expected_creator)
+            .ok_or(Error::Forbidden)?
+            .resolve_original(reference, expected_creator)
+    }
+}
+/// Build the runtime registry without any network call. None is a deliberately
+/// disabled registry; malformed protected configuration fails closed. An
+/// explicitly approved set of accounts is routed by the verified broadcaster,
+/// never by a caller-selected token, editor ID or CDN hostname.
+pub fn twitch_registry(
+    config: Option<&str>,
+    max_bytes: u64,
+) -> Result<crate::worker::AuthorizedOriginals> {
+    let Some(config) = config else {
+        return Ok(crate::worker::AuthorizedOriginals::default());
+    };
+    if config.len() > 128 * 1024 || max_bytes == 0 {
+        return Err(Error::Invalid);
+    }
+    let accounts: Vec<TwitchAccount> = serde_json::from_str(config).map_err(|_| Error::Invalid)?;
+    if accounts.is_empty() || accounts.len() > 128 {
+        return Err(Error::Invalid);
+    }
+    let mut by_broadcaster = std::collections::BTreeMap::new();
+    let mut hosts = std::collections::BTreeSet::new();
+    for account in accounts {
+        hosts.extend(account.original_hosts.iter().cloned());
+        let broadcaster = account.broadcaster_id;
+        let adapter = TwitchHelix::new(
+            account.client_id,
+            account.access_token,
+            broadcaster.clone(),
+            account.editor_id,
+            account.original_hosts,
+            std::sync::Arc::new(PinnedOriginalSize { max_bytes }),
+        )?;
+        if by_broadcaster.insert(broadcaster, adapter).is_some() {
+            return Err(Error::Invalid);
+        }
+    }
+    crate::worker::AuthorizedOriginals::new(vec![crate::worker::AuthorizedProvider {
+        provider: Provider::Twitch,
+        original_hosts: hosts.into_iter().collect(),
+        adapter: std::sync::Arc::new(TwitchAccounts { by_broadcaster }),
+    }])
+}
+
 /// Each instance is bound to one verified broadcaster and authorized editor
 /// credential. The host must obtain it from a scoped credential authority,
 /// never from submission JSON. API authorization is additionally enforced by
@@ -177,6 +255,12 @@ fn exactly_one(value: &Value) -> Result<&Value> {
     Ok(&data[0])
 }
 impl ProviderOriginalAdapter for TwitchHelix {
+    fn configured_creators(&self) -> Vec<String> {
+        vec![self.broadcaster.clone()]
+    }
+    fn supports_creator(&self, creator: &str) -> bool {
+        creator == self.broadcaster
+    }
     fn verified_direct_bytes(&self) -> bool {
         true
     }
@@ -203,6 +287,10 @@ impl ProviderOriginalAdapter for TwitchHelix {
         {
             return Err(Error::Forbidden);
         }
+        let created_at = clip["created_at"]
+            .as_str()
+            .filter(|v| v.len() >= 20 && v.len() <= 40 && v.is_ascii())
+            .ok_or(Error::Provider)?;
         let download = self.get(
             "clips/downloads",
             &[
@@ -233,6 +321,7 @@ impl ProviderOriginalAdapter for TwitchHelix {
             game_id: "2132205352".into(),
             authorized_original_url: url.to_string(),
             expected_bytes: bytes,
+            source_created_at: Some(created_at.to_owned()),
         })
     }
 }
@@ -247,6 +336,24 @@ mod delta_media_helix_tests {
         }
     }
     #[test]
+    fn configured_accounts_are_scoped_without_network() {
+        let off = twitch_registry(None, 1024).unwrap();
+        assert!(!off.enabled(Provider::Twitch));
+        let one = serde_json::json!({"client_id":"fixture","access_token":"fixture-token",
+            "broadcaster_id":"456","editor_id":"789","original_hosts":["cdn.example.invalid"]});
+        let config = serde_json::json!([one.clone()]).to_string();
+        let registry = twitch_registry(Some(&config), 1024).unwrap();
+        assert!(registry.supports_creator(Provider::Twitch, "456"));
+        assert!(!registry.supports_creator(Provider::Twitch, "789"));
+        let dup = serde_json::json!([one.clone(), one]).to_string();
+        assert!(twitch_registry(Some(&dup), 1024).is_err());
+        let r = crate::ingress::provider_reference("https://clips.twitch.tv/Fixture").unwrap();
+        assert!(matches!(
+            registry.resolve_reference(&r, "999", "2132205352"),
+            Err(Error::Forbidden)
+        ));
+    }
+    #[test]
     fn official_metadata_and_download_shape_simulated() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -255,7 +362,7 @@ mod delta_media_helix_tests {
             for (prefix, body) in [
                 (
                     "/helix/clips?id=Clip-id",
-                    r#"{"data":[{"id":"Clip-id","broadcaster_id":"456","creator_id":"789","game_id":"2132205352"}]}"#,
+                    r#"{"data":[{"id":"Clip-id","broadcaster_id":"456","creator_id":"789","game_id":"2132205352","created_at":"2026-01-01T00:00:00Z"}]}"#,
                 ),
                 (
                     "/helix/clips/downloads?broadcaster_id=456&editor_id=456&clip_id=Clip-id",
