@@ -189,6 +189,10 @@ pub struct ProviderEvidence {
     pub source_created_at: Option<String>,
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
+    /// Availability hint only; resolve_original must independently authorize.
+    fn supports_creator(&self, _creator: &str) -> bool {
+        false
+    }
     /// Only an explicitly installed authorized direct-byte adapter may opt in.
     /// Merely matching a provider URL or metadata API is insufficient.
     fn verified_direct_bytes(&self) -> bool {
@@ -277,6 +281,11 @@ impl OriginalResolver for AuthorizedOriginals {
 impl AuthorizedOriginals {
     pub fn enabled(&self, provider: crate::ingress::Provider) -> bool {
         self.providers.iter().any(|p| p.provider == provider)
+    }
+    pub fn supports_creator(&self, provider: crate::ingress::Provider, creator: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.provider == provider && p.adapter.supports_creator(creator))
     }
     pub fn allowed_hosts(&self) -> Vec<String> {
         self.providers

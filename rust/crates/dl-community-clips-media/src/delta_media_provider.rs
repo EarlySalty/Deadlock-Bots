@@ -83,6 +83,9 @@ struct TwitchAccounts {
     by_broadcaster: std::collections::BTreeMap<String, TwitchHelix>,
 }
 impl ProviderOriginalAdapter for TwitchAccounts {
+    fn supports_creator(&self, creator: &str) -> bool {
+        self.by_broadcaster.contains_key(creator)
+    }
     fn verified_direct_bytes(&self) -> bool {
         true
     }
@@ -249,6 +252,9 @@ fn exactly_one(value: &Value) -> Result<&Value> {
     Ok(&data[0])
 }
 impl ProviderOriginalAdapter for TwitchHelix {
+    fn supports_creator(&self, creator: &str) -> bool {
+        creator == self.broadcaster
+    }
     fn verified_direct_bytes(&self) -> bool {
         true
     }
@@ -322,6 +328,24 @@ mod delta_media_helix_tests {
         fn bytes(&self, _: &Url) -> Result<u64> {
             Ok(123)
         }
+    }
+    #[test]
+    fn configured_accounts_are_scoped_without_network() {
+        let off = twitch_registry(None, 1024).unwrap();
+        assert!(!off.enabled(Provider::Twitch));
+        let one = serde_json::json!({"client_id":"fixture","access_token":"fixture-token",
+            "broadcaster_id":"456","editor_id":"789","original_hosts":["cdn.example.invalid"]});
+        let config = serde_json::json!([one.clone()]).to_string();
+        let registry = twitch_registry(Some(&config), 1024).unwrap();
+        assert!(registry.supports_creator(Provider::Twitch, "456"));
+        assert!(!registry.supports_creator(Provider::Twitch, "789"));
+        let dup = serde_json::json!([one.clone(), one]).to_string();
+        assert!(twitch_registry(Some(&dup), 1024).is_err());
+        let r = crate::ingress::provider_reference("https://clips.twitch.tv/Fixture").unwrap();
+        assert!(matches!(
+            registry.resolve_reference(&r, "999", "2132205352"),
+            Err(Error::Forbidden)
+        ));
     }
     #[test]
     fn official_metadata_and_download_shape_simulated() {
