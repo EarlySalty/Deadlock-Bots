@@ -532,17 +532,24 @@ async fn vote(
         .await,
     )
 }
+#[derive(Deserialize)]
+struct AttestedGrantRequest {
+    #[serde(flatten)]
+    command: GrantCommand,
+    attestation: crate::rights::attestation::RightsAttestation,
+}
 async fn grant(
     State(e): State<Editor>,
     Path(g): Path<String>,
     a: Option<Extension<Actor>>,
     h: HeaderMap,
-    b: Result<Json<GrantCommand>, JsonRejection>,
+    b: Result<Json<AttestedGrantRequest>, JsonRejection>,
 ) -> HttpResponse {
     response(
         async {
+            let request = body(b)?;
             crate::central::Central::new(e.pool)
-                .grant(&actor(&g, a)?, body(b)?, key(&h)?)
+                .grant_attested(&actor(&g, a)?, request.command, key(&h)?, &request.attestation)
                 .await
         }
         .await,
