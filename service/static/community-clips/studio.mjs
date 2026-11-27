@@ -1,3 +1,4 @@
+import {mountPublicationControl} from './delta_web_control.mjs';
 import {Client,ApiError,guildFromPath,uuid,revision,mayEdit,usable,ordered,reorder,publishBody,description,transfer} from './api.mjs';
 
 const $=id=>document.getElementById(id);
@@ -273,6 +274,8 @@ function renderPublication(panel,pub){
     f.addEventListener('submit',e=>{e.preventDefault();const places=ranks.map((s,i)=>({position:i+1,clip_id:s.value})).filter(p=>p.clip_id);if(!places.length||new Set(places.map(p=>p.clip_id)).size!==places.length){status('Unterschiedliche enthaltene Clips auswählen.');return;}command('/publications/'+pub.publication_id+'/vote-results','POST',{revision:pub.vote?.revision??0,places,note:note.value});});section.append(f);
   }else if(pub.state==='uncertain')section.append(node('p','Ungewisser externer Effekt: keine erneute Veröffentlichung. Owner-Reconciliation erforderlich.',{class:'warning'}));
   panel.append(section);
+  const epoch=st.epoch;
+  mountPublicationControl(section,pub.publication_id,api.csrf,st.boot.capabilities,()=>st.epoch===epoch&&st.boot?.capabilities?.read===true&&!st.stale&&!st.busy&&!st.pending&&!st.recoveredKey,()=>refresh(true));
 }
 $('filters').addEventListener('submit',e=>{e.preventDefault();if(st.pending||st.busy)return;if((st.dirty||st.itemDrafts.size)&&!window.confirm('Lokalen Entwurf verwerfen?'))return;st.itemDrafts.clear();const f=new FormData(e.target);st.filters={};for(const k of ['creator','editorial','rights','provider','tag'])if(f.get(k))st.filters[k]=f.get(k);if(f.get('date'))st.filters.date=f.get('date')+'T00:00:00Z';st.filters.search=String(f.get('search')||'');st.clipPages=1;st.selected.clear();st.dirty=false;refresh(true);});
 async function more(which){if(st.busy||st.pending||st.stale)return;const epoch=st.epoch,req=++st.readEpoch;try{const clips=which==='clips',cursor=clips?st.clipCursor:st.projectCursor;if(!cursor)return;const p=listPage(await api.list('/'+which,clips?st.filters:{},cursor));if(p.items.some(r=>r.guild_id!==api.guild))throw new ApiError(403);if(epoch!==st.epoch||req!==st.readEpoch)return;if(clips){st.clips=mergePage(st.clips,p.items,'clip_id');st.clipCursor=p.next_cursor;st.clipPages++;renderClips();}else{st.projects=mergePage(st.projects,p.items,'project_id');st.projectCursor=p.next_cursor;st.projectPages++;renderProjects();}}catch(e){report(e);}}
