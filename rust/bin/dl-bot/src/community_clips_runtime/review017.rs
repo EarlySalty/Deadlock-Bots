@@ -1687,6 +1687,7 @@ async fn drain_snapshot(pool: &sqlx::PgPool, publication: Uuid) -> Vec<Value> {
         'generation',o.lease_generation,'lease_until',o.lease_until,
         'dead_letter',o.dead_letter,'delivered_at',o.delivered_at,
         'reason',o.payload->>'reason','asset_ref',o.payload->>'asset_ref',
+        'payload_not_before',o.payload->>'not_before',
         'receipts',(SELECT coalesce(jsonb_agg(d.consumer ORDER BY d.consumer),'[]')
           FROM community_clips.delivery_log d WHERE (d.guild_id,d.event_id)=(o.guild_id,o.event_id)),
         'scheduled',CASE WHEN o.event_type='retention.due' AND o.payload->>'reason'='published_ttl'
@@ -1699,7 +1700,7 @@ async fn drain_snapshot(pool: &sqlx::PgPool, publication: Uuid) -> Vec<Value> {
             JOIN community_clips.guild_clips c USING(guild_id,clip_id)
             JOIN community_clips.sources s USING(guild_id,provider,source_id)
             WHERE i.guild_id=o.guild_id AND i.publication_id=$1 AND s.blob_ref=o.payload->>'asset_ref')
-          THEN coalesce((o.payload->>'not_before')::timestamptz=o.not_before,false)
+          THEN coalesce(abs(extract(epoch FROM ((o.payload->>'not_before')::timestamptz-o.not_before)))<=0.000001,false)
           ELSE false END)
         FROM community_clips.outbox o WHERE o.guild_id='123'
         AND (o.delivered_at IS NULL OR o.dead_letter) ORDER BY o.event_id"#)
@@ -1736,6 +1737,7 @@ async fn drain_regression(pool: &sqlx::PgPool, publication: Uuid) {
         ("event_type", json!("creator.notify")),
         ("event_id", json!("other")),
         ("not_before", json!("changed")),
+        ("payload_not_before", json!("changed")),
         ("receipts", json!(["unexpected"])),
         ("asset_ref", json!("wrong-asset")),
         ("request_id", json!("different-operation")),
