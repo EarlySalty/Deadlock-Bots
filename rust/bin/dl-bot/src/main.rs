@@ -604,6 +604,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         Some(value) if dl_central_db::dm_optout::initialize_suppression_keys(value).is_ok() => {}
         _ => tracing::warn!("DM suppression authority unavailable; proactive DMs denied"),
     }
+    if let (Some(actor), Some(creator)) = (
+        dl_core::token_snapshot::value("CCS_GRANT_ACTOR_KEYS"),
+        dl_core::token_snapshot::value("CCS_GRANT_CREATOR_KEYS"),
+    ) {
+        if dl_community_clips::rights::evidence::initialize(actor, creator).is_err() {
+            tracing::warn!("CCS grant evidence authority unavailable");
+        }
+    } else {
+        tracing::warn!("CCS grant evidence authority unavailable");
+    }
     adapter.link_dm_gate(central_pool.clone());
     // Application-ID auf dem REST-Http-Client setzen — sonst scheitern
     // Interaction-Followups nach einem Defer (POST /webhooks/{app_id}/{token})

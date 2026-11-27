@@ -1584,6 +1584,7 @@ dependencies = [
  "dl-brain",
  "dl-bridges",
  "dl-central-db",
+ "dl-community-clips",
  "dl-discord",
  "dl-squads",
  "dl-stats",
