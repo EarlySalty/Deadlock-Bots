@@ -121,7 +121,9 @@ async fn review017_connected_workflow(){
                 }
                 ("GET",p) if p.ends_with("/channels/789")=>Json(json!({"id":"789","guild_id":"123","type":0,"name":"fixture-announcements","position":0,"permission_overwrites":[],"nsfw":false})).into_response(),
                 ("POST",p) if p.ends_with("/users/@me/channels")=>{
-                    assert!(e.remote_public);assert_eq!(value["recipient_id"],"321");e.dm_open+=1;
+                    assert!(e.remote_public);
+                    let expected:Value=serde_json::from_str(include_str!("review017_dm_open.json")).unwrap();
+                    assert_eq!(value,expected);e.dm_open+=1;
                     Json(json!({"id":"888","type":1,"recipients":[{"id":"321","username":"Fixture","discriminator":"0","avatar":null}]})).into_response()
                 }
                 ("POST",p) if p.ends_with("/channels/789/messages")||p.ends_with("/channels/888/messages")=>{
