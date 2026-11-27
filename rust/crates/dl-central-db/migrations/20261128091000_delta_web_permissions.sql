@@ -33,6 +33,9 @@ RETURNS bigint LANGUAGE sql STABLE SECURITY INVOKER AS $$
  WHERE s.guild_id=g
  AND act IN ('read','edit','review','export','upload','approve','schedule','publish','vote.manage','incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack','configure','roles.manage','targets.manage')
  AND (s.enabled OR act IN ('incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack','roles.manage'))
+ -- Positive data access/effects must not bypass the restore barrier. Safety
+ -- resolution and inbox ACK remain reachable; their own effect gates apply.
+ AND (community_clips.privacy_restore_ready() OR act IN ('incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack','roles.manage'))
  AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash('discord:'||subject))
  AND (s.owner_id=subject OR (act NOT IN ('configure','roles.manage','targets.manage')
   AND EXISTS(SELECT 1 FROM community_clips.web_role_permissions r
