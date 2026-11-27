@@ -341,7 +341,7 @@ pub async fn process_event_with_vote_mode<L: VerifiedLinks>(
             )
         }
         "discord.announce" => {
-            let typed = Envelope {
+            let typed: Envelope<Announce> = Envelope {
                 version: e.version,
                 event_id: e.event_id,
                 request_id: e.request_id,
@@ -603,6 +603,17 @@ pub async fn handle_leased_event<L: VerifiedLinks>(
     event_id: &str,
     generation: i64,
 ) -> Result<(), Error> {
+    handle_leased_event_mode(pool, discord, links, guild, event_id, generation, false).await
+}
+pub async fn handle_leased_event_mode<L: VerifiedLinks>(
+    pool: PgPool,
+    discord: Arc<dl_discord::DiscordAdapter>,
+    links: Arc<L>,
+    guild: &str,
+    event_id: &str,
+    generation: i64,
+    website_ready: bool,
+) -> Result<(), Error> {
     let (authority, settings, envelope) =
         PgAuthority::for_event(pool.clone(), links, guild, event_id, generation).await?;
     let authority = Arc::new(authority);
@@ -611,7 +622,7 @@ pub async fn handle_leased_event<L: VerifiedLinks>(
         discord,
         pool,
     };
-    process_event(&authority, &settings, envelope, &port).await
+    process_event_with_vote_mode(&authority, &settings, envelope, &port, website_ready).await
 }
 /// Explicit owner operation, never a public route accepting arbitrary owner ID.
 pub async fn handle_owner_panel<L: VerifiedLinks>(
@@ -622,6 +633,17 @@ pub async fn handle_owner_panel<L: VerifiedLinks>(
     owner: &str,
     revision: u64,
 ) -> Result<Delivery, Error> {
+    handle_owner_panel_mode(pool, discord, links, guild, owner, revision, false).await
+}
+pub async fn handle_owner_panel_mode<L: VerifiedLinks>(
+    pool: PgPool,
+    discord: Arc<dl_discord::DiscordAdapter>,
+    links: Arc<L>,
+    guild: &str,
+    owner: &str,
+    revision: u64,
+    web_ready: bool,
+) -> Result<Delivery, Error> {
     let (authority, settings) =
         PgAuthority::for_panel(pool.clone(), links, guild, owner, revision).await?;
     let port = super::repo_bridge::RepoDelivery {
@@ -629,5 +651,5 @@ pub async fn handle_owner_panel<L: VerifiedLinks>(
         discord,
         pool,
     };
-    publish_panel(&settings, &port, revision).await
+    publish_panel_mode(&settings, &port, revision, web_ready).await
 }

@@ -284,7 +284,7 @@ pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
         let c = current(&mut tx, g, id).await?;
         let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
         if candidates.len() >= 2 {
-            contests.push(json!({"contest_id":id,"opens_at":c.opens_at,"closes_at":c.closes_at,"state":c.state}));
+            contests.push(json!({"contest_id":id,"publication_id":c.publication_id,"opens_at":c.opens_at,"closes_at":c.closes_at,"state":c.state}));
         }
     }
     tx.commit().await.map_err(db)?;
