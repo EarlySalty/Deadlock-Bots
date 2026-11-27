@@ -341,8 +341,7 @@ async fn prospective_reimport_generation_consent_and_revocation() {
     let mut tx = pool.begin().await.unwrap();
     assert!(reimport::state_locked(&mut tx, &actor("123", false))
         .await
-        .unwrap()
-        .is_none());
+        .is_err());
     tx.rollback().await.unwrap();
 
     let restore:Uuid=sqlx::query_scalar("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton RETURNING restore_id").fetch_one(pool).await.unwrap();
@@ -353,6 +352,18 @@ async fn prospective_reimport_generation_consent_and_revocation() {
     let mut tx = pool.begin().await.unwrap();
     assert!(reimport::state_locked(&mut tx, &a).await.unwrap().is_none());
     tx.rollback().await.unwrap();
+    let mut creator = a.clone();
+    creator.creator_id = Some(CreatorId::try_from("twitch:43".to_owned()).unwrap());
+    assert!(matches!(
+        dl_community_clips::central::Central::new(pool.clone())
+            .self_community(&creator)
+            .await,
+        Err(dl_community_clips::contract::Error::Forbidden)
+    ));
+    assert!(matches!(
+        evidence::export_subject(pool, "discord:43").await,
+        Err(dl_community_clips::contract::Error::Forbidden)
+    ));
     // Historical consumer can preserve the original evidence in this
     // blocked epoch; it cannot grant a fresh upload permission.
     use dl_community_clips::rights::restore::{
