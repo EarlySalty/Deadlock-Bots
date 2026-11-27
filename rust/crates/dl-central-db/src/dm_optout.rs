@@ -3,7 +3,7 @@
 use crate::CentralDbError;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 type TagMac = Hmac<Sha256>;
@@ -144,15 +144,24 @@ pub async fn set_dm_opted_out(
     if let Some(keys) = KEYS.get() {
         let (versions, tags) = keys.tags(user_id);
         // A stale key policy must not discard the durable legacy deny.
-        let protected: bool = sqlx::query_scalar("SELECT core.dm_suppression_put($1,$2,$3,$4)")
-            .bind(user_id)
-            .bind(versions)
-            .bind(tags)
-            .bind(keys.active)
-            .fetch_one(&mut *tx)
-            .await?;
-        if !protected {
-            tracing::warn!("DM suppression protected write pending");
+        // A protected-write SQL error must not roll back the raw denying row.
+        // Isolate the attempted projection in a savepoint; the durable
+        // backfill marker remains pending if it cannot commit.
+        let mut projection = tx.begin().await?;
+        let protected =
+            sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_put($1,$2,$3,$4)")
+                .bind(user_id)
+                .bind(versions)
+                .bind(tags)
+                .bind(keys.active)
+                .fetch_one(&mut *projection)
+                .await;
+        match protected {
+            Ok(true) => projection.commit().await?,
+            _ => {
+                projection.rollback().await?;
+                tracing::warn!("DM suppression protected write pending");
+            }
         }
     }
     tx.commit().await?;
