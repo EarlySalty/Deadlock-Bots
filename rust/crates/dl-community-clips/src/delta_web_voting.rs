@@ -220,6 +220,13 @@ pub async fn open_from_confirmation(
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    // The management API cannot manufacture a second voting mode for a
+    // previously native announcement or bypass evidence-bound cutover.
+    let pinned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_vote_dispatch_modes WHERE guild_id=$1 AND publication_id=$2 AND mode='web' AND confirmation_event=$3 AND policy_version=$4)")
+        .bind(g).bind(publication).bind(event).bind(policy).fetch_one(&mut *tx).await.map_err(db)?;
+    if !pinned {
+        return Err(Error::Rights);
+    }
     let id = open_locked(
         &mut tx,
         g,
@@ -257,8 +264,9 @@ async fn open_locked(
     }
     let duration: i32=sqlx::query_scalar("SELECT duration_seconds FROM community_clips.web_vote_policies WHERE guild_id=$1 AND version=$2 AND approved_at<=clock_timestamp()")
         .bind(g).bind(policy).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
-    let candidates: Vec<(Uuid,i32)>=sqlx::query_as("SELECT i.clip_id,min(i.position) FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id ORDER BY min(i.position)")
+    let candidates: Vec<(Uuid,i32,Uuid)>=sqlx::query_as("SELECT i.clip_id,min(i.position),c.grant_id FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id,c.grant_id ORDER BY min(i.position)")
         .bind(g).bind(publication).fetch_all(&mut **tx).await.map_err(db)?;
+    let candidates = verified_candidates(tx, g, candidates).await?;
     if candidates.len() < 2 {
         return Ok(None);
     }
@@ -314,7 +322,7 @@ pub async fn announcement_mode(
         }
         (mode, policy, confirmation)
     } else {
-        let approved:Option<i64>=sqlx::query_scalar("SELECT policy_version FROM community_clips.web_vote_cutovers WHERE guild_id=$1 AND approved_at<=clock_timestamp() FOR SHARE")
+        let approved:Option<i64>=sqlx::query_scalar("SELECT policy_version FROM community_clips.web_vote_cutovers WHERE guild_id=$1 AND approved_at<=clock_timestamp()")
             .bind(g).fetch_optional(&mut *tx).await.map_err(db)?;
         // A legacy native effect must drain under its original body. No
         // second announcement or replacement poll is created at cutover.
@@ -382,8 +390,24 @@ async fn eligible(
     id: Uuid,
     pub_id: Uuid,
 ) -> Result<Vec<(Uuid, i32)>, Error> {
-    sqlx::query_as("SELECT DISTINCT v.clip_id,v.position FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
-        .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)
+    let rows: Vec<(Uuid, i32, Uuid)> = sqlx::query_as("SELECT DISTINCT v.clip_id,v.position,c.grant_id FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
+        .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)?;
+    verified_candidates(tx, g, rows).await
+}
+// The SQL predicate is necessary but not sufficient: the canonical PRIVACY
+// verifier authenticates the grant evidence with its versioned keys. Verify
+// each distinct grant inside the existing fenced transaction before using
+// candidate IDs or exposing an aggregate. Missing keys fail closed.
+async fn verified_candidates(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    rows: Vec<(Uuid, i32, Uuid)>,
+) -> Result<Vec<(Uuid, i32)>, Error> {
+    let grants: std::collections::BTreeSet<_> = rows.iter().map(|(_, _, grant)| *grant).collect();
+    for grant in grants {
+        crate::rights::attestation::require_grant(tx, guild, grant).await?;
+    }
+    Ok(rows.into_iter().map(|(id, pos, _)| (id, pos)).collect())
 }
 fn selections(mut ids: Vec<Uuid>, max: i16) -> Result<Vec<Uuid>, Error> {
     if ids.is_empty() || ids.len() > usize::try_from(max).map_err(|_| Error::Storage)? {
@@ -419,7 +443,7 @@ pub async fn manage_view(store: &Store, actor: &Actor) -> Result<Value, Error> {
     let mut tx = store.read_lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
     let policies: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('version',version,'max_choices',max_choices,'duration_seconds',duration_seconds,'eligibility',eligibility,'tie_rule',tie_rule) FROM community_clips.web_vote_policies WHERE guild_id=$1 AND approved_at<=clock_timestamp() ORDER BY version DESC").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
-    let mut publications: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('publication_id',p.publication_id,'event_id',k.event_id,'generation',k.generation,'public_at',k.public_at,'contest_id',c.contest_id,'state',c.state,'revision',c.revision,'opens_at',c.opens_at,'closes_at',c.closes_at,'can_finalize',coalesce(c.state='open' AND c.closes_at<=clock_timestamp(),false)) FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.publication_public_confirmations k USING(guild_id,publication_id) LEFT JOIN community_clips.web_vote_contests c ON (c.guild_id,c.publication_id,c.generation)=(p.guild_id,p.publication_id,p.lease_generation) WHERE p.guild_id=$1 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND k.public_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) ORDER BY k.public_at DESC LIMIT 100")
+    let mut publications: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('publication_id',p.publication_id,'event_id',k.event_id,'generation',k.generation,'public_at',k.public_at,'policy_version',d.policy_version,'mode',d.mode,'contest_id',c.contest_id,'state',c.state,'revision',c.revision,'opens_at',c.opens_at,'closes_at',c.closes_at,'can_finalize',coalesce(c.state='open' AND c.closes_at<=clock_timestamp(),false)) FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.publication_public_confirmations k USING(guild_id,publication_id) JOIN community_clips.web_vote_dispatch_modes d ON (d.guild_id,d.publication_id,d.confirmation_event)=(k.guild_id,k.publication_id,k.event_id) AND d.mode='web' LEFT JOIN community_clips.web_vote_contests c ON (c.guild_id,c.publication_id,c.generation)=(p.guild_id,p.publication_id,p.lease_generation) WHERE p.guild_id=$1 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND k.public_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) ORDER BY k.public_at DESC LIMIT 100")
         .bind(g).fetch_all(&mut *tx).await.map_err(db)?;
     for row in &mut publications {
         if row["state"] == "finalized" {

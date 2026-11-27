@@ -87,6 +87,24 @@ CREATE TABLE community_clips.web_vote_cutovers (
  evidence_sha256 text NOT NULL CHECK(evidence_sha256~'^[0-9a-f]{64}$'),
  FOREIGN KEY(guild_id,policy_version) REFERENCES community_clips.web_vote_policies
 );
+-- Approved evidence is immutable. The insertion takes the same fence as
+-- fanout, allowing the service's read-only role to read without FOR SHARE.
+CREATE FUNCTION community_clips.guard_web_vote_cutover() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $cutover$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=NEW.guild_id FOR UPDATE;
+ IF NOT FOUND OR NEW.approved_at>clock_timestamp() THEN
+  RAISE EXCEPTION 'invalid voting cutover evidence' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END
+$cutover$;
+CREATE TRIGGER guard_web_vote_cutover BEFORE INSERT ON community_clips.web_vote_cutovers
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_web_vote_cutover();
+CREATE TRIGGER immutable_web_vote_cutover BEFORE UPDATE OR DELETE ON community_clips.web_vote_cutovers
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON FUNCTION community_clips.guard_web_vote_cutover() FROM PUBLIC;
 CREATE TABLE community_clips.web_vote_dispatch_modes (
  guild_id text NOT NULL,
  publication_id uuid NOT NULL,
