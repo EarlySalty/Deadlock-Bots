@@ -2927,6 +2927,15 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
         attach_optout_button(&mut body);
+        let _claim = match self
+            .adapter
+            .claim_dm_dispatch(user_id, DmIntent::Proactive("leave_survey"))
+            .await
+        {
+            Ok(claim) => claim,
+            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
+            Err(_) => return SurveyDmDelivery::Failed("DM suppression unavailable".into()),
+        };
         match self
             .adapter
             .send_raw_public_typed(channel.get(), &body)
@@ -2934,7 +2943,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         {
             Ok(_) => SurveyDmDelivery::Sent,
             Err(err) if is_discord_cannot_send_messages(&err) => SurveyDmDelivery::Blocked,
-            Err(err) => failed_survey_dm(user_id, err),
+            Err(err) => failed_survey_dm(user_id, *err),
         }
     }
 
@@ -3013,6 +3022,11 @@ impl dl_community::clips::ClipPort for ClipGlue {
                 .open_dm_channel(user_id, DmIntent::Proactive("clip_dump"))
                 .await
                 .map_err(|e| e.to_string())?;
+            let _claim = self
+                .adapter
+                .claim_dm_dispatch(user_id, DmIntent::Proactive("clip_dump"))
+                .await
+                .map_err(|_| "DM suppression denied".to_string())?;
             channel
                 .send_files(
                     &self.adapter.http,
@@ -3525,6 +3539,15 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         };
         let mut body = body;
         attach_optout_button(&mut body);
+        let _claim = match self
+            .adapter
+            .claim_dm_dispatch(user_id, DmIntent::Proactive("concierge"))
+            .await
+        {
+            Ok(claim) => claim,
+            Err(DmError::OptedOut) => return ConciergeDmDelivery::OptedOut,
+            Err(_) => return ConciergeDmDelivery::Failed("DM suppression unavailable".into()),
+        };
         match self
             .adapter
             .send_raw_public_typed(channel.get(), &body)
@@ -4063,7 +4086,7 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
             .adapter
             .reaction_users(channel_id, message_id, emoji, after)
             .await
-            .map_err(reaction_role_port_err)?;
+            .map_err(|err| reaction_role_port_err(*err))?;
         Ok(users
             .into_iter()
             .map(|user| dl_community::reaction_roles::ReactedUser {

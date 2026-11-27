@@ -261,7 +261,7 @@ impl Runtime {
                 }
                 // Privacy and local retirement stay reachable when activation is off.
                 if tokio::time::Instant::now() >= next_retention {
-                    if a::submission::intent::expire_pending(&me.pool, 100)
+                    if a::submission::intent::expire_pending(&me.pool, &guild, 100)
                         .await
                         .is_err()
                     {
