@@ -10,9 +10,23 @@ pub enum Verdict {
     Quarantined,
     Unavailable,
 }
+/// This value is derived from a verified adapter, never parsed from a request.
+/// Legacy is used only by existing non-Web import and upload callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ScanPolicy {
+    Legacy,
+    ReputationRequired,
+    VerifiedDirect,
+}
 pub trait Scanner: Send + Sync {
     fn scan(&self, path: &Path, bytes: u64) -> Verdict;
     fn available(&self) -> bool;
+    fn scan_policy(&self, path: &Path, bytes: u64, policy: ScanPolicy) -> Verdict {
+        match policy {
+            ScanPolicy::Legacy | ScanPolicy::VerifiedDirect => self.scan(path, bytes),
+            ScanPolicy::ReputationRequired => Verdict::Unavailable,
+        }
+    }
 }
 pub struct ClamScan;
 impl Scanner for ClamScan {
@@ -222,7 +236,7 @@ fn reputation_report(value: &serde_json::Value, sha: &str, now: u64, max_age: u6
 
 /// Conservative composition for unverified provenance. This is injectable into
 /// the existing Store::with_scanner path; it never replaces local antivirus.
-/// Until trusted direct-provider provenance is persisted, no exemption is made.
+/// Only verified direct-provider provenance may bypass the remote hash lookup.
 pub struct HashCheckedScanner {
     local: std::sync::Arc<dyn Scanner>,
     reputation: std::sync::Arc<dyn HashReputation>,
@@ -238,6 +252,13 @@ impl HashCheckedScanner {
 impl Scanner for HashCheckedScanner {
     fn available(&self) -> bool {
         self.local.available()
+    }
+    fn scan_policy(&self, path: &Path, bytes: u64, policy: ScanPolicy) -> Verdict {
+        if policy == ScanPolicy::VerifiedDirect {
+            self.local.scan(path, bytes)
+        } else {
+            self.scan(path, bytes)
+        }
     }
     fn scan(&self, path: &Path, bytes: u64) -> Verdict {
         let local = self.local.scan(path, bytes);
@@ -352,6 +373,36 @@ mod delta_media_scan_tests {
     }
 
     #[test]
+    fn only_verified_direct_skips_hash_and_never_local_scan() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"fixture").unwrap();
+        let scanner = HashCheckedScanner::new(
+            Arc::new(Local(Verdict::Clean)),
+            Arc::new(Lookup(Reputation::Unknown)),
+        );
+        assert_eq!(
+            scanner.scan_policy(file.path(), 7, ScanPolicy::VerifiedDirect),
+            Verdict::Clean
+        );
+        assert_eq!(
+            scanner.scan_policy(file.path(), 7, ScanPolicy::ReputationRequired),
+            Verdict::Unavailable
+        );
+        let scanner = HashCheckedScanner::new(
+            Arc::new(Local(Verdict::Quarantined)),
+            Arc::new(Lookup(Reputation::Harmless)),
+        );
+        assert_eq!(
+            scanner.scan_policy(file.path(), 7, ScanPolicy::VerifiedDirect),
+            Verdict::Quarantined
+        );
+        assert_eq!(
+            Local(Verdict::Clean).scan_policy(file.path(), 7, ScanPolicy::ReputationRequired),
+            Verdict::Unavailable
+        );
+    }
+    #[test]
     fn loopback_hash_only_and_status_mapping() {
         use std::io::{Read, Write};
         let sha = crate::sha256(b"fixture");
@@ -372,16 +423,16 @@ mod delta_media_scan_tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
                 let mut request = Vec::new();
-                while !request.ends_with(b"\\r\\n\\r\\n") {
+                while !request.ends_with(b"\r\n\r\n") {
                     let mut byte = [0; 1];
                     assert_eq!(stream.read(&mut byte).unwrap(), 1);
                     request.push(byte[0]);
                     assert!(request.len() < 8192);
                 }
                 let request = String::from_utf8(request).unwrap();
-                assert!(request.starts_with(&format!("GET /files/{requested} HTTP/1.1\\r\\n")));
+                assert!(request.starts_with(&format!("GET /files/{requested} HTTP/1.1\r\n")));
                 assert!(!request.to_ascii_lowercase().contains("content-length:"));
-                write!(stream, "HTTP/1.1 {status}\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\nLocation: http://127.0.0.1:1/forbidden\\r\\nConnection: close\\r\\n\\r\\n{body}", body.len()).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/forbidden\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             });
             let vt = VirusTotalHash::at(
                 url::Url::parse(&format!("http://{addr}/files/")).unwrap(),

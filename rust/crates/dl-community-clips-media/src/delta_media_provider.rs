@@ -177,6 +177,9 @@ fn exactly_one(value: &Value) -> Result<&Value> {
     Ok(&data[0])
 }
 impl ProviderOriginalAdapter for TwitchHelix {
+    fn verified_direct_bytes(&self) -> bool {
+        true
+    }
     fn resolve_original(
         &self,
         reference: &ProviderReference,

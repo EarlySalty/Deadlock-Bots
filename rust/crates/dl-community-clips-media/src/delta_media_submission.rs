@@ -5,6 +5,7 @@
 use crate::{
     api::VerifiedMedia,
     ingress::{authorized_original, provider_reference, Fetch, Provider},
+    scan::ScanPolicy,
     store::{now, Asset, CreateUpload},
     worker::{AuthorizedOriginals, MediaWorker},
     Action, Check, Error, Gate, Kind, Principal, Result,
@@ -106,6 +107,7 @@ pub trait SubmissionAuthority: Send + Sync {
         intent: &Intent,
         asset: &Asset,
         provenance: &str,
+        scan_policy: ScanPolicy,
     ) -> Result<()>;
     /// Must query durable positive review for the same asset/intent binding;
     /// this cannot be satisfied by a user-supplied boolean or source label.
@@ -115,6 +117,7 @@ pub trait SubmissionAuthority: Send + Sync {
         intent: &Intent,
         asset: &Asset,
         provenance: &str,
+        scan_policy: ScanPolicy,
     ) -> Result<bool>;
 }
 struct IntentGate<'a> {
@@ -156,6 +159,7 @@ pub struct Receipt {
     pub revision: u64,
     pub rights_binding: String,
     pub provenance: String,
+    pub scan_policy: ScanPolicy,
     pub asset: Uuid,
     pub digest: String,
     pub bytes: u64,
@@ -181,9 +185,16 @@ impl ReceiptSigner {
         }
         Ok(Self { version, key })
     }
-    fn claim(&self, p: &Principal, i: &Intent, a: &Asset) -> Result<Receipt> {
+    fn claim(
+        &self,
+        p: &Principal,
+        i: &Intent,
+        a: &Asset,
+        scan_policy: ScanPolicy,
+    ) -> Result<Receipt> {
         p.validate()?;
         i.validate(i.operation)?;
+        validate_scan_policy(i, scan_policy)?;
         if !crate::valid_sha(&a.checksum) || a.asset_ref.is_nil() || a.size_bytes == 0 {
             return Err(Error::Invalid);
         }
@@ -197,6 +208,7 @@ impl ReceiptSigner {
             revision: i.revision,
             rights_binding: i.rights_binding.clone(),
             provenance: i.provenance()?,
+            scan_policy,
             asset: a.asset_ref,
             digest: a.checksum.clone(),
             bytes: a.size_bytes,
@@ -209,12 +221,19 @@ impl ReceiptSigner {
         mac.update(data);
         Ok(mac)
     }
-    fn sign(&self, p: &Principal, i: &Intent, a: &Asset) -> Result<String> {
-        let data = serde_json::to_vec(&self.claim(p, i, a)?)?;
+    fn sign(&self, p: &Principal, i: &Intent, a: &Asset, policy: ScanPolicy) -> Result<String> {
+        let data = serde_json::to_vec(&self.claim(p, i, a, policy)?)?;
         let signature = self.mac(&data)?.finalize().into_bytes();
         Ok(format!("{}.{}", hex::encode(data), hex::encode(signature)))
     }
-    pub fn verify(&self, token: &str, p: &Principal, i: &Intent, a: &Asset) -> Result<Receipt> {
+    pub fn verify(
+        &self,
+        token: &str,
+        p: &Principal,
+        i: &Intent,
+        a: &Asset,
+        policy: ScanPolicy,
+    ) -> Result<Receipt> {
         if token.len() > 8192 {
             return Err(Error::Invalid);
         }
@@ -225,7 +244,7 @@ impl ReceiptSigner {
             .verify_slice(&sig)
             .map_err(|_| Error::Forbidden)?;
         let decoded: Receipt = serde_json::from_slice(&data).map_err(|_| Error::Invalid)?;
-        if decoded != self.claim(p, i, a)? {
+        if decoded != self.claim(p, i, a, policy)? {
             return Err(Error::Forbidden);
         }
         Ok(decoded)
@@ -281,7 +300,17 @@ impl SubmissionApi {
             asset: Some(a.asset_ref),
             lease: None,
         })?;
-        self.authority.record_verified(p, i, a, &i.provenance()?)
+        let policy = self
+            .worker
+            .store
+            .web_scan_proof(p, i.operation, a.asset_ref)?;
+        if matches!(i.source, Source::Upload { .. })
+            && policy != crate::scan::ScanPolicy::ReputationRequired
+        {
+            return Err(Error::Forbidden);
+        }
+        self.authority
+            .record_verified(p, i, a, &i.provenance()?, policy)
     }
     pub fn import_provider(&self, p: &Principal, op: Uuid) -> Result<Asset> {
         let i = self.intent(p, op)?;
@@ -312,19 +341,19 @@ impl SubmissionApi {
             )
             .as_bytes(),
         );
-        if let Some(asset) =
-            self.worker
-                .store
-                .import_receipt(p, op, &identity, Some(i.revision), &gate, None)?
+        if let Some(asset) = self
+            .worker
+            .store
+            .web_import_receipt(p, op, &identity, i.revision, &gate)?
         {
             self.record(p, &i, &asset)?;
             return Ok(asset);
         }
         gate.allowed(&check)?;
         let reference = provider_reference(canonical_uri)?;
-        let original = self
-            .providers
-            .resolve_reference(&reference, creator, "2132205352")?;
+        let (original, policy) =
+            self.providers
+                .resolve_reference_with_scan(&reference, creator, "2132205352")?;
         let url = url::Url::parse(&original.url).map_err(|_| Error::Invalid)?;
         let host = url.host_str().ok_or(Error::Invalid)?.to_owned();
         let url = authorized_original(url.as_str(), &[host])?;
@@ -344,15 +373,15 @@ impl SubmissionApi {
         if spool.as_file().metadata()?.len() != original.expected_bytes {
             return Err(Error::Invalid);
         }
-        let asset = self.worker.store.finish_reserved_import(
+        let asset = self.worker.store.finish_reserved_web_import(
             p,
             op,
             &identity,
             &spool,
             &self.worker.probe,
-            Some(i.revision),
+            i.revision,
             &gate,
-            None,
+            policy,
         )?;
         self.record(p, &i, &asset)?;
         Ok(asset)
@@ -363,10 +392,19 @@ impl SubmissionApi {
             .worker
             .store
             .submission_receipt(p, Some(op), asset, &self.gate(p, &i))?;
-        if !self.authority.reviewed(p, &i, &a, &i.provenance()?)? {
+        let policy = self.worker.store.web_scan_proof(p, op, asset)?;
+        if matches!(i.source, Source::Upload { .. })
+            && policy != crate::scan::ScanPolicy::ReputationRequired
+        {
             return Err(Error::Forbidden);
         }
-        self.signer.sign(p, &i, &a)
+        if !self
+            .authority
+            .reviewed(p, &i, &a, &i.provenance()?, policy)?
+        {
+            return Err(Error::Forbidden);
+        }
+        self.signer.sign(p, &i, &a, policy)
     }
     /// In-process I2 hook: returns verified receipt only after a fresh positive
     /// review. Privacy must recheck operation and consume it atomically.
@@ -382,10 +420,21 @@ impl SubmissionApi {
             .worker
             .store
             .submission_receipt(p, Some(op), asset, &self.gate(p, &i))?;
-        if !self.authority.reviewed(p, &i, &a, &i.provenance()?)? {
+        let policy = self.worker.store.web_scan_proof(p, op, asset)?;
+        if matches!(i.source, Source::Upload { .. })
+            && policy != crate::scan::ScanPolicy::ReputationRequired
+        {
             return Err(Error::Forbidden);
         }
-        Ok(VerifiedReceipt(self.signer.verify(token, p, &i, &a)?))
+        if !self
+            .authority
+            .reviewed(p, &i, &a, &i.provenance()?, policy)?
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(VerifiedReceipt(
+            self.signer.verify(token, p, &i, &a, policy)?,
+        ))
     }
 }
 fn principal(guild: &str, v: VerifiedMedia) -> Result<Principal> {
@@ -571,6 +620,15 @@ fn db(_: sqlx::Error) -> Error {
 fn integer(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error::Limit)
 }
+fn validate_scan_policy(i: &Intent, policy: ScanPolicy) -> Result<&'static str> {
+    match policy {
+        ScanPolicy::ReputationRequired => Ok("reputation_required"),
+        ScanPolicy::VerifiedDirect if matches!(&i.source,Source::Provider{canonical_uri,..} if provider_reference(canonical_uri).is_ok_and(|r|matches!(r.provider,Provider::Twitch|Provider::YouTube))) => {
+            Ok("verified_direct")
+        }
+        _ => Err(Error::Forbidden),
+    }
+}
 fn source_fields(i: &Intent, asset: Uuid) -> Result<(&'static str, String)> {
     match &i.source {
         Source::Upload { .. } => Ok(("upload", asset.to_string())),
@@ -662,7 +720,9 @@ impl SubmissionAuthority for PgSubmissionAuthority {
         i: &Intent,
         a: &Asset,
         provenance: &str,
+        scan_policy: ScanPolicy,
     ) -> Result<()> {
+        let policy = validate_scan_policy(i, scan_policy)?;
         self.runtime.block_on(async{
             let mut tx=self.lock(p).await?;
             let current=self.policy.current(&mut tx,p,i.operation).await?;
@@ -675,27 +735,35 @@ impl SubmissionAuthority for PgSubmissionAuthority {
             let (provider,source)=source_fields(i,a.asset_ref)?;
             let duration=integer(a.native.duration_ms.ok_or(Error::Invalid)?)?;
             let version=i32::try_from(i.actor_key_version).map_err(|_|Error::Invalid)?;
-            sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,source_id,asset_ref,digest,bytes,duration_ms,expires_epoch) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 WHERE NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$10::uuid::text) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,source_id,asset_ref,digest,bytes,duration_ms,expires_epoch,scan_policy) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15 WHERE NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$10::uuid::text) ON CONFLICT DO NOTHING")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(version).bind(&i.actor_binding).bind(&i.rights_binding)
-                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?)
+                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy)
                 .execute(&mut *tx).await.map_err(db)?;
-            let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND provider=$8 AND source_id=$9 AND asset_ref=$10 AND digest=$11 AND bytes=$12 AND duration_ms=$13 AND expires_epoch=$14 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND provider=$8 AND source_id=$9 AND asset_ref=$10 AND digest=$11 AND bytes=$12 AND duration_ms=$13 AND expires_epoch=$14 AND scan_policy=$15 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(version).bind(&i.actor_binding).bind(&i.rights_binding)
-                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?)
+                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy)
                 .fetch_one(&mut *tx).await.map_err(db)?;
             if !same{return Err(Error::Conflict);}
             tx.commit().await.map_err(db)?;Ok(())
         })
     }
-    fn reviewed(&self, p: &Principal, i: &Intent, a: &Asset, provenance: &str) -> Result<bool> {
+    fn reviewed(
+        &self,
+        p: &Principal,
+        i: &Intent,
+        a: &Asset,
+        provenance: &str,
+        scan_policy: ScanPolicy,
+    ) -> Result<bool> {
+        let policy = validate_scan_policy(i, scan_policy)?;
         self.runtime.block_on(async{
             let mut tx=self.lock(p).await?;
             let current=self.policy.current(&mut tx,p,i.operation).await?;
             current.validate(i.operation)?;
             if current!=*i||provenance!=i.provenance()?{return Err(Error::Conflict);}
-            let result:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND reviewed_at IS NOT NULL AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            let result:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND scan_policy=$12 AND reviewed_at IS NOT NULL AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(i32::try_from(i.actor_key_version).map_err(|_|Error::Invalid)?)
-                .bind(&i.actor_binding).bind(&i.rights_binding).bind(provenance).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(integer(i.expires_at)?)
+                .bind(&i.actor_binding).bind(&i.rights_binding).bind(provenance).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(integer(i.expires_at)?).bind(policy)
                 .fetch_one(&mut *tx).await.map_err(db)?;
             tx.commit().await.map_err(db)?;Ok(result)
         })
@@ -730,14 +798,114 @@ pub async fn consume_reviewed(
     {
         return Err(Error::Forbidden);
     }
+    let policy = validate_scan_policy(current, receipt.scan_policy)?;
     let (provider, source) = source_fields(current, receipt.asset)?;
-    let changed=sqlx::query("UPDATE community_clips.web_media_receipts w SET consumed_at=coalesce(consumed_at,clock_timestamp()),consumed_grant=$13,consumed_clip=$14 WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND provider=$12 AND source_id=$15 AND reviewed_at IS NOT NULL AND expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint AND (consumed_at IS NULL OR (consumed_grant=$13 AND consumed_clip=$14)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)")
+    let changed=sqlx::query("UPDATE community_clips.web_media_receipts w SET consumed_at=coalesce(consumed_at,clock_timestamp()),consumed_grant=$13,consumed_clip=$14 WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND provider=$12 AND source_id=$15 AND scan_policy=$16 AND reviewed_at IS NOT NULL AND expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint AND (consumed_at IS NULL OR (consumed_grant=$13 AND consumed_clip=$14)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)")
         .bind(tenant).bind(receipt.operation).bind(integer(receipt.revision)?).bind(i32::try_from(receipt.actor_key_version).map_err(|_|Error::Invalid)?)
         .bind(&receipt.actor_binding).bind(&receipt.rights_binding).bind(&receipt.provenance).bind(receipt.asset).bind(&receipt.digest)
-        .bind(integer(receipt.bytes)?).bind(integer(receipt.expires_at)?).bind(provider).bind(grant).bind(clip).bind(source)
+        .bind(integer(receipt.bytes)?).bind(integer(receipt.expires_at)?).bind(provider).bind(grant).bind(clip).bind(source).bind(policy)
         .execute(&mut **tx).await.map_err(db)?.rows_affected();
     if changed != 1 {
         return Err(Error::Conflict);
     }
     Ok(())
+}
+#[cfg(test)]
+mod delta_media_receipt_tests {
+    use super::*;
+    fn fixture() -> (Principal, Intent, Asset) {
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "discord:456".into(),
+        };
+        let a = Asset {
+            asset_ref: Uuid::new_v4(),
+            checksum: crate::sha256(b"media fixture"),
+            size_bytes: 13,
+            native: crate::probe::Native {
+                width: 1280,
+                height: 720,
+                duration_ms: Some(1000),
+                mime: "video/mp4".into(),
+            },
+        };
+        let i = Intent {
+            operation: Uuid::new_v4(),
+            revision: 1,
+            expires_at: now() + 600,
+            actor_binding: "a".repeat(64),
+            actor_key_version: 1,
+            rights_binding: "b".repeat(64),
+            source: Source::Upload {
+                bytes: a.size_bytes,
+                sha256: a.checksum.clone(),
+            },
+        };
+        (p, i, a)
+    }
+    #[test]
+    fn receipt_binds_scope_revision_scan_and_exact_asset() {
+        let (p, i, a) = fixture();
+        let signer = ReceiptSigner::new(1, vec![7; 32]).unwrap();
+        let signed = signer
+            .sign(&p, &i, &a, ScanPolicy::ReputationRequired)
+            .unwrap();
+        assert!(signer
+            .verify(&signed, &p, &i, &a, ScanPolicy::ReputationRequired)
+            .is_ok());
+        let mut changed = p.clone();
+        changed.guild_id = "999".into();
+        assert!(signer
+            .verify(&signed, &changed, &i, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = i.clone();
+        changed.actor_binding = "c".repeat(64);
+        assert!(signer
+            .verify(&signed, &p, &changed, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = i.clone();
+        changed.revision += 1;
+        assert!(signer
+            .verify(&signed, &p, &changed, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = i.clone();
+        changed.expires_at = now();
+        assert!(signer
+            .verify(&signed, &p, &changed, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = a.clone();
+        changed.asset_ref = Uuid::new_v4();
+        assert!(signer
+            .verify(&signed, &p, &i, &changed, ScanPolicy::ReputationRequired)
+            .is_err());
+        assert!(signer
+            .verify(&signed, &p, &i, &a, ScanPolicy::VerifiedDirect)
+            .is_err());
+        assert!(signer
+            .verify(&signed, &p, &i, &a, ScanPolicy::Legacy)
+            .is_err());
+        assert!(ReceiptSigner::new(2, vec![7; 32])
+            .unwrap()
+            .verify(&signed, &p, &i, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        assert!(ReceiptSigner::new(1, vec![8; 32])
+            .unwrap()
+            .verify(&signed, &p, &i, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+    }
+    #[test]
+    fn medal_and_manual_cannot_claim_verified_direct() {
+        let (_, mut i, _) = fixture();
+        assert!(validate_scan_policy(&i, ScanPolicy::VerifiedDirect).is_err());
+        i.source = Source::Provider {
+            canonical_uri: "https://medal.tv/games/deadlock/clips/Example".into(),
+            creator: "fixture".into(),
+        };
+        assert!(validate_scan_policy(&i, ScanPolicy::VerifiedDirect).is_err());
+        i.source = Source::Provider {
+            canonical_uri: "https://clips.twitch.tv/Fixture".into(),
+            creator: "123".into(),
+        };
+        assert!(validate_scan_policy(&i, ScanPolicy::VerifiedDirect).is_ok());
+    }
 }

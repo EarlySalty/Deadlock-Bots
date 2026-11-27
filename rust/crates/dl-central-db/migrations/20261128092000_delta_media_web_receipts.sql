@@ -8,6 +8,7 @@ CREATE TABLE community_clips.web_media_receipts (
  rights_binding text NOT NULL CHECK(rights_binding~'^[0-9a-f]{64}$'),
  provenance text NOT NULL CHECK(provenance~'^[0-9a-f]{64}$'),
  provider text NOT NULL CHECK(provider IN ('upload','twitch','youtube','medal')),
+ scan_policy text NOT NULL CHECK(scan_policy='reputation_required' OR (scan_policy='verified_direct' AND provider IN ('twitch','youtube'))),
  source_id text NOT NULL CHECK(length(source_id) BETWEEN 1 AND 256),
  asset_ref uuid NOT NULL, digest text NOT NULL CHECK(digest~'^[0-9a-f]{64}$'),
  bytes bigint NOT NULL CHECK(bytes>0), duration_ms bigint NOT NULL CHECK(duration_ms>0),
@@ -29,9 +30,9 @@ CREATE TABLE community_clips.web_media_receipts (
 CREATE FUNCTION community_clips.delta_media_immutable_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (NEW.guild_id,NEW.operation_id,NEW.intent_revision,NEW.actor_key_version,NEW.actor_binding,NEW.rights_binding,NEW.provenance,
- NEW.provider,NEW.source_id,NEW.asset_ref,NEW.digest,NEW.bytes,NEW.duration_ms,NEW.expires_epoch,NEW.verified_at)
+ NEW.provider,NEW.source_id,NEW.asset_ref,NEW.digest,NEW.bytes,NEW.duration_ms,NEW.expires_epoch,NEW.verified_at,NEW.scan_policy)
  IS DISTINCT FROM (OLD.guild_id,OLD.operation_id,OLD.intent_revision,OLD.actor_key_version,OLD.actor_binding,OLD.rights_binding,OLD.provenance,
- OLD.provider,OLD.source_id,OLD.asset_ref,OLD.digest,OLD.bytes,OLD.duration_ms,OLD.expires_epoch,OLD.verified_at)
+ OLD.provider,OLD.source_id,OLD.asset_ref,OLD.digest,OLD.bytes,OLD.duration_ms,OLD.expires_epoch,OLD.verified_at,OLD.scan_policy)
  OR (OLD.reviewed_at IS NOT NULL AND (NEW.reviewed_at,NEW.reviewer_key_version,NEW.reviewer_binding) IS DISTINCT FROM (OLD.reviewed_at,OLD.reviewer_key_version,OLD.reviewer_binding))
  OR (OLD.consumed_at IS NOT NULL AND (NEW.consumed_at,NEW.consumed_clip,NEW.consumed_grant) IS DISTINCT FROM (OLD.consumed_at,OLD.consumed_clip,OLD.consumed_grant))
  THEN RAISE EXCEPTION 'immutable media receipt' USING ERRCODE='23514'; END IF;

@@ -75,6 +75,8 @@ struct Import {
     operation: Uuid,
     identity: String,
     asset: Asset,
+    #[serde(default)]
+    scan_policy: Option<crate::scan::ScanPolicy>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Lease {
@@ -173,7 +175,13 @@ impl Store {
             Err(Error::Forbidden)
         }
     }
-    fn scan_file(&self, path: &Path, sha: &str, size: u64) -> Result<()> {
+    fn scan_file(
+        &self,
+        path: &Path,
+        sha: &str,
+        size: u64,
+        policy: crate::scan::ScanPolicy,
+    ) -> Result<()> {
         {
             let _lock = self.lock()?;
             let s = self.state()?;
@@ -181,7 +189,7 @@ impl Store {
                 return Err(Error::Forbidden);
             }
         }
-        let verdict = self.scanner.scan(path, size);
+        let verdict = self.scanner.scan_policy(path, size, policy);
         if digest(File::open(path)?)? != (sha.to_owned(), size) {
             return Err(Error::Storage);
         }
@@ -668,6 +676,13 @@ impl Store {
             authorize(gate, &Self::check_upload(u, p)?)?;
             if let Some(a) = &u.completed {
                 Self::clean(&s, &a.checksum)?;
+                if u.request.kind == Kind::Original
+                    && !s.imports.get(&a.asset_ref).is_some_and(|i| {
+                        i.scan_policy == Some(crate::scan::ScanPolicy::ReputationRequired)
+                    })
+                {
+                    return Err(Error::Provider);
+                }
                 return Ok(a.clone());
             }
             if u.offset != u.request.size_bytes {
@@ -686,7 +701,16 @@ impl Store {
         if size != request.size_bytes || request.sha256.as_ref().is_some_and(|v| *v != sha) {
             return Err(Error::Invalid);
         }
-        self.scan_file(&part, &sha, size)?;
+        self.scan_file(
+            &part,
+            &sha,
+            size,
+            if request.kind == Kind::Original {
+                crate::scan::ScanPolicy::ReputationRequired
+            } else {
+                crate::scan::ScanPolicy::Legacy
+            },
+        )?;
         let native = probe.verify(&part, request.kind)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
@@ -719,6 +743,7 @@ impl Store {
                     operation: request.operation_key,
                     identity,
                     asset: asset.clone(),
+                    scan_policy: Some(crate::scan::ScanPolicy::ReputationRequired),
                 },
             );
         }
@@ -775,6 +800,38 @@ impl Store {
             Some(_) => Err(Error::Conflict),
             None => Ok(None),
         }
+    }
+    /// Only web imports with a durable non-legacy scan-policy proof qualify.
+    pub(crate) fn web_import_receipt(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        identity: &str,
+        revision: u64,
+        gate: &dyn Gate,
+    ) -> Result<Option<Asset>> {
+        let result = self.import_receipt(p, op, identity, Some(revision), gate, None)?;
+        if let Some(ref asset) = result {
+            self.web_scan_proof(p, op, asset.asset_ref)?;
+        }
+        Ok(result)
+    }
+    pub(crate) fn web_scan_proof(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        asset: Uuid,
+    ) -> Result<crate::scan::ScanPolicy> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        let i = s.imports.get(&asset).ok_or(Error::NotFound)?;
+        if i.principal != *p || i.operation != op {
+            return Err(Error::NotFound);
+        }
+        Self::clean(&s, &i.asset.checksum)?;
+        i.scan_policy
+            .filter(|policy| *policy != crate::scan::ScanPolicy::Legacy)
+            .ok_or(Error::Provider)
     }
     /// Actor- and operation-bound C receipt, never a raw path.
     pub fn submission_receipt(
@@ -908,7 +965,16 @@ impl Store {
         lease: Option<&str>,
     ) -> Result<Asset> {
         self.finish_import_inner(
-            p, operation, identity, path, probe, revision, gate, lease, None,
+            p,
+            operation,
+            identity,
+            path,
+            probe,
+            revision,
+            gate,
+            lease,
+            None,
+            crate::scan::ScanPolicy::Legacy,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -936,6 +1002,35 @@ impl Store {
             gate,
             lease,
             Some(spool.id),
+            crate::scan::ScanPolicy::Legacy,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_reserved_web_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        spool: &ReservedSpool,
+        probe: &Sandbox,
+        revision: u64,
+        gate: &dyn Gate,
+        policy: crate::scan::ScanPolicy,
+    ) -> Result<Asset> {
+        if spool.store.root != self.root || policy == crate::scan::ScanPolicy::Legacy {
+            return Err(Error::Forbidden);
+        }
+        self.finish_import_inner(
+            p,
+            operation,
+            identity,
+            spool.path(),
+            probe,
+            Some(revision),
+            gate,
+            None,
+            Some(spool.id),
+            policy,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -950,6 +1045,7 @@ impl Store {
         gate: &dyn Gate,
         lease: Option<&str>,
         reservation: Option<Uuid>,
+        scan_policy: crate::scan::ScanPolicy,
     ) -> Result<Asset> {
         let check = Check {
             principal: p,
@@ -970,7 +1066,7 @@ impl Store {
         if size == 0 || size > self.max_upload {
             return Err(Error::Limit);
         }
-        self.scan_file(path, &sha, size)?;
+        self.scan_file(path, &sha, size, scan_policy)?;
         let native = probe.verify(path, Kind::Original)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
@@ -984,7 +1080,11 @@ impl Store {
             .values()
             .find(|v| v.principal == *p && v.operation == operation)
         {
-            return if v.identity == identity && v.asset.checksum == sha {
+            return if v.identity == identity
+                && v.asset.checksum == sha
+                && (scan_policy == crate::scan::ScanPolicy::Legacy
+                    || v.scan_policy == Some(scan_policy))
+            {
                 Ok(v.asset.clone())
             } else {
                 Err(Error::Conflict)
@@ -1025,6 +1125,7 @@ impl Store {
                 operation,
                 identity: identity.into(),
                 asset: a.clone(),
+                scan_policy: Some(scan_policy),
             },
         );
         self.save(&s)?;
