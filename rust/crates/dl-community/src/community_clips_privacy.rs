@@ -86,6 +86,19 @@ pub async fn export(
     sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
         .execute(&mut *tx)
         .await?;
+    let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+        .fetch_one(&mut *tx)
+        .await?;
+    if !ready {
+        // Other account domains remain exportable, but this section is
+        // explicitly incomplete. Do not disclose stale backup rows.
+        out.insert(
+            "community_clips.restore_status".into(),
+            serde_json::json!({"status":"restore_blocked","complete":false}),
+        );
+        tx.commit().await?;
+        return Ok(out);
+    }
     let mut subjects = vec![format!("discord:{discord_id}")];
     let linked: bool =
         sqlx::query_scalar("SELECT to_regclass('core.discord_platform_connections') IS NOT NULL")
@@ -144,6 +157,19 @@ mod tests {
         sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true),('456','99',false)").execute(p).await.unwrap();
         sqlx::query("INSERT INTO community_clips.audit(guild_id,audit_id,actor_id,action,subject_id) VALUES('123',gen_random_uuid(),'discord:42','fixture',gen_random_uuid()),('456',gen_random_uuid(),'discord:99','keep',gen_random_uuid())").execute(p).await.unwrap();
         sqlx::query("INSERT INTO community_clips.editorial_receipts(guild_id,actor_id,idempotency_key,fingerprint,result) VALUES('123','discord:42','own',decode('01','hex'),'{\"other\":\"private\"}'),('456','discord:99','foreign',decode('02','hex'),'{}')").execute(p).await.unwrap();
+        let withheld = super::export(p, 42).await.unwrap();
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(
+            withheld["community_clips.restore_status"]["complete"],
+            false
+        );
+        assert_eq!(
+            withheld["community_clips.restore_status"]["status"],
+            "restore_blocked"
+        );
+        // Fresh disposable fixture, not a bound restoration release.
+        sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp(),verified_through=required_through WHERE singleton")
+            .execute(p).await.unwrap();
         let x = crate::privacy::export_user_data(p, 42, 1700000000)
             .await
             .unwrap();
@@ -154,19 +180,15 @@ mod tests {
         ] {
             assert_eq!(x["tables"][key].as_array().unwrap().len(), 1, "{key}");
         }
-        assert!(
-            !x["tables"]["community_clips.editorial_receipts.actor_id"]
-                .to_string()
-                .contains("private")
-        );
-        assert!(
-            sqlx::query(
-                "UPDATE community_clips.audit SET action='tampered' WHERE actor_id='discord:42'"
-            )
-            .execute(p)
-            .await
-            .is_err()
-        );
+        assert!(!x["tables"]["community_clips.editorial_receipts.actor_id"]
+            .to_string()
+            .contains("private"));
+        assert!(sqlx::query(
+            "UPDATE community_clips.audit SET action='tampered' WHERE actor_id='discord:42'"
+        )
+        .execute(p)
+        .await
+        .is_err());
         crate::privacy::delete_user_data(p, 42, "fixture".into(), 1700000000)
             .await
             .unwrap();
@@ -191,14 +213,12 @@ mod tests {
         .unwrap();
         assert_eq!(count, 0);
         assert!(sqlx::query("UPDATE community_clips.guild_settings SET owner_id='42',enabled=true WHERE guild_id='123'").execute(p).await.is_err());
-        assert!(
-            sqlx::query(
-                "UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'"
-            )
-            .execute(p)
-            .await
-            .is_err()
-        );
+        assert!(sqlx::query(
+            "UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'"
+        )
+        .execute(p)
+        .await
+        .is_err());
         assert!(sqlx::query("INSERT INTO community_clips.editorial_receipts VALUES('123','discord:42','stale',decode('01','hex'),'{}')").execute(p).await.is_err());
         assert!(
             sqlx::query("DELETE FROM community_clips.audit WHERE guild_id='123'")

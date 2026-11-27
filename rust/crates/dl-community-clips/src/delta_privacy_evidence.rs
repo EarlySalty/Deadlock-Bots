@@ -537,6 +537,17 @@ pub async fn export_subject_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     subject: &str,
 ) -> Result<Vec<serde_json::Value>, Error> {
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    if !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?
+    {
+        return Err(Error::Forbidden);
+    }
     let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let guilds: Vec<String> =
         sqlx::query_scalar("SELECT guild_id FROM community_clips.guild_settings")

@@ -186,8 +186,8 @@ impl VerifiedArchive<'_> {
         for (row, v) in receipts.iter().zip(&self.entries) {
             let e = v.entry;
             let event = sealing.open(e)?;
-            let source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_journal_outbox WHERE sequence=$1 AND event_id=$2 AND operation_id=$3::uuid AND kind=$4 AND journal_key_version=$5 AND sealed_payload=$6 AND payload_sha256=$7)")
-             .bind(e.sequence).bind(e.event_id).bind(event.operation_id()).bind(e.kind.name()).bind(e.key_version).bind(&e.sealed_payload).bind(Sha256::digest(&e.sealed_payload).to_vec()).fetch_one(&mut **tx).await.map_err(db)?;
+            let source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_journal_outbox WHERE sequence=$1 AND event_id=$2 AND operation_id=$3::uuid AND kind=$4 AND journal_key_version=$5 AND sealed_payload=$6 AND payload_sha256=$7 AND domain=$8 AND tenant=$9)")
+             .bind(e.sequence).bind(e.event_id).bind(event.operation_id()).bind(e.kind.name()).bind(e.key_version).bind(&e.sealed_payload).bind(Sha256::digest(&e.sealed_payload).to_vec()).bind(event.domain()).bind(event.tenant()).fetch_one(&mut **tx).await.map_err(db)?;
             if !source {
                 return Err(Error::Rights);
             }
