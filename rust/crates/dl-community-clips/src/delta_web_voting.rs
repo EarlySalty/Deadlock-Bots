@@ -293,6 +293,19 @@ pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
     Ok(json!({"items":contests}))
 }
 
+/// Editorial setup reads only durable confirmations and approved policies.
+/// A public URL or an outbox hint on its own is never sufficient.
+pub async fn manage_view(store: &Store, actor: &Actor) -> Result<Value, Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.read_lock(&actor.guild_id).await?;
+    check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    let policies: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('version',version,'max_choices',max_choices,'duration_seconds',duration_seconds,'eligibility',eligibility,'tie_rule',tie_rule) FROM community_clips.web_vote_policies WHERE guild_id=$1 AND approved_at<=clock_timestamp() ORDER BY version DESC").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+    let publications: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('publication_id',p.publication_id,'event_id',k.event_id,'generation',k.generation,'public_at',k.public_at,'contest_id',c.contest_id,'state',c.state,'revision',c.revision,'opens_at',c.opens_at,'closes_at',c.closes_at,'can_finalize',coalesce(c.state='open' AND c.closes_at<=clock_timestamp(),false)) FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.publication_public_confirmations k USING(guild_id,publication_id) LEFT JOIN community_clips.web_vote_contests c ON (c.guild_id,c.publication_id,c.generation)=(p.guild_id,p.publication_id,p.lease_generation) WHERE p.guild_id=$1 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND k.public_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) ORDER BY k.public_at DESC LIMIT 100")
+        .bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(json!({"policies":policies,"publications":publications}))
+}
+
 pub async fn view(store: &Store, actor: &Actor, id: Uuid) -> Result<Value, Error> {
     let g = actor.guild_id.as_str();
     let mut tx = store.read_lock(&actor.guild_id).await?;
