@@ -1,4 +1,12 @@
 use crate::contract::*;
+#[path = "delta_privacy_attestation.rs"]
+pub mod attestation;
+#[path = "delta_privacy_evidence.rs"]
+pub mod evidence;
+#[path = "delta_privacy_retention.rs"]
+pub mod retention;
+#[path = "delta_privacy_web_intent.rs"]
+pub mod web_intent;
 use chrono::{DateTime, Utc};
 #[derive(Debug, Clone)]
 pub struct Actor {

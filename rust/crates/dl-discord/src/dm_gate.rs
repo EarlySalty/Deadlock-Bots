@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use serenity::all::{ButtonStyle, ChannelId, CreateActionRow, CreateButton};
 use sqlx::PgPool;
 
@@ -76,22 +76,24 @@ pub fn optout_button_row() -> Value {
     })
 }
 
-pub fn optin_button_row() -> Value {
+pub fn optin_button_row(generation: &str) -> Value {
     json!({
         "type": 1,
         "components": [{
             "type": 2,
             "style": 2,
             "label": DM_OPTIN_LABEL,
-            "custom_id": DM_OPTIN_CUSTOM_ID,
+            "custom_id": format!("{DM_OPTIN_CUSTOM_ID}:{generation}"),
         }]
     })
 }
 
 pub fn optout_action_row() -> CreateActionRow {
-    CreateActionRow::Buttons(vec![CreateButton::new(DM_OPTOUT_CUSTOM_ID)
-        .label(DM_OPTOUT_LABEL)
-        .style(ButtonStyle::Secondary)])
+    CreateActionRow::Buttons(vec![
+        CreateButton::new(DM_OPTOUT_CUSTOM_ID)
+            .label(DM_OPTOUT_LABEL)
+            .style(ButtonStyle::Secondary),
+    ])
 }
 
 fn carries_optout_button(body: &Map<String, Value>) -> bool {
@@ -142,11 +144,13 @@ pub async fn check_dm_allowed(
         Ok(false) => Ok(()),
         Ok(true) => {
             if let DmIntent::Proactive(feature) = intent {
-                tracing::info!(user_id, feature, "Bot-DM unterdrueckt: globaler Opt-out");
+                tracing::info!(feature, "Bot-DM unterdrueckt: globaler Opt-out");
             }
             Err(DmError::OptedOut)
         }
-        Err(err) => Err(DmError::GateUnavailable(err.to_string())),
+        Err(_) => Err(DmError::GateUnavailable(
+            "DM suppression unavailable".into(),
+        )),
     }
 }
 
@@ -168,6 +172,29 @@ impl DiscordAdapter {
         Ok(channel.id)
     }
 
+    /// Hold the authoritative send fence through the actual HTTP dispatch,
+    /// including multipart sends. Opening a channel is not send authorization.
+    #[must_use = "hold the returned transaction through the message write"]
+    pub async fn claim_dm_dispatch(
+        &self,
+        user_id: u64,
+        intent: DmIntent,
+    ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, DmError> {
+        if !intent.is_gated() {
+            return Ok(None);
+        }
+        let pool = self
+            .dm_gate
+            .get()
+            .ok_or_else(|| DmError::GateUnavailable("DM suppression unavailable".into()))?;
+        Ok(Some(
+            dl_central_db::dm_optout::claim_dm_send(pool, user_id)
+                .await
+                .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
+                .ok_or(DmError::OptedOut)?,
+        ))
+    }
+
     pub async fn deliver_dm(
         &self,
         user_id: u64,
@@ -179,10 +206,14 @@ impl DiscordAdapter {
         if intent.is_gated() {
             attach_optout_button(&mut body);
         }
+        let claim = self.claim_dm_dispatch(user_id, intent).await?;
+        // Retain the claim through the existing HTTP dispatch; do not invent
+        // an effect-free timeout or change the existing transport error class.
         let message = self
             .http
             .send_message(channel_id, Vec::new(), &body)
             .await?;
+        drop(claim);
         Ok(DmDelivery {
             channel_id: channel_id.get(),
             message_id: message.id.get(),
@@ -200,9 +231,9 @@ impl DmOptoutHandler {
     }
 }
 
-fn optout_confirmation() -> BridgeReply {
+fn optout_confirmation(generation: Option<String>) -> BridgeReply {
     BridgeReply {
-        components: Some(json!([optin_button_row()])),
+        components: generation.as_deref().map(|g| json!([optin_button_row(g)])),
         ..BridgeReply::ephemeral_text(DM_OPTOUT_CONFIRMATION)
     }
 }
@@ -214,14 +245,16 @@ impl InteractionHandler for DmOptoutHandler {
             .await
         {
             Ok(()) => {
-                tracing::info!(
-                    user_id = interaction.user_id,
-                    "Globaler Bot-DM-Opt-out gesetzt"
-                );
-                optout_confirmation()
+                tracing::info!("Globaler Bot-DM-Opt-out gesetzt");
+                let generation =
+                    dl_central_db::dm_optout::consent_generation(&self.pool, interaction.user_id)
+                        .await
+                        .ok()
+                        .flatten();
+                optout_confirmation(generation)
             }
-            Err(err) => {
-                tracing::warn!(%err, user_id = interaction.user_id, "Globaler Bot-DM-Opt-out fehlgeschlagen");
+            Err(_) => {
+                tracing::warn!("Globaler Bot-DM-Opt-out fehlgeschlagen");
                 BridgeReply::ephemeral_text(DM_OPTOUT_FAILED)
             }
         }
@@ -241,23 +274,28 @@ impl DmOptinHandler {
 #[async_trait::async_trait]
 impl InteractionHandler for DmOptinHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
-        match dl_central_db::clear_dm_opted_out(&self.pool, interaction.user_id).await {
-            Ok(()) => {
-                tracing::info!(
-                    user_id = interaction.user_id,
-                    "Globaler Bot-DM-Opt-out aufgehoben"
-                );
-                BridgeReply::ephemeral_text(DM_OPTIN_CONFIRMATION)
-            }
-            Err(err) => {
-                tracing::warn!(%err, user_id = interaction.user_id, "Globaler Bot-DM-Opt-out nicht aufgehoben");
-                BridgeReply::ephemeral_text(DM_OPTOUT_FAILED)
-            }
+        let Some(generation) = interaction.custom_id.strip_prefix("dm_optout:undo:") else {
+            return BridgeReply::ephemeral_text(
+                "Diese Bestätigung ist nicht mehr gültig. Bitte verwende die aktuelle Datenschutzeinstellung.",
+            );
+        };
+        match dl_central_db::dm_optout::confirm_dm_opt_in(
+            &self.pool,
+            interaction.user_id,
+            generation,
+            generation,
+        )
+        .await
+        {
+            Ok(true) => BridgeReply::ephemeral_text(DM_OPTIN_CONFIRMATION),
+            _ => BridgeReply::ephemeral_text(DM_OPTOUT_FAILED),
         }
     }
 }
 
 pub fn register(router: &mut InteractionRouter, pool: PgPool) {
     router.on_custom_id(DM_OPTOUT_CUSTOM_ID, DmOptoutHandler::new(pool.clone()));
-    router.on_custom_id(DM_OPTIN_CUSTOM_ID, DmOptinHandler::new(pool));
+    let optin = DmOptinHandler::new(pool);
+    router.on_custom_id(DM_OPTIN_CUSTOM_ID, optin.clone());
+    router.on_prefix("dm_optout:undo:", optin);
 }

@@ -540,9 +540,7 @@ impl OutboxHandler for SurveyPulseOutboxHandler {
                 ), TRUE) OR COALESCE((
                     SELECT privacy.opted_out FROM core.user_privacy AS privacy
                      WHERE privacy.user_id = $1
-                ), FALSE) OR EXISTS(
-                    SELECT 1 FROM core.dm_optout AS dm WHERE dm.user_id = $1
-                ) AS opted_out,
+                ), FALSE) AS opted_out,
                 (SELECT patterns.last_pinged_at
                    FROM activity.user_activity_patterns AS patterns
                   WHERE patterns.user_id = $1) AS last_pinged_at,
@@ -554,10 +552,13 @@ impl OutboxHandler for SurveyPulseOutboxHandler {
         .bind(row.guild_id)
         .fetch_one(&mut **tx)
         .await?;
+        let globally_suppressed = dl_central_db::dm_optout::lookup_dm_in_transaction(tx, user_id)
+            .await
+            .map_err(|_| sqlx::Error::Protocol("DM suppression authority unavailable".into()))?;
         let gate = is_proactive_dm_allowed(
             ProactiveDmEligibility {
                 user_id,
-                opted_out: eligibility.try_get("opted_out")?,
+                opted_out: eligibility.try_get::<bool, _>("opted_out")? || globally_suppressed,
                 last_pinged_at: eligibility.try_get("last_pinged_at")?,
                 ping_count_30d: eligibility.try_get("ping_count_30d")?,
             },

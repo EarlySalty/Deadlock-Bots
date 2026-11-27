@@ -1,14 +1,15 @@
 //! Discord submission: C/E canonicalize source and credit, A persists consent and
 //! clip in one transaction. No network fetch or client-supplied media attestation.
+use crate::rights::attestation::RightsAttestation;
 use crate::{
     contract::*,
     rights::{Actor, DEADLOCK_GAME_ID},
-    store::{db, valid_key, Store},
+    store::{Store, db, valid_key},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,36 +66,66 @@ fn valid_text(s: &str, max: usize) -> bool {
 fn valid_url(s: &str) -> bool {
     s.starts_with("https://") && valid_text(s, 1024) && !s.chars().any(char::is_whitespace)
 }
+/// Legacy request shape has no explicit age/third-party-rights evidence.
+/// The new website path must use submit_attested.
 pub async fn submit(
-    pool: &PgPool,
-    actor: &Actor,
-    key: &str,
-    input: &Submission,
-    resolved: CanonicalSubmission,
+    _pool: &PgPool,
+    _actor: &Actor,
+    _key: &str,
+    _input: &Submission,
+    _resolved: CanonicalSubmission,
 ) -> Result<Value, Error> {
-    submit_inner(pool, actor, key, input, resolved, None).await
+    Err(Error::Rights)
 }
-
-/// Only callable from the authenticated Discord gateway adapter, never from
-/// request JSON. Verify the live submit channel inside A's privacy/tenant lock.
+/// Discord is not a new manual submission surface.
 pub async fn submit_from_discord(
-    pool: &PgPool,
-    actor: &Actor,
-    key: &str,
-    input: &Submission,
-    resolved: CanonicalSubmission,
-    channel: &str,
+    _pool: &PgPool,
+    _actor: &Actor,
+    _key: &str,
+    _input: &Submission,
+    _resolved: CanonicalSubmission,
+    _channel: &str,
 ) -> Result<Value, Error> {
-    submit_inner(pool, actor, key, input, resolved, Some(channel)).await
+    Err(Error::Forbidden)
 }
 
-async fn submit_inner(
+/// Only a trusted in-process MEDIA adapter may implement this port. It must
+/// revalidate the current intent and signed receipt under this transaction,
+/// atomically consume the exact reviewed receipt and bind it to grant/clip.
+/// No user-provided "reviewed" boolean may implement this authority.
+/// Trusted MEDIA facts from the scanned original and verified receipt.
+#[derive(Debug, Clone)]
+pub struct ReviewedAsset {
+    pub asset: Uuid,
+    pub digest: String,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+}
+#[async_trait::async_trait]
+pub trait ReviewedSubmission: Send + Sync {
+    async fn consume(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        operation: Uuid,
+        creator: &str,
+        attestation: &RightsAttestation,
+        resolved: &CanonicalSubmission,
+        grant: Uuid,
+        clip: Uuid,
+    ) -> Result<ReviewedAsset, Error>;
+}
+pub async fn submit_attested(
     pool: &PgPool,
     actor: &Actor,
     key: &str,
+    operation: Uuid,
     input: &Submission,
     resolved: CanonicalSubmission,
-    channel: Option<&str>,
+    attestation: &RightsAttestation,
+    reviewed: &dyn ReviewedSubmission,
 ) -> Result<Value, Error> {
     valid_key(key)?;
     let discord = actor
@@ -106,6 +137,30 @@ async fn submit_inner(
     if actor.actor_id.as_str() != subject || !input.rights_confirmation {
         return Err(Error::Forbidden);
     }
+    if operation.is_nil() {
+        return Err(Error::Invalid);
+    }
+    attestation.validate(&input.license_version)?;
+    // Until another provider exposes an authenticated creator binding,
+    // do not infer creator ownership from a submitted URL or display name.
+    let creator = match resolved.provider.as_str() {
+        "upload"
+            if input.source.upload_id.is_some()
+                && input.source.url.is_none()
+                && input.source.source_id.is_none()
+                && resolved.broadcaster_id.is_none() =>
+        {
+            subject.clone()
+        }
+        "twitch" if input.source.upload_id.is_none() && input.source.url.is_some() => {
+            let owner = resolved.broadcaster_id.as_ref().ok_or(Error::Rights)?;
+            // The durable intent revalidates the verified account link in
+            // the transaction below. The Discord session alone is not a
+            // Twitch creator credential.
+            format!("twitch:{}", owner.as_str())
+        }
+        _ => return Err(Error::Forbidden),
+    };
     if input.source.provider != resolved.provider
         || !valid_text(&resolved.provider, 32)
         || !resolved
@@ -131,22 +186,45 @@ async fn submit_inner(
     {
         return Err(Error::Invalid);
     }
-    let duration = resolved
-        .duration_ms
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| Error::Invalid)?;
-    let hash = Sha256::digest(serde_json::to_vec(input).map_err(|_| Error::Invalid)?).to_vec();
+    let hash = Sha256::digest(
+        serde_json::to_vec(&(
+            input,
+            operation,
+            attestation,
+            &creator,
+            &resolved.provider,
+            &resolved.source_id,
+        ))
+        .map_err(|_| Error::Invalid)?,
+    )
+    .to_vec();
     let g = actor.guild_id.as_str();
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
-    if let Some(channel) = channel {
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.discord_config WHERE guild_id=$1 AND submit_channel_id=$2 AND readonly_verified)")
-            .bind(g).bind(channel).fetch_one(&mut *tx).await.map_err(db)?;
-        if !valid {
-            return Err(Error::Forbidden);
-        }
+    let intent = crate::rights::web_intent::current(&mut tx, actor, operation).await?;
+    if &intent.attestation != attestation
+        || intent.creator_id != creator
+        || serde_json::to_value(&intent.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&input.credit).map_err(|_| Error::Invalid)?
+        || serde_json::to_value(&intent.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
+    {
+        return Err(Error::Rights);
     }
+    match &intent.source {
+        crate::rights::web_intent::IntentSource::Upload { .. } if resolved.provider == "upload" => {
+        }
+        crate::rights::web_intent::IntentSource::Twitch { clip_id }
+            if resolved.provider == "twitch"
+                && resolved.source_id == *clip_id
+                && resolved.source_uri.as_deref()
+                    == Some(format!("https://clips.twitch.tv/{clip_id}").as_str()) => {}
+        _ => return Err(Error::Rights),
+    }
+
+    attestation
+        .require_current(&mut tx, g, &input.license_version)
+        .await?;
     let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_settings s JOIN community_clips.license_versions l ON (s.guild_id,s.current_license_version)=(l.guild_id,l.version) WHERE s.guild_id=$1 AND s.enabled AND l.approved_at IS NOT NULL AND l.version=$2) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($3) OR ($4::text IS NOT NULL AND subject_hash=community_clips.subject_hash('twitch:'||$4)))")
         .bind(g).bind(&input.license_version).bind(&subject).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).fetch_one(&mut *tx).await.map_err(db)?;
     if !allowed {
@@ -154,7 +232,19 @@ async fn submit_inner(
     }
     if let Some(row)=sqlx::query("SELECT fingerprint,result FROM community_clips.editorial_receipts WHERE guild_id=$1 AND actor_id=$2 AND idempotency_key=$3").bind(g).bind(&subject).bind(key).fetch_optional(&mut *tx).await.map_err(db)? {
         if row.try_get::<Vec<u8>,_>("fingerprint").map_err(db)? != hash {return Err(Error::Rights);}
-        return row.try_get("result").map_err(db);
+        let result:Value=row.try_get("result").map_err(db)?;
+        let grant:Uuid=serde_json::from_value(result.get("grant_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
+        crate::rights::attestation::require_grant(&mut tx,g,grant).await?;
+        let clip:Uuid=serde_json::from_value(result.get("clip_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
+        if intent.consumed != Some((clip,grant)) {return Err(Error::Rights);}
+        // Exact durable committed replay. No new media verification, upload,
+        // grant, or external side effect is performed on a lost ACK.
+
+        tx.commit().await.map_err(db)?;
+        return Ok(result);
+    }
+    if intent.consumed.is_some() {
+        return Err(Error::Rights);
     }
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
     if exists {
@@ -162,15 +252,55 @@ async fn submit_inner(
     }
     let grant = Uuid::new_v4();
     let clip = Uuid::new_v4();
-    sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,revision,idempotency_key,scope_source_id) VALUES($1,$2,$3,'grant',$4,$4,'manual',$5,clock_timestamp(),1,$6,$7)")
-        .bind(g).bind(Uuid::new_v4()).bind(grant).bind(&subject).bind(&input.license_version).bind(format!("submission:{key}")).bind(&resolved.source_id).execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,source_uri,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-        .bind(g).bind(&resolved.provider).bind(&resolved.source_id).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).bind(&resolved.game_id).bind(resolved.created_at).bind(&resolved.title).bind(&resolved.source_uri).bind(duration).execute(&mut *tx).await.map_err(db)?;
+    let event = Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,revision,idempotency_key,scope_source_id) VALUES($1,$2,$3,'grant',$4,$5,'manual',$6,clock_timestamp(),1,$7,$8)")
+        .bind(g).bind(event).bind(grant).bind(&creator).bind(&subject).bind(&input.license_version).bind(format!("submission:{key}")).bind(&resolved.source_id).execute(&mut *tx).await.map_err(db)?;
+    attestation.record(&mut tx, g, event, &hash).await?;
+    let media = reviewed
+        .consume(
+            &mut tx,
+            actor,
+            operation,
+            &creator,
+            attestation,
+            &resolved,
+            grant,
+            clip,
+        )
+        .await?;
+    if media.asset.is_nil()
+        || media.bytes == 0
+        || media.duration_ms == 0
+        || !crate::rights::valid_native_media(Some(media.width), Some(media.height))
+        || media.digest.len() != 64
+        || !media
+            .digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || resolved.duration_ms.is_some_and(|d| d != media.duration_ms)
+    {
+        return Err(Error::Media);
+    }
+    if let crate::rights::web_intent::IntentSource::Upload { bytes, sha256 } = &intent.source {
+        if media.bytes != *bytes
+            || media.digest != *sha256
+            || resolved.source_id != media.asset.to_string()
+        {
+            return Err(Error::Media);
+        }
+    }
+    let duration = i64::try_from(media.duration_ms).map_err(|_| Error::Media)?;
+    let width = i32::try_from(media.width).map_err(|_| Error::Media)?;
+    let height = i32::try_from(media.height).map_err(|_| Error::Media)?;
+    let asset_ref = media.asset.to_string();
+    crate::rights::web_intent::mark_consumed(&mut tx, actor, &intent, clip, grant).await?;
+    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,source_uri,duration_ms,width,height,checksum,blob_ref) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+        .bind(g).bind(&resolved.provider).bind(&resolved.source_id).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).bind(&resolved.game_id).bind(resolved.created_at).bind(&resolved.title).bind(&resolved.source_uri).bind(duration).bind(width).bind(height).bind(&media.digest).bind(&asset_ref).execute(&mut *tx).await.map_err(db)?;
     let credit = serde_json::to_value(resolved.credit).map_err(|_| Error::Invalid)?;
-    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,submission,rights,editorial,asset) VALUES($1,$2,$3,$4,$5,$6,$7,'active','inbox','metadata')")
-        .bind(g).bind(clip).bind(&resolved.provider).bind(&resolved.source_id).bind(grant).bind(credit).bind(json!({"rights_confirmation":true,"license_version":input.license_version,"actor_id":subject})).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,submission,rights,editorial,asset) VALUES($1,$2,$3,$4,$5,$6,$7,'active','inbox','ready')")
+        .bind(g).bind(clip).bind(&resolved.provider).bind(&resolved.source_id).bind(grant).bind(credit).bind(json!({"rights_confirmation":true,"license_version":input.license_version,"operation_id":operation})).execute(&mut *tx).await.map_err(db)?;
     let result = json!({"clip_id":clip,"grant_id":grant,"revision":1});
-    crate::editor::emit(&mut tx,g,key,"source.upserted",json!({"provider":resolved.provider,"source_id":resolved.source_id,"broadcaster_id":resolved.broadcaster_id,"game_id":resolved.game_id,"created_at":resolved.created_at,"title":resolved.title,"duration_ms":duration,"width":null,"height":null,"source_uri":resolved.source_uri,"media_ref":null})).await?;
+    crate::editor::emit(&mut tx,g,key,"source.upserted",json!({"provider":resolved.provider,"source_id":resolved.source_id,"broadcaster_id":resolved.broadcaster_id,"game_id":resolved.game_id,"created_at":resolved.created_at,"title":resolved.title,"duration_ms":duration,"width":width,"height":height,"source_uri":resolved.source_uri,"media_ref":asset_ref})).await?;
     sqlx::query("INSERT INTO community_clips.editorial_receipts(guild_id,actor_id,idempotency_key,fingerprint,result) VALUES($1,$2,$3,$4,$5)").bind(g).bind(&subject).bind(key).bind(hash).bind(&result).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(result)
