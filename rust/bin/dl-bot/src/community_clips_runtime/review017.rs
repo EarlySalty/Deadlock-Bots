@@ -309,6 +309,8 @@ struct Effects {
     remote_public: bool,
     uploaded: bool,
     bytes: Vec<u8>,
+    team_fail: bool,
+    team_sent: usize,
     unexpected: Vec<String>,
 }
 fn message(id: u64, channel: &str, body: &Value) -> Value {
@@ -491,6 +493,15 @@ async fn review017_connected_workflow() {
                     if value["content"].as_str().is_some_and(|s|s.contains("zur Prüfung eingereicht")){e.reply+=1;}
                     Json(message(987,"456",&value)).into_response()
                 }
+                ("GET",p) if p.ends_with("/channels/790")=>{
+                    if e.team_fail {(StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture outage"}))).into_response()}
+                    else {Json(json!({"id":"790","guild_id":"123","type":0,"name":"fixture-private","position":0,"permission_overwrites":[{"id":"123","type":0,"allow":"0","deny":"1024"}],"nsfw":false})).into_response()}
+                },
+                ("POST",p) if p.ends_with("/channels/790/messages")=>{
+                    assert!(!e.team_fail);assert_eq!(value["allowed_mentions"]["parse"],json!([]));
+                    assert!(value["content"].as_str().unwrap().contains("Team-Inbox"));
+                    e.team_sent+=1;Json(message(910+e.team_sent as u64,"790",&value)).into_response()
+                },
                 ("GET",p) if p.ends_with("/channels/789")=>Json(json!({"id":"789","guild_id":"123","type":0,"name":"fixture-announcements","position":0,"permission_overwrites":[],"nsfw":false})).into_response(),
                 ("POST",p) if p.ends_with("/users/@me/channels")=>{
                     assert!(e.remote_public);
@@ -1254,6 +1265,185 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1 AND delivered_at IS NOT NULL").bind(&publication).fetch_one(&pool).await.unwrap(),2);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
     println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
+    if std::env::var("CCS17_MONITOR").as_deref() == Ok("1") {
+        // A second real project and attested final upload provide a queued intent
+        // for a rights-gate failure without touching the first public object.
+        sqlx::query(
+            "UPDATE community_clips.discord_config SET team_channel_id='790' WHERE guild_id='123'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture','fixture2'] WHERE guild_id='123'").execute(&pool).await.unwrap();
+        let p2 = c
+            .data(
+                "POST",
+                &format!("{PREFIX}/projects"),
+                json!({"title":"coupled monitor queued fixture"}),
+            )
+            .await;
+        let p2 = p2["project_id"].as_str().unwrap().to_owned();
+        let p2id = Uuid::parse_str(&p2).unwrap();
+        let mut r2 = 0u64;
+        let mut items2 = Vec::new();
+        r2 = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM community_clips.projects WHERE guild_id='123' AND project_id=$1",
+        )
+        .bind(p2id)
+        .fetch_one(&pool)
+        .await
+        .unwrap() as u64;
+        for id in &clips {
+            let it = c
+                .data(
+                    "POST",
+                    &format!("{PREFIX}/projects/{p2}/items"),
+                    json!({"clip_id":id,"revision":r2,"note":"monitor"}),
+                )
+                .await;
+            items2.push(it["item_id"].as_str().unwrap().to_owned());
+            r2 += 1;
+        }
+        let ready = c
+            .data(
+                "PATCH",
+                &format!("{PREFIX}/projects/{p2}"),
+                json!({"revision":r2,"state":"ready"}),
+            )
+            .await;
+        r2 = ready["revision"].as_u64().unwrap();
+        let p2uploads = format!("{PREFIX}/projects/{p2}/uploads");
+        let up=c.data("POST",&p2uploads,json!({"revision":r2,"kind":"final_video","filename":"monitor.mp4","size_bytes":bytes.len().to_string(),"sha256":sha})).await;
+        let up = up["upload_id"].as_str().unwrap().to_owned();
+        let p2path = format!("{p2uploads}/{up}");
+        let response = c
+            .req("PATCH", &p2path)
+            .header("Content-Type", "application/offset+octet-stream")
+            .header("Upload-Offset", "0")
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(
+            c.data("POST", &format!("{p2path}/complete"), Value::Null)
+                .await["verified"],
+            true
+        );
+        for _ in 0..5 {
+            let r=c.data("POST",&p2uploads,json!({"revision":r2,"kind":"final_video","filename":"reserve.mp4","size_bytes":"9100000","sha256":null})).await;
+            assert!(r["upload_id"].is_string());
+        }
+        let health = runtime.worker.store.clone();
+        let local = tokio::task::spawn_blocking(move || health.storage_health("123").unwrap())
+            .await
+            .unwrap();
+        assert!(
+            local["guild_reserved_bytes"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 45_500_000
+        );
+        let pub2=c.data("POST",&format!("{PREFIX}/projects/{p2}/publish"),json!({"revision":r2,"upload_id":up,"thumbnail_upload_id":null,"title":"monitor queued","intro":"fixture","confirmed_item_ids":items2,"target_channel_ref":"fixture2","visibility":"public","scheduled_at":null,"checklist":{"credits":true,"pitch":true,"content_review":true}})).await;
+        let pub2 = Uuid::parse_str(pub2["publication_id"].as_str().unwrap()).unwrap();
+        // Drain only the normal ledger events before inducing three coupled faults.
+        for _ in 0..100 {
+            if !fan.run_once(&guild, &mux).await.unwrap() {
+                break;
+            }
+        }
+        sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture'] WHERE guild_id='123'").execute(&pool).await.unwrap();
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT community_clips.publication_use_gate('123',$1)"
+        )
+        .bind(pub2)
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        {
+            let mut e = effects.lock().unwrap();
+            e.remote_public = false;
+            e.team_fail = true;
+        }
+        let mut visibility =
+            tokio::process::Command::new(std::env::var("CCS017_B_SOCIAL_BINARY").unwrap())
+                .args([
+                    "review017_publisher_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .envs([
+                    ("CCS017_A_PUBLISH", a_publish.as_str()),
+                    ("CCS017_SIM", sim_base.as_str()),
+                    ("CCS017_PUBLICATION", publication.as_str()),
+                    ("CCS017_F_PHASE", "visibility-loop"),
+                ])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+        wait_count(&pool,"SELECT count(*) FROM community_clips.publication_visibility_checks WHERE guild_id='123' AND outcome='observed' AND visibility='private'",1).await;
+        let health: Value = sqlx::query_scalar("SELECT community_clips.operational_health('123')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(health["visibility_active_mismatches"], 1);
+        assert_eq!(health["rights_gate"], 1);
+        runtime.start_background();
+        wait_count(&pool,"SELECT count(*) FROM community_clips.health_episodes WHERE guild_id='123' AND code IN ('visibility','rights_gate','storage_budget') AND active",3).await;
+        wait_count(&pool,"SELECT count(*) FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) JOIN community_clips.outbox o ON (a.guild_id,a.alert_id)=(o.guild_id,o.event_id) WHERE a.guild_id='123' AND h.code IN ('visibility','rights_gate','storage_budget') AND o.attempts>0 AND o.delivered_at IS NULL",3).await;
+        assert_eq!(effects.lock().unwrap().team_sent, 0);
+        println!("CCS17 MONITOR three active health episodes, actual F observation and real A worker, Discord unavailable");
+        effects.lock().unwrap().team_fail = false;
+        wait_count(&pool,"SELECT count(*) FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) JOIN community_clips.outbox o ON (a.guild_id,a.alert_id)=(o.guild_id,o.event_id) WHERE a.guild_id='123' AND h.code IN ('visibility','rights_gate','storage_budget') AND o.delivered_at IS NOT NULL",3).await;
+        assert_eq!(effects.lock().unwrap().team_sent, 3);
+        // Bounded test: only scheduler due timestamp advanced, not an observation.
+        // F still performs the real read-only request at its real 15s cadence.
+        effects.lock().unwrap().remote_public = true;
+        sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture','fixture2'] WHERE guild_id='123'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE community_clips.publication_visibility_checks SET next_check=clock_timestamp() WHERE guild_id='123' AND publication_id=$1").bind(pid).execute(&pool).await.unwrap();
+        let store = runtime.worker.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.reconcile(e::store::now(), 1).unwrap();
+        })
+        .await
+        .unwrap();
+        wait_count(&pool,"SELECT count(*) FROM community_clips.publication_visibility_checks WHERE guild_id='123' AND outcome='observed' AND visibility='public'",1).await;
+        wait_count(&pool,"SELECT count(*) FROM community_clips.health_episodes WHERE guild_id='123' AND code IN ('visibility','rights_gate','storage_budget') AND NOT active",3).await;
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT community_clips.publication_use_gate('123',$1)"
+        )
+        .bind(pub2)
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        std::fs::write(dir.join("visibility-stop"), "stop").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(25), visibility.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        {
+            let e = effects.lock().unwrap();
+            assert_eq!(
+                (
+                    e.start,
+                    e.chunk,
+                    e.visibility_write,
+                    e.announcement,
+                    e.dm,
+                    e.poll,
+                    e.team_sent
+                ),
+                (1, 1, 1, 1, 1, 1, 3)
+            );
+        }
+        println!("CCS17 MONITOR PASS: three coupled alarms delivered exactly once and all three recovered; F read-only cadence and actual A periodic worker, due-time fixture acceleration");
+    }
     if std::env::var("CCS017_OPS").as_deref() == Ok("1") {
         use std::sync::atomic::Ordering::SeqCst;
         // Use the real legacy erasure entry point, which resolves the verified
