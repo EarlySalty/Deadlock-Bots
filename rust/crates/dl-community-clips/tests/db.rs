@@ -62,6 +62,69 @@ async fn fixture_grant(pool: &PgPool, a: &Actor, cmd: GrantCommand, key: &str) -
 }
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
+async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety() {
+    use dl_community_clips::central::Central;
+    let db = dl_central_db::test_pool().await.unwrap();
+    let pool = db.pool();
+    setup(pool, "123").await;
+    let a = actor("123");
+    let grant = fixture_grant(
+        pool,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "restore-self-fixture",
+    )
+    .await;
+    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height) VALUES('123','twitch','restore-self','123','2132205352',now(),'synthetic',1920,1080)").execute(pool).await.unwrap();
+    let clip = Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','restore-self',$2,'{}','active','inbox','ready')")
+        .bind(clip).bind(grant).execute(pool).await.unwrap();
+    let central = Central::new(pool.clone());
+    let open = central.self_community(&a).await.unwrap();
+    assert_eq!(open["grants"][0]["grant_id"], serde_json::json!(grant));
+    assert_eq!(open["usages"][0]["clip_id"], serde_json::json!(clip));
+
+    // Block a new, disposable restore epoch using the same canonical write
+    // fence. Never reopen it: the fixture database is discarded.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        central.self_community(&a).await,
+        Err(Error::Rights)
+    ));
+    // Nonempty stored rows rule out a vacuous pass on an empty fixture.
+    let stored:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1) AND EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id='123' AND clip_id=$2)").bind(grant).bind(clip).fetch_one(pool).await.unwrap();
+    assert!(stored);
+    Store::new(pool.clone())
+        .revoke(&a, grant, "restore-self-revoke")
+        .await
+        .unwrap();
+    let revoked:bool=sqlx::query_scalar("SELECT status='revoked' FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
+    assert!(revoked);
+    assert!(matches!(
+        central.self_community(&a).await,
+        Err(Error::Rights)
+    ));
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
 async fn consent_revoke_gate_and_tenant_fk() {
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
