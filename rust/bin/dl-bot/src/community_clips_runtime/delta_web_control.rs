@@ -1,7 +1,7 @@
 //! UI boundary for I3/I4. No publication or privacy state machine in WEB.
 //! Shared authorities own durable decisions and every side-effect fence.
-use super::delta_web_submit::fresh_actor;
 use super::{a, Runtime};
+use super::{delta_web_submit::fresh_actor, ReimportSession};
 use a::{
     contract::Error,
     dashboard::VerifiedSession,
@@ -130,8 +130,12 @@ pub enum PrivacyCommand {
     },
     ReimportConsent {
         confirmed: bool,
-        generation: Uuid,
+        offer: a::submission::intent::reimport::Offer,
         prospective_only: bool,
+    },
+    ReimportRevoke {
+        confirmed: bool,
+        generation: Uuid,
     },
     Erase {
         confirmed: bool,
@@ -164,9 +168,13 @@ impl PrivacyCommand {
             } if !generation.is_nil() => Ok(true),
             Self::ReimportConsent {
                 confirmed: true,
-                generation,
+                offer,
                 prospective_only: true,
-            } if !generation.is_nil() => Ok(true),
+            } if !offer.generation.is_nil() => Ok(true),
+            Self::ReimportRevoke {
+                confirmed: true,
+                generation,
+            } if !generation.is_nil() => Ok(false),
             Self::Erase { confirmed: true }
             | Self::DmOptOut
             | Self::Revoke { .. }
@@ -180,12 +188,13 @@ impl PrivacyCommand {
 /// fresh membership and explicit distinct purpose; no implied grant revival.
 #[async_trait::async_trait]
 pub trait PrivacyControl: Send + Sync {
-    async fn status(&self, actor: &Actor) -> Result<Value, Error>;
+    async fn status(&self, actor: &Actor, scope: Option<Uuid>) -> Result<Value, Error>;
     async fn command(
         &self,
         actor: &Actor,
         operation: Uuid,
         cmd: PrivacyCommand,
+        scope: Option<Uuid>,
     ) -> Result<Value, Error>;
 }
 #[derive(Clone)]
@@ -275,10 +284,14 @@ fn self_actor(c: &Context, s: VerifiedSession) -> Result<Actor, Error> {
 async fn privacy_status(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
 ) -> Response {
     let result = async {
         let a = self_actor(&c, s)?;
-        c.privacy.ok_or(Error::Storage)?.status(&a).await
+        c.privacy
+            .ok_or(Error::Storage)?
+            .status(&a, scope.map(|Extension(v)| v.0))
+            .await
     }
     .await;
     reply(result)
@@ -292,11 +305,19 @@ struct PrivacyRequest {
 async fn privacy_command(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
     Json(v): Json<PrivacyRequest>,
 ) -> Response {
     let result = async {
         if v.operation_id.is_nil() {
             return Err(Error::Invalid);
+        }
+        let scope=scope.map(|Extension(v)|v.0);
+        if scope.is_some() && !matches!(&v.command, PrivacyCommand::ReimportConsent{..}|PrivacyCommand::ReimportRevoke{..}|PrivacyCommand::Erase{..}|PrivacyCommand::Revoke{..}|PrivacyCommand::Withdraw{..}) {
+            return Err(Error::Forbidden);
+        }
+        if matches!(&v.command, PrivacyCommand::ReimportConsent{offer,..} if scope!=Some(offer.generation)) {
+            return Err(Error::Forbidden);
         }
         let fresh = v.command.validate()?;
         let a = if fresh {
@@ -306,7 +327,7 @@ async fn privacy_command(
         };
         c.privacy
             .ok_or(Error::Storage)?
-            .command(&a, v.operation_id, v.command)
+            .command(&a, v.operation_id, v.command, scope)
             .await
     }
     .await;
