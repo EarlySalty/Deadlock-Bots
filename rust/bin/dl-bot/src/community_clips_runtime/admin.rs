@@ -536,13 +536,20 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         return Err(());
     }
     let relay = dl_webcore::dashboard::DashboardClient::new(relay_base, Some(relay_token), None);
-    let app = build(
+    let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
+        a::delta_qa_runtime_keys::voters()
+            .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
+    let app = build_with_web(
         Host {
             runtime: runtime.clone(),
             relay: relay.clone(),
             origin: user_origin,
             editorial: false,
         },
+        None,
+        None,
+        voter.clone(),
+        None,
         None,
     )?;
     let user_listener = tokio::net::TcpListener::bind(user_addr)
@@ -560,7 +567,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         } else {
             None
         };
-        let app = build(
+        let app = build_with_web(
             Host {
                 runtime,
                 relay,
@@ -568,6 +575,10 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
                 editorial: true,
             },
             media,
+            None,
+            voter,
+            None,
+            None,
         )?;
         Some((
             tokio::net::TcpListener::bind(addr).await.map_err(|_| ())?,
