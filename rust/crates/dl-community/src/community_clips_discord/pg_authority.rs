@@ -330,23 +330,6 @@ pub async fn process_event<L: VerifiedLinks>(
             )
         }
         "discord.announce" => {
-            let website = match e.payload.get("voting_mode") {
-                None => false,
-                Some(v) if v.as_str() == Some("website_v1") => true,
-                Some(_) => return Err(Error::Invalid),
-            };
-            // New events carry the exact publication generation, not merely a URL.
-            if website {
-                let generation = e.payload["lease_generation"]
-                    .as_i64()
-                    .ok_or(Error::Invalid)?;
-                let id = e.payload["publication_id"].as_str().ok_or(Error::Invalid)?;
-                let confirmed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publications p JOIN community_clips.outbox o ON o.guild_id=p.guild_id WHERE p.guild_id=$1 AND p.publication_id=$2::text::uuid AND p.lease_generation=$3 AND p.state='public' AND p.privacy='public' AND p.video_id IS NOT NULL AND o.event_type='publication.public' AND o.payload->>'publication_id'=p.publication_id::text AND o.payload->>'video_id'=p.video_id AND o.payload->>'lease_generation'=p.lease_generation::text AND o.payload->>'visibility'='public' AND o.payload->>'processing_status'='succeeded')")
-                    .bind(&a.guild).bind(id).bind(generation).fetch_one(&a.pool).await.map_err(db)?;
-                if !confirmed {
-                    return Err(Error::Forbidden);
-                }
-            }
             let typed = Envelope {
                 version: e.version,
                 event_id: e.event_id,
@@ -355,14 +338,8 @@ pub async fn process_event<L: VerifiedLinks>(
                 occurred_at: e.occurred_at,
                 payload: serde_json::from_value(e.payload).map_err(|_| Error::Invalid)?,
             };
-            let announced = announce_without_native_poll(s, &typed, port, website).await?;
-            // Historical poll records are never overwritten, deleted or resent.
-            // A possibly external in-flight effect remains pending reconciliation.
-            let old_poll: Option<String> = sqlx::query_scalar("SELECT state FROM community_clips.discord_effects WHERE guild_id=$1 AND operation=$2")
-                .bind(&a.guild).bind(format!("poll:{}", typed.payload.publication_id.to_ascii_lowercase()))
-                .fetch_optional(&a.pool).await.map_err(db)?;
-            announced == Delivery::Done
-                && !matches!(old_poll.as_deref(), Some("sending" | "uncertain"))
+            let (announce, poll) = announce(s, &typed, port).await?;
+            announce == Delivery::Done && poll.is_none_or(|p| p == Delivery::Done)
         }
         "creator.notify" => {
             let expected:Vec<i32>=sqlx::query_scalar("SELECT i.position FROM community_clips.publication_items i JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2::text::uuid AND g.creator_id=$3 ORDER BY i.position").bind(&a.guild).bind(a.event_publication()?).bind(e.payload["creator_id"].as_str().ok_or(Error::Invalid)?).fetch_all(&a.pool).await.map_err(db)?;
@@ -396,9 +373,6 @@ pub async fn process_event<L: VerifiedLinks>(
 impl<L: VerifiedLinks> Authority for PgAuthority<L> {
     async fn claim(&self, g: &str, k: &str, t: &str, b: &Value) -> Result<Claim, Error> {
         self.tenant(g)?;
-        if k.starts_with("poll:") {
-            return Err(Error::Forbidden);
-        }
         let (e, gen, owner) = self.params();
         let r = sqlx::query(
             "SELECT * FROM community_clips.discord_claim($1,$2,$3,$4,$5::text::uuid,$6,$7,$8)",
@@ -508,9 +482,6 @@ impl<L: VerifiedLinks> Authority for PgAuthority<L> {
         b: &Value,
     ) -> Result<Authorized, Error> {
         self.tenant(g)?;
-        if *effect == Effect::Poll {
-            return Err(Error::Forbidden);
-        }
         self.valid_dm_target(g, effect, t).await?;
         let (e, gen, owner) = self.params();
         let ok: bool = sqlx::query_scalar(
@@ -560,9 +531,6 @@ impl<L: VerifiedLinks> Authority for PgAuthority<L> {
         b: &Value,
     ) -> Result<(), Error> {
         self.tenant(g)?;
-        if *effect == Effect::Poll {
-            return Err(Error::Forbidden);
-        }
         self.valid_dm_target(g, effect, t).await?;
         let (e, gen, owner) = self.params();
         let ok: bool = sqlx::query_scalar(
