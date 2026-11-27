@@ -5,7 +5,7 @@ const positive=v=>Number.isSafeInteger(v)&&v>0;
 const revision=v=>Number.isSafeInteger(v)&&v>=0;
 const root='/community-clips/studio/vote/api/contests';
 export function openBody(row,policy){
- if(!uuid(row?.publication_id)||!uuid(row.event_id)||!positive(row.generation)||!positive(policy)||row.contest_id!==null)throw Error('Ungültige Bestätigung oder Regel.');
+ if(!uuid(row?.publication_id)||!uuid(row.event_id)||!positive(row.generation)||!positive(policy)||row.contest_id!==null||row.mode!=='web'||row.policy_version!==policy)throw Error('Ungültige Bestätigung oder Regel.');
  return {publication_id:row.publication_id,event_id:row.event_id,generation:row.generation,policy_version:policy};
 }
 export function contestCommand(row,action){
@@ -22,9 +22,9 @@ export function mountVoteManagement(parent,view,{mutate,confirmAction=globalThis
  for(const row of view.publications){
   if(!uuid(row.publication_id)||!uuid(row.event_id)||!positive(row.generation))continue;
   const card=el('article');card.append(el('p','Veröffentlichung '+row.publication_id),el('p','Öffentlich bestätigt: '+String(row.public_at)));
-  if(row.contest_id===null&&policies.length){
-   const select=el('select');for(const p of policies){const opt=el('option','Regel '+p.version+' · '+p.max_choices+' Stimme(n) · '+p.duration_seconds+' Sekunden · '+p.tie_rule);opt.value=String(p.version);select.append(opt);}
-   card.append(select,action('Abstimmung eröffnen',()=>mutate(root,openBody(row,Number(select.value)))));
+  const policy=policies.find(p=>row.mode==='web'&&p.version===row.policy_version);
+  if(row.contest_id===null&&policy){
+   card.append(el('p','Gebundene Regel '+policy.version+' · '+policy.max_choices+' Stimme(n) · '+policy.duration_seconds+' Sekunden · '+policy.tie_rule),action('Abstimmung eröffnen',()=>mutate(root,openBody(row,policy.version))));
   }else if(uuid(row.contest_id)){
    card.append(el('p','Status: '+String(row.state)+' · Ende: '+String(row.closes_at)));
    if(row.state==='open'){
