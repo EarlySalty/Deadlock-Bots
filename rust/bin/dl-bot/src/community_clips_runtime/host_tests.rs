@@ -852,7 +852,7 @@ async fn studio_local_host_auth_and_fanout() {
         );
         let reserved = runtime.worker.store.clone();
         tokio::task::spawn_blocking(move || {
-            reserved.reconcile(e::store::now() + 2, 1).unwrap();
+            reserved.reconcile(e::store::now(), 1).unwrap();
             assert_eq!(
                 reserved.storage_health("123").unwrap()["guild_reserved_bytes"],
                 "0"
