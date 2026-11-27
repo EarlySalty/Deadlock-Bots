@@ -1438,13 +1438,14 @@ async fn finalize_public(
 ) -> Result<(), Error> {
     let project:Uuid=sqlx::query_scalar("UPDATE community_clips.projects pr SET state='published',revision=revision+1 FROM community_clips.publications p WHERE p.guild_id=$1 AND p.publication_id=$2 AND (pr.guild_id,pr.project_id)=(p.guild_id,p.project_id) RETURNING pr.project_id").bind(g).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
     sqlx::query("UPDATE community_clips.guild_clips c SET editorial='used',revision=revision+1 FROM community_clips.publication_items i WHERE i.guild_id=$1 AND i.publication_id=$2 AND (c.guild_id,c.clip_id)=(i.guild_id,i.clip_id)").bind(g).bind(id).execute(&mut **tx).await.map_err(db)?;
-    let candidates:Vec<Uuid>=sqlx::query_scalar("SELECT clip_id FROM community_clips.publication_items WHERE guild_id=$1 AND publication_id=$2 ORDER BY position").bind(g).bind(id).fetch_all(&mut **tx).await.map_err(db)?;
+    let generation: i64 = sqlx::query_scalar("SELECT lease_generation FROM community_clips.publications WHERE guild_id=$1 AND publication_id=$2 AND state='public' AND privacy='public'")
+        .bind(g).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
     editor::emit(
         tx,
         g,
         request,
         "discord.announce",
-        json!({"publication_id":id,"public_url":url,"poll_candidates":candidates}),
+        json!({"publication_id":id,"public_url":url,"poll_candidates":[],"voting_mode":"website_v1","lease_generation":generation}),
     )
     .await?;
     let creators=sqlx::query("SELECT a.creator_id,array_agg(i.position ORDER BY i.position) AS numbers FROM community_clips.publication_items i JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 GROUP BY a.creator_id").bind(g).bind(id).fetch_all(&mut **tx).await.map_err(db)?;

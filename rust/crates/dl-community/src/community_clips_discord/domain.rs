@@ -582,6 +582,45 @@ pub async fn team_notify(
         serde_json::json!({"content":"Community Clip Studio: Eine Sicherheits- oder Betriebsmeldung wartet in der privaten Team-Inbox.","allowed_mentions":{"parse":[]}})).await
 }
 
+/// Website announcement path. Keep the durable operation identity across
+/// replays, and never create a native Discord poll. Historical payloads keep
+/// their original message body so old receipts remain comparable.
+pub async fn announce_without_native_poll(
+    s: &Settings,
+    e: &Envelope<Announce>,
+    port: &impl DeliveryPort,
+    website: bool,
+) -> Result<Delivery, Error> {
+    e.check(s)?;
+    let p = &e.payload;
+    if !uuid(&p.publication_id)
+        || !https(&p.public_url)
+        || !snowflake(&s.announce_channel_id)
+        || !port
+            .public_matches(&s.guild_id, &p.publication_id, &p.public_url)
+            .await?
+    {
+        return Err(Error::Forbidden);
+    }
+    let instruction = if website {
+        "Abstimmungen (sofern freigeschaltet): https://deutsche-deadlock-community.de/community-clips/vote"
+    } else {
+        "Stimme in der Discord-Umfrage ab (falls vorhanden). Kommentare auf YouTube sind freiwillig."
+    };
+    let body = json!({
+        "content": format!("Neue Community-Highlights sind online!\n{}\n{}", p.public_url, instruction),
+        "allowed_mentions": safe_mentions(), "flags": 4
+    });
+    deliver(
+        port,
+        &s.guild_id,
+        &format!("announce:{}", p.publication_id.to_ascii_lowercase()),
+        Effect::Announcement,
+        &s.announce_channel_id,
+        body,
+    )
+    .await
+}
 pub async fn announce(
     s: &Settings,
     e: &Envelope<Announce>,
