@@ -424,6 +424,8 @@ CREATE INDEX submission_intents_expiry ON community_clips.submission_intents(exp
 CREATE FUNCTION community_clips.guard_submission_intent() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'submission operation tombstone must not be deleted' USING ERRCODE='23514'; END IF;
+ IF TG_OP='INSERT' AND (NEW.cancelled_at IS NOT NULL OR NEW.consumed_at IS NOT NULL OR NEW.operation_id='00000000-0000-0000-0000-000000000000') THEN RAISE EXCEPTION 'submission must begin pending' USING ERRCODE='23514'; END IF;
  IF TG_OP='UPDATE' AND (
   (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,NEW.expires_epoch,
    NEW.actor_key_version,NEW.actor_binding,NEW.creator_key_version,NEW.creator_binding,NEW.rights_binding,NEW.created_at)
@@ -440,7 +442,7 @@ BEGIN
  THEN RAISE EXCEPTION 'erased submission subject' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE ON community_clips.submission_intents
+CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE OR DELETE ON community_clips.submission_intents
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_submission_intent();
 CREATE FUNCTION community_clips.erase_pending_submission_intents() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -456,6 +458,7 @@ REVOKE ALL ON FUNCTION community_clips.guard_submission_intent(),community_clips
 DO $intent$
 BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  REVOKE DELETE,TRUNCATE ON community_clips.submission_intents FROM deadlock;
   GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
   GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at,upload_id) ON community_clips.submission_intents TO deadlock;
  END IF;

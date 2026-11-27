@@ -463,6 +463,7 @@ async fn status_row(
         if !ok {
             return Err(Error::Rights);
         }
+        crate::rights::attestation::require_grant(tx, guild, grant).await?;
         return Ok(Status::Accepted { grant, clip });
     }
     Ok(Status::Pending(pending(tx, guild, op, who, row).await?))
