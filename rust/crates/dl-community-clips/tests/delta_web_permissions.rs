@@ -23,6 +23,8 @@ async fn lock(pool: &PgPool, g: &str) -> Transaction<'static, Postgres> {
 async fn explicit_permissions_no_legacy_fallback_and_immediate_revocation() {
     let db = dl_central_db::test_pool().await.unwrap();
     let p = db.pool();
+    // Test-only restore completion on the disposable migration fixture.
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp(),verified_through=required_through WHERE singleton").execute(p).await.unwrap();
     sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,moderator_role_id,cutter_role_id,enabled) VALUES('123','42','50','60',true),('456','99','50','60',true)").execute(p).await.unwrap();
     let mut tx = lock(p, "123").await;
     let roles = vec!["50".to_owned(), "60".to_owned()];
