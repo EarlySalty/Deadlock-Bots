@@ -16,6 +16,9 @@ pub enum Response {
 #[async_trait]
 pub trait SettingsPort: Send + Sync {
     async fn settings(&self, guild: &str) -> Result<Settings, Error>;
+    async fn native_policy(&self, _guild: &str) -> Result<Option<NativePolicy>, Error> {
+        Ok(None)
+    }
     /// Only the integrated, approved website authority may report ready.
     /// Default preserves the existing native flow; no inferred readiness.
     async fn web_submission_ready(&self, _guild: &str) -> Result<bool, Error> {
@@ -62,11 +65,18 @@ pub async fn dispatch(
         Ok(false) => {}
         Err(err) => return error_reply(err),
     }
+    let policy = match settings.native_policy(&actor.guild_id).await {
+        Ok(v) => v,
+        Err(e) => return error_reply(e),
+    };
     if custom_id == PANEL_ID {
         if data.is_some() {
             return error_reply(Error::Invalid);
         }
-        return match modal(&s, actor) {
+        return match policy
+            .as_ref()
+            .map_or_else(|| modal(&s, actor), |p| modal_attested(&s, actor, p))
+        {
             Ok(value) => Response::Modal(value),
             Err(e) => error_reply(e),
         };
@@ -77,10 +87,15 @@ pub async fn dispatch(
     if data["custom_id"].as_str() != Some(custom_id) {
         return error_reply(Error::Invalid);
     }
-    let form = match decode_form(data) {
+    let mut form = match decode_form(data) {
         Ok(f) => f,
         Err(e) => return error_reply(e),
     };
+    if let Some(policy) = policy.as_ref() {
+        if let Err(err) = bind_native_assent(&mut form, policy) {
+            return error_reply(err);
+        }
+    }
     match submit(&s, actor, form, submission).await {
         Ok(_) => Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!"),
         Err(e) => error_reply(e),

@@ -37,6 +37,9 @@ fn form() -> Form {
         credit: "Creator".into(),
         platform: "twitch".into(),
         confirmed: true,
+        policy_revision: None,
+        adult_scope_confirmed: false,
+        attestation: None,
     }
 }
 #[derive(Default)]

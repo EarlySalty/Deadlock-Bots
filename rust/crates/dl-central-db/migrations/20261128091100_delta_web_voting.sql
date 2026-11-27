@@ -24,6 +24,7 @@ CREATE TABLE community_clips.web_vote_contests (
  closes_at timestamptz NOT NULL CHECK(closes_at>opens_at),
  state text NOT NULL DEFAULT 'open' CHECK(state IN ('open','cancelled','finalized')),
  revision bigint NOT NULL DEFAULT 0 CHECK(revision>=0),
+ tally_redacted boolean NOT NULL DEFAULT false,
  PRIMARY KEY(guild_id,contest_id),
  UNIQUE(guild_id,publication_id,generation),
  UNIQUE(guild_id,confirmation_event),
@@ -67,7 +68,7 @@ REVOKE ALL ON community_clips.web_vote_policies,community_clips.web_vote_contest
 DO $$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
   GRANT SELECT ON community_clips.web_vote_policies TO deadlock;
-  GRANT SELECT,INSERT,UPDATE(state,revision) ON community_clips.web_vote_contests TO deadlock;
+  GRANT SELECT,INSERT,UPDATE(state,revision,tally_redacted) ON community_clips.web_vote_contests TO deadlock;
   GRANT SELECT,INSERT ON community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies TO deadlock;
   GRANT DELETE ON community_clips.web_vote_ballots TO deadlock;
  END IF;
