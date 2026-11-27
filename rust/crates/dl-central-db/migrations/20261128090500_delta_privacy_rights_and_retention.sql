@@ -743,13 +743,16 @@ CREATE TABLE community_clips.privacy_journal_outbox (
  sequence bigint PRIMARY KEY CHECK(sequence>0),
  event_id uuid NOT NULL UNIQUE CHECK(event_id<>'00000000-0000-0000-0000-000000000000'::uuid),
  operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'::uuid),
- kind text NOT NULL CHECK(kind IN ('erase','consent','ack')),
+ kind text NOT NULL CHECK(kind IN ('erase','consent','ack','revoke')),
+ domain text NOT NULL DEFAULT 'scout' CHECK(domain IN ('scout','reimport_upload')),
+ tenant text NOT NULL DEFAULT 'global',
  journal_key_version integer CHECK(journal_key_version>0),
  sealed_payload bytea,
  payload_sha256 bytea,
  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- UNIQUE(operation_id,kind),
- CHECK((kind='ack')=(event_id<>operation_id)),
+ UNIQUE(domain,tenant,operation_id,kind),
+ CHECK((domain='scout' AND tenant='global' AND kind IN ('erase','consent','ack') AND ((kind='ack')=(event_id<>operation_id)))
+ OR (domain='reimport_upload' AND tenant~'^[1-9][0-9]{0,19}$' AND kind IN ('consent','revoke') AND event_id<>operation_id)),
  CHECK((sealed_payload IS NULL AND journal_key_version IS NULL AND payload_sha256 IS NULL)
  OR (sealed_payload IS NOT NULL AND journal_key_version IS NOT NULL AND payload_sha256 IS NOT NULL
  AND octet_length(sealed_payload) BETWEEN 33 AND 1048576
@@ -774,7 +777,7 @@ REVOKE ALL ON FUNCTION community_clips.guard_privacy_journal_append() FROM PUBLI
 DO $journal_acl$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
    GRANT SELECT(sequence) ON community_clips.privacy_journal_outbox TO deadlock;
-   GRANT INSERT(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256) ON community_clips.privacy_journal_outbox TO deadlock;
+   GRANT INSERT(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256,domain,tenant) ON community_clips.privacy_journal_outbox TO deadlock;
    REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.privacy_journal_outbox FROM deadlock;
  END IF;
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_archiver') THEN
@@ -899,7 +902,7 @@ BEGIN
  -- Existing erase_identity_v1/v2 deliberately use ON CONFLICT DO NOTHING.
  -- A repeated erasure must invalidate every preceding prospective consent,
  -- even where the immutable global tombstone already exists.
- UPDATE community_clips.erased_subjects SET last_erased_at=clock_timestamp() WHERE subject_hash=NEW.subject_hash;
+ UPDATE community_clips.erased_subjects SET last_erased_at=GREATEST(last_erased_at,clock_timestamp()) WHERE subject_hash=NEW.subject_hash;
  IF FOUND THEN
   UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid() WHERE subject_hash=NEW.subject_hash;
   -- BEFORE INSERT returns NULL on a repeated tombstone. The original
@@ -1246,3 +1249,51 @@ CREATE TRIGGER erasure_blocks_no_delete BEFORE DELETE ON community_clips.erasure
 CREATE TRIGGER erasure_blocks_no_truncate BEFORE TRUNCATE ON community_clips.erasure_blocks
  FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON FUNCTION community_clips.guard_erasure_tombstone() FROM PUBLIC;
+
+-- The live revoke port returns only the bound historical receipt metadata
+-- for its authenticated subject. The receipt is immutable even after a
+-- newer generation has been established.
+CREATE FUNCTION community_clips.reimport_revocation_journal(g text,uid bigint,gen uuid,op uuid)
+ RETURNS TABLE(consent_operation_id uuid,revoked_at timestamptz,source_restore_id uuid)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $f$
+ SELECT v.consent_operation_id,v.revoked_at,f.restore_id
+ FROM community_clips.reimport_consent_revocations v
+ JOIN community_clips.reimport_consent_receipts c ON (c.guild_id,c.operation_id)=(v.guild_id,v.consent_operation_id)
+ CROSS JOIN community_clips.privacy_restore_fence f
+ WHERE v.guild_id=g AND v.operation_id=op AND c.subject_hash=community_clips.subject_hash('discord:'||uid::text)
+ AND c.generation=gen AND c.purpose='web_manual_upload' AND f.singleton
+ $f$;
+REVOKE ALL ON FUNCTION community_clips.reimport_revocation_journal(text,bigint,uuid,uuid) FROM PUBLIC;
+-- A new positive consent requires the sealed transactional producer.
+-- Negative revocations may persist a detectable gap when keys are absent.
+CREATE FUNCTION community_clips.require_reimport_journal() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $f$
+DECLARE event_kind text;
+BEGIN
+ event_kind:=CASE TG_TABLE_NAME WHEN 'reimport_consent_receipts' THEN 'consent' ELSE 'revoke' END;
+ IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_journal_outbox j
+ WHERE j.domain='reimport_upload' AND j.tenant=NEW.guild_id AND j.operation_id=NEW.operation_id
+ AND j.kind=event_kind AND (event_kind='revoke' OR j.sealed_payload IS NOT NULL))
+ THEN RAISE EXCEPTION 'missing transactional reimport journal event' USING ERRCODE='23514'; END IF;
+ RETURN NULL;
+END $f$;
+CREATE CONSTRAINT TRIGGER reimport_consent_journal AFTER INSERT ON community_clips.reimport_consent_receipts
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION community_clips.require_reimport_journal();
+CREATE CONSTRAINT TRIGGER reimport_revocation_journal AFTER INSERT ON community_clips.reimport_consent_revocations
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION community_clips.require_reimport_journal();
+REVOKE ALL ON FUNCTION community_clips.require_reimport_journal() FROM PUBLIC;
+DO $acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+   GRANT EXECUTE ON FUNCTION community_clips.reimport_revocation_journal(text,bigint,uuid,uuid) TO deadlock;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT SELECT,INSERT ON community_clips.reimport_consent_receipts,community_clips.reimport_consent_revocations TO ccs_privacy_restore;
+   GRANT SELECT ON community_clips.submission_intents TO ccs_privacy_restore;
+   GRANT UPDATE(actor_id,creator_id,input,cancelled_at) ON community_clips.submission_intents TO ccs_privacy_restore;
+   GRANT EXECUTE ON FUNCTION community_clips.reimport_current_generation(text,text),community_clips.reimport_intent_allowed(text,text,text,uuid,timestamptz,jsonb) TO ccs_privacy_restore;
+ END IF;
+END $acl$;
+CREATE TRIGGER reimport_consent_recovery_bound BEFORE INSERT ON community_clips.reimport_consent_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER reimport_revocation_recovery_bound BEFORE INSERT ON community_clips.reimport_consent_revocations
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
