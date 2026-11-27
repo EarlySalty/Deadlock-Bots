@@ -1295,6 +1295,9 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1 AND delivered_at IS NOT NULL").bind(&publication).fetch_one(&pool).await.unwrap(),2);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
     println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
+    if std::env::var("CCS18_DRAIN_REGRESSION").as_deref() == Ok("1") {
+        drain_regression(&pool,pid).await;
+    }
     if std::env::var("CCS17_MONITOR").as_deref() == Ok("1")
         || std::env::var("CCS18_SOAK").as_deref() == Ok("1")
     {
@@ -1675,6 +1678,67 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
 }
 
 // Test-only full-duration scenario. No fixture acceleration of TTL/monitor leases.
+// Test-only drain accounting. Only the exact initial, validated publication
+// retention schedule may remain pending; future retries are never exempt.
+async fn drain_snapshot(pool: &sqlx::PgPool, publication: Uuid) -> Vec<Value> {
+    sqlx::query_scalar::<_,Value>(r#"SELECT jsonb_build_object(
+        'event_id',o.event_id,'request_id',o.request_id,'event_type',o.event_type,
+        'occurred_at',o.occurred_at,'not_before',o.not_before,'attempts',o.attempts,
+        'generation',o.lease_generation,'lease_until',o.lease_until,
+        'dead_letter',o.dead_letter,'delivered_at',o.delivered_at,
+        'reason',o.payload->>'reason','asset_ref',o.payload->>'asset_ref',
+        'receipts',(SELECT coalesce(jsonb_agg(d.consumer ORDER BY d.consumer),'[]')
+          FROM community_clips.delivery_log d WHERE (d.guild_id,d.event_id)=(o.guild_id,o.event_id)),
+        'scheduled',CASE WHEN o.event_type='retention.due' AND o.payload->>'reason'='published_ttl'
+          AND o.attempts=0 AND o.lease_generation=0 AND o.lease_until IS NULL
+          AND NOT o.dead_letter AND o.delivered_at IS NULL
+          AND o.not_before>clock_timestamp()+interval '180 seconds'
+          AND abs(extract(epoch FROM o.not_before-o.occurred_at)-1209600)<5
+          AND NOT EXISTS(SELECT 1 FROM community_clips.delivery_log d WHERE (d.guild_id,d.event_id)=(o.guild_id,o.event_id))
+          AND EXISTS(SELECT 1 FROM community_clips.publication_items i
+            JOIN community_clips.guild_clips c USING(guild_id,clip_id)
+            JOIN community_clips.sources s USING(guild_id,provider,source_id)
+            WHERE i.guild_id=o.guild_id AND i.publication_id=$1 AND s.blob_ref=o.payload->>'asset_ref')
+          THEN coalesce((o.payload->>'not_before')::timestamptz=o.not_before,false)
+          ELSE false END)
+        FROM community_clips.outbox o WHERE o.guild_id='123'
+        AND (o.delivered_at IS NULL OR o.dead_letter) ORDER BY o.event_id"#)
+        .bind(publication).fetch_all(pool).await.unwrap()
+}
+fn scheduled_baseline(rows: &[Value]) -> Vec<Value> {
+    let expected: Vec<_> = rows.iter().filter(|r| r["scheduled"]==true).cloned().collect();
+    assert_eq!(expected.len(),2,"expected exactly two published-original retention schedules: {rows:?}");
+    assert_ne!(expected[0]["asset_ref"],expected[1]["asset_ref"]);
+    expected
+}
+fn drain_complete(rows: &[Value], expected: &[Value]) -> bool {
+    rows == expected && expected.len()==2 && expected.iter().all(|r| r["scheduled"]==true)
+}
+async fn drain_regression(pool: &sqlx::PgPool, publication: Uuid) {
+    let rows=drain_snapshot(pool,publication).await;
+    let expected=scheduled_baseline(&rows);
+    assert_eq!(rows.len(),2,"old drain would reject both future events");
+    assert!(drain_complete(&rows,&expected));
+    for (field,value) in [
+        ("attempts",json!(1)),("generation",json!(1)),("dead_letter",json!(true)),
+        ("lease_until",json!("active")),("scheduled",json!(false)),
+        ("event_type",json!("creator.notify")),("event_id",json!("other")),
+        ("not_before",json!("changed")),("receipts",json!(["unexpected"])),
+        ("asset_ref",json!("wrong-asset")),("request_id",json!("different-operation"))
+    ] {
+        let mut changed=rows.clone();
+        changed[0][field]=value;
+        assert!(!drain_complete(&changed,&expected),"accepted changed {field}");
+    }
+    let mut extra=rows.clone(); extra.push(rows[0].clone());
+    assert!(!drain_complete(&extra,&expected));
+    assert!(!drain_complete(&rows[..1],&expected));
+    let claimable:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.claim_outbox_mode('123',60,true)").fetch_one(pool).await.unwrap();
+    assert_eq!(claimable,0);
+    assert_eq!(drain_snapshot(pool,publication).await,expected);
+    println!("CCS18 DRAIN REGRESSION PASS {}",json!(expected));
+}
+
 async fn soak18(
     c: &Client,
     runtime: &Runtime,
@@ -1708,6 +1772,8 @@ async fn soak18(
         file.sync_data().unwrap();
     };
 
+    let expected_retention=scheduled_baseline(&drain_snapshot(pool,pid).await);
+    log(&mut journal,json!({"event":"retention_baseline","rows":expected_retention}));
     effects.lock().unwrap().soak_oauth_actor = Some("321".into());
     let login = c
         .http
@@ -2185,13 +2251,15 @@ async fn soak18(
     let limit = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
         let active:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.health_episodes WHERE guild_id='123' AND code IN ('visibility','rights_gate','storage_budget') AND active").fetch_one(pool).await.unwrap();
-        let queued:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND delivered_at IS NULL AND NOT dead_letter").fetch_one(pool).await.unwrap();
-        if active == 0 && queued == 0 {
+        let rows=drain_snapshot(pool,pid).await;
+        let complete=drain_complete(&rows,&expected_retention);
+        log(&mut journal,json!({"event":"drain","active":active,"rows":rows,"complete":complete}));
+        if active == 0 && complete {
             break;
         }
         assert!(
             tokio::time::Instant::now() < limit,
-            "recovery/drain timeout: {active} active / {queued} queued"
+            "recovery/drain timeout: {active} active / rows {rows:?}"
         );
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
