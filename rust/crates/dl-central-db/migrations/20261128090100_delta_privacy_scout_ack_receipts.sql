@@ -9,7 +9,7 @@ ALTER TABLE community.scout_privacy_outbox
     ADD COLUMN ack_subject_tag bytea CHECK(octet_length(ack_subject_tag)=32),
     ADD CONSTRAINT scout_pending_proof_pair CHECK((ack_key_version IS NULL)=(ack_subject_tag IS NULL));
 CREATE TABLE community.scout_privacy_ack_receipts (
-    operation_id TEXT PRIMARY KEY CHECK (operation_id::uuid IS NOT NULL),
+    operation_id TEXT PRIMARY KEY CHECK (operation_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' AND operation_id <> '00000000-0000-0000-0000-000000000000'),
     consumer TEXT NOT NULL CHECK (consumer = 'twitch-scout'),
     tenant TEXT NOT NULL CHECK (tenant = 'global'),
     epoch BIGINT NOT NULL CHECK (epoch > 0),
