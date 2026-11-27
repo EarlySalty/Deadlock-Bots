@@ -291,6 +291,13 @@ impl Binding {
         let (version, value) = signer.split_once(':').ok_or(Error::Storage)?;
         let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
         let raw = hex::decode(value).map_err(|_| Error::Storage)?;
+        let keys = super::super::super::operating_value("CCS_WEB_INTENT_KEYS").ok_or(Error::Storage)?;
+        for entry in keys.split(';').skip(1) {
+            let (_, value) = entry.split_once(':').ok_or(Error::Storage)?;
+            if hex::decode(value).map_err(|_| Error::Storage)? == raw {
+                return Err(Error::Storage);
+            }
+        }
         Self::new(
             runtime,
             Arc::new(media::ReceiptSigner::new(version, raw).map_err(me)?),
@@ -376,7 +383,12 @@ impl Binding {
         let state = intent::current(&mut tx, &actor, op).await?;
         let receipt=match &state{
    intent::Status::Pending(s)=>sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)").bind(&p.guild_id).bind(op).bind(&s.actor_binding).bind(&s.rights_binding).bind(s.revision).fetch_optional(&mut *tx).await.map_err(db)?,
-   intent::Status::Accepted{..}=>None,
+   intent::Status::Accepted{grant,clip}=>{
+       let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g ON (g.guild_id,g.grant_id)=(c.guild_id,c.grant_id) JOIN community_clips.submission_intents i ON (i.guild_id,i.operation_id)=(w.guild_id,w.operation_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND w.consumed_clip=$3 AND w.consumed_grant=$4 AND i.actor_binding=w.actor_binding AND i.actor_key_version=w.actor_key_version AND i.rights_binding=w.rights_binding AND i.revision=w.intent_revision AND i.consumed_clip=w.consumed_clip AND i.consumed_grant=w.consumed_grant AND w.consumed_at IS NOT NULL AND c.rights='active' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            .bind(&p.guild_id).bind(op).bind(*clip).bind(*grant).fetch_one(&mut *tx).await.map_err(db)?;
+       if !current {return Err(Error::Rights);}
+       None
+   },
   };
         tx.commit().await.map_err(db)?;
         Ok((state, receipt))
@@ -489,8 +501,12 @@ impl SubmissionPort for Binding {
                 .map_err(|_| Error::Storage)?
                 .min(self.policy.runtime.worker.store.max_upload())
                 .to_string(),
-            providers: if cfg.allow_twitch && self.api.providers.enabled(e::ingress::Provider::Twitch) { vec![web::Provider::Twitch] } else { vec![] },
-            file_upload: cfg.allow_upload,
+            providers: if cfg.allow_twitch && self.policy.runtime.worker.store.admits_new()
+                && actor.creator_id.as_ref().and_then(|c|c.as_str().strip_prefix("twitch:"))
+                    .is_some_and(|id|self.api.providers.supports_creator(e::ingress::Provider::Twitch,id)) {
+                vec![web::Provider::Twitch]
+            } else { vec![] },
+            file_upload: cfg.allow_upload && self.policy.runtime.worker.store.admits_new(),
         })
     }
     async fn begin(&self, actor: &Actor, i: web::Intent) -> Result<Status, PortError> {
@@ -566,6 +582,7 @@ impl SubmissionPort for Binding {
             return Self::phase(op, Phase::Processing, 0);
         }
         let v = self.media_call(move |api| api.file_status(&p, op)).await?;
+        if matches!(&state,intent::Status::Pending(s) if s.upload_id.is_some_and(|id|id!=v.upload_id)) {return Err(Error::Rights.into());}
         Self::upload_status(op, &v)
     }
     async fn chunk(
@@ -577,13 +594,15 @@ impl SubmissionPort for Binding {
     ) -> Result<Status, PortError> {
         let p = principal(actor);
         let (state, receipt) = self.snapshot(&p, op).await?;
-        if !matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Upload{..})) || receipt.is_some() {
-            return Err(Error::Rights.into());
-        }
-        let v = self
-            .media_call(move |api| api.append_file(&p, op, offset, &bytes))
-            .await?;
-        Self::upload_status(op, &v)
+        let intent::Status::Pending(s) = state else {return Err(Error::Rights.into());};
+        if !matches!(&s.input.source, intent::Source::Upload{..}) || receipt.is_some() {return Err(Error::Rights.into());}
+        let expected = s.upload_id.ok_or(Error::Rights)?;
+        let v = self.media_call(move |api| {
+            if api.file_status(&p,op)?.upload_id!=expected {return Err(e::Error::Forbidden);}
+            api.append_file(&p,op,offset,&bytes)
+        }).await?;
+        if v.upload_id!=expected {return Err(Error::Rights.into());}
+        Self::upload_status(op,&v)
     }
     async fn complete(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
         let actor = self.policy.actor(&principal(actor)).await?;
@@ -601,7 +620,11 @@ impl SubmissionPort for Binding {
         if matches!(s.input.source, intent::Source::Twitch{..}) {
             self.media_call(move |api| api.import_provider(&p, op)).await?;
         } else {
-            self.media_call(move |api| api.complete_file(&p, op)).await?;
+            let expected=s.upload_id.ok_or(Error::Rights)?;
+            self.media_call(move |api| {
+                if api.file_status(&p,op)?.upload_id!=expected {return Err(e::Error::Forbidden);}
+                api.complete_file(&p,op)
+            }).await?;
         }
         self.status(&actor, op).await
     }

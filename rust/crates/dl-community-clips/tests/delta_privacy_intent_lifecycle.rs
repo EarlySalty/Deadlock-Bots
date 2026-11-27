@@ -67,4 +67,9 @@ async fn pending_intent_expiry_is_bounded_scrub_and_irreversible() {
     .execute(pool)
     .await
     .is_err());
+    assert!(sqlx::query("DELETE FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
+      .bind(one).execute(pool).await.is_err());
+    assert!(sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input)
+      VALUES('123',$1,1,floor(extract(epoch FROM clock_timestamp()))::bigint+600,1,repeat('a',64),1,repeat('b',64),repeat('c',64),'discord:42','twitch:123','{}'::jsonb)")
+      .bind(one).execute(pool).await.is_err());
 }

@@ -561,3 +561,126 @@ BEGIN
  END IF;
 END
 $native_acl$;
+
+-- Identity-only contract. No policy is activated by migration, and the
+-- normal service role cannot authorize minimization or manufacture receipts.
+CREATE TABLE community_clips.grant_minimization_policies(
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ role text NOT NULL CHECK(role IN ('actor','creator')),
+ revision bigint NOT NULL CHECK(revision>0),
+ approved_at timestamptz NOT NULL,
+ evidence_sha256 text NOT NULL CHECK(evidence_sha256~'^[0-9a-f]{64}$'),
+ active boolean NOT NULL DEFAULT false,
+ PRIMARY KEY(guild_id,role,revision)
+);
+CREATE UNIQUE INDEX grant_minimization_one_active ON community_clips.grant_minimization_policies(guild_id,role) WHERE active;
+CREATE TABLE community_clips.grant_minimization_receipts(
+ guild_id text NOT NULL,
+ event_id uuid NOT NULL,
+ role text NOT NULL CHECK(role IN ('actor','creator')),
+ policy_revision bigint NOT NULL,
+ key_version integer NOT NULL CHECK(key_version>0),
+ minimized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(guild_id,event_id,role),
+ FOREIGN KEY(guild_id,event_id) REFERENCES community_clips.grant_events,
+ FOREIGN KEY(guild_id,role,policy_revision) REFERENCES community_clips.grant_minimization_policies(guild_id,role,revision)
+);
+CREATE TRIGGER immutable_grant_minimization_receipt BEFORE UPDATE OR DELETE ON community_clips.grant_minimization_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE FUNCTION community_clips.guard_minimized_grant() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $min_guard$
+BEGIN
+ IF TG_OP<>'UPDATE' THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
+ IF (to_jsonb(NEW)-'actor_id'-'creator_id') IS DISTINCT FROM (to_jsonb(OLD)-'actor_id'-'creator_id')
+ OR (NEW.actor_id=OLD.actor_id AND NEW.creator_id=OLD.creator_id)
+ OR (NEW.actor_id<>OLD.actor_id AND NEW.creator_id<>OLD.creator_id)
+ THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
+ IF NEW.actor_id<>OLD.actor_id THEN
+  IF OLD.actor_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+   OR NEW.actor_id<>'erased:actor:'||OLD.event_id::text
+   OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts WHERE guild_id=OLD.guild_id AND event_id=OLD.event_id AND role='actor')
+  THEN RAISE EXCEPTION 'actor minimization receipt required' USING ERRCODE='23514'; END IF;
+ ELSE
+  IF OLD.creator_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+   OR NEW.creator_id<>'erased:creator:'||OLD.event_id::text
+   OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts WHERE guild_id=OLD.guild_id AND event_id=OLD.event_id AND role='creator')
+  THEN RAISE EXCEPTION 'creator minimization receipt required' USING ERRCODE='23514'; END IF;
+ END IF;
+ RETURN NEW;
+END $min_guard$;
+DROP TRIGGER immutable_grant ON community_clips.grant_events;
+CREATE TRIGGER immutable_grant BEFORE UPDATE OR DELETE ON community_clips.grant_events
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_minimized_grant();
+
+CREATE FUNCTION community_clips.minimize_grant_identity(g text,e uuid,r text,v integer,stag bytea,etag bytea,facts bytea)
+ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $minimize$
+DECLARE ev community_clips.grant_events%ROWTYPE; raw_subject text; p bigint; proof boolean;
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NOT community_clips.privacy_restore_ready() OR r NOT IN ('actor','creator') OR v IS NULL
+ OR octet_length(stag) IS DISTINCT FROM 32 OR octet_length(etag) IS DISTINCT FROM 32 OR octet_length(facts) IS DISTINCT FROM 32
+ THEN RETURN false; END IF;
+ SELECT revision INTO p FROM community_clips.grant_minimization_policies
+ WHERE guild_id=g AND role=r AND active FOR SHARE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO ev FROM community_clips.grant_events WHERE guild_id=g AND event_id=e FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ raw_subject:=CASE WHEN r='actor' THEN ev.actor_id ELSE ev.creator_id END;
+ IF raw_subject !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+ OR NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(raw_subject))
+ OR EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=g AND subject_hash=community_clips.subject_hash(raw_subject) AND acked_at IS NULL)
+ OR EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=g AND object_kind=r||'_evidence' AND expires_at>clock_timestamp())
+ THEN RETURN false; END IF;
+ -- Creator rights must already have been revoked; actor erasure alone
+ -- does not revoke a different creator's authorization.
+ IF r='creator' AND EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id=g AND grant_id=ev.grant_id AND status<>'revoked')
+ THEN RETURN false; END IF;
+ IF r='actor' THEN
+  SELECT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence WHERE guild_id=g AND event_id=e AND key_version=v
+   AND identity_kind='person' AND subject_tag=stag AND event_tag=etag AND facts_hash=facts AND erasure_requested_at IS NOT NULL) INTO proof;
+ ELSE
+  SELECT EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence WHERE guild_id=g AND event_id=e AND key_version=v
+   AND identity_kind='person' AND subject_tag=stag AND event_tag=etag AND facts_hash=facts AND erasure_requested_at IS NOT NULL) INTO proof;
+ END IF;
+ IF NOT proof THEN RETURN false; END IF;
+ INSERT INTO community_clips.grant_minimization_receipts(guild_id,event_id,role,policy_revision,key_version) VALUES(g,e,r,p,v);
+ IF r='actor' THEN
+  UPDATE community_clips.grant_events SET actor_id='erased:actor:'||e::text WHERE guild_id=g AND event_id=e;
+ ELSE
+  UPDATE community_clips.grant_events SET creator_id='erased:creator:'||e::text WHERE guild_id=g AND event_id=e;
+ END IF;
+ RETURN true;
+END $minimize$;
+REVOKE ALL ON community_clips.grant_minimization_policies,community_clips.grant_minimization_receipts FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_minimized_grant(),community_clips.minimize_grant_identity(text,uuid,text,integer,bytea,bytea,bytea) FROM PUBLIC;
+DO $min_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT ON community_clips.grant_minimization_receipts TO deadlock;
+  REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.grant_minimization_receipts,community_clips.grant_minimization_policies FROM deadlock;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_minimizer') THEN
+  GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_minimizer;
+  GRANT SELECT ON community_clips.grant_minimization_policies,community_clips.grant_minimization_receipts,community_clips.grant_events,
+    community_clips.license_versions,community_clips.grant_actor_evidence,community_clips.grant_creator_evidence,community_clips.erased_subjects,community_clips.privacy_deliveries,community_clips.retention_holds,community_clips.effective_grants TO ccs_privacy_minimizer;
+  GRANT EXECUTE ON FUNCTION community_clips.lock_privacy_fence(),community_clips.minimize_grant_identity(text,uuid,text,integer,bytea,bytea,bytea) TO ccs_privacy_minimizer;
+ END IF;
+END $min_acl$;
+ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_erasure_action_check;
+ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_erasure_action_check
+ CHECK(erasure_action IN ('redact_on_user_delete','delete_row_on_user_delete','retain_hash_only','retain_non_personal','manual_review','delete_after_bound_ack','project_and_delete_after_verified_cutover','minimize_after_verified_cutover'));
+UPDATE core.privacy_field_registry SET erasure_action='minimize_after_verified_cutover',
+ reason='Separate authenticated actor/creator projection, erased-subject fence, pending ACK and legal hold checks; identity-only minimization after approved role-specific cutover, immutable event facts retained'
+ WHERE schema_name='community_clips' AND table_name='grant_events' AND column_name IN ('actor_id','creator_id');
+
+CREATE FUNCTION community_clips.website_submission_ready(g text) RETURNS boolean
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $web_ready$
+ SELECT EXISTS(SELECT 1 FROM community_clips.submission_cutovers WHERE guild_id=g)
+$web_ready$;
+REVOKE ALL ON FUNCTION community_clips.website_submission_ready(text) FROM PUBLIC;
+DO $web_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.website_submission_ready(text) TO deadlock;
+ END IF;
+END $web_acl$;
