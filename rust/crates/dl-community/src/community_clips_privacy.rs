@@ -51,21 +51,25 @@ pub async fn export(
     discord_id: i64,
 ) -> Result<serde_json::Map<String, Value>, sqlx::Error> {
     let mut out = serde_json::Map::new();
+    let mut tx = pool.begin().await?;
     let available: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if !available {
         return Ok(out);
     }
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut *tx)
+        .await?;
     let mut subjects = vec![format!("discord:{discord_id}")];
     let linked: bool =
         sqlx::query_scalar("SELECT to_regclass('core.discord_platform_connections') IS NOT NULL")
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
     if linked {
-        let ids:Vec<String>=sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified").bind(discord_id).fetch_all(pool).await?;
+        let ids:Vec<String>=sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified").bind(discord_id).fetch_all(&mut *tx).await?;
         subjects.extend(ids.into_iter().map(|id| format!("twitch:{id}")));
     }
     for f in FIELDS {
@@ -73,13 +77,13 @@ pub async fn export(
         if f.raw_owner {
             rows = sqlx::query_scalar(f.projection)
                 .bind(discord_id.to_string())
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
         } else {
             for subject in &subjects {
                 let mut part: Vec<Value> = sqlx::query_scalar(f.projection)
                     .bind(subject)
-                    .fetch_all(pool)
+                    .fetch_all(&mut *tx)
                     .await?;
                 rows.append(&mut part);
             }
@@ -89,7 +93,7 @@ pub async fn export(
     let mut evidence = Vec::new();
     for subject in &subjects {
         evidence.extend(
-            dl_community_clips::rights::evidence::export_subject(pool, subject)
+            dl_community_clips::rights::evidence::export_subject_in_transaction(&mut tx, subject)
                 .await
                 .map_err(|_| sqlx::Error::Protocol("grant evidence export unavailable".into()))?,
         );
@@ -98,6 +102,13 @@ pub async fn export(
         "community_clips.grant_evidence".into(),
         Value::Array(evidence),
     );
+    let intents: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('guild_id',guild_id,'operation_id',operation_id,'created_at',created_at,'expires_epoch',expires_epoch,'cancelled_at',cancelled_at,'consumed_at',consumed_at) FROM community_clips.web_submission_intents WHERE actor_id=ANY($1) OR creator_id=ANY($1)")
+        .bind(&subjects).fetch_all(&mut *tx).await?;
+    out.insert(
+        "community_clips.web_submission_intents".into(),
+        Value::Array(intents),
+    );
+    tx.commit().await?;
     Ok(out)
 }
 

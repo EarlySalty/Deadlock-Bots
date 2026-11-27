@@ -1,5 +1,8 @@
 -- Expand: raw legacy fences remain authoritative until an approved, verified
 -- cutover. No secret material or implicit opt-in is persisted here.
+-- Reuse the raw expand row as the durable backfill work item. No second raw-ID queue.
+ALTER TABLE core.dm_optout ADD COLUMN protected_version integer CHECK(protected_version>0);
+CREATE INDEX dm_optout_protected_version_idx ON core.dm_optout(protected_version,user_id);
 CREATE TABLE core.dm_suppression_policy (
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
     active_version integer CHECK(active_version > 0),
@@ -42,6 +45,7 @@ CREATE FUNCTION core.dm_suppression_lookup(target bigint, versions integer[], ta
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags) THEN
    RAISE EXCEPTION 'DM suppression policy unavailable' USING ERRCODE='55000';
  END IF;
@@ -84,12 +88,14 @@ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM core.dm_suppression_lock(target);
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
     OR NOT EXISTS(SELECT 1 FROM core.dm_suppression_policy WHERE singleton AND active_version=active)
     OR NOT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target) THEN RETURN false; END IF;
  INSERT INTO core.dm_suppression(key_version,subject_tag)
  SELECT v,tag FROM unnest(versions,tags) AS t(v,tag) WHERE v=active
  ON CONFLICT DO NOTHING;
+ UPDATE core.dm_optout SET protected_version=active WHERE user_id=target;
  RETURN true;
 END
 $$;
@@ -101,6 +107,7 @@ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM core.dm_suppression_lock(target);
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
     OR core.dm_optout_active_source(target) IS NOT NULL THEN RETURN false; END IF;
  DELETE FROM core.dm_suppression s USING unnest(versions,tags) AS t(v,tag)

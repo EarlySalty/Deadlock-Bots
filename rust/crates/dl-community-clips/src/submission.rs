@@ -197,6 +197,27 @@ pub async fn submit_attested(
     let g = actor.guild_id.as_str();
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
+    let intent = crate::rights::web_intent::current(&mut tx, actor, operation).await?;
+    if &intent.attestation != attestation
+        || intent.creator_id != creator
+        || serde_json::to_value(&intent.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&input.credit).map_err(|_| Error::Invalid)?
+        || serde_json::to_value(&intent.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
+    {
+        return Err(Error::Rights);
+    }
+    match &intent.source {
+        crate::rights::web_intent::IntentSource::Upload { .. } if resolved.provider == "upload" => {
+        }
+        crate::rights::web_intent::IntentSource::Twitch { clip_id }
+            if resolved.provider == "twitch"
+                && resolved.source_id == *clip_id
+                && resolved.source_uri.as_deref()
+                    == Some(format!("https://clips.twitch.tv/{clip_id}").as_str()) => {}
+        _ => return Err(Error::Rights),
+    }
+
     attestation
         .require_current(&mut tx, g, &input.license_version)
         .await?;
@@ -211,9 +232,15 @@ pub async fn submit_attested(
         let grant:Uuid=serde_json::from_value(result.get("grant_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
         crate::rights::attestation::require_grant(&mut tx,g,grant).await?;
         let clip:Uuid=serde_json::from_value(result.get("clip_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
-        reviewed.consume(&mut tx,actor,operation,&creator,attestation,&resolved,grant,clip).await?;
+        if intent.consumed != Some((clip,grant)) {return Err(Error::Rights);}
+        // Exact durable committed replay. No new media verification, upload,
+        // grant, or external side effect is performed on a lost ACK.
+
         tx.commit().await.map_err(db)?;
         return Ok(result);
+    }
+    if intent.consumed.is_some() {
+        return Err(Error::Rights);
     }
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
     if exists {
@@ -237,6 +264,7 @@ pub async fn submit_attested(
             clip,
         )
         .await?;
+    crate::rights::web_intent::mark_consumed(&mut tx, actor, &intent, clip, grant).await?;
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,source_uri,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(g).bind(&resolved.provider).bind(&resolved.source_id).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).bind(&resolved.game_id).bind(resolved.created_at).bind(&resolved.title).bind(&resolved.source_uri).bind(duration).execute(&mut *tx).await.map_err(db)?;
     let credit = serde_json::to_value(resolved.credit).map_err(|_| Error::Invalid)?;

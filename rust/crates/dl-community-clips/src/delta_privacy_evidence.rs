@@ -144,17 +144,15 @@ const EVENT_QUERY:&str="SELECT e.actor_id,e.creator_id,
  FROM community_clips.grant_events e JOIN community_clips.license_versions l ON (e.guild_id,e.license_version)=(l.guild_id,l.version)
  WHERE e.guild_id=$1 AND e.event_id=$2";
 
-async fn project_role(
-    tx: &mut Transaction<'_, Postgres>,
+fn evidence_tags(
     ring: &Ring,
     role: Role,
+    version: i32,
     guild: &str,
     event: Uuid,
     subject: Option<&str>,
     facts: &[u8],
-    erased: Option<DateTime<Utc>>,
-) -> Result<(), Error> {
-    let version = ring.active;
+) -> Result<(&'static str, Option<Vec<u8>>, Vec<u8>), Error> {
     let kind = match subject {
         None => "absent",
         Some(s) if s.starts_with("system:") => "system",
@@ -182,6 +180,22 @@ async fn project_role(
                 .as_bytes(),
         ],
     )?;
+    Ok((kind, subject_tag, binding))
+}
+
+async fn project_role(
+    tx: &mut Transaction<'_, Postgres>,
+    ring: &Ring,
+    role: Role,
+    guild: &str,
+    event: Uuid,
+    subject: Option<&str>,
+    facts: &[u8],
+    erased: Option<DateTime<Utc>>,
+) -> Result<(), Error> {
+    let version = ring.active;
+    let (kind, subject_tag, binding) =
+        evidence_tags(ring, role, version, guild, event, subject, facts)?;
     let table = role.table();
     let insert=format!("INSERT INTO {table}(guild_id,event_id,key_version,identity_kind,subject_tag,event_tag,facts_hash,erasure_requested_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING");
@@ -254,6 +268,58 @@ pub async fn project_event(
     .await?;
     Ok(())
 }
+/// Verify every stored key version, not just the presence of a projection.
+pub async fn verify_event(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    event: Uuid,
+) -> Result<(), Error> {
+    let keys = KEYS.get().ok_or(Error::Forbidden)?;
+    let row: Event = sqlx::query_as(EVENT_QUERY)
+        .bind(guild)
+        .bind(event)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?
+        .ok_or(Error::NotFound)?;
+    for (role, ring, subject) in [
+        (Role::Actor, &keys.actor, row.actor_id.as_deref()),
+        (Role::Creator, &keys.creator, row.creator_id.as_deref()),
+    ] {
+        let q = format!("SELECT key_version,identity_kind,subject_tag,event_tag,facts_hash FROM {} WHERE guild_id=$1 AND event_id=$2", role.table());
+        let projections: Vec<(i32, String, Option<Vec<u8>>, Vec<u8>, Vec<u8>)> = sqlx::query_as(&q)
+            .bind(guild)
+            .bind(event)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db)?;
+        if projections.is_empty() {
+            return Err(Error::Rights);
+        }
+        for (version, kind, subject_tag, event_tag, facts) in projections {
+            let (expected_kind, expected_subject, expected_event) =
+                evidence_tags(ring, role, version, guild, event, subject, &row.facts_hash)?;
+            if kind != expected_kind
+                || subject_tag != expected_subject
+                || event_tag != expected_event
+                || facts != row.facts_hash
+            {
+                return Err(Error::Rights);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn verify_grant(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    grant: Uuid,
+) -> Result<(), Error> {
+    let event: Uuid = sqlx::query_scalar("SELECT event_id FROM community_clips.grant_events WHERE guild_id=$1 AND grant_id=$2 AND kind='grant'")
+        .bind(guild).bind(grant).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+    verify_event(tx, guild, event).await
+}
 /// Resume on missing active-version projections. Do not advance a cursor past
 /// failed events; existing immutable events and new concurrent writes stay visible.
 pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
@@ -298,15 +364,24 @@ pub async fn mark_erased(tx: &mut Transaction<'_, Postgres>, subject: &str) -> R
 /// Minimal role-specific authenticated subject lookup; no digest or other
 /// participant identity is included. Raw fallback only during expand.
 pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_json::Value>, Error> {
-    let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let mut tx = pool.begin().await.map_err(db)?;
     sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let result = export_subject_in_transaction(&mut tx, subject).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
+
+pub async fn export_subject_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: &str,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let guilds: Vec<String> =
         sqlx::query_scalar("SELECT guild_id FROM community_clips.guild_settings")
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(db)?;
     let mut out = Vec::new();
@@ -333,13 +408,23 @@ pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_js
                 .bind(tags)
                 .bind(role.name())
                 .bind(subject)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(db)?;
+            for row in &rows {
+                let event: Uuid =
+                    serde_json::from_value(row["event_id"].clone()).map_err(|_| Error::Storage)?;
+                // Legacy events without projections remain readable during expand.
+                // Once either projection exists, a partial or corrupt projection fails closed.
+                let projected: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence WHERE guild_id=$1 AND event_id=$2) OR EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence WHERE guild_id=$1 AND event_id=$2)")
+                    .bind(g).bind(event).fetch_one(&mut **tx).await.map_err(db)?;
+                if projected {
+                    verify_event(tx, g, event).await?;
+                }
+            }
             out.append(&mut rows);
         }
     }
-    tx.commit().await.map_err(db)?;
     Ok(out)
 }
 
