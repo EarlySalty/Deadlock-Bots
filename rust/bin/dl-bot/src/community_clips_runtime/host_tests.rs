@@ -779,6 +779,100 @@ async fn studio_local_host_auth_and_fanout() {
     super::super::team::monitor(&runtime).await.unwrap();
     assert!(!sqlx::query_scalar::<_,bool>("SELECT active FROM community_clips.health_episodes WHERE guild_id='123' AND code='storage_budget'").fetch_one(&pool).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) WHERE a.guild_id='123' AND h.code='storage_budget'").fetch_one(&pool).await.unwrap(),1);
+
+    // Optional bounded operational rehearsal: the actual periodic worker, not
+    // manual monitor invocations or forced retry timestamps.
+    if std::env::var("CCS_OPS_PERIODIC").as_deref() == Ok("1") {
+        let reserved = runtime.worker.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let p = e::Principal {
+                guild_id: "123".into(),
+                actor_id: "discord:42".into(),
+            };
+            let project = Uuid::new_v4();
+            let gate = ReservationFixtureGate(project);
+            for _ in 0..5 {
+                reserved
+                    .create(
+                        &p,
+                        e::store::CreateUpload {
+                            project_id: project,
+                            project_revision: 1,
+                            kind: e::Kind::FinalVideo,
+                            filename: "fixture.mp4".into(),
+                            size_bytes: 9_100_000,
+                            sha256: None,
+                            operation_key: Uuid::new_v4(),
+                        },
+                        &gate,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                reserved.storage_health("123").unwrap()["guild_reserved_bytes"],
+                "45500000"
+            );
+        })
+        .await
+        .unwrap();
+
+        let mut off = runtime.clone();
+        off.enabled = false;
+        mode.store(3, Ordering::SeqCst);
+        let baseline_effects = external.load(Ordering::SeqCst);
+        let began = tokio::time::Instant::now();
+        off.start_background();
+        let next_alert = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT a.alert_id FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) JOIN community_clips.outbox o ON (o.guild_id,o.event_id)=(a.guild_id,a.alert_id) WHERE a.guild_id='123' AND h.code='storage_budget' AND h.active AND a.alert_id<>$1 AND o.attempts>0 AND o.delivered_at IS NULL").bind(alert).fetch_optional(&pool).await.unwrap() {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }).await.expect("periodic monitor must open episode and worker attempt failed delivery");
+        assert_eq!(external.load(Ordering::SeqCst), baseline_effects);
+        println!(
+            "CCS OPS PERIODIC alarm queued after simulated Discord 503 at {:?}",
+            began.elapsed()
+        );
+        mode.store(0, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            loop {
+                if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1 AND delivered_at IS NOT NULL)").bind(next_alert).fetch_one(&pool).await.unwrap() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }).await.expect("periodic worker must retry without adjusting clock");
+        assert_eq!(external.load(Ordering::SeqCst), baseline_effects + 1);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.discord_effects WHERE guild_id='123' AND operation='team:'||$1::text AND state='sent')").bind(next_alert).fetch_one(&pool).await.unwrap());
+        println!(
+            "CCS OPS PERIODIC durable alert retry at {:?}",
+            began.elapsed()
+        );
+        let reserved = runtime.worker.store.clone();
+        tokio::task::spawn_blocking(move || {
+            reserved.reconcile(e::store::now() + 2, 1).unwrap();
+            assert_eq!(
+                reserved.storage_health("123").unwrap()["guild_reserved_bytes"],
+                "0"
+            );
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            loop {
+                if !sqlx::query_scalar::<_,bool>("SELECT active FROM community_clips.health_episodes WHERE guild_id='123' AND code='storage_budget'").fetch_one(&pool).await.unwrap() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }).await.expect("next actual periodic monitor tick must close storage episode");
+        assert_eq!(external.load(Ordering::SeqCst), baseline_effects + 1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.team_alerts a JOIN community_clips.health_episodes h ON (a.guild_id,a.subject_id)=(h.guild_id,h.episode_id) WHERE a.guild_id='123' AND h.code='storage_budget'").fetch_one(&pool).await.unwrap(),1);
+        println!("CCS OPS PERIODIC PASS: actual off worker, storage episode, durable retry, recovery at {:?}",began.elapsed());
+    }
+
     sqlx::query("SELECT community_clips.erase_identity('discord:42')")
         .execute(&pool)
         .await
