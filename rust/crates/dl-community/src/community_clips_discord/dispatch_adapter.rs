@@ -30,12 +30,15 @@ pub fn error_reply(err: Error) -> Response {
     })
 }
 
+/// Manual submissions now enter through the Website. Keep the exact legacy
+/// component routes registered so an already rendered panel/modal cannot fall
+/// through to another handler or create a new upload. No import or submit call.
 pub async fn dispatch(
     actor: &Actor,
     custom_id: &str,
-    data: Option<&Value>,
+    _data: Option<&Value>,
     settings: &impl SettingsPort,
-    submission: &impl SubmissionPort,
+    _submission: &impl SubmissionPort,
 ) -> Response {
     if custom_id != PANEL_ID && !custom_id.starts_with(FORM_PREFIX) {
         return Response::NotHandled;
@@ -47,29 +50,10 @@ pub async fn dispatch(
         Ok(s) => s,
         Err(e) => return error_reply(e),
     };
-    if custom_id == PANEL_ID {
-        if data.is_some() {
-            return error_reply(Error::Invalid);
-        }
-        return match modal(&s, actor) {
-            Ok(value) => Response::Modal(value),
-            Err(e) => error_reply(e),
-        };
+    if !s.enabled || s.guild_id != actor.guild_id || s.submit_channel_id != actor.channel_id {
+        return error_reply(Error::Forbidden);
     }
-    let Some(data) = data else {
-        return error_reply(Error::Invalid);
-    };
-    if data["custom_id"].as_str() != Some(custom_id) {
-        return error_reply(Error::Invalid);
-    }
-    let form = match decode_form(data) {
-        Ok(f) => f,
-        Err(e) => return error_reply(e),
-    };
-    match submit(&s, actor, form, submission).await {
-        Ok(_) => Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!"),
-        Err(e) => error_reply(e),
-    }
+    Response::Ephemeral(WEB_SUBMISSION_NOTICE)
 }
 
 /// Narrow E port. Only an attachment already resolved by Discord is handed over.

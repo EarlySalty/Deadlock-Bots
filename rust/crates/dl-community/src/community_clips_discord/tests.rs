@@ -166,8 +166,8 @@ fn panel_modal_one_unchecked_checkbox_and_upload() {
     let s = settings();
     let a = actor();
     assert_eq!(
-        panel(&s).unwrap()["components"][0]["components"][0]["custom_id"],
-        PANEL_ID
+        panel(&s).unwrap()["components"][0]["components"][0]["url"],
+        WEB_SUBMISSION_URL
     );
     let m = modal(&s, &a).unwrap();
     let rows = m["data"]["components"].as_array().unwrap();
@@ -403,78 +403,36 @@ fn raw_form(upload: bool) -> Value {
     data
 }
 #[tokio::test]
-async fn native_dispatch_routes_legacy_untouched_and_rejects_link() {
+async fn native_dispatch_routes_legacy_untouched_and_redirects_all_manual_forms() {
     use dispatch_adapter::{dispatch, Response};
     let s = settings();
     let a = actor();
     let m = Mock::default();
-    assert_eq!(
-        dispatch(&a, "clip_submit_btn_v1", None, &s, &m).await,
-        Response::NotHandled
-    );
-    assert_eq!(
-        dispatch(&a, "clip_vote_select_v1:42", None, &s, &m).await,
-        Response::NotHandled
-    );
-    assert!(matches!(
-        dispatch(&a, PANEL_ID, None, &s, &m).await,
-        Response::Modal(_)
-    ));
-    let raw = raw_form(false);
-    let id = raw["custom_id"].as_str().unwrap();
-    assert_eq!(
-        dispatch(&a, id, Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::Invalid)
-    );
-    assert_eq!(
-        dispatch(&a, id, Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::Invalid)
-    );
+    assert_eq!(dispatch(&a, "clip_submit_btn_v1", None, &s, &m).await, Response::NotHandled);
+    assert_eq!(dispatch(&a, "clip_vote_select_v1:42", None, &s, &m).await, Response::NotHandled);
+    assert_eq!(dispatch(&a, PANEL_ID, None, &s, &m).await, Response::Ephemeral(WEB_SUBMISSION_NOTICE));
+    for upload in [true, false] {
+        let raw = raw_form(upload);
+        let id = raw["custom_id"].as_str().unwrap();
+        assert_eq!(dispatch(&a, id, Some(&raw), &s, &m).await, Response::Ephemeral(WEB_SUBMISSION_NOTICE));
+        assert_eq!(dispatch(&a, id, None, &s, &m).await, Response::Ephemeral(WEB_SUBMISSION_NOTICE));
+    }
+    let mut wrong = a.clone();
+    wrong.guild_id = "999".into();
+    assert_eq!(dispatch(&wrong, PANEL_ID, None, &s, &m).await, dispatch_adapter::error_reply(Error::Forbidden));
+    let mut wrong = a.clone();
+    wrong.member_present = false;
+    assert_eq!(dispatch(&wrong, PANEL_ID, None, &s, &m).await, dispatch_adapter::error_reply(Error::Forbidden));
+    let mut wrong = a.clone();
+    wrong.channel_id = "999".into();
+    assert_eq!(dispatch(&wrong, PANEL_ID, None, &s, &m).await, dispatch_adapter::error_reply(Error::Forbidden));
+    let mut disabled = s.clone();
+    disabled.enabled = false;
+    assert_eq!(dispatch(&a, PANEL_ID, None, &disabled, &m).await, dispatch_adapter::error_reply(Error::Forbidden));
     assert_eq!(m.submissions.lock().unwrap().len(), 0);
     assert_eq!(*m.uploads.lock().unwrap(), 0);
 }
-#[tokio::test]
-async fn native_dispatch_rejects_spoofed_or_missing_resolved_attachment_and_missing_rights() {
-    use dispatch_adapter::{dispatch, Response};
-    let s = settings();
-    let a = actor();
-    let m = Mock::default();
-    let mut raw = raw_form(true);
-    let id = "ccs:v1:form:ddc-v1";
-    raw["resolved"]["attachments"]["432"]["id"] = json!("999");
-    assert_eq!(
-        dispatch(&a, id, Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::Invalid)
-    );
-    raw = raw_form(true);
-    raw["components"][3]["component"]["values"] = json!([]);
-    assert_eq!(
-        dispatch(&a, id, Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::Invalid)
-    );
-    assert_eq!(
-        dispatch(&a, id, None, &s, &m).await,
-        dispatch_adapter::error_reply(Error::Invalid)
-    );
-    raw = raw_form(true);
-    raw["custom_id"] = json!("ccs:v1:form:old");
-    assert_eq!(
-        dispatch(&a, "ccs:v1:form:old", Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::StaleLicense)
-    );
-    let mut wrong = a.clone();
-    wrong.guild_id = "999".into();
-    assert_eq!(
-        dispatch(&wrong, id, Some(&raw), &s, &m).await,
-        dispatch_adapter::error_reply(Error::Forbidden)
-    );
-    assert_eq!(*m.uploads.lock().unwrap(), 0);
-    assert!(m.submissions.lock().unwrap().is_empty());
-    assert!(matches!(
-        dispatch(&a, PANEL_ID, None, &s, &m).await,
-        Response::Modal(_)
-    ));
-}
+
 #[derive(Default)]
 struct FakeE(Mutex<HashMap<String, (String, u64)>>);
 #[async_trait]
@@ -502,7 +460,7 @@ impl dispatch_adapter::ConsentSubmission for Mock {
     }
 }
 #[tokio::test]
-async fn native_file_submission_e_and_a_receive_same_verified_operation_once() {
+async fn native_file_submission_cannot_reach_media_or_consent_even_on_replay() {
     use dispatch_adapter::{dispatch, Response, SubmissionBridge};
     let s = settings();
     let a = actor();
@@ -515,15 +473,9 @@ async fn native_file_submission_e_and_a_receive_same_verified_operation_once() {
     for _ in 0..2 {
         assert_eq!(
             dispatch(&a, id, Some(&raw), &s, &ports).await,
-            Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!")
+            Response::Ephemeral(WEB_SUBMISSION_NOTICE)
         );
     }
-    assert_eq!(ports.media.0.lock().unwrap().len(), 1);
-    let db = ports.consent.submissions.lock().unwrap();
-    assert_eq!(db.len(), 1);
-    let submit = db.values().next().unwrap();
-    assert_eq!(submit.source.upload_id.as_deref(), Some(CLIP));
-    assert_eq!(submit.source.url, None);
-    assert!(submit.rights_confirmation);
-    assert_eq!(submit.license_version, "ddc-v1");
+    assert!(ports.media.0.lock().unwrap().is_empty());
+    assert!(ports.consent.submissions.lock().unwrap().is_empty());
 }

@@ -1,7 +1,7 @@
 //! Integration adapter to the existing DiscordAdapter, global DM gate and A's
 //! durable receipt/authorization backend. Register only after A's wiring review.
 //! This file is deliberately not included in the independent test harness.
-use super::{Actor, Candidate, Claim, DeliveryPort, Effect, Error, Outcome, PANEL_ID};
+use super::{Actor, Candidate, Claim, DeliveryPort, Effect, Error, Outcome, is_submission_button};
 use async_trait::async_trait;
 use dl_discord::dm_gate::{DmError, DmIntent};
 use dl_discord::{BridgeInteraction, DiscordAdapter};
@@ -347,7 +347,7 @@ impl<A: Authority> DeliveryPort for RepoDelivery<A> {
                         rows.iter().any(|row| {
                             row["components"]
                                 .as_array()
-                                .is_some_and(|cs| cs.iter().any(|c| c["custom_id"] == PANEL_ID))
+                                .is_some_and(|cs| cs.iter().any(is_submission_button))
                         })
                     })
                 }) {
