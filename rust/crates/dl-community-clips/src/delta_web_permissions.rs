@@ -119,16 +119,16 @@ pub async fn check_subject(
     if !canonical_id(guild) || !canonical_id(subject) || roles.iter().any(|r| !canonical_id(r)) {
         return Err(Error::Forbidden);
     }
-    let row: Option<(bool, bool, bool, i64, bool)> = sqlx::query_as(
-        "SELECT s.enabled,s.owner_id=$2,NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)),coalesce(p.revision,0),EXISTS(SELECT 1 FROM community_clips.web_role_permissions r WHERE r.guild_id=s.guild_id AND r.role_id<>s.guild_id AND r.role_id=ANY($3) AND r.action=$4) FROM community_clips.guild_settings s LEFT JOIN community_clips.web_permission_policy p USING(guild_id) WHERE s.guild_id=$1")
-        .bind(guild).bind(subject).bind(roles).bind(action.as_str())
-        .fetch_optional(&mut **tx).await.map_err(super::db)?;
-    let (enabled, owner, unerased, revision, granted) = row.ok_or(Error::NotFound)?;
-    if !unerased || (!enabled && !action.safety()) || (!owner && (action.owner_only() || !granted))
-    {
-        return Err(Error::Forbidden);
-    }
-    Ok(revision)
+    let revision: Option<i64> =
+        sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,$4)")
+            .bind(guild)
+            .bind(subject)
+            .bind(roles)
+            .bind(action.as_str())
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(super::db)?;
+    revision.ok_or(Error::Forbidden)
 }
 pub async fn check_actor(
     tx: &mut Transaction<'_, Postgres>,
