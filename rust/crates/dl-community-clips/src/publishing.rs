@@ -794,8 +794,7 @@ impl Publisher {
                     sqlx::query("UPDATE community_clips.publication_intents SET lease_until=NULL,lease_token_hash=NULL,phase=NULL WHERE guild_id=$1 AND publication_id=$2").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
                     let request = review_id.to_string();
                     if let Some(url) = url {
-                        finalize_public(&mut tx, g, id, &url, &request).await?;
-                        editor::emit(&mut tx,g,&request,"publication.public",json!({"publication_id":id,"video_id":video,"visibility":visibility,"processing_status":"succeeded","lease_generation":generation+1})).await?;
+                        finalize_public(&mut tx, g, id, &url, &request, review_id).await?;
                     } else {
                         let revision:i64=sqlx::query_scalar("UPDATE community_clips.projects SET state='published',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 RETURNING revision").bind(g).bind(project).fetch_one(&mut *tx).await.map_err(db)?;
                         editor::emit(
@@ -1529,7 +1528,9 @@ impl Publisher {
             "uncertain" => "publication.uncertain",
             _ => "publication.processing",
         };
-        editor::emit(&mut tx,g,&event.request_id,event_type,json!({"publication_id":id,"video_id":video,"visibility":payload.visibility,"processing_status":payload.processing_status,"reason_code":payload.reason_code,"lease_generation":payload.lease_generation})).await?;
+        if state != "public" {
+            editor::emit(&mut tx,g,&event.request_id,event_type,json!({"publication_id":id,"video_id":video,"visibility":payload.visibility,"processing_status":payload.processing_status,"reason_code":payload.reason_code,"lease_generation":payload.lease_generation})).await?;
+        }
         if state == "uncertain" {
             sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES($1,$2,$3,'external_effect_unknown')").bind(g).bind(Uuid::new_v4()).bind(id).execute(&mut *tx).await.map_err(db)?;
         }
@@ -1555,7 +1556,7 @@ impl Publisher {
             }
         }
         if let Some(url) = public_url {
-            finalize_public(&mut tx, g, id, &url, &event.request_id).await?;
+            finalize_public(&mut tx, g, id, &url, &event.request_id, event.event_id).await?;
         }
         tx.commit().await.map_err(db)?;
         Ok(json!({"accepted":true,"duplicate":false,"state":state}))
@@ -1588,7 +1589,34 @@ async fn finalize_public(
     id: Uuid,
     url: &str,
     request: &str,
+    observation_id: Uuid,
 ) -> Result<(), Error> {
+    // Called only from the current accepted public result or confirmed
+    // read-only operator recovery. Persist the exact confirmation and its
+    // fanout event before changing downstream projections.
+    let confirmed=sqlx::query("INSERT INTO community_clips.publication_public_confirmations(guild_id,publication_id,event_id,observation_id,video_id,generation,content_identity,public_at)
+      SELECT p.guild_id,p.publication_id,$3,$4,p.video_id,p.lease_generation,i.content_identity,clock_timestamp()
+      FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id)
+      WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.state='public' AND p.privacy='public'
+      AND p.video_id IS NOT NULL AND i.content_identity IS NOT NULL
+      ON CONFLICT(guild_id,publication_id) DO NOTHING
+      RETURNING event_id,video_id,generation,encode(content_identity,'hex') AS content_identity,public_at")
+      .bind(g).bind(id).bind(Uuid::new_v4()).bind(observation_id).fetch_optional(&mut **tx).await.map_err(db)?;
+    let Some(confirmed) = confirmed else {
+        let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publication_public_confirmations c JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE c.guild_id=$1 AND c.publication_id=$2 AND c.video_id=p.video_id AND c.generation=p.lease_generation AND c.content_identity=i.content_identity AND c.observation_id=$3)")
+            .bind(g).bind(id).bind(observation_id).fetch_one(&mut **tx).await.map_err(db)?;
+        return if same { Ok(()) } else { Err(Error::Rights) };
+    };
+    let event_id: Uuid = confirmed.try_get("event_id").map_err(db)?;
+    let public_at: DateTime<Utc> = confirmed.try_get("public_at").map_err(db)?;
+    let generation: i64 = confirmed.try_get("generation").map_err(db)?;
+    let video: String = confirmed.try_get("video_id").map_err(db)?;
+    let content: String = confirmed.try_get("content_identity").map_err(db)?;
+    let payload = json!({"event_id":event_id,"guild_id":g,"publication_id":id,"video_id":video,"remote_id":video,
+        "visibility":"public","processing_status":"succeeded","lease_generation":generation,"generation":generation,
+        "content_identity":content,"public_at":public_at});
+    sqlx::query("INSERT INTO community_clips.outbox(guild_id,event_id,request_id,event_type,payload) VALUES($1,$2,$3,'publication.public',$4)")
+        .bind(g).bind(event_id).bind(request).bind(payload).execute(&mut **tx).await.map_err(db)?;
     let project:Uuid=sqlx::query_scalar("UPDATE community_clips.projects pr SET state='published',revision=revision+1 FROM community_clips.publications p WHERE p.guild_id=$1 AND p.publication_id=$2 AND (pr.guild_id,pr.project_id)=(p.guild_id,p.project_id) RETURNING pr.project_id").bind(g).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
     sqlx::query("UPDATE community_clips.guild_clips c SET editorial='used',revision=revision+1 FROM community_clips.publication_items i WHERE i.guild_id=$1 AND i.publication_id=$2 AND (c.guild_id,c.clip_id)=(i.guild_id,i.clip_id)").bind(g).bind(id).execute(&mut **tx).await.map_err(db)?;
     let candidates:Vec<Uuid>=sqlx::query_scalar("SELECT clip_id FROM community_clips.publication_items WHERE guild_id=$1 AND publication_id=$2 ORDER BY position").bind(g).bind(id).fetch_all(&mut **tx).await.map_err(db)?;
@@ -1623,7 +1651,7 @@ async fn finalize_public(
     // E validates reference counts, rights and live leases before deletion.
     let assets:Vec<String>=sqlx::query_scalar("SELECT DISTINCT s.blob_ref FROM community_clips.publication_items i JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND s.blob_ref IS NOT NULL").bind(g).bind(id).fetch_all(&mut **tx).await.map_err(db)?;
     for asset in assets {
-        let due = Utc::now() + chrono::Duration::days(14);
+        let due = public_at + chrono::Duration::days(14);
         sqlx::query("INSERT INTO community_clips.outbox(guild_id,event_id,request_id,event_type,payload,not_before) VALUES($1,$2,$3,'retention.due',$4,$5)").bind(g).bind(Uuid::new_v4()).bind(request).bind(json!({"asset_ref":asset,"not_before":due,"reason":"published_ttl"})).bind(due).execute(&mut **tx).await.map_err(db)?;
     }
 
