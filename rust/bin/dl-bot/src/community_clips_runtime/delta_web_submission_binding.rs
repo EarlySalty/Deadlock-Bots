@@ -431,6 +431,13 @@ impl Binding {
         self.policy.exact(&mut tx, p, op, &row).await?;
         let receipt=sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL,consumed_at IS NOT NULL FROM community_clips.web_media_receipts WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=$1 AND r.asset_ref=web_media_receipts.asset_ref::text)")
             .bind(&p.guild_id).bind(op).bind(&row.actor_binding).bind(&row.rights_binding).fetch_optional(&mut *tx).await.map_err(db)?;
+        if let Some((_, _, _, true)) = receipt {
+            let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND c.rights='active' AND g.status='active')")
+                .bind(&p.guild_id).bind(op).fetch_one(&mut *tx).await.map_err(db)?;
+            if !current {
+                return Err(Error::Rights);
+            }
+        }
         tx.commit().await.map_err(db)?;
         Ok((row, receipt))
     }
@@ -454,15 +461,13 @@ impl Binding {
         bytes: i64,
     ) -> Result<Status, PortError> {
         let p = principal(actor);
-        let api = self.api.clone();
         let p2 = p.clone();
-        let verified = tokio::task::spawn_blocking(move || {
-            let token = api.reviewed_receipt(&p2, op, asset)?;
-            api.verify_reviewed_receipt(&p2, op, asset, &token)
-        })
-        .await
-        .map_err(|_| Error::Storage)?
-        .map_err(me)?;
+        let verified = self
+            .media_call(move |api| {
+                let token = api.reviewed_receipt(&p2, op, asset)?;
+                api.verify_reviewed_receipt(&p2, op, asset, &token)
+            })
+            .await?;
         let proof: RightsAttestation =
             serde_json::from_value(row.attestation).map_err(|_| Error::Storage)?;
         let credit: Credit = serde_json::from_value(row.credit).map_err(|_| Error::Storage)?;
