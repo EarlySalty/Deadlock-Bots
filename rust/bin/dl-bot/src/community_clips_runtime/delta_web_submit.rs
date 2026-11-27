@@ -1,7 +1,7 @@
 //! Browser ingress for I2. The port is supplied by the integrated Privacy
 //! and Media authorities, never a browser or a mock in production. In its
 //! absence routes return unavailable; no grant, receipt or upload is fabricated.
-use super::{a, e, Runtime};
+use super::{a, e, ReimportSession, Runtime};
 use a::{
     contract::{Error, Snowflake},
     dashboard::VerifiedSession,
@@ -114,17 +114,37 @@ pub trait SubmissionPort: Send + Sync {
     fn reviewer_router(&self) -> Router {
         Router::new()
     }
-    async fn configuration(&self, actor: &Actor) -> Result<Configuration, PortError>;
-    async fn begin(&self, actor: &Actor, intent: Intent) -> Result<Status, PortError>;
-    async fn status(&self, actor: &Actor, operation: Uuid) -> Result<Status, PortError>;
+    async fn configuration(
+        &self,
+        actor: &Actor,
+        scope: Option<Uuid>,
+    ) -> Result<Configuration, PortError>;
+    async fn begin(
+        &self,
+        actor: &Actor,
+        intent: Intent,
+        scope: Option<Uuid>,
+    ) -> Result<Status, PortError>;
+    async fn status(
+        &self,
+        actor: &Actor,
+        operation: Uuid,
+        scope: Option<Uuid>,
+    ) -> Result<Status, PortError>;
     async fn chunk(
         &self,
         actor: &Actor,
         operation: Uuid,
         offset: u64,
         bytes: Bytes,
+        scope: Option<Uuid>,
     ) -> Result<Status, PortError>;
-    async fn complete(&self, actor: &Actor, operation: Uuid) -> Result<Status, PortError>;
+    async fn complete(
+        &self,
+        actor: &Actor,
+        operation: Uuid,
+        scope: Option<Uuid>,
+    ) -> Result<Status, PortError>;
 }
 #[derive(Clone)]
 struct Context {
@@ -294,10 +314,12 @@ async fn context(
 async fn configuration(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
 ) -> Response {
     let result = async {
         let (a, p) = context(c, s).await?;
-        p.configuration(&a).await
+        p.configuration(&a, scope.as_ref().map(|Extension(v)| v.0))
+            .await
     }
     .await;
     response(result)
@@ -305,13 +327,16 @@ async fn configuration(
 async fn begin(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
     Json(intent): Json<Intent>,
 ) -> Response {
     let result = async {
         let (a, p) = context(c, s).await?;
-        let cfg = p.configuration(&a).await?;
+        let cfg = p
+            .configuration(&a, scope.as_ref().map(|Extension(v)| v.0))
+            .await?;
         validate(&intent, &cfg)?;
-        p.begin(&a, intent).await
+        p.begin(&a, intent, scope.map(|Extension(v)| v.0)).await
     }
     .await;
     response(result)
@@ -319,11 +344,12 @@ async fn begin(
 async fn status(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
     Path(op): Path<Uuid>,
 ) -> Response {
     let result = async {
         let (a, p) = context(c, s).await?;
-        p.status(&a, op).await
+        p.status(&a, op, scope.map(|Extension(v)| v.0)).await
     }
     .await;
     response(result)
@@ -344,6 +370,7 @@ fn offset(h: &HeaderMap) -> Result<u64, Error> {
 async fn chunk(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
     Path(op): Path<Uuid>,
     h: HeaderMap,
     body: Bytes,
@@ -359,7 +386,8 @@ async fn chunk(
         }
         let off = offset(&h)?;
         let (a, p) = context(c, s).await?;
-        p.chunk(&a, op, off, body).await
+        p.chunk(&a, op, off, body, scope.map(|Extension(v)| v.0))
+            .await
     }
     .await;
     response(result)
@@ -367,11 +395,12 @@ async fn chunk(
 async fn complete(
     State(c): State<Context>,
     Extension(s): Extension<VerifiedSession>,
+    scope: Option<Extension<ReimportSession>>,
     Path(op): Path<Uuid>,
 ) -> Response {
     let result = async {
         let (a, p) = context(c, s).await?;
-        p.complete(&a, op).await
+        p.complete(&a, op, scope.map(|Extension(v)| v.0)).await
     }
     .await;
     response(result)

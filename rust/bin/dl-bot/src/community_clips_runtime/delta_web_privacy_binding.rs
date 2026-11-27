@@ -70,22 +70,46 @@ impl PrivacyBinding {
         actor.auto_eligible = false;
         Ok(actor)
     }
+    async fn scope_locked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        scope: Option<Uuid>,
+    ) -> Result<(), Error> {
+        let id = self.subject(actor)?;
+        let current:Option<(Option<Uuid>,)>=sqlx::query_as("SELECT b.reimport_generation FROM community_clips.erased_subjects e LEFT JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=$2 WHERE e.subject_hash=community_clips.subject_hash($1)")
+            .bind(actor.actor_id.as_str()).bind(&self.0.guild).fetch_optional(&mut **tx).await.map_err(db)?;
+        match (scope, current) {
+            (None, None) => (),
+            (Some(g), Some((Some(c),))) if g == c => (),
+            _ => return Err(Error::Forbidden),
+        }
+        if scope.is_some() {
+            let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL))").bind(id).fetch_one(&mut **tx).await.map_err(db)?;
+            if denied {
+                return Err(Error::Forbidden);
+            }
+        }
+        Ok(())
+    }
     async fn target(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         subjects: &[String],
         target: Uuid,
         clip: bool,
+        scope: Option<Uuid>,
     ) -> Result<String, Error> {
         let q = if clip {
-            "SELECT g.creator_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND g.creator_id=ANY($3)"
+            "SELECT g.creator_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND g.creator_id=ANY($3) AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM community_clips.submission_intents i WHERE i.guild_id=c.guild_id AND i.consumed_clip=c.clip_id AND i.consumed_grant=c.grant_id AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(g.creator_id))))"
         } else {
-            "SELECT creator_id FROM community_clips.effective_grants WHERE guild_id=$1 AND grant_id=$2 AND creator_id=ANY($3)"
+            "SELECT a.creator_id FROM community_clips.effective_grants a WHERE a.guild_id=$1 AND a.grant_id=$2 AND a.creator_id=ANY($3) AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM community_clips.submission_intents i WHERE i.guild_id=a.guild_id AND i.consumed_grant=a.grant_id AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(a.creator_id))))"
         };
         sqlx::query_scalar(q)
             .bind(&self.0.guild)
             .bind(target)
             .bind(subjects)
+            .bind(scope)
             .fetch_optional(&mut **tx)
             .await
             .map_err(db)?
@@ -94,13 +118,61 @@ impl PrivacyBinding {
 }
 #[async_trait::async_trait]
 impl PrivacyControl for PrivacyBinding {
-    async fn status(&self, actor: &Actor) -> Result<Value, Error> {
+    async fn status(&self, actor: &Actor, scope: Option<Uuid>) -> Result<Value, Error> {
         let id = self.subject(actor)?;
         let (mut tx, subjects) = self.link_fence(actor).await?;
         sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        self.scope_locked(&mut tx, actor, scope).await?;
+        if let Some(generation) = scope {
+            // Never redisclose pre-erasure grants/clips in this restricted
+            // session. Only new, generation-bound canonical submissions.
+            let grants:Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('grant_id',a.grant_id,'status',a.status,'mode',a.mode) ORDER BY a.grant_id),'[]'::jsonb) FROM community_clips.effective_grants a JOIN community_clips.submission_intents i ON (i.guild_id,i.consumed_grant)=(a.guild_id,a.grant_id) WHERE a.guild_id=$1 AND a.creator_id=$2 AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2))")
+                .bind(&self.0.guild).bind(actor.actor_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
+            let clips:Value=sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('clip_id',c.clip_id,'revision',c.revision,'rights',c.rights) ORDER BY c.clip_id),'[]'::jsonb) FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id) JOIN community_clips.submission_intents i ON (i.guild_id,i.consumed_grant,i.consumed_clip)=(c.guild_id,c.grant_id,c.clip_id) WHERE c.guild_id=$1 AND a.creator_id=$2 AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2))")
+                .bind(&self.0.guild).bind(actor.actor_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
+            let revocable: bool =
+                sqlx::query_scalar("SELECT community_clips.reimport_upload_revocable($1,$2,$3)")
+                    .bind(&self.0.guild)
+                    .bind(id)
+                    .bind(generation)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            let mut actions = vec!["revoke", "withdraw", "erase"];
+            if revocable {
+                actions.push("reimport_revoke");
+            }
+            let mut value = json!({"grants":grants,"clips":clips,"erase_status":"fenced","dm_status":"not_available","reimport_generation":generation,"reimport_ready":false});
+            if self.0.active()
+                && self
+                    .0
+                    .members
+                    .fresh(&self.0.guild, &id.to_string())
+                    .await
+                    .is_ok()
+            {
+                let mut member = actor.clone();
+                member.member = true;
+                if let Some((offer, ready)) =
+                    a::submission::intent::reimport::state(&self.0.pool, &member).await?
+                {
+                    if offer.generation != generation {
+                        return Err(Error::Forbidden);
+                    }
+                    value["reimport_ready"] = json!(ready);
+                    if !ready && !revocable {
+                        actions.push("reimport_consent");
+                        value["reimport_offer"] = json!(offer);
+                    }
+                }
+            }
+            value["allowed_actions"] = json!(actions);
+            return Ok(value);
+        }
         let grants: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('grant_id',grant_id,'status',status,'mode',mode) ORDER BY grant_id),'[]'::jsonb) FROM community_clips.effective_grants WHERE guild_id=$1 AND creator_id=ANY($2)")
             .bind(&self.0.guild).bind(&subjects).fetch_one(&mut *tx).await.map_err(db)?;
         let clips: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('clip_id',c.clip_id,'revision',c.revision,'rights',c.rights) ORDER BY c.clip_id),'[]'::jsonb) FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND g.creator_id=ANY($2)")
@@ -146,6 +218,7 @@ impl PrivacyControl for PrivacyBinding {
         actor: &Actor,
         operation: Uuid,
         cmd: PrivacyCommand,
+        scope: Option<Uuid>,
     ) -> Result<Value, Error> {
         let id = self.subject(actor)?;
         if operation.is_nil() {
@@ -153,6 +226,18 @@ impl PrivacyControl for PrivacyBinding {
         }
         let key = operation.to_string();
         let central = Central::new(self.0.pool.clone());
+        if scope.is_some()
+            && !matches!(
+                &cmd,
+                PrivacyCommand::ReimportConsent { .. }
+                    | PrivacyCommand::ReimportRevoke { .. }
+                    | PrivacyCommand::Erase { .. }
+                    | PrivacyCommand::Revoke { .. }
+                    | PrivacyCommand::Withdraw { .. }
+            )
+        {
+            return Err(Error::Forbidden);
+        }
         match cmd {
             PrivacyCommand::DmOptOut => {
                 dl_central_db::dm_optout::set_dm_opted_out(&self.0.pool, id as u64, "ccs_web")
@@ -162,7 +247,21 @@ impl PrivacyControl for PrivacyBinding {
             }
             PrivacyCommand::Revoke { grant_id } => {
                 let (mut tx, subjects) = self.link_fence(actor).await?;
-                let creator = self.target(&mut tx, &subjects, grant_id, false).await?;
+                self.scope_locked(&mut tx, actor, scope).await?;
+                let subject_only = vec![actor.actor_id.as_str().to_owned()];
+                let creator = self
+                    .target(
+                        &mut tx,
+                        if scope.is_some() {
+                            &subject_only
+                        } else {
+                            &subjects
+                        },
+                        grant_id,
+                        false,
+                        scope,
+                    )
+                    .await?;
                 let result = central
                     .revoke(&Self::scoped(actor, &creator)?, grant_id, &key)
                     .await?;
@@ -171,7 +270,21 @@ impl PrivacyControl for PrivacyBinding {
             }
             PrivacyCommand::Withdraw { clip_id, revision } => {
                 let (mut tx, subjects) = self.link_fence(actor).await?;
-                let creator = self.target(&mut tx, &subjects, clip_id, true).await?;
+                self.scope_locked(&mut tx, actor, scope).await?;
+                let subject_only = vec![actor.actor_id.as_str().to_owned()];
+                let creator = self
+                    .target(
+                        &mut tx,
+                        if scope.is_some() {
+                            &subject_only
+                        } else {
+                            &subjects
+                        },
+                        clip_id,
+                        true,
+                        scope,
+                    )
+                    .await?;
                 let result = central
                     .withdraw(&Self::scoped(actor, &creator)?, clip_id, revision, &key)
                     .await?;
@@ -192,7 +305,8 @@ impl PrivacyControl for PrivacyBinding {
                 if !self.0.active() {
                     return Err(Error::Forbidden);
                 }
-                let (tx, subjects) = self.link_fence(actor).await?;
+                let (mut tx, subjects) = self.link_fence(actor).await?;
+                self.scope_locked(&mut tx, actor, None).await?;
                 if subjects.len() != 2 {
                     return Err(Error::Forbidden);
                 }
@@ -239,6 +353,7 @@ impl PrivacyControl for PrivacyBinding {
             }
             PrivacyCommand::Erase { confirmed: true } => {
                 let (mut tx, subjects) = self.link_fence(actor).await?;
+                self.scope_locked(&mut tx, actor, scope).await?;
                 // QA re-exports the existing CCS erasure authority, including
                 // its voter-erasure hook. Never call global account deletion.
                 dl_community::erase_community_clips_subjects(&mut tx, &subjects)
@@ -275,9 +390,45 @@ impl PrivacyControl for PrivacyBinding {
                 }
                 Ok(json!({"dm_status":"enabled"}))
             }
-            // No stale replay may clear a later suppression or reimport fence.
-            // These require an atomic purpose-specific receipt from PRIVACY.
-            PrivacyCommand::ReimportConsent { .. } => Err(Error::Forbidden),
+            PrivacyCommand::ReimportRevoke {
+                confirmed: true,
+                generation,
+            } => {
+                if scope != Some(generation) {
+                    return Err(Error::Forbidden);
+                }
+                let (mut tx, _) = self.link_fence(actor).await?;
+                self.scope_locked(&mut tx, actor, scope).await?;
+                a::submission::intent::reimport::revoke(&self.0.pool, actor, generation, operation)
+                    .await?;
+                tx.commit().await.map_err(db)?;
+                Ok(json!({"reimport_ready":false,"reauthenticate":true}))
+            }
+            PrivacyCommand::ReimportConsent {
+                confirmed: true,
+                offer,
+                prospective_only: true,
+            } => {
+                if !self.0.active() || !actor.member || scope != Some(offer.generation) {
+                    return Err(Error::Forbidden);
+                }
+                let (mut tx, _) = self.link_fence(actor).await?;
+                self.scope_locked(&mut tx, actor, scope).await?;
+                // The canonical authority verifies current policy, consent,
+                // receipt HMAC, erasure generation and pending ACK atomically.
+                a::submission::intent::reimport::confirm(
+                    &self.0.pool,
+                    actor,
+                    operation,
+                    &offer,
+                    true,
+                )
+                .await?;
+                tx.commit().await.map_err(db)?;
+                Ok(
+                    json!({"reimport_ready":true,"purpose":"web_manual_upload","prospective_only":true}),
+                )
+            }
             _ => Err(Error::Invalid),
         }
     }

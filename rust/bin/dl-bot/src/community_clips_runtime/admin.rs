@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
+/// Server-authenticated purpose-bound audience, never client-supplied.
+#[derive(Clone, Copy)]
+pub(super) struct ReimportSession(pub Uuid);
 #[derive(Clone)]
 struct Host {
     runtime: Runtime,
@@ -310,11 +313,54 @@ async fn complete(
         Err(_) if !h.editorial && historical(&h, &identity.discord_id).await => (),
         Err(e::Error::Provider) => return unavailable(),
         Err(_) => return fail(),
+    };
+    let Ok(uid) = identity.discord_id.parse::<i64>() else {
+        return fail();
+    };
+    if uid <= 0 || uid.to_string() != identity.discord_id {
+        return fail();
     }
     let t = token();
     let csrf = csrf_hash(&csrf_token(&h, &t));
-    if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) SELECT $1,$2,$3,$4 WHERE NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$3))")
-        .bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).bind(identity.discord_id).bind(csrf).execute(&h.runtime.pool).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
+    // Serialize issuance with erasure. Existing sessions never become
+    // recovery sessions, and a new erased subject can authenticate only
+    // for the explicit privacy purpose, not voting, studio or legacy self.
+    let Ok(mut tx) = h.runtime.pool.begin().await else {
+        return unavailable();
+    };
+    if sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return unavailable();
+    }
+    let scope_row=match sqlx::query_as::<_,(Option<Uuid>,)>("SELECT b.reimport_generation FROM community_clips.erased_subjects e LEFT JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=$2 WHERE e.subject_hash=community_clips.subject_hash('discord:'||$1::bigint::text)")
+        .bind(uid).bind(&h.runtime.guild).fetch_optional(&mut *tx).await {
+        Ok(v)=>v,Err(_)=>return unavailable(),
+    };
+    let generation = match scope_row {
+        Some((Some(g),)) => Some(g),
+        Some((None,)) => return fail(),
+        None => None,
+    };
+    if generation.is_some() {
+        if h.editorial || destination_key != "privacy" {
+            return fail();
+        }
+        let allowed=sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL))")
+            .bind(uid).fetch_one(&mut *tx).await;
+        if !matches!(allowed, Ok(true)) {
+            return fail();
+        }
+    }
+    let age = if generation.is_some() { 900 } else { 28800 };
+    if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision))")
+        .bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).bind(identity.discord_id).bind(csrf)
+        .bind(generation).bind(age as f64).execute(&mut *tx).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
+    if tx.commit().await.is_err() {
+        return unavailable();
+    }
     let destination = if h.editorial {
         if h.runtime.active() {
             format!("/community-clips/{}/", h.runtime.guild)
@@ -334,22 +380,73 @@ async fn complete(
         Redirect::to(&destination).into_response(),
         h.session_cookie(),
         &t,
-        28800,
+        age,
     );
     issue(r, h.oauth_cookie(), "", 0)
+}
+fn reimport_path(path: &str, session: &str, logout: &str) -> bool {
+    path == session
+        || path == logout
+        || matches!(
+            path,
+            "/community-clips/self/privacy/api/status"
+                | "/community-clips/self/privacy/api/commands"
+                | "/community-clips/submit/api/config"
+                | "/community-clips/submit/api/operations"
+        )
+        || path
+            .strip_prefix("/community-clips/submit/api/operations/")
+            .is_some_and(|suffix| {
+                let op = suffix.strip_suffix("/complete").unwrap_or(suffix);
+                Uuid::parse_str(op).is_ok_and(|id| !id.is_nil() && id.to_string() == op)
+            })
+}
+#[cfg(test)]
+mod reimport_path_tests {
+    use super::reimport_path;
+    #[test]
+    fn restricted_session_routes_do_not_cross_audiences() {
+        let ok = |p| reimport_path(p, "/community-clips/session", "/community-clips/logout");
+        assert!(ok("/community-clips/session"));
+        assert!(ok("/community-clips/logout"));
+        assert!(ok("/community-clips/self/privacy/api/status"));
+        assert!(ok("/community-clips/self/privacy/api/commands"));
+        assert!(ok("/community-clips/submit/api/config"));
+        assert!(ok("/community-clips/submit/api/operations"));
+        assert!(ok(
+            "/community-clips/submit/api/operations/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/complete"
+        ));
+        for p in [
+            "/community-clips/vote/api/ballots",
+            "/community-clips/123/api/projects",
+            "/community-clips/team/api/inbox",
+            "/community-clips/self/api/grants",
+            "/community-clips/submit/api/operations/00000000-0000-0000-0000-000000000000",
+            "/community-clips/submit/api/operations/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/other",
+        ] {
+            assert!(!ok(p), "{p}");
+        }
+    }
 }
 async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Response {
     req.extensions_mut().remove::<VerifiedSession>();
     req.extensions_mut().remove::<Actor>();
+    req.extensions_mut().remove::<ReimportSession>();
     let Some(t) = cookie(req.headers(), h.session_cookie()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let row=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
-    let (id, stored_csrf) = match row {
+    let row=sqlx::query_as::<_,(String,String,Option<Uuid>)>("SELECT discord_id,csrf_token,s.reimport_generation FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND ((s.reimport_generation IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))) OR (s.reimport_generation IS NOT NULL AND EXISTS(SELECT 1 FROM community_clips.erasure_blocks b WHERE b.guild_id=s.guild_id AND b.subject_hash=community_clips.subject_hash('discord:'||s.discord_id) AND b.reimport_generation=s.reimport_generation) AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id::text=s.discord_id AND (u.opted_out OR u.deleted_at IS NOT NULL))))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
+    let (id, stored_csrf, generation) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return unavailable(),
     };
+    if let Some(generation) = generation {
+        if h.editorial || !reimport_path(req.uri().path(), h.session_path(), h.logout_path()) {
+            return fail();
+        }
+        req.extensions_mut().insert(ReimportSession(generation));
+    }
     let csrf = csrf_token(&h, &t);
     if stored_csrf != csrf_hash(&csrf) {
         return fail();
