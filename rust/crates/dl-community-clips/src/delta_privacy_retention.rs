@@ -1,0 +1,318 @@
+//! O4 deadline computation. A policy decision never deletes media by itself;
+//! E must recheck the decision revision, shared refs, leases, and safety fence.
+use crate::{contract::Error, store::db};
+use chrono::{DateTime, Duration, Months, Utc};
+use sqlx::{Postgres, Transaction};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataKind {
+    UsedOriginal,
+    UnpublishedOriginal,
+    Zip,
+    FinalVideo,
+    Project,
+    Backup,
+    PublishedEvidence,
+    UnpublishedEvidence,
+    DeletionReceipt,
+    DmSuppression,
+    ReimportFence,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightsState {
+    Valid,
+    Revoked,
+    Erased,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectState {
+    Preparing,
+    Editing,
+    Review,
+    Ready,
+    Publishing,
+    Draft,
+    Published,
+    Blocked,
+}
+#[derive(Debug, Clone)]
+pub struct ProjectNeed {
+    pub state: ProjectState,
+    pub needed: bool,
+    pub reviewed_at: DateTime<Utc>,
+    pub review_until: DateTime<Utc>,
+}
+#[derive(Debug, Clone)]
+pub struct Hold {
+    pub approved_at: DateTime<Utc>,
+    pub review_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone)]
+pub struct Facts {
+    pub kind: DataKind,
+    pub subject_revision: i64,
+    pub rights: RightsState,
+    /// Actual authoritative event for this datakind, not a last-access time.
+    pub anchor: Option<DateTime<Utc>>,
+    /// For published evidence, all relevant publications must have ended.
+    pub publication_still_public: bool,
+    pub active_need: Option<ProjectNeed>,
+    pub hold: Option<Hold>,
+    pub pending_ack: bool,
+    /// Only a verified purpose-specific explicit new consent may clear a
+    /// suppression or reimport fence. Membership and generic opt-in are not it.
+    pub explicit_purpose_consent: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    RetainUntil,
+    RetainPendingAck,
+    RetainActiveProject,
+    RetainLegalHold,
+    RetainFence,
+    RetainPublicEvidence,
+    Due,
+    ReviewRequired,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub policy_revision: i64,
+    pub subject_revision: i64,
+    pub kind: DataKind,
+    pub deadline: Option<DateTime<Utc>>,
+    pub disposition: Disposition,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    revision: i64,
+    project_review_days: i64,
+}
+impl Policy {
+    /// No defaults for the proposed start points or unapproved policy.
+    pub async fn load(tx: &mut Transaction<'_, Postgres>) -> Result<Self, Error> {
+        let row:Option<(i64,i32)>=sqlx::query_as("SELECT revision,project_review_days FROM community_clips.retention_policies
+        WHERE active AND approved_at IS NOT NULL AND unpublished_from_submission AND export_from_creation
+          AND final_from_public AND project_from_completion AND backup_from_creation AND receipt_from_full_ack")
+          .fetch_optional(&mut **tx).await.map_err(db)?;
+        let (revision, review) = row.ok_or(Error::Forbidden)?;
+        if revision <= 0 || !(1..=90).contains(&review) {
+            return Err(Error::Forbidden);
+        }
+        Ok(Self {
+            revision,
+            project_review_days: i64::from(review),
+        })
+    }
+    pub fn decide(&self, f: &Facts, now: DateTime<Utc>) -> Decision {
+        let decision = |disposition, deadline| Decision {
+            policy_revision: self.revision,
+            subject_revision: f.subject_revision,
+            kind: f.kind,
+            deadline,
+            disposition,
+        };
+        use DataKind::*;
+        use Disposition::*;
+        if f.subject_revision <= 0 || self.revision <= 0 {
+            return decision(ReviewRequired, None);
+        }
+        if f.pending_ack {
+            return decision(RetainPendingAck, None);
+        }
+        if matches!(f.kind, DmSuppression | ReimportFence) {
+            return decision(
+                if f.explicit_purpose_consent {
+                    Due
+                } else {
+                    RetainFence
+                },
+                None,
+            );
+        }
+        if let Some(h) = &f.hold {
+            if h.approved_at > now || h.approved_at >= h.review_at || h.review_at > h.expires_at {
+                return decision(ReviewRequired, None);
+            }
+            if now < h.expires_at {
+                return if now >= h.review_at {
+                    decision(ReviewRequired, Some(h.review_at))
+                } else {
+                    decision(RetainLegalHold, Some(h.review_at))
+                };
+            }
+        }
+        if f.kind == PublishedEvidence && f.publication_still_public {
+            return decision(RetainPublicEvidence, None);
+        }
+        // Rights uncertainty blocks exposure and destructive execution; a
+        // known revoke/erase overrides an active-project exception.
+        if matches!(
+            f.kind,
+            UsedOriginal | UnpublishedOriginal | Zip | FinalVideo | Project
+        ) {
+            match f.rights {
+                RightsState::Unknown => return decision(ReviewRequired, None),
+                RightsState::Revoked | RightsState::Erased => return decision(Due, Some(now)),
+                RightsState::Valid => {}
+            }
+        }
+        let Some(anchor) = f.anchor.filter(|d| *d <= now) else {
+            return decision(ReviewRequired, None);
+        };
+        let deadline = match f.kind {
+            UsedOriginal => anchor.checked_add_signed(Duration::days(14)),
+            UnpublishedOriginal => anchor.checked_add_signed(Duration::days(90)),
+            Zip => anchor.checked_add_signed(Duration::days(7)),
+            FinalVideo | Backup => anchor.checked_add_signed(Duration::days(30)),
+            Project => anchor.checked_add_signed(Duration::days(180)),
+            PublishedEvidence | UnpublishedEvidence | DeletionReceipt => {
+                anchor.checked_add_months(Months::new(36))
+            }
+            DmSuppression | ReimportFence => None,
+        };
+        let Some(due) = deadline else {
+            return decision(ReviewRequired, None);
+        };
+        if f.kind == UnpublishedOriginal && now >= due {
+            if let Some(p) = &f.active_need {
+                let active = matches!(
+                    p.state,
+                    ProjectState::Preparing
+                        | ProjectState::Editing
+                        | ProjectState::Review
+                        | ProjectState::Ready
+                        | ProjectState::Publishing
+                );
+                if active && p.needed {
+                    let review_limit = p
+                        .reviewed_at
+                        .checked_add_signed(Duration::days(self.project_review_days));
+                    if p.reviewed_at <= now
+                        && p.review_until > now
+                        && review_limit.is_some_and(|x| p.review_until <= x)
+                    {
+                        return decision(RetainActiveProject, Some(p.review_until));
+                    }
+                    // An overdue review is not another automatic extension.
+                    return decision(ReviewRequired, Some(due));
+                }
+            }
+        }
+        decision(if now >= due { Due } else { RetainUntil }, Some(due))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn at() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2024-02-29T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+    fn facts(kind: DataKind) -> Facts {
+        Facts {
+            kind,
+            subject_revision: 1,
+            rights: RightsState::Valid,
+            anchor: Some(at()),
+            publication_still_public: false,
+            active_need: None,
+            hold: None,
+            pending_ack: false,
+            explicit_purpose_consent: false,
+        }
+    }
+    fn policy() -> Policy {
+        Policy {
+            revision: 2,
+            project_review_days: 7,
+        }
+    }
+    #[test]
+    fn exact_deadline_boundaries_and_calendar_years() {
+        for (k, days) in [
+            (DataKind::UsedOriginal, 14),
+            (DataKind::UnpublishedOriginal, 90),
+            (DataKind::Zip, 7),
+            (DataKind::FinalVideo, 30),
+            (DataKind::Backup, 30),
+            (DataKind::Project, 180),
+        ] {
+            let due = at() + Duration::days(days);
+            assert_eq!(
+                policy()
+                    .decide(&facts(k), due - Duration::microseconds(1))
+                    .disposition,
+                Disposition::RetainUntil
+            );
+            assert_eq!(
+                policy().decide(&facts(k), due).disposition,
+                Disposition::Due
+            );
+        }
+        let due = at().checked_add_months(Months::new(36)).unwrap();
+        for k in [
+            DataKind::PublishedEvidence,
+            DataKind::UnpublishedEvidence,
+            DataKind::DeletionReceipt,
+        ] {
+            assert_eq!(policy().decide(&facts(k), due).deadline, Some(due));
+        }
+        let mut public = facts(DataKind::PublishedEvidence);
+        public.publication_still_public = true;
+        assert_eq!(
+            policy().decide(&public, due).disposition,
+            Disposition::RetainPublicEvidence
+        );
+    }
+    #[test]
+    fn active_need_hold_revocation_and_pending_ack_precedence() {
+        let now = at() + Duration::days(91);
+        let mut f = facts(DataKind::UnpublishedOriginal);
+        f.active_need = Some(ProjectNeed {
+            state: ProjectState::Editing,
+            needed: true,
+            reviewed_at: now - Duration::days(1),
+            review_until: now + Duration::days(1),
+        });
+        assert_eq!(
+            policy().decide(&f, now).disposition,
+            Disposition::RetainActiveProject
+        );
+        f.rights = RightsState::Revoked;
+        assert_eq!(policy().decide(&f, now).disposition, Disposition::Due);
+        f.pending_ack = true;
+        assert_eq!(
+            policy().decide(&f, now).disposition,
+            Disposition::RetainPendingAck
+        );
+        f.pending_ack = false;
+        f.hold = Some(Hold {
+            approved_at: now - Duration::days(1),
+            review_at: now + Duration::days(1),
+            expires_at: now + Duration::days(2),
+        });
+        assert_eq!(
+            policy().decide(&f, now).disposition,
+            Disposition::RetainLegalHold
+        );
+        f.hold = None;
+        f.rights = RightsState::Valid;
+        f.active_need.as_mut().unwrap().state = ProjectState::Draft;
+        assert_eq!(policy().decide(&f, now).disposition, Disposition::Due);
+    }
+    #[test]
+    fn purpose_fences_do_not_expire_or_inherit_consent() {
+        for k in [DataKind::DmSuppression, DataKind::ReimportFence] {
+            let mut f = facts(k);
+            let now = at() + Duration::days(10000);
+            assert_eq!(
+                policy().decide(&f, now).disposition,
+                Disposition::RetainFence
+            );
+            f.explicit_purpose_consent = true;
+            assert_eq!(policy().decide(&f, now).disposition, Disposition::Due);
+        }
+    }
+}

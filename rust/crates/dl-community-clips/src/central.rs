@@ -59,18 +59,25 @@ impl Central {
         let fingerprint =
             Sha256::digest(serde_json::to_vec(&(manual, &event)).map_err(|_| Error::Invalid)?)
                 .to_vec();
-        sqlx::query_scalar("SELECT community_clips.ingest_twitch($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(event.guild_id.as_str())
-            .bind(event.event_id)
-            .bind(event.request_id)
-            .bind(proof.grant_id)
-            .bind(i64::try_from(proof.grant_revision).map_err(|_| Error::Invalid)?)
-            .bind(source)
-            .bind(manual)
-            .bind(fingerprint)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)
+        let store = Store::new(self.pool.clone());
+        let mut tx = store.lock(&event.guild_id).await?;
+        crate::rights::attestation::require_grant(&mut tx, event.guild_id.as_str(), proof.grant_id)
+            .await?;
+        let result: Value =
+            sqlx::query_scalar("SELECT community_clips.ingest_twitch($1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(event.guild_id.as_str())
+                .bind(event.event_id)
+                .bind(event.request_id)
+                .bind(proof.grant_id)
+                .bind(i64::try_from(proof.grant_revision).map_err(|_| Error::Invalid)?)
+                .bind(source)
+                .bind(manual)
+                .bind(fingerprint)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(result)
     }
     pub async fn self_community(&self, actor: &Actor) -> Result<Value, Error> {
         let creator = actor.creator_id.as_ref().ok_or(Error::Forbidden)?;
@@ -78,8 +85,58 @@ impl Central {
         .bind(actor.guild_id.as_str()).bind(creator.as_str()).fetch_optional(&self.pool).await.map_err(db)?;
         result.ok_or(Error::NotFound)
     }
-    pub async fn grant(&self, actor: &Actor, cmd: GrantCommand, key: &str) -> Result<Value, Error> {
-        let grant = Store::new(self.pool.clone()).grant(actor, cmd, key).await?;
+    /// Old request shape cannot express the required age/rights assent.
+    pub async fn grant(
+        &self,
+        _actor: &Actor,
+        _cmd: GrantCommand,
+        _key: &str,
+    ) -> Result<Value, Error> {
+        Err(Error::Rights)
+    }
+    pub async fn grant_attested(
+        &self,
+        actor: &Actor,
+        cmd: GrantCommand,
+        key: &str,
+        attestation: &crate::rights::attestation::RightsAttestation,
+    ) -> Result<Value, Error> {
+        crate::store::valid_key(key)?;
+        let creator = actor.creator_id.as_ref().ok_or(Error::Forbidden)?;
+        if !creator.as_str().starts_with("twitch:") || !actor.member {
+            return Err(Error::Forbidden);
+        }
+        let g = actor.guild_id.as_str();
+        let store = Store::new(self.pool.clone());
+        let mut tx = store.lock(&actor.guild_id).await?;
+        validate_grant(&cmd, &attestation.license_version, Utc::now())?;
+        attestation
+            .require_current(&mut tx, g, &cmd.license_version)
+            .await?;
+        let fingerprint =
+            Sha256::digest(serde_json::to_vec(&(&cmd, attestation)).map_err(|_| Error::Invalid)?)
+                .to_vec();
+        let previous:Option<(Uuid,Vec<u8>)>=sqlx::query_as("SELECT e.grant_id,a.fingerprint FROM community_clips.grant_events e
+         JOIN community_clips.grant_attestations a USING(guild_id,event_id)
+         WHERE e.guild_id=$1 AND e.actor_id=$2 AND e.creator_id=$3 AND e.idempotency_key=$4 AND e.kind='grant'")
+         .bind(g).bind(actor.actor_id.as_str()).bind(creator.as_str()).bind(key)
+         .fetch_optional(&mut *tx).await.map_err(db)?;
+        let grant = if let Some((id, old)) = previous {
+            if old != fingerprint {
+                return Err(Error::Rights);
+            }
+            crate::rights::attestation::require_grant(&mut tx, g, id).await?;
+            id
+        } else {
+            let event = Uuid::new_v4();
+            let grant = Uuid::new_v4();
+            sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,history_from,revision,idempotency_key) VALUES($1,$2,$3,'grant',$4,$5,$6,$7,clock_timestamp(),$8,1,$9)")
+             .bind(g).bind(event).bind(grant).bind(creator.as_str()).bind(actor.actor_id.as_str()).bind(cmd.mode.as_str())
+             .bind(&cmd.license_version).bind(cmd.history_from).bind(key).execute(&mut *tx).await.map_err(db)?;
+            attestation.record(&mut tx, g, event, &fingerprint).await?;
+            grant
+        };
+        tx.commit().await.map_err(db)?;
         sqlx::query_scalar("SELECT to_jsonb(g) FROM community_clips.effective_grants g WHERE guild_id=$1 AND grant_id=$2 AND creator_id=$3")
           .bind(actor.guild_id.as_str()).bind(grant).bind(actor.creator_id.as_ref().ok_or(Error::Forbidden)?.as_str())
           .fetch_optional(&self.pool).await.map_err(db)?.ok_or(Error::NotFound)
