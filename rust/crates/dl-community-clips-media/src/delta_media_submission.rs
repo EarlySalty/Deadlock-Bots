@@ -46,6 +46,9 @@ pub struct Intent {
     pub actor_binding: String,
     pub actor_key_version: u32,
     pub rights_binding: String,
+    /// Canonical upload identity allocated once by the private Store and
+    /// bound by PRIVACY; distinct from the eventual verified asset ID.
+    pub upload_id: Option<Uuid>,
     pub source: Source,
 }
 impl Intent {
@@ -57,6 +60,7 @@ impl Intent {
             || self.actor_key_version == 0
             || !crate::valid_sha(&self.actor_binding)
             || !crate::valid_sha(&self.rights_binding)
+            || self.upload_id.is_some_and(|id| id.is_nil())
         {
             return Err(Error::Forbidden);
         }
@@ -65,7 +69,7 @@ impl Intent {
             Source::Provider {
                 canonical_uri,
                 creator,
-            } if !creator.is_empty() && creator.len() <= 256 => {
+            } if self.upload_id.is_none() && !creator.is_empty() && creator.len() <= 256 => {
                 let reference = provider_reference(canonical_uri)?;
                 if reference.provider == Provider::Discord {
                     return Err(Error::Forbidden);
@@ -77,7 +81,12 @@ impl Intent {
     }
     fn provenance(&self) -> Result<String> {
         let data = match &self.source {
-            Source::Upload { bytes, sha256 } => json!(["upload", bytes, sha256]),
+            Source::Upload { bytes, sha256 } => json!([
+                "upload",
+                bytes,
+                sha256,
+                self.upload_id.ok_or(Error::Forbidden)?
+            ]),
             Source::Provider {
                 canonical_uri,
                 creator,
@@ -99,6 +108,8 @@ pub trait SubmissionAuthority: Send + Sync {
     /// Return only current, fully eligible intent. Must enforce verified member,
     /// 18+ attestation, license/rights, suppression/erasure and source type.
     fn intent(&self, principal: &Principal, operation: Uuid) -> Result<Intent>;
+    /// Only trusted local allocation may establish the canonical binding.
+    fn bind_upload(&self, principal: &Principal, operation: Uuid, upload: Uuid) -> Result<()>;
     /// Idempotent durable recording; same operation may never change asset,
     /// digest, creator/provenance or rights revision. No automatic review.
     fn record_verified(
@@ -328,6 +339,16 @@ impl SubmissionApi {
             asset: Some(a.asset_ref),
             lease: None,
         })?;
+        if matches!(i.source, Source::Upload { .. }) {
+            let status = self.bound_file_status(p, i)?;
+            let saved = status.completed.as_ref().ok_or(Error::Conflict)?;
+            if saved.asset_ref != a.asset_ref
+                || saved.checksum != a.checksum
+                || saved.size_bytes != a.size_bytes
+            {
+                return Err(Error::Conflict);
+            }
+        }
         let policy = self
             .worker
             .store
@@ -351,7 +372,10 @@ impl SubmissionApi {
     pub fn begin_file(&self, p: &Principal, op: Uuid) -> Result<crate::store::UploadStatus> {
         let i = self.intent(p, op)?;
         let (bytes, sha) = manual(&i)?;
-        self.worker.store.create_original(
+        if i.upload_id.is_some() {
+            return self.bound_file_status(p, &i);
+        }
+        let created = self.worker.store.create_original(
             p,
             CreateUpload {
                 project_id: op,
@@ -363,14 +387,29 @@ impl SubmissionApi {
                 operation_key: op,
             },
             &self.gate(p, &i),
-        )
+        )?;
+        self.authority.bind_upload(p, op, created.upload_id)?;
+        let bound = self.intent(p, op)?;
+        if bound.upload_id != Some(created.upload_id) {
+            return Err(Error::Conflict);
+        }
+        self.bound_file_status(p, &bound)
+    }
+    fn bound_file_status(&self, p: &Principal, i: &Intent) -> Result<crate::store::UploadStatus> {
+        manual(i)?;
+        let expected = i.upload_id.ok_or(Error::Forbidden)?;
+        let status =
+            self.worker
+                .store
+                .original_status(p, i.operation, i.revision, &self.gate(p, i))?;
+        if status.upload_id != expected {
+            return Err(Error::Conflict);
+        }
+        Ok(status)
     }
     pub fn file_status(&self, p: &Principal, op: Uuid) -> Result<crate::store::UploadStatus> {
         let i = self.intent(p, op)?;
-        manual(&i)?;
-        self.worker
-            .store
-            .original_status(p, op, i.revision, &self.gate(p, &i))
+        self.bound_file_status(p, &i)
     }
     pub fn append_file(
         &self,
@@ -382,10 +421,7 @@ impl SubmissionApi {
         let i = self.intent(p, op)?;
         manual(&i)?;
         let gate = self.gate(p, &i);
-        let status = self
-            .worker
-            .store
-            .original_status(p, op, i.revision, &gate)?;
+        let status = self.bound_file_status(p, &i)?;
         self.worker
             .store
             .append(p, op, status.upload_id, offset, bytes, &gate)
@@ -394,10 +430,7 @@ impl SubmissionApi {
         let i = self.intent(p, op)?;
         manual(&i)?;
         let gate = self.gate(p, &i);
-        let status = self
-            .worker
-            .store
-            .original_status(p, op, i.revision, &gate)?;
+        let status = self.bound_file_status(p, &i)?;
         let asset =
             self.worker
                 .store
@@ -596,21 +629,7 @@ async fn create(
 ) -> Response {
     run(move || {
         let p = principal(&guild, v)?;
-        let i = a.intent(&p, op)?;
-        let (bytes, sha) = manual(&i)?;
-        let u = a.worker.store.create_original(
-            &p,
-            CreateUpload {
-                project_id: op,
-                project_revision: i.revision,
-                kind: Kind::Original,
-                filename: "original-media".into(),
-                size_bytes: bytes,
-                sha256: Some(sha),
-                operation_key: op,
-            },
-            &a.gate(&p, &i),
-        )?;
+        let u = a.begin_file(&p, op)?;
         Ok(json!({"upload_id":u.upload_id,"offset":u.offset,"chunk_bytes":u.chunk_bytes}))
     })
     .await
@@ -622,9 +641,10 @@ async fn offset(
 ) -> Response {
     run(move || {
         let p = principal(&guild, v)?;
-        let i = a.intent(&p, op)?;
-        manual(&i)?;
-        let u = a.worker.store.offset(&p, op, upload, &a.gate(&p, &i))?;
+        let u = a.file_status(&p, op)?;
+        if u.upload_id != upload {
+            return Err(Error::NotFound);
+        }
         Ok(json!({"upload_id":upload,"offset":u.offset,"chunk_bytes":u.chunk_bytes}))
     })
     .await
@@ -638,8 +658,9 @@ async fn chunk(
 ) -> Response {
     run(move || {
         let p = principal(&guild, v)?;
-        let i = a.intent(&p, op)?;
-        manual(&i)?;
+        if a.file_status(&p, op)?.upload_id != upload {
+            return Err(Error::NotFound);
+        }
         if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             != Some("application/offset+octet-stream")
         {
@@ -653,10 +674,7 @@ async fn chunk(
         if offset.to_string() != raw {
             return Err(Error::Invalid);
         }
-        let u = a
-            .worker
-            .store
-            .append(&p, op, upload, offset, &bytes, &a.gate(&p, &i))?;
+        let u = a.append_file(&p, op, offset, &bytes)?;
         Ok(json!({"offset":u.offset}))
     })
     .await
@@ -668,17 +686,10 @@ async fn complete(
 ) -> Response {
     run(move || {
         let p = principal(&guild, v)?;
-        let i = a.intent(&p, op)?;
-        manual(&i)?;
-        let gate = a.gate(&p, &i);
-        a.worker
-            .store
-            .verify_upload_binding(&p, op, i.revision, upload, Kind::Original, &gate)?;
-        let asset = a
-            .worker
-            .store
-            .complete(&p, op, upload, &a.worker.probe, &gate)?;
-        a.record(&p, &i, &asset)?;
+        if a.file_status(&p, op)?.upload_id != upload {
+            return Err(Error::NotFound);
+        }
+        let asset = a.complete_file(&p, op)?;
         Ok(json!({"asset_ref":asset.asset_ref,"state":"pending_review"}))
     })
     .await
@@ -717,6 +728,13 @@ pub trait IntentPolicy: Send + Sync {
         p: &Principal,
         op: Uuid,
     ) -> Result<Intent>;
+    async fn bind_upload(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        p: &Principal,
+        operation: Uuid,
+        upload: Uuid,
+    ) -> Result<()>;
     /// Must validate fresh reviewer ACL and the actual current subject/rights
     /// of this operation, and return an intent for that subject plus protected
     /// reviewer identity. No implicit admin permission.
@@ -851,6 +869,28 @@ impl SubmissionAuthority for PgSubmissionAuthority {
             Ok(i)
         })
     }
+    fn bind_upload(&self, p: &Principal, op: Uuid, upload: Uuid) -> Result<()> {
+        if upload.is_nil() {
+            return Err(Error::Invalid);
+        }
+        self.runtime.block_on(async {
+            let mut tx = self.lock(p).await?;
+            let before = self.policy.current(&mut tx, p, op).await?;
+            before.validate(op)?;
+            manual(&before)?;
+            if before.upload_id.is_some_and(|id| id != upload) {
+                return Err(Error::Conflict);
+            }
+            self.policy.bind_upload(&mut tx, p, op, upload).await?;
+            let after = self.policy.current(&mut tx, p, op).await?;
+            let mut expected = before;
+            expected.upload_id = Some(upload);
+            if after != expected {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await.map_err(db)
+        })
+    }
     fn record_verified(
         &self,
         p: &Principal,
@@ -981,6 +1021,7 @@ mod delta_media_receipt_tests {
             actor_binding: "a".repeat(64),
             actor_key_version: 1,
             rights_binding: "b".repeat(64),
+            upload_id: Some(Uuid::new_v4()),
             source: Source::Upload {
                 bytes: a.size_bytes,
                 sha256: a.checksum.clone(),
@@ -1021,6 +1062,22 @@ mod delta_media_receipt_tests {
                 ScanPolicy::ReputationRequired,
                 None
             )
+            .is_err());
+        let mut changed = i.clone();
+        changed.upload_id = Some(Uuid::new_v4());
+        assert!(signer
+            .verify(
+                &signed,
+                &p,
+                &changed,
+                &a,
+                ScanPolicy::ReputationRequired,
+                None
+            )
+            .is_err());
+        changed.upload_id = None;
+        assert!(signer
+            .sign(&p, &changed, &a, ScanPolicy::ReputationRequired, None)
             .is_err());
         let mut changed = i.clone();
         changed.revision += 1;
@@ -1100,6 +1157,7 @@ mod delta_media_receipt_tests {
     #[test]
     fn provider_receipt_requires_and_binds_observed_creation_time() {
         let (p, mut i, a) = fixture();
+        i.upload_id = None;
         i.source = Source::Provider {
             canonical_uri: "https://clips.twitch.tv/Fixture".into(),
             creator: "123".into(),
@@ -1137,11 +1195,13 @@ mod delta_media_receipt_tests {
     fn medal_and_manual_cannot_claim_verified_direct() {
         let (_, mut i, _) = fixture();
         assert!(validate_scan_policy(&i, ScanPolicy::VerifiedDirect).is_err());
+        i.upload_id = None;
         i.source = Source::Provider {
             canonical_uri: "https://medal.tv/games/deadlock/clips/Example".into(),
             creator: "fixture".into(),
         };
         assert!(validate_scan_policy(&i, ScanPolicy::VerifiedDirect).is_err());
+        i.upload_id = None;
         i.source = Source::Provider {
             canonical_uri: "https://clips.twitch.tv/Fixture".into(),
             creator: "123".into(),
