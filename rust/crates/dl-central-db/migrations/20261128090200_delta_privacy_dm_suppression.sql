@@ -70,7 +70,7 @@ BEGIN
  active := core.dm_optout_active_source(target_user_id);
  IF active IS NOT NULL THEN
    INSERT INTO core.dm_optout AS current(user_id,source) VALUES(target_user_id,active)
-   ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid();
+   ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid(), protected_version=NULL;
  END IF;
 END
 $$;
@@ -80,7 +80,7 @@ BEGIN
  IF target_user_id IS NULL OR target_user_id<=0 THEN RETURN; END IF;
  PERFORM core.dm_suppression_lock(target_user_id);
  INSERT INTO core.dm_optout AS current(user_id,source) VALUES(target_user_id,optout_source)
- ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid();
+ ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid(), protected_version=NULL;
 END
 $$;
 
