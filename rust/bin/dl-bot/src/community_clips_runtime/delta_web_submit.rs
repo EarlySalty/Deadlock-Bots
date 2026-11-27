@@ -217,7 +217,7 @@ fn link_ok(provider: Provider, raw: &str) -> bool {
         Provider::Medal => matches!(u.host_str(), Some("medal.tv" | "www.medal.tv")),
     }
 }
-fn validate(intent: &Intent, cfg: &Configuration) -> Result<(), PortError> {
+pub(super) fn validate(intent: &Intent, cfg: &Configuration) -> Result<(), PortError> {
     if intent.operation_id.is_nil()
         || !intent.age_18
         || !intent.rights_confirmed
