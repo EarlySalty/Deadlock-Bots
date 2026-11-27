@@ -184,25 +184,6 @@ async fn approve(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    // Only the atomic native finalizer may persist a clip binding. A legacy
-    // orphan receipt cannot be promoted by a reviewer GET/retry.
-    if let Some(clip) = existing {
-        let current = sqlx::query_scalar::<_, Uuid>("SELECT c.grant_id FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON c.guild_id=p.guild_id AND c.clip_id=p.clip_id JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=m.operation_key WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND m.consumed AND e.result->>'clip_id'=$3::text AND e.result->>'grant_id'=c.grant_id::text AND c.rights='active'")
-            .bind(&r.guild).bind(op).bind(clip).fetch_optional(&mut *tx).await;
-        match current {
-            Ok(Some(grant)) => {
-                if a::rights::attestation::require_grant(&mut tx, &r.guild, grant).await.is_err() {
-                    return StatusCode::CONFLICT.into_response();
-                }
-                if tx.commit().await.is_err() {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                }
-                return Json(json!({"data":{"clip_id":clip}})).into_response();
-            }
-            Ok(None) => return StatusCode::CONFLICT.into_response(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    }
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -232,6 +213,22 @@ async fn approve(
     let Ok(input) = serde_json::from_value::<a::submission::Submission>(input) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
+    let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s.clone()).await {
+        Ok(a) => a,
+        Err(_) => return StatusCode::FORBIDDEN.into_response(),
+    };
+    let submitter = a::rights::Actor {
+        guild_id: guild, actor_id, discord_user_id: Some(discord_id),
+        creator_id: None, roles: vec![], member: true, dashboard_read: false, auto_eligible: false,
+    };
+    if existing.is_some() {
+        return match a::submission::native_submission_committed_status(
+            &r.pool, &submitter, &reviewer, &key, op, &input, &channel, &attestation,
+        ).await {
+            Ok(result) => Json(json!({"data":{"clip_id":result["clip_id"]}})).into_response(),
+            Err(_) => StatusCode::CONFLICT.into_response(),
+        };
+    }
     let p = e::Principal {
         guild_id: r.guild.clone(),
         actor_id: actor.clone(),
@@ -255,16 +252,7 @@ async fn approve(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    let actor = a::rights::Actor {
-        guild_id: guild,
-        actor_id,
-        discord_user_id: Some(discord_id),
-        creator_id: None,
-        roles: vec![],
-        member: true,
-        dashboard_read: false,
-        auto_eligible: false,
-    };
+    let actor = submitter;
     let Ok(resolved) = r.resolver.resolve_operation(&actor, &key, &input).await else {
         return StatusCode::CONFLICT.into_response();
     };
