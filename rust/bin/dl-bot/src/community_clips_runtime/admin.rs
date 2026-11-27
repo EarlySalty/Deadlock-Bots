@@ -587,16 +587,22 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
     let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
         match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
-            Ok(binding) => binding.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>),
+            Ok(binding) => {
+                binding.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>)
+            }
             Err(_) => {
                 tracing::warn!("CCS web submission unavailable; safety retained");
                 None
             }
         };
-    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> =
-        Some(Arc::new(delta_web_publication_binding::PublicationBinding(runtime.clone())));
-    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> =
-        Some(Arc::new(delta_web_privacy_binding::PrivacyBinding(runtime.clone())));
+    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> = Some(Arc::new(
+        delta_web_publication_binding::PublicationBinding(runtime.clone()),
+    ));
+    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> = Some(Arc::new(
+        delta_web_privacy_binding::PrivacyBinding(runtime.clone()),
+    ));
+    let voting_host_ready = runtime.web_vote_ready.clone();
+    let voter_available = voter.is_some();
     let app = build_with_web(
         Host {
             runtime: runtime.clone(),
@@ -645,8 +651,11 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     } else {
         None
     };
+    voting_host_ready.store(voter_available, std::sync::atomic::Ordering::Release);
     tokio::spawn(async move {
-        if axum::serve(user_listener, app).await.is_err() {
+        let result = axum::serve(user_listener, app).await;
+        voting_host_ready.store(false, std::sync::atomic::Ordering::Release);
+        if result.is_err() {
             tracing::warn!("CCS user host stopped");
         }
     });
@@ -670,16 +679,16 @@ mod review017;
 
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
+#[path = "delta_web_privacy_binding.rs"]
+mod delta_web_privacy_binding;
+#[path = "delta_web_publication_binding.rs"]
+mod delta_web_publication_binding;
+#[path = "delta_web_submission_binding.rs"]
+mod delta_web_submission_binding;
 #[path = "delta_web_submit.rs"]
 pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
-#[path = "delta_web_submission_binding.rs"]
-mod delta_web_submission_binding;
-#[path = "delta_web_publication_binding.rs"]
-mod delta_web_publication_binding;
-#[path = "delta_web_privacy_binding.rs"]
-mod delta_web_privacy_binding;
 
 // Existing callers retain default-deny behavior. QA wires the actual shared
 // authorities into build_with_web only after the integrated contracts pass.

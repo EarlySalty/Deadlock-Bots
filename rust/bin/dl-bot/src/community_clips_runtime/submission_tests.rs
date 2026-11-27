@@ -266,6 +266,7 @@ async fn native_discord_upload_to_reviewed_catalog() {
         central,
         lifecycle,
         enabled: true,
+        web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     for (i, path) in ["ephemeral-attachments", "attachments"].iter().enumerate() {
         let id = (654 + i).to_string();

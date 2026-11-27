@@ -11,6 +11,7 @@ pub struct Mux {
     discord: Arc<DiscordAdapter>,
     links: Arc<discord_clips::pg_authority::PgVerifiedLinks>,
     lifecycle: Lifecycle,
+    web_vote_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Mux {
     pub fn new(pool: PgPool, discord: Arc<DiscordAdapter>, lifecycle: Lifecycle) -> Self {
@@ -23,7 +24,12 @@ impl Mux {
             discord,
             links,
             lifecycle,
+            web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+    pub fn with_voting_readiness(mut self, ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.web_vote_ready = ready;
+        self
     }
     async fn received(&self, d: &Delivery, consumer: &str) -> Result<bool, Error> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.delivery_log WHERE guild_id=$1 AND event_id=$2 AND consumer=$3)")
@@ -77,13 +83,30 @@ impl Consumer for Mux {
             }
             match *consumer {
                 "community-clips-discord" => {
-                    discord_clips::pg_authority::handle_leased_event(
+                    let web_mode = if d.event_type == "discord.announce" {
+                        let keys = a::delta_qa_runtime_keys::voters();
+                        a::store::delta_web_voting::announcement_mode(
+                            &a::store::Store::new(self.pool.clone()),
+                            &d.event.guild_id,
+                            d.event.event_id,
+                            d.generation,
+                            keys.as_deref()
+                                .map(|k| k as &dyn a::store::delta_web_voting::VoterIdentity),
+                            self.web_vote_ready
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        )
+                        .await?
+                    } else {
+                        false
+                    };
+                    discord_clips::pg_authority::handle_leased_event_mode(
                         self.pool.clone(),
                         self.discord.clone(),
                         self.links.clone(),
                         d.event.guild_id.as_str(),
                         &d.event.event_id.to_string(),
                         d.generation,
+                        web_mode,
                     )
                     .await
                     .map_err(|_| Error::Storage)?;
