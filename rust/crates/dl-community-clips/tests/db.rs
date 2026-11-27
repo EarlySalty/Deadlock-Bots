@@ -100,7 +100,7 @@ async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety()
     tx.commit().await.unwrap();
     assert!(matches!(
         central.self_community(&a).await,
-        Err(Error::Rights)
+        Err(Error::Forbidden)
     ));
     // Nonempty stored rows rule out a vacuous pass on an empty fixture.
     let stored:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1) AND EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id='123' AND clip_id=$2)").bind(grant).bind(clip).fetch_one(pool).await.unwrap();
@@ -113,7 +113,7 @@ async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety()
     assert!(revoked);
     assert!(matches!(
         central.self_community(&a).await,
-        Err(Error::Rights)
+        Err(Error::Forbidden)
     ));
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")

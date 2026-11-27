@@ -139,11 +139,30 @@ pub async fn state_locked(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
 ) -> Result<Option<(Offer, bool)>, Error> {
+    // user() already requires fresh membership and matching identity.
     let (who, id) = user(actor)?;
     let g = actor.guild_id.as_str();
+    // Acquire the existing read fence here as well. Reentrant when the
+    // caller already holds the exclusive fence; no read-to-write upgrade.
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+    )
+    .bind(g)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or(Error::NotFound)?;
     let offer = offer_locked(tx, g, id).await?;
     if let Some(o) = offer {
-        Ok(Some((o, receipt_locked(tx, g, &who, id).await?.is_some())))
+        let receipt = receipt_locked(tx, g, &who, id).await?;
+        if receipt.as_ref().is_some_and(|r| r.offer() != o) {
+            return Err(Error::Rights);
+        }
+        Ok(Some((o, receipt.is_some())))
     } else {
         Ok(None)
     }
