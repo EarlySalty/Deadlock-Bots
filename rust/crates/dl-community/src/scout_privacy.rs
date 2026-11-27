@@ -453,6 +453,13 @@ impl ScoutReplay<'_> {
         tx: &mut Transaction<'_, Postgres>,
         event: &ScoutEvent,
     ) -> Result<(), ReplayError> {
+        if matches!(
+            event,
+            ScoutEvent::ReimportConsent { .. } | ScoutEvent::ReimportRevoke { .. }
+        ) {
+            return dl_community_clips::submission::intent::reimport::replay_historical(tx, event)
+                .await;
+        }
         let (operation_id, discord_id, epoch, action, activity_since) = match event {
             ScoutEvent::Request {
                 operation_id,
@@ -475,6 +482,7 @@ impl ScoutReplay<'_> {
                 action.as_str(),
                 *activity_since,
             ),
+            _ => return Err(ReplayError::Invalid),
         };
         crate::privacy::lock_user_privacy(tx, discord_id)
             .await
@@ -607,6 +615,7 @@ impl ScoutReplay<'_> {
                 .await
                 .map_err(|_| ReplayError::Rights)?;
             }
+            _ => return Err(ReplayError::Invalid),
         }
         Ok(())
     }

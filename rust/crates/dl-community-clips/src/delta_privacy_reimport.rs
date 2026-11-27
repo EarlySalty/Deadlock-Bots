@@ -3,7 +3,14 @@
 //! The existing I2 intent/receipt/grant transaction must enforce the returned
 //! generation and creation boundary before any import can be authorized.
 use super::{operation_binding, subject, Store};
-use crate::{contract::Error, rights::Actor, store::db};
+use crate::{
+    contract::Error,
+    rights::{
+        restore::scout_journal::{self, DomainEvent},
+        Actor,
+    },
+    store::db,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -184,6 +191,26 @@ pub async fn confirm(
     if r.operation_id != operation || r.offer() != *accepted {
         return Err(Error::Rights);
     }
+    let source_restore_id: Uuid = sqlx::query_scalar(
+        "SELECT restore_id FROM community_clips.privacy_restore_fence WHERE singleton",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    scout_journal::stage(
+        &mut tx,
+        &DomainEvent::ReimportConsent {
+            operation_id: operation.to_string(),
+            guild_id: g.into(),
+            discord_id: id,
+            source_restore_id,
+            offer: r.offer(),
+            key_version: r.key_version,
+            consent_binding: r.consent_binding,
+            consented_at: r.consented_at,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     Ok(())
 }
@@ -265,5 +292,138 @@ pub async fn revoke(
     if !ok {
         return Err(Error::Rights);
     }
+    let (consent_operation_id,revoked_at,source_restore_id):(Uuid,DateTime<Utc>,Uuid)=sqlx::query_as(
+      "SELECT consent_operation_id,revoked_at,source_restore_id FROM community_clips.reimport_revocation_journal($1,$2,$3,$4)")
+      .bind(actor.guild_id.as_str()).bind(id).bind(generation).bind(operation).fetch_one(&mut *tx).await.map_err(db)?;
+    scout_journal::stage(
+        &mut tx,
+        &DomainEvent::ReimportRevoke {
+            operation_id: operation.to_string(),
+            guild_id: actor.guild_id.as_str().into(),
+            discord_id: id,
+            source_restore_id,
+            generation,
+            consent_operation_id,
+            revoked_at,
+        },
+    )
+    .await?;
     tx.commit().await.map_err(db)
+}
+
+/// Recovery preserves immutable historical evidence, never calls the live
+/// consent port or creates new upload authority. It only runs in a fresh,
+/// blocked recovery epoch. Original ciphertext/source and replay receipt
+/// are persisted by the enclosing canonical replay transaction.
+pub async fn replay_historical(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &DomainEvent,
+) -> Result<(), Error> {
+    let (guild, id, source, generation) = match event {
+        DomainEvent::ReimportConsent {
+            guild_id,
+            discord_id,
+            source_restore_id,
+            offer,
+            ..
+        } => (
+            guild_id.as_str(),
+            *discord_id,
+            *source_restore_id,
+            offer.generation,
+        ),
+        DomainEvent::ReimportRevoke {
+            guild_id,
+            discord_id,
+            source_restore_id,
+            generation,
+            ..
+        } => (
+            guild_id.as_str(),
+            *discord_id,
+            *source_restore_id,
+            *generation,
+        ),
+        _ => return Err(Error::Invalid),
+    };
+    let who = format!("discord:{id}");
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+      JOIN community_clips.privacy_restore_requirements r USING(restore_id)
+      WHERE f.singleton AND f.blocked AND f.restore_id<>$1 AND r.stream='central')
+      AND community_clips.reimport_current_generation($2,$3) IS NOT NULL
+      AND community_clips.reimport_current_generation($2,$3) IS DISTINCT FROM $4",
+    )
+    .bind(source)
+    .bind(guild)
+    .bind(&who)
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if !bound {
+        return Err(Error::Forbidden);
+    }
+    let op = Uuid::parse_str(event.operation_id()).map_err(|_| Error::Invalid)?;
+    match event {
+        DomainEvent::ReimportConsent {
+            offer,
+            key_version,
+            consent_binding,
+            consented_at,
+            ..
+        } => {
+            let (_, expected) = binding(guild, &who, op, offer, Some(*key_version))?;
+            if expected != *consent_binding {
+                return Err(Error::Rights);
+            }
+            sqlx::query("INSERT INTO community_clips.reimport_consent_receipts(guild_id,operation_id,subject_hash,generation,purpose,policy_revision,license_version,license_policy_revision,wording_hash,key_version,consent_binding,consented_at)
+             VALUES($1,$2,community_clips.subject_hash($3),$4,'web_manual_upload',$5,$6,$7,decode($8,'hex'),$9,$10,$11) ON CONFLICT DO NOTHING")
+             .bind(guild).bind(op).bind(&who).bind(generation).bind(offer.policy_revision).bind(&offer.license_version)
+             .bind(offer.license_policy_revision).bind(&offer.wording_hash).bind(key_version).bind(consent_binding).bind(consented_at)
+             .execute(&mut **tx).await.map_err(db)?;
+            let exact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.reimport_consent_receipts WHERE guild_id=$1 AND operation_id=$2 AND subject_hash=community_clips.subject_hash($3) AND generation=$4 AND purpose='web_manual_upload'
+              AND policy_revision=$5 AND license_version=$6 AND license_policy_revision=$7 AND wording_hash=decode($8,'hex') AND key_version=$9 AND consent_binding=$10 AND consented_at=$11)")
+              .bind(guild).bind(op).bind(&who).bind(generation).bind(offer.policy_revision).bind(&offer.license_version)
+              .bind(offer.license_policy_revision).bind(&offer.wording_hash).bind(key_version).bind(consent_binding).bind(consented_at).fetch_one(&mut **tx).await.map_err(db)?;
+            if !exact {
+                return Err(Error::Rights);
+            }
+        }
+        DomainEvent::ReimportRevoke {
+            consent_operation_id,
+            revoked_at,
+            ..
+        } => {
+            let prior:Receipt=sqlx::query_as("SELECT generation,operation_id,policy_revision,license_version,license_policy_revision,encode(wording_hash,'hex') AS wording_hash,key_version,consent_binding,consented_at
+               FROM community_clips.reimport_consent_receipts WHERE guild_id=$1 AND operation_id=$2 AND subject_hash=community_clips.subject_hash($3) AND generation=$4 AND purpose='web_manual_upload'")
+               .bind(guild).bind(consent_operation_id).bind(&who).bind(generation).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Rights)?;
+            let (_, expected) = binding(
+                guild,
+                &who,
+                prior.operation_id,
+                &prior.offer(),
+                Some(prior.key_version),
+            )?;
+            if expected != prior.consent_binding || *revoked_at < prior.consented_at {
+                return Err(Error::Rights);
+            }
+            sqlx::query("INSERT INTO community_clips.reimport_consent_revocations(guild_id,operation_id,consent_operation_id,revoked_at)
+              VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(guild).bind(op).bind(consent_operation_id).bind(revoked_at).execute(&mut **tx).await.map_err(db)?;
+            let exact:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations WHERE guild_id=$1 AND operation_id=$2 AND consent_operation_id=$3 AND revoked_at=$4)")
+              .bind(guild).bind(op).bind(consent_operation_id).bind(revoked_at).fetch_one(&mut **tx).await.map_err(db)?;
+            if !exact {
+                return Err(Error::Rights);
+            }
+            sqlx::query("UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=$4
+             WHERE guild_id=$1 AND actor_id=$2 AND reimport_generation=$3 AND consumed_at IS NULL AND cancelled_at IS NULL AND created_at<=$4")
+             .bind(guild).bind(&who).bind(generation).bind(revoked_at).execute(&mut **tx).await.map_err(db)?;
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
 }
