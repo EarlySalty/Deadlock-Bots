@@ -88,6 +88,20 @@ struct SpoolReservation {
     bytes: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingDeletion {
+    guild: String,
+    checksum: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionReceipt {
+    pub asset: Uuid,
+    pub guild: String,
+    pub completed_at: u64,
+    // False means the logical reference was removed but another reference
+    // still owns the same content-addressed physical bytes.
+    pub physical_removed: bool,
+}
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     uploads: BTreeMap<Uuid, Upload>,
@@ -103,6 +117,10 @@ struct State {
     // Interrupted imports are reclaimed only with every worker slot held.
     #[serde(default)]
     spools: BTreeMap<Uuid, SpoolReservation>,
+    #[serde(default)]
+    pending_deletions: BTreeMap<Uuid, PendingDeletion>,
+    #[serde(default)]
+    deletion_receipts: BTreeMap<Uuid, DeletionReceipt>,
 }
 #[derive(Clone)]
 pub struct Store {
@@ -393,7 +411,11 @@ impl Store {
         }
         Ok(Check {
             principal: p,
-            action: Action::Upload,
+            action: if u.request.kind == Kind::Original {
+                Action::Import
+            } else {
+                Action::Upload
+            },
             resource: u.request.project_id,
             revision: Some(u.request.project_revision),
             asset: None,
@@ -409,19 +431,49 @@ impl Store {
         }
     }
     pub fn create(&self, p: &Principal, r: CreateUpload, gate: &dyn Gate) -> Result<UploadStatus> {
-        if r.kind == Kind::Original
-            || !safe_filename(&r.filename)
+        if r.kind == Kind::Original {
+            return Err(Error::Invalid);
+        }
+        self.create_inner(p, r, gate)
+    }
+    /// Separate from project upload authority. The resource and operation
+    /// key are the same server-issued submission intent.
+    pub(crate) fn create_original(
+        &self,
+        p: &Principal,
+        r: CreateUpload,
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        if r.kind != Kind::Original || r.project_id != r.operation_key || r.project_revision == 0 {
+            return Err(Error::Invalid);
+        }
+        self.create_inner(p, r, gate)
+    }
+    fn create_inner(
+        &self,
+        p: &Principal,
+        r: CreateUpload,
+        gate: &dyn Gate,
+    ) -> Result<UploadStatus> {
+        if r.size_bytes > self.max_upload
+            || (r.kind == Kind::Thumbnail && r.size_bytes > 2 * 1024 * 1024)
+        {
+            return Err(Error::Limit);
+        }
+        if !safe_filename(&r.filename)
             || r.operation_key.is_nil()
             || r.size_bytes == 0
-            || r.size_bytes > self.max_upload
-            || (r.kind == Kind::Thumbnail && r.size_bytes > 2 * 1024 * 1024)
             || r.sha256.as_deref().is_some_and(|s| !valid_sha(s))
         {
             return Err(Error::Invalid);
         }
         let check = Check {
             principal: p,
-            action: Action::Upload,
+            action: if r.kind == Kind::Original {
+                Action::Import
+            } else {
+                Action::Upload
+            },
             resource: r.project_id,
             revision: Some(r.project_revision),
             asset: None,
@@ -445,6 +497,17 @@ impl Store {
             } else {
                 Err(Error::Conflict)
             };
+        }
+        if r.kind == Kind::Original
+            && (s
+                .imports
+                .values()
+                .any(|i| i.principal == *p && i.operation == r.operation_key)
+                || s.spools
+                    .values()
+                    .any(|spool| spool.operation_hash == Self::op_hash(p, r.operation_key)))
+        {
+            return Err(Error::Conflict);
         }
         self.reserve(&s, &p.guild_id, r.size_bytes)?;
         self.require_disk_admission(&s, r.size_bytes)?;
@@ -641,6 +704,24 @@ impl Store {
         };
         self.install(&part, &asset)?;
         u.completed = Some(asset.clone());
+        if request.kind == Kind::Original {
+            let identity = crate::sha256(
+                format!(
+                    "ccs-web-original:{}:{}",
+                    request.operation_key, asset.checksum
+                )
+                .as_bytes(),
+            );
+            s.imports.insert(
+                asset.asset_ref,
+                Import {
+                    principal: p.clone(),
+                    operation: request.operation_key,
+                    identity,
+                    asset: asset.clone(),
+                },
+            );
+        }
         s.refs.insert(
             asset.asset_ref,
             Ref {
@@ -785,6 +866,9 @@ impl Store {
             || s.imports
                 .values()
                 .any(|r| r.principal == *p && r.operation == operation)
+            || s.uploads
+                .values()
+                .any(|r| r.principal == *p && r.request.operation_key == operation)
         {
             return Err(Error::Busy);
         }
@@ -1032,6 +1116,33 @@ impl Store {
         self.save(&s)?;
         Ok(actual)
     }
+    /// A has committed the irreversible current retention decision. Unlike a
+    /// provisional publication TTL, this may shorten a prior local deadline.
+    pub fn retire_now(&self, p: &Principal, asset: Uuid, gate: &dyn Gate) -> Result<u64> {
+        if p.actor_id != "service:retention" {
+            return Err(Error::Forbidden);
+        }
+        let check = Check {
+            principal: p,
+            action: Action::Retention,
+            resource: asset,
+            revision: None,
+            asset: Some(asset),
+            lease: None,
+        };
+        authorize(gate, &check)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let r = s.refs.get_mut(&asset).ok_or(Error::NotFound)?;
+        if r.guild != p.guild_id {
+            return Err(Error::NotFound);
+        }
+        authorize(gate, &check)?;
+        let due = now();
+        r.due = Some(due);
+        self.save(&s)?;
+        Ok(due)
+    }
     pub fn collect(&self, p: &Principal, asset: Uuid, at: u64, gate: &dyn Gate) -> Result<bool> {
         if at > now() {
             return Err(Error::Invalid);
@@ -1047,6 +1158,21 @@ impl Store {
         authorize(gate, &check)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
+        if let Some(receipt) = s.deletion_receipts.get(&asset) {
+            return if receipt.guild == p.guild_id {
+                Ok(false)
+            } else {
+                Err(Error::NotFound)
+            };
+        }
+        if let Some(pending) = s.pending_deletions.get(&asset) {
+            if pending.guild != p.guild_id {
+                return Err(Error::NotFound);
+            }
+            authorize(gate, &check)?;
+            self.finish_deletion(&mut s, asset)?;
+            return Ok(true);
+        }
         let Some(r) = s.refs.get(&asset) else {
             return Ok(false);
         };
@@ -1078,16 +1204,94 @@ impl Store {
             s.retired_operations.insert(key);
         }
         s.leases.retain(|_, l| l.asset != asset && l.expires > at);
-        let last = !s.refs.values().any(|r| r.asset.checksum == sha);
+        s.pending_deletions.insert(
+            asset,
+            PendingDeletion {
+                guild: p.guild_id.clone(),
+                checksum: sha,
+            },
+        );
+        // Commit the logical retirement and durable unlink intent before
+        // touching physical bytes. A crash cannot lose the deletion task.
         self.save(&s)?;
+        self.finish_deletion(&mut s, asset)?;
+        Ok(true)
+    }
+    fn finish_deletion(&self, s: &mut State, asset: Uuid) -> Result<()> {
+        let pending = s
+            .pending_deletions
+            .get(&asset)
+            .cloned()
+            .ok_or(Error::Storage)?;
+        if s.refs.contains_key(&asset) || s.deletion_receipts.contains_key(&asset) {
+            return Err(Error::Storage);
+        }
+        let last = !s
+            .refs
+            .values()
+            .any(|r| r.asset.checksum == pending.checksum);
         if last {
-            match fs::remove_file(self.blob(&sha)?) {
-                Ok(()) => File::open(self.root.join("blobs"))?.sync_all()?,
+            match fs::remove_file(self.blob(&pending.checksum)?) {
+                Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(Error::Storage),
             }
+            // Even absence after a crash must be made durable before ACK.
+            File::open(self.root.join("blobs"))?.sync_all()?;
         }
-        Ok(true)
+        s.pending_deletions.remove(&asset);
+        s.deletion_receipts.insert(
+            asset,
+            DeletionReceipt {
+                asset,
+                guild: pending.guild,
+                completed_at: now(),
+                physical_removed: last,
+            },
+        );
+        self.save(s)
+    }
+    /// Restart-safe retry. The authoritative retirement gate is checked again
+    /// for each pending asset; no local deadline or receipt grants authority.
+    pub fn retry_deletions(&self, p: &Principal, gate: &dyn Gate) -> Result<usize> {
+        let ids = {
+            let _lock = self.lock()?;
+            self.state()?
+                .pending_deletions
+                .iter()
+                .filter(|(_, d)| d.guild == p.guild_id)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+        let mut completed = 0;
+        for id in ids {
+            if self.collect(p, id, now(), gate)? {
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    }
+    pub fn deletion_receipts(&self, guild: &str) -> Result<Vec<DeletionReceipt>> {
+        let _lock = self.lock()?;
+        Ok(self
+            .state()?
+            .deletion_receipts
+            .values()
+            .filter(|r| r.guild == guild)
+            .cloned()
+            .collect())
+    }
+    /// Call only after the identical authoritative central receipt commits.
+    pub fn acknowledge_deletion(&self, receipt: &DeletionReceipt) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        match s.deletion_receipts.get(&receipt.asset) {
+            Some(saved) if saved == receipt => {}
+            Some(_) => return Err(Error::Conflict),
+            None => return Ok(()),
+        }
+        s.deletion_receipts.remove(&receipt.asset);
+        self.save(&s)
     }
     pub fn purge_erased_uploads(
         &self,
@@ -1209,7 +1413,9 @@ impl Store {
             if !e.file_type()?.is_file() {
                 return Err(Error::Storage);
             }
-            if !s.refs.values().any(|r| r.asset.checksum == name) {
+            if !s.refs.values().any(|r| r.asset.checksum == name)
+                && !s.pending_deletions.values().any(|d| d.checksum == name)
+            {
                 fs::remove_file(e.path())?;
                 result.orphan_blobs += 1;
             }

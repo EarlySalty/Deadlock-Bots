@@ -106,6 +106,76 @@ async fn publication_action(
             .into_response(),
     }
 }
+// The same verified host guard supplies CSRF, audience and authenticated
+// actor. The owner-only check inside the transaction is authoritative.
+async fn publication_schedule(
+    State(r): State<OperatorState>,
+    Extension(s): Extension<VerifiedSession>,
+    Path(id): Path<Uuid>,
+    Json(command): Json<crate::publishing::ScheduleCommand>,
+) -> Response {
+    if s.actor.guild_id.as_str() != r.guild {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(actor) = s.actor.discord_user_id.as_ref() else {
+        return denied();
+    };
+    match r.members.fresh_roles(&r.guild, actor.as_str()).await {
+        Ok(_) => {}
+        Err(crate::contract::Error::Storage) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return denied(),
+    }
+    let mut response = match crate::publishing::Publisher::new(r.pool.clone())
+        .schedule_command(&s.actor.guild_id, actor.as_str(), id, command, r.enabled)
+        .await
+    {
+        Ok(data) => Json(json!({"data":data})).into_response(),
+        Err(e) => (
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(e.body(Uuid::new_v4().to_string())),
+        )
+            .into_response(),
+    };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn schedule_status(
+    State(r): State<OperatorState>,
+    Extension(s): Extension<VerifiedSession>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if s.actor.guild_id.as_str() != r.guild {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(actor) = s.actor.discord_user_id.as_ref() else {
+        return denied();
+    };
+    match r.members.fresh_roles(&r.guild, actor.as_str()).await {
+        Ok(_) => {}
+        Err(crate::contract::Error::Storage) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return denied(),
+    }
+    let data = sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('publication_id',p.publication_id,'state',p.state,'generation',p.lease_generation,'revision',coalesce(s.revision,0),'due_at',s.due_at,'timezone',s.timezone,'cancelled_at',s.cancelled_at,'approved',coalesce(s.cancelled_at IS NULL AND s.revision IS NOT NULL AND s.binding=community_clips.delta_media_schedule_binding(p.guild_id,p.publication_id) AND s.settings_revision=g.revision AND (s.approved_generation=p.lease_generation OR s.approved_generation+1=p.lease_generation),false)) FROM community_clips.publications p JOIN community_clips.guild_settings g USING(guild_id) LEFT JOIN community_clips.publication_schedules s USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND g.owner_id=$3 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$3))")
+        .bind(&r.guild).bind(id).bind(actor.as_str()).fetch_optional(&r.pool).await;
+    let mut response = match data {
+        Ok(Some(data)) => Json(json!({"data":data})).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 pub fn router(
     pool: PgPool,
     guild: String,
@@ -126,6 +196,10 @@ pub fn router(
         .route(
             "/community-clips/owner/publication-incidents/{id}/action",
             post(publication_action),
+        )
+        .route(
+            "/community-clips/owner/publications/{id}/schedule",
+            get(schedule_status).post(publication_schedule),
         )
         .with_state(r)
         .layer(axum::middleware::from_fn(crate::dashboard::verified_guard))

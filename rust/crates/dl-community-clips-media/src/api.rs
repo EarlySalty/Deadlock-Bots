@@ -80,7 +80,7 @@ fn principal(guild: &str, v: VerifiedMedia) -> Result<Principal> {
 fn data(v: Value) -> Response {
     Json(json!({"data":v,"request_id":Uuid::new_v4()})).into_response()
 }
-fn err(e: Error) -> Response {
+pub(crate) fn err(e: Error) -> Response {
     let (status, code) = match e {
         Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
         Error::NotFound => (StatusCode::NOT_FOUND, "not_found"),

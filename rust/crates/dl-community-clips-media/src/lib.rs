@@ -1,6 +1,8 @@
 //! Package E. Blocking I/O; call from bounded blocking workers, never an async reactor.
 //! No production host is mounted here. All authority comes from a trusted central gate.
 pub mod api;
+pub mod delta_media_provider;
+pub mod delta_media_submission;
 pub mod export;
 pub mod ingress;
 pub mod pg;

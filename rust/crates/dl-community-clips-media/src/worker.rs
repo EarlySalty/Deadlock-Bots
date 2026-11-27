@@ -20,6 +20,8 @@ pub struct Source {
     pub source_uri: Option<String>,
     pub grant_id: Uuid,
     pub grant_revision: u64,
+    #[serde(default)]
+    pub accepted_asset: Option<Uuid>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct NativeAttestation {
@@ -184,6 +186,7 @@ pub trait ProviderOriginalAdapter: Send + Sync {
     fn resolve_original(
         &self,
         reference: &crate::ingress::ProviderReference,
+        expected_creator: &str,
     ) -> Result<ProviderEvidence>;
 }
 /// Installation is an explicit, trusted host configuration. It must not be
@@ -254,16 +257,37 @@ impl OriginalResolver for AuthorizedOriginals {
             .as_deref()
             .filter(|id| snowflake(id))
             .ok_or(Error::Forbidden)?;
+        self.resolve_reference(&reference, creator, &source.game_id)
+    }
+}
+impl AuthorizedOriginals {
+    /// For the new I2 port, expected_creator is a provider-specific identity
+    /// verified by Privacy, not the old Twitch-only broadcaster field.
+    pub fn resolve_reference(
+        &self,
+        reference: &crate::ingress::ProviderReference,
+        creator: &str,
+        game: &str,
+    ) -> Result<Original> {
+        if creator.is_empty()
+            || creator.len() > 256
+            || creator.chars().any(char::is_control)
+            || game != "2132205352"
+            || reference.provider == crate::ingress::Provider::Discord
+        {
+            return Err(Error::Forbidden);
+        }
+        let provider = reference.provider;
         let entry = self
             .providers
             .iter()
             .find(|entry| entry.provider == provider)
             .ok_or(Error::Provider)?;
-        let evidence = entry.adapter.resolve_original(&reference)?;
+        let evidence = entry.adapter.resolve_original(reference, creator)?;
         if evidence.provider != provider
             || evidence.source_id != reference.source_id
             || evidence.creator_id != creator
-            || evidence.game_id != source.game_id
+            || evidence.game_id != game
             || evidence.expected_bytes == 0
         {
             return Err(Error::Forbidden);
@@ -272,7 +296,7 @@ impl OriginalResolver for AuthorizedOriginals {
         Ok(Original {
             url: url.to_string(),
             expected_bytes: evidence.expected_bytes,
-            identity: reference.source_id,
+            identity: reference.source_id.clone(),
         })
     }
 }
@@ -419,7 +443,10 @@ impl MediaWorker {
             )
             .as_bytes(),
         );
-        let asset = if s.provider == "upload" {
+        let asset = if let Some(id) = s.accepted_asset {
+            self.store
+                .accepted_original(p, s.clip_id, s.revision, id, lease, gate)?
+        } else if s.provider == "upload" {
             let id = Uuid::parse_str(&s.source_id).map_err(|_| Error::Invalid)?;
             self.store
                 .accepted_original(p, s.clip_id, s.revision, id, lease, gate)?
@@ -539,7 +566,7 @@ mod delta_media_provider_tests {
         bytes: u64,
     }
     impl ProviderOriginalAdapter for Adapter {
-        fn resolve_original(&self, _: &ProviderReference) -> Result<ProviderEvidence> {
+        fn resolve_original(&self, _: &ProviderReference, _: &str) -> Result<ProviderEvidence> {
             Ok(ProviderEvidence {
                 provider: self.provider,
                 source_id: self.source_id.into(),
@@ -562,6 +589,7 @@ mod delta_media_provider_tests {
             source_uri: Some("https://clips.twitch.tv/Clip-id".into()),
             grant_id: Uuid::new_v4(),
             grant_revision: 1,
+            accepted_asset: None,
         }
     }
     #[test]
