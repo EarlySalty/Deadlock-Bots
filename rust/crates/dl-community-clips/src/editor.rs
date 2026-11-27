@@ -2,7 +2,7 @@
 use crate::{
     contract::*,
     rights::*,
-    store::{db, role, valid_key},
+    store::{db, valid_key},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -165,21 +165,10 @@ impl Editor {
         } else {
             store.lock(&actor.guild_id).await?
         };
-        let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(actor.actor_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
-        if erased {
-            return Err(Error::Forbidden);
-        }
-        let row=sqlx::query("SELECT enabled,owner_id,moderator_role_id,cutter_role_id FROM community_clips.guild_settings WHERE guild_id=$1")
-            .bind(actor.guild_id.as_str()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
-        let policy = Policy {
-            guild_id: actor.guild_id.clone(),
-            enabled: row.try_get("enabled").map_err(db)?,
-            owner: Snowflake::try_from(row.try_get::<String, _>("owner_id").map_err(db)?)
-                .map_err(|_| Error::Storage)?,
-            moderator: role(row.try_get("moderator_role_id").map_err(db)?)?,
-            cutter: role(row.try_get("cutter_role_id").map_err(db)?)?,
-        };
-        authorize(&policy, actor, op)?;
+        crate::store::delta_web_permissions::check_actor(
+            &mut tx, actor.guild_id.as_str(), actor,
+            crate::store::delta_web_permissions::Action::from_operation(op)?,
+        ).await?;
         Ok(tx)
     }
     pub async fn settings(&self, actor: &Actor) -> Result<Value, Error> {
