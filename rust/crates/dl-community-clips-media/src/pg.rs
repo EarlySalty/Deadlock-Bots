@@ -587,7 +587,8 @@ impl PgAuthority {
                 for (id, actor, resource, operation) in candidates {
                     let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))
                         AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$2 AND acked_at IS NULL)
-                        AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=$2 AND expires_at>clock_timestamp() AND object_ref IN ($3,$4,$5))")
+                        AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=$2 AND expires_at>clock_timestamp() AND object_ref IN ($3,$4,$5))
+                        AND NOT EXISTS(SELECT 1 FROM community_clips.submission_intents WHERE guild_id=$2 AND consumed_at IS NULL AND cancelled_at IS NULL AND expires_epoch>floor(extract(epoch FROM clock_timestamp()))::bigint AND (upload_id::text=$3 OR operation_id::text=$5))")
                         .bind(actor).bind(&p.guild_id).bind(id.to_string()).bind(resource.to_string()).bind(operation.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
                     if erased { ids.push(*id); }
                 }

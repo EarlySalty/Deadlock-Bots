@@ -2205,6 +2205,12 @@ mod delta_media_deletion_tests {
         let isolated: bool = sqlx::query_scalar("SELECT current_user='postgres' AND current_database()='central_fixture' AND inet_server_addr() IS NULL AND current_setting('listen_addresses')=''")
             .fetch_one(&owner).await.unwrap();
         assert!(isolated);
+        let unbound_genesis: bool = sqlx::query_scalar("SELECT blocked AND required_through=0 AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_requirements) FROM community_clips.privacy_restore_fence WHERE singleton")
+            .fetch_one(&owner).await.unwrap();
+        assert!(
+            unbound_genesis,
+            "physical fixture must precede any bound restore; no restore release"
+        );
         let protected: bool = sqlx::query_scalar("SELECT current_user='deadlock' AND session_user=current_user AND NOT has_table_privilege(current_user,'community_clips.privacy_restore_fence','SELECT,UPDATE') AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper)")
             .fetch_one(&runtime).await.unwrap();
         assert!(protected);
