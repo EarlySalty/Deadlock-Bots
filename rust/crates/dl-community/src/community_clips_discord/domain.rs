@@ -168,6 +168,71 @@ pub fn modal(s: &Settings, a: &Actor) -> Result<Value, Error> {
          "component":{"type":22,"custom_id":"rights_confirmation","required":true,"min_values":1,"max_values":1,"options":[{"label":"Ich bestätige","value":"accept","default":false}]}}
     ]}}))
 }
+/// Trusted policy snapshot for native transition. License wording is
+/// immutable at its version; revision is carried in the modal ID.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NativeAssent {
+    pub license_version: String,
+    pub policy_revision: i64,
+    pub wording_hash: String,
+    pub adult_confirmed: bool,
+    pub rights_confirmed: bool,
+    pub third_party_cleared: bool,
+    pub music_cleared: bool,
+    pub scope_confirmed: bool,
+}
+#[derive(Debug, Clone)]
+pub struct NativePolicy {
+    pub license_version: String,
+    pub revision: i64,
+    pub wording_hash: String,
+}
+pub fn modal_attested(s: &Settings, a: &Actor, policy: &NativePolicy) -> Result<Value, Error> {
+    if policy.license_version != s.license_version || policy.revision <= 0 {
+        return Err(Error::StaleLicense);
+    }
+    let mut v = modal(s, a)?;
+    v["data"]["custom_id"] = json!(format!(
+        "ccs:v1:form:{}:{}",
+        s.license_version, policy.revision
+    ));
+    v["data"]["components"][3]["description"]=json!("Ich habe die Rechte einschließlich Dritt- und Musikrechten und akzeptiere die Nutzungsbedingungen.");
+    let rows = v["data"]["components"]
+        .as_array_mut()
+        .ok_or(Error::Backend)?;
+    rows.push(json!({"type":18,"label":"18+ und Lizenzumfang","description":"Ich bin 18+ und erlaube Bearbeitung, Compilation, Veröffentlichung, Monetarisierung und Credits.","component":{"type":4,"custom_id":"adult_scope","style":1,"required":true,"min_length":2,"max_length":2,"placeholder":"JA"}}));
+    Ok(v)
+}
+pub fn bind_native_assent(form: &mut Form, policy: &NativePolicy) -> Result<(), Error> {
+    if form.license_version != policy.license_version
+        || form.policy_revision != Some(policy.revision)
+    {
+        return Err(Error::StaleLicense);
+    }
+    if !form.confirmed || !form.adult_scope_confirmed {
+        return Err(Error::Invalid);
+    }
+    if policy.wording_hash.len() != 64
+        || !policy
+            .wording_hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(Error::Backend);
+    }
+    form.attestation = Some(NativeAssent {
+        license_version: policy.license_version.clone(),
+        policy_revision: policy.revision,
+        wording_hash: policy.wording_hash.clone(),
+        adult_confirmed: true,
+        rights_confirmed: true,
+        third_party_cleared: true,
+        music_cleared: true,
+        scope_confirmed: true,
+    });
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Source {
     pub provider: String,
@@ -187,6 +252,8 @@ pub struct Submission {
     pub credit: Credit,
     pub rights_confirmation: bool,
     pub license_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<NativeAssent>,
 }
 /// Attachment metadata comes exclusively from signed/verified Discord interaction resolved data.
 /// Do not trust filename, extension, or claimed MIME; media port must quarantine and validate.
@@ -204,6 +271,9 @@ pub struct Form {
     pub credit: String,
     pub platform: String,
     pub confirmed: bool,
+    pub policy_revision: Option<i64>,
+    pub adult_scope_confirmed: bool,
+    pub attestation: Option<NativeAssent>,
 }
 
 /// Parse only the authenticated interaction's data object. Reject duplicate or mistyped fields.
@@ -212,6 +282,18 @@ pub fn decode_form(data: &Value) -> Result<Form, Error> {
         .as_str()
         .and_then(|v| v.strip_prefix("ccs:v1:form:"))
         .ok_or(Error::Invalid)?;
+    let (version, policy_revision) = match version.rsplit_once(':') {
+        Some((v, r)) => (
+            v,
+            Some(
+                r.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == r)
+                    .ok_or(Error::Invalid)?,
+            ),
+        ),
+        None => (version, None),
+    };
     let mut seen = HashSet::new();
     let mut form = Form {
         license_version: version.into(),
@@ -220,6 +302,9 @@ pub fn decode_form(data: &Value) -> Result<Form, Error> {
         credit: String::new(),
         platform: String::new(),
         confirmed: false,
+        policy_revision,
+        adult_scope_confirmed: false,
+        attestation: None,
     };
     let rows = data["components"].as_array().ok_or(Error::Invalid)?;
     if rows.len() > 5 {
@@ -250,6 +335,9 @@ pub fn decode_form(data: &Value) -> Result<Form, Error> {
                     "credit" => form.credit = v,
                     _ => form.platform = v,
                 }
+            }
+            "adult_scope" if c["type"] == 4 => {
+                form.adult_scope_confirmed = c["value"].as_str() == Some("JA");
             }
             "rights_confirmation" if c["type"] == 22 => {
                 let values = c["values"].as_array().ok_or(Error::Invalid)?;
@@ -357,6 +445,7 @@ pub async fn submit(
                 },
                 rights_confirmation: true,
                 license_version: f.license_version,
+                attestation: f.attestation,
             },
         )
         .await?;
