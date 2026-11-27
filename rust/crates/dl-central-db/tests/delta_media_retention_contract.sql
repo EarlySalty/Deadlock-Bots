@@ -18,7 +18,10 @@ BEGIN
  OR current_setting('listen_addresses')<>'' OR inet_server_addr() IS NOT NULL THEN
    RAISE EXCEPTION 'isolated private SQL fixture required';
  END IF;
- IF has_table_privilege('deadlock','community_clips.media_retired','DELETE')
+ IF has_table_privilege('deadlock','community_clips.privacy_restore_fence','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+ OR has_function_privilege('ccs_unprivileged','community_clips.privacy_restore_ready()','EXECUTE')
+ OR NOT has_function_privilege('deadlock','community_clips.privacy_restore_ready()','EXECUTE')
+ OR has_table_privilege('deadlock','community_clips.media_retired','DELETE')
  OR has_column_privilege('deadlock','community_clips.media_retired','receipt_pruned_at','UPDATE')
  OR has_column_privilege('deadlock','community_clips.media_retired','receipt_pruned_at','INSERT')
  OR has_column_privilege('deadlock','community_clips.media_deletion_receipts','acknowledged_at','INSERT')
@@ -41,6 +44,18 @@ INSERT INTO community_clips.media_retention_parameters(policy_revision,approved_
 -- Only the isolated owner simulates a verified restore; runtime must not do this.
 UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=clock_timestamp() WHERE singleton;
 SET LOCAL ROLE deadlock;
+DO $test$
+BEGIN
+ IF NOT community_clips.privacy_restore_ready() THEN RAISE EXCEPTION 'authorized readiness projection unavailable'; END IF;
+ BEGIN
+  PERFORM restore_id FROM community_clips.privacy_restore_fence;
+  RAISE EXCEPTION 'runtime raw restore read allowed';
+ EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ BEGIN
+  UPDATE community_clips.privacy_restore_fence SET blocked=true WHERE singleton;
+  RAISE EXCEPTION 'runtime restore mutation allowed';
+ EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+END $test$;
 SELECT community_clips.delta_media_lock_retention_policy();
 INSERT INTO community_clips.media_retired(guild_id,asset_ref,decision_revision,decision_due_epoch,decision_resource,decision_kind,decision_created_epoch)
  VALUES('99001','00000000-0000-4000-8000-000000099001',99001,extract(epoch from now()-interval '4 years')::bigint,'00000000-0000-4000-8000-000000099011','original',extract(epoch from now()-interval '5 years')::bigint),
@@ -102,7 +117,8 @@ UPDATE community_clips.privacy_restore_fence SET blocked=true WHERE singleton;
 SET LOCAL ROLE deadlock;
 DO $test$
 BEGIN
- IF community_clips.delta_media_retirement_current('99001','00000000-0000-4000-8000-000000099001') THEN RAISE EXCEPTION 'restore fence ignored'; END IF;
+ IF community_clips.privacy_restore_ready()
+ OR community_clips.delta_media_retirement_current('99001','00000000-0000-4000-8000-000000099001') THEN RAISE EXCEPTION 'restore fence ignored'; END IF;
 END $test$;
 RESET ROLE;
 UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=now() WHERE singleton;
