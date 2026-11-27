@@ -120,12 +120,50 @@ impl PrivacyBinding {
 impl PrivacyControl for PrivacyBinding {
     async fn status(&self, actor: &Actor, scope: Option<Uuid>) -> Result<Value, Error> {
         let id = self.subject(actor)?;
+        // Do the external membership lookup before acquiring the DB fences.
+        // A failed lookup must never enable a positive recovery offer.
+        let fresh_reimport_member = scope.is_some()
+            && self.0.active()
+            && self
+                .0
+                .members
+                .fresh(&self.0.guild, &id.to_string())
+                .await
+                .is_ok();
         let (mut tx, subjects) = self.link_fence(actor).await?;
         sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        sqlx::query_scalar::<_, String>(
+            "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+        )
+        .bind(&self.0.guild)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(Error::NotFound)?;
         self.scope_locked(&mut tx, actor, scope).await?;
+        let restore_ready: bool =
+            sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        if !restore_ready {
+            // A backup can still contain erased grants or old clip IDs. Do not
+            // disclose restored domain rows until canonical recovery is proven.
+            // Keep self-erasure and ordinary DM opt-out available as safety actions.
+            let actions = if scope.is_some() {
+                vec!["erase"]
+            } else {
+                vec!["erase", "dm_opt_out"]
+            };
+            tx.commit().await.map_err(db)?;
+            return Ok(
+                json!({"grants":[],"clips":[],"erase_status":"restore_blocked",
+                "dm_status":"unknown","reimport_ready":false,"allowed_actions":actions}),
+            );
+        }
         if let Some(generation) = scope {
             // Never redisclose pre-erasure grants/clips in this restricted
             // session. Only new, generation-bound canonical submissions.
@@ -141,24 +179,16 @@ impl PrivacyControl for PrivacyBinding {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(db)?;
-            tx.commit().await.map_err(db)?;
             let mut actions = vec!["revoke", "withdraw", "erase"];
             if revocable {
                 actions.push("reimport_revoke");
             }
             let mut value = json!({"grants":grants,"clips":clips,"erase_status":"fenced","dm_status":"not_available","reimport_generation":generation,"reimport_ready":false});
-            if self.0.active()
-                && self
-                    .0
-                    .members
-                    .fresh(&self.0.guild, &id.to_string())
-                    .await
-                    .is_ok()
-            {
+            if fresh_reimport_member {
                 let mut member = actor.clone();
                 member.member = true;
                 if let Some((offer, ready)) =
-                    a::submission::intent::reimport::state(&self.0.pool, &member).await?
+                    a::submission::intent::reimport::state_locked(&mut tx, &member).await?
                 {
                     if offer.generation != generation {
                         return Err(Error::Forbidden);
@@ -171,6 +201,7 @@ impl PrivacyControl for PrivacyBinding {
                 }
             }
             value["allowed_actions"] = json!(actions);
+            tx.commit().await.map_err(db)?;
             return Ok(value);
         }
         let grants: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('grant_id',grant_id,'status',status,'mode',mode) ORDER BY grant_id),'[]'::jsonb) FROM community_clips.effective_grants WHERE guild_id=$1 AND creator_id=ANY($2)")
