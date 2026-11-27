@@ -364,6 +364,14 @@ pub async fn current(
     let row = read(tx, guild, op).await?.ok_or(Error::NotFound)?;
     status_row(tx, guild, op, &who, row).await
 }
+/// Actor-scoped host read, using the same lock ordering as begin/finalize.
+pub async fn status(pool: &PgPool, actor: &Actor, op: Uuid) -> Result<Status, Error> {
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(&actor.guild_id).await?;
+    let result = current(&mut tx, actor, op).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
 /// For trusted reviewer composition only. Returns the pending subject to the
 /// host identity authority, never the browser or reviewer response.
 pub async fn review_subject(
