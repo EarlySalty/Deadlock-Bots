@@ -1,3 +1,4 @@
+import {mediaBusyGet} from './delta_web_media_retry.mjs';
 export class ApiError extends Error {
   constructor(status, body={}) { super(body.code || 'transport_error'); this.status=status; this.code=body.code; this.currentRevision=body.current_revision; }
 }
@@ -21,7 +22,7 @@ export class Client {
       h['X-CSRF-Token']=this.csrf; h['Idempotency-Key']=key||this.key();
       if(!raw) h['Content-Type']='application/json';
     }
-    const r=await this.transport(this.base+path,{method,headers:h,credentials:'same-origin',cache:'no-store',redirect:'error',body:body===undefined?undefined:raw?body:JSON.stringify(body)});
+    const r=await mediaBusyGet(this.transport,this.base+path,{method,headers:h,credentials:'same-origin',cache:'no-store',redirect:'error',body:body===undefined?undefined:raw?body:JSON.stringify(body)});
     if(method==='HEAD' && r.ok) return r;
     let j; try { j=await r.json(); } catch { throw new ApiError(r.status||502); }
     if(!r.ok) throw new ApiError(r.status,j);
