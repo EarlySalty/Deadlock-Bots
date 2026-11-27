@@ -402,6 +402,10 @@ async fn asset(
         "ops.html" => static_response("text/html; charset=utf-8", OPS_HTML),
         "ops.mjs" => static_response("text/javascript; charset=utf-8", OPS_JS),
         "api.mjs" => static_response("text/javascript; charset=utf-8", API),
+        "delta_web_vote_manage.mjs" => static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("delta_web_vote_manage.mjs"),
+        ),
         "delta_web_control.mjs" => static_response(
             "text/javascript; charset=utf-8",
             include_str!("delta_web_control.mjs"),

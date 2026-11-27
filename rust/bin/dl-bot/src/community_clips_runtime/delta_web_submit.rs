@@ -152,7 +152,7 @@ fn response<T: Serialize>(result: Result<T, PortError>) -> Response {
             .into_response(),
     }
 }
-pub(super) async fn fresh_actor(
+pub(in crate::community_clips_runtime) async fn fresh_actor(
     runtime: &Runtime,
     session: VerifiedSession,
 ) -> Result<Actor, Error> {
