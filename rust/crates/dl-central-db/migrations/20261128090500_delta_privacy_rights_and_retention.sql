@@ -629,7 +629,7 @@ DO $min_acl$ BEGIN
   GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_minimizer;
   GRANT SELECT ON community_clips.grant_minimization_policy,community_clips.grant_minimization_receipts,
    community_clips.grant_events,community_clips.grant_actor_evidence,community_clips.grant_creator_evidence,
-   community_clips.license_versions,community_clips.erased_subjects TO ccs_privacy_minimizer;
+   community_clips.license_versions,community_clips.erased_subjects,community_clips.effective_grants TO ccs_privacy_minimizer;
   GRANT EXECUTE ON FUNCTION community_clips.minimize_grant_identity(text,uuid,text,text,bigint,integer,bytea,bytea,bytea),
    community_clips.lock_privacy_fence() TO ccs_privacy_minimizer;
  END IF;

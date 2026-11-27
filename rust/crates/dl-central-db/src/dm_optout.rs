@@ -250,6 +250,27 @@ pub async fn compact_protected_dm(pool: &PgPool, user_id: u64) -> Result<bool, C
             .await?,
     )
 }
+/// Resume bounded raw-ID minimization only under an independently approved
+/// policy. Every row is revalidated under the same lock as a new deny or
+/// explicit opt-in. A concurrent removal is harmless; a missing key fails
+/// closed and leaves the raw row as the retry record.
+pub async fn compact_batch(pool: &PgPool, limit: i32) -> Result<u64, CentralDbError> {
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT core.dm_suppression_compaction_batch($1,$2)")
+        .bind(keys.active)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(pool)
+        .await?;
+    let mut done = 0;
+    for id in ids {
+        let id = u64::try_from(id).map_err(|_| unavailable())?;
+        if compact_protected_dm(pool, id).await? {
+            done += 1;
+        }
+    }
+    Ok(done)
+}
+
 /// Durable resumable expand backfill. The protected_version on each existing
 /// raw row is committed with the protected tag, so interruption needs no
 /// separate raw subject cursor and rows added below any prior cursor are seen.

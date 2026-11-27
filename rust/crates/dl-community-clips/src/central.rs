@@ -3,13 +3,13 @@
 use crate::{
     contract::*,
     rights::*,
-    store::{db, Store},
+    store::{Store, db},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -85,8 +85,36 @@ impl Central {
         let mut tx = store.read_lock(&actor.guild_id).await?;
         let result:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('guild_id',s.guild_id,'name',coalesce(s.community_name,s.guild_id),'enabled',s.enabled,'eligible',coalesce(e.eligible AND e.observed_at>clock_timestamp()-interval '5 minutes',false),'auto_eligible',coalesce(e.auto_eligible AND e.observed_at>clock_timestamp()-interval '5 minutes',false),'terms',CASE WHEN l.approved_at IS NOT NULL AND community_clips.privacy_restore_ready() THEN (SELECT jsonb_build_object('version',l.version,'text',l.wording,'policy_revision',p.revision,'wording_hash',encode(p.wording_hash,'hex')) FROM community_clips.grant_attestation_policies p WHERE p.guild_id=s.guild_id AND p.license_version=l.version AND p.active AND p.approved_at IS NOT NULL AND p.revoked_at IS NULL AND p.wording_hash=l.wording_hash) ELSE NULL END,'grants',coalesce((SELECT jsonb_agg(to_jsonb(g) ORDER BY g.effective_from DESC) FROM community_clips.effective_grants g WHERE g.guild_id=s.guild_id AND g.creator_id=$2),'[]'::jsonb),'usages',coalesce((SELECT jsonb_agg(jsonb_build_object('creator_id',$2,'clip_id',c.clip_id,'source_id',c.source_id,'rights',c.rights,'revision',c.revision,'uses',coalesce((SELECT jsonb_agg(p.public_url) FROM community_clips.publication_items i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=c.guild_id AND i.clip_id=c.clip_id AND p.state='public' AND p.public_url IS NOT NULL),'[]'::jsonb))) FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=s.guild_id AND g.creator_id=$2),'[]'::jsonb)) FROM community_clips.guild_settings s LEFT JOIN community_clips.creator_eligibility e ON e.guild_id=s.guild_id AND e.creator_id=$2 LEFT JOIN community_clips.license_versions l ON l.guild_id=s.guild_id AND l.version=s.current_license_version WHERE s.guild_id=$1 AND (e.creator_id IS NOT NULL OR EXISTS(SELECT 1 FROM community_clips.effective_grants g WHERE g.guild_id=s.guild_id AND g.creator_id=$2))")
         .bind(actor.guild_id.as_str()).bind(creator.as_str()).fetch_optional(&mut *tx).await.map_err(db)?;
+        let mut result = result.ok_or(Error::NotFound)?;
+        // A creator must still be able to inspect and revoke their grants
+        // with the feature off or evidence unavailable. Never present an
+        // unauthenticated descriptor as a current ingestion authorization.
+        if let Some(grants) = result["grants"].as_array_mut() {
+            for grant in grants {
+                if grant["ingest_current"].as_bool() == Some(true) {
+                    let id: Uuid = serde_json::from_value(grant["grant_id"].clone())
+                        .map_err(|_| Error::Storage)?;
+                    let mut check = tx.begin().await.map_err(db)?;
+                    match crate::rights::attestation::require_grant(
+                        &mut check,
+                        actor.guild_id.as_str(),
+                        id,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            check.commit().await.map_err(db)?;
+                        }
+                        Err(_) => {
+                            check.rollback().await.map_err(db)?;
+                            grant["ingest_current"] = json!(false);
+                        }
+                    }
+                }
+            }
+        }
         tx.commit().await.map_err(db)?;
-        result.ok_or(Error::NotFound)
+        Ok(result)
     }
     /// Old request shape cannot express the required age/rights assent.
     pub async fn grant(
@@ -139,10 +167,12 @@ impl Central {
             attestation.record(&mut tx, g, event, &fingerprint).await?;
             grant
         };
+        crate::rights::attestation::require_grant(&mut tx, g, grant).await?;
+        let result=sqlx::query_scalar("SELECT to_jsonb(g) FROM community_clips.effective_grants g WHERE guild_id=$1 AND grant_id=$2 AND creator_id=$3")
+          .bind(g).bind(grant).bind(creator.as_str())
+          .fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
         tx.commit().await.map_err(db)?;
-        sqlx::query_scalar("SELECT to_jsonb(g) FROM community_clips.effective_grants g WHERE guild_id=$1 AND grant_id=$2 AND creator_id=$3")
-          .bind(actor.guild_id.as_str()).bind(grant).bind(actor.creator_id.as_ref().ok_or(Error::Forbidden)?.as_str())
-          .fetch_optional(&self.pool).await.map_err(db)?.ok_or(Error::NotFound)
+        Ok(result)
     }
     pub async fn revoke(&self, actor: &Actor, grant: Uuid, key: &str) -> Result<Value, Error> {
         Store::new(self.pool.clone())

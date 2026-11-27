@@ -70,7 +70,7 @@ BEGIN
  active := core.dm_optout_active_source(target_user_id);
  IF active IS NOT NULL THEN
    INSERT INTO core.dm_optout AS current(user_id,source) VALUES(target_user_id,active)
-   ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid();
+   ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid(), protected_version=NULL;
  END IF;
 END
 $$;
@@ -80,7 +80,7 @@ BEGIN
  IF target_user_id IS NULL OR target_user_id<=0 THEN RETURN; END IF;
  PERFORM core.dm_suppression_lock(target_user_id);
  INSERT INTO core.dm_optout AS current(user_id,source) VALUES(target_user_id,optout_source)
- ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid();
+ ON CONFLICT(user_id) DO UPDATE SET source=CASE WHEN current.source='dm_optout_button' THEN current.source ELSE EXCLUDED.source END, consent_generation=gen_random_uuid(), protected_version=NULL;
 END
 $$;
 
@@ -247,3 +247,21 @@ DO $compact_roles$ BEGIN
   GRANT EXECUTE ON FUNCTION core.dm_suppression_compact(bigint,integer[],bytea[],integer) TO deadlock;
  END IF;
 END $compact_roles$;
+
+
+-- Runtime housekeeping obtains only a bounded batch when an independent
+-- operator has approved raw compaction. The ordinary bot cannot set policy.
+CREATE FUNCTION core.dm_suppression_compaction_batch(active integer,max_rows integer)
+RETURNS SETOF bigint LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $batch$
+ SELECT r.user_id FROM core.dm_optout r
+ WHERE EXISTS(SELECT 1 FROM core.dm_suppression_policy p
+  WHERE p.singleton AND p.raw_compaction_approved AND p.active_version=active)
+ ORDER BY r.user_id LIMIT greatest(1,least(coalesce(max_rows,1),500))
+$batch$;
+REVOKE ALL ON FUNCTION core.dm_suppression_compaction_batch(integer,integer) FROM PUBLIC;
+DO $batch_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION core.dm_suppression_compaction_batch(integer,integer) TO deadlock;
+ END IF;
+END $batch_acl$;
