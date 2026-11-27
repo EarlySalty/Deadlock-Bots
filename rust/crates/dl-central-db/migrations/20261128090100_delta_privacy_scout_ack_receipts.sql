@@ -36,3 +36,29 @@ VALUES
   'Operation-bound keyed pseudonym; legal retention and key recovery required before cutover'),
  ('community','scout_privacy_ack_receipts','operation_id','domain_id','manual_review','manual_review','dl-community',
   'Bound deletion/consent receipt; retention subject to approved policy');
+
+CREATE TABLE community.scout_privacy_ack_policy (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ require_bound_ack boolean NOT NULL DEFAULT false
+);
+INSERT INTO community.scout_privacy_ack_policy DEFAULT VALUES;
+REVOKE ALL ON community.scout_privacy_ack_policy FROM PUBLIC;
+CREATE FUNCTION community.scout_pending_delete_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $guard$
+BEGIN
+ IF COALESCE((SELECT require_bound_ack FROM community.scout_privacy_ack_policy WHERE singleton FOR SHARE),true)
+ AND NOT EXISTS (
+ SELECT 1 FROM community.scout_privacy_ack_receipts r
+ WHERE r.operation_id=OLD.operation_id AND r.consumer='twitch-scout' AND r.tenant='global'
+ AND r.epoch=OLD.epoch AND r.action=OLD.action AND r.activity_since IS NOT DISTINCT FROM OLD.activity_since
+ AND r.status IN ('applied','replayed')
+ ) THEN RAISE EXCEPTION 'pending scout operation requires bound ACK' USING ERRCODE='23514'; END IF;
+ RETURN OLD;
+END $guard$;
+CREATE TRIGGER scout_pending_delete_guard BEFORE DELETE ON community.scout_privacy_outbox
+FOR EACH ROW EXECUTE FUNCTION community.scout_pending_delete_guard();
+REVOKE ALL ON FUNCTION community.scout_pending_delete_guard() FROM PUBLIC;
+-- The trusted worker verifies subject HMAC before DELETE. The SQL guard
+-- adds an independent exact operation/epoch/action/interval fence; it does
+-- not assert that an arbitrary receipt inserted by a privileged actor is valid.
+-- Cutover policy remains migration-owner writable, never a runtime option.
