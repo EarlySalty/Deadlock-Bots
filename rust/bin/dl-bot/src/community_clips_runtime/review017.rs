@@ -75,6 +75,87 @@ async fn crash_at_ack(binary: &str, filter: &str, values: &[(&str, &str)], fault
     assert_eq!(fault.hits.load(SeqCst), 1);
     println!("CCS OPS SIGKILL at ACK boundary: {filter}");
 }
+#[derive(Default)]
+struct ExternalFault {
+    scenario: String,
+    hits: std::sync::atomic::AtomicUsize,
+}
+async fn fault_external(
+    axum::extract::State(fault): axum::extract::State<Arc<ExternalFault>>,
+    req: AxRequest,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use std::sync::atomic::Ordering::SeqCst;
+    let method = req.method().as_str();
+    let path = req.uri().path();
+    let chunk = req
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.starts_with("bytes */"));
+    let kind = match (method, path, chunk) {
+        ("POST", "/upload/youtube/v3/videos", _) => "init",
+        ("PUT", "/upload/youtube/v3/videos", true) => "chunk",
+        ("PUT", "/youtube/v3/videos", _) => "visibility",
+        _ => "",
+    };
+    if !kind.is_empty() && fault.scenario == format!("{kind}-before") {
+        fault.hits.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let response = next.run(req).await;
+    if !kind.is_empty() && fault.scenario == format!("{kind}-after") {
+        assert!(response.status().is_success());
+        fault.hits.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response
+}
+async fn crash_external(
+    phase: &str,
+    a_publish: &str,
+    sim_base: &str,
+    publication: &str,
+    fault: &ExternalFault,
+) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    let p = std::env::var("CCS017_B_SOCIAL_BINARY").unwrap();
+    assert!(p.starts_with("/var/tmp/ccs-"));
+    let mut child = tokio::process::Command::new(p)
+        .args([
+            "review017_publisher_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .envs([
+            ("CCS017_A_PUBLISH", a_publish),
+            ("CCS017_SIM", sim_base),
+            ("CCS017_PUBLICATION", publication),
+            ("CCS017_F_PHASE", phase),
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fault.hits.load(SeqCst) == 0 {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "publisher exited before external boundary"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("external mutation boundary reached");
+    child.start_kill().unwrap();
+    assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+    assert_eq!(fault.hits.load(SeqCst), 1);
+    println!("CCS17 EXTERNAL SIGKILL {}", fault.scenario);
+}
 const PREFIX: &str = "/api/community-clips/v1/guilds/123";
 const ORIGIN: &str = "https://admin.deutsche-deadlock-community.de";
 const HOST: &str = "admin.deutsche-deadlock-community.de";
@@ -247,6 +328,10 @@ async fn review017_connected_workflow() {
     let sim_originals = originals.clone();
     let sim_dir = dir.clone();
     let sim_gateway = gateway.clone();
+    let ext_fault = Arc::new(ExternalFault {
+        scenario: std::env::var("CCS17_FAULT").unwrap_or_default(),
+        ..Default::default()
+    });
     let sim=Router::new().fallback(move |req:AxRequest|{
         let e=sim_effects.clone();let originals=sim_originals.clone();let dir=sim_dir.clone();let gateway=sim_gateway.clone();
         async move{
@@ -328,6 +413,10 @@ async fn review017_connected_workflow() {
             }
         }
     });
+    let sim = sim.layer(axum::middleware::from_fn_with_state(
+        ext_fault.clone(),
+        fault_external,
+    ));
     let (sim_base, sim_task) = serve(sim).await;
     std::fs::write(dir.join("sim-base"), &sim_base).unwrap();
     let addr: SocketAddr = sim_base.strip_prefix("http://").unwrap().parse().unwrap();
@@ -669,22 +758,119 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     let bytes = std::fs::read(dir.join("final.mp4")).unwrap();
     let sha = e::sha256(&bytes);
     let upload_path = format!("{PREFIX}/projects/{project}/uploads");
-    let up=c.data("POST",&upload_path,json!({"revision":rev,"kind":"final_video","filename":"final.mp4","size_bytes":bytes.len().to_string(),"sha256":sha})).await;
-    let upload = up["upload_id"].as_str().unwrap();
-    let path = format!("{upload_path}/{upload}");
-    let r = c
-        .req("PATCH", &path)
-        .header("Content-Type", "application/offset+octet-stream")
-        .header("Upload-Offset", "0")
-        .body(bytes.clone())
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "final chunk {}", r.status());
-    let complete = c
-        .data("POST", &format!("{path}/complete"), Value::Null)
+    let upload_final = async |revision: u64| {
+        let up=c.data("POST",&upload_path,json!({"revision":revision,"kind":"final_video","filename":"final.mp4","size_bytes":bytes.len().to_string(),"sha256":sha})).await;
+        let upload = up["upload_id"].as_str().unwrap().to_owned();
+        let path = format!("{upload_path}/{upload}");
+        let r = c
+            .req("PATCH", &path)
+            .header("Content-Type", "application/offset+octet-stream")
+            .header("Upload-Offset", "0")
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "final chunk {}", r.status());
+        let complete = c
+            .data("POST", &format!("{path}/complete"), Value::Null)
+            .await;
+        assert_eq!(complete["verified"], true);
+        upload
+    };
+    let mut upload = upload_final(rev).await;
+    if std::env::var("CCS17_CONTENT").as_deref() == Ok("1") {
+        let project_id = Uuid::parse_str(&project).unwrap();
+        let item_id = Uuid::parse_str(&items[0]).unwrap();
+        let item_path = format!("{PREFIX}/project-items/{item_id}");
+        let identity = async || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT community_clips.project_content_identity('123',$1)",
+            )
+            .bind(project_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let item_rev = async || {
+            sqlx::query_scalar::<_,i64>("SELECT revision FROM community_clips.project_items WHERE guild_id='123' AND item_id=$1").bind(item_id).fetch_one(&pool).await.unwrap()
+        };
+        let current_rev = async || {
+            sqlx::query_scalar::<_,i64>("SELECT revision FROM community_clips.projects WHERE guild_id='123' AND project_id=$1").bind(project_id).fetch_one(&pool).await.unwrap() as u64
+        };
+        let original = identity().await;
+        let old_upload = Uuid::parse_str(&upload).unwrap();
+        c.data(
+            "PATCH",
+            &item_path,
+            json!({"revision":item_rev().await,"note":"editorial note after final upload"}),
+        )
         .await;
-    assert_eq!(complete["verified"], true);
+        rev = current_rev().await;
+        assert_eq!(identity().await, original);
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT community_clips.upload_current('123',$1,$2,$3)"
+        )
+        .bind(project_id)
+        .bind(rev as i64)
+        .bind(old_upload)
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        let stale_rev = item_rev().await - 1;
+        let denied = c
+            .req("PATCH", &item_path)
+            .json(&json!({"revision":stale_rev,"note":"stale"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        c.data(
+            "PATCH",
+            &item_path,
+            json!({"revision":item_rev().await,"included":false}),
+        )
+        .await;
+        assert_ne!(identity().await, original);
+        c.data(
+            "PATCH",
+            &item_path,
+            json!({"revision":item_rev().await,"included":true}),
+        )
+        .await;
+        let reverted = identity().await;
+        assert_ne!(
+            reverted, original,
+            "structural revert must not resurrect old proof"
+        );
+        rev = current_rev().await;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT community_clips.upload_current('123',$1,$2,$3)"
+        )
+        .bind(project_id)
+        .bind(rev as i64)
+        .bind(old_upload)
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        let denied=c.req("POST",&format!("{PREFIX}/projects/{project}/publish")).json(&json!({"revision":rev,"upload_id":upload,"thumbnail_upload_id":null,"title":"old proof must fail","intro":"fixture","confirmed_item_ids":items,"target_channel_ref":"fixture","visibility":"public","scheduled_at":null,"checklist":{"credits":true,"pitch":true,"content_review":true}})).send().await.unwrap();
+        assert!(
+            denied.status().is_client_error(),
+            "old proof accepted or server failure {}",
+            denied.status()
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publications WHERE guild_id='123' AND project_id=$1").bind(project_id).fetch_one(&pool).await.unwrap(),0);
+        upload = upload_final(rev).await;
+        assert_ne!(upload, old_upload.to_string());
+        c.data(
+            "PATCH",
+            &item_path,
+            json!({"revision":item_rev().await,"note":"fresh proof still valid after a note"}),
+        )
+        .await;
+        rev = current_rev().await;
+        assert_eq!(identity().await, reverted);
+        println!("CCS17 CONTENT: stale CAS denied, note preserved identity, structural revert blocked old proof, fresh verified upload after revert");
+    }
     stage(
         9,
         format!("final upload {upload}, bytes {}, sha256 {sha}", bytes.len()),
@@ -706,6 +892,60 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
         )
         .await;
     };
+    if !ext_fault.scenario.is_empty() {
+        let publisher = a::publishing::Publisher::new(pool.clone());
+        let first = publisher.claim(&guild).await.unwrap();
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        let old_gen = first[0]["lease_generation"].as_i64().unwrap();
+        let old_token = Uuid::parse_str(first[0]["lease_token"].as_str().unwrap()).unwrap();
+        sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND publication_id=$1").bind(pid).execute(&pool).await.unwrap();
+        assert!(publisher
+            .renew(&guild, pid, old_gen, old_token, "upload")
+            .await
+            .is_err());
+        // F claims a new generation through real HTTP and passes the durable effect gate.
+        if ext_fault.scenario.starts_with("visibility-") {
+            publish_child("upload").await;
+        }
+        let phase = if ext_fault.scenario.starts_with("visibility-") {
+            "publish"
+        } else {
+            "upload"
+        };
+        crash_external(phase, &a_publish, &sim_base, &publication, &ext_fault).await;
+        let gen=sqlx::query_scalar::<_,i64>("SELECT lease_generation FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap();
+        assert!(gen > old_gen);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT effect_started FROM community_clips.publication_lease_history WHERE guild_id='123' AND publication_id=$1 AND generation=$2").bind(pid).bind(gen).fetch_one(&pool).await.unwrap());
+        {
+            let e = effects.lock().unwrap();
+            let expected = match ext_fault.scenario.as_str() {
+                "init-before" => (0, 0, 0),
+                "init-after" | "chunk-before" => (1, 0, 0),
+                "chunk-after" | "visibility-before" => (1, 1, 0),
+                "visibility-after" => (1, 1, 1),
+                _ => panic!("unknown fault"),
+            };
+            assert_eq!((e.start, e.chunk, e.visibility_write), expected);
+            assert_eq!((e.announcement, e.dm, e.poll), (0, 0, 0));
+        }
+        sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND publication_id=$1").bind(pid).execute(&pool).await.unwrap();
+        assert_eq!(publisher.claim(&guild).await.unwrap(), json!([]));
+        let (state,new_gen,url):(String,i64,Option<String>)=sqlx::query_as("SELECT state,lease_generation,public_url FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "uncertain");
+        assert!(new_gen > gen && url.is_none());
+        assert_eq!(publisher.claim(&guild).await.unwrap(), json!([]));
+        assert!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.rights_incidents WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap()>0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1").bind(&publication).fetch_one(&pool).await.unwrap(),0);
+        println!("CCS17 EXTERNAL PASS {} generation {gen}->{new_gen}; uncertain, no new lease, no public URL or fanout",ext_fault.scenario);
+        manager.shutdown_all().await;
+        gateway_task.abort();
+        sim_task.abort();
+        source_task.abort();
+        publish_task.abort();
+        admin_task.abort();
+        pool.close().await;
+        return;
+    }
     publish_child("upload").await;
     let state:(String,String,Option<String>,Option<String>)=sqlx::query_as("SELECT state,privacy,video_id,public_url FROM community_clips.publications WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap();
     assert_eq!(
