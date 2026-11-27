@@ -45,6 +45,7 @@ CREATE FUNCTION core.dm_suppression_lookup(target bigint, versions integer[], ta
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags) THEN
    RAISE EXCEPTION 'DM suppression policy unavailable' USING ERRCODE='55000';
  END IF;
@@ -87,6 +88,7 @@ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM core.dm_suppression_lock(target);
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
     OR NOT EXISTS(SELECT 1 FROM core.dm_suppression_policy WHERE singleton AND active_version=active)
     OR NOT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target) THEN RETURN false; END IF;
@@ -105,6 +107,7 @@ RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
  PERFORM core.dm_suppression_lock(target);
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
     OR core.dm_optout_active_source(target) IS NOT NULL THEN RETURN false; END IF;
  DELETE FROM core.dm_suppression s USING unnest(versions,tags) AS t(v,tag)

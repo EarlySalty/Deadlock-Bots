@@ -170,6 +170,29 @@ impl DiscordAdapter {
         Ok(channel.id)
     }
 
+    /// Hold the authoritative send fence through the actual HTTP dispatch,
+    /// including multipart sends. Opening a channel is not send authorization.
+    #[must_use = "hold the returned transaction through the message write"]
+    pub async fn claim_dm_dispatch(
+        &self,
+        user_id: u64,
+        intent: DmIntent,
+    ) -> Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>, DmError> {
+        if !intent.is_gated() {
+            return Ok(None);
+        }
+        let pool = self
+            .dm_gate
+            .get()
+            .ok_or_else(|| DmError::GateUnavailable("DM suppression unavailable".into()))?;
+        Ok(Some(
+            dl_central_db::dm_optout::claim_dm_send(pool, user_id)
+                .await
+                .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
+                .ok_or(DmError::OptedOut)?,
+        ))
+    }
+
     pub async fn deliver_dm(
         &self,
         user_id: u64,
@@ -181,20 +204,7 @@ impl DiscordAdapter {
         if intent.is_gated() {
             attach_optout_button(&mut body);
         }
-        let claim = if intent.is_gated() {
-            let pool = self
-                .dm_gate
-                .get()
-                .ok_or_else(|| DmError::GateUnavailable("DM suppression unavailable".into()))?;
-            Some(
-                dl_central_db::dm_optout::claim_dm_send(pool, user_id)
-                    .await
-                    .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
-                    .ok_or(DmError::OptedOut)?,
-            )
-        } else {
-            None
-        };
+        let claim = self.claim_dm_dispatch(user_id, intent).await?;
         // Retain the claim through the existing HTTP dispatch; do not invent
         // an effect-free timeout or change the existing transport error class.
         let message = self

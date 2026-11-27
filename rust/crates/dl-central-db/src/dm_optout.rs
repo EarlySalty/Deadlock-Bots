@@ -4,7 +4,10 @@ use crate::CentralDbError;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 type TagMac = Hmac<Sha256>;
 pub struct SuppressionKeys {
@@ -33,6 +36,7 @@ impl SuppressionKeys {
             .filter(|v| *v > 0)
             .ok_or_else(unavailable)?;
         let mut keys = BTreeMap::new();
+        let mut used = BTreeSet::new();
         for entry in parts {
             let (version, encoded) = entry.split_once(':').ok_or_else(unavailable)?;
             let version = version
@@ -41,7 +45,7 @@ impl SuppressionKeys {
                 .filter(|v| *v > 0)
                 .ok_or_else(unavailable)?;
             let raw = hex::decode(encoded).map_err(|_| unavailable())?;
-            if raw.len() != 32 || keys.contains_key(&version) {
+            if raw.len() != 32 || keys.contains_key(&version) || !used.insert(raw.clone()) {
                 return Err(unavailable());
             }
             keys.insert(
