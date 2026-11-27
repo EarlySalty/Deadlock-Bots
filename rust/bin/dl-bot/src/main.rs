@@ -1227,7 +1227,42 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
-    dl_community::privacy_ui::register_with_scout(
+    if !dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS")
+        .is_some_and(|v| dl_central_db::dm_optout::initialize_suppression_keys(v).is_ok())
+    {
+        tracing::warn!("DM suppression authority unavailable; proactive dispatch denied");
+    }
+    if !dl_core::token_snapshot::value("CCS_GRANT_ACTOR_KEYS")
+        .zip(dl_core::token_snapshot::value("CCS_GRANT_CREATOR_KEYS"))
+        .is_some_and(|(actor,creator)| dl_community_clips::rights::evidence::initialize(actor,creator).is_ok())
+    {
+        tracing::warn!("Grant evidence key authority unavailable; new rights denied");
+    }
+    if !dl_core::token_snapshot::value("CCS_WEB_INTENT_KEYS")
+        .is_some_and(|v| dl_community_clips::rights::web_intent::initialize(v).is_ok()) {
+        tracing::warn!("Web intent key authority unavailable; new submission denied");
+    }
+    let privacy_backfill_pool = central_pool.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100).await.is_err() {
+                tracing::warn!("DM suppression backfill pending");
+            }
+            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50).await.is_err() {
+                tracing::warn!("Grant evidence backfill pending");
+            }
+        }
+    });
+    let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
+        .and_then(|value| dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok())
+        .map(Arc::new);
+    if scout_receipt_keys.is_none() {
+        tracing::warn!("Scout receipt key unavailable; pending delivery retained");
+    }
+    dl_community::privacy_ui::register_with_scout_receipts(
         &mut router,
         central_pool.clone(),
         {
@@ -1235,6 +1270,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             Arc::new(move |user_id| concierge.clear_user_runtime(user_id))
         },
         twitch_client.clone(),
+        scout_receipt_keys.clone(),
     );
 
     // Anonymes Feedback (6) — Button + Modal; DM an den Empfänger.
@@ -1915,9 +1951,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         );
         dl_community::leave_survey::spawn(leave_survey.clone(), &dispatcher);
         dl_community::clips::spawn(clips.clone());
-        let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy(
+        let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy_receipts(
             streamer_suggestions.clone(),
             twitch_client.clone(),
+            scout_receipt_keys.clone(),
         );
         dl_community::faq::spawn(faq.clone(), &dispatcher);
         let brain_help_channel_id = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
