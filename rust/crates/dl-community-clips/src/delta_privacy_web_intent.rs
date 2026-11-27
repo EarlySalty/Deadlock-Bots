@@ -299,7 +299,7 @@ fn bindings(g: &str, op: Uuid, r: &Row) -> Result<(String, String), Error> {
     Ok((a, tag(r.actor_key_version, b"rights", &b)?))
 }
 async fn row(tx: &mut Transaction<'_, Postgres>, g: &str, op: Uuid) -> Result<Option<Row>, Error> {
-    sqlx::query_as("SELECT created_at,upload_id,revision,policy_revision,actor_id,creator_id,actor_key_version,actor_binding,rights_binding,source,credit,attestation,expires_epoch,cancelled_at IS NOT NULL AS cancelled,consumed_clip,consumed_grant FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2")
+    sqlx::query_as("SELECT created_at,upload_id,revision,policy_revision,actor_id,creator_id,actor_key_version,actor_binding,rights_binding,source,credit,attestation,expires_epoch,cancelled_at IS NOT NULL AS cancelled,consumed_clip,consumed_grant FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2 AND redacted_at IS NULL")
     .bind(g).bind(op).fetch_optional(&mut **tx).await.map_err(db)
 }
 pub async fn current(
@@ -390,6 +390,13 @@ pub async fn begin(
             return Err(Error::Rights);
         }
     } else {
+        // A scrubbed operation retains its original ID. Do not recreate it
+        // merely because the raw input has been intentionally removed.
+        let retired:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2)")
+            .bind(g).bind(op).fetch_one(&mut *tx).await.map_err(db)?;
+        if retired {
+            return Err(Error::Rights);
+        }
         let version = KEYS.get().ok_or(Error::Storage)?.active;
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
@@ -426,6 +433,16 @@ pub async fn begin(
     let result = current(&mut tx, actor, op).await?;
     tx.commit().await.map_err(db)?;
     Ok(result)
+}
+/// Bounded Housekeeping, with the same transaction fence as consent and
+/// receipt consumption. A retired operation is never reusable.
+pub async fn expire_pending(pool: &PgPool, limit: i32) -> Result<u64, Error> {
+    let count: i64 = sqlx::query_scalar("SELECT community_clips.expire_web_intents($1)")
+        .bind(limit.clamp(1, 500))
+        .fetch_one(pool)
+        .await
+        .map_err(db)?;
+    u64::try_from(count).map_err(|_| Error::Storage)
 }
 /// Bind the E upload handle once. A lost start response cannot select a
 /// different upload; the MEDIA authority remains the source of its value.
