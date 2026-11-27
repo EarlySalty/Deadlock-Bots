@@ -107,6 +107,10 @@ pub trait PublicationControl: Send + Sync {
 pub enum PrivacyCommand {
     Consent {
         license_version: String,
+        policy_revision: i64,
+        wording_hash: String,
+        music_cleared: bool,
+        scope_confirmed: bool,
         age_18: bool,
         rights_confirmed: bool,
         third_party_rights: bool,
@@ -135,12 +139,18 @@ impl PrivacyCommand {
         match self {
             Self::Consent {
                 license_version,
+                policy_revision,
+                wording_hash,
+                music_cleared: true,
+                scope_confirmed: true,
                 age_18: true,
                 rights_confirmed: true,
                 third_party_rights: true,
                 mode,
             } if !license_version.is_empty()
                 && license_version.len() <= 40
+                && *policy_revision > 0
+                && super::e::valid_sha(wording_hash)
                 && matches!(mode.as_str(), "manual" | "auto") =>
             {
                 Ok(true)
