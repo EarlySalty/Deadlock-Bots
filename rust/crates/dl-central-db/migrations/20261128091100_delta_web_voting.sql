@@ -1,0 +1,66 @@
+-- Additive WEB contest storage. No automatic activation or backfill of native polls.
+CREATE TABLE community_clips.web_vote_policies (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings(guild_id),
+ version bigint NOT NULL CHECK(version>0),
+ max_choices smallint NOT NULL CHECK(max_choices BETWEEN 1 AND 100),
+ duration_seconds integer NOT NULL CHECK(duration_seconds BETWEEN 60 AND 2678400),
+ eligibility text NOT NULL CHECK(eligibility='current_member'),
+ tie_rule text NOT NULL CHECK(tie_rule IN ('shared_rank','publication_position')),
+ approved_at timestamptz NOT NULL,
+ PRIMARY KEY(guild_id,version)
+);
+CREATE TRIGGER immutable_web_vote_policy BEFORE UPDATE OR DELETE ON community_clips.web_vote_policies
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TABLE community_clips.web_vote_contests (
+ guild_id text NOT NULL,
+ contest_id uuid NOT NULL,
+ publication_id uuid NOT NULL,
+ generation bigint NOT NULL CHECK(generation>=0),
+ confirmation_event uuid NOT NULL,
+ manifest_hash text NOT NULL CHECK(manifest_hash ~ '^[0-9a-f]{64}$'),
+ policy_version bigint NOT NULL,
+ voter_key_version integer NOT NULL CHECK(voter_key_version>0),
+ opens_at timestamptz NOT NULL,
+ closes_at timestamptz NOT NULL CHECK(closes_at>opens_at),
+ state text NOT NULL DEFAULT 'open' CHECK(state IN ('open','cancelled','finalized')),
+ revision bigint NOT NULL DEFAULT 0 CHECK(revision>=0),
+ PRIMARY KEY(guild_id,contest_id),
+ UNIQUE(guild_id,publication_id,generation),
+ UNIQUE(guild_id,confirmation_event),
+ FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications(guild_id,publication_id),
+ FOREIGN KEY(guild_id,policy_version) REFERENCES community_clips.web_vote_policies(guild_id,version)
+);
+CREATE TABLE community_clips.web_vote_candidates (
+ guild_id text NOT NULL,
+ contest_id uuid NOT NULL,
+ clip_id uuid NOT NULL,
+ position integer NOT NULL CHECK(position>0),
+ PRIMARY KEY(guild_id,contest_id,clip_id),
+ UNIQUE(guild_id,contest_id,position),
+ FOREIGN KEY(guild_id,contest_id) REFERENCES community_clips.web_vote_contests(guild_id,contest_id)
+);
+CREATE TABLE community_clips.web_vote_ballots (
+ guild_id text NOT NULL,
+ contest_id uuid NOT NULL,
+ voter_key bytea NOT NULL CHECK(octet_length(voter_key)=32),
+ operation_id uuid NOT NULL,
+ choices uuid[] NOT NULL CHECK(cardinality(choices) BETWEEN 1 AND 100),
+ PRIMARY KEY(guild_id,contest_id,voter_key),
+ UNIQUE(guild_id,contest_id,operation_id),
+ FOREIGN KEY(guild_id,contest_id) REFERENCES community_clips.web_vote_contests(guild_id,contest_id)
+);
+CREATE TABLE community_clips.web_vote_tallies (
+ guild_id text NOT NULL,
+ contest_id uuid NOT NULL,
+ result jsonb NOT NULL CHECK(jsonb_typeof(result)='array'),
+ finalized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(guild_id,contest_id),
+ FOREIGN KEY(guild_id,contest_id) REFERENCES community_clips.web_vote_contests(guild_id,contest_id)
+);
+CREATE TRIGGER immutable_web_vote_tally BEFORE UPDATE OR DELETE ON community_clips.web_vote_tallies
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.web_vote_policies,community_clips.web_vote_contests,
+ community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies FROM PUBLIC;
+-- Voter keys are per-contest, purpose-bound protected pseudonyms. No raw Discord ID.
+-- QA/PRIVACY: registry, erasure-before-release, key custody/rotation and retention
+-- must be completed before enabling the voter identity port. No default policy row.

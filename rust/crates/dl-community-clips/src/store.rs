@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 #[path = "delta_web_permissions.rs"]
 pub mod delta_web_permissions;
+#[path = "delta_web_voting.rs"]
+pub mod delta_web_voting;
 use delta_web_permissions::{check_actor, Action};
 
 pub struct Store {
@@ -200,7 +202,13 @@ impl Store {
             return Err(Error::Forbidden);
         }
         let mut tx = self.lock(&actor.guild_id).await?;
-        check_actor(&mut tx, actor.guild_id.as_str(), actor, Action::from_operation(op)?).await?;
+        check_actor(
+            &mut tx,
+            actor.guild_id.as_str(),
+            actor,
+            Action::from_operation(op)?,
+        )
+        .await?;
         let current: i64 = sqlx::query_scalar(
             "SELECT revision FROM community_clips.projects WHERE guild_id=$1 AND project_id=$2",
         )
