@@ -441,6 +441,7 @@ pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
       .fetch_all(&mut *tx).await.map_err(db)?;
     for (g, e) in &ids {
         project_event(&mut tx, g, *e).await?;
+        verify_event(&mut tx, g, *e).await?;
     }
     tx.commit().await.map_err(db)?;
     Ok(ids.len())
@@ -462,6 +463,9 @@ pub async fn minimize_erased_batch(pool: &PgPool, limit: i64) -> Result<usize, E
         WHERE p.enabled AND p.approved_at IS NOT NULL
         AND EXISTS(SELECT 1 FROM community_clips.erased_subjects x WHERE x.subject_hash=community_clips.subject_hash(CASE WHEN p.role='actor' THEN e.actor_id ELSE e.creator_id END))
         AND NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts r WHERE (r.guild_id,r.event_id,r.role)=(e.guild_id,e.event_id,p.role))
+        AND (p.role='actor' OR NOT EXISTS(SELECT 1 FROM community_clips.effective_grants g WHERE (g.guild_id,g.grant_id)=(e.guild_id,e.grant_id) AND g.status='active'))
+        AND ((p.role='actor' AND EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence a WHERE (a.guild_id,a.event_id)=(e.guild_id,e.event_id) AND a.identity_kind='person' AND a.erasure_requested_at IS NOT NULL))
+          OR (p.role='creator' AND EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence c WHERE (c.guild_id,c.event_id)=(e.guild_id,e.event_id) AND c.identity_kind='person' AND c.erasure_requested_at IS NOT NULL)))
         ORDER BY e.guild_id,e.event_id,p.role LIMIT $1")
         .bind(limit.clamp(1,100)).fetch_all(&mut *tx).await.map_err(db)?;
     for (guild, event, which, subject, revision) in &candidates {
