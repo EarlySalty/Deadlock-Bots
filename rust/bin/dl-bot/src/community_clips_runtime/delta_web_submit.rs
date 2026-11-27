@@ -75,6 +75,7 @@ pub enum Phase {
     Quarantined,
     Processing,
     Review,
+    Reviewed,
     Accepted,
     Rejected,
     Failed,
@@ -109,6 +110,10 @@ impl From<Error> for PortError {
 }
 #[async_trait::async_trait]
 pub trait SubmissionPort: Send + Sync {
+    /// Optional editor-only review routes supplied by the same authority.
+    fn reviewer_router(&self) -> Router {
+        Router::new()
+    }
     async fn configuration(&self, actor: &Actor) -> Result<Configuration, PortError>;
     async fn begin(&self, actor: &Actor, intent: Intent) -> Result<Status, PortError>;
     async fn status(&self, actor: &Actor, operation: Uuid) -> Result<Status, PortError>;

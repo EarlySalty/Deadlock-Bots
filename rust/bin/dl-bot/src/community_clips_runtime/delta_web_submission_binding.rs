@@ -506,6 +506,9 @@ impl Binding {
 }
 #[async_trait::async_trait]
 impl SubmissionPort for Binding {
+    fn reviewer_router(&self) -> Router {
+        reviewer_router(self.clone())
+    }
     async fn configuration(&self, actor: &Actor) -> Result<Configuration, PortError> {
         let p = principal(actor);
         let mut tx = self.policy.lock().await?;
@@ -589,7 +592,7 @@ impl SubmissionPort for Binding {
                 if consumed {
                     Phase::Accepted
                 } else if reviewed {
-                    Phase::Review
+                    Phase::Reviewed
                 } else {
                     Phase::Quarantined
                 },

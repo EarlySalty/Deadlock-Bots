@@ -634,6 +634,11 @@ fn build_with_web(
     let mut protected = common
         .with_state(h.clone())
         .layer(middleware::from_fn(self_guard));
+    if h.editorial && runtime.active() {
+        if let Some(binding) = submit.as_ref() {
+            protected = protected.merge(binding.reviewer_router());
+        }
+    }
     if !h.editorial {
         protected = protected
             .merge(delta_web_control::self_router(runtime.clone(), privacy))
