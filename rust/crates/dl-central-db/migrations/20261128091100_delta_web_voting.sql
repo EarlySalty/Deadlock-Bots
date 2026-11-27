@@ -75,3 +75,36 @@ DO $$ BEGIN
 END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','web_vote_ballots','voter_key','pseudonym','expire_with_domain','manual_review','dl-community-clips','Purpose-bound per-contest protected voter identity; activation requires Privacy erasure and retention integration');
+
+-- Approved, evidence-bound release cutover. No runtime grants to insert or
+-- update readiness. A per-publication dispatch mode is pinned before a
+-- Discord side effect so lost ACKs and restarts cannot switch message bodies.
+CREATE TABLE community_clips.web_vote_cutovers (
+ guild_id text PRIMARY KEY REFERENCES community_clips.guild_settings,
+ policy_version bigint NOT NULL,
+ approved_at timestamptz NOT NULL,
+ verified_release text NOT NULL CHECK(verified_release~'^[0-9a-f]{40}$'),
+ evidence_sha256 text NOT NULL CHECK(evidence_sha256~'^[0-9a-f]{64}$'),
+ FOREIGN KEY(guild_id,policy_version) REFERENCES community_clips.web_vote_policies
+);
+CREATE TABLE community_clips.web_vote_dispatch_modes (
+ guild_id text NOT NULL,
+ publication_id uuid NOT NULL,
+ announcement_event uuid NOT NULL,
+ mode text NOT NULL CHECK(mode IN ('native','web')),
+ policy_version bigint,
+ confirmation_event uuid,
+ PRIMARY KEY(guild_id,publication_id),
+ UNIQUE(guild_id,announcement_event),
+ FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications,
+ FOREIGN KEY(guild_id,policy_version) REFERENCES community_clips.web_vote_policies,
+ CHECK((mode='native' AND policy_version IS NULL AND confirmation_event IS NULL)
+ OR (mode='web' AND policy_version IS NOT NULL AND confirmation_event IS NOT NULL))
+);
+CREATE TRIGGER immutable_web_vote_dispatch BEFORE UPDATE OR DELETE ON community_clips.web_vote_dispatch_modes
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.web_vote_cutovers,community_clips.web_vote_dispatch_modes FROM PUBLIC;
+DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT SELECT ON community_clips.web_vote_cutovers TO deadlock;
+ GRANT SELECT,INSERT ON community_clips.web_vote_dispatch_modes TO deadlock;
+END IF; END $$;
