@@ -6,6 +6,7 @@ CREATE TABLE community_clips.publication_schedules (
  revision bigint NOT NULL CHECK(revision>0),
  approved_generation bigint NOT NULL CHECK(approved_generation>=0),
  settings_revision bigint NOT NULL CHECK(settings_revision>=0),
+ permission_revision bigint NOT NULL CHECK(permission_revision>=0),
  binding bytea NOT NULL CHECK(octet_length(binding)=32),
  due_at timestamptz NOT NULL, timezone text NOT NULL CHECK(length(timezone) BETWEEN 1 AND 128),
  approved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -50,6 +51,7 @@ LANGUAGE sql AS $$
  JOIN community_clips.publication_intents i USING(guild_id,publication_id)
  WHERE s.guild_id=g AND s.publication_id=p AND s.cancelled_at IS NULL
  AND c.enabled AND c.revision=s.settings_revision
+ AND s.permission_revision=coalesce((SELECT revision FROM community_clips.web_permission_policy w WHERE w.guild_id=g),0)
  AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash('discord:'||c.owner_id))
  AND s.binding=community_clips.delta_media_schedule_binding(g,p)
  AND s.due_at<=clock_timestamp()

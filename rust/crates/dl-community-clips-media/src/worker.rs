@@ -183,6 +183,11 @@ pub struct ProviderEvidence {
     pub expected_bytes: u64,
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
+    /// Only an explicitly installed authorized direct-byte adapter may opt in.
+    /// Merely matching a provider URL or metadata API is insufficient.
+    fn verified_direct_bytes(&self) -> bool {
+        false
+    }
     fn resolve_original(
         &self,
         reference: &crate::ingress::ProviderReference,
@@ -269,6 +274,15 @@ impl AuthorizedOriginals {
         creator: &str,
         game: &str,
     ) -> Result<Original> {
+        self.resolve_reference_with_scan(reference, creator, game)
+            .map(|(o, _)| o)
+    }
+    pub(crate) fn resolve_reference_with_scan(
+        &self,
+        reference: &crate::ingress::ProviderReference,
+        creator: &str,
+        game: &str,
+    ) -> Result<(Original, crate::scan::ScanPolicy)> {
         if creator.is_empty()
             || creator.len() > 256
             || creator.chars().any(char::is_control)
@@ -293,11 +307,23 @@ impl AuthorizedOriginals {
             return Err(Error::Forbidden);
         }
         let url = authorized_original(&evidence.authorized_original_url, &entry.original_hosts)?;
-        Ok(Original {
-            url: url.to_string(),
-            expected_bytes: evidence.expected_bytes,
-            identity: reference.source_id.clone(),
-        })
+        let scan = if matches!(
+            provider,
+            crate::ingress::Provider::Twitch | crate::ingress::Provider::YouTube
+        ) && entry.adapter.verified_direct_bytes()
+        {
+            crate::scan::ScanPolicy::VerifiedDirect
+        } else {
+            crate::scan::ScanPolicy::ReputationRequired
+        };
+        Ok((
+            Original {
+                url: url.to_string(),
+                expected_bytes: evidence.expected_bytes,
+                identity: reference.source_id.clone(),
+            },
+            scan,
+        ))
     }
 }
 
