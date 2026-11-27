@@ -29,6 +29,7 @@ async fn prospective_reimport_generation_consent_and_revocation() {
     )
     .unwrap();
     intent::initialize(&format!("1;1:{}", "56".repeat(32))).unwrap();
+
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
     sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
@@ -100,6 +101,17 @@ async fn prospective_reimport_generation_consent_and_revocation() {
             .await
             .is_err()
     );
+    // The canonical positive authority cannot commit without its sealed
+    // source event. This integration test executable owns its capture key.
+    assert!(reimport::confirm(pool, &a, consent, &offer, true)
+        .await
+        .is_err());
+    assert!(!reimport::state(pool, &a).await.unwrap().unwrap().1);
+    dl_community_clips::rights::restore::scout_journal::initialize_capture(
+        &format!("1;1:{}", "78".repeat(32)),
+        1,
+    )
+    .unwrap();
     reimport::confirm(pool, &a, consent, &offer, true)
         .await
         .unwrap();
@@ -147,6 +159,12 @@ async fn prospective_reimport_generation_consent_and_revocation() {
         .await
         .unwrap();
     assert!(intent::status(pool, &a, op).await.is_err());
+    let captured:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.privacy_journal_outbox WHERE domain='reimport_upload' AND tenant='123' AND operation_id IN ($1,$2) AND sealed_payload IS NOT NULL")
+       .bind(consent).bind(revoke).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        captured, 2,
+        "exact consent and revoke retries must not append duplicate events"
+    );
     let scrubbed:bool=sqlx::query_scalar("SELECT actor_id IS NULL AND creator_id IS NULL AND input IS NULL AND cancelled_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1").bind(op).fetch_one(pool).await.unwrap();
     assert!(scrubbed);
     let next = reimport::offer(pool, &a).await.unwrap().unwrap();
@@ -326,4 +344,48 @@ async fn prospective_reimport_generation_consent_and_revocation() {
       VALUES($1,'central',$2,0,decode(repeat('00',32),'hex'),0,decode(repeat('00',32),'hex'),decode(repeat('ab',32),'hex'))").bind(restore).bind(Uuid::new_v4()).execute(pool).await.unwrap();
     assert!(sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp() WHERE singleton").execute(pool).await.is_err());
     assert!(reimport::offer(pool, &a).await.unwrap().is_none());
+    // Historical consumer can preserve the original evidence in this
+    // blocked epoch; it cannot grant a fresh upload permission.
+    use dl_community_clips::rights::restore::{
+        scout_journal::{DomainEvent, SealingKeys},
+        Entry, Kind, Stream,
+    };
+    let sealing = SealingKeys::new(1, vec![(1, [0x78; 32])]).unwrap();
+    let rows:Vec<(i64,Uuid,String,i32,Vec<u8>)>=sqlx::query_as("SELECT sequence,event_id,kind,journal_key_version,sealed_payload FROM community_clips.privacy_journal_outbox WHERE domain='reimport_upload' AND tenant='123' ORDER BY sequence")
+        .fetch_all(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    for (sequence, event_id, kind, key_version, sealed_payload) in rows {
+        let entry = Entry {
+            sequence,
+            event_id,
+            stream: Stream::Central,
+            kind: match kind.as_str() {
+                "consent" => Kind::Consent,
+                "revoke" => Kind::Revoke,
+                _ => panic!("unexpected recovery kind"),
+            },
+            tenant: "123".into(),
+            previous: [0; 32],
+            key_version,
+            sealed_payload,
+            tag: [0; 32],
+        };
+        let event = sealing.open(&entry).unwrap();
+        assert!(matches!(
+            &event,
+            DomainEvent::ReimportConsent { .. } | DomainEvent::ReimportRevoke { .. }
+        ));
+        reimport::replay_historical(&mut tx, &event).await.unwrap();
+        reimport::replay_historical(&mut tx, &event).await.unwrap();
+        let mut wrong = entry.clone();
+        wrong.tenant = "456".into();
+        assert!(sealing.open(&wrong).is_err());
+    }
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
 }
