@@ -23,7 +23,7 @@ async function refresh(){
    const row=document.createElement('article');
    row.append(el('h3',a.kind+(a.code?' · '+a.code:'')),el('p',a.created_at+' · '+a.delivery+' · '+a.alert_id));
    if(a.acknowledged_at)row.append(el('p','Bestätigt: '+a.acknowledged_at));
-   else{
+   else if(data.can_ack===true){
     const b=el('button','Kenntnisnahme bestätigen');b.type='button';
     b.onclick=async()=>{
      if(busy||document.hidden||n!==epoch)return;

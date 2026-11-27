@@ -228,7 +228,10 @@ async fn native_discord_upload_to_reviewed_catalog() {
     );
     let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000)
         .unwrap()
-        .with_scanner(std::sync::Arc::new(FixtureScanner));
+        .with_scanner(std::sync::Arc::new(e::scan::HashCheckedScanner::new(
+            std::sync::Arc::new(FixtureScanner),
+            std::sync::Arc::new(FixtureHash),
+        )));
     let worker = Arc::new(e::worker::MediaWorker {
         store: store.clone(),
         probe: e::probe::Sandbox {
@@ -258,6 +261,7 @@ async fn native_discord_upload_to_reviewed_catalog() {
         members,
         authority,
         worker,
+        providers: Arc::new(e::worker::AuthorizedOriginals::default()),
         resolver,
         central,
         lifecycle,
@@ -290,7 +294,10 @@ async fn native_discord_upload_to_reviewed_catalog() {
         // Simulate a restart of the durable store and replay an expired URL.
         let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000)
             .unwrap()
-            .with_scanner(std::sync::Arc::new(FixtureScanner));
+            .with_scanner(std::sync::Arc::new(e::scan::HashCheckedScanner::new(
+                std::sync::Arc::new(FixtureScanner),
+                std::sync::Arc::new(FixtureHash),
+            )));
         runtime.worker = Arc::new(e::worker::MediaWorker {
             store,
             probe: e::probe::Sandbox {
@@ -382,5 +389,12 @@ impl e::scan::Scanner for FixtureScanner {
     }
     fn available(&self) -> bool {
         true
+    }
+}
+// Synthetic fixture only: never queries an external reputation service.
+struct FixtureHash;
+impl e::scan::HashReputation for FixtureHash {
+    fn lookup(&self, _: &str) -> e::scan::Reputation {
+        e::scan::Reputation::Harmless
     }
 }

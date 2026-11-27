@@ -582,23 +582,21 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         return Err(());
     }
     let relay = dl_webcore::dashboard::DashboardClient::new(relay_base, Some(relay_token), None);
+    let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
+        a::delta_qa_runtime_keys::voters()
+            .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
     let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
         match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
-            Ok(b) => b.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>),
+            Ok(binding) => binding.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>),
             Err(_) => {
                 tracing::warn!("CCS web submission unavailable; safety retained");
                 None
             }
         };
-    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> = Some(Arc::new(
-        delta_web_publication_binding::PublicationBinding(runtime.clone()),
-    ));
-    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> = Some(Arc::new(
-        delta_web_privacy_binding::PrivacyBinding(runtime.clone()),
-    ));
-    let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
-        a::delta_qa_runtime_keys::voters()
-            .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
+    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> =
+        Some(Arc::new(delta_web_publication_binding::PublicationBinding(runtime.clone())));
+    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> =
+        Some(Arc::new(delta_web_privacy_binding::PrivacyBinding(runtime.clone())));
     let app = build_with_web(
         Host {
             runtime: runtime.clone(),
@@ -672,16 +670,16 @@ mod review017;
 
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
-#[path = "delta_web_privacy_binding.rs"]
-mod delta_web_privacy_binding;
-#[path = "delta_web_publication_binding.rs"]
-mod delta_web_publication_binding;
-#[path = "delta_web_submission_binding.rs"]
-mod delta_web_submission_binding;
 #[path = "delta_web_submit.rs"]
 pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
+#[path = "delta_web_submission_binding.rs"]
+mod delta_web_submission_binding;
+#[path = "delta_web_publication_binding.rs"]
+mod delta_web_publication_binding;
+#[path = "delta_web_privacy_binding.rs"]
+mod delta_web_privacy_binding;
 
 // Existing callers retain default-deny behavior. QA wires the actual shared
 // authorities into build_with_web only after the integrated contracts pass.

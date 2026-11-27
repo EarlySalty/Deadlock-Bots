@@ -861,7 +861,7 @@ impl Store {
         }
         Ok(result)
     }
-    pub(crate) fn web_scan_proof(
+    pub fn web_scan_proof(
         &self,
         p: &Principal,
         op: Uuid,
@@ -1039,7 +1039,7 @@ impl Store {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_reserved_import(
+    pub(crate) fn finish_reserved_discord_import(
         &self,
         p: &Principal,
         operation: Uuid,
@@ -1063,19 +1063,9 @@ impl Store {
             gate,
             lease,
             Some(spool.id),
-            crate::scan::ScanPolicy::Legacy,
+            crate::scan::ScanPolicy::ReputationRequired,
             None,
         )
-    }
-    /// Native transition originals must meet the same local AV and authorized
-    /// hash-reputation policy as manually uploaded website originals.
-    pub(crate) fn finish_reserved_discord_import(
-        &self, p: &Principal, operation: Uuid, identity: &str, spool: &ReservedSpool,
-        probe: &Sandbox, gate: &dyn Gate,
-    ) -> Result<Asset> {
-        if spool.store.root != self.root { return Err(Error::Forbidden); }
-        self.finish_import_inner(p, operation, identity, spool.path(), probe,
-            None, gate, None, Some(spool.id), crate::scan::ScanPolicy::ReputationRequired)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reserved_provider_import(

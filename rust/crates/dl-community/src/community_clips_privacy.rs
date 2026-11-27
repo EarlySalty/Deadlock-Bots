@@ -10,10 +10,30 @@ struct Field {
     raw_owner: bool,
 }
 const FIELDS: &[Field] = &[
- Field{relation:"community_clips.audit",column:"actor_id",projection:"SELECT jsonb_build_object('guild_id',guild_id,'audit_id',audit_id,'action',action,'occurred_at',occurred_at) FROM community_clips.audit WHERE actor_id=$1",raw_owner:false},
- Field{relation:"community_clips.editorial_receipts",column:"actor_id",projection:"SELECT jsonb_build_object('guild_id',guild_id,'idempotency_key',idempotency_key) FROM community_clips.editorial_receipts WHERE actor_id=$1",raw_owner:false},
- Field{relation:"community_clips.guild_settings",column:"owner_id",projection:"SELECT jsonb_build_object('guild_id',guild_id,'enabled',enabled,'revision',revision) FROM community_clips.guild_settings WHERE owner_id=$1",raw_owner:true},
- Field{relation:"community_clips.projects",column:"responsible_id",projection:"SELECT jsonb_build_object('guild_id',guild_id,'project_id',project_id,'revision',revision) FROM community_clips.projects WHERE responsible_id=$1",raw_owner:true},
+    Field {
+        relation: "community_clips.audit",
+        column: "actor_id",
+        projection: "SELECT jsonb_build_object('guild_id',guild_id,'audit_id',audit_id,'action',action,'occurred_at',occurred_at) FROM community_clips.audit WHERE actor_id=$1",
+        raw_owner: false,
+    },
+    Field {
+        relation: "community_clips.editorial_receipts",
+        column: "actor_id",
+        projection: "SELECT jsonb_build_object('guild_id',guild_id,'idempotency_key',idempotency_key) FROM community_clips.editorial_receipts WHERE actor_id=$1",
+        raw_owner: false,
+    },
+    Field {
+        relation: "community_clips.guild_settings",
+        column: "owner_id",
+        projection: "SELECT jsonb_build_object('guild_id',guild_id,'enabled',enabled,'revision',revision) FROM community_clips.guild_settings WHERE owner_id=$1",
+        raw_owner: true,
+    },
+    Field {
+        relation: "community_clips.projects",
+        column: "responsible_id",
+        projection: "SELECT jsonb_build_object('guild_id',guild_id,'project_id',project_id,'revision',revision) FROM community_clips.projects WHERE responsible_id=$1",
+        raw_owner: true,
+    },
 ];
 #[cfg(test)]
 pub fn handled_columns() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -105,10 +125,10 @@ pub async fn export(
         "community_clips.grant_evidence".into(),
         Value::Array(evidence),
     );
-    let intents: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('guild_id',guild_id,'operation_id',operation_id,'created_at',created_at,'expires_epoch',expires_epoch,'cancelled_at',cancelled_at,'consumed_at',consumed_at) FROM community_clips.web_submission_intents WHERE actor_id=ANY($1) OR creator_id=ANY($1)")
+    let intents: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('guild_id',guild_id,'operation_id',operation_id,'created_at',created_at,'expires_epoch',expires_epoch,'cancelled_at',cancelled_at,'consumed_at',consumed_at) FROM community_clips.submission_intents WHERE actor_id=ANY($1) OR creator_id=ANY($1)")
         .bind(&subjects).fetch_all(&mut *tx).await?;
     out.insert(
-        "community_clips.web_submission_intents".into(),
+        "community_clips.submission_intents".into(),
         Value::Array(intents),
     );
     tx.commit().await?;
@@ -134,15 +154,19 @@ mod tests {
         ] {
             assert_eq!(x["tables"][key].as_array().unwrap().len(), 1, "{key}");
         }
-        assert!(!x["tables"]["community_clips.editorial_receipts.actor_id"]
-            .to_string()
-            .contains("private"));
-        assert!(sqlx::query(
-            "UPDATE community_clips.audit SET action='tampered' WHERE actor_id='discord:42'"
-        )
-        .execute(p)
-        .await
-        .is_err());
+        assert!(
+            !x["tables"]["community_clips.editorial_receipts.actor_id"]
+                .to_string()
+                .contains("private")
+        );
+        assert!(
+            sqlx::query(
+                "UPDATE community_clips.audit SET action='tampered' WHERE actor_id='discord:42'"
+            )
+            .execute(p)
+            .await
+            .is_err()
+        );
         crate::privacy::delete_user_data(p, 42, "fixture".into(), 1700000000)
             .await
             .unwrap();
@@ -167,12 +191,14 @@ mod tests {
         .unwrap();
         assert_eq!(count, 0);
         assert!(sqlx::query("UPDATE community_clips.guild_settings SET owner_id='42',enabled=true WHERE guild_id='123'").execute(p).await.is_err());
-        assert!(sqlx::query(
-            "UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'"
-        )
-        .execute(p)
-        .await
-        .is_err());
+        assert!(
+            sqlx::query(
+                "UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'"
+            )
+            .execute(p)
+            .await
+            .is_err()
+        );
         assert!(sqlx::query("INSERT INTO community_clips.editorial_receipts VALUES('123','discord:42','stale',decode('01','hex'),'{}')").execute(p).await.is_err());
         assert!(
             sqlx::query("DELETE FROM community_clips.audit WHERE guild_id='123'")

@@ -22,9 +22,9 @@ CREATE TABLE community_clips.media_retention_parameters (
  thumbnail_from_public boolean NOT NULL DEFAULT false
 );
 REVOKE ALL ON community_clips.media_retention_parameters FROM PUBLIC;
-DO $acl$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $media_retention_acl$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
  GRANT SELECT ON community_clips.media_retention_parameters TO deadlock;
-END IF; END $acl$;
+END IF; END $media_retention_acl$;
 ALTER TABLE community_clips.media_retired ADD COLUMN receipt_pruned_at timestamptz;
 CREATE TABLE community_clips.media_deletion_receipts (
  guild_id text NOT NULL, asset_ref text NOT NULL,
@@ -102,14 +102,14 @@ BEGIN
  RETURN n;
 END $prune$;
 -- A stale local replay must never resurrect pruned evidence.
-CREATE FUNCTION community_clips.media_no_pruned_receipt() RETURNS trigger LANGUAGE plpgsql AS $guard$
+CREATE FUNCTION community_clips.media_no_pruned_receipt() RETURNS trigger LANGUAGE plpgsql AS $no_pruned_receipt$
 BEGIN
  IF EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=NEW.guild_id
  AND t.asset_ref=NEW.asset_ref AND t.receipt_pruned_at IS NOT NULL) THEN
    RAISE EXCEPTION 'retired deletion evidence' USING ERRCODE='23514';
  END IF;
  RETURN NEW;
-END $guard$;
+END $no_pruned_receipt$;
 CREATE TRIGGER media_no_pruned_receipt BEFORE INSERT ON community_clips.media_deletion_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.media_no_pruned_receipt();
 REVOKE ALL ON FUNCTION community_clips.prune_media_deletion_receipts(text,integer) FROM PUBLIC;

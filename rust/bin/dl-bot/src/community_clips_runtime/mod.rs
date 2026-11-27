@@ -127,7 +127,9 @@ impl Runtime {
                 guild.clone(),
             )
             .ok()?
-            .with_retention_policy(Arc::new(delta_media_retention_port::RetentionPort)),
+            .with_retention_policy(Arc::new(
+                delta_media_retention_port::RetentionPort { orphan_ttl },
+            )),
         );
         let reserve = number::<u64>("COMMUNITY_CLIPS_DISK_RESERVE_BYTES");
         let twitch = if super::env_bool_default("COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED", false) {
@@ -256,9 +258,11 @@ impl Runtime {
                 }
                 // Privacy and local retirement stay reachable when activation is off.
                 if tokio::time::Instant::now() >= next_retention {
-                    // Privacy owns irreversible operation retirement, even when CCS is off.
-                    if a::rights::web_intent::expire_pending(&me.pool, 100).await.is_err() {
-                        tracing::warn!("CCS submission intent expiry unavailable");
+                    if a::submission::intent::expire_pending(&me.pool, 100)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("CCS web intent expiry unavailable");
                     }
                     if me.lifecycle.tick().await.is_err() {
                         tracing::warn!("CCS retention tick unavailable");

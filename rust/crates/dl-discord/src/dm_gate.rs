@@ -172,9 +172,9 @@ impl DiscordAdapter {
         Ok(channel.id)
     }
 
-    /// Hold the authoritative send fence through the actual HTTP dispatch,
-    /// including multipart sends. Opening a channel is not send authorization.
-    #[must_use = "hold the returned transaction through the message write"]
+    /// Must be held across the actual HTTP message write, including multipart
+    /// attachments. Opening a channel alone is not dispatch authorization.
+    #[must_use = "hold the returned transaction until the message write finishes"]
     pub async fn claim_dm_dispatch(
         &self,
         user_id: u64,
@@ -292,7 +292,6 @@ impl InteractionHandler for DmOptinHandler {
         }
     }
 }
-
 pub fn register(router: &mut InteractionRouter, pool: PgPool) {
     router.on_custom_id(DM_OPTOUT_CUSTOM_ID, DmOptoutHandler::new(pool.clone()));
     let optin = DmOptinHandler::new(pool);

@@ -7,8 +7,8 @@ pub mod evidence;
 pub mod restore;
 #[path = "delta_privacy_retention.rs"]
 pub mod retention;
-#[path = "delta_privacy_web_intent.rs"]
-pub mod web_intent;
+// Single I2 ledger/API, also exported at the old initialization path.
+pub use crate::submission::intent as web_intent;
 use chrono::{DateTime, Utc};
 #[derive(Debug, Clone)]
 pub struct Actor {
