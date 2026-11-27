@@ -405,17 +405,19 @@ CREATE TABLE community_clips.submission_intents (
  -- They are removed in the grant/receipt commit or on erasure.
  actor_id text, creator_id text, input jsonb,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid,
+ consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid, cancelled_at timestamptz,
  PRIMARY KEY(guild_id,operation_id),
  FOREIGN KEY(guild_id,policy_revision) REFERENCES community_clips.submission_intent_policies(guild_id,revision),
- CHECK((consumed_at IS NULL AND consumed_grant IS NULL AND consumed_clip IS NULL
+ CHECK((cancelled_at IS NULL AND consumed_at IS NULL AND consumed_grant IS NULL AND consumed_clip IS NULL
     AND actor_id IS NOT NULL AND creator_id IS NOT NULL AND input IS NOT NULL AND jsonb_typeof(input)='object')
- OR (consumed_at IS NOT NULL AND consumed_grant IS NOT NULL AND consumed_clip IS NOT NULL
+ OR (cancelled_at IS NULL AND consumed_at IS NOT NULL AND consumed_grant IS NOT NULL AND consumed_clip IS NOT NULL
+    AND actor_id IS NULL AND creator_id IS NULL AND input IS NULL)
+ OR (cancelled_at IS NOT NULL AND consumed_at IS NULL AND consumed_grant IS NULL AND consumed_clip IS NULL
     AND actor_id IS NULL AND creator_id IS NULL AND input IS NULL))
 );
 CREATE INDEX submission_intents_actor_pending ON community_clips.submission_intents(actor_id) WHERE consumed_at IS NULL;
 CREATE INDEX submission_intents_creator_pending ON community_clips.submission_intents(creator_id) WHERE consumed_at IS NULL;
-CREATE INDEX submission_intents_expiry ON community_clips.submission_intents(expires_epoch) WHERE consumed_at IS NULL;
+CREATE INDEX submission_intents_expiry ON community_clips.submission_intents(expires_epoch) WHERE consumed_at IS NULL AND cancelled_at IS NULL;
 CREATE FUNCTION community_clips.guard_submission_intent() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
@@ -425,8 +427,8 @@ BEGIN
    IS DISTINCT FROM
   (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.expires_epoch,
    OLD.actor_key_version,OLD.actor_binding,OLD.creator_key_version,OLD.creator_binding,OLD.rights_binding,OLD.created_at)
-  OR OLD.consumed_at IS NOT NULL
-  OR (NEW.consumed_at IS NULL AND (NEW.actor_id,NEW.creator_id,NEW.input) IS DISTINCT FROM (OLD.actor_id,OLD.creator_id,OLD.input)))
+  OR OLD.consumed_at IS NOT NULL OR OLD.cancelled_at IS NOT NULL
+  OR (NEW.consumed_at IS NULL AND NEW.cancelled_at IS NULL AND (NEW.actor_id,NEW.creator_id,NEW.input) IS DISTINCT FROM (OLD.actor_id,OLD.creator_id,OLD.input)))
  THEN RAISE EXCEPTION 'immutable submission intent' USING ERRCODE='23514'; END IF;
  IF NEW.consumed_at IS NULL AND EXISTS(SELECT 1 FROM community_clips.erased_subjects e
  WHERE e.subject_hash IN (community_clips.subject_hash(NEW.actor_id),community_clips.subject_hash(NEW.creator_id)))
@@ -437,7 +439,8 @@ CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE ON community_clip
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_submission_intent();
 CREATE FUNCTION community_clips.erase_pending_submission_intents() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- DELETE FROM community_clips.submission_intents i WHERE i.consumed_at IS NULL
+ UPDATE community_clips.submission_intents i SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
+ WHERE i.consumed_at IS NULL AND i.cancelled_at IS NULL
  AND NEW.subject_hash IN (community_clips.subject_hash(i.actor_id),community_clips.subject_hash(i.creator_id));
  RETURN NEW;
 END $$;
@@ -449,15 +452,15 @@ DO $intent$
 BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
   GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
-  GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip),DELETE ON community_clips.submission_intents TO deadlock;
+  GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at) ON community_clips.submission_intents TO deadlock;
  END IF;
 END
 $intent$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES
- ('community_clips','submission_intents','actor_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending authenticated actor; scrub on consumption, delete pending on erasure'),
- ('community_clips','submission_intents','creator_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending verified creator; scrub on consumption, delete pending on erasure'),
- ('community_clips','submission_intents','input','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending typed declaration and source, removed with pending actor/creator on erasure'),
+ ('community_clips','submission_intents','actor_id','user_id','expire_with_domain','redact_on_user_delete','dl-community-clips','Pending authenticated actor; scrub on consumption, expiry or erasure'),
+ ('community_clips','submission_intents','creator_id','user_id','expire_with_domain','redact_on_user_delete','dl-community-clips','Pending verified creator; scrub on consumption, expiry or erasure'),
+ ('community_clips','submission_intents','input','json_payload','expire_with_domain','redact_on_user_delete','dl-community-clips','Pending typed declaration and source, scrub on consumption, expiry or erasure'),
  ('community_clips','submission_intents','actor_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Operation-bound keyed actor binding, no raw subject after commit'),
  ('community_clips','submission_intents','creator_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Operation-bound keyed creator binding, no raw subject after commit'),
  ('community_clips','submission_intents','rights_binding','content_hash','expire_with_domain','retain_hash_only','dl-community-clips','Keyed exact declaration binding for reviewed media receipt');

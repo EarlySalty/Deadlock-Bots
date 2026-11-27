@@ -364,6 +364,31 @@ pub async fn current(
     let row = read(tx, guild, op).await?.ok_or(Error::NotFound)?;
     status_row(tx, guild, op, &who, row).await
 }
+/// Bounded, guild-scoped housekeeping. Retire expired operations while
+/// retaining the non-reusable operation binding. Never delete a consumed
+/// receipt, and never renew expiry or reopen an operation.
+pub async fn expire_pending(
+    pool: &PgPool,
+    guild: &crate::contract::Snowflake,
+    limit: u32,
+) -> Result<u64, Error> {
+    if limit == 0 || limit > 500 {
+        return Err(Error::Invalid);
+    }
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(guild).await?;
+    let n = sqlx::query("WITH due AS (
+        SELECT operation_id FROM community_clips.submission_intents
+        WHERE guild_id=$1 AND consumed_at IS NULL AND cancelled_at IS NULL
+          AND expires_epoch<=floor(extract(epoch FROM clock_timestamp()))::bigint
+        ORDER BY expires_epoch,operation_id LIMIT $2 FOR UPDATE)
+        UPDATE community_clips.submission_intents i SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
+        FROM due WHERE i.guild_id=$1 AND i.operation_id=due.operation_id
+          AND i.consumed_at IS NULL AND i.cancelled_at IS NULL")
+        .bind(guild.as_str()).bind(i64::from(limit)).execute(&mut *tx).await.map_err(db)?.rows_affected();
+    tx.commit().await.map_err(db)?;
+    Ok(n)
+}
 /// Actor-scoped host read, using the same lock ordering as begin/finalize.
 pub async fn status(pool: &PgPool, actor: &Actor, op: Uuid) -> Result<Status, Error> {
     let store = Store::new(pool.clone());
