@@ -51,9 +51,21 @@ CREATE OR REPLACE FUNCTION community_clips.media_consume_submission() RETURNS tr
 DECLARE r community_clips.media_submission_receipts%ROWTYPE;
 BEGIN
  IF EXISTS(SELECT 1 FROM community_clips.web_media_receipts w
+ JOIN community_clips.web_submission_intents i USING(guild_id,operation_id)
+ JOIN community_clips.sources s USING(guild_id,provider,source_id)
+ JOIN community_clips.effective_grants g ON (g.guild_id,g.grant_id)=(w.guild_id,w.consumed_grant)
  WHERE w.guild_id=NEW.guild_id AND w.consumed_clip=NEW.clip_id AND w.consumed_grant=NEW.grant_id
  AND w.provider=NEW.provider AND w.source_id=NEW.source_id AND w.reviewed_at IS NOT NULL
  AND w.consumed_at IS NOT NULL AND w.expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint
+ AND i.consumed_clip=NEW.clip_id AND i.consumed_grant=NEW.grant_id AND i.consumed_at IS NOT NULL
+ AND i.cancelled_at IS NULL AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding
+ AND i.revision=w.intent_revision AND i.actor_key_version=w.actor_key_version AND i.expires_epoch=w.expires_epoch
+ AND NEW.submission->>'operation_id'=w.operation_id::text AND NEW.asset='ready' AND NEW.rights='active'
+ AND s.blob_ref=w.asset_ref::text AND s.checksum=w.digest AND s.duration_ms=w.duration_ms
+ AND s.width=w.width AND s.height=w.height AND s.game_id='2132205352'
+ AND (w.provider='upload' OR s.created_at=(w.source_created_at::timestamptz))
+ AND g.creator_id=i.creator_id AND g.status='active'
+ AND community_clips.grant_attestation_ok(w.guild_id,w.consumed_grant)
  AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=w.guild_id AND t.asset_ref=w.asset_ref::text)
  ) THEN RETURN NEW; END IF;
  IF NEW.provider<>'upload' THEN
