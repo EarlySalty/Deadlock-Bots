@@ -4,7 +4,7 @@
 //! verified owner/ops cutover, and already staged requests may finish safely.
 use super::{CanonicalSubmission, ReviewedAsset, Submission};
 use crate::{
-    contract::{Error, Snowflake},
+    contract::Error,
     rights::{Actor, DEADLOCK_GAME_ID, attestation::RightsAttestation},
     store::{Store, db, valid_key},
 };
@@ -225,6 +225,13 @@ pub async fn finish(
         let grant: Uuid =
             serde_json::from_value(result["grant_id"].clone()).map_err(|_| Error::Rights)?;
         crate::rights::attestation::require_grant(&mut tx, g, grant).await?;
+        let clip: Uuid =
+            serde_json::from_value(result["clip_id"].clone()).map_err(|_| Error::Rights)?;
+        let still_current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id)=(p.guild_id,p.clip_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND p.actor_id=$4 AND r.consumed AND r.asset_ref=$5 AND c.grant_id=$6 AND c.rights='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=p.guild_id AND t.asset_ref=r.asset_ref::text))")
+            .bind(g).bind(op).bind(clip).bind(subject).bind(asset).bind(grant).fetch_one(&mut *tx).await.map_err(db)?;
+        if !still_current {
+            return Err(Error::Rights);
+        }
         tx.commit().await.map_err(db)?;
         return Ok(result);
     }
