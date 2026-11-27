@@ -4,10 +4,10 @@ use crate::rights::attestation::RightsAttestation;
 use crate::{
     contract::*,
     rights::{Actor, DEADLOCK_GAME_ID},
-    store::{db, valid_key, Store},
+    store::{Store, db, valid_key},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -154,11 +154,10 @@ pub async fn submit_attested(
         }
         "twitch" if input.source.upload_id.is_none() && input.source.url.is_some() => {
             let owner = resolved.broadcaster_id.as_ref().ok_or(Error::Rights)?;
-            let expected = format!("twitch:{}", owner.as_str());
-            if actor.creator_id.as_ref().map(|v| v.as_str()) != Some(expected.as_str()) {
-                return Err(Error::Rights);
-            }
-            expected
+            // The durable intent revalidates the verified account link in
+            // the transaction below. The Discord session alone is not a
+            // Twitch creator credential.
+            format!("twitch:{}", owner.as_str())
         }
         _ => return Err(Error::Forbidden),
     };
