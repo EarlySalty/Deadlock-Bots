@@ -614,6 +614,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     } else {
         tracing::warn!("CCS grant evidence authority unavailable");
     }
+    match dl_core::token_snapshot::value("CCS_VOTER_KEYS") {
+        Some(value)
+            if dl_community_clips::delta_qa_runtime_keys::initialize_voters(value).is_ok() => {}
+        _ => tracing::warn!("CCS voter identity authority unavailable"),
+    }
     adapter.link_dm_gate(central_pool.clone());
     // Application-ID auf dem REST-Http-Client setzen — sonst scheitern
     // Interaction-Followups nach einem Defer (POST /webhooks/{app_id}/{token})
@@ -1242,7 +1247,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
     let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
-        .and_then(|value| dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok())
+        .and_then(|value| {
+            dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
+        })
         .map(Arc::new);
     if scout_receipt_keys.is_none() {
         tracing::warn!("Scout receipt key unavailable; pending delivery retained");

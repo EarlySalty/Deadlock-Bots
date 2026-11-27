@@ -596,6 +596,9 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> = Some(Arc::new(
         delta_web_privacy_binding::PrivacyBinding(runtime.clone()),
     ));
+    let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
+        a::delta_qa_runtime_keys::voters()
+            .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
     let app = build_with_web(
         Host {
             runtime: runtime.clone(),
@@ -605,7 +608,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         },
         None,
         submit.clone(),
-        None,
+        voter.clone(),
         None,
         privacy,
     )?;
@@ -633,7 +636,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             },
             media,
             submit,
-            None,
+            voter,
             publication,
             None,
         )?;
