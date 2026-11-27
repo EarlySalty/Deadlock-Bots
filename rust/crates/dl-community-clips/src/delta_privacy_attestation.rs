@@ -95,6 +95,52 @@ pub async fn require_grant(
     if !allowed {
         return Err(Error::Rights);
     }
+    super::evidence::verify_grant(tx, guild, grant).await
+}
+/// Additional cryptographic evidence check for callers that already hold the
+/// privacy read/write fence and have passed the SQL project gate.
+pub async fn verify_project_grants(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    project: Uuid,
+) -> Result<(), Error> {
+    let grants: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT c.grant_id FROM community_clips.project_items i
+         JOIN community_clips.guild_clips c USING(guild_id,clip_id)
+         WHERE i.guild_id=$1 AND i.project_id=$2 AND i.included ORDER BY c.grant_id",
+    )
+    .bind(guild)
+    .bind(project)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    for grant in grants {
+        require_grant(tx, guild, grant).await?;
+    }
+    Ok(())
+}
+/// Publication snapshot, not the mutable project selection. Revoked/missing or
+/// unauthenticated evidence cannot authorize a provider-side visibility effect.
+pub async fn verify_publication_grants(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    publication: Uuid,
+) -> Result<(), Error> {
+    let grants: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT grant_id FROM community_clips.publication_items
+         WHERE guild_id=$1 AND publication_id=$2 ORDER BY grant_id",
+    )
+    .bind(guild)
+    .bind(publication)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    if grants.is_empty() {
+        return Err(Error::Rights);
+    }
+    for grant in grants {
+        require_grant(tx, guild, grant).await?;
+    }
     Ok(())
 }
 #[cfg(test)]

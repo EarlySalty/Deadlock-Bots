@@ -1,0 +1,135 @@
+#![cfg(feature = "testing")]
+use dl_central_db::test_pool;
+
+#[tokio::test]
+#[ignore = "requires private migrated CENTRAL_TEST_DSN"]
+async fn pending_scout_delete_requires_exact_durable_receipt_after_cutover() {
+    let db = test_pool().await.unwrap();
+    let pool = db.pool();
+    sqlx::query(
+        "UPDATE community.scout_privacy_ack_policy SET require_bound_ack=true WHERE singleton",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let op: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO community.scout_privacy_outbox(operation_id,discord_id,epoch,action) VALUES($1,42,1,'erase')").bind(&op).execute(pool).await.unwrap();
+    assert!(
+        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
+            .bind(&op)
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',2,'erase','applied',1,decode(repeat('ab',32),'hex'))").bind(&op).execute(pool).await.unwrap();
+    assert!(
+        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
+            .bind(&op)
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    // Only the private migrator fixture corrects a fabricated wrong receipt.
+    sqlx::query("DELETE FROM community.scout_privacy_ack_receipts WHERE operation_id=$1")
+        .bind(&op)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',1,'erase','replayed',1,decode(repeat('ab',32),'hex'))").bind(&op).execute(&mut *tx).await.unwrap();
+    assert!(
+        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
+            .bind(&op)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    // A failed statement aborts the savepoint, so retry the exact receipt
+    // and marker inside a fresh transaction before testing atomic rollback.
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',1,'erase','replayed',1,decode(repeat('ab',32),'hex'))").bind(&op).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE community.scout_privacy_outbox SET ack_key_version=1,ack_subject_tag=decode(repeat('ab',32),'hex') WHERE operation_id=$1").bind(&op).execute(&mut *tx).await.unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
+            .bind(&op)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    tx.rollback().await.unwrap();
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM community.scout_privacy_outbox WHERE operation_id=$1)",
+    )
+    .bind(&op)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pending);
+    let receipt: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM community.scout_privacy_ack_receipts WHERE operation_id=$1)",
+    )
+    .bind(&op)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(!receipt);
+}
+
+#[tokio::test]
+#[ignore = "requires private migrated CENTRAL_TEST_DSN"]
+async fn suppression_policy_missing_or_incomplete_keyring_never_authorizes() {
+    let db = test_pool().await.unwrap();
+    let pool = db.pool();
+    let tags = vec![vec![1u8; 32], vec![2u8; 32]];
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(42,$1,$2)")
+            .bind(vec![1, 2])
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE core.dm_suppression_policy SET active_version=2,lookup_versions=ARRAY[1,2] WHERE singleton").execute(pool).await.unwrap();
+    sqlx::query("SELECT core.set_dm_optout(42,'dm_optout_button')")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_put(42,$1,$2,2)")
+            .bind(vec![1, 2])
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(42,$1,$2)")
+            .bind(vec![1, 2])
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(42,$1,$2)")
+            .bind(vec![2])
+            .bind(vec![tags[1].clone()])
+            .fetch_one(pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(43,$1,$2)")
+            .bind(vec![1, 2])
+            .bind(&vec![vec![3u8; 32], vec![4u8; 32]])
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+}
