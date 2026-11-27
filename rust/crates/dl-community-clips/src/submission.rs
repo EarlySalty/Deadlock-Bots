@@ -4,10 +4,10 @@ use crate::rights::attestation::RightsAttestation;
 use crate::{
     contract::*,
     rights::{Actor, DEADLOCK_GAME_ID},
-    store::{Store, db, valid_key},
+    store::{db, valid_key, Store},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -212,8 +212,14 @@ pub async fn submit_attested(
     attestation
         .require_current(&mut tx, g, &input.license_version)
         .await?;
-    let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_settings s JOIN community_clips.license_versions l ON (s.guild_id,s.current_license_version)=(l.guild_id,l.version) WHERE s.guild_id=$1 AND s.enabled AND l.approved_at IS NOT NULL AND l.version=$2) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($3) OR ($4::text IS NOT NULL AND subject_hash=community_clips.subject_hash('twitch:'||$4)))")
-        .bind(g).bind(&input.license_version).bind(&subject).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).fetch_one(&mut *tx).await.map_err(db)?;
+    let reimport = intent::reimport_operation(&mut tx, actor, operation).await?;
+    if reimport
+        && (resolved.provider != "upload" || creator != subject || key != operation.to_string())
+    {
+        return Err(Error::Rights);
+    }
+    let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_settings s JOIN community_clips.license_versions l ON (s.guild_id,s.current_license_version)=(l.guild_id,l.version) WHERE s.guild_id=$1 AND s.enabled AND l.approved_at IS NOT NULL AND l.version=$2) AND ($5::boolean OR NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($3) OR ($4::text IS NOT NULL AND subject_hash=community_clips.subject_hash('twitch:'||$4))))")
+        .bind(g).bind(&input.license_version).bind(&subject).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).bind(reimport).fetch_one(&mut *tx).await.map_err(db)?;
     if !allowed {
         return Err(Error::Rights);
     }
