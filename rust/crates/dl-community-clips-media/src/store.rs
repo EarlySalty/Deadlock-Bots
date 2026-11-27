@@ -1032,6 +1032,38 @@ impl Store {
         )
     }
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_reserved_provider_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        spool: &ReservedSpool,
+        probe: &Sandbox,
+        revision: u64,
+        gate: &dyn Gate,
+        lease: &str,
+        policy: crate::scan::ScanPolicy,
+    ) -> Result<Asset> {
+        if spool.store.root != self.root
+            || policy == crate::scan::ScanPolicy::Legacy
+            || lease.is_empty()
+        {
+            return Err(Error::Forbidden);
+        }
+        self.finish_import_inner(
+            p,
+            operation,
+            identity,
+            spool.path(),
+            probe,
+            Some(revision),
+            gate,
+            Some(lease),
+            Some(spool.id),
+            policy,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reserved_web_import(
         &self,
         p: &Principal,

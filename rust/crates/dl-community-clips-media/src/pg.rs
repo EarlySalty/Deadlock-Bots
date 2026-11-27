@@ -419,41 +419,30 @@ impl PgAuthority {
             let asset=item.asset.to_string();
             let already:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
             if already {tx.commit().await.map_err(db)?;return Ok(true)}
-            let actor_erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(item.actor.as_deref().unwrap_or("service:media")).fetch_one(&mut *tx).await.map_err(db)?;
-            // Source references include accepted upload originals before attestation.
-            let source_refs:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.sources WHERE guild_id=$1 AND (blob_ref=$2 OR (provider='upload' AND source_id=$2))) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=$1 AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL)").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let upload_refs:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let erased_source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL)) AND g.creator_id LIKE 'erased:%')").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let active_source:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL)) AND c.rights='active' AND g.status='active')").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let importing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases WHERE guild_id=$1 AND clip_id=$2 AND expires_at>clock_timestamp())").bind(&p.guild_id).bind(item.resource).fetch_one(&mut *tx).await.map_err(db)?;
+            let importing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases WHERE guild_id=$1 AND (clip_id=$2 OR clip_id IN (SELECT consumed_clip FROM community_clips.web_media_receipts WHERE guild_id=$1 AND asset_ref=$3 AND consumed_at IS NOT NULL)) AND expires_at>clock_timestamp())").bind(&p.guild_id).bind(item.resource).bind(item.asset).fetch_one(&mut *tx).await.map_err(db)?;
             let pinned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.project_items i JOIN community_clips.projects p USING(guild_id,project_id) JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.included AND p.state NOT IN ('published','blocked') AND c.rights='active' AND g.status='active' AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL))) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u JOIN community_clips.projects p USING(guild_id,project_id) WHERE u.guild_id=$1 AND u.asset_ref=$2 AND community_clips.upload_current(p.guild_id,p.project_id,p.revision,u.upload_id) AND p.state NOT IN ('published','blocked')) OR EXISTS(SELECT 1 FROM community_clips.publication_intents i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=$1 AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain') AND (EXISTS(SELECT 1 FROM jsonb_array_elements(i.manifest->'items') m WHERE m->>'asset_ref'=$2) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=i.guild_id AND (u.upload_id=i.upload_id OR u.upload_id=i.thumbnail_upload_id) AND u.asset_ref=$2)))").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
-            // Latest successful A public event, including repeats of a source in
-            // later publications. A emits this only after confirmed public result.
-            let latest:Option<i64>=sqlx::query_scalar("SELECT floor(extract(epoch from max(confirmed_at)))::bigint FROM community_clips.media_public_refs WHERE guild_id=$1 AND asset_ref=$2").bind(&p.guild_id).bind(&asset).fetch_one(&mut *tx).await.map_err(db)?;
             let pending_receipt:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND asset_ref=$2 AND NOT consumed AND expires_at>clock_timestamp()) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=$1 AND w.asset_ref=$2 AND w.consumed_at IS NULL AND w.expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint)").bind(&p.guild_id).bind(item.asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let aged=item.created>0 && item.created.saturating_add(orphan_ttl)<=now();
-            let public_due=latest.and_then(|n|u64::try_from(n).ok()).is_some_and(|t|t.saturating_add(crate::store::RETENTION_SECONDS)<=now());
-            // Uncertain/in-flight publication assets are pinned even under
-            // erasure until incident review; revoked ordinary draft clips do not pin.
-            let web_asset:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(item.asset).fetch_one(&mut *tx).await.map_err(db)?;
-            let decision=if let Some(policy)=&self.retention_policy {
-                Some(policy.decision(&mut tx,item,&p.guild_id).await?)
-            } else {None};
-            let retire=if let Some(d)=&decision {
-                !pinned && !pending_receipt && !importing && d.permits(&p.guild_id,item.asset,now())
-            } else {
-                // Preserve legacy cleanup only for pre-delta assets; new
-                // web assets require the real Privacy policy, no TTL fallback.
-                !pinned && !web_asset && (actor_erased||erased_source||public_due||
-                    (source_refs&&!active_source&&aged)||
-                    (!source_refs&&!upload_refs&&!pending_receipt&&!importing&&aged))
+            // DELTA retention is authoritative for ALL completed media,
+            // including legacy refs. A missing/unapproved policy cannot become
+            // a shorter local TTL or an implicit erasure decision.
+            let Some(policy)=&self.retention_policy else {
+                tx.commit().await.map_err(db)?;return Ok(false);
             };
-            if !retire{tx.commit().await.map_err(db)?;return Ok(false)}
-            let revision=decision.as_ref().map(|d|i64::try_from(d.revision).map_err(|_|Error::Invalid)).transpose()?;
-            let due=decision.as_ref().map(|d|i64::try_from(d.due_epoch).map_err(|_|Error::Invalid)).transpose()?;
+            let decision=match policy.decision(&mut tx,item,&p.guild_id).await {
+                Ok(d)=>d,
+                Err(Error::Forbidden|Error::NotFound)=>{tx.commit().await.map_err(db)?;return Ok(false);}
+                Err(e)=>return Err(e),
+            };
+            if pinned || pending_receipt || importing || !decision.permits(&p.guild_id,item.asset,now()) {
+                tx.commit().await.map_err(db)?;return Ok(false);
+            }
+            let revision=i64::try_from(decision.revision).map_err(|_|Error::Invalid)?;
+            let due=i64::try_from(decision.due_epoch).map_err(|_|Error::Invalid)?;
             sqlx::query("INSERT INTO community_clips.media_retired(guild_id,asset_ref,decision_revision,decision_due_epoch) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(&p.guild_id).bind(&asset).bind(revision).bind(due).execute(&mut *tx).await.map_err(db)?;
-            sqlx::query("UPDATE community_clips.guild_clips c SET asset='deleted',revision=revision+1 FROM community_clips.sources s WHERE c.guild_id=$1 AND (c.guild_id,c.provider,c.source_id)=(s.guild_id,s.provider,s.source_id) AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2)) AND c.asset<>'deleted'").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
-            sqlx::query("UPDATE community_clips.sources SET blob_ref=NULL,checksum=NULL WHERE guild_id=$1 AND blob_ref=$2").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
+            // Preserve central references until physical/logical deletion ACK.
+            // The tombstone already denies every new read/attestation. Keeping
+            // the references allows the fresh hold/ACK check after a restart.
+            sqlx::query("UPDATE community_clips.guild_clips c SET asset='deleted',revision=revision+1 FROM community_clips.sources s WHERE c.guild_id=$1 AND (c.guild_id,c.provider,c.source_id)=(s.guild_id,s.provider,s.source_id) AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL)) AND c.asset<>'deleted'").bind(&p.guild_id).bind(&asset).execute(&mut *tx).await.map_err(db)?;
             // Verified-upload rows can be referenced by frozen intents; keep the
             // evidence but invalidate their use through media_retired and A patch.
             tx.commit().await.map_err(db)?;Ok(true)
@@ -479,12 +468,12 @@ impl PgAuthority {
         for item in store.inventory(&p.guild_id)? {
             if self.retire_candidate(&item, orphan_ttl)? {
                 match store.retire_now(&p, item.asset, self) {
-                    Ok(_) => {
-                        if store.collect(&p, item.asset, now(), self)? {
-                            n += 1
-                        }
-                    }
-                    Err(Error::NotFound) => {}
+                    Ok(_) => match store.collect(&p, item.asset, now(), self) {
+                        Ok(true) => n += 1,
+                        Ok(false) | Err(Error::Forbidden) => {}
+                        Err(e) => return Err(e),
+                    },
+                    Err(Error::NotFound | Error::Forbidden) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -502,6 +491,10 @@ impl PgAuthority {
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .fetch_one(&mut *tx).await.map_err(db)?;
                 permit(same)?;
+                // Only an actual durable local receipt permits removal of the
+                // reference and checksum. An ACK retry is a no-op.
+                sqlx::query("UPDATE community_clips.sources SET blob_ref=NULL,checksum=NULL WHERE guild_id=$1 AND blob_ref=$2")
+                    .bind(&p.guild_id).bind(receipt.asset.to_string()).execute(&mut *tx).await.map_err(db)?;
                 tx.commit().await.map_err(db)?;
                 Ok::<(), Error>(())
             })?;
@@ -539,23 +532,85 @@ impl PgAuthority {
 }
 impl Gate for PgAuthority {
     fn allowed(&self, c: &Check<'_>) -> Result<()> {
-        self.runtime.block_on(async{
-            let p=c.principal;
-            let member=if matches!(c.action,Action::Upload|Action::Preview|Action::Export) || (c.action==Action::Import&&p.actor_id!="service:media"){Some(self.member(p).await?)}else{None};
-            let mut tx=self.lock_mode(p,c.action!=Action::Retention,c.action==Action::Preview).await?;
+        self.runtime.block_on(async {
+            let p = c.principal;
+            let member = if matches!(c.action, Action::Upload | Action::Preview | Action::Export)
+                || (c.action == Action::Import && p.actor_id != "service:media")
+            {
+                Some(self.member(p).await?)
+            } else {
+                None
+            };
+            let mut tx = self
+                .lock_mode(
+                    p,
+                    c.action != Action::Retention,
+                    c.action == Action::Preview,
+                )
+                .await?;
             match c.action {
-                Action::Upload=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"upload").await?;self.project(&mut tx,p,c.resource,rev(c.revision)?).await?;}
-                Action::Preview=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"read").await?;self.preview_row(&mut tx,p,c.resource,Some(rev(c.revision)?),Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
-                Action::Export=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"export").await?;self.export_row(&mut tx,p,c.resource,Some(rev(c.revision)?),c.asset).await?;}
-                Action::Import=>self.import_allowed(&mut tx,c).await?,
-                Action::PublishRead=>{self.publisher_row(&mut tx,p,c.resource,rev(c.revision)?,c.lease.ok_or(Error::Forbidden)?,None,Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
-                Action::Retention=>{
-                    permit(p.actor_id=="service:retention" && c.asset==Some(c.resource))?;
-                    let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2)").bind(&p.guild_id).bind(c.resource.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
+                Action::Upload => {
+                    self.role(
+                        &mut tx,
+                        p,
+                        member.as_ref().ok_or(Error::Forbidden)?,
+                        "upload",
+                    )
+                    .await?;
+                    self.project(&mut tx, p, c.resource, rev(c.revision)?)
+                        .await?;
+                }
+                Action::Preview => {
+                    self.role(&mut tx, p, member.as_ref().ok_or(Error::Forbidden)?, "read")
+                        .await?;
+                    self.preview_row(
+                        &mut tx,
+                        p,
+                        c.resource,
+                        Some(rev(c.revision)?),
+                        Some(c.asset.ok_or(Error::Forbidden)?),
+                    )
+                    .await?;
+                }
+                Action::Export => {
+                    self.role(
+                        &mut tx,
+                        p,
+                        member.as_ref().ok_or(Error::Forbidden)?,
+                        "export",
+                    )
+                    .await?;
+                    self.export_row(&mut tx, p, c.resource, Some(rev(c.revision)?), c.asset)
+                        .await?;
+                }
+                Action::Import => self.import_allowed(&mut tx, c).await?,
+                Action::PublishRead => {
+                    self.publisher_row(
+                        &mut tx,
+                        p,
+                        c.resource,
+                        rev(c.revision)?,
+                        c.lease.ok_or(Error::Forbidden)?,
+                        None,
+                        Some(c.asset.ok_or(Error::Forbidden)?),
+                    )
+                    .await?;
+                }
+                Action::Retention => {
+                    permit(p.actor_id == "service:retention" && c.asset == Some(c.resource))?;
+                    let ok: bool = sqlx::query_scalar(
+                        "SELECT community_clips.delta_media_retirement_current($1,$2)",
+                    )
+                    .bind(&p.guild_id)
+                    .bind(c.resource.to_string())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
                     permit(ok)?;
                 }
             }
-            tx.commit().await.map_err(db)?;Ok(())
+            tx.commit().await.map_err(db)?;
+            Ok(())
         })
     }
 }
