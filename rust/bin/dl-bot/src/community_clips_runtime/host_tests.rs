@@ -949,6 +949,162 @@ async fn studio_local_host_auth_and_fanout() {
         .unwrap()
         .status()
         .is_success());
+    // Exercise the real scoped OAuth/session/PrivacyBinding on the same
+    // isolated runtime after erasure. No injected VerifiedSession or mock
+    // privacy authority. The erased owner cannot use a positive submit login.
+    mode.store(0, Ordering::SeqCst);
+    let recovery = build_with_web(
+        same_origin_self.clone(),
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::new(delta_web_privacy_binding::PrivacyBinding(
+            runtime.clone(),
+        ))),
+    )
+    .unwrap();
+    assert_eq!(
+        recovery
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/community-clips/session",
+                &usession,
+                "",
+                USER_ORIGIN,
+                Value::Null
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut previous = String::new();
+    for (step, purpose) in ["submit", "privacy", "privacy"].into_iter().enumerate() {
+        if step == 2 {
+            // Synthetic fixture only: start a new canonical restore epoch.
+            // Do not release the fence or invent a complete replay proof.
+            sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton")
+                .execute(&pool).await.unwrap();
+            assert_eq!(
+                recovery
+                    .clone()
+                    .oneshot(req(
+                        "GET",
+                        "/community-clips/session",
+                        &previous,
+                        "",
+                        USER_ORIGIN,
+                        Value::Null
+                    ))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let response = recovery
+            .clone()
+            .oneshot(req(
+                "GET",
+                &format!("/community-clips/login?next={purpose}"),
+                "",
+                "",
+                USER_ORIGIN,
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert!(response.status().is_redirection());
+        let nonce = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let response = recovery
+            .clone()
+            .oneshot(req("GET", callback, &nonce, "", USER_ORIGIN, Value::Null))
+            .await
+            .unwrap();
+        if step == 0 {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            continue;
+        }
+        assert!(response.status().is_redirection());
+        assert_eq!(response.headers()["location"], "/community-clips/privacy/");
+        let raw = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .find_map(|v| {
+                v.to_str()
+                    .ok()
+                    .filter(|s| s.starts_with("__Host-ccs_session="))
+            })
+            .unwrap();
+        assert!(raw.contains("Max-Age=900"));
+        assert!(raw.contains("Secure") && raw.contains("HttpOnly") && raw.contains("SameSite=Lax"));
+        let cookie = raw.split(';').next().unwrap().to_owned();
+        for forbidden in [
+            "/community-clips/vote/api/contests",
+            "/community-clips/self/status",
+        ] {
+            assert_eq!(
+                recovery
+                    .clone()
+                    .oneshot(req("GET", forbidden, &cookie, "", USER_ORIGIN, Value::Null))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let response = recovery
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/community-clips/self/privacy/api/status",
+                &cookie,
+                "",
+                USER_ORIGIN,
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let status: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(status["data"]["reimport_ready"], false);
+        if step == 2 {
+            assert_eq!(status["data"]["erase_status"], "restore_blocked");
+            assert_eq!(status["data"]["grants"], json!([]));
+            assert_eq!(status["data"]["clips"], json!([]));
+            assert_eq!(status["data"]["allowed_actions"], json!(["erase"]));
+        }
+        let command =
+            json!({"operation_id":Uuid::new_v4(),"command":{"action":"erase","confirmed":true}});
+        assert_eq!(
+            recovery
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/community-clips/self/privacy/api/commands",
+                    &cookie,
+                    "",
+                    USER_ORIGIN,
+                    command
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        previous = cookie;
+    }
     server.abort();
 }
 
