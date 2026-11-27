@@ -81,3 +81,40 @@ END IF; END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','publication_schedules','binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','opaque frozen publication approval binding'),
 ('community_clips','publication_schedule_events','binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','opaque approval history binding');
+-- Automatic requests are separate from manual operator compensation. No
+-- app role may approve, and old requests do not become automatic.
+ALTER TABLE community_clips.publication_policy_requests ADD COLUMN automatic_failure_event uuid;
+ALTER TABLE community_clips.publication_policy_requests ADD FOREIGN KEY(guild_id,automatic_failure_event) REFERENCES community_clips.publication_evidence(guild_id,event_id);
+ALTER TABLE community_clips.publication_policy_requests ADD CHECK(automatic_failure_event IS NULL OR (action='compensate' AND generation=source_generation AND video_id IS NOT NULL));
+CREATE FUNCTION community_clips.delta_media_failed_compensation_eligible(g text,p uuid,n bigint,e uuid) RETURNS boolean
+LANGUAGE sql AS $$
+ SELECT EXISTS(
+ SELECT 1 FROM community_clips.publications x
+ JOIN community_clips.guild_settings c USING(guild_id)
+ JOIN community_clips.publication_evidence f ON (f.guild_id,f.publication_id,f.generation,f.event_id)=(x.guild_id,x.publication_id,x.lease_generation,e)
+ JOIN community_clips.publication_lease_history h ON (h.guild_id,h.publication_id,h.generation)=(f.guild_id,f.publication_id,f.generation)
+ WHERE x.guild_id=g AND x.publication_id=p AND x.lease_generation=n
+ AND x.state='failed' AND x.privacy='private' AND x.public_url IS NULL AND x.video_id=f.video_id
+ AND c.enabled AND x.target_channel_ref=ANY(c.target_channels)
+ AND f.status='failed' AND f.observed_visibility='private' AND NOT f.evidence_only AND f.reason_code IS NULL
+ AND h.phase IN ('upload','poll')
+ AND EXISTS(SELECT 1 FROM community_clips.publication_evidence o
+ JOIN community_clips.publication_lease_history l USING(guild_id,publication_id,generation)
+ WHERE o.guild_id=g AND o.publication_id=p AND o.generation<=n AND o.video_id=x.video_id
+ AND o.observed_visibility='private' AND o.status IN ('processing','failed') AND NOT o.evidence_only AND l.phase='upload' AND l.effect_started)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence a WHERE a.guild_id=g AND a.publication_id=p
+ AND (a.status IN ('unknown','succeeded') OR a.evidence_only OR a.observed_visibility IN ('public','unlisted') OR (a.video_id IS NOT NULL AND a.video_id<>x.video_id)))
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_lease_history a WHERE a.guild_id=g AND a.publication_id=p AND a.phase='publish')
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_schedules a WHERE a.guild_id=g AND a.publication_id=p)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_reviews a WHERE a.guild_id=g AND a.publication_id=p AND a.observed_at IS NOT NULL
+ AND (a.visibility IS DISTINCT FROM 'private' OR a.processing IS DISTINCT FROM 'failed' OR a.observed_video_id IS DISTINCT FROM x.video_id))
+ AND NOT EXISTS(SELECT 1 FROM community_clips.rights_incidents a WHERE a.guild_id=g AND a.publication_id=p AND a.resolved_at IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries a WHERE a.guild_id=g AND a.publication_id=p AND a.consumer='publisher')
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_items a JOIN community_clips.guild_clips k USING(guild_id,clip_id,grant_id)
+ JOIN community_clips.effective_grants z USING(guild_id,grant_id) WHERE a.guild_id=g AND a.publication_id=p AND (k.rights<>'active' OR z.status<>'active'))
+ )
+$$;
+REVOKE EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligible(text,uuid,bigint,uuid) FROM PUBLIC;
+DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligible(text,uuid,bigint,uuid) TO deadlock;
+END IF; END $$;
