@@ -173,8 +173,8 @@ const EVENT_QUERY:&str="SELECT e.actor_id,e.creator_id,
  sha256(convert_to(jsonb_build_array(e.guild_id,e.event_id,e.grant_id,e.kind,e.mode,e.license_version,
  encode(l.wording_hash,'hex'),extract(epoch FROM e.effective_from),extract(epoch FROM e.history_from),
  extract(epoch FROM e.occurred_at),e.revision,e.scope_source_id)::text,'UTF8')) AS facts_hash,
- (SELECT created_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(e.actor_id)) AS actor_erased,
- (SELECT created_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(e.creator_id)) AS creator_erased
+ (SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(e.actor_id) AND e.occurred_at<=last_erased_at) AS actor_erased,
+ (SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(e.creator_id) AND e.occurred_at<=last_erased_at) AS creator_erased
  FROM community_clips.grant_events e JOIN community_clips.license_versions l ON (e.guild_id,e.license_version)=(l.guild_id,l.version)
  WHERE e.guild_id=$1 AND e.event_id=$2";
 

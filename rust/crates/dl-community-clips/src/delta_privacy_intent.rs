@@ -2,8 +2,8 @@
 //! Actor; neither client identity nor a client-provided receipt grants rights.
 use crate::{
     contract::{Credit, Error},
-    rights::{Actor, attestation::RightsAttestation},
-    store::{Store, db},
+    rights::{attestation::RightsAttestation, Actor},
+    store::{db, Store},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,11 @@ use std::{
     sync::OnceLock,
 };
 use uuid::Uuid;
+// Reimport is an extension of this canonical intent authority, not an
+// independent session, grant, or receipt authority.
+#[path = "delta_privacy_reimport.rs"]
+pub mod reimport;
+
 type TagMac = Hmac<Sha256>;
 struct Keys {
     active: i32,
@@ -119,6 +124,7 @@ pub struct Input {
 #[derive(Clone, sqlx::FromRow)]
 struct Row {
     created_at: chrono::DateTime<chrono::Utc>,
+    reimport_generation: Option<Uuid>,
     upload_id: Option<Uuid>,
     revision: i64,
     policy_revision: i64,
@@ -250,6 +256,8 @@ async fn creator_for(
     actor: &str,
     input: &Input,
     cfg: &Configuration,
+    generation: Option<Uuid>,
+    created_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<String, Error> {
     input.attestation.validate(&cfg.license_version)?;
     if input.attestation.policy_revision != cfg.license_policy_revision
@@ -297,13 +305,35 @@ async fn creator_for(
         }
         _ => return Err(Error::Forbidden),
     };
-    require_not_erased(tx, actor, &creator).await?;
-    require_purpose(tx, guild, actor, &creator).await?;
+    if let Some(generation) = generation {
+        if creator != actor || !matches!(input.source, Source::Upload { .. }) {
+            return Err(Error::Rights);
+        }
+        reimport::require_subject_upload(tx, guild, actor, generation, created_at).await?;
+    } else {
+        require_not_erased(tx, actor, &creator).await?;
+        require_purpose(tx, guild, actor, &creator).await?;
+    }
     input
         .attestation
         .require_current(tx, guild, &cfg.license_version)
         .await?;
     Ok(creator)
+}
+// Preserve the original encoding for pre-existing ordinary intent receipts;
+// only explicitly new reimport operations carry the extra generation.
+fn rights_facts(
+    policy: i64,
+    expiry: i64,
+    creator: &str,
+    input: &[u8],
+    generation: Option<Uuid>,
+) -> Result<Vec<u8>, Error> {
+    match generation {
+        Some(g) => serde_json::to_vec(&(policy, expiry, creator, input, "web_manual_upload", g)),
+        None => serde_json::to_vec(&(policy, expiry, creator, input)),
+    }
+    .map_err(|_| Error::Invalid)
 }
 fn canonical(input: &Input) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(input).map_err(|_| Error::Invalid)
@@ -313,7 +343,7 @@ async fn read(
     guild: &str,
     op: Uuid,
 ) -> Result<Option<Row>, Error> {
-    sqlx::query_as("SELECT created_at,upload_id,revision,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,
+    sqlx::query_as("SELECT created_at,reimport_generation,upload_id,revision,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,
       rights_binding,actor_id,creator_id,input,consumed_grant,consumed_clip FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
       .bind(guild).bind(op).fetch_optional(&mut **tx).await.map_err(db)
 }
@@ -357,7 +387,16 @@ async fn pending(
     }
     let input: Input =
         serde_json::from_value(row.input.ok_or(Error::Rights)?).map_err(|_| Error::Rights)?;
-    let creator = creator_for(tx, guild, who, &input, &cfg).await?;
+    let creator = creator_for(
+        tx,
+        guild,
+        who,
+        &input,
+        &cfg,
+        row.reimport_generation,
+        row.created_at,
+    )
+    .await?;
     if row.creator_id.as_deref() != Some(creator.as_str()) {
         return Err(Error::Rights);
     }
@@ -371,8 +410,13 @@ async fn pending(
         &[],
     )?;
     let data = canonical(&input)?;
-    let facts = serde_json::to_vec(&(row.policy_revision, row.expires_epoch, &ctag, &data))
-        .map_err(|_| Error::Invalid)?;
+    let facts = rights_facts(
+        row.policy_revision,
+        row.expires_epoch,
+        &ctag,
+        &data,
+        row.reimport_generation,
+    )?;
     let (_, rights) = operation_binding(
         false,
         Some(row.actor_key_version),
@@ -401,6 +445,28 @@ async fn pending(
 /// Exact idempotent begin, never refresh expiry or accept changed declarations
 /// under an old operation. No receipt or Grant is created at this stage.
 pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Result<Status, Error> {
+    begin_scoped(pool, actor, op, input, None).await
+}
+/// Only the trusted restricted WEB session supplies this generation.
+pub async fn begin_reimport(
+    pool: &PgPool,
+    actor: &Actor,
+    op: Uuid,
+    input: Input,
+    generation: Uuid,
+) -> Result<Status, Error> {
+    if generation.is_nil() || !matches!(input.source, Source::Upload { .. }) {
+        return Err(Error::Rights);
+    }
+    begin_scoped(pool, actor, op, input, Some(generation)).await
+}
+async fn begin_scoped(
+    pool: &PgPool,
+    actor: &Actor,
+    op: Uuid,
+    input: Input,
+    generation: Option<Uuid>,
+) -> Result<Status, Error> {
     if op.is_nil() {
         return Err(Error::Invalid);
     }
@@ -408,8 +474,13 @@ pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Resu
     let guild = actor.guild_id.as_str();
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
-    require_not_erased(&mut tx, &who, &who).await?;
+    if generation.is_none() {
+        require_not_erased(&mut tx, &who, &who).await?;
+    }
     if let Some(row) = read(&mut tx, guild, op).await? {
+        if row.reimport_generation != generation {
+            return Err(Error::Rights);
+        }
         let old = status_row(&mut tx, guild, op, &who, row).await?;
         // An accepted operation no longer contains raw declarations. Do not
         // pretend to accept a changed begin body under the old operation.
@@ -421,7 +492,11 @@ pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Resu
         return Ok(old);
     }
     let cfg = configuration_tx(&mut tx, guild).await?;
-    let creator = creator_for(&mut tx, guild, &who, &input, &cfg).await?;
+    let created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    let creator = creator_for(&mut tx, guild, &who, &input, &cfg, generation, created_at).await?;
     let expires_epoch: i64 = sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+$1::bigint",
     )
@@ -432,14 +507,13 @@ pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Resu
     let (av, atag) = operation_binding(false, None, guild, &who, op, b"actor", &[])?;
     let (cv, ctag) = operation_binding(true, None, guild, &creator, op, b"creator", &[])?;
     let data = canonical(&input)?;
-    let facts = serde_json::to_vec(&(cfg.revision, expires_epoch, &ctag, &data))
-        .map_err(|_| Error::Invalid)?;
+    let facts = rights_facts(cfg.revision, expires_epoch, &ctag, &data, generation)?;
     let (_, rights) = operation_binding(false, Some(av), guild, &who, op, b"rights", &facts)?;
     sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,
-      actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+      actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input,reimport_generation,created_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
 .bind(guild).bind(op).bind(cfg.revision).bind(expires_epoch).bind(av).bind(atag).bind(cv).bind(ctag).bind(rights)
-      .bind(&who).bind(creator).bind(serde_json::to_value(input).map_err(|_|Error::Invalid)?)
+      .bind(&who).bind(creator).bind(serde_json::to_value(input).map_err(|_|Error::Invalid)?).bind(generation).bind(created_at)
       .execute(&mut *tx).await.map_err(db)?;
     let row = read(&mut tx, guild, op).await?.ok_or(Error::NotFound)?;
     let result = status_row(&mut tx, guild, op, &who, row).await?;
@@ -454,8 +528,12 @@ async fn status_row(
     row: Row,
 ) -> Result<Status, Error> {
     verify_actor(guild, op, who, &row)?;
-    require_not_erased(tx, who, who).await?;
-    require_purpose(tx, guild, who, who).await?;
+    if let Some(generation) = row.reimport_generation {
+        reimport::require_subject_upload(tx, guild, who, generation, row.created_at).await?;
+    } else {
+        require_not_erased(tx, who, who).await?;
+        require_purpose(tx, guild, who, who).await?;
+    }
     if let (Some(grant), Some(clip)) = (row.consumed_grant, row.consumed_clip) {
         let ok:bool=sqlx::query_scalar("SELECT community_clips.grant_attestation_ok($1,$2) AND EXISTS(
           SELECT 1 FROM community_clips.guild_clips c WHERE c.guild_id=$1 AND c.grant_id=$2 AND c.clip_id=$3 AND c.rights='active')")
@@ -467,6 +545,58 @@ async fn status_row(
         return Ok(Status::Accepted { grant, clip });
     }
     Ok(Status::Pending(pending(tx, guild, op, who, row).await?))
+}
+/// The HTTP uploader must prove that its server-issued session audience
+/// matches the immutable operation's scope. This preflight cannot authorize
+/// another operation: all later MEDIA/PRIVACY steps revalidate current() and
+/// an erased or cancelled UUID can never be reused.
+pub async fn require_session_scope(
+    pool: &PgPool,
+    actor: &Actor,
+    op: Uuid,
+    generation: Option<Uuid>,
+) -> Result<(), Error> {
+    let who = subject(actor)?;
+    let g = actor.guild_id.as_str();
+    let mut tx = Store::new(pool.clone()).lock(&actor.guild_id).await?;
+    let row = read(&mut tx, g, op).await?.ok_or(Error::NotFound)?;
+    if row.reimport_generation != generation {
+        return Err(Error::Rights);
+    }
+    status_row(&mut tx, g, op, &who, row).await?;
+    tx.commit().await.map_err(db)
+}
+/// Only the canonical attested submission finalizer uses this exception to
+/// the ordinary erasure gate, and only after rechecking the exact operation.
+pub(crate) async fn reimport_operation(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    op: Uuid,
+) -> Result<bool, Error> {
+    let who = subject(actor)?;
+    let g = actor.guild_id.as_str();
+    let row = read(tx, g, op).await?.ok_or(Error::NotFound)?;
+    let is_reimport = row.reimport_generation.is_some();
+    status_row(tx, g, op, &who, row).await?;
+    Ok(is_reimport)
+}
+pub async fn configuration_reimport(
+    pool: &PgPool,
+    actor: &Actor,
+    generation: Uuid,
+) -> Result<Configuration, Error> {
+    let who = subject(actor)?;
+    let g = actor.guild_id.as_str();
+    let mut tx = Store::new(pool.clone()).lock(&actor.guild_id).await?;
+    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    reimport::require_subject_upload(&mut tx, g, &who, generation, now).await?;
+    let mut cfg = configuration_tx(&mut tx, g).await?;
+    cfg.allow_twitch = false;
+    tx.commit().await.map_err(db)?;
+    Ok(cfg)
 }
 /// Caller owns the existing privacy/guild transaction and has authenticated
 /// fresh membership. MEDIA calls this on every gate/review/consume.
