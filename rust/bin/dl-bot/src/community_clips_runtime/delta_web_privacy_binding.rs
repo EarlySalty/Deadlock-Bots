@@ -1,0 +1,246 @@
+//! Self-only adapter. The central grant/withdraw ledger and the global DM
+//! suppression service remain authoritative. No browser-supplied creator ID.
+use super::{
+    a,
+    delta_web_control::{PrivacyCommand, PrivacyControl},
+    e, Runtime,
+};
+use a::{
+    central::Central,
+    contract::{CreatorId, Error, GrantCommand, Mode},
+    rights::{attestation::RightsAttestation, Actor},
+};
+use e::pg::Members as _;
+use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(super) struct PrivacyBinding(pub Runtime);
+
+fn db(_: sqlx::Error) -> Error {
+    Error::Storage
+}
+impl PrivacyBinding {
+    fn subject(&self, actor: &Actor) -> Result<i64, Error> {
+        if actor.guild_id.as_str() != self.0.guild {
+            return Err(Error::NotFound);
+        }
+        let id = actor
+            .discord_user_id
+            .as_ref()
+            .ok_or(Error::Unauthenticated)?
+            .as_str();
+        if actor.actor_id.as_str() != format!("discord:{id}") {
+            return Err(Error::Forbidden);
+        }
+        id.parse::<i64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or(Error::Forbidden)
+    }
+    async fn link_fence(
+        &self,
+        actor: &Actor,
+    ) -> Result<(Transaction<'static, Postgres>, Vec<String>), Error> {
+        let id = self.subject(actor)?;
+        let mut tx = self.0.pool.begin().await.map_err(db)?;
+        // Same lock order as the account erasure path; keep this fence alive
+        // through the separate central transaction to prevent reassignment.
+        dl_central_db::platform_connections::lock_twitch_identity(&mut tx)
+            .await
+            .map_err(db)?;
+        let linked: Vec<String> = sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id")
+            .bind(id).fetch_all(&mut *tx).await.map_err(db)?;
+        let mut subjects = vec![format!("discord:{id}")];
+        for link in linked {
+            if !dl_central_db::platform_connections::is_valid_twitch_user_id(&link) {
+                return Err(Error::Storage);
+            }
+            subjects.push(format!("twitch:{link}"));
+        }
+        Ok((tx, subjects))
+    }
+    fn scoped(actor: &Actor, creator: &str) -> Result<Actor, Error> {
+        let mut actor = actor.clone();
+        actor.creator_id =
+            Some(CreatorId::try_from(creator.to_owned()).map_err(|_| Error::Forbidden)?);
+        actor.roles.clear();
+        actor.dashboard_read = false;
+        actor.auto_eligible = false;
+        Ok(actor)
+    }
+    async fn target(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        subjects: &[String],
+        target: Uuid,
+        clip: bool,
+    ) -> Result<String, Error> {
+        let q = if clip {
+            "SELECT g.creator_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND g.creator_id=ANY($3)"
+        } else {
+            "SELECT creator_id FROM community_clips.effective_grants WHERE guild_id=$1 AND grant_id=$2 AND creator_id=ANY($3)"
+        };
+        sqlx::query_scalar(q)
+            .bind(&self.0.guild)
+            .bind(target)
+            .bind(subjects)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?
+            .ok_or(Error::NotFound)
+    }
+}
+#[async_trait::async_trait]
+impl PrivacyControl for PrivacyBinding {
+    async fn status(&self, actor: &Actor) -> Result<Value, Error> {
+        let id = self.subject(actor)?;
+        let (mut tx, subjects) = self.link_fence(actor).await?;
+        sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let grants: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('grant_id',grant_id,'status',status,'mode',mode) ORDER BY grant_id),'[]'::jsonb) FROM community_clips.effective_grants WHERE guild_id=$1 AND creator_id=ANY($2)")
+            .bind(&self.0.guild).bind(&subjects).fetch_one(&mut *tx).await.map_err(db)?;
+        let clips: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(jsonb_build_object('clip_id',c.clip_id,'revision',c.revision,'rights',c.rights) ORDER BY c.clip_id),'[]'::jsonb) FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND g.creator_id=ANY($2)")
+            .bind(&self.0.guild).bind(&subjects).fetch_one(&mut *tx).await.map_err(db)?;
+        let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
+            .bind(actor.actor_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
+        if erased {
+            return Err(Error::Forbidden);
+        }
+        let terms: Option<(String, String, i64, String)> = sqlx::query_as("SELECT s.current_license_version,d.license_url,p.revision,encode(p.wording_hash,'hex') FROM community_clips.guild_settings s JOIN community_clips.discord_config d USING(guild_id) JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(s.guild_id,s.current_license_version) JOIN community_clips.grant_attestation_policies p ON (p.guild_id,p.license_version)=(l.guild_id,l.version) WHERE s.guild_id=$1 AND s.enabled AND l.approved_at IS NOT NULL AND p.active AND p.approved_at IS NOT NULL AND p.revoked_at IS NULL AND p.wording_hash=l.wording_hash AND community_clips.privacy_restore_ready()")
+            .bind(&self.0.guild).fetch_optional(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        let dm = dl_central_db::dm_optout::is_dm_opted_out(&self.0.pool, id as u64)
+            .await
+            .ok();
+        let mut actions = vec!["revoke", "withdraw", "dm_opt_out", "erase"];
+        let mut value = json!({"grants":grants,"clips":clips,"erase_status":"none","dm_status":match dm {Some(true)=>"disabled",Some(false)=>"enabled",None=>"unknown"}});
+        // Status does not itself grant membership. Mutations recheck it.
+        if self.0.active() && subjects.len() == 2 {
+            if let Some((version, url, rev, hash)) = terms {
+                actions.push("consent");
+                value["license_version"] = json!(version);
+                value["license_url"] = json!(url);
+                value["policy_revision"] = json!(rev);
+                value["wording_hash"] = json!(hash);
+            }
+        }
+        value["allowed_actions"] = json!(actions);
+        Ok(value)
+    }
+    async fn command(
+        &self,
+        actor: &Actor,
+        operation: Uuid,
+        cmd: PrivacyCommand,
+    ) -> Result<Value, Error> {
+        let id = self.subject(actor)?;
+        if operation.is_nil() {
+            return Err(Error::Invalid);
+        }
+        let key = operation.to_string();
+        let central = Central::new(self.0.pool.clone());
+        match cmd {
+            PrivacyCommand::DmOptOut => {
+                dl_central_db::dm_optout::set_dm_opted_out(&self.0.pool, id as u64, "ccs_web")
+                    .await
+                    .map_err(|_| Error::Storage)?;
+                Ok(json!({"dm_status":"disabled"}))
+            }
+            PrivacyCommand::Revoke { grant_id } => {
+                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let creator = self.target(&mut tx, &subjects, grant_id, false).await?;
+                let result = central
+                    .revoke(&Self::scoped(actor, &creator)?, grant_id, &key)
+                    .await?;
+                tx.commit().await.map_err(db)?;
+                Ok(result)
+            }
+            PrivacyCommand::Withdraw { clip_id, revision } => {
+                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let creator = self.target(&mut tx, &subjects, clip_id, true).await?;
+                let result = central
+                    .withdraw(&Self::scoped(actor, &creator)?, clip_id, revision, &key)
+                    .await?;
+                tx.commit().await.map_err(db)?;
+                Ok(result)
+            }
+            PrivacyCommand::Consent {
+                license_version,
+                policy_revision,
+                wording_hash,
+                music_cleared,
+                scope_confirmed,
+                age_18,
+                rights_confirmed,
+                third_party_rights,
+                mode,
+            } => {
+                if !self.0.active() || !actor.member {
+                    return Err(Error::Forbidden);
+                }
+                let (tx, subjects) = self.link_fence(actor).await?;
+                if subjects.len() != 2 {
+                    return Err(Error::Forbidden);
+                }
+                self.0
+                    .members
+                    .fresh(&self.0.guild, &id.to_string())
+                    .await
+                    .map_err(|e| match e {
+                        e::Error::Provider => Error::Storage,
+                        _ => Error::Forbidden,
+                    })?;
+                let mode = match mode.as_str() {
+                    "manual" => Mode::Manual,
+                    "auto" => Mode::Auto,
+                    _ => return Err(Error::Invalid),
+                };
+                let proof = RightsAttestation {
+                    license_version: license_version.clone(),
+                    policy_revision,
+                    wording_hash,
+                    adult_confirmed: age_18,
+                    rights_confirmed,
+                    third_party_cleared: third_party_rights,
+                    music_cleared,
+                    scope_confirmed,
+                };
+                let result = central
+                    .grant_attested(
+                        &Self::scoped(actor, &subjects[1])?,
+                        GrantCommand {
+                            mode,
+                            license_version,
+                            history_from: None,
+                            accept: true,
+                        },
+                        &key,
+                        &proof,
+                    )
+                    .await?;
+                tx.commit().await.map_err(db)?;
+                Ok(result)
+            }
+            PrivacyCommand::Erase { confirmed: true } => {
+                let (mut tx, subjects) = self.link_fence(actor).await?;
+                // QA re-exports the existing CCS erasure authority, including
+                // its voter-erasure hook. Never call global account deletion.
+                dl_community::erase_community_clips_subjects(&mut tx, &subjects)
+                    .await
+                    .map_err(db)?;
+                tx.commit().await.map_err(db)?;
+                Ok(json!({"erase_status":"pending","local_fence_committed":true}))
+            }
+            // No stale replay may clear a later suppression or reimport fence.
+            // These require an atomic purpose-specific receipt from PRIVACY.
+            PrivacyCommand::DmOptIn { .. } | PrivacyCommand::ReimportConsent { .. } => {
+                Err(Error::Forbidden)
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+}
