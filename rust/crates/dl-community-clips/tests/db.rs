@@ -63,7 +63,13 @@ async fn fixture_grant(pool: &PgPool, a: &Actor, cmd: GrantCommand, key: &str) -
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
 async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety() {
-    use dl_community_clips::central::Central;
+    use axum::{
+        body::{to_bytes, Body},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use dl_community_clips::{central::Central, service::Service};
+    use tower::ServiceExt;
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
     setup(pool, "123").await;
@@ -82,12 +88,58 @@ async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety()
     .await;
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height) VALUES('123','twitch','restore-self','123','2132205352',now(),'synthetic',1920,1080)").execute(pool).await.unwrap();
     let clip = Uuid::new_v4();
-    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','restore-self',$2,'{}','active','inbox','ready')")
+    sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','restore-self',$2,'{}','active','inbox','metadata')")
         .bind(clip).bind(grant).execute(pool).await.unwrap();
     let central = Central::new(pool.clone());
     let open = central.self_community(&a).await.unwrap();
     assert_eq!(open["grants"][0]["grant_id"], serde_json::json!(grant));
     assert_eq!(open["usages"][0]["clip_id"], serde_json::json!(clip));
+
+    // Exercise both separately scoped loopback HTTP adapters, with
+    // synthetic credentials that exist only inside this test executable.
+    let token = "synthetic-restore-source-fixture-token";
+    let source = Service::new(Central::new(pool.clone()), a.guild_id.clone(), token)
+        .unwrap()
+        .rights_only_router();
+    let media_token = "synthetic-restore-media-fixture-token";
+    let media = Service::new(Central::new(pool.clone()), a.guild_id.clone(), media_token)
+        .unwrap()
+        .media_router();
+    let request = |path: &str, token: &str| {
+        Request::builder()
+            .uri(path)
+            .header("X-Internal-Token", token)
+            .header("X-Community-Clip-Actor", "123")
+            .extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let self_path = "/internal/master/v1/community-clips/self/communities";
+    let media_path = "/internal/master/v1/community-clips/sources";
+    let response = source
+        .clone()
+        .oneshot(request(self_path, token))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        data["data"][0]["usages"][0]["clip_id"],
+        serde_json::json!(clip)
+    );
+    let response = media
+        .clone()
+        .oneshot(request(media_path, media_token))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(data["data"][0]["clip_id"], serde_json::json!(clip));
+    assert_eq!(data["data"][0]["grant_id"], serde_json::json!(grant));
 
     // Block a new, disposable restore epoch using the same canonical write
     // fence. Never reopen it: the fixture database is discarded.
@@ -102,6 +154,26 @@ async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety()
         central.self_community(&a).await,
         Err(Error::Forbidden)
     ));
+    for response in [
+        source
+            .clone()
+            .oneshot(request(self_path, token))
+            .await
+            .unwrap(),
+        media
+            .clone()
+            .oneshot(request(media_path, media_token))
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(!body.contains(&clip.to_string()));
+        assert!(!body.contains(&grant.to_string()));
+        assert!(!body.contains("restore-self"));
+    }
     // Nonempty stored rows rule out a vacuous pass on an empty fixture.
     let stored:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1) AND EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id='123' AND clip_id=$2)").bind(grant).bind(clip).fetch_one(pool).await.unwrap();
     assert!(stored);

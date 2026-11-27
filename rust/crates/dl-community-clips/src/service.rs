@@ -683,8 +683,19 @@ async fn upload_attestation(
 }
 async fn media_sources(State(s): State<Service>) -> HttpResponse {
     respond(async{
+        // This separately authenticated legacy MEDIA route still exposes
+        // source and grant identities. Hold the same read fence as other
+        // projections until the response data has been materialized.
+        let store = crate::store::Store::new(s.central.pool.clone());
+        let mut tx = store.read_lock(&s.guild).await?;
+        let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+            .fetch_one(&mut *tx).await.map_err(crate::store::db)?;
+        if !ready {
+            return Err(Error::Forbidden);
+        }
         let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('clip_id',c.clip_id,'revision',c.revision,'guild_id',c.guild_id,'provider',s.provider,'source_id',s.source_id,'broadcaster_id',s.broadcaster_id,'game_id',s.game_id,'created_at',s.created_at,'title',s.title,'duration_ms',s.duration_ms,'width',s.width,'height',s.height,'source_uri',s.source_uri,'media_ref',NULL,'grant_id',a.grant_id,'grant_revision',a.revision) FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants a USING(guild_id,grant_id) JOIN community_clips.guild_settings gs USING(guild_id) WHERE c.guild_id=$1 AND gs.enabled AND c.rights='active' AND a.status='active' AND c.asset='metadata' ORDER BY c.clip_id LIMIT 100")
-          .bind(s.guild.as_str()).fetch_all(&s.central.pool).await.map_err(crate::store::db)?;
+          .bind(s.guild.as_str()).fetch_all(&mut *tx).await.map_err(crate::store::db)?;
+        tx.commit().await.map_err(crate::store::db)?;
         Ok(json!(rows))
     }.await)
 }
