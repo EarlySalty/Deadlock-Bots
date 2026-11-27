@@ -267,3 +267,87 @@ async fn suppression_contract_is_explicit_irreversible_and_preserves_generation(
             .unwrap()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires private migrated CENTRAL_TEST_DSN"]
+async fn protected_dm_verified_contract_backfill_generation_and_runtime_claim() {
+    use dl_central_db::dm_optout as dm;
+    // Synthetic fixture key only; no runtime credential or network effect.
+    dm::initialize_suppression_keys(&format!("2;1:{};2:{}", "13".repeat(32), "24".repeat(32)))
+        .unwrap();
+    let db = test_pool().await.unwrap();
+    let pool = db.pool();
+    let user = 42420801_u64;
+    let raw = user as i64;
+    sqlx::query("UPDATE core.dm_suppression_policy SET active_version=2,lookup_versions=ARRAY[1,2] WHERE singleton").execute(pool).await.unwrap();
+    dm::set_dm_opted_out(pool, user, "dm_optout_button")
+        .await
+        .unwrap();
+    assert!(dm::claim_dm_send(pool, user).await.unwrap().is_none());
+    let first = dm::consent_generation(pool, user).await.unwrap().unwrap();
+    // The old generation was already projected. A new legacy deny must
+    // invalidate the marker; otherwise the worker misses it forever.
+    sqlx::query("SELECT core.set_dm_optout($1,'dm_optout_button')")
+        .bind(raw)
+        .execute(pool)
+        .await
+        .unwrap();
+    let pending: Option<i32> =
+        sqlx::query_scalar("SELECT protected_version FROM core.dm_optout WHERE user_id=$1")
+            .bind(raw)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, None);
+    assert_eq!(dm::backfill_batch(pool, 100).await.unwrap(), 1);
+    let second = dm::consent_generation(pool, user).await.unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(dm::backfill_batch(pool, 100).await.unwrap(), 0);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)")
+        .bind(raw).fetch_one(pool).await.unwrap());
+    // Only a disposable fixture may establish the independently verified cutover.
+    sqlx::query(
+        "UPDATE core.dm_suppression_policy SET contract_ready=true,contract_verified_at=clock_timestamp(),contract_manifest_sha256=repeat('a',64) WHERE singleton",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(dm::backfill_batch(pool, 100).await.unwrap(), 1);
+    assert_eq!(dm::backfill_batch(pool, 100).await.unwrap(), 0);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)"
+        )
+        .bind(raw)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    assert!(dm::claim_dm_send(pool, user).await.unwrap().is_none());
+    assert_eq!(
+        dm::consent_generation(pool, user).await.unwrap().as_deref(),
+        Some(second.as_str())
+    );
+    let stale = "e9d64a02-1b12-45be-9a23-0ff9fd48372f";
+    let operation = "e9d64a02-1b12-45be-9a23-0ff9fd483730";
+    assert!(
+        !dm::confirm_dm_opt_in(pool, user, &first, stale)
+            .await
+            .unwrap()
+    );
+    assert!(
+        dm::confirm_dm_opt_in(pool, user, &second, operation)
+            .await
+            .unwrap()
+    );
+    assert!(dm::claim_dm_send(pool, user).await.unwrap().is_some());
+    dm::set_dm_opted_out(pool, user, "dm_optout_button")
+        .await
+        .unwrap();
+    assert!(
+        !dm::confirm_dm_opt_in(pool, user, &second, operation)
+            .await
+            .unwrap()
+    );
+    assert!(dm::claim_dm_send(pool, user).await.unwrap().is_none());
+}
