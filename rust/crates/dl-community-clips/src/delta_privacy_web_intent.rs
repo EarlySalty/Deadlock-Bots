@@ -3,8 +3,8 @@
 //! trusted. All mutating calls are under the existing privacy/guild fence.
 use crate::{
     contract::{Credit, Error},
-    rights::{attestation::RightsAttestation, Actor},
-    store::{db, Store},
+    rights::{Actor, attestation::RightsAttestation},
+    store::{Store, db},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,43 @@ async fn policy(tx: &mut Transaction<'_, Postgres>, g: &str) -> Result<Policy, E
     sqlx::query_as("SELECT revision,file_enabled,twitch_enabled,max_bytes,ttl_seconds
     FROM community_clips.web_intent_policies WHERE guild_id=$1 AND approved_at<=clock_timestamp() FOR SHARE")
     .bind(g).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
+}
+/// Only the currently approved terms may be presented by the authenticated
+/// host. This projection cannot manufacture assent or enable an import.
+#[derive(Clone, Serialize)]
+pub struct Configuration {
+    pub license_version: String,
+    pub policy_revision: i64,
+    pub wording_hash: String,
+    pub file_enabled: bool,
+    pub twitch_enabled: bool,
+    pub max_bytes: u64,
+}
+pub async fn configuration(pool: &PgPool, actor: &Actor) -> Result<Configuration, Error> {
+    actor_subject(actor)?;
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(&actor.guild_id).await?;
+    let guild = actor.guild_id.as_str();
+    let p = policy(&mut tx, guild).await?;
+    let terms: (String, i64, String) = sqlx::query_as("SELECT a.license_version,a.revision,encode(a.wording_hash,'hex')
+        FROM community_clips.grant_attestation_policies a
+        JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(a.guild_id,a.license_version)
+        JOIN community_clips.guild_settings g ON g.guild_id=a.guild_id
+        WHERE a.guild_id=$1 AND a.active AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
+        AND l.approved_at IS NOT NULL AND a.wording_hash=l.wording_hash AND g.enabled
+        AND g.current_license_version=a.license_version AND community_clips.privacy_restore_ready()
+        AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2))")
+        .bind(guild).bind(actor_subject(actor)?).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+    let result = Configuration {
+        license_version: terms.0,
+        policy_revision: terms.1,
+        wording_hash: terms.2,
+        file_enabled: p.file_enabled,
+        twitch_enabled: p.twitch_enabled,
+        max_bytes: u64::try_from(p.max_bytes).map_err(|_| Error::Storage)?,
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(result)
 }
 fn actor_subject(actor: &Actor) -> Result<&str, Error> {
     let id = actor
