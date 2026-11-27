@@ -364,15 +364,24 @@ pub async fn mark_erased(tx: &mut Transaction<'_, Postgres>, subject: &str) -> R
 /// Minimal role-specific authenticated subject lookup; no digest or other
 /// participant identity is included. Raw fallback only during expand.
 pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_json::Value>, Error> {
-    let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let mut tx = pool.begin().await.map_err(db)?;
     sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let result = export_subject_in_transaction(&mut tx, subject).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
+
+pub async fn export_subject_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: &str,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let guilds: Vec<String> =
         sqlx::query_scalar("SELECT guild_id FROM community_clips.guild_settings")
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(db)?;
     let mut out = Vec::new();
@@ -399,7 +408,7 @@ pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_js
                 .bind(tags)
                 .bind(role.name())
                 .bind(subject)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(db)?;
             for row in &rows {
@@ -408,15 +417,14 @@ pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_js
                 // Legacy events without projections remain readable during expand.
                 // Once either projection exists, a partial or corrupt projection fails closed.
                 let projected: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence WHERE guild_id=$1 AND event_id=$2) OR EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence WHERE guild_id=$1 AND event_id=$2)")
-                    .bind(g).bind(event).fetch_one(&mut *tx).await.map_err(db)?;
+                    .bind(g).bind(event).fetch_one(&mut **tx).await.map_err(db)?;
                 if projected {
-                    verify_event(&mut tx, g, event).await?;
+                    verify_event(tx, g, event).await?;
                 }
             }
             out.append(&mut rows);
         }
     }
-    tx.commit().await.map_err(db)?;
     Ok(out)
 }
 
