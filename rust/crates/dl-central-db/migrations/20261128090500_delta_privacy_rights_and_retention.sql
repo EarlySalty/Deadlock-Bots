@@ -856,12 +856,16 @@ END $acl$;
 CREATE FUNCTION community_clips.guard_privacy_restore_release() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $release$
 BEGIN
- IF NOT NEW.blocked AND (OLD.required_through>0 OR NEW.required_through>0 OR EXISTS(
-     SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id IN (OLD.restore_id,NEW.restore_id)))
+ IF (EXISTS(SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id=OLD.restore_id)
+     AND NEW.restore_id<>OLD.restore_id)
+ OR (NOT NEW.blocked AND (OLD.required_through>0 OR NEW.required_through>0 OR EXISTS(
+     SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id IN (OLD.restore_id,NEW.restore_id))))
  THEN RAISE EXCEPTION 'complete independently verified domain restore proof unavailable' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $release$;
 CREATE TRIGGER privacy_restore_release_guard BEFORE UPDATE ON community_clips.privacy_restore_fence FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_restore_release();
+CREATE TRIGGER privacy_restore_fence_no_delete BEFORE DELETE ON community_clips.privacy_restore_fence FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_restore_fence_no_truncate BEFORE TRUNCATE ON community_clips.privacy_restore_fence FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON FUNCTION community_clips.guard_privacy_restore_release() FROM PUBLIC;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
  VALUES ('community_clips','privacy_restore_requirements','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent backup anchor'),
