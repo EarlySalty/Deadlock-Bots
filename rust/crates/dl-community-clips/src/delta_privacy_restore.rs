@@ -7,7 +7,13 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 const MAX_SEALED: usize = 1024 * 1024;
@@ -148,6 +154,302 @@ fn checkpoint_bytes(c: &Checkpoint) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(&(c.backup_id, c.stream, c.through, c.tail, c.key_version))
         .map_err(|_| Error::Invalid)
 }
+/// A concrete, append-only archive segment outside the live/restore database.
+/// The private directory must be provisioned independently of database backups.
+/// The authenticated starting checkpoint fixes the backup and stream; the
+/// terminal checkpoint still comes from the independent recovery authority.
+/// This stores only already-sealed envelopes, not plaintext or key material.
+pub struct FileJournal<'a> {
+    directory: PathBuf,
+    keys: &'a JournalKeys,
+    start: Checkpoint,
+}
+
+const MAX_SEGMENT_ENTRIES: usize = 4096;
+const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+// JSON's u8 array encoding is at most four bytes per ciphertext byte.
+const MAX_RECORD_BYTES: u64 = (4 * MAX_SEALED + 4096) as u64;
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    let before = fs::symlink_metadata(path).map_err(|_| Error::Storage)?;
+    if !before.is_file()
+        || before.permissions().mode() & 0o077 != 0
+        || before.len() > MAX_RECORD_BYTES
+    {
+        return Err(Error::Rights);
+    }
+    // Publication uses hard_link followed by unlink. After a crash the
+    // authenticated published inode may still have its private temporary
+    // alias. Accept exactly that case, not arbitrary external links.
+    if before.nlink() != 1 {
+        let mut aliases = 0;
+        for item in
+            fs::read_dir(path.parent().ok_or(Error::Invalid)?).map_err(|_| Error::Storage)?
+        {
+            let item = item.map_err(|_| Error::Storage)?;
+            let name = item.file_name();
+            let valid = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(".pending-"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            if valid {
+                let m = fs::symlink_metadata(item.path()).map_err(|_| Error::Storage)?;
+                if m.is_file() && (m.dev(), m.ino()) == (before.dev(), before.ino()) {
+                    aliases += 1;
+                }
+            }
+        }
+        if before.nlink() != 2 || aliases != 1 {
+            return Err(Error::Rights);
+        }
+    }
+    let file = File::open(path).map_err(|_| Error::Storage)?;
+    let after = file.metadata().map_err(|_| Error::Storage)?;
+    if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+        return Err(Error::Rights);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Storage)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(Error::Rights);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Rights)
+}
+
+/// Publish an immutable record without replacing an existing sequence.
+/// Fsync the temporary file, then the directory after publication. The caller
+/// can safely retry the identical event after an uncertain storage result.
+/// Only our own temporary file is removed; no backup object is overwritten.
+fn publish_record<T: Serialize>(dir: &Path, name: &str, record: &T) -> Result<(), Error> {
+    let bytes = serde_json::to_vec(record).map_err(|_| Error::Invalid)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(Error::Invalid);
+    }
+    let temporary = dir.join(format!(".pending-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|_| Error::Storage)?;
+    let result = (|| {
+        file.write_all(&bytes).map_err(|_| Error::Storage)?;
+        file.sync_all().map_err(|_| Error::Storage)?;
+        match fs::hard_link(&temporary, dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::Rights),
+            Err(_) => return Err(Error::Storage),
+        }
+        fs::remove_file(&temporary).map_err(|_| Error::Storage)?;
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| Error::Storage)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+impl<'a> FileJournal<'a> {
+    /// The supplied directory is an operator-owned private archive segment,
+    /// not a path derived from request data. No directory is created here.
+    /// The caller must provide the independently authenticated start.
+    pub fn open(
+        directory: &Path,
+        keys: &'a JournalKeys,
+        start: &Checkpoint,
+    ) -> Result<Self, Error> {
+        keys.verify_checkpoint(start)?;
+        let meta = fs::symlink_metadata(directory).map_err(|_| Error::Storage)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(Error::Forbidden);
+        }
+        let directory = directory.canonicalize().map_err(|_| Error::Storage)?;
+        let anchor_path = directory.join("start.json");
+        if !anchor_path.exists() {
+            // An existing nonempty segment without its anchor is ambiguous;
+            // never bless surviving entries with a newly selected start.
+            if fs::read_dir(&directory)
+                .map_err(|_| Error::Storage)?
+                .next()
+                .is_some()
+            {
+                return Err(Error::Rights);
+            }
+            publish_record(&directory, "start.json", start)?;
+        }
+        let anchor: Checkpoint = read_record(&anchor_path)?;
+        keys.verify_checkpoint(&anchor)?;
+        if checkpoint_bytes(&anchor)? != checkpoint_bytes(start)? || anchor.tag != start.tag {
+            return Err(Error::Rights);
+        }
+        let journal = Self {
+            directory,
+            keys,
+            start: start.clone(),
+        };
+        journal.entries()?;
+        Ok(journal)
+    }
+
+    fn entry_name(sequence: i64) -> String {
+        format!("{sequence:020}.json")
+    }
+
+    /// Recover actual persisted records, validating sequence, authenticated
+    /// payload, stream and predecessor. No truncation, repair, or skipping
+    /// of a missing record. The bounded segment must rotate at its limit.
+    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+        let mut sequences = BTreeSet::new();
+        let mut total_bytes = 0u64;
+        for item in fs::read_dir(&self.directory).map_err(|_| Error::Storage)? {
+            let item = item.map_err(|_| Error::Storage)?;
+            let name = item.file_name().into_string().map_err(|_| Error::Rights)?;
+            if name == "start.json" {
+                continue;
+            }
+            // A crash may leave an unpublished temporary ciphertext. It
+            // cannot authorize replay or a new sequence; retain for review.
+            if let Some(id) = name.strip_prefix(".pending-") {
+                if Uuid::parse_str(id).is_ok() {
+                    continue;
+                }
+            }
+            let meta = fs::symlink_metadata(item.path()).map_err(|_| Error::Storage)?;
+            total_bytes = total_bytes.checked_add(meta.len()).ok_or(Error::Invalid)?;
+            if !meta.is_file() || total_bytes > MAX_SEGMENT_BYTES {
+                return Err(Error::Rights);
+            }
+            let sequence: i64 = name
+                .strip_suffix(".json")
+                .and_then(|n| n.parse().ok())
+                .ok_or(Error::Rights)?;
+            if name != Self::entry_name(sequence)
+                || sequence <= self.start.through
+                || !sequences.insert(sequence)
+                || sequences.len() > MAX_SEGMENT_ENTRIES
+            {
+                return Err(Error::Rights);
+            }
+        }
+        let mut entries = Vec::with_capacity(sequences.len());
+        let mut prior = self.start.tail;
+        let mut sequence = self.start.through;
+        let mut seen = BTreeSet::new();
+        for next in sequences {
+            sequence = sequence.checked_add(1).ok_or(Error::Invalid)?;
+            if next != sequence {
+                return Err(Error::Rights);
+            }
+            let entry: Entry = read_record(&self.directory.join(Self::entry_name(next)))?;
+            if entry.sequence != sequence
+                || entry.stream != self.start.stream
+                || entry.previous != prior
+                || !seen.insert(entry.event_id)
+            {
+                return Err(Error::Rights);
+            }
+            prior = self.keys.verify_entry(&entry)?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Append the original event ID and the durable ciphertext supplied by
+    /// the transaction/outbox producer. Retry uses the same ciphertext and
+    /// metadata; a reused event ID with a different envelope is a conflict.
+    /// Concurrent writers never replace the winning sequence.
+    pub fn append_sealed(
+        &self,
+        event_id: Uuid,
+        kind: Kind,
+        tenant: &str,
+        key_version: i32,
+        sealed_payload: &[u8],
+    ) -> Result<Entry, Error> {
+        if sealed_payload.is_empty()
+            || sealed_payload.len() > MAX_SEALED
+            || event_id.is_nil()
+            || tenant.is_empty()
+            || tenant.len() > 128
+            || tenant.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
+        let entries = self.entries()?;
+        if let Some(existing) = entries.iter().find(|e| e.event_id == event_id) {
+            if existing.kind != kind
+                || existing.tenant != tenant
+                || existing.key_version != key_version
+                || existing.sealed_payload != sealed_payload
+            {
+                return Err(Error::Rights);
+            }
+            File::open(&self.directory)
+                .and_then(|d| d.sync_all())
+                .map_err(|_| Error::Storage)?;
+            return Ok(existing.clone());
+        }
+        if entries.len() >= MAX_SEGMENT_ENTRIES {
+            return Err(Error::Storage);
+        }
+        let (sequence, previous) = match entries.last() {
+            Some(e) => (e.sequence, self.keys.verify_entry(e)?),
+            None => (self.start.through, self.start.tail),
+        };
+        let mut entry = Entry {
+            sequence: sequence.checked_add(1).ok_or(Error::Invalid)?,
+            event_id,
+            stream: self.start.stream,
+            kind,
+            tenant: tenant.into(),
+            previous,
+            key_version,
+            sealed_payload: sealed_payload.to_vec(),
+            tag: [0; 32],
+        };
+        entry.tag = self
+            .keys
+            .mac(key_version, b"ccs:restore:entry:v1", &entry_bytes(&entry)?)?
+            .finalize()
+            .into_bytes()
+            .into();
+        self.keys.verify_entry(&entry)?;
+        let existing_bytes = entries.iter().try_fold(0u64, |sum, e| {
+            let len = serde_json::to_vec(e).map_err(|_| Error::Invalid)?.len() as u64;
+            sum.checked_add(len).ok_or(Error::Invalid)
+        })?;
+        let new_bytes = serde_json::to_vec(&entry)
+            .map_err(|_| Error::Invalid)?
+            .len() as u64;
+        if existing_bytes
+            .checked_add(new_bytes)
+            .ok_or(Error::Invalid)?
+            > MAX_SEGMENT_BYTES
+        {
+            return Err(Error::Storage);
+        }
+        publish_record(&self.directory, &Self::entry_name(entry.sequence), &entry)?;
+        Ok(entry)
+    }
+
+    /// Observed durable tail for an independent checkpoint signer. This is
+    /// not itself an authenticated terminal checkpoint or restore approval.
+    pub fn observed_tail(&self) -> Result<(i64, [u8; 32]), Error> {
+        let entries = self.entries()?;
+        File::open(&self.directory)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| Error::Storage)?;
+        match entries.last() {
+            Some(e) => Ok((e.sequence, self.keys.verify_entry(e)?)),
+            None => Ok((self.start.through, self.start.tail)),
+        }
+    }
+}
+
 pub struct VerifiedEntry<'a> {
     entry: &'a Entry,
     digest: [u8; 32],
@@ -336,6 +638,64 @@ mod tests {
             .into();
         e
     }
+    #[test]
+    fn file_journal_is_durable_idempotent_and_rejects_corrupt_segments() {
+        use std::os::unix::fs::DirBuilderExt;
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("ccs-archive-fixture-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let id = Uuid::new_v4();
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        let first = journal
+            .append_sealed(id, Kind::Erase, "fixture", 1, &[1, 2, 3])
+            .unwrap();
+        let retry = journal
+            .append_sealed(id, Kind::Erase, "fixture", 1, &[1, 2, 3])
+            .unwrap();
+        assert_eq!(first.tag, retry.tag);
+        assert!(journal
+            .append_sealed(id, Kind::Consent, "fixture", 1, &[1, 2, 3])
+            .is_err());
+        assert!(journal
+            .append_sealed(id, Kind::Erase, "fixture", 1, &[1, 2, 4])
+            .is_err());
+        // Simulate termination between publish and temporary unlink.
+        let alias = root.join(format!(".pending-{}", Uuid::new_v4()));
+        fs::hard_link(root.join(FileJournal::entry_name(1)), &alias).unwrap();
+        drop(journal);
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        assert_eq!(journal.entries().unwrap().len(), 1);
+        fs::remove_file(alias).unwrap();
+        journal
+            .append_sealed(Uuid::new_v4(), Kind::Ack, "fixture", 2, &[4, 5])
+            .unwrap();
+        let (n, tail) = journal.observed_tail().unwrap();
+        let end = checkpoint(&k, backup, n, tail);
+        let persisted = journal.entries().unwrap();
+        assert_eq!(persisted[0].event_id, id);
+        assert!(verify(&k, &start, &end, &persisted).is_ok());
+        assert!(FileJournal::open(&root, &k, &checkpoint(&k, Uuid::new_v4(), 0, [0; 32])).is_err());
+        assert!(FileJournal::open(
+            &root,
+            &JournalKeys::new(vec![(2, [8; 32])]).unwrap(),
+            &start,
+        )
+        .is_err());
+        let path = root.join(FileJournal::entry_name(2));
+        let original = fs::read(&path).unwrap();
+        let mut corrupt: Entry = serde_json::from_slice(&original).unwrap();
+        corrupt.sealed_payload[0] ^= 1;
+        fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        assert!(journal.entries().is_err());
+        fs::write(&path, original).unwrap();
+        assert!(journal.entries().is_ok());
+        fs::remove_file(root.join(FileJournal::entry_name(1))).unwrap();
+        assert!(journal.entries().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn verifies_external_tail_and_rejects_tamper_gap_truncation_duplicate() {
         let k = keys();
