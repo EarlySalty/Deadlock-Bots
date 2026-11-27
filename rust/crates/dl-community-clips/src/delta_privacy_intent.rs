@@ -408,6 +408,20 @@ pub async fn mark_consumed(
     if grant.is_nil() || clip.is_nil() {
         return Err(Error::Invalid);
     }
+    // Require the E ledger itself, not merely a successful adapter return.
+    // This query is intentionally fail-closed before migration 92000.
+    let matched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts
+         WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4
+         AND actor_binding=$5 AND rights_binding=$6 AND expires_epoch=$7
+         AND consumed_grant=$8 AND consumed_clip=$9 AND consumed_at IS NOT NULL
+         AND reviewed_at IS NOT NULL AND expires_epoch>floor(extract(epoch FROM clock_timestamp()))::bigint)"
+    ).bind(actor.guild_id.as_str()).bind(op).bind(s.revision).bind(s.actor_key_version)
+     .bind(&s.actor_binding).bind(&s.rights_binding).bind(s.expires_epoch).bind(grant).bind(clip)
+     .fetch_one(&mut **tx).await.map_err(db)?;
+    if !matched {
+        return Err(Error::Rights);
+    }
     let n = sqlx::query(
         "UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,
       consumed_at=clock_timestamp(),consumed_grant=$4,consumed_clip=$5

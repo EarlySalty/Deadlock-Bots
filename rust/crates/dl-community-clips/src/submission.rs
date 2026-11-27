@@ -213,9 +213,49 @@ pub async fn submit_attested(
         let grant:Uuid=serde_json::from_value(result.get("grant_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
         crate::rights::attestation::require_grant(&mut tx,g,grant).await?;
         let clip:Uuid=serde_json::from_value(result.get("clip_id").cloned().ok_or(Error::Rights)?).map_err(|_|Error::Rights)?;
-        reviewed.consume(&mut tx,actor,operation,&creator,attestation,&resolved,grant,clip).await?;
+        match intent::current(&mut tx,actor,operation).await? {
+            intent::Status::Accepted { grant: g, clip: c } if g==grant && c==clip => (),
+            _ => return Err(Error::Rights),
+        }
+        // A committed operation is replayed from its exact durable result.
+        // Do not consume the receipt a second time or reopen the intent.
         tx.commit().await.map_err(db)?;
         return Ok(result);
+    }
+    let intent::Status::Pending(snapshot) = intent::current(&mut tx, actor, operation).await?
+    else {
+        return Err(Error::Rights);
+    };
+    if snapshot.creator_id != creator
+        || &snapshot.input.attestation != attestation
+        || serde_json::to_value(&snapshot.input.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
+        || serde_json::to_value(&input.credit).map_err(|_| Error::Invalid)?
+            != serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
+    {
+        return Err(Error::Rights);
+    }
+    match &snapshot.input.source {
+        intent::Source::Upload { .. }
+            if resolved.provider == "upload"
+                && input
+                    .source
+                    .upload_id
+                    .is_some_and(|id| id.to_string() == resolved.source_id) =>
+        {
+            ()
+        }
+        intent::Source::Twitch {
+            source_id,
+            canonical_uri,
+        } if resolved.provider == "twitch"
+            && source_id == &resolved.source_id
+            && input.source.url.as_ref() == Some(canonical_uri)
+            && resolved.source_uri.as_ref() == Some(canonical_uri) =>
+        {
+            ()
+        }
+        _ => return Err(Error::Rights),
     }
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
     if exists {
@@ -239,6 +279,7 @@ pub async fn submit_attested(
             clip,
         )
         .await?;
+    intent::mark_consumed(&mut tx, actor, operation, grant, clip).await?;
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,source_uri,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(g).bind(&resolved.provider).bind(&resolved.source_id).bind(resolved.broadcaster_id.as_ref().map(Snowflake::as_str)).bind(&resolved.game_id).bind(resolved.created_at).bind(&resolved.title).bind(&resolved.source_uri).bind(duration).execute(&mut *tx).await.map_err(db)?;
     let credit = serde_json::to_value(resolved.credit).map_err(|_| Error::Invalid)?;
