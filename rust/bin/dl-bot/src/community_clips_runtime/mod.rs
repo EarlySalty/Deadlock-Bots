@@ -80,6 +80,7 @@ pub struct Runtime {
     central: Arc<LocalCentral>,
     lifecycle: a_media_consumer::Lifecycle,
     enabled: bool,
+    web_vote_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     super::operating_value(name)?.parse().ok()
@@ -206,6 +207,7 @@ impl Runtime {
             central,
             lifecycle,
             enabled: super::env_bool_default("COMMUNITY_CLIPS_ENABLED", false),
+            web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
     pub fn active(&self) -> bool {
@@ -242,7 +244,8 @@ impl Runtime {
         tokio::spawn(async move {
             let mut clock = tokio::time::interval(std::time::Duration::from_secs(5));
             let mut next_retention = tokio::time::Instant::now();
-            let mux = fanout::Mux::new(me.pool.clone(), me.discord.clone(), me.lifecycle.clone());
+            let mux = fanout::Mux::new(me.pool.clone(), me.discord.clone(), me.lifecycle.clone())
+                .with_voting_readiness(me.web_vote_ready.clone());
             let worker = a::worker::Worker::new(me.pool.clone());
             let Ok(guild) = a::contract::Snowflake::try_from(me.guild.clone()) else {
                 return;

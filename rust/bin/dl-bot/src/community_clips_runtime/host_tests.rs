@@ -133,6 +133,7 @@ async fn studio_local_host_auth_and_fanout() {
         central,
         lifecycle: lifecycle.clone(),
         enabled: true,
+        web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let origin = "https://admin.deutsche-deadlock-community.de";
     let h = Host {

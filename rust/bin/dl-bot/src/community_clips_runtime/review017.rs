@@ -648,6 +648,7 @@ async fn review017_connected_workflow() {
         central,
         lifecycle: lifecycle.clone(),
         enabled: true,
+        web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let source_fault = Arc::new(AckFault::default());
     let publisher_fault = Arc::new(AckFault::default());
