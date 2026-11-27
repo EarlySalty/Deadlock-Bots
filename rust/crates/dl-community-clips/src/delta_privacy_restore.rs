@@ -1029,6 +1029,34 @@ mod tests {
         let end = checkpoint(&k, backup, 2, k.verify_entry(&second).unwrap());
         let entries = vec![first, second];
         let archive = verify(&k, &start, &end, &entries).unwrap();
+        // An unbound archive must fail even for the dedicated restore role.
+        let mut denied = conn.begin().await.unwrap();
+        assert!(archive
+            .replay(&mut denied, restore, &FixtureConsumer { fail_on: None })
+            .await
+            .is_err());
+        denied.rollback().await.unwrap();
+        // Only the isolated fixture owner supplies the independent requirement.
+        // Runtime restore role must never create its own binding.
+        let mut owner = sqlx::PgConnection::connect_with(
+            &PgConnectOptions::new()
+                .socket(&socket)
+                .port(5432)
+                .username("postgres")
+                .database("central_fixture"),
+        )
+        .await
+        .unwrap();
+        let isolated_owner: bool = sqlx::query_scalar(
+            "SELECT session_user='postgres' AND current_database()='central_fixture' AND inet_server_addr() IS NULL"
+        ).fetch_one(&mut owner).await.unwrap();
+        assert!(isolated_owner);
+        sqlx::query("INSERT INTO community_clips.privacy_restore_requirements(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail,coverage_manifest_sha256)
+            VALUES($1,'central',$2,$3,$4,$5,$6,$7)")
+            .bind(restore).bind(backup).bind(start.through).bind(start.tail.as_slice())
+            .bind(end.through).bind(end.tail.as_slice()).bind(Sha256::digest(checkpoint_bytes(&end).unwrap()).to_vec())
+            .execute(&mut owner).await.unwrap();
+        owner.close().await.unwrap();
         let mut tx = conn.begin().await.unwrap();
         assert!(archive
             .replay(
@@ -1040,7 +1068,7 @@ mod tests {
             )
             .await
             .is_err());
-        tx.rollback().await.unwrap();
+        tx.commit().await.unwrap();
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT
             (SELECT count(*) FROM pg_temp.media_replay_effects),
