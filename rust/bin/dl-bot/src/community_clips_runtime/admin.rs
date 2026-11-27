@@ -599,7 +599,22 @@ mod host_tests;
 #[path = "review017.rs"]
 mod review017;
 
+#[path = "delta_web_submit.rs"]
+mod delta_web_submit;
+#[path = "delta_web_vote_routes.rs"]
+mod delta_web_vote_routes;
+
+// Existing callers retain default-deny behavior. QA wires the actual shared
+// authorities into build_with_web only after the integrated contracts pass.
 fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router, ()> {
+    build_with_web(h, media, None, None)
+}
+fn build_with_web(
+    h: Host,
+    media: Option<(Arc<e::export::Signer>, u64)>,
+    submit: Option<Arc<dyn delta_web_submit::SubmissionPort>>,
+    voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>>,
+) -> Result<Router, ()> {
     let runtime = h.runtime.clone();
     let mut common = Router::new()
         .route(h.session_path(), get(csrf))
@@ -615,8 +630,20 @@ fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router
     let mut protected = common
         .with_state(h.clone())
         .layer(middleware::from_fn(self_guard));
+    if !h.editorial {
+        protected = protected
+            .merge(delta_web_submit::router(runtime.clone(), submit))
+            .merge(delta_web_vote_routes::self_router(
+                runtime.clone(),
+                voter.clone(),
+            ));
+    }
     if h.editorial {
         protected = protected
+            .merge(delta_web_vote_routes::editorial_router(
+                runtime.clone(),
+                voter,
+            ))
             .merge(super::owner::publication_operator_router(runtime.clone()))
             .merge(super::team::router(runtime.clone()))
             .merge(super::owner::safety_router(runtime.clone()));

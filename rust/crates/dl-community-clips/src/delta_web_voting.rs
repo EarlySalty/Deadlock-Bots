@@ -63,6 +63,8 @@ fn rank(mut rows: Vec<(Uuid, i32, i64)>, rule: TieRule) -> Vec<Rank> {
 /// No default/test key in product. Never deserialize a voter key from HTTP.
 #[async_trait::async_trait]
 pub trait VoterIdentity: Send + Sync {
+    /// Must return an approved positive key version; never from client input.
+    async fn active_key_version(&self) -> Result<i32, Error>;
     async fn voter_key(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -181,6 +183,23 @@ fn selections(mut ids: Vec<Uuid>, max: i16) -> Result<Vec<Uuid>, Error> {
     }
     Ok(ids)
 }
+pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.read_lock(&actor.guild_id).await?;
+    member_gate(&mut tx, actor).await?;
+    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT c.contest_id FROM community_clips.web_vote_contests c JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.state IN ('open','finalized') AND p.state='public' AND p.privacy='public' AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash ORDER BY c.opens_at DESC LIMIT 50").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+    let mut contests = Vec::new();
+    for id in ids {
+        let c = current(&mut tx, g, id).await?;
+        let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
+        if candidates.len() >= 2 {
+            contests.push(json!({"contest_id":id,"opens_at":c.opens_at,"closes_at":c.closes_at,"state":c.state}));
+        }
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(json!({"items":contests}))
+}
+
 pub async fn view(store: &Store, actor: &Actor, id: Uuid) -> Result<Value, Error> {
     let g = actor.guild_id.as_str();
     let mut tx = store.read_lock(&actor.guild_id).await?;
@@ -192,9 +211,29 @@ pub async fn view(store: &Store, actor: &Actor, id: Uuid) -> Result<Value, Error
     let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
     let open =
         c.state == "open" && c.now >= c.opens_at && c.now < c.closes_at && candidates.len() >= 2;
+    // A finalized tally is an immutable evidence snapshot. If any previously
+    // included candidate loses rights, conceal the entire snapshot rather than
+    // disclosing its former existence/rank through a filtered count.
+    let tally: Option<Value> = if c.state == "finalized" {
+        let v:Value=sqlx::query_scalar("SELECT result FROM community_clips.web_vote_tallies WHERE guild_id=$1 AND contest_id=$2").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+        if v.as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["clip_id"]
+                    .as_str()
+                    .and_then(|x| Uuid::parse_str(x).ok())
+                    .is_some_and(|x| candidates.iter().any(|(cid, _)| *cid == x))
+            })
+        }) {
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let result = json!({"contest_id":id,"publication_id":c.publication_id,"revision":c.revision,
         "opens_at":c.opens_at,"closes_at":c.closes_at,"open":open,"state":c.state,
-        "max_choices":c.max_choices,"tie_rule":c.tie_rule,
+        "max_choices":c.max_choices,"tie_rule":c.tie_rule,"result":tally,
         "candidates":candidates.iter().map(|(clip_id,position)|json!({"clip_id":clip_id,"position":position})).collect::<Vec<_>>()});
     tx.commit().await.map_err(db)?;
     Ok(result)
