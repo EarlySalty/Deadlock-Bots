@@ -27,6 +27,7 @@ pub struct Service {
     guild: Snowflake,
     token_hash: [u8; 32],
     rights_only: bool,
+    visibility_members: Option<std::sync::Arc<dyn crate::publication_operator::OperatorMembers>>,
 }
 fn token_mac(token: &str) -> TokenMac {
     // Fixed domain separation key: constant-time verification of credential
@@ -46,7 +47,22 @@ impl Service {
             guild,
             token_hash: token_mac(token).finalize().into_bytes().into(),
             rights_only: false,
+            visibility_members: None,
         })
+    }
+    pub fn with_visibility_members(
+        mut self,
+        members: std::sync::Arc<dyn crate::publication_operator::OperatorMembers>,
+    ) -> Self {
+        self.visibility_members = Some(members);
+        self
+    }
+    fn publisher(&self) -> crate::publishing::Publisher {
+        let publisher = crate::publishing::Publisher::new(self.central.pool.clone());
+        match &self.visibility_members {
+            Some(m) => publisher.with_visibility_members(m.clone()),
+            None => publisher,
+        }
     }
     fn actor(&self, headers: &HeaderMap) -> Result<Actor, Error> {
         let id = headers
@@ -408,11 +424,7 @@ async fn submit(
 }
 
 async fn publish_jobs(State(s): State<Service>) -> HttpResponse {
-    respond(
-        crate::publishing::Publisher::new(s.central.pool.clone())
-            .claim(&s.guild)
-            .await,
-    )
+    respond(s.publisher().claim(&s.guild).await)
 }
 async fn publish_result(
     State(s): State<Service>,
@@ -422,9 +434,7 @@ async fn publish_result(
         async {
             let e = body(value)?;
             e.validate(&s.guild)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
-                .result(e)
-                .await
+            s.publisher().result(e).await
         }
         .await,
     )
@@ -437,19 +447,13 @@ async fn publish_evidence(
         async {
             let e = body(value)?;
             e.validate(&s.guild)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
-                .evidence(e)
-                .await
+            s.publisher().evidence(e).await
         }
         .await,
     )
 }
 async fn publish_resume(State(s): State<Service>) -> HttpResponse {
-    respond(
-        crate::publishing::Publisher::new(s.central.pool.clone())
-            .resume_jobs(&s.guild)
-            .await,
-    )
+    respond(s.publisher().resume_jobs(&s.guild).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -466,7 +470,7 @@ async fn publish_resume_ack(
     respond(
         async {
             let v = body(value)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
+            s.publisher()
                 .resume_ack(
                     &s.guild,
                     v.publication_id,
@@ -480,11 +484,7 @@ async fn publish_resume_ack(
     )
 }
 async fn publish_policy(State(s): State<Service>) -> HttpResponse {
-    respond(
-        crate::publishing::Publisher::new(s.central.pool.clone())
-            .policy_jobs(&s.guild)
-            .await,
-    )
+    respond(s.publisher().policy_jobs(&s.guild).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -502,7 +502,7 @@ async fn publish_policy_ack(
     respond(
         async {
             let v = body(value)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
+            s.publisher()
                 .policy_ack(
                     &s.guild,
                     v.request_id,
@@ -517,11 +517,7 @@ async fn publish_policy_ack(
     )
 }
 async fn publish_visibility(State(s): State<Service>) -> HttpResponse {
-    respond(
-        crate::publishing::Publisher::new(s.central.pool.clone())
-            .visibility_jobs(&s.guild)
-            .await,
-    )
+    respond(s.publisher().visibility_jobs(&s.guild).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -541,7 +537,7 @@ async fn publish_visibility_result(
     respond(
         async {
             let v = body(value)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
+            s.publisher()
                 .visibility_result(
                     &s.guild,
                     v.task_id,
@@ -558,11 +554,7 @@ async fn publish_visibility_result(
     )
 }
 async fn publish_reviews(State(s): State<Service>) -> HttpResponse {
-    respond(
-        crate::publishing::Publisher::new(s.central.pool.clone())
-            .review_jobs(&s.guild)
-            .await,
-    )
+    respond(s.publisher().review_jobs(&s.guild).await)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -581,7 +573,7 @@ async fn publish_review_result(
     respond(
         async {
             let v = body(value)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
+            s.publisher()
                 .review_result(
                     &s.guild,
                     v.review_id,
@@ -611,7 +603,7 @@ async fn publish_quota_wait(
     respond(
         async {
             let v = body(value)?;
-            crate::publishing::Publisher::new(s.central.pool.clone())
+            s.publisher()
                 .quota_wait(&s.guild, id, v.lease_generation, v.lease_token, v.attempt)
                 .await
         }
@@ -632,7 +624,8 @@ async fn publish_gate(
         async {
             let p = body(value)?;
             let id = Uuid::parse_str(&id).map_err(|_| Error::Invalid)?;
-            if !crate::publishing::Publisher::new(s.central.pool.clone())
+            if !s
+                .publisher()
                 .gate(&s.guild, id, p.lease_generation, p.lease_token)
                 .await?
             {
@@ -658,7 +651,7 @@ async fn publish_renew(
     respond(async {
         let p = body(value)?;
         let id = Uuid::parse_str(&id).map_err(|_| Error::Invalid)?;
-        let expires = crate::publishing::Publisher::new(s.central.pool.clone())
+        let expires = s.publisher()
             .renew(&s.guild, id, p.lease_generation, p.lease_token, &p.phase).await?;
         Ok(json!({"renewed":true,"lease_generation":p.lease_generation,"phase":p.phase,"lease_until":expires}))
     }.await)

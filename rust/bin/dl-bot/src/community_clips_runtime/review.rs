@@ -23,44 +23,8 @@ pub async fn stage(
     channel: &str,
     attestation: &a::rights::attestation::RightsAttestation,
 ) -> Result<String, a::contract::Error> {
-    use a::contract::Error;
-    let id = input.source.upload_id.ok_or(Error::Invalid)?;
-    if !actor.member
-        || !input.rights_confirmation
-        || input.source.provider != "upload"
-        || input.source.url.is_some()
-        || input.source.source_id.is_some()
-    {
-        return Err(Error::Forbidden);
-    }
-    let op = e::worker::MediaWorker::discord_operation(key).map_err(|_| Error::Invalid)?;
-    let mut value = serde_json::to_value(input).map_err(|_| Error::Invalid)?;
-    value["attestation"] = serde_json::to_value(attestation).map_err(|_| Error::Invalid)?;
-    let mut tx = pool.begin().await.map_err(|_| Error::Storage)?;
-    sqlx::query("SELECT community_clips.lock_privacy_fence()")
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| Error::Storage)?;
-    let enabled: Option<bool> = sqlx::query_scalar(
-        "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
-    )
-    .bind(actor.guild_id.as_str())
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| Error::Storage)?;
-    if enabled != Some(true) {
-        return Err(Error::Forbidden);
-    }
-    attestation
-        .require_current(&mut tx, actor.guild_id.as_str(), &input.license_version)
-        .await?;
-    let r=sqlx::query("INSERT INTO community_clips.pending_submissions(guild_id,operation_id,actor_id,input,channel_id) SELECT r.guild_id,r.operation_id,$3,$4,$5 FROM community_clips.media_submission_receipts r JOIN community_clips.guild_settings g USING(guild_id) JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(g.guild_id,g.current_license_version) JOIN community_clips.discord_config d ON d.guild_id=r.guild_id WHERE r.guild_id=$1 AND r.operation_id=$2 AND r.operation_key=$6 AND r.actor_hash=community_clips.subject_hash($3) AND r.asset_ref=$7 AND r.channel_id=$5 AND d.submit_channel_id=$5 AND d.readonly_verified AND g.enabled AND l.version=$8 AND l.approved_at IS NOT NULL AND r.checksum IS NOT NULL AND r.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=r.guild_id AND asset_ref=r.asset_ref::text) ON CONFLICT(guild_id,operation_id) DO UPDATE SET input=EXCLUDED.input WHERE pending_submissions.actor_id=EXCLUDED.actor_id AND pending_submissions.input=EXCLUDED.input AND pending_submissions.channel_id=EXCLUDED.channel_id")
-      .bind(actor.guild_id.as_str()).bind(op).bind(actor.actor_id.as_str()).bind(value).bind(channel).bind(key).bind(id).bind(&input.license_version).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-    if r.rows_affected() != 1 {
-        return Err(Error::Rights);
-    }
-    tx.commit().await.map_err(|_| Error::Storage)?;
-    Ok(op.to_string())
+    let op = e::worker::MediaWorker::discord_operation(key).map_err(|_| a::contract::Error::Invalid)?;
+    a::submission::stage_from_discord_attested(pool,actor,key,op,input,channel,attestation).await
 }
 fn principal(s: &VerifiedSession) -> e::Principal {
     e::Principal {
@@ -223,16 +187,19 @@ async fn approve(
     // Only the atomic native finalizer may persist a clip binding. A legacy
     // orphan receipt cannot be promoted by a reviewer GET/retry.
     if let Some(clip) = existing {
-        let current = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON c.guild_id=p.guild_id AND c.clip_id=p.clip_id JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=m.operation_key WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND m.consumed AND e.result->>'clip_id'=$3::text AND c.rights='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id))")
-            .bind(&r.guild).bind(op).bind(clip).fetch_one(&mut *tx).await;
+        let current = sqlx::query_scalar::<_, Uuid>("SELECT c.grant_id FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON c.guild_id=p.guild_id AND c.clip_id=p.clip_id JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=m.operation_key WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND m.consumed AND e.result->>'clip_id'=$3::text AND e.result->>'grant_id'=c.grant_id::text AND c.rights='active'")
+            .bind(&r.guild).bind(op).bind(clip).fetch_optional(&mut *tx).await;
         match current {
-            Ok(true) => {
+            Ok(Some(grant)) => {
+                if a::rights::attestation::require_grant(&mut tx, &r.guild, grant).await.is_err() {
+                    return StatusCode::CONFLICT.into_response();
+                }
                 if tx.commit().await.is_err() {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 return Json(json!({"data":{"clip_id":clip}})).into_response();
             }
-            Ok(false) => return StatusCode::CONFLICT.into_response(),
+            Ok(None) => return StatusCode::CONFLICT.into_response(),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
@@ -301,6 +268,21 @@ async fn approve(
     let Ok(resolved) = r.resolver.resolve_operation(&actor, &key, &input).await else {
         return StatusCode::CONFLICT.into_response();
     };
+    let p = e::Principal { guild_id: r.guild.clone(), actor_id: actor.actor_id.as_str().to_owned() };
+    let auth = r.authority.clone();
+    let store = r.worker.store.clone();
+    let proof = tokio::task::spawn_blocking(move || -> e::Result<a::submission::ReviewedAsset> {
+        if store.web_scan_proof(&p, op, id)? != e::scan::ScanPolicy::ReputationRequired {
+            return Err(e::Error::Forbidden);
+        }
+        let asset = store.submission_receipt(&p, Some(op), id, auth.as_ref())?;
+        Ok(a::submission::ReviewedAsset {
+            asset: asset.asset_ref, digest: asset.checksum, bytes: asset.size_bytes,
+            duration_ms: asset.native.duration_ms.ok_or(e::Error::Forbidden)?,
+            width: asset.native.width, height: asset.native.height,
+        })
+    }).await;
+    let Ok(Ok(proof)) = proof else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
     let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s).await {
         Ok(a) => a,
         Err(_) => return StatusCode::FORBIDDEN.into_response(),
@@ -315,6 +297,7 @@ async fn approve(
         resolved,
         &channel,
         &attestation,
+        &proof,
     )
     .await
     else {

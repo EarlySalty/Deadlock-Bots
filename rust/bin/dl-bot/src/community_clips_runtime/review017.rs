@@ -643,6 +643,7 @@ async fn review017_connected_workflow() {
         members,
         authority,
         worker,
+        providers: Arc::new(e::worker::AuthorizedOriginals::default()),
         resolver,
         central,
         lifecycle: lifecycle.clone(),

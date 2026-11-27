@@ -619,6 +619,24 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             if dl_community_clips::delta_qa_runtime_keys::initialize_voters(value).is_ok() => {}
         _ => tracing::warn!("CCS voter identity authority unavailable"),
     }
+    match dl_core::token_snapshot::value("CCS_WEB_INTENT_KEYS") {
+        Some(value) if dl_community_clips::submission::intent::initialize(value).is_ok() => {}
+        _ => tracing::warn!("CCS web intent authority unavailable; new submission denied"),
+    }
+    let privacy_backfill_pool = central_pool.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100).await.is_err() {
+                tracing::warn!("DM suppression backfill pending");
+            }
+            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50).await.is_err() {
+                tracing::warn!("Grant evidence backfill pending");
+            }
+        }
+    });
     adapter.link_dm_gate(central_pool.clone());
     // Application-ID auf dem REST-Http-Client setzen — sonst scheitern
     // Interaction-Followups nach einem Defer (POST /webhooks/{app_id}/{token})
@@ -1533,7 +1551,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                             Some(runtime)
                                 if runtime.active() && runtime.guild == guild.as_str() =>
                             {
-                                service.publisher_router_with_assets(runtime.publisher_assets())
+                                service.with_visibility_members(runtime.publisher_members()).publisher_router_with_assets(runtime.publisher_assets())
                             }
                             _ => service.publisher_privacy_router(),
                         },

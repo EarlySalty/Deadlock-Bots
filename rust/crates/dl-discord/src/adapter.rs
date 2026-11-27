@@ -378,6 +378,10 @@ impl DiscordAdapter {
         body: &Map<String, Value>,
     ) -> Result<(ChannelId, u64), PortError> {
         let dm_channel = self.open_dm(user_id, intent).await?;
+        let _claim = self
+            .claim_dm_dispatch(user_id, intent)
+            .await
+            .map_err(Self::gate_port_error)?;
         let mut body = body.clone();
         if intent.is_gated() {
             crate::dm_gate::attach_optout_button(&mut body);

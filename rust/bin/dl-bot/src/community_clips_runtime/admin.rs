@@ -585,6 +585,18 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
         a::delta_qa_runtime_keys::voters()
             .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
+    let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
+        match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
+            Ok(binding) => binding.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>),
+            Err(_) => {
+                tracing::warn!("CCS web submission unavailable; safety retained");
+                None
+            }
+        };
+    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> =
+        Some(Arc::new(delta_web_publication_binding::PublicationBinding(runtime.clone())));
+    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> =
+        Some(Arc::new(delta_web_privacy_binding::PrivacyBinding(runtime.clone())));
     let app = build_with_web(
         Host {
             runtime: runtime.clone(),
@@ -593,10 +605,10 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             editorial: false,
         },
         None,
-        None,
+        submit.clone(),
         voter.clone(),
         None,
-        None,
+        privacy,
     )?;
     let user_listener = tokio::net::TcpListener::bind(user_addr)
         .await
@@ -621,9 +633,9 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
                 editorial: true,
             },
             media,
-            None,
+            submit,
             voter,
-            None,
+            publication,
             None,
         )?;
         Some((
@@ -662,6 +674,12 @@ mod delta_web_control;
 pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
+#[path = "delta_web_submission_binding.rs"]
+mod delta_web_submission_binding;
+#[path = "delta_web_publication_binding.rs"]
+mod delta_web_publication_binding;
+#[path = "delta_web_privacy_binding.rs"]
+mod delta_web_privacy_binding;
 
 // Existing callers retain default-deny behavior. QA wires the actual shared
 // authorities into build_with_web only after the integrated contracts pass.

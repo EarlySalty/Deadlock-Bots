@@ -128,6 +128,7 @@ async fn studio_local_host_auth_and_fanout() {
         members,
         authority,
         worker,
+        providers: Arc::new(e::worker::AuthorizedOriginals::default()),
         resolver,
         central,
         lifecycle: lifecycle.clone(),

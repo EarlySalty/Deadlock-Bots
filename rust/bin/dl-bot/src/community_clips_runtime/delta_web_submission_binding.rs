@@ -73,7 +73,7 @@ fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
         },
         intent::Source::Twitch { canonical_uri, .. } => media::Source::Provider {
             canonical_uri: canonical_uri.clone(),
-            creator: s.creator_id.clone(),
+            creator: s.creator_id.strip_prefix("twitch:").ok_or(Error::Rights)?.to_owned(),
         },
     };
     Ok(media::Intent {
@@ -262,14 +262,14 @@ impl ReviewedSubmission for Consume {
             .await
             .map_err(me)?;
         // Only facts captured by the actual MEDIA verification, not user JSON.
-        let asset = self.verified.asset();
+        let asset = self.verified.receipt();
         Ok(ReviewedAsset {
-            asset: asset.asset_ref,
-            digest: asset.checksum.clone(),
-            bytes: asset.size_bytes,
-            width: asset.native.width,
-            height: asset.native.height,
-            duration_ms: asset.native.duration_ms.ok_or(Error::Media)?,
+            asset: asset.asset,
+            digest: asset.digest.clone(),
+            bytes: asset.bytes,
+            width: asset.width,
+            height: asset.height,
+            duration_ms: asset.duration_ms,
         })
     }
 }
@@ -310,11 +310,11 @@ impl Binding {
             )
             .map_err(me)?,
         );
-        // Until the authorized provider registry is supplied, only original files.
+        // Explicit runtime registry; no inferred provider authority.
         let api = media::SubmissionApi {
             worker: runtime.worker.clone(),
             authority: authority.clone(),
-            providers: Arc::new(e::worker::AuthorizedOriginals::new(vec![]).map_err(me)?),
+            providers: runtime.providers.clone(),
             fetch: Arc::new(e::ingress::PinnedHttps),
             signer,
         };
@@ -428,15 +428,22 @@ impl Binding {
             rights_confirmation: true,
             license_version: s.input.attestation.license_version.clone(),
         };
+        let receipt = verified.receipt();
+        let created_at = match &receipt.source_created_at {
+            Some(value) if provider == "twitch" => chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|_| Error::Media)?.with_timezone(&chrono::Utc),
+            None if provider == "upload" => s.created_at,
+            _ => return Err(Error::Media.into()),
+        };
         let resolved = CanonicalSubmission {
             provider: provider.into(),
             source_id,
             broadcaster_id: broadcaster,
             game_id: a::rights::DEADLOCK_GAME_ID.into(),
-            created_at: chrono::Utc::now(),
+            created_at,
             title: "Community-Original".into(),
             source_uri: uri,
-            duration_ms: verified.asset().native.duration_ms,
+            duration_ms: Some(receipt.duration_ms),
             credit: s.input.credit,
         };
         // A rechecks the same PRIVACY intent and consumes both ledgers atomically.
@@ -482,7 +489,7 @@ impl SubmissionPort for Binding {
                 .map_err(|_| Error::Storage)?
                 .min(self.policy.runtime.worker.store.max_upload())
                 .to_string(),
-            providers: vec![],
+            providers: if cfg.allow_twitch && self.api.providers.enabled(e::ingress::Provider::Twitch) { vec![web::Provider::Twitch] } else { vec![] },
             file_upload: cfg.allow_upload,
         })
     }
@@ -499,6 +506,11 @@ impl SubmissionPort for Binding {
                 bytes: size_bytes.parse::<i64>().map_err(|_| Error::Invalid)?,
                 sha256,
             },
+            web::Source::Link { provider: web::Provider::Twitch, url } => {
+                let reference = e::ingress::provider_reference(&url).map_err(me)?;
+                if reference.provider != e::ingress::Provider::Twitch { return Err(Error::Forbidden.into()); }
+                intent::Source::Twitch { canonical_uri: format!("https://clips.twitch.tv/{}",reference.source_id), source_id: reference.source_id }
+            }
             _ => return Err(Error::Forbidden.into()),
         };
         intent::begin(
@@ -517,9 +529,17 @@ impl SubmissionPort for Binding {
         )
         .await?;
         let p = principal(&actor);
-        let (_, receipt) = self.snapshot(&p, op).await?;
-        if receipt.is_some() {
+        let (state, receipt) = self.snapshot(&p, op).await?;
+        if receipt.is_some() || matches!(&state, intent::Status::Accepted { .. }) {
             return self.status(&actor, op).await;
+        }
+        if let intent::Status::Pending(s) = &state {
+            if matches!(&s.input.source, intent::Source::Twitch { .. }) {
+                if !self.api.providers.supports_creator(e::ingress::Provider::Twitch, s.creator_id.strip_prefix("twitch:").ok_or(Error::Rights)?) {
+                    return Err(Error::Forbidden.into());
+                }
+                return Self::phase(op, Phase::Processing, 0);
+            }
         }
         let v = self.media_call(move |api| api.begin_file(&p, op)).await?;
         intent::bind_upload(&self.policy.runtime.pool, &actor, op, v.upload_id).await?;
@@ -542,6 +562,9 @@ impl SubmissionPort for Binding {
                 bytes,
             );
         }
+        if matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Twitch{..})) {
+            return Self::phase(op, Phase::Processing, 0);
+        }
         let v = self.media_call(move |api| api.file_status(&p, op)).await?;
         Self::upload_status(op, &v)
     }
@@ -554,7 +577,7 @@ impl SubmissionPort for Binding {
     ) -> Result<Status, PortError> {
         let p = principal(actor);
         let (state, receipt) = self.snapshot(&p, op).await?;
-        if !matches!(state, intent::Status::Pending(_)) || receipt.is_some() {
+        if !matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Upload{..})) || receipt.is_some() {
             return Err(Error::Rights.into());
         }
         let v = self
@@ -575,8 +598,11 @@ impl SubmissionPort for Binding {
             }
             return Self::phase(op, Phase::Quarantined, bytes);
         }
-        self.media_call(move |api| api.complete_file(&p, op))
-            .await?;
+        if matches!(s.input.source, intent::Source::Twitch{..}) {
+            self.media_call(move |api| api.import_provider(&p, op)).await?;
+        } else {
+            self.media_call(move |api| api.complete_file(&p, op)).await?;
+        }
         self.status(&actor, op).await
     }
 }
