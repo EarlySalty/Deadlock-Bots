@@ -126,6 +126,12 @@ struct State {
     #[serde(default)]
     deletion_receipts: BTreeMap<Uuid, DeletionReceipt>,
 }
+#[derive(Default)]
+pub(crate) struct ReconcileCandidates {
+    pub(crate) guilds: BTreeSet<String>,
+    pub(crate) ids: Vec<String>,
+    pub(crate) digests: Vec<String>,
+}
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
@@ -1493,6 +1499,13 @@ impl Store {
     }
     /// Call only after the identical authoritative central receipt commits.
     pub fn acknowledge_deletion(&self, receipt: &DeletionReceipt) -> Result<()> {
+        self.acknowledge_deletion_fenced(receipt, |effect| effect())
+    }
+    pub(crate) fn acknowledge_deletion_fenced(
+        &self,
+        receipt: &DeletionReceipt,
+        fenced: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let mut s = self.state()?;
         match s.deletion_receipts.get(&receipt.asset) {
@@ -1500,8 +1513,10 @@ impl Store {
             Some(_) => return Err(Error::Conflict),
             None => return Ok(()),
         }
-        s.deletion_receipts.remove(&receipt.asset);
-        self.save(&s)
+        fenced(&mut || {
+            s.deletion_receipts.remove(&receipt.asset);
+            self.save(&s)
+        })
     }
     /// The caller must hold the canonical privacy fence across the actual
     /// local effect. Collect candidates while holding the store lock first,
@@ -1510,7 +1525,7 @@ impl Store {
         &self,
         guild: &str,
         fenced: impl FnOnce(
-            &[(Uuid, String)],
+            &[(Uuid, String, Uuid, Uuid)],
             &mut dyn FnMut(&[Uuid]) -> Result<usize>,
         ) -> Result<usize>,
     ) -> Result<usize> {
@@ -1520,7 +1535,14 @@ impl Store {
             .uploads
             .iter()
             .filter(|(_, u)| u.principal.guild_id == guild && u.completed.is_none())
-            .map(|(id, u)| (*id, u.principal.actor_id.clone()))
+            .map(|(id, u)| {
+                (
+                    *id,
+                    u.principal.actor_id.clone(),
+                    u.request.project_id,
+                    u.request.operation_key,
+                )
+            })
             .collect::<Vec<_>>();
         fenced(&candidates, &mut |ids| {
             let mut keys = Vec::new();
@@ -1576,13 +1598,16 @@ impl Store {
     /// Remove abandoned unverified chunks and reconcile crash tails/orphan
     /// blobs. Acquire all worker slots first: no concurrent E spool/probe.
     pub fn reconcile(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
-        self.reconcile_fenced(at, upload_ttl, |effect| effect())
+        self.reconcile_fenced(at, upload_ttl, |_, effect| effect())
     }
     pub(crate) fn reconcile_fenced(
         &self,
         at: u64,
         upload_ttl: u64,
-        fenced: impl FnOnce(&mut dyn FnMut() -> Result<Recovery>) -> Result<Recovery>,
+        fenced: impl FnOnce(
+            &ReconcileCandidates,
+            &mut dyn FnMut() -> Result<Recovery>,
+        ) -> Result<Recovery>,
     ) -> Result<Recovery> {
         if at > now() || upload_ttl == 0 {
             return Err(Error::Invalid);
@@ -1594,7 +1619,73 @@ impl Store {
             slots.push(self.try_slot()?);
         }
         let _lock = self.lock()?;
-        fenced(&mut || self.reconcile_locked(at, upload_ttl))
+        let candidates = self.reconcile_candidates(at, upload_ttl)?;
+        fenced(&candidates, &mut || self.reconcile_locked(at, upload_ttl))
+    }
+    // Snapshot potential effects under the very same filesystem lock and
+    // all worker slots. The canonical authority may veto the entire sweep
+    // if local crash metadata and the central ledger disagree.
+    fn reconcile_candidates(&self, at: u64, upload_ttl: u64) -> Result<ReconcileCandidates> {
+        let s = self.state()?;
+        let mut result = ReconcileCandidates::default();
+        result
+            .guilds
+            .extend(s.uploads.values().map(|u| u.principal.guild_id.clone()));
+        result
+            .guilds
+            .extend(s.refs.values().map(|r| r.guild.clone()));
+        result
+            .guilds
+            .extend(s.imports.values().map(|i| i.principal.guild_id.clone()));
+        result
+            .guilds
+            .extend(s.spools.values().map(|r| r.guild.clone()));
+        result
+            .guilds
+            .extend(s.pending_deletions.values().map(|r| r.guild.clone()));
+        result
+            .guilds
+            .extend(s.deletion_receipts.values().map(|r| r.guild.clone()));
+        let mut expired = BTreeSet::new();
+        for (id, u) in &s.uploads {
+            if u.completed.is_none() && u.created.saturating_add(upload_ttl) <= at {
+                expired.insert(*id);
+                result.ids.push(id.to_string());
+                result.ids.push(u.request.operation_key.to_string());
+            }
+        }
+        for entry in fs::read_dir(self.root.join("chunks"))? {
+            let e = entry?;
+            if !e.file_type()?.is_file() {
+                return Err(Error::Storage);
+            }
+            let name = e.file_name().into_string().map_err(|_| Error::Storage)?;
+            if let Ok(id) = Uuid::parse_str(&name) {
+                if expired.contains(&id)
+                    || !s.uploads.get(&id).is_some_and(|u| u.completed.is_none())
+                {
+                    result.ids.push(id.to_string());
+                }
+            }
+        }
+        for entry in fs::read_dir(self.root.join("blobs"))? {
+            let e = entry?;
+            if !e.file_type()?.is_file() {
+                return Err(Error::Storage);
+            }
+            let name = e.file_name().into_string().map_err(|_| Error::Storage)?;
+            if !valid_sha(&name) {
+                return Err(Error::Storage);
+            }
+            if !s.refs.values().any(|r| r.asset.checksum == name)
+                && !s.pending_deletions.values().any(|d| d.checksum == name)
+            {
+                result.digests.push(name);
+            }
+        }
+        result.ids.sort_unstable();
+        result.ids.dedup();
+        Ok(result)
     }
     fn reconcile_locked(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
         let mut s = self.state()?;
@@ -2057,7 +2148,7 @@ mod delta_media_deletion_tests {
         // An unavailable or blocked canonical authority must not run even
         // orphan reconciliation. Reopen the same store after denial.
         assert!(matches!(
-            store.reconcile_fenced(now(), 60, |_| Err(Error::Forbidden)),
+            store.reconcile_fenced(now(), 60, |_, _| Err(Error::Forbidden)),
             Err(Error::Forbidden)
         ));
         assert!(blob.exists() && chunk.exists());
@@ -2065,10 +2156,154 @@ mod delta_media_deletion_tests {
         let store = Store::new(dir.path(), 1024, 4096).unwrap();
         assert!(blob.exists() && chunk.exists());
         let report = store
-            .reconcile_fenced(now(), 60, |effect| effect())
+            .reconcile_fenced(now(), 60, |candidates, effect| {
+                assert_eq!(candidates.digests, vec![sha.clone()]);
+                effect()
+            })
             .unwrap();
         assert_eq!((report.orphan_blobs, report.orphan_chunks), (1, 1));
         assert!(!blob.exists() && !chunk.exists());
+    }
+    /// Actual private PostgreSQL roles and the production PgAuthority path.
+    /// The owner writes only synthetic fixtures, never a production restore
+    /// approval. The existing admitted media-db-runtime driver owns the DB.
+    #[tokio::test]
+    #[ignore = "requires isolated QA media DB and private socket"]
+    async fn delta_media_pg_housekeeping_restore_and_hold_fence() {
+        use crate::pg::{Member, Members, PgAuthority};
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        struct NoMembers;
+        #[async_trait::async_trait]
+        impl Members for NoMembers {
+            async fn fresh(&self, _: &str, _: &str) -> Result<Member> {
+                Err(Error::Forbidden)
+            }
+        }
+        async fn sweep(authority: &PgAuthority, store: &Store) -> Result<Recovery> {
+            let (authority, store) = (authority.clone(), store.clone());
+            tokio::task::spawn_blocking(move || authority.reconcile_local(&store, now(), 60))
+                .await
+                .unwrap()
+        }
+        assert_eq!(std::env::var("CCS_QA_ISOLATED").as_deref(), Ok("1"));
+        let socket = std::env::var("CCS_QA_RESTORE_SOCKET").expect("isolated socket");
+        assert!(socket.starts_with("/tmp/ccs-pg-"));
+        let opts = PgConnectOptions::new()
+            .socket(&socket)
+            .port(5432)
+            .database("central_fixture");
+        let owner = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts.clone().username("postgres"))
+            .await
+            .unwrap();
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts.username("deadlock"))
+            .await
+            .unwrap();
+        let isolated: bool = sqlx::query_scalar("SELECT current_user='postgres' AND current_database()='central_fixture' AND inet_server_addr() IS NULL AND current_setting('listen_addresses')=''")
+            .fetch_one(&owner).await.unwrap();
+        assert!(isolated);
+        let protected: bool = sqlx::query_scalar("SELECT current_user='deadlock' AND session_user=current_user AND NOT has_table_privilege(current_user,'community_clips.privacy_restore_fence','SELECT,UPDATE') AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper)")
+            .fetch_one(&runtime).await.unwrap();
+        assert!(protected);
+        let guild = "99051";
+        sqlx::query(
+            "INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES($1,'99052')",
+        )
+        .bind(guild)
+        .execute(&owner)
+        .await
+        .unwrap();
+        let authority = PgAuthority::new(
+            runtime,
+            tokio::runtime::Handle::current(),
+            Arc::new(NoMembers),
+            guild.into(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let digest = crate::sha256(b"isolated authoritative original");
+        let blob = store.blob(&digest).unwrap();
+        let chunk = store.part(Uuid::new_v4());
+        std::fs::write(&blob, b"isolated authoritative original").unwrap();
+        std::fs::write(&chunk, b"abandoned chunk").unwrap();
+        assert!(matches!(
+            sweep(&authority, &store).await,
+            Err(Error::Forbidden)
+        ));
+        assert!(blob.exists() && chunk.exists());
+        // Direct owner update holds RowExclusive on the protected fence.
+        // The normal media path must refuse instead of racing a stale read.
+        let mut tx = owner.begin().await.unwrap();
+        sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=clock_timestamp() WHERE singleton")
+            .execute(&mut *tx).await.unwrap();
+        assert!(sweep(&authority, &store).await.is_err());
+        assert!(blob.exists() && chunk.exists());
+        tx.commit().await.unwrap();
+        let asset = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,created_at,title,checksum,blob_ref) VALUES($1,'upload',$2,clock_timestamp(),'synthetic original',$3,$2)")
+            .bind(guild).bind(&asset).bind(&digest).execute(&owner).await.unwrap();
+        assert!(matches!(
+            sweep(&authority, &store).await,
+            Err(Error::Forbidden)
+        ));
+        assert!(blob.exists() && chunk.exists());
+        sqlx::query("DELETE FROM community_clips.sources WHERE guild_id=$1 AND source_id=$2")
+            .bind(guild)
+            .bind(&asset)
+            .execute(&owner)
+            .await
+            .unwrap();
+        let mut tx = owner.begin().await.unwrap();
+        sqlx::query("INSERT INTO community_clips.retention_holds(guild_id,object_kind,object_ref,revision,reason_code,approved_at,review_at,expires_at) VALUES($1,'original',$2,1,'legal_claim',now()-interval '1 day',now()+interval '1 day',now()+interval '2 days')")
+            .bind(guild).bind(&asset).execute(&mut *tx).await.unwrap();
+        assert!(sweep(&authority, &store).await.is_err());
+        assert!(blob.exists() && chunk.exists());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            sweep(&authority, &store).await,
+            Err(Error::Forbidden)
+        ));
+        sqlx::query("DELETE FROM community_clips.retention_holds WHERE guild_id=$1")
+            .bind(guild)
+            .execute(&owner)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(community_clips.subject_hash('twitch:99053'))")
+            .execute(&owner).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,subject_id) VALUES($1,'twitch',community_clips.subject_hash('twitch:99053'),'twitch:99053')")
+            .bind(guild).execute(&owner).await.unwrap();
+        assert!(matches!(
+            sweep(&authority, &store).await,
+            Err(Error::Forbidden)
+        ));
+        assert!(blob.exists() && chunk.exists());
+        sqlx::query("DELETE FROM community_clips.privacy_deliveries WHERE guild_id=$1")
+            .bind(guild)
+            .execute(&owner)
+            .await
+            .unwrap();
+        let reopened = Store::new(dir.path(), 1024, 4096).unwrap();
+        let report = sweep(&authority, &reopened).await.unwrap();
+        assert_eq!((report.orphan_blobs, report.orphan_chunks), (1, 1));
+        assert!(!blob.exists() && !chunk.exists());
+        let report = sweep(&authority, &reopened).await.unwrap();
+        assert_eq!((report.orphan_blobs, report.orphan_chunks), (0, 0));
+        sqlx::query(
+            "UPDATE community_clips.privacy_restore_fence SET blocked=true WHERE singleton",
+        )
+        .execute(&owner)
+        .await
+        .unwrap();
+        std::fs::write(&blob, b"isolated authoritative original").unwrap();
+        assert!(matches!(
+            sweep(&authority, &reopened).await,
+            Err(Error::Forbidden)
+        ));
+        assert!(blob.exists());
     }
     #[test]
     fn pending_unlink_survives_reconcile_and_denied_retry() {

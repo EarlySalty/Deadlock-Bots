@@ -525,6 +525,13 @@ impl PgAuthority {
         })
     }
     async fn require_restore_ready(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        // The existing protected-table lock also covers administrative
+        // fence writes which do not enter via the runtime advisory lock.
+        // A competing direct writer is a retryable error (NOWAIT).
+        sqlx::query("SELECT community_clips.delta_media_lock_retention_policy()")
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
         let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
             .fetch_one(&mut **tx)
             .await
@@ -541,10 +548,27 @@ impl PgAuthority {
         upload_ttl: u64,
     ) -> Result<crate::store::Recovery> {
         let p = self.service("retention");
-        store.reconcile_fenced(at, upload_ttl, |effect| {
+        store.reconcile_fenced(at, upload_ttl, |candidates, effect| {
             self.runtime.block_on(async {
                 let mut tx = self.lock(&p, false).await?;
                 Self::require_restore_ready(&mut tx).await?;
+                // A scoped authority may not perform a whole-root sweep
+                // across another tenant's durable local inventory.
+                permit(candidates.guilds.iter().all(|g| g == &p.guild_id))?;
+                // Unattributed crash files cannot override a central
+                // reference, including the accepted pre-blob-ACK window.
+                // Check canonical submission intents, not a second ledger.
+                let safe: bool = sqlx::query_scalar("SELECT
+                    NOT EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=$3 AND expires_at>clock_timestamp())
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$3 AND acked_at IS NULL)
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.sources WHERE checksum=ANY($1) OR blob_ref=ANY($2) OR (provider='upload' AND source_id=ANY($2)))
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE sha256=ANY($1) OR upload_id::text=ANY($2) OR asset_ref=ANY($2))
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.web_media_receipts WHERE (consumed_at IS NOT NULL OR expires_epoch>floor(extract(epoch FROM clock_timestamp()))::bigint) AND (digest=ANY($1) OR asset_ref::text=ANY($2) OR operation_id::text=ANY($2)))
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts WHERE (consumed OR expires_at>clock_timestamp()) AND (checksum=ANY($1) OR asset_ref::text=ANY($2) OR operation_id::text=ANY($2)))
+                    AND NOT EXISTS(SELECT 1 FROM community_clips.submission_intents WHERE (consumed_at IS NOT NULL OR (cancelled_at IS NULL AND expires_epoch>floor(extract(epoch FROM clock_timestamp()))::bigint)) AND (upload_id::text=ANY($2) OR operation_id::text=ANY($2) OR input->'source'->>'sha256'=ANY($1)))")
+                    .bind(&candidates.digests).bind(&candidates.ids).bind(&p.guild_id)
+                    .fetch_one(&mut *tx).await.map_err(db)?;
+                permit(safe)?;
                 let recovered = effect()?;
                 tx.commit().await.map_err(db)?;
                 Ok(recovered)
@@ -560,9 +584,11 @@ impl PgAuthority {
                 let mut tx = self.lock(&p, false).await?;
                 Self::require_restore_ready(&mut tx).await?;
                 let mut ids = Vec::new();
-                for (id, actor) in candidates {
-                    let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
-                        .bind(actor).fetch_one(&mut *tx).await.map_err(db)?;
+                for (id, actor, resource, operation) in candidates {
+                    let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))
+                        AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$2 AND acked_at IS NULL)
+                        AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=$2 AND expires_at>clock_timestamp() AND object_ref IN ($3,$4,$5))")
+                        .bind(actor).bind(&p.guild_id).bind(id.to_string()).bind(resource.to_string()).bind(operation.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
                     if erased { ids.push(*id); }
                 }
                 let removed = effect(&ids)?;
@@ -613,7 +639,22 @@ impl PgAuthority {
                 tx.commit().await.map_err(db)?;
                 Ok::<(), Error>(())
             })?;
-            store.acknowledge_deletion(&receipt)?;
+            // The central commit precedes local receipt retirement. Re-enter
+            // the same fence while holding the local lock; a restore beginning
+            // between the two steps must leave the local completion replayable.
+            store.acknowledge_deletion_fenced(&receipt, |effect| {
+                self.runtime.block_on(async {
+                    let mut tx = self.lock(&p, false).await?;
+                    Self::require_restore_ready(&mut tx).await?;
+                    let durable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_deletion_receipts WHERE guild_id=$1 AND asset_ref=$2 AND completed_epoch=$3 AND physical_removed=$4) OR EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NOT NULL AND receipt_pruned_at>=to_timestamp($3::double precision))")
+                        .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
+                        .fetch_one(&mut *tx).await.map_err(db)?;
+                    permit(durable)?;
+                    effect()?;
+                    tx.commit().await.map_err(db)?;
+                    Ok(())
+                })
+            })?;
         }
         // Evidence pruning is separate from unlink and requires the actual
         // complete privacy ACK observation plus the approved policy.
