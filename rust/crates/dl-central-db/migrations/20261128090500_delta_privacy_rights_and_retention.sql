@@ -178,7 +178,7 @@ BEGIN
      SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a2 USING(guild_id,grant_id)
      WHERE c.guild_id=g AND a2.creator_id=subject AND r.result::text LIKE '%'||c.clip_id::text||'%'));
    DELETE FROM community_clips.command_receipts WHERE guild_id=g AND actor_id=subject;
-   DELETE FROM community_clips.web_submission_intents WHERE guild_id=g AND (actor_id=subject OR creator_id=subject);
+   PERFORM community_clips.retire_web_intents_for_subject(g,subject);
    DELETE FROM community_clips.creator_eligibility WHERE guild_id=g AND creator_id=subject;
    UPDATE community_clips.effective_grants SET creator_id='erased:'||encode(digest,'hex') WHERE guild_id=g AND creator_id=subject AND status='revoked';
    UPDATE community_clips.guild_settings SET enabled=false,owner_id='0',revision=revision+1 WHERE guild_id=g AND 'discord:'||owner_id=subject;
@@ -345,14 +345,15 @@ CREATE TABLE community_clips.web_submission_intents (
  operation_id uuid NOT NULL,
  revision bigint NOT NULL DEFAULT 1 CHECK(revision>0),
  policy_revision bigint NOT NULL CHECK(policy_revision>0),
- actor_id text NOT NULL CHECK(actor_id ~ '^discord:[1-9][0-9]{0,19}$'),
- creator_id text NOT NULL CHECK(creator_id ~ '^(discord|twitch):[1-9][0-9]{0,19}$'),
+ actor_id text CHECK(actor_id ~ '^discord:[1-9][0-9]{0,19}$'),
+ creator_id text CHECK(creator_id ~ '^(discord|twitch):[1-9][0-9]{0,19}$'),
  actor_key_version integer NOT NULL CHECK(actor_key_version>0),
  actor_binding text NOT NULL CHECK(actor_binding ~ '^[0-9a-f]{64}$'),
  rights_binding text NOT NULL CHECK(rights_binding ~ '^[0-9a-f]{64}$'),
- source jsonb NOT NULL,
- credit jsonb NOT NULL,
- attestation jsonb NOT NULL,
+ source jsonb,
+ credit jsonb,
+ attestation jsonb,
+ redacted_at timestamptz,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  expires_epoch bigint NOT NULL CHECK(expires_epoch>0),
  upload_id uuid,
@@ -361,44 +362,98 @@ CREATE TABLE community_clips.web_submission_intents (
  PRIMARY KEY(guild_id,operation_id),
  CHECK((consumed_at IS NULL AND consumed_clip IS NULL AND consumed_grant IS NULL)
  OR (consumed_at IS NOT NULL AND consumed_clip IS NOT NULL AND consumed_grant IS NOT NULL)),
- CHECK(cancelled_at IS NULL OR consumed_at IS NULL)
+ CHECK(cancelled_at IS NULL OR consumed_at IS NULL),
+ CHECK((redacted_at IS NULL AND actor_id IS NOT NULL AND creator_id IS NOT NULL AND source IS NOT NULL
+  AND credit IS NOT NULL AND attestation IS NOT NULL)
+ OR (redacted_at IS NOT NULL AND actor_id IS NULL AND creator_id IS NULL AND source IS NULL
+  AND credit IS NULL AND attestation IS NULL AND (cancelled_at IS NOT NULL OR consumed_at IS NOT NULL)))
 );
 CREATE INDEX web_submission_intents_actor ON community_clips.web_submission_intents(actor_id);
 CREATE INDEX web_submission_intents_creator ON community_clips.web_submission_intents(creator_id);
 CREATE FUNCTION community_clips.web_intent_immutable() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $intent$
 BEGIN
- IF (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,NEW.actor_id,NEW.creator_id,
- NEW.actor_key_version,NEW.actor_binding,NEW.rights_binding,NEW.source,NEW.credit,NEW.attestation,NEW.created_at,NEW.expires_epoch)
- IS DISTINCT FROM (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.actor_id,OLD.creator_id,
- OLD.actor_key_version,OLD.actor_binding,OLD.rights_binding,OLD.source,OLD.credit,OLD.attestation,OLD.created_at,OLD.expires_epoch)
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'web operation tombstone must not be deleted' USING ERRCODE='23514'; END IF;
+ IF (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,
+ NEW.actor_key_version,NEW.actor_binding,NEW.rights_binding,NEW.created_at,NEW.expires_epoch)
+ IS DISTINCT FROM (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,
+ OLD.actor_key_version,OLD.actor_binding,OLD.rights_binding,OLD.created_at,OLD.expires_epoch)
  OR (OLD.upload_id IS NOT NULL AND NEW.upload_id IS DISTINCT FROM OLD.upload_id)
  OR (OLD.cancelled_at IS NOT NULL AND NEW.cancelled_at IS DISTINCT FROM OLD.cancelled_at)
  OR (OLD.consumed_at IS NOT NULL AND (NEW.consumed_at,NEW.consumed_clip,NEW.consumed_grant) IS DISTINCT FROM
  (OLD.consumed_at,OLD.consumed_clip,OLD.consumed_grant))
+ OR (OLD.redacted_at IS NOT NULL AND NEW IS DISTINCT FROM OLD)
  THEN RAISE EXCEPTION 'immutable submission intent' USING ERRCODE='23514'; END IF;
+ -- A cancellation retires the raw input automatically; a subject erasure
+ -- may also scrub an already-consumed intent without destroying its tuple.
+ IF NEW.cancelled_at IS NOT NULL OR NEW.redacted_at IS NOT NULL THEN
+   NEW.redacted_at:=coalesce(OLD.redacted_at,clock_timestamp());
+   NEW.actor_id:=NULL;NEW.creator_id:=NULL;NEW.source:=NULL;NEW.credit:=NULL;NEW.attestation:=NULL;
+ ELSIF (NEW.actor_id,NEW.creator_id,NEW.source,NEW.credit,NEW.attestation) IS DISTINCT FROM
+ (OLD.actor_id,OLD.creator_id,OLD.source,OLD.credit,OLD.attestation)
+ THEN RAISE EXCEPTION 'immutable submission declarations' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $intent$;
-CREATE TRIGGER web_submission_intent_immutable BEFORE UPDATE ON community_clips.web_submission_intents
+CREATE TRIGGER web_submission_intent_immutable BEFORE UPDATE OR DELETE ON community_clips.web_submission_intents
  FOR EACH ROW EXECUTE FUNCTION community_clips.web_intent_immutable();
 REVOKE ALL ON community_clips.web_intent_policies,community_clips.web_submission_intents FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.web_intent_immutable() FROM PUBLIC;
 DO $intents$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
   GRANT SELECT ON community_clips.web_intent_policies TO deadlock;
-  GRANT SELECT,INSERT,DELETE,UPDATE(upload_id,cancelled_at,consumed_at,consumed_clip,consumed_grant)
+  GRANT SELECT,INSERT,UPDATE(upload_id,cancelled_at,consumed_at,consumed_clip,consumed_grant)
    ON community_clips.web_submission_intents TO deadlock;
  END IF;
 END $intents$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES
- ('community_clips','web_submission_intents','actor_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending intent removed by creator or actor erasure under exclusive fence'),
- ('community_clips','web_submission_intents','creator_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending intent removed by creator or actor erasure under exclusive fence'),
- ('community_clips','web_submission_intents','source','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Source intent, erased with associated operation'),
- ('community_clips','web_submission_intents','credit','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Credit intent, erased with associated operation'),
- ('community_clips','web_submission_intents','attestation','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending consent payload, immutable grant evidence separate'),
- ('community_clips','web_submission_intents','actor_binding','pseudonym','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Purpose-bound HMAC for the pending operation'),
- ('community_clips','web_submission_intents','rights_binding','content_hash','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Authenticated intent binding, not a legal evidence archive');
+ ('community_clips','web_submission_intents','actor_id','user_id','expire_with_domain','redact_on_user_delete','dl-community-clips','Raw identity scrubbed by creator or actor erasure; operation tombstone persists'),
+ ('community_clips','web_submission_intents','creator_id','user_id','expire_with_domain','redact_on_user_delete','dl-community-clips','Raw identity scrubbed by creator or actor erasure; operation tombstone persists'),
+ ('community_clips','web_submission_intents','source','json_payload','expire_with_domain','redact_on_user_delete','dl-community-clips','Source intent scrubbed on cancellation or subject erasure'),
+ ('community_clips','web_submission_intents','credit','json_payload','expire_with_domain','redact_on_user_delete','dl-community-clips','Credit intent scrubbed on cancellation or subject erasure'),
+ ('community_clips','web_submission_intents','attestation','json_payload','expire_with_domain','redact_on_user_delete','dl-community-clips','Raw consent payload scrubbed; immutable grant evidence separate'),
+ ('community_clips','web_submission_intents','actor_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Purpose-bound HMAC retained in irreversible operation tombstone'),
+ ('community_clips','web_submission_intents','rights_binding','content_hash','expire_with_domain','retain_hash_only','dl-community-clips','Authenticated intent binding retained in irreversible operation tombstone');
+
+CREATE FUNCTION community_clips.retire_web_intents_for_subject(g text,subject text) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $retire$
+DECLARE n bigint;
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(subject))
+ THEN RAISE EXCEPTION 'subject erasure fence required' USING ERRCODE='23514'; END IF;
+ UPDATE community_clips.web_submission_intents SET redacted_at=clock_timestamp(),
+ cancelled_at=CASE WHEN consumed_at IS NULL THEN coalesce(cancelled_at,clock_timestamp()) ELSE NULL END
+ WHERE guild_id=g AND redacted_at IS NULL AND (actor_id=subject OR creator_id=subject);
+ GET DIAGNOSTICS n=ROW_COUNT;
+ RETURN n;
+END $retire$;
+CREATE FUNCTION community_clips.expire_web_intents(max_rows integer) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $expire$
+DECLARE n bigint;
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ WITH due AS (
+  SELECT guild_id,operation_id FROM community_clips.web_submission_intents
+  WHERE consumed_at IS NULL AND cancelled_at IS NULL AND redacted_at IS NULL
+  AND expires_epoch<=floor(extract(epoch FROM clock_timestamp()))::bigint
+  ORDER BY expires_epoch,guild_id,operation_id LIMIT greatest(1,least(coalesce(max_rows,1),500))
+  FOR UPDATE
+ )
+ UPDATE community_clips.web_submission_intents i SET cancelled_at=clock_timestamp()
+ FROM due WHERE (i.guild_id,i.operation_id)=(due.guild_id,due.operation_id);
+ GET DIAGNOSTICS n=ROW_COUNT;
+ RETURN n;
+END $expire$;
+REVOKE ALL ON FUNCTION community_clips.retire_web_intents_for_subject(text,text),
+ community_clips.expire_web_intents(integer) FROM PUBLIC;
+DO $intent_cleanup$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  REVOKE DELETE,TRUNCATE ON community_clips.web_submission_intents FROM deadlock;
+  GRANT EXECUTE ON FUNCTION community_clips.retire_web_intents_for_subject(text,text),
+   community_clips.expire_web_intents(integer) TO deadlock;
+ END IF;
+END $intent_cleanup$;
 
 -- Historical ZIP creation dates are unknown unless independently established.
 ALTER TABLE community_clips.exports ADD COLUMN retention_created_at timestamptz;

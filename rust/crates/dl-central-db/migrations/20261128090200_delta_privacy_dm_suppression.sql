@@ -7,12 +7,14 @@ CREATE TABLE core.dm_suppression_policy (
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
     active_version integer CHECK(active_version > 0),
     lookup_versions integer[] NOT NULL DEFAULT '{}',
+    raw_compaction_approved boolean NOT NULL DEFAULT false,
     CHECK(active_version IS NULL OR active_version = ANY(lookup_versions))
 );
 INSERT INTO core.dm_suppression_policy DEFAULT VALUES;
 CREATE TABLE core.dm_suppression (
     key_version integer NOT NULL CHECK(key_version > 0),
     subject_tag bytea NOT NULL CHECK(octet_length(subject_tag) = 32),
+    consent_generation uuid NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(key_version,subject_tag)
 );
@@ -91,9 +93,16 @@ BEGIN
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
     OR NOT EXISTS(SELECT 1 FROM core.dm_suppression_policy WHERE singleton AND active_version=active)
     OR NOT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target) THEN RETURN false; END IF;
- INSERT INTO core.dm_suppression(key_version,subject_tag)
- SELECT v,tag FROM unnest(versions,tags) AS t(v,tag) WHERE v=active
- ON CONFLICT DO NOTHING;
+ -- Sync every already stored version to the current generation before
+ -- compacting the raw row. Repeated opt-out is a new generation, while
+ -- re-HMAC of the same raw deny preserves it.
+ INSERT INTO core.dm_suppression(key_version,subject_tag,consent_generation)
+ SELECT v,tag,r.consent_generation FROM unnest(versions,tags) AS t(v,tag)
+ CROSS JOIN core.dm_optout r WHERE v=active AND r.user_id=target
+ ON CONFLICT(key_version,subject_tag) DO UPDATE SET consent_generation=EXCLUDED.consent_generation;
+ UPDATE core.dm_suppression s SET consent_generation=r.consent_generation
+ FROM unnest(versions,tags) AS t(v,tag),core.dm_optout r
+ WHERE (s.key_version,s.subject_tag)=(t.v,t.tag) AND r.user_id=target;
  UPDATE core.dm_optout SET protected_version=active WHERE user_id=target;
  RETURN true;
 END
@@ -157,7 +166,16 @@ BEGIN
  OR core.dm_optout_active_source(target) IS NOT NULL
  OR EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=target AND (opted_out OR deleted_at IS NOT NULL))
  THEN RETURN NULL; END IF;
- RETURN (SELECT consent_generation::text FROM core.dm_optout WHERE user_id=target);
+ -- An unprojected newer legacy deny always wins over old protected
+ -- generations. After approved compaction, all matching versions must
+ -- agree before an opt-in token can be displayed.
+ IF EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target) THEN
+   RETURN (SELECT consent_generation::text FROM core.dm_optout WHERE user_id=target);
+ END IF;
+ RETURN (SELECT CASE WHEN count(DISTINCT s.consent_generation)=1
+    THEN min(s.consent_generation::text) ELSE NULL END
+    FROM core.dm_suppression s JOIN unnest(versions,tags) AS t(v,tag)
+    ON (s.key_version,s.subject_tag)=(t.v,t.tag));
 END $gen$;
 CREATE FUNCTION core.dm_suppression_confirm(target bigint,versions integer[],tags bytea[],proofs bytea[],active integer,expected text,operation text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $confirm$
@@ -177,7 +195,7 @@ BEGIN
    AND EXISTS(SELECT 1 FROM unnest(versions,proofs) AS p(v,tag) WHERE (p.v,p.tag)=(receipt.key_version,receipt.subject_tag))
    AND NOT core.dm_suppression_lookup(target,versions,tags);
  END IF;
- IF NOT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target AND consent_generation=expected::uuid)
+ IF core.dm_suppression_consent_generation(target,versions,tags) IS DISTINCT FROM expected
  OR core.dm_optout_active_source(target) IS NOT NULL
  OR EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=target AND (opted_out OR deleted_at IS NOT NULL))
  THEN RETURN false; END IF;
@@ -200,3 +218,32 @@ DO $consent_roles$ BEGIN
 END $consent_roles$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('core','dm_suppression_consent_receipts','subject_tag','pseudonym','retain_operational','retain_hash_only','dl-discord','Operation and generation bound explicit DM consent; no raw identity');
+
+
+-- The protected generation makes an already-compacted deny independently
+-- usable. Only a separately approved operator policy may remove legacy raw
+-- rows; old binaries/roles must be drained before that flag can be set.
+CREATE FUNCTION core.dm_suppression_compact(target bigint,versions integer[],tags bytea[],active integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $compact$
+DECLARE generation uuid;
+BEGIN
+ PERFORM core.dm_suppression_lock(target);
+ PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
+ IF NOT EXISTS(SELECT 1 FROM core.dm_suppression_policy WHERE singleton AND raw_compaction_approved AND active_version=active)
+ OR NOT core.dm_suppression_keys_valid(versions,tags) THEN RETURN false; END IF;
+ SELECT consent_generation INTO generation FROM core.dm_optout WHERE user_id=target FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ IF NOT core.dm_suppression_put(target,versions,tags,active)
+ OR NOT EXISTS(SELECT 1 FROM core.dm_suppression s JOIN unnest(versions,tags) AS t(v,tag)
+ ON (s.key_version,s.subject_tag)=(t.v,t.tag)
+ WHERE s.key_version=active AND s.consent_generation=generation)
+ THEN RAISE EXCEPTION 'protected suppression projection incomplete' USING ERRCODE='55000'; END IF;
+ DELETE FROM core.dm_optout WHERE user_id=target AND consent_generation=generation;
+ RETURN FOUND;
+END $compact$;
+REVOKE ALL ON FUNCTION core.dm_suppression_compact(bigint,integer[],bytea[],integer) FROM PUBLIC;
+DO $compact_roles$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION core.dm_suppression_compact(bigint,integer[],bytea[],integer) TO deadlock;
+ END IF;
+END $compact_roles$;
