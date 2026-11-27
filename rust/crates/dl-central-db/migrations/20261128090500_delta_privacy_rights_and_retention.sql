@@ -397,3 +397,7 @@ VALUES
  ('community_clips','web_submission_intents','attestation','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending consent payload, immutable grant evidence separate'),
  ('community_clips','web_submission_intents','actor_binding','pseudonym','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Purpose-bound HMAC for the pending operation'),
  ('community_clips','web_submission_intents','rights_binding','content_hash','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Authenticated intent binding, not a legal evidence archive');
+
+-- Historical ZIP creation dates are unknown unless independently established.
+ALTER TABLE community_clips.exports ADD COLUMN retention_created_at timestamptz;
+ALTER TABLE community_clips.exports ALTER COLUMN retention_created_at SET DEFAULT clock_timestamp();
