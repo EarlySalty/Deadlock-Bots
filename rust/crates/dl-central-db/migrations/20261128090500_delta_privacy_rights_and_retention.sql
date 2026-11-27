@@ -552,6 +552,7 @@ CREATE FUNCTION community_clips.grant_identity_minimization_guard() RETURNS trig
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $guard$
 BEGIN
  IF TG_OP='DELETE' OR (to_jsonb(NEW)-'actor_id'-'creator_id') IS DISTINCT FROM (to_jsonb(OLD)-'actor_id'-'creator_id')
+ OR (NEW.actor_id IS NOT DISTINCT FROM OLD.actor_id AND NEW.creator_id IS NOT DISTINCT FROM OLD.creator_id)
  THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
  IF NEW.actor_id IS DISTINCT FROM OLD.actor_id AND (
  NEW.actor_id<>'erased:actor:'||OLD.event_id::text OR OLD.actor_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
