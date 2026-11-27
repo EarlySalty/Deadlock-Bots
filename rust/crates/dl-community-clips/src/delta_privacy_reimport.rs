@@ -125,17 +125,28 @@ pub async fn offer(pool: &PgPool, actor: &Actor) -> Result<Option<Offer>, Error>
 /// Return only the current verified offer and whether its exact receipt has
 /// been recorded. No raw tombstone, key version, receipt tag or operation ID.
 pub async fn state(pool: &PgPool, actor: &Actor) -> Result<Option<(Offer, bool)>, Error> {
-    let (who, id) = user(actor)?;
-    let g = actor.guild_id.as_str();
     let mut tx = Store::new(pool.clone()).lock(&actor.guild_id).await?;
-    let offer = offer_locked(&mut tx, g, id).await?;
-    let result = if let Some(o) = offer {
-        Some((o, receipt_locked(&mut tx, g, &who, id).await?.is_some()))
-    } else {
-        None
-    };
+    let result = state_locked(&mut tx, actor).await?;
     tx.commit().await.map_err(db)?;
     Ok(result)
+}
+
+/// Snapshot for the self-service status adapter. The caller must hold the
+/// canonical privacy read/write fence and the guild row lock in this same
+/// transaction and supply a freshly authenticated member. Never open a
+/// second transaction or return an offer from another restore generation.
+pub async fn state_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+) -> Result<Option<(Offer, bool)>, Error> {
+    let (who, id) = user(actor)?;
+    let g = actor.guild_id.as_str();
+    let offer = offer_locked(tx, g, id).await?;
+    if let Some(o) = offer {
+        Ok(Some((o, receipt_locked(tx, g, &who, id).await?.is_some())))
+    } else {
+        Ok(None)
+    }
 }
 /// Exact policy and generation displayed before the affirmative action must
 /// be submitted. No implicit grant, no clearing of any erased identifier.
