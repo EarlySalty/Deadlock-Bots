@@ -171,23 +171,67 @@ pub async fn set_dm_opted_out(
     tx.commit().await?;
     Ok(())
 }
-pub async fn clear_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<(), CentralDbError> {
-    let user_id = db_user_id(user_id)?;
+/// The old unbound API cannot authorize a new opt-in. All authenticated
+/// callers must present the generation that was displayed before consent.
+pub async fn clear_dm_opted_out(_pool: &PgPool, _user_id: u64) -> Result<(), CentralDbError> {
+    Err(unavailable())
+}
+pub async fn consent_generation(
+    pool: &PgPool,
+    user_id: u64,
+) -> Result<Option<String>, CentralDbError> {
+    let id = db_user_id(user_id)?;
     let keys = KEYS.get().ok_or_else(unavailable)?;
-    let (versions, tags) = keys.tags(user_id);
-    let mut tx = pool.begin().await?;
-    lock(&mut tx, user_id).await?;
-    let cleared: bool = sqlx::query_scalar("SELECT core.dm_suppression_clear($1,$2,$3)")
-        .bind(user_id)
-        .bind(versions)
-        .bind(tags)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !cleared {
+    let (versions, tags) = keys.tags(id);
+    Ok(
+        sqlx::query_scalar("SELECT core.dm_suppression_consent_generation($1,$2,$3)")
+            .bind(id)
+            .bind(versions)
+            .bind(tags)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+/// Only called from authenticated, purpose-specific UI confirmation. Replays
+/// cannot clear a newer generation. Missing keys, legacy denies, stale
+/// generations and another subject's operation never permit an effect.
+pub async fn confirm_dm_opt_in(
+    pool: &PgPool,
+    user_id: u64,
+    generation: &str,
+    operation: &str,
+) -> Result<bool, CentralDbError> {
+    if generation.len() != 36 || operation.len() != 36 {
         return Err(unavailable());
     }
-    tx.commit().await?;
-    Ok(())
+    let id = db_user_id(user_id)?;
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let (versions, tags) = keys.tags(id);
+    let proofs: Vec<Vec<u8>> = keys
+        .keys
+        .iter()
+        .map(|(&version, template)| {
+            let mut m = template.clone();
+            m.update(b"deadlock:global-dm-consent:v1\0");
+            m.update(&version.to_be_bytes());
+            m.update(&id.to_be_bytes());
+            m.update(generation.as_bytes());
+            m.update(operation.as_bytes());
+            m.finalize().into_bytes().to_vec()
+        })
+        .collect();
+    Ok(
+        sqlx::query_scalar("SELECT core.dm_suppression_confirm($1,$2,$3,$4,$5,$6,$7)")
+            .bind(id)
+            .bind(versions)
+            .bind(tags)
+            .bind(proofs)
+            .bind(keys.active)
+            .bind(generation)
+            .bind(operation)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 /// Durable resumable expand backfill. The protected_version on each existing
 /// raw row is committed with the protected tag, so interruption needs no
