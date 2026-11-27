@@ -2,12 +2,100 @@
 //! Actor; neither client identity nor a client-provided receipt grants rights.
 use crate::{
     contract::{Credit, Error},
-    rights::{attestation::RightsAttestation, evidence::intent_binding, Actor},
-    store::{db, Store},
+    rights::{Actor, attestation::RightsAttestation},
+    store::{Store, db},
 };
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use sqlx::{PgPool, Postgres, Transaction};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 use uuid::Uuid;
+type TagMac = Hmac<Sha256>;
+struct Keys {
+    active: i32,
+    versions: BTreeMap<i32, TagMac>,
+}
+static KEYS: OnceLock<Keys> = OnceLock::new();
+fn parse(value: &str) -> Result<Keys, Error> {
+    let mut p = value.split(';');
+    let active = p
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|v| *v > 0)
+        .ok_or(Error::Storage)?;
+    let mut versions = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for part in p {
+        let (v, h) = part.split_once(':').ok_or(Error::Storage)?;
+        let v = v
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Storage)?;
+        if h.len() != 64 || !h.is_ascii() || versions.contains_key(&v) {
+            return Err(Error::Storage);
+        }
+        let mut raw = [0u8; 32];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| Error::Storage)?;
+        }
+        if !used.insert(raw) {
+            return Err(Error::Storage);
+        }
+        versions.insert(v, TagMac::new_from_slice(&raw).map_err(|_| Error::Storage)?);
+    }
+    if !versions.contains_key(&active) {
+        return Err(Error::Storage);
+    }
+    Ok(Keys { active, versions })
+}
+pub fn initialize(value: &str) -> Result<(), Error> {
+    KEYS.set(parse(value)?).map_err(|_| Error::Storage)
+}
+fn tag(version: i32, domain: &[u8], data: &[u8]) -> Result<String, Error> {
+    let mut m = KEYS
+        .get()
+        .and_then(|k| k.versions.get(&version))
+        .ok_or(Error::Storage)?
+        .clone();
+    m.update(b"ccs:web-intent:v1\0");
+    m.update(&version.to_be_bytes());
+    m.update(&(domain.len() as u64).to_be_bytes());
+    m.update(domain);
+    m.update(data);
+    Ok(m.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+// Independent operation keyring; creator bindings additionally use the
+// independent creator-evidence keyring. No key or identity in logs.
+fn operation_binding(
+    creator: bool,
+    version: Option<i32>,
+    guild: &str,
+    subject: &str,
+    op: Uuid,
+    purpose: &[u8],
+    facts: &[u8],
+) -> Result<(i32, String), Error> {
+    if creator {
+        return crate::rights::evidence::intent_binding(
+            true, version, guild, subject, op, purpose, facts,
+        );
+    }
+    let version = version
+        .or_else(|| KEYS.get().map(|k| k.active))
+        .ok_or(Error::Storage)?;
+    let data = serde_json::to_vec(&(guild, subject, op, facts)).map_err(|_| Error::Invalid)?;
+    Ok((version, tag(version, purpose, &data)?))
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -30,6 +118,8 @@ pub struct Input {
 }
 #[derive(Clone, sqlx::FromRow)]
 struct Row {
+    created_at: chrono::DateTime<chrono::Utc>,
+    upload_id: Option<Uuid>,
     revision: i64,
     policy_revision: i64,
     expires_epoch: i64,
@@ -56,6 +146,8 @@ pub struct Configuration {
     pub wording_hash: String,
 }
 pub struct Snapshot {
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub upload_id: Option<Uuid>,
     pub operation: Uuid,
     pub revision: i64,
     pub expires_epoch: i64,
@@ -102,7 +194,7 @@ async fn configuration_tx(
        JOIN community_clips.grant_attestation_policies a ON (a.guild_id,a.license_version)=(l.guild_id,l.version)
        WHERE p.guild_id=$1 AND p.active AND p.approved_at IS NOT NULL AND s.enabled
        AND a.active AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
-       AND a.wording_hash=l.wording_hash AND l.approved_at IS NOT NULL AND community_clips.privacy_restore_ready()")
+       AND a.wording_hash=l.wording_hash AND l.approved_at IS NOT NULL AND community_clips.privacy_restore_ready() FOR SHARE OF p,a,l")
        .bind(guild).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
 }
 pub async fn configuration(pool: &PgPool, actor: &Actor) -> Result<Configuration, Error> {
@@ -110,6 +202,7 @@ pub async fn configuration(pool: &PgPool, actor: &Actor) -> Result<Configuration
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
     require_not_erased(&mut tx, &who, &who).await?;
+    require_purpose(&mut tx, actor.guild_id.as_str(), &who, &who).await?;
     let cfg = configuration_tx(&mut tx, actor.guild_id.as_str()).await?;
     tx.commit().await.map_err(db)?;
     Ok(cfg)
@@ -129,6 +222,24 @@ async fn require_not_erased(
     .await
     .map_err(db)?;
     if erased {
+        return Err(Error::Rights);
+    }
+    Ok(())
+}
+async fn require_purpose(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    actor: &str,
+    creator: &str,
+) -> Result<(), Error> {
+    let id = actor
+        .strip_prefix("discord:")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or(Error::Forbidden)?;
+    let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL)) OR EXISTS(SELECT 1 FROM community_clips.erasure_blocks WHERE guild_id=$2 AND subject_hash IN(community_clips.subject_hash($3),community_clips.subject_hash($4)))")
+      .bind(id).bind(guild).bind(actor).bind(creator).fetch_one(&mut **tx).await.map_err(db)?;
+    if denied {
         return Err(Error::Rights);
     }
     Ok(())
@@ -172,8 +283,8 @@ async fn creator_for(
                 .and_then(|s| s.parse::<i64>().ok())
                 .filter(|n| *n > 0)
                 .ok_or(Error::Forbidden)?;
-            let links:Vec<String>=sqlx::query_scalar("SELECT DISTINCT platform_user_id FROM core.discord_platform_connections
-             WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2")
+            let links:Vec<String>=sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections
+             WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2 FOR SHARE")
               .bind(id).fetch_all(&mut **tx).await.map_err(db)?;
             if links.len() != 1
                 || !links[0]
@@ -187,6 +298,7 @@ async fn creator_for(
         _ => return Err(Error::Forbidden),
     };
     require_not_erased(tx, actor, &creator).await?;
+    require_purpose(tx, guild, actor, &creator).await?;
     input
         .attestation
         .require_current(tx, guild, &cfg.license_version)
@@ -201,12 +313,12 @@ async fn read(
     guild: &str,
     op: Uuid,
 ) -> Result<Option<Row>, Error> {
-    sqlx::query_as("SELECT revision,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,
+    sqlx::query_as("SELECT created_at,upload_id,revision,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,
       rights_binding,actor_id,creator_id,input,consumed_grant,consumed_clip FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
       .bind(guild).bind(op).fetch_optional(&mut **tx).await.map_err(db)
 }
 fn verify_actor(guild: &str, op: Uuid, who: &str, row: &Row) -> Result<(), Error> {
-    let (_, tag) = intent_binding(
+    let (_, tag) = operation_binding(
         false,
         Some(row.actor_key_version),
         guild,
@@ -249,7 +361,7 @@ async fn pending(
     if row.creator_id.as_deref() != Some(creator.as_str()) {
         return Err(Error::Rights);
     }
-    let (_, ctag) = intent_binding(
+    let (_, ctag) = operation_binding(
         true,
         Some(row.creator_key_version),
         guild,
@@ -261,7 +373,7 @@ async fn pending(
     let data = canonical(&input)?;
     let facts = serde_json::to_vec(&(row.policy_revision, row.expires_epoch, &ctag, &data))
         .map_err(|_| Error::Invalid)?;
-    let (_, rights) = intent_binding(
+    let (_, rights) = operation_binding(
         false,
         Some(row.actor_key_version),
         guild,
@@ -274,6 +386,8 @@ async fn pending(
         return Err(Error::Rights);
     }
     Ok(Snapshot {
+        created_at: row.created_at,
+        upload_id: row.upload_id,
         operation: op,
         revision: row.revision,
         expires_epoch: row.expires_epoch,
@@ -315,16 +429,16 @@ pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Resu
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
-    let (av, atag) = intent_binding(false, None, guild, &who, op, b"actor", &[])?;
-    let (cv, ctag) = intent_binding(true, None, guild, &creator, op, b"creator", &[])?;
+    let (av, atag) = operation_binding(false, None, guild, &who, op, b"actor", &[])?;
+    let (cv, ctag) = operation_binding(true, None, guild, &creator, op, b"creator", &[])?;
     let data = canonical(&input)?;
     let facts = serde_json::to_vec(&(cfg.revision, expires_epoch, &ctag, &data))
         .map_err(|_| Error::Invalid)?;
-    let (_, rights) = intent_binding(false, Some(av), guild, &who, op, b"rights", &facts)?;
+    let (_, rights) = operation_binding(false, Some(av), guild, &who, op, b"rights", &facts)?;
     sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,
       actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
-      .bind(guild).bind(op).bind(cfg.revision).bind(expires_epoch).bind(av).bind(atag).bind(cv).bind(ctag).bind(rights)
+.bind(guild).bind(op).bind(cfg.revision).bind(expires_epoch).bind(av).bind(atag).bind(cv).bind(ctag).bind(rights)
       .bind(&who).bind(creator).bind(serde_json::to_value(input).map_err(|_|Error::Invalid)?)
       .execute(&mut *tx).await.map_err(db)?;
     let row = read(&mut tx, guild, op).await?.ok_or(Error::NotFound)?;
@@ -341,6 +455,7 @@ async fn status_row(
 ) -> Result<Status, Error> {
     verify_actor(guild, op, who, &row)?;
     require_not_erased(tx, who, who).await?;
+    require_purpose(tx, guild, who, who).await?;
     if let (Some(grant), Some(clip)) = (row.consumed_grant, row.consumed_clip) {
         let ok:bool=sqlx::query_scalar("SELECT community_clips.grant_attestation_ok($1,$2) AND EXISTS(
           SELECT 1 FROM community_clips.guild_clips c WHERE c.guild_id=$1 AND c.grant_id=$2 AND c.clip_id=$3 AND c.rights='active')")
@@ -397,6 +512,34 @@ pub async fn status(pool: &PgPool, actor: &Actor, op: Uuid) -> Result<Status, Er
     tx.commit().await.map_err(db)?;
     Ok(result)
 }
+/// Bind the E upload handle once, after MEDIA's begin_file returned the
+/// actual durable handle. Replaying begin cannot substitute a different file.
+pub async fn bind_upload(
+    pool: &PgPool,
+    actor: &Actor,
+    op: Uuid,
+    upload: Uuid,
+) -> Result<(), Error> {
+    if upload.is_nil() {
+        return Err(Error::Invalid);
+    }
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(&actor.guild_id).await?;
+    let Status::Pending(s) = current(&mut tx, actor, op).await? else {
+        return Err(Error::Rights);
+    };
+    if !matches!(s.input.source, Source::Upload { .. }) || s.upload_id.is_some_and(|v| v != upload)
+    {
+        return Err(Error::Rights);
+    }
+    let n=sqlx::query("UPDATE community_clips.submission_intents SET upload_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND consumed_at IS NULL AND cancelled_at IS NULL AND (upload_id IS NULL OR upload_id=$3)")
+        .bind(actor.guild_id.as_str()).bind(op).bind(upload).execute(&mut *tx).await.map_err(db)?.rows_affected();
+    if n != 1 {
+        return Err(Error::Rights);
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
 /// For trusted reviewer composition only. Returns the pending subject to the
 /// host identity authority, never the browser or reviewer response.
 pub async fn review_subject(
@@ -416,7 +559,7 @@ pub fn reviewer_binding(
     if reviewer.guild_id.as_str() != guild {
         return Err(Error::NotFound);
     }
-    intent_binding(
+    operation_binding(
         false,
         None,
         guild,

@@ -85,14 +85,17 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
     async fn legacy_never_buttons_persist_global_optout_for_clicking_user() {
         use dl_discord::dm_gate::{
-            check_dm_allowed, DmError, DmIntent, DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID,
-            DM_OPTOUT_CONFIRMATION,
+            DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID, DM_OPTOUT_CONFIRMATION, DmError, DmIntent,
+            check_dm_allowed,
         };
 
         let db = dl_central_db::test_pool()
             .await
             .expect("private migrated database");
         let pool = db.pool();
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)))
+            .ok();
+        sqlx::query("UPDATE core.dm_suppression_policy SET active_version=1,lookup_versions=ARRAY[1] WHERE singleton").execute(pool).await.unwrap();
         let mut router = InteractionRouter::new();
         dl_discord::dm_gate::register(&mut router, pool.clone());
         register(&mut router, pool.clone());
@@ -112,11 +115,13 @@ mod tests {
                 })
                 .await;
             assert_eq!(reply.content.as_deref(), Some(DM_OPTOUT_CONFIRMATION));
-            assert!(reply
-                .components
-                .unwrap()
-                .to_string()
-                .contains(DM_OPTIN_CUSTOM_ID));
+            assert!(
+                reply
+                    .components
+                    .unwrap()
+                    .to_string()
+                    .contains(DM_OPTIN_CUSTOM_ID)
+            );
             assert!(dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
             assert!(matches!(
                 check_dm_allowed(
@@ -144,11 +149,16 @@ mod tests {
             .await;
         assert_eq!(ordinary.content.as_deref(), Some(RETIRED_HINT));
         assert!(!dl_central_db::is_dm_opted_out(pool, 5004).await.unwrap());
+        let generation = dl_central_db::dm_optout::consent_generation(pool, 5001)
+            .await
+            .unwrap()
+            .unwrap();
+        let undo_id = format!("{DM_OPTIN_CUSTOM_ID}:{generation}");
         let undo = router
-            .resolve_component(DM_OPTIN_CUSTOM_ID)
+            .resolve_component(&undo_id)
             .unwrap()
             .handle(BridgeInteraction {
-                custom_id: DM_OPTIN_CUSTOM_ID.into(),
+                custom_id: undo_id,
                 user_id: 5001,
                 ..BridgeInteraction::default()
             })

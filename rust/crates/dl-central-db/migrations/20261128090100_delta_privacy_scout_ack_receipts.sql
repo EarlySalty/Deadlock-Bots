@@ -65,5 +65,15 @@ VALUES
  ('community','scout_privacy_outbox','ack_subject_tag','pseudonym','retain_operational','delete_after_bound_ack','dl-community','Temporary authenticated pending receipt binding; removed atomically with pending row'),
  ('community','scout_privacy_ack_receipts','subject_tag','pseudonym','manual_review','retain_hash_only','dl-community',
   'Operation-bound keyed pseudonym; legal retention and key recovery required before cutover'),
- ('community','scout_privacy_ack_receipts','operation_id','domain_id','manual_review','manual_review','dl-community',
-  'Bound deletion/consent receipt; retention subject to approved policy');
+ ('community','scout_privacy_ack_receipts','operation_id','domain_id','retain_audit','retain_hash_only','dl-community',
+  'Random operation reference only; raw subject excluded, receipt expiry under approved O4 policy');
+
+CREATE TABLE community.scout_privacy_ack_policy (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+ require_bound_ack boolean NOT NULL DEFAULT true
+);
+INSERT INTO community.scout_privacy_ack_policy DEFAULT VALUES;
+REVOKE ALL ON community.scout_privacy_ack_policy FROM PUBLIC;
+-- The owner-controlled cutover bit is readiness metadata, never a bypass of
+-- the mandatory marker/receipt guard. A false or missing policy cannot authorize
+-- deletion without an authenticated receipt; old binaries fail closed.

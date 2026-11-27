@@ -298,7 +298,6 @@ pub async fn original_decisions(
     }
     Ok(decisions)
 }
-
 /// The exact stored export snapshot, not the mutable current project, is
 /// authoritative for ZIP rights. Unknown/missing snapshot facts never delete.
 pub async fn export_decision(
@@ -308,8 +307,8 @@ pub async fn export_decision(
     now: DateTime<Utc>,
 ) -> Result<Decision, Error> {
     let policy = ready_policy(tx).await?;
-    let row: Option<(i64, DateTime<Utc>, bool, bool)> = sqlx::query_as(
-        "SELECT e.revision,e.created_at,e.blocked,
+    let row: Option<(i64, Option<DateTime<Utc>>, bool, bool)> = sqlx::query_as(
+        "SELECT e.revision,e.retention_created_at,e.blocked,
          CASE WHEN jsonb_typeof(e.manifest->'items')='array' THEN
            jsonb_array_length(e.manifest->'items')>0 AND NOT EXISTS(
              SELECT 1 FROM jsonb_array_elements(e.manifest->'items') item
@@ -338,7 +337,7 @@ pub async fn export_decision(
             kind: DataKind::Zip,
             subject_revision: revision,
             rights,
-            anchor: Some(anchor),
+            anchor,
             publication_still_public: false,
             active_need: None,
             hold,
@@ -436,6 +435,102 @@ async fn hold_for(
 async fn pending_for_guild(tx: &mut Transaction<'_, Postgres>, guild: &str) -> Result<bool, Error> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL)")
       .bind(guild).fetch_one(&mut **tx).await.map_err(db)
+}
+
+/// Evaluate a persisted object, not caller-supplied rights or timestamps.
+/// Callers hold the existing privacy/guild fence throughout evaluation.
+/// A decision is not physical deletion authorization: MEDIA rechecks all
+/// references and leases; evidence/backup disposition uses its own executor.
+pub async fn object_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    kind: DataKind,
+    object: uuid::Uuid,
+    now: DateTime<Utc>,
+) -> Result<Decision, Error> {
+    if !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?
+    {
+        return Err(Error::Forbidden);
+    }
+    let policy = Policy::load(tx).await?;
+    let (name, revision, anchor, rights, pending, still_public) = match kind {
+        DataKind::Zip => return export_decision(tx, guild, object, now).await,
+        DataKind::FinalVideo => {
+            let asset:String=sqlx::query_scalar("SELECT asset_ref FROM community_clips.verified_uploads WHERE guild_id=$1 AND upload_id=$2").bind(guild).bind(object).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+            let all = final_decisions(tx, guild, &asset, now).await?;
+            // A single reference cannot authorize shared asset retirement.
+            return all
+                .iter()
+                .find(|d| d.disposition != Disposition::Due)
+                .cloned()
+                .or_else(|| all.into_iter().max_by_key(|d| d.deadline))
+                .ok_or(Error::Rights);
+        }
+        DataKind::Project => {
+            let (r,state,a): (i64,String,Option<DateTime<Utc>>)=sqlx::query_as("SELECT p.revision,p.state,(SELECT max(o.observed_at) FROM community_clips.retention_observations o WHERE o.guild_id=p.guild_id AND o.object_kind='project_completed' AND o.object_ref=p.project_id::text AND o.revision=p.revision) FROM community_clips.projects p WHERE p.guild_id=$1 AND p.project_id=$2")
+                .bind(guild).bind(object).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+            (
+                "project",
+                r,
+                a,
+                if state == "published" || state == "blocked" {
+                    RightsState::Valid
+                } else {
+                    RightsState::Unknown
+                },
+                false,
+                false,
+            )
+        }
+        DataKind::Backup | DataKind::DeletionReceipt => {
+            let observation = if kind == DataKind::Backup {
+                "backup_created"
+            } else {
+                "deletion_complete"
+            };
+            let (r,a): (i64,DateTime<Utc>)=sqlx::query_as("SELECT revision,observed_at FROM community_clips.retention_observations WHERE guild_id=$1 AND object_kind=$2 AND object_ref=$3 ORDER BY revision DESC LIMIT 1")
+                .bind(guild).bind(observation).bind(object.to_string()).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+            // Receipt completion must additionally have no pending delivery.
+            let pending=kind==DataKind::DeletionReceipt && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL)")
+                .bind(guild).fetch_one(&mut **tx).await.map_err(db)?;
+            (
+                if kind == DataKind::Backup {
+                    "backup"
+                } else {
+                    "deletion_receipt"
+                },
+                r,
+                Some(a),
+                RightsState::Valid,
+                pending,
+                false,
+            )
+        }
+        _ => return Err(Error::Invalid),
+    };
+    let hold:Option<(DateTime<Utc>,DateTime<Utc>,DateTime<Utc>)>=sqlx::query_as("SELECT approved_at,review_at,expires_at FROM community_clips.retention_holds WHERE guild_id=$1 AND object_kind=$2 AND object_ref=$3")
+        .bind(guild).bind(name).bind(object.to_string()).fetch_optional(&mut **tx).await.map_err(db)?;
+    Ok(policy.decide(
+        &Facts {
+            kind,
+            subject_revision: revision,
+            rights,
+            anchor,
+            publication_still_public: still_public,
+            active_need: None,
+            hold: hold.map(|(approved_at, review_at, expires_at)| Hold {
+                approved_at,
+                review_at,
+                expires_at,
+            }),
+            pending_ack: pending,
+            explicit_purpose_consent: false,
+        },
+        now,
+    ))
 }
 
 #[cfg(test)]

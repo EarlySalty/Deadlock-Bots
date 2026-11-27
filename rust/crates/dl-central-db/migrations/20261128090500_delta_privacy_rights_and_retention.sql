@@ -98,7 +98,7 @@ CREATE TABLE community_clips.retention_policies (
  active boolean NOT NULL DEFAULT false,
  unpublished_from_submission boolean NOT NULL DEFAULT false,
  export_from_creation boolean NOT NULL DEFAULT false,
- final_from_public boolean NOT NULL DEFAULT false,
+final_from_public boolean NOT NULL DEFAULT false,
  project_from_completion boolean NOT NULL DEFAULT false,
  backup_from_creation boolean NOT NULL DEFAULT false,
  receipt_from_full_ack boolean NOT NULL DEFAULT false,
@@ -178,6 +178,7 @@ BEGIN
      SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a2 USING(guild_id,grant_id)
      WHERE c.guild_id=g AND a2.creator_id=subject AND r.result::text LIKE '%'||c.clip_id::text||'%'));
    DELETE FROM community_clips.command_receipts WHERE guild_id=g AND actor_id=subject;
+   UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp() WHERE guild_id=g AND (actor_id=subject OR creator_id=subject) AND consumed_at IS NULL AND cancelled_at IS NULL;
    DELETE FROM community_clips.creator_eligibility WHERE guild_id=g AND creator_id=subject;
    UPDATE community_clips.effective_grants SET creator_id='erased:'||encode(digest,'hex') WHERE guild_id=g AND creator_id=subject AND status='revoked';
    UPDATE community_clips.guild_settings SET enabled=false,owner_id='0',revision=revision+1 WHERE guild_id=g AND 'discord:'||owner_id=subject;
@@ -197,7 +198,7 @@ BEGIN
     INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,subject_id)
       VALUES(g,'twitch',digest,subject) ON CONFLICT DO NOTHING;
    END IF;
-   INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,publication_id,fence_generation)
+INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,publication_id,fence_generation)
     SELECT DISTINCT g,'publisher',digest,p.publication_id,p.lease_generation FROM community_clips.publications p
       JOIN community_clips.publication_items i USING(guild_id,publication_id)
       JOIN community_clips.effective_grants a USING(guild_id,grant_id)
@@ -308,7 +309,7 @@ DECLARE changed boolean;
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
  PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
- IF NOT FOUND OR observed>clock_timestamp() OR c !~ '^twitch:[1-9][0-9]{0,19}$'
+ IF NOT FOUND OR e IS NULL OR observed IS NULL OR c IS NULL OR observed>clock_timestamp() OR c !~ '^twitch:[1-9][0-9]{0,19}$'
  OR EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(c))
  THEN RETURN false; END IF;
  INSERT INTO community_clips.creator_eligibility(guild_id,creator_id,eligible,observed_at)
@@ -322,6 +323,8 @@ BEGIN
  IF changed AND NOT e THEN
    UPDATE community_clips.effective_grants SET ingest_current=false
    WHERE guild_id=g AND creator_id=c AND status='active' AND scope_source_id IS NULL AND ingest_current;
+   UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
+    WHERE guild_id=g AND creator_id=c AND consumed_at IS NULL AND cancelled_at IS NULL;
  END IF;
  RETURN changed;
 END $$;
@@ -384,7 +387,7 @@ CREATE TABLE community_clips.submission_intent_policies (
  active boolean NOT NULL DEFAULT false,
  max_upload_bytes bigint NOT NULL CHECK(max_upload_bytes>0),
  intent_ttl_seconds integer NOT NULL CHECK(intent_ttl_seconds BETWEEN 60 AND 604800),
- allow_upload boolean NOT NULL DEFAULT false,
+allow_upload boolean NOT NULL DEFAULT false,
  allow_twitch boolean NOT NULL DEFAULT false,
  PRIMARY KEY(guild_id,revision),
  CHECK(NOT active OR approved_at IS NOT NULL)
@@ -405,7 +408,7 @@ CREATE TABLE community_clips.submission_intents (
  -- They are removed in the grant/receipt commit or on erasure.
  actor_id text, creator_id text, input jsonb,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid, cancelled_at timestamptz,
+ consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid, cancelled_at timestamptz, upload_id uuid,
  PRIMARY KEY(guild_id,operation_id),
  FOREIGN KEY(guild_id,policy_revision) REFERENCES community_clips.submission_intent_policies(guild_id,revision),
  CHECK((cancelled_at IS NULL AND consumed_at IS NULL AND consumed_grant IS NULL AND consumed_clip IS NULL
@@ -428,6 +431,8 @@ BEGIN
   (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.expires_epoch,
    OLD.actor_key_version,OLD.actor_binding,OLD.creator_key_version,OLD.creator_binding,OLD.rights_binding,OLD.created_at)
   OR OLD.consumed_at IS NOT NULL OR OLD.cancelled_at IS NOT NULL
+  OR (OLD.upload_id IS NOT NULL AND NEW.upload_id IS DISTINCT FROM OLD.upload_id)
+  OR (NEW.upload_id IS NOT NULL AND NEW.upload_id='00000000-0000-0000-0000-000000000000')
   OR (NEW.consumed_at IS NULL AND NEW.cancelled_at IS NULL AND (NEW.actor_id,NEW.creator_id,NEW.input) IS DISTINCT FROM (OLD.actor_id,OLD.creator_id,OLD.input)))
  THEN RAISE EXCEPTION 'immutable submission intent' USING ERRCODE='23514'; END IF;
  IF NEW.consumed_at IS NULL AND EXISTS(SELECT 1 FROM community_clips.erased_subjects e
@@ -452,7 +457,7 @@ DO $intent$
 BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
   GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
-  GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at) ON community_clips.submission_intents TO deadlock;
+  GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at,upload_id) ON community_clips.submission_intents TO deadlock;
  END IF;
 END
 $intent$;
@@ -484,7 +489,7 @@ CREATE TABLE community_clips.privacy_replay_receipts (
  sequence bigint NOT NULL CHECK(sequence>0),
  event_id uuid NOT NULL,
  digest bytea NOT NULL CHECK(octet_length(digest)=32),
- kind text NOT NULL CHECK(kind IN ('erase','ack','suppress','consent','revoke','grant')),
+kind text NOT NULL CHECK(kind IN ('erase','ack','suppress','consent','revoke','grant')),
  tenant text NOT NULL CHECK(length(tenant) BETWEEN 1 AND 128),
  applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(restore_id,stream,sequence),
@@ -526,3 +531,33 @@ INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_
 VALUES ('community_clips','privacy_replay_receipts','digest','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated sealed original event replay proof, no raw replay payload'),
  ('community_clips','privacy_replay_batches','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated archive checkpoint'),
  ('community_clips','privacy_replay_batches','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated independent terminal checkpoint');
+
+-- Never infer historical ZIP age from migration time.
+ALTER TABLE community_clips.exports ADD COLUMN retention_created_at timestamptz;
+ALTER TABLE community_clips.exports ALTER COLUMN retention_created_at SET DEFAULT clock_timestamp();
+
+-- The readiness evidence is supplied only after full integrated website
+-- acceptance. No row means native intake remains available with all existing
+-- consent/scan/review gates. No ordinary runtime can create a cutover.
+CREATE TABLE community_clips.submission_cutovers(
+ guild_id text PRIMARY KEY REFERENCES community_clips.guild_settings,
+ website_ready_at timestamptz NOT NULL,
+ verified_release text NOT NULL CHECK(verified_release~'^[0-9a-f]{40}$'),
+ evidence_sha256 text NOT NULL CHECK(evidence_sha256~'^[0-9a-f]{64}$')
+);
+CREATE FUNCTION community_clips.native_intake_available(g text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $native$
+ SELECT community_clips.privacy_restore_ready()
+ AND EXISTS(SELECT 1 FROM community_clips.guild_settings WHERE guild_id=g AND enabled)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.submission_cutovers WHERE guild_id=g)
+$native$;
+REVOKE ALL ON community_clips.submission_cutovers FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.native_intake_available(text) FROM PUBLIC;
+DO $native_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.native_intake_available(text) TO deadlock;
+ REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.submission_cutovers FROM deadlock;
+ END IF;
+END
+$native_acl$;

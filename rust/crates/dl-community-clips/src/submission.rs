@@ -4,15 +4,18 @@ use crate::rights::attestation::RightsAttestation;
 use crate::{
     contract::*,
     rights::{Actor, DEADLOCK_GAME_ID},
-    store::{db, valid_key, Store},
+    store::{Store, db, valid_key},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 #[path = "delta_privacy_intent.rs"]
 pub mod intent;
+#[path = "delta_privacy_native.rs"]
+mod native;
+pub use native::{finish as submit_from_discord_attested, stage as stage_from_discord_attested};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceInput {
@@ -156,11 +159,10 @@ pub async fn submit_attested(
         }
         "twitch" if input.source.upload_id.is_none() && input.source.url.is_some() => {
             let owner = resolved.broadcaster_id.as_ref().ok_or(Error::Rights)?;
-            let expected = format!("twitch:{}", owner.as_str());
-            if actor.creator_id.as_ref().map(|v| v.as_str()) != Some(expected.as_str()) {
-                return Err(Error::Rights);
-            }
-            expected
+            // The durable intent revalidates the verified account link in
+            // the transaction below. The Discord session alone is not a
+            // Twitch creator credential.
+            format!("twitch:{}", owner.as_str())
         }
         _ => return Err(Error::Forbidden),
     };
@@ -243,10 +245,8 @@ pub async fn submit_attested(
     match &snapshot.input.source {
         intent::Source::Upload { .. }
             if resolved.provider == "upload"
-                && input
-                    .source
-                    .upload_id
-                    .is_some_and(|id| id.to_string() == resolved.source_id) =>
+                && input.source.upload_id == snapshot.upload_id
+                && input.source.upload_id.is_some_and(|id| !id.is_nil()) =>
         {
             ()
         }
@@ -301,6 +301,7 @@ pub async fn submit_attested(
         if i64::try_from(media.bytes).ok() != Some(*bytes)
             || &media.digest != sha256
             || resolved.source_id != media.asset.to_string()
+            || snapshot.upload_id != input.source.upload_id
         {
             return Err(Error::Media);
         }
