@@ -220,6 +220,13 @@ pub async fn open_from_confirmation(
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    // The management API cannot manufacture a second voting mode for a
+    // previously native announcement or bypass evidence-bound cutover.
+    let pinned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_vote_dispatch_modes WHERE guild_id=$1 AND publication_id=$2 AND mode='web' AND confirmation_event=$3 AND policy_version=$4)")
+        .bind(g).bind(publication).bind(event).bind(policy).fetch_one(&mut *tx).await.map_err(db)?;
+    if !pinned {
+        return Err(Error::Rights);
+    }
     let id = open_locked(
         &mut tx,
         g,
@@ -314,7 +321,7 @@ pub async fn announcement_mode(
         }
         (mode, policy, confirmation)
     } else {
-        let approved:Option<i64>=sqlx::query_scalar("SELECT policy_version FROM community_clips.web_vote_cutovers WHERE guild_id=$1 AND approved_at<=clock_timestamp() FOR SHARE")
+        let approved:Option<i64>=sqlx::query_scalar("SELECT policy_version FROM community_clips.web_vote_cutovers WHERE guild_id=$1 AND approved_at<=clock_timestamp()")
             .bind(g).fetch_optional(&mut *tx).await.map_err(db)?;
         // A legacy native effect must drain under its original body. No
         // second announcement or replacement poll is created at cutover.
