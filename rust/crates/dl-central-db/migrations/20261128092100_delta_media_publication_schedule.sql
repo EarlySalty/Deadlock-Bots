@@ -8,7 +8,8 @@ CREATE TABLE community_clips.publication_schedules (
  settings_revision bigint NOT NULL CHECK(settings_revision>=0),
  permission_revision bigint NOT NULL CHECK(permission_revision>=0),
  binding bytea NOT NULL CHECK(octet_length(binding)=32),
- due_at timestamptz NOT NULL, timezone text NOT NULL CHECK(length(timezone) BETWEEN 1 AND 128),
+ due_at timestamptz, timezone text CHECK(length(timezone) BETWEEN 1 AND 128),
+ CHECK((due_at IS NULL)=(timezone IS NULL)),
  approved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  cancelled_at timestamptz,
  PRIMARY KEY(guild_id,publication_id),
@@ -19,9 +20,11 @@ CREATE TABLE community_clips.publication_schedules (
 CREATE TABLE community_clips.publication_schedule_events (
  guild_id text NOT NULL, publication_id uuid NOT NULL, revision bigint NOT NULL CHECK(revision>0),
  generation bigint NOT NULL CHECK(generation>=0),
- action text NOT NULL CHECK(action IN ('approve','reschedule','cancel')),
+ action text NOT NULL CHECK(action IN ('approve','schedule','reschedule','cancel')),
  binding bytea NOT NULL CHECK(octet_length(binding)=32),
- due_at timestamptz NOT NULL, timezone text NOT NULL,
+ due_at timestamptz, timezone text,
+ operation_id uuid NOT NULL, command_hash bytea NOT NULL CHECK(octet_length(command_hash)=32), result jsonb NOT NULL,
+ UNIQUE(guild_id,operation_id), CHECK((due_at IS NULL)=(timezone IS NULL)),
  occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(guild_id,publication_id,revision),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publication_intents
