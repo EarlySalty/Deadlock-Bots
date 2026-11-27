@@ -134,7 +134,10 @@ fn request(project: Uuid, bytes: &[u8], kind: Kind) -> CreateUpload {
 fn store(dir: &tempfile::TempDir) -> Store {
     Store::new(dir.path(), 10_000_000, 50_000_000)
         .unwrap()
-        .with_scanner(std::sync::Arc::new(FixtureScanner))
+        .with_scanner(std::sync::Arc::new(e::scan::HashCheckedScanner::new(
+            std::sync::Arc::new(FixtureScanner),
+            std::sync::Arc::new(FixtureHash),
+        )))
 }
 fn upload(
     s: &Store,
@@ -534,6 +537,59 @@ impl Central for Ledger {
         }
     }
 }
+#[test]
+fn native_original_requires_reputation_before_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = fs::read(&fixtures().landscape).unwrap();
+    let p = principal("100");
+    let g = Authority::new();
+    let key = "discord:submission:113";
+    let url = "https://cdn.discordapp.com/attachments/11/22/a.mp4?ex=ffffffff";
+    let w = MediaWorker {
+        store: Store::new(dir.path(), 10_000_000, 50_000_000)
+            .unwrap()
+            .with_scanner(Arc::new(FixtureScanner)),
+        probe: sandbox(),
+    };
+    // A positive local AV alone must never authorize a manual original.
+    assert!(w
+        .import_discord(
+            &p,
+            key,
+            "22",
+            url,
+            bytes.len() as u64,
+            &FakeFetch(bytes.clone()),
+            g.as_ref()
+        )
+        .is_err());
+    drop(w);
+    let w = MediaWorker {
+        store: store(&dir),
+        probe: sandbox(),
+    };
+    let a = w
+        .import_discord(
+            &p,
+            key,
+            "22",
+            url,
+            bytes.len() as u64,
+            &FakeFetch(bytes),
+            g.as_ref(),
+        )
+        .unwrap();
+    let operation = MediaWorker::discord_operation(key).unwrap();
+    assert_eq!(
+        w.store.web_scan_proof(&p, operation, a.asset_ref).unwrap(),
+        e::scan::ScanPolicy::ReputationRequired
+    );
+    assert!(w
+        .store
+        .web_scan_proof(&principal("999"), operation, a.asset_ref)
+        .is_err());
+}
+
 #[test]
 fn c_receipt_and_a_attestation_retry() {
     let dir = tempfile::tempdir().unwrap();
@@ -1203,4 +1259,11 @@ async fn export_slot_contention_http_busy_and_size_limit() {
     println!(
         "temporary contention recovered: 200 exact media hash; true ZIP cap=1: 413; revoke: 403"
     );
+}
+// Synthetic fixture only: never queries an external reputation service.
+struct FixtureHash;
+impl e::scan::HashReputation for FixtureHash {
+    fn lookup(&self, _: &str) -> e::scan::Reputation {
+        e::scan::Reputation::Harmless
+    }
 }
