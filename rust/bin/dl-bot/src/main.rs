@@ -1505,7 +1505,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                             Some(runtime)
                                 if runtime.active() && runtime.guild == guild.as_str() =>
                             {
-                                service.publisher_router_with_assets(runtime.publisher_assets())
+                                service
+                                    .with_visibility_members(runtime.publisher_members())
+                                    .publisher_router_with_assets(runtime.publisher_assets())
                             }
                             _ => service.publisher_privacy_router(),
                         },

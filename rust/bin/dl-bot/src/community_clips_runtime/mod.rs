@@ -4,6 +4,7 @@ mod admin;
 mod c;
 mod c_media_wiring;
 mod d_media_wiring;
+mod delta_media_retention_port;
 mod fanout;
 mod owner;
 mod review;
@@ -74,6 +75,7 @@ pub struct Runtime {
     members: Arc<Members>,
     authority: Arc<e::pg::PgAuthority>,
     worker: Arc<e::worker::MediaWorker>,
+    providers: Arc<e::worker::AuthorizedOriginals>,
     resolver: Arc<dyn a::submission::Resolver>,
     central: Arc<LocalCentral>,
     lifecycle: a_media_consumer::Lifecycle,
@@ -124,10 +126,45 @@ impl Runtime {
                 members.clone(),
                 guild.clone(),
             )
-            .ok()?,
+            .ok()?
+            .with_retention_policy(Arc::new(delta_media_retention_port::RetentionPort)),
         );
-        let store = tokio::task::spawn_blocking(move || {
-            e::store::Store::new(root, max, quota)?.with_limits(global, slots)
+        let reserve = number::<u64>("COMMUNITY_CLIPS_DISK_RESERVE_BYTES");
+        let twitch = if super::env_bool_default("COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED", false) {
+            super::operating_value("CCS_TWITCH_APPROVED_IMPORT_ACCOUNTS")
+        } else {
+            None
+        };
+        let vt = if super::env_bool_default("COMMUNITY_CLIPS_HASH_LOOKUP_APPROVED", false) {
+            super::operating_value("CCS_VIRUSTOTAL_HASH_KEY")
+                .zip(number::<u64>("COMMUNITY_CLIPS_HASH_REPORT_MAX_AGE_SECONDS"))
+        } else {
+            None
+        };
+        let (store, providers) = tokio::task::spawn_blocking(move || -> e::Result<_> {
+            let base = e::store::Store::new(root, max, quota)?.with_limits(global, slots)?;
+            let store = match reserve.and_then(|n| base.clone().with_disk_reserve(n).ok()) {
+                Some(s) => s,
+                None => {
+                    tracing::warn!("CCS storage reserve unavailable; new admission blocked");
+                    base.without_new_admission()
+                }
+            };
+            let reputation: Arc<dyn e::scan::HashReputation> =
+                match vt.and_then(|(key, age)| e::scan::VirusTotalHash::new(key, age).ok()) {
+                    Some(v) => Arc::new(v),
+                    None => Arc::new(e::scan::UnavailableHash),
+                };
+            let scanner = Arc::new(e::scan::HashCheckedScanner::new(
+                Arc::new(e::scan::ClamScan),
+                reputation,
+            ));
+            let providers = e::delta_media_provider::twitch_registry(twitch.as_deref(), max)
+                .unwrap_or_else(|_| {
+                    tracing::warn!("CCS Twitch original adapter unavailable");
+                    e::worker::AuthorizedOriginals::default()
+                });
+            Ok((store.with_scanner(scanner), Arc::new(providers)))
         })
         .await
         .ok()?
@@ -162,6 +199,7 @@ impl Runtime {
             members,
             authority,
             worker,
+            providers,
             resolver,
             central,
             lifecycle,
@@ -170,6 +208,9 @@ impl Runtime {
     }
     pub fn active(&self) -> bool {
         self.enabled
+    }
+    pub fn publisher_members(&self) -> Arc<dyn a::publication_operator::OperatorMembers> {
+        self.members.clone()
     }
     pub fn publisher_assets(&self) -> axum::Router {
         // One bridge implementation, using F's actual E adapter.
@@ -253,9 +294,11 @@ impl Runtime {
         });
     }
     async fn import_original_once(&self) -> e::Result<()> {
-        // Accepted creator-upload originals only. No provider link download without
-        // explicit authorized metadata/original resolver.
-        let row:Option<(uuid::Uuid,i64)>=sqlx::query_as("SELECT c.clip_id,c.revision FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) WHERE c.guild_id=$1 AND c.provider='upload' AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.enabled AND NOT EXISTS(SELECT 1 FROM community_clips.media_import_leases l WHERE l.guild_id=c.guild_id AND l.clip_id=c.clip_id AND l.expires_at>clock_timestamp()) ORDER BY c.clip_id LIMIT 1").bind(&self.guild).fetch_optional(&self.pool).await.map_err(|_|e::Error::Storage)?;
+        // Only select sources backed by a consumed receipt, creator upload, or an
+        // explicitly configured Twitch broadcaster. Actual rights/lease and adapter
+        // authority are independently checked before fetching.
+        let creators = self.providers.twitch_creators();
+        let row:Option<(uuid::Uuid,i64)>=sqlx::query_as("SELECT c.clip_id,c.revision FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) JOIN community_clips.sources src USING(guild_id,provider,source_id) WHERE c.guild_id=$1 AND (c.provider='upload' OR (c.provider='twitch' AND src.broadcaster_id=ANY($2::text[])) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_at IS NOT NULL)) AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.enabled AND NOT EXISTS(SELECT 1 FROM community_clips.media_import_leases l WHERE l.guild_id=c.guild_id AND l.clip_id=c.clip_id AND l.expires_at>clock_timestamp()) ORDER BY c.clip_id LIMIT 1").bind(&self.guild).bind(creators).fetch_optional(&self.pool).await.map_err(|_|e::Error::Storage)?;
         let Some((clip, rev)) = row else {
             return Ok(());
         };
@@ -268,8 +311,8 @@ impl Runtime {
                 clip,
                 revision,
                 &token.to_string(),
-                &NoProvider,
-                &[],
+                me.providers.as_ref(),
+                &me.providers.allowed_hosts(),
                 &e::ingress::PinnedHttps,
                 me.central.as_ref(),
             )?;
@@ -282,12 +325,6 @@ impl Runtime {
         if let Err(()) = admin::start(self.clone()).await {
             tracing::warn!("CCS dedicated admin host unavailable; no operator fallback");
         }
-    }
-}
-struct NoProvider;
-impl e::worker::OriginalResolver for NoProvider {
-    fn resolve(&self, _: &e::worker::Source) -> e::Result<e::worker::Original> {
-        Err(e::Error::Provider)
     }
 }
 /// Same-host E -> A, not a second service credential or fake HTTP success.

@@ -536,7 +536,21 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         return Err(());
     }
     let relay = dl_webcore::dashboard::DashboardClient::new(relay_base, Some(relay_token), None);
-    let app = build(
+    let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
+        match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
+            Ok(b) => b.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>),
+            Err(_) => {
+                tracing::warn!("CCS web submission unavailable; safety retained");
+                None
+            }
+        };
+    let publication: Option<Arc<dyn delta_web_control::PublicationControl>> = Some(Arc::new(
+        delta_web_publication_binding::PublicationBinding(runtime.clone()),
+    ));
+    let privacy: Option<Arc<dyn delta_web_control::PrivacyControl>> = Some(Arc::new(
+        delta_web_privacy_binding::PrivacyBinding(runtime.clone()),
+    ));
+    let app = build_with_web(
         Host {
             runtime: runtime.clone(),
             relay: relay.clone(),
@@ -544,6 +558,10 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             editorial: false,
         },
         None,
+        submit.clone(),
+        None,
+        None,
+        privacy,
     )?;
     let user_listener = tokio::net::TcpListener::bind(user_addr)
         .await
@@ -560,7 +578,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         } else {
             None
         };
-        let app = build(
+        let app = build_with_web(
             Host {
                 runtime,
                 relay,
@@ -568,6 +586,10 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
                 editorial: true,
             },
             media,
+            submit,
+            None,
+            publication,
+            None,
         )?;
         Some((
             tokio::net::TcpListener::bind(addr).await.map_err(|_| ())?,
@@ -601,6 +623,12 @@ mod review017;
 
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
+#[path = "delta_web_privacy_binding.rs"]
+mod delta_web_privacy_binding;
+#[path = "delta_web_publication_binding.rs"]
+mod delta_web_publication_binding;
+#[path = "delta_web_submission_binding.rs"]
+mod delta_web_submission_binding;
 #[path = "delta_web_submit.rs"]
 mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
