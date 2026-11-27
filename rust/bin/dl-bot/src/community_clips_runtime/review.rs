@@ -154,7 +154,7 @@ impl e::Gate for ReviewGate {
             check_subject(&mut tx,&self.r.guild,id,&m.roles,Action::Review).await.map_err(|err|match err{
                 a::contract::Error::Storage=>e::Error::Storage,_=>e::Error::Forbidden,
             })?;
-            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.discord_config d USING(guild_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND r.asset_ref=$3 AND p.clip_id IS NULL AND NOT r.consumed AND r.checksum IS NOT NULL AND d.submit_channel_id=p.channel_id AND d.readonly_verified AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash OR subject_hash=community_clips.subject_hash($4)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text))").bind(&self.r.guild).bind(c.resource).bind(c.asset).bind(&c.principal.actor_id).fetch_one(&mut *tx).await.map_err(|_|e::Error::Storage)?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.discord_config d USING(guild_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND r.asset_ref=$3 AND p.clip_id IS NULL AND NOT r.consumed AND r.expires_at>clock_timestamp() AND r.checksum IS NOT NULL AND d.submit_channel_id=p.channel_id AND d.readonly_verified AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash OR subject_hash=community_clips.subject_hash($4)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text))").bind(&self.r.guild).bind(c.resource).bind(c.asset).bind(&c.principal.actor_id).fetch_one(&mut *tx).await.map_err(|_|e::Error::Storage)?;
             if !ok{return Err(e::Error::Forbidden)} tx.commit().await.map_err(|_|e::Error::Storage)
         })
     }
@@ -222,8 +222,19 @@ async fn approve(
     };
     // Only the atomic native finalizer may persist a clip binding. A legacy
     // orphan receipt cannot be promoted by a reviewer GET/retry.
-    if existing.is_some() {
-        return StatusCode::CONFLICT.into_response();
+    if let Some(clip) = existing {
+        let current = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON c.guild_id=p.guild_id AND c.clip_id=p.clip_id JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=m.operation_key WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND m.consumed AND e.result->>'clip_id'=$3::text AND c.rights='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id))")
+            .bind(&r.guild).bind(op).bind(clip).fetch_one(&mut *tx).await;
+        match current {
+            Ok(true) => {
+                if tx.commit().await.is_err() {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                return Json(json!({"data":{"clip_id":clip}})).into_response();
+            }
+            Ok(false) => return StatusCode::CONFLICT.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
     }
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
