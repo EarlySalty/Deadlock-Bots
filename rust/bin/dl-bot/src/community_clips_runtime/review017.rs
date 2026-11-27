@@ -311,6 +311,11 @@ struct Effects {
     bytes: Vec<u8>,
     team_fail: bool,
     team_sent: usize,
+    soak_member_mode: usize,
+    soak_503: usize,
+    soak_429: usize,
+    soak_team_nonces: std::collections::HashSet<String>,
+    soak_oauth_actor: Option<String>,
     unexpected: Vec<String>,
 }
 fn message(id: u64, channel: &str, body: &Value) -> Value {
@@ -481,8 +486,10 @@ async fn review017_connected_workflow() {
                     Json(json!({"data":[{"id":"review017helix","url":"https://clips.twitch.tv/review017helix","broadcaster_id":"321","broadcaster_name":"ccsfixture","game_id":"2132205352","created_at":(chrono::Utc::now()-chrono::Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"title":"Review017 captured metadata","duration":30.0,"view_count":1}],"pagination":{}})).into_response()
                 }
                 ("POST","/internal/v1/discord/initiate")=>Json(json!({"authorize_url":"https://discord.com/oauth2/authorize?state=fixture","state_id":"fixture"})).into_response(),
-                ("POST","/internal/v1/discord/consume-result")=>Json(json!({"discord_id":"42","discord_name":"FixtureOwner"})).into_response(),
+                ("POST","/internal/v1/discord/consume-result")=>Json(json!({"discord_id":e.soak_oauth_actor.as_deref().unwrap_or("42"),"discord_name":"FixtureMember"})).into_response(),
                 ("GET",p) if p.ends_with("/guilds/123/members/42")||p.ends_with("/guilds/123/members/321")=>{
+                    if e.soak_member_mode==1 {e.soak_503+=1;return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture outage"}))).into_response();}
+                    if e.soak_member_mode==2 {e.soak_429+=1;return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"message":"rate limited","retry_after":0.1,"global":false}))).into_response();}
                     let mut m=submission_tests::member(p.rsplit('/').next().unwrap());m["guild_id"]=json!("123");Json(m).into_response()
                 }
                 ("GET",p) if p.starts_with("/attachments/")||p.starts_with("/ephemeral-attachments/")=>{
@@ -500,7 +507,7 @@ async fn review017_connected_workflow() {
                 ("POST",p) if p.ends_with("/channels/790/messages")=>{
                     assert!(!e.team_fail);assert_eq!(value["allowed_mentions"]["parse"],json!([]));
                     assert!(value["content"].as_str().unwrap().contains("Team-Inbox"));
-                    e.team_sent+=1;Json(message(910+e.team_sent as u64,"790",&value)).into_response()
+                    assert!(e.soak_team_nonces.insert(value["nonce"].as_str().unwrap().to_owned()),"duplicate team nonce");e.team_sent+=1;Json(message(910+e.team_sent as u64,"790",&value)).into_response()
                 },
                 ("GET",p) if p.ends_with("/channels/789")=>Json(json!({"id":"789","guild_id":"123","type":0,"name":"fixture-announcements","position":0,"permission_overwrites":[],"nsfw":false})).into_response(),
                 ("POST",p) if p.ends_with("/users/@me/channels")=>{
@@ -1265,7 +1272,9 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1 AND delivered_at IS NOT NULL").bind(&publication).fetch_one(&pool).await.unwrap(),2);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
     println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
-    if std::env::var("CCS17_MONITOR").as_deref() == Ok("1") {
+    if std::env::var("CCS17_MONITOR").as_deref() == Ok("1")
+        || std::env::var("CCS18_SOAK").as_deref() == Ok("1")
+    {
         // A second real project and attested final upload provide a queued intent
         // for a rights-gate failure without touching the first public object.
         sqlx::query(
@@ -1348,6 +1357,36 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
         );
         let pub2=c.data("POST",&format!("{PREFIX}/projects/{p2}/publish"),json!({"revision":r2,"upload_id":up,"thumbnail_upload_id":null,"title":"monitor queued","intro":"fixture","confirmed_item_ids":items2,"target_channel_ref":"fixture2","visibility":"public","scheduled_at":null,"checklist":{"credits":true,"pitch":true,"content_review":true}})).await;
         let pub2 = Uuid::parse_str(pub2["publication_id"].as_str().unwrap()).unwrap();
+        if std::env::var("CCS18_SOAK").as_deref() == Ok("1") {
+            soak18(
+                &c,
+                &runtime,
+                &pool,
+                &dir,
+                &guild,
+                &effects,
+                &a_source,
+                &a_publish,
+                &sim_base,
+                &publication,
+                pid,
+                pub2,
+                &clips,
+                &bytes,
+                &sha,
+                exid,
+            )
+            .await;
+            manager.shutdown_all().await;
+            gateway_task.abort();
+            sim_task.abort();
+            source_task.abort();
+            publish_task.abort();
+            admin_task.abort();
+            pool.close().await;
+            return;
+        }
+
         // Drain only the normal ledger events before inducing three coupled faults.
         for _ in 0..100 {
             if !fan.run_once(&guild, &mux).await.unwrap() {
@@ -1610,4 +1649,686 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     publish_task.abort();
     admin_task.abort();
     pool.close().await;
+}
+
+// Test-only full-duration scenario. No fixture acceleration of TTL/monitor leases.
+async fn soak18(
+    c: &Client,
+    runtime: &Runtime,
+    pool: &sqlx::PgPool,
+    dir: &FsPath,
+    guild: &Snowflake,
+    effects: &Arc<Mutex<Effects>>,
+    a_source: &str,
+    a_publish: &str,
+    sim_base: &str,
+    publication: &str,
+    pid: Uuid,
+    pub2: Uuid,
+    clips: &[String],
+    bytes: &[u8],
+    sha: &str,
+    initial_export: &str,
+) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let evidence = PathBuf::from(std::env::var("CCS017_LOG").unwrap());
+    assert!(evidence.ends_with(std::env::var("CCS18_RUN_NAME").unwrap()));
+    let mut journal = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(evidence.join("soak-samples.jsonl"))
+        .unwrap();
+    let log = |file: &mut std::fs::File, value: Value| {
+        writeln!(file, "{}", value).unwrap();
+        file.sync_data().unwrap();
+    };
+
+    effects.lock().unwrap().soak_oauth_actor = Some("321".into());
+    let login = c
+        .http
+        .get(format!("{}/community-clips/login", c.base))
+        .header("Host", HOST)
+        .send()
+        .await
+        .unwrap();
+    assert!(login.status().is_redirection());
+    let nonce = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cb = c
+        .http
+        .get(format!(
+            "{}/community-clips/oauth-complete?state_id=fixture",
+            c.base
+        ))
+        .header("Host", HOST)
+        .header("Cookie", nonce)
+        .send()
+        .await
+        .unwrap();
+    assert!(cb.status().is_redirection());
+    let nonowner_cookie = cb
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|v| v.starts_with("__Host-ccs_session="))
+        })
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    effects.lock().unwrap().soak_oauth_actor = None;
+    let mut nonowner = Client {
+        http: c.http.clone(),
+        base: c.base.clone(),
+        cookie: nonowner_cookie,
+        csrf: String::new(),
+    };
+    let token = nonowner
+        .req("GET", "/community-clips/session")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token.status(), StatusCode::OK);
+    nonowner.csrf = token.json::<Value>().await.unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        nonowner
+            .req("GET", "/community-clips/owner/config")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let addr: SocketAddr = c.base.strip_prefix("http://").unwrap().parse().unwrap();
+    let cfg = dir.join("soak-browser.json");
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&cfg)
+        .unwrap()
+        .write_all(
+            json!({"port":addr.port(),"cookie":c.cookie})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let cert = dir.join("fixture.crt");
+    let key = dir.join("fixture.key");
+    assert!(tokio::process::Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=fixture.invalid",
+            "-addext",
+            "subjectAltName=DNS:admin.deutsche-deadlock-community.de",
+            "-out"
+        ])
+        .arg(&cert)
+        .arg("-keyout")
+        .arg(&key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let mut browser = tokio::process::Command::new("node")
+        .arg(std::env::var("CCS18_BROWSER_SCRIPT").unwrap())
+        .arg(dir)
+        .arg(evidence.join("browser.jsonl"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ready = tokio::time::Instant::now() + Duration::from_secs(120);
+    while !dir.join("soak-browser-ready").is_file() {
+        assert!(
+            browser.try_wait().unwrap().is_none(),
+            "browser failed startup"
+        );
+        assert!(
+            tokio::time::Instant::now() < ready,
+            "browser startup timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    effects.lock().unwrap().remote_public = false;
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture'] WHERE guild_id='123'").execute(pool).await.unwrap();
+    let mut visibility =
+        tokio::process::Command::new(std::env::var("CCS017_B_SOCIAL_BINARY").unwrap())
+            .args([
+                "review017_publisher_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .envs([
+                ("CCS017_A_PUBLISH", a_publish),
+                ("CCS017_SIM", sim_base),
+                ("CCS017_PUBLICATION", publication),
+                ("CCS017_F_PHASE", "visibility-loop"),
+                ("CCS18_SOAK", "1"),
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+    runtime.start_background();
+    let start = tokio::time::Instant::now();
+    let duration = Duration::from_secs(7260);
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut rounds = 0u64;
+    let (mut owner_ok, mut export_ok, mut media_ok, mut erase_ok, mut conflict_count) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let deadlocks: i64 = sqlx::query_scalar(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    log(
+        &mut journal,
+        json!({"event":"SOAK_START","wall":chrono::Utc::now().to_rfc3339(),"minimum_seconds":7200,"target_seconds":7260,"tabs":10}),
+    );
+    // Independent outage schedule, not tied to request completion or artificially advanced time.
+    let ep = effects.clone();
+    let fp = pool.clone();
+    let faults = tokio::spawn(async move {
+        let mut minute = tokio::time::interval(Duration::from_secs(60));
+        minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        for n in 0..120u64 {
+            minute.tick().await;
+            {
+                let mut e = ep.lock().unwrap();
+                e.soak_member_mode = if n % 2 == 0 { 1 } else { 2 };
+                e.team_fail = true;
+            }
+            println!(
+                "CCS18 FAULT minute {n} mode {}",
+                if n % 2 == 0 { "503" } else { "429" }
+            );
+            tokio::time::sleep(Duration::from_secs(18)).await;
+            {
+                let mut e = ep.lock().unwrap();
+                e.soak_member_mode = 0;
+                e.team_fail = false;
+            }
+            // Force SSE invalidation through an ordinary config revision change in fixture.
+            sqlx::query("UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='123'").execute(&fp).await.unwrap();
+        }
+    });
+    let mut phase = usize::MAX;
+    let mut latest_export = initial_export.to_owned();
+    while start.elapsed() < duration {
+        tick.tick().await;
+        if start.elapsed() >= duration {
+            break;
+        }
+        assert!(
+            browser.try_wait().unwrap().is_none(),
+            "browser exited before soak end"
+        );
+        assert!(
+            visibility.try_wait().unwrap().is_none(),
+            "visibility exited before soak end"
+        );
+        let elapsed = start.elapsed().as_secs();
+        let next_phase = if elapsed < 1800 {
+            0
+        } else if elapsed < 3600 {
+            1
+        } else if elapsed < 5400 {
+            2
+        } else {
+            3
+        };
+        if next_phase != phase {
+            phase = next_phase;
+            effects.lock().unwrap().remote_public = phase % 2 == 1;
+            let targets = if phase % 2 == 1 {
+                vec!["fixture", "fixture2"]
+            } else {
+                vec!["fixture"]
+            };
+            sqlx::query(
+                "UPDATE community_clips.guild_settings SET target_channels=$1 WHERE guild_id='123'",
+            )
+            .bind(targets)
+            .execute(pool)
+            .await
+            .unwrap();
+            println!("CCS18 PHASE {phase} at {elapsed}s (natural visibility due times)");
+        }
+        // Execute competing mutations after the recurring 18s outage window.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        // Unchanged rights/owner context; create fresh project using actual protected HTTP API.
+        let p = c
+            .data(
+                "POST",
+                &format!("{PREFIX}/projects"),
+                json!({"title":format!("Soak round {rounds}")}),
+            )
+            .await;
+        let project = p["project_id"].as_str().unwrap();
+        let revision = p["revision"].as_u64().unwrap();
+        c.data(
+            "POST",
+            &format!("{PREFIX}/projects/{project}/items"),
+            json!({"clip_id":clips[0],"revision":revision,"note":"soak"}),
+        )
+        .await;
+        let ready = c
+            .data(
+                "PATCH",
+                &format!("{PREFIX}/projects/{project}"),
+                json!({"revision":revision+1,"state":"ready"}),
+            )
+            .await;
+        let revision = ready["revision"].as_u64().unwrap();
+        let owner_path = format!("{PREFIX}/projects/{project}/responsible");
+        let export_path = format!("{PREFIX}/projects/{project}/exports");
+        let upload_path = format!("{PREFIX}/projects/{project}/uploads");
+        let preview_path = format!("{PREFIX}/clips/{}/preview", clips[0]);
+        let user = 70000000 + rounds as i64;
+        // Test-only identity fixture: real linked synthetic account data, then legacy erasure.
+        sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES($1,'twitch',$2,$3,true)").bind(user).bind(user.to_string()).bind(format!("soak{user}")).execute(pool).await.unwrap();
+        let erase = dl_community::privacy::delete_user_data(
+            pool,
+            user,
+            "soak-fixture".into(),
+            chrono::Utc::now().timestamp(),
+        );
+        let assign = json!({"revision":revision,"responsible_id":"42"});
+        let export = json!({"revision":revision});
+        let upload = json!({"revision":revision,"kind":"final_video","filename":"soak.mp4","size_bytes":bytes.len().to_string(),"sha256":sha});
+        let t = tokio::time::Instant::now();
+        let (o1, o2, ex, up, pr, er) = tokio::join!(
+            c.req("POST", &owner_path).json(&assign).send(),
+            c.req("POST", &owner_path).json(&assign).send(),
+            c.req("POST", &export_path).json(&export).send(),
+            c.req("POST", &upload_path).json(&upload).send(),
+            c.req("GET", &preview_path).send(),
+            erase
+        );
+        er.unwrap();
+        erase_ok += 1;
+        let statuses = [o1.unwrap().status(), o2.unwrap().status()];
+        assert_eq!(
+            statuses.iter().filter(|s| s.is_success()).count(),
+            1,
+            "owner CAS must have one winner: {statuses:?}"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| **s == StatusCode::CONFLICT)
+                .count(),
+            1
+        );
+        owner_ok += 1;
+        conflict_count += 1;
+        assert_eq!(pr.unwrap().status(), StatusCode::OK);
+        let ex = ex.unwrap();
+        let up = up.unwrap();
+        let check = |s: StatusCode| {
+            assert!(
+                s.is_success()
+                    || s == StatusCode::CONFLICT
+                    || s == StatusCode::UNPROCESSABLE_ENTITY
+                    || s == StatusCode::FORBIDDEN,
+                "unexpected concurrent status {s}"
+            )
+        };
+        check(ex.status());
+        check(up.status());
+        let rev = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM community_clips.projects WHERE guild_id='123' AND project_id=$1",
+        )
+        .bind(Uuid::parse_str(project).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap() as u64;
+        let ex = if ex.status().is_success() {
+            ex.json::<Value>().await.unwrap()["data"].clone()
+        } else {
+            conflict_count += 1;
+            c.data("POST", &export_path, json!({"revision":rev})).await
+        };
+        let ex = if ex["revision"].as_u64() != Some(rev) {
+            c.data("POST", &export_path, json!({"revision":rev})).await
+        } else {
+            ex
+        };
+        let exid = ex["export_id"].as_str().unwrap();
+        latest_export = exid.to_owned();
+        let zip = c.bytes(&format!("{PREFIX}/exports/{exid}/download")).await;
+        assert!(zip.starts_with(b"PK"));
+        export_ok += 1;
+        let up = if up.status().is_success() {
+            up.json::<Value>().await.unwrap()["data"].clone()
+        } else {
+            conflict_count += 1;
+            c.data("POST",&upload_path,json!({"revision":rev,"kind":"final_video","filename":"soak.mp4","size_bytes":bytes.len().to_string(),"sha256":sha})).await
+        };
+        let id = up["upload_id"].as_str().unwrap();
+        let path = format!("{upload_path}/{id}");
+        let chunk = c
+            .req("PATCH", &path)
+            .header("Content-Type", "application/offset+octet-stream")
+            .header("Upload-Offset", "0")
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(chunk.status().is_success(), "soak chunk {}", chunk.status());
+        let done = c
+            .data("POST", &format!("{path}/complete"), Value::Null)
+            .await;
+        assert_eq!(done["verified"], true);
+        media_ok += 1;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM core.discord_platform_connections WHERE discord_id=$1"
+            )
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.erased_subjects WHERE subject_hash IN (community_clips.subject_hash('discord:'||$1::bigint::text),community_clips.subject_hash('twitch:'||$1::bigint::text))").bind(user).fetch_one(pool).await.unwrap(),2);
+        assert!(!sqlx::query_scalar::<_,bool>("SELECT community_clips.observe_eligibility('123','twitch:'||$1::bigint::text,true,now())").bind(user).fetch_one(pool).await.unwrap());
+        child(
+            "CCS017_B_DASH_BINARY",
+            "review017_promotion_child",
+            &[
+                ("CCS017_A_SOURCE", a_source),
+                ("CCS017_B_MODE", "soak-privacy-drain"),
+            ],
+        )
+        .await;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.privacy_deliveries WHERE consumer='twitch' AND acked_at IS NULL").fetch_one(pool).await.unwrap(),0);
+        // Negative checks are actual HTTP requests; no data from foreign tenant or missing CSRF.
+        let unauthorized = nonowner
+            .req("POST", &owner_path)
+            .json(&json!({"revision":rev,"responsible_id":"42"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+        let foreign = c
+            .req("GET", "/api/community-clips/v1/guilds/456/dashboard")
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(foreign.status().as_u16(), 403 | 404));
+        let bad = c
+            .http
+            .post(format!("{}{PREFIX}/projects", c.base))
+            .header("Host", HOST)
+            .header("Origin", ORIGIN)
+            .header("Cookie", &c.cookie)
+            .json(&json!({"title":"must not exist"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+        let stats:Value=sqlx::query_scalar("SELECT jsonb_build_object('pending',count(*) FILTER(WHERE delivered_at IS NULL AND NOT dead_letter),'dead_letter',count(*) FILTER(WHERE dead_letter),'oldest_pending_s',coalesce(extract(epoch FROM now()-min(occurred_at) FILTER(WHERE delivered_at IS NULL AND NOT dead_letter)),0),'attempts',coalesce(sum(attempts),0)) FROM community_clips.outbox WHERE guild_id='123'").fetch_one(pool).await.unwrap();
+        let db:Value=sqlx::query_scalar("SELECT jsonb_build_object('deadlocks',d.deadlocks,'connections',d.numbackends,'lock_waiters',(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'),'temp_bytes',d.temp_bytes) FROM pg_stat_database d WHERE datname=current_database()").fetch_one(pool).await.unwrap();
+        assert_eq!(db["deadlocks"].as_i64().unwrap(), deadlocks);
+        let health: Value = sqlx::query_scalar("SELECT community_clips.operational_health('123')")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let store = runtime.worker.store.clone();
+        let storage = tokio::task::spawn_blocking(move || store.storage_health("123").unwrap())
+            .await
+            .unwrap();
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                l.starts_with("VmRSS:") || l.starts_with("Threads:") || l.starts_with("FDSize:")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let external = {
+            let e = effects.lock().unwrap();
+            assert_eq!(
+                (
+                    e.start,
+                    e.chunk,
+                    e.visibility_write,
+                    e.announcement,
+                    e.dm_open,
+                    e.dm,
+                    e.poll
+                ),
+                (1, 1, 1, 1, 1, 1, 1)
+            );
+            assert!(e.unexpected.is_empty(), "{:?}", e.unexpected);
+            json!({"member_503":e.soak_503,"member_429":e.soak_429,"team_sent":e.team_sent,"team_unique":e.soak_team_nonces.len(),"provider_inspect":e.inspect})
+        };
+        rounds += 1;
+        log(
+            &mut journal,
+            json!({"event":"round","elapsed_s":start.elapsed().as_secs(),"wall":chrono::Utc::now().to_rfc3339(),"round":rounds,"phase":phase,"mutation_ms":t.elapsed().as_millis(),"owner_ok":owner_ok,"media_ok":media_ok,"export_ok":export_ok,"erase_ok":erase_ok,"conflicts":conflict_count,"db":db,"outbox":stats,"health":health,"storage":storage,"rss":rss,"external":external}),
+        );
+    }
+    faults.abort();
+    let _ = faults.await;
+    {
+        let mut e = effects.lock().unwrap();
+        e.soak_member_mode = 0;
+        e.team_fail = false;
+        e.remote_public = true;
+    }
+    sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture','fixture2'] WHERE guild_id='123'").execute(pool).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(7200));
+    assert!(
+        rounds >= 100
+            && owner_ok == rounds
+            && export_ok == rounds
+            && media_ok == rounds
+            && erase_ok == rounds
+            && conflict_count >= rounds
+    );
+    // Natural cadence, no manual next_check/lease/TTL adjustment.
+    let limit = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let active:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.health_episodes WHERE guild_id='123' AND code IN ('visibility','rights_gate','storage_budget') AND active").fetch_one(pool).await.unwrap();
+        let queued:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND delivered_at IS NULL AND NOT dead_letter").fetch_one(pool).await.unwrap();
+        if active == 0 && queued == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < limit,
+            "recovery/drain timeout: {active} active / {queued} queued"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let episodes:i64=sqlx::query_scalar("SELECT count(DISTINCT code) FROM community_clips.health_episodes WHERE guild_id='123' AND code IN ('visibility','rights_gate','storage_budget')").fetch_one(pool).await.unwrap();
+    assert_eq!(episodes, 3);
+    let delivered:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.discord_effects WHERE guild_id='123' AND operation LIKE 'team:%' AND state='sent'").fetch_one(pool).await.unwrap();
+    assert_eq!(delivered as usize, effects.lock().unwrap().team_sent);
+    let observations:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.publication_visibility_checks WHERE guild_id='123' AND publication_id=$1 AND outcome='observed' AND visibility='public'").bind(pid).fetch_one(pool).await.unwrap();
+    assert_eq!(observations, 1);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT community_clips.publication_use_gate('123',$1)")
+            .bind(pub2)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    // While all ten browser tabs and A/F workers remain alive, erase the actual linked contributor.
+    assert!(c
+        .req("GET", &format!("{PREFIX}/exports/{latest_export}/download"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let (preview, export, erasure) = tokio::join!(
+        c.req("GET", &format!("{PREFIX}/clips/{}/preview", clips[0]))
+            .send(),
+        c.req("GET", &format!("{PREFIX}/exports/{latest_export}/download"))
+            .send(),
+        dl_community::privacy::delete_user_data(
+            pool,
+            321,
+            "soak-final".into(),
+            chrono::Utc::now().timestamp()
+        )
+    );
+    let _ = (preview.unwrap(), export.unwrap());
+    erasure.unwrap();
+    child(
+        "CCS017_B_DASH_BINARY",
+        "review017_promotion_child",
+        &[
+            ("CCS017_A_SOURCE", a_source),
+            ("CCS017_B_MODE", "soak-privacy-drain"),
+        ],
+    )
+    .await;
+    wait_count(pool,"SELECT count(*) FROM community_clips.privacy_deliveries WHERE guild_id='123' AND acked_at IS NULL",0).await;
+    assert!(!nonowner
+        .req("GET", "/community-clips/session")
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    for id in clips {
+        let r = c
+            .req("GET", &format!("{PREFIX}/clips/{id}/preview"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status().is_client_error(),
+            "erased preview {}",
+            r.status()
+        );
+    }
+    let r = c
+        .req("GET", &format!("{PREFIX}/exports/{latest_export}/download"))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "erased export {}", r.status());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.privacy_deliveries WHERE guild_id='123' AND (acked_at IS NULL OR subject_id IS NOT NULL)").fetch_one(pool).await.unwrap(),0);
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT community_clips.publication_use_gate('123',$1)"
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await
+    .unwrap());
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT community_clips.observe_eligibility('123','twitch:321',true,now())"
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.discord_effects WHERE guild_id='123' AND operation LIKE 'dm:%' AND target='321'").fetch_one(pool).await.unwrap(),0);
+    let b = sqlx::PgPool::connect(&std::env::var("CCS017_B_DASH_DSN").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM community_promotion.erasure_receipts WHERE guild_id='123'"
+        )
+        .fetch_one(&b)
+        .await
+        .unwrap(),
+        rounds as i64 + 1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM community_promotion.sources WHERE owner_id='321'"
+        )
+        .fetch_one(&b)
+        .await
+        .unwrap(),
+        0
+    );
+    b.close().await;
+    let f = sqlx::PgPool::connect(&std::env::var("CCS017_B_BOT_DSN").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM community_publish.privacy_receipts WHERE guild_id='123'"
+        )
+        .fetch_one(&f)
+        .await
+        .unwrap()
+            >= 1
+    );
+    f.close().await;
+    std::fs::write(dir.join("visibility-stop"), "stop").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), visibility.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(dir.join("soak-browser-stop"), "stop").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(45), browser.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let e = effects.lock().unwrap();
+    assert_eq!(
+        (
+            e.start,
+            e.chunk,
+            e.visibility_write,
+            e.announcement,
+            e.dm_open,
+            e.dm,
+            e.poll
+        ),
+        (1, 1, 1, 1, 1, 1, 1)
+    );
+    assert!(
+        e.soak_503 > 0
+            && e.soak_429 > 0
+            && e.team_sent >= 3
+            && e.soak_team_nonces.len() == e.team_sent
+            && e.unexpected.is_empty()
+    );
+    log(
+        &mut journal,
+        json!({"event":"PASS","elapsed_s":start.elapsed().as_secs(),"rounds":rounds,"owner_ok":owner_ok,"media_ok":media_ok,"export_ok":export_ok,"erase_ok":erase_ok,"conflicts":conflict_count,"team_sent":e.team_sent,"member_503":e.soak_503,"member_429":e.soak_429,"tabs":10}),
+    );
+    println!(
+        "CCS18 SOAK PASS actual elapsed {}s, {rounds} rounds",
+        start.elapsed().as_secs()
+    );
 }
