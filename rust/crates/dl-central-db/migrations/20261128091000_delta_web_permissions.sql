@@ -23,3 +23,29 @@ REVOKE ALL ON community_clips.web_permission_policy, community_clips.web_role_pe
 -- QA: grant SELECT on policy/mapping to the least-privileged authoritative readers,
 -- restrict policy and mapping writes to management role; audit INSERT-only.
 -- P3 owner evidence reference via protected actor-evidence port; no raw identity in audit.
+-- Single I1 decision function for A and E (no new crate dependency). Callers
+-- MUST hold the existing tenant and privacy fence and supply fresh membership.
+-- NULL is deny; SQL failure is authority unavailable, not a grant.
+CREATE FUNCTION community_clips.web_permission_revision(g text, subject text, roles text[], act text)
+RETURNS bigint LANGUAGE sql STABLE SECURITY INVOKER AS $$
+ SELECT coalesce(p.revision,0) FROM community_clips.guild_settings s
+ LEFT JOIN community_clips.web_permission_policy p USING(guild_id)
+ WHERE s.guild_id=g
+ AND act IN ('read','edit','review','export','upload','approve','schedule','publish','vote.manage','incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack','configure','roles.manage','targets.manage')
+ AND (s.enabled OR act IN ('incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack','roles.manage'))
+ AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash('discord:'||subject))
+ AND (s.owner_id=subject OR (act NOT IN ('configure','roles.manage','targets.manage')
+  AND EXISTS(SELECT 1 FROM community_clips.web_role_permissions r
+   WHERE r.guild_id=s.guild_id AND r.role_id<>s.guild_id AND r.role_id=ANY(roles) AND r.action=act)));
+$$;
+REVOKE ALL ON FUNCTION community_clips.web_permission_revision(text,text,text[],text) FROM PUBLIC;
+-- QA grants EXECUTE to the existing runtime DB principals, with SELECT on
+-- referenced tables. No SECURITY DEFINER or general privilege escalation.
+DO $$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT,INSERT,UPDATE(revision) ON community_clips.web_permission_policy TO deadlock;
+  GRANT SELECT,INSERT,DELETE ON community_clips.web_role_permissions TO deadlock;
+  GRANT SELECT,INSERT ON community_clips.web_permission_audit TO deadlock;
+  GRANT EXECUTE ON FUNCTION community_clips.web_permission_revision(text,text,text[],text) TO deadlock;
+ END IF;
+END $$;

@@ -64,3 +64,12 @@ REVOKE ALL ON community_clips.web_vote_policies,community_clips.web_vote_contest
 -- Voter keys are per-contest, purpose-bound protected pseudonyms. No raw Discord ID.
 -- QA/PRIVACY: registry, erasure-before-release, key custody/rotation and retention
 -- must be completed before enabling the voter identity port. No default policy row.
+DO $$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT ON community_clips.web_vote_policies TO deadlock;
+  GRANT SELECT,INSERT,UPDATE(state,revision) ON community_clips.web_vote_contests TO deadlock;
+  GRANT SELECT,INSERT ON community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies TO deadlock;
+ END IF;
+END $$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES ('community_clips','web_vote_ballots','voter_key','pseudonym','expire_with_domain','manual_review','dl-community-clips','Purpose-bound per-contest protected voter identity; activation requires Privacy erasure and retention integration');
