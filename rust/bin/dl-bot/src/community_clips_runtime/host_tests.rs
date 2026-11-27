@@ -17,6 +17,8 @@ mod nonowner_privacy;
 async fn studio_local_host_auth_and_fanout() {
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool().clone();
+    // The test owns this disposable database; simulate a verified restore only here.
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false, verified_through=required_through, verified_at=clock_timestamp() WHERE singleton").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true),('456','99',false)").execute(&pool).await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let external = Arc::new(AtomicUsize::new(0));
@@ -197,6 +199,7 @@ async fn studio_local_host_auth_and_fanout() {
     .unwrap();
     let shared_cookie = format!("{}={}", same_origin_self.session_cookie(), fixture_secret);
     let response = shared_app
+        .clone()
         .oneshot(
             HttpRequest::builder()
                 .uri(same_origin_studio.session_path())
@@ -541,10 +544,16 @@ async fn studio_local_host_auth_and_fanout() {
         );
         proxy.kill().await.unwrap();
         let _ = proxy.wait().await;
+        // Retain the legacy dual-host HTTP assertions above; exercise the actual
+        // same-origin audience split through the TLS reverse proxy below.
+        let sl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sa = sl.local_addr().unwrap();
+        let same_origin_server =
+            tokio::spawn(async move { axum::serve(sl, shared_app).await.unwrap() });
         let cert = d.path().join("fixture.crt");
         let key = d.path().join("fixture.key");
         assert!(tokio::process::Command::new("/usr/bin/openssl").args(["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture.invalid","-addext","subjectAltName=DNS:admin.deutsche-deadlock-community.de,DNS:deutsche-deadlock-community.de","-out"]).arg(&cert).arg("-keyout").arg(&key).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await.unwrap().success());
-        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttps://:{port} {{\n bind 127.0.0.1\n tls {} {}\n @admin host admin.deutsche-deadlock-community.de\n handle @admin {{\n  reverse_proxy {aa}\n }}\n @user host deutsche-deadlock-community.de\n handle @user {{\n  reverse_proxy {ua}\n }}\n handle {{\n  respond 404\n }}\n}}\n",cert.display(),key.display())).unwrap();
+        std::fs::write(&cf,format!("{{\n admin off\n auto_https off\n}}\nhttps://:{port} {{\n bind 127.0.0.1\n tls {} {}\n @studio {{\n  host deutsche-deadlock-community.de\n  path /community-clips/studio/* /community-clips/123/* /community-clips/team/* /community-clips/owner/* /community-clips/review/* /api/community-clips/v1/*\n }}\n handle @studio {{\n  reverse_proxy {sa} {{\n   header_up -Forwarded\n   header_up -X-Forwarded-Host\n   flush_interval -1\n  }}\n }}\n @self {{\n  host deutsche-deadlock-community.de\n  path /community-clips/login /community-clips/oauth-complete /community-clips/session /community-clips/logout /community-clips/self/* /community-clips/submit/api/* /community-clips/vote/api/*\n }}\n handle @self {{\n  reverse_proxy {ua} {{\n   header_up -Forwarded\n   header_up -X-Forwarded-Host\n  }}\n }}\n handle {{\n  respond 404\n }}\n}}\n",cert.display(),key.display())).unwrap();
         let mut tls = tokio::process::Command::new("/usr/bin/caddy")
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(&cf)
@@ -587,6 +596,7 @@ async fn studio_local_host_auth_and_fanout() {
         let _ = tls.wait().await;
         u.abort();
         a.abort();
+        same_origin_server.abort();
     }
     // Ten independent concurrent requests through the actual host middleware.
     for (phase, expected) in [

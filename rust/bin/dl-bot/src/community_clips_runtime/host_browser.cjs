@@ -2,15 +2,15 @@
 const assert=require('node:assert/strict');
 const http=require('node:http');const net=require('node:net');const https=require('node:https');const fs=require('node:fs');const path=require('node:path');
 const {chromium}=require('/home/nathanael/repos/Deadlock-Twitch-Bot/bot/dashboard_v2/node_modules/playwright-core');
-const port=process.argv[2], simulatorPort=Number(process.argv[3]); assert(Number.isInteger(simulatorPort)&&simulatorPort>0); const admin='https://admin.deutsche-deadlock-community.de', user='https://deutsche-deadlock-community.de';
+const port=process.argv[2], simulatorPort=Number(process.argv[3]); assert(Number.isInteger(simulatorPort)&&simulatorPort>0); const admin='https://deutsche-deadlock-community.de', user=admin;
 const boot='/api/community-clips/v1/guilds/123/dashboard';
 (async()=>{
  // Explicit loopback CONNECT proxy preserves the original TLS SNI and browser origin.
  // No DNS resolution or non-loopback connection is performed.
- let target=admin;
+ let callback='/community-clips/oauth-complete';
  const oauth=https.createServer({key:fs.readFileSync(path.join(process.env.HOME,'fixture.key')),cert:fs.readFileSync(path.join(process.env.HOME,'fixture.crt'))},(req,res)=>{
   if(req.url!=='/oauth2/authorize?state=fixture'){res.writeHead(404);res.end();return;}
-  res.writeHead(302,{location:target+'/community-clips/oauth-complete?state_id=fixture'});res.end();
+  res.writeHead(302,{location:user+callback+'?state_id=fixture'});res.end();
  });
  await new Promise(resolve=>oauth.listen(0,'127.0.0.1',resolve));
  const proxy=http.createServer((req,res)=>{res.writeHead(403);res.end();});
@@ -30,12 +30,27 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
    return r.abort();
   });
   const p=await c.newPage();
-  await p.goto(admin+'/community-clips/login');
+  // Real self login first, then editorial login on the identical HTTPS origin.
+  await p.goto(user+'/community-clips/login');
+  assert.equal(new URL(p.url()).origin,user);
+  const userCookie=(await c.cookies(user)).find(x=>x.name==='__Host-ccs_session');
+  assert(userCookie&&userCookie.secure&&userCookie.httpOnly&&userCookie.sameSite==='Lax'&&userCookie.path==='/');
+  assert.equal(await p.evaluate(async boot=>(await fetch(boot)).status,boot),401);
+  assert.equal((await c.cookies(user)).filter(x=>x.name==='__Host-ccs_studio_session').length,0);
+  const selfCsrf=await p.evaluate(async()=>{const r=await fetch('/community-clips/session');if(!r.ok||r.headers.get('cache-control')!=='no-store')throw Error('self session');return (await r.json()).csrf_token;});
+  assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/studio/login?next=https%3A%2F%2Fexample.invalid',{redirect:'manual'})).status),403);
+  callback='/community-clips/studio/oauth-complete';
+  await p.goto(admin+'/community-clips/studio/login');
   assert.equal(new URL(p.url()).origin,admin);
   assert.equal(await p.evaluate(async boot=>(await fetch(boot)).status,boot),200);
-  const adminCookie=(await c.cookies(admin)).find(x=>x.name==='__Host-ccs_session');
+  const adminCookie=(await c.cookies(admin)).find(x=>x.name==='__Host-ccs_studio_session');
   assert(adminCookie&&adminCookie.secure&&adminCookie.httpOnly&&adminCookie.sameSite==='Lax'&&adminCookie.path==='/');
-  assert.equal((await c.cookies(user)).filter(x=>x.name==='__Host-ccs_session').length,0);
+  assert.notEqual(userCookie.value,adminCookie.value);
+  const studioCsrf=await p.evaluate(async()=>{const r=await fetch('/community-clips/studio/session');if(!r.ok||r.headers.get('cache-control')!=='no-store')throw Error('studio session');return (await r.json()).csrf_token;});
+  assert.notEqual(selfCsrf,studioCsrf);
+  assert.equal(await p.evaluate(async csrf=>(await fetch('/community-clips/studio/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}})).status,selfCsrf),403);
+  assert.equal(await p.evaluate(async csrf=>(await fetch('/community-clips/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}})).status,studioCsrf),403);
+  assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/studio/oauth-complete?state_id=fixture',{redirect:'manual'})).status),403);
   assert.equal(await p.evaluate(async()=> (await fetch('/api/community-clips/v1/guilds/456/dashboard')).status)>=400,true);
   assert.equal(await p.evaluate(async boot=>(await fetch(boot.replace('/dashboard','/projects'),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,boot),403);
   // Ten real studio documents; separate contexts prevent hidden background tabs
@@ -93,13 +108,12 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
   await p.getByText('Bestätigt:',{exact:false}).waitFor();
   assert.equal(await ack.count(),0);
   console.log('Real inbox browser ACK/reload passed');
-  target=user;
-  await p.goto(user+'/community-clips/login');
-  assert.equal(new URL(p.url()).origin,user);
-  assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/session')).status),200);
-  assert([403,404].includes(await p.evaluate(async boot=>(await fetch(boot)).status,boot)));
-  const userCookie=(await c.cookies(user)).find(x=>x.name==='__Host-ccs_session');
-  assert(userCookie&&userCookie.secure&&userCookie.httpOnly&&userCookie.value!==adminCookie.value);
-  console.log('Browser OAuth/cookies/CSRF/IDOR/10 concurrent tabs: passed');
+  // Logging out one audience must not terminate the other.
+  assert.equal(await p.evaluate(async csrf=>(await fetch('/community-clips/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}})).status,selfCsrf),204);
+  assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/session')).status),401);
+  assert.equal(await p.evaluate(async boot=>(await fetch(boot)).status,boot),200);
+  assert.equal(await p.evaluate(async csrf=>(await fetch('/community-clips/studio/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}})).status,studioCsrf),204);
+  assert.equal(await p.evaluate(async boot=>(await fetch(boot)).status,boot),401);
+  console.log('Same-origin browser OAuth/audience/cookies/CSRF/IDOR/10 concurrent tabs: passed');
  }finally{await browser.close();proxy.close();oauth.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});
