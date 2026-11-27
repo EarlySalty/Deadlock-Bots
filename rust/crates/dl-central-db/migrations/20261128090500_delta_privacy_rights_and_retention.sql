@@ -374,3 +374,90 @@ BEGIN
  END IF;
 END
 $descriptor$;
+
+-- I2: durable operation intent, independent of E's verified byte receipt.
+-- No default provider enablement, size, expiration or license approval.
+CREATE TABLE community_clips.submission_intent_policies (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ revision bigint NOT NULL CHECK(revision>0),
+ approved_at timestamptz,
+ active boolean NOT NULL DEFAULT false,
+ max_upload_bytes bigint NOT NULL CHECK(max_upload_bytes>0),
+ intent_ttl_seconds integer NOT NULL CHECK(intent_ttl_seconds BETWEEN 60 AND 604800),
+ allow_upload boolean NOT NULL DEFAULT false,
+ allow_twitch boolean NOT NULL DEFAULT false,
+ PRIMARY KEY(guild_id,revision),
+ CHECK(NOT active OR approved_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX submission_intent_one_active ON community_clips.submission_intent_policies(guild_id) WHERE active;
+CREATE TABLE community_clips.submission_intents (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ operation_id uuid NOT NULL,
+ revision bigint NOT NULL DEFAULT 1 CHECK(revision>0),
+ policy_revision bigint NOT NULL,
+ expires_epoch bigint NOT NULL CHECK(expires_epoch>0),
+ actor_key_version integer NOT NULL CHECK(actor_key_version>0),
+ actor_binding text NOT NULL CHECK(actor_binding~'^[0-9a-f]{64}$'),
+ creator_key_version integer NOT NULL CHECK(creator_key_version>0),
+ creator_binding text NOT NULL CHECK(creator_binding~'^[0-9a-f]{64}$'),
+ rights_binding text NOT NULL CHECK(rights_binding~'^[0-9a-f]{64}$'),
+ -- Raw identities and declarations are operational only while pending.
+ -- They are removed in the grant/receipt commit or on erasure.
+ actor_id text, creator_id text, input jsonb,
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid,
+ PRIMARY KEY(guild_id,operation_id),
+ FOREIGN KEY(guild_id,policy_revision) REFERENCES community_clips.submission_intent_policies(guild_id,revision),
+ CHECK((consumed_at IS NULL AND consumed_grant IS NULL AND consumed_clip IS NULL
+    AND actor_id IS NOT NULL AND creator_id IS NOT NULL AND input IS NOT NULL AND jsonb_typeof(input)='object')
+ OR (consumed_at IS NOT NULL AND consumed_grant IS NOT NULL AND consumed_clip IS NOT NULL
+    AND actor_id IS NULL AND creator_id IS NULL AND input IS NULL))
+);
+CREATE INDEX submission_intents_actor_pending ON community_clips.submission_intents(actor_id) WHERE consumed_at IS NULL;
+CREATE INDEX submission_intents_creator_pending ON community_clips.submission_intents(creator_id) WHERE consumed_at IS NULL;
+CREATE INDEX submission_intents_expiry ON community_clips.submission_intents(expires_epoch) WHERE consumed_at IS NULL;
+CREATE FUNCTION community_clips.guard_submission_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF TG_OP='UPDATE' AND (
+  (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,NEW.expires_epoch,
+   NEW.actor_key_version,NEW.actor_binding,NEW.creator_key_version,NEW.creator_binding,NEW.rights_binding,NEW.created_at)
+   IS DISTINCT FROM
+  (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.expires_epoch,
+   OLD.actor_key_version,OLD.actor_binding,OLD.creator_key_version,OLD.creator_binding,OLD.rights_binding,OLD.created_at)
+  OR OLD.consumed_at IS NOT NULL
+  OR (NEW.consumed_at IS NULL AND (NEW.actor_id,NEW.creator_id,NEW.input) IS DISTINCT FROM (OLD.actor_id,OLD.creator_id,OLD.input)))
+ THEN RAISE EXCEPTION 'immutable submission intent' USING ERRCODE='23514'; END IF;
+ IF NEW.consumed_at IS NULL AND EXISTS(SELECT 1 FROM community_clips.erased_subjects e
+ WHERE e.subject_hash IN (community_clips.subject_hash(NEW.actor_id),community_clips.subject_hash(NEW.creator_id)))
+ THEN RAISE EXCEPTION 'erased submission subject' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE ON community_clips.submission_intents
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_submission_intent();
+CREATE FUNCTION community_clips.erase_pending_submission_intents() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ DELETE FROM community_clips.submission_intents i WHERE i.consumed_at IS NULL
+ AND NEW.subject_hash IN (community_clips.subject_hash(i.actor_id),community_clips.subject_hash(i.creator_id));
+ RETURN NEW;
+END $$;
+CREATE TRIGGER erase_pending_submission_intents AFTER INSERT ON community_clips.erased_subjects
+ FOR EACH ROW EXECUTE FUNCTION community_clips.erase_pending_submission_intents();
+REVOKE ALL ON community_clips.submission_intent_policies,community_clips.submission_intents FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_submission_intent(),community_clips.erase_pending_submission_intents() FROM PUBLIC;
+DO $intent$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
+  GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip),DELETE ON community_clips.submission_intents TO deadlock;
+ END IF;
+END
+$intent$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES
+ ('community_clips','submission_intents','actor_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending authenticated actor; scrub on consumption, delete pending on erasure'),
+ ('community_clips','submission_intents','creator_id','user_id','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending verified creator; scrub on consumption, delete pending on erasure'),
+ ('community_clips','submission_intents','input','json_payload','expire_with_domain','delete_row_on_user_delete','dl-community-clips','Pending typed declaration and source, removed with pending actor/creator on erasure'),
+ ('community_clips','submission_intents','actor_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Operation-bound keyed actor binding, no raw subject after commit'),
+ ('community_clips','submission_intents','creator_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Operation-bound keyed creator binding, no raw subject after commit'),
+ ('community_clips','submission_intents','rights_binding','content_hash','expire_with_domain','retain_hash_only','dl-community-clips','Keyed exact declaration binding for reviewed media receipt');

@@ -127,6 +127,40 @@ pub fn initialize(actor: &str, creator: &str) -> Result<(), Error> {
         .map_err(|_| Error::Forbidden)
 }
 
+/// Operation-scoped I2 binding, distinct from grant-event lookup and MAC
+/// purposes. Pin the original version for a resumed operation.
+pub(crate) fn intent_binding(
+    creator: bool,
+    version: Option<i32>,
+    guild: &str,
+    subject: &str,
+    op: Uuid,
+    purpose: &[u8],
+    facts: &[u8],
+) -> Result<(i32, String), Error> {
+    let keys = KEYS.get().ok_or(Error::Forbidden)?;
+    let (role, ring) = if creator {
+        (Role::Creator, &keys.creator)
+    } else {
+        (Role::Actor, &keys.actor)
+    };
+    let version = version.unwrap_or(ring.active);
+    let tag = ring.mac(
+        role,
+        version,
+        b"submission-intent-v1",
+        &[
+            purpose,
+            guild.as_bytes(),
+            subject.as_bytes(),
+            op.as_bytes(),
+            facts,
+        ],
+    )?;
+    let encoded = tag.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok((version, encoded))
+}
+
 #[derive(sqlx::FromRow)]
 struct Event {
     actor_id: Option<String>,
