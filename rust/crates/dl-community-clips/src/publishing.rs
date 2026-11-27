@@ -350,7 +350,20 @@ impl Publisher {
                 .await
                 .map_err(db)?;
         let phase: Option<String> = row.try_get("phase").map_err(db)?;
-        if allowed && phase.is_some() {
+        let state: String = row.try_get("state").map_err(db)?;
+        let requested: String = row.try_get("requested_visibility").map_err(db)?;
+        // Recheck the due time on the database clock at the actual effect gate,
+        // not just when issuing or renewing the lease.
+        let due: bool = row.try_get("schedule_due").map_err(db)?;
+        let effect_allowed = allowed
+            && match (phase.as_deref(), state.as_str()) {
+                (Some("upload"), "uploading") | (Some("poll"), "processing") => true,
+                (Some("publish"), "ready_to_publish") => {
+                    due && matches!(requested.as_str(), "public" | "unlisted")
+                }
+                _ => false,
+            };
+        if effect_allowed {
             let n = sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND token_hash=$4 AND (quota_until IS NULL OR quota_until<=clock_timestamp())")
                 .bind(guild.as_str()).bind(id).bind(gen).bind(Sha256::digest(token.as_bytes()).to_vec())
                 .execute(&mut *tx).await.map_err(db)?.rows_affected();
@@ -359,7 +372,7 @@ impl Publisher {
             }
         }
         tx.commit().await.map_err(db)?;
-        Ok(allowed && phase.is_some())
+        Ok(effect_allowed)
     }
     /// Fresh host membership is checked before this call; recheck the actual
     /// role, tenant, generation and erasure fence inside the transaction.
@@ -1316,7 +1329,7 @@ async fn lease(
     gen: i64,
     token: Uuid,
 ) -> Result<sqlx::postgres::PgRow, Error> {
-    let row=sqlx::query("SELECT p.state,p.video_id,p.lease_generation,i.requested_visibility,i.phase,i.lease_token_hash,i.lease_until FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL)").bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+    let row=sqlx::query("SELECT p.state,p.video_id,p.lease_generation,i.requested_visibility,i.phase,i.lease_token_hash,i.lease_until,(i.scheduled_at IS NULL OR i.scheduled_at<=clock_timestamp()) AS schedule_due FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL)").bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
     let hash = Sha256::digest(token.as_bytes()).to_vec();
     if row.try_get::<i64, _>("lease_generation").map_err(db)? != gen
         || row

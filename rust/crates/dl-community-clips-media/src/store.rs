@@ -81,6 +81,13 @@ struct Lease {
     asset: Uuid,
     expires: u64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct SpoolReservation {
+    guild: String,
+    operation_hash: String,
+    bytes: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     uploads: BTreeMap<Uuid, Upload>,
@@ -93,6 +100,9 @@ struct State {
     scanned: BTreeSet<String>,
     #[serde(default)]
     quarantined: BTreeSet<String>,
+    // Interrupted imports are reclaimed only with every worker slot held.
+    #[serde(default)]
+    spools: BTreeMap<Uuid, SpoolReservation>,
 }
 #[derive(Clone)]
 pub struct Store {
@@ -101,6 +111,7 @@ pub struct Store {
     guild_quota: u64,
     global_quota: u64,
     slots: u32,
+    disk_reserve: u64,
     scanner: Arc<dyn crate::scan::Scanner>,
 }
 impl Store {
@@ -128,6 +139,7 @@ impl Store {
             guild_quota,
             global_quota: u64::MAX,
             slots: 8,
+            disk_reserve: 0,
             scanner: Arc::new(crate::scan::ClamScan),
         })
     }
@@ -185,6 +197,7 @@ impl Store {
             .filter(|u| u.completed.is_none())
             .map(|u| (&u.principal.guild_id, u.request.size_bytes))
             .chain(s.refs.values().map(|r| (&r.guild, r.asset.size_bytes)))
+            .chain(s.spools.values().map(|r| (&r.guild, r.bytes)))
         {
             global = global.checked_add(n).ok_or(Error::Limit)?;
             if g == guild {
@@ -207,6 +220,7 @@ impl Store {
             serde_json::json!({"guild_reserved_bytes":local.to_string(),"guild_budget_bytes":self.guild_quota.to_string(),
             "global_reserved_bytes":global.to_string(),"global_budget_bytes":self.global_quota.to_string(),
             "physical_bytes":physical.to_string(),"filesystem_available_bytes":fs2::available_space(&self.root)?.to_string(),
+            "filesystem_reserve_bytes":self.disk_reserve.to_string(),"import_spool_count":s.spools.len(),
             "scanner_available":self.scanner.available(),"quarantined_content_count":s.quarantined.len(),
             "unscanned_refs":s.refs.values().filter(|r|r.guild==guild&&Self::clean(&s,&r.asset.checksum).is_err()).count()}),
         )
@@ -220,6 +234,53 @@ impl Store {
         self.global_quota = global_quota;
         self.slots = slots;
         Ok(self)
+    }
+    /// Trusted host configuration. The reserve is never taken from the
+    /// request and must be consistent across all processes sharing this root.
+    pub fn with_disk_reserve(mut self, reserve: u64) -> Result<Self> {
+        if reserve == 0 || reserve >= fs2::total_space(&self.root)? {
+            return Err(Error::Invalid);
+        }
+        self.disk_reserve = reserve;
+        Ok(self)
+    }
+    fn require_disk(&self, additional: u64) -> Result<()> {
+        if self.disk_reserve != 0
+            && fs2::available_space(&self.root)?
+                < self
+                    .disk_reserve
+                    .checked_add(additional)
+                    .ok_or(Error::Limit)?
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    fn require_disk_admission(&self, s: &State, bytes: u64) -> Result<()> {
+        if self.disk_reserve == 0 {
+            return Ok(());
+        }
+        // Conservative projected space: unfinished uploads may require their
+        // remaining chunk bytes plus an install copy. Spools may require both
+        // complete copies. Overcount partial spools rather than overcommit.
+        let mut projected = bytes.checked_mul(2).ok_or(Error::Limit)?;
+        for upload in s.uploads.values().filter(|u| u.completed.is_none()) {
+            let remaining = upload
+                .request
+                .size_bytes
+                .checked_sub(upload.offset)
+                .ok_or(Error::Storage)?;
+            projected = projected
+                .checked_add(remaining)
+                .and_then(|v| v.checked_add(upload.request.size_bytes))
+                .ok_or(Error::Limit)?;
+        }
+        for spool in s.spools.values() {
+            projected = projected
+                .checked_add(spool.bytes.checked_mul(2).ok_or(Error::Limit)?)
+                .ok_or(Error::Limit)?;
+        }
+        self.require_disk(projected)
     }
     /// Cross-process bounded work on a single private storage root. Kernel
     /// releases the slot on process death; no persisted lease can get stuck.
@@ -314,6 +375,12 @@ impl Store {
         for r in s.refs.values() {
             total = total.checked_add(r.asset.size_bytes).ok_or(Error::Limit)?;
         }
+        for spool in s.spools.values() {
+            total = total.checked_add(spool.bytes).ok_or(Error::Limit)?;
+            if spool.guild == guild {
+                n = n.checked_add(spool.bytes).ok_or(Error::Limit)?;
+            }
+        }
         if n > self.guild_quota || total > self.global_quota {
             Err(Error::Limit)
         } else {
@@ -380,6 +447,7 @@ impl Store {
             };
         }
         self.reserve(&s, &p.guild_id, r.size_bytes)?;
+        self.require_disk_admission(&s, r.size_bytes)?;
         let id = Uuid::new_v4();
         let f = OpenOptions::new()
             .write(true)
@@ -487,6 +555,7 @@ impl Store {
         // A crash after data fsync but before state commit leaves only unacknowledged tail.
         f.set_len(u.offset)?;
         f.seek(SeekFrom::Start(u.offset))?;
+        self.require_disk(bytes.len() as u64)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         u.offset = next;
@@ -503,6 +572,7 @@ impl Store {
                 return Err(Error::Storage);
             }
         } else {
+            self.require_disk(asset.size_bytes)?;
             let mut t = tempfile::NamedTempFile::new_in(self.root.join("blobs"))?;
             let (mut input, mut out) = (File::open(path)?, t.as_file_mut());
             io::copy(&mut input, &mut out)?;
@@ -686,6 +756,61 @@ impl Store {
     pub fn quarantine(&self) -> Result<tempfile::NamedTempFile> {
         Ok(tempfile::NamedTempFile::new_in(self.root.join("chunks"))?)
     }
+    /// Called only by a worker holding a slot for the entire lifetime of the
+    /// returned spool. Admission and reservation are atomic across processes.
+    pub(crate) fn reserve_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        bytes: u64,
+        check: &Check<'_>,
+        gate: &dyn Gate,
+    ) -> Result<ReservedSpool> {
+        if bytes == 0 || bytes > self.max_upload {
+            return Err(Error::Limit);
+        }
+        if check.principal != p || check.resource != operation || check.action != Action::Import {
+            return Err(Error::Forbidden);
+        }
+        authorize(gate, check)?;
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        let operation_hash = Self::op_hash(p, operation);
+        if s.retired_operations.contains(&operation_hash) {
+            return Err(Error::Forbidden);
+        }
+        if s.spools
+            .values()
+            .any(|r| r.operation_hash == operation_hash)
+            || s.imports
+                .values()
+                .any(|r| r.principal == *p && r.operation == operation)
+        {
+            return Err(Error::Busy);
+        }
+        self.reserve(&s, &p.guild_id, bytes)?;
+        // There can be both a spool and an immutable install copy.
+        // Logical quota is reserved here; physical reserve is checked again
+        // before the copy. Other unrelated writers may still fill the FS.
+        self.require_disk_admission(&s, bytes)?;
+        let file = self.quarantine()?;
+        let id = Uuid::new_v4();
+        s.spools.insert(
+            id,
+            SpoolReservation {
+                guild: p.guild_id.clone(),
+                operation_hash,
+                bytes,
+            },
+        );
+        self.save(&s)?;
+        Ok(ReservedSpool {
+            store: self.clone(),
+            file: Some(file),
+            id,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn finish_import(
         &self,
@@ -697,6 +822,50 @@ impl Store {
         revision: Option<u64>,
         gate: &dyn Gate,
         lease: Option<&str>,
+    ) -> Result<Asset> {
+        self.finish_import_inner(
+            p, operation, identity, path, probe, revision, gate, lease, None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_reserved_import(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        spool: &ReservedSpool,
+        probe: &Sandbox,
+        revision: Option<u64>,
+        gate: &dyn Gate,
+        lease: Option<&str>,
+    ) -> Result<Asset> {
+        if spool.store.root != self.root {
+            return Err(Error::Forbidden);
+        }
+        self.finish_import_inner(
+            p,
+            operation,
+            identity,
+            spool.path(),
+            probe,
+            revision,
+            gate,
+            lease,
+            Some(spool.id),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn finish_import_inner(
+        &self,
+        p: &Principal,
+        operation: Uuid,
+        identity: &str,
+        path: &Path,
+        probe: &Sandbox,
+        revision: Option<u64>,
+        gate: &dyn Gate,
+        lease: Option<&str>,
+        reservation: Option<Uuid>,
     ) -> Result<Asset> {
         let check = Check {
             principal: p,
@@ -736,6 +905,15 @@ impl Store {
             } else {
                 Err(Error::Conflict)
             };
+        }
+        if let Some(id) = reservation {
+            let reserved = s.spools.remove(&id).ok_or(Error::Conflict)?;
+            if reserved.guild != p.guild_id
+                || reserved.operation_hash != Self::op_hash(p, operation)
+                || reserved.bytes != size
+            {
+                return Err(Error::Conflict);
+            }
         }
         self.reserve(&s, &p.guild_id, size)?;
         let a = Asset {
@@ -982,6 +1160,8 @@ impl Store {
         let _lock = self.lock()?;
         let mut s = self.state()?;
         let mut result = Recovery::default();
+        // No live spool can coexist with ownership of all worker slots.
+        s.spools.clear();
         let expired: Vec<_> = s
             .uploads
             .iter()
@@ -1051,6 +1231,46 @@ impl Store {
             .values()
             .filter(|r| r.asset.checksum == checksum)
             .count())
+    }
+}
+
+/// Private RAII reservation. Drop removes bytes before releasing logical
+/// capacity. If cleanup cannot commit, reconciliation reclaims it later.
+pub(crate) struct ReservedSpool {
+    store: Store,
+    file: Option<tempfile::NamedTempFile>,
+    id: Uuid,
+}
+impl ReservedSpool {
+    pub(crate) fn as_file_mut(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("live reserved spool")
+            .as_file_mut()
+    }
+    pub(crate) fn as_file(&self) -> &File {
+        self.file.as_ref().expect("live reserved spool").as_file()
+    }
+    fn path(&self) -> &Path {
+        self.file.as_ref().expect("live reserved spool").path()
+    }
+}
+impl Drop for ReservedSpool {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            if file.close().is_err() {
+                // Preserve the reservation if the orphan could not be removed.
+                return;
+            }
+        }
+        let _ = (|| -> Result<()> {
+            let _lock = self.store.lock()?;
+            let mut s = self.store.state()?;
+            if s.spools.remove(&self.id).is_some() {
+                self.store.save(&s)?;
+            }
+            Ok(())
+        })();
     }
 }
 
@@ -1148,5 +1368,98 @@ impl Drop for GuardedReader {
             s.leases.remove(&self.id);
             self.store.save(&s)
         })();
+    }
+}
+
+#[cfg(test)]
+mod delta_media_reservation_tests {
+    use super::*;
+    struct Allow;
+    impl Gate for Allow {
+        fn allowed(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+    fn principal(guild: &str) -> Principal {
+        Principal {
+            guild_id: guild.into(),
+            actor_id: "discord:123".into(),
+        }
+    }
+    fn check(p: &Principal, op: Uuid) -> Check<'_> {
+        Check {
+            principal: p,
+            resource: op,
+            action: Action::Import,
+            revision: None,
+            asset: None,
+            lease: None,
+        }
+    }
+    #[test]
+    fn pending_imports_charge_logical_quota_and_release_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 100, 100)
+            .unwrap()
+            .with_limits(150, 2)
+            .unwrap();
+        let p = principal("123");
+        let other = principal("456");
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let slot = store.slot().unwrap();
+        let spool = store
+            .reserve_import(&p, a, 80, &check(&p, a), &Allow)
+            .unwrap();
+        assert!(matches!(
+            store.reserve_import(&p, a, 80, &check(&p, a), &Allow),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            store.reserve_import(&p, b, 30, &check(&p, b), &Allow),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            store.reserve_import(&other, c, 80, &check(&other, c), &Allow),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            store.storage_health("123").unwrap()["guild_reserved_bytes"],
+            "80"
+        );
+        assert!(matches!(store.reconcile(now(), 60), Err(Error::Busy)));
+        drop(spool);
+        assert_eq!(
+            store.storage_health("123").unwrap()["guild_reserved_bytes"],
+            "0"
+        );
+        drop(slot);
+        assert!(store.reconcile(now(), 60).is_ok());
+    }
+    #[test]
+    fn crashed_reservation_is_reclaimed_only_after_slots_are_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 100, 100).unwrap();
+        let p = principal("123");
+        let op = Uuid::new_v4();
+        let slot = store.slot().unwrap();
+        let mut spool = store
+            .reserve_import(&p, op, 100, &check(&p, op), &Allow)
+            .unwrap();
+        spool.as_file_mut().write_all(b"partial").unwrap();
+        // Model persisted crash state without leaking an open descriptor.
+        let file = spool.file.take().unwrap();
+        let (_, path) = file.keep().unwrap();
+        std::mem::forget(spool);
+        assert!(matches!(store.reconcile(now(), 60), Err(Error::Busy)));
+        drop(slot);
+        let recovered = store.reconcile(now(), 60).unwrap();
+        assert_eq!(recovered.orphan_chunks, 1);
+        assert!(!path.exists());
+        assert_eq!(
+            store.storage_health("123").unwrap()["import_spool_count"],
+            0
+        );
     }
 }
