@@ -4,6 +4,8 @@ use chrono::Utc;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+#[path = "delta_web_intent_keys.rs"]
+pub mod delta_web_intent_keys;
 #[path = "delta_web_permissions.rs"]
 pub mod delta_web_permissions;
 #[path = "delta_web_voting.rs"]
