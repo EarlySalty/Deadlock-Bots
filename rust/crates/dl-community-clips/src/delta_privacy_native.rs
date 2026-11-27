@@ -176,9 +176,9 @@ pub async fn committed_status(
         JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id)=(p.guild_id,p.clip_id)
         JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=r.operation_key
         WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.actor_id=$3 AND p.input=$4 AND p.channel_id=$5
-        AND r.operation_key=$6 AND r.asset_ref=$7 AND r.consumed AND r.review_at IS NOT NULL AND c.rights='active'
+        AND r.operation_key=$6 AND r.asset_ref=$7 AND r.consumed AND r.review_at IS NOT NULL AND c.rights='active' AND r.actor_hash=community_clips.subject_hash($3) AND r.reviewer_hash=community_clips.subject_hash($8) AND r.channel_id=$5 AND c.provider='upload' AND c.source_id=r.asset_ref::text AND EXISTS(SELECT 1 FROM community_clips.grant_events ge JOIN community_clips.grant_attestations ga USING(guild_id,event_id) WHERE ge.guild_id=c.guild_id AND ge.grant_id=c.grant_id AND ge.kind='grant' AND ga.fingerprint=e.fingerprint) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=r.guild_id AND t.asset_ref=r.asset_ref::text)
         AND e.result->>'clip_id'=c.clip_id::text AND e.result->>'grant_id'=c.grant_id::text")
-        .bind(g).bind(op).bind(subject).bind(stored).bind(channel).bind(key).bind(asset).fetch_optional(&mut *tx).await.map_err(db)?;
+        .bind(g).bind(op).bind(subject).bind(stored).bind(channel).bind(key).bind(asset).bind(reviewer_subject).fetch_optional(&mut *tx).await.map_err(db)?;
     let (result, grant) = row.ok_or(Error::NotFound)?;
     crate::rights::attestation::require_grant(&mut tx, g, grant).await?;
     tx.commit().await.map_err(db)?;
@@ -292,8 +292,8 @@ pub async fn finish(
         crate::rights::attestation::require_grant(&mut tx, g, grant).await?;
         let clip: Uuid =
             serde_json::from_value(result["clip_id"].clone()).map_err(|_| Error::Rights)?;
-        let still_current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id)=(p.guild_id,p.clip_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND p.actor_id=$4 AND r.consumed AND r.asset_ref=$5 AND c.grant_id=$6 AND c.rights='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=p.guild_id AND t.asset_ref=r.asset_ref::text))")
-            .bind(g).bind(op).bind(clip).bind(subject).bind(asset).bind(grant).fetch_one(&mut *tx).await.map_err(db)?;
+        let still_current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id)=(p.guild_id,p.clip_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.clip_id=$3 AND p.actor_id=$4 AND r.consumed AND r.asset_ref=$5 AND c.grant_id=$6 AND c.rights='active' AND r.reviewer_hash=community_clips.subject_hash($7) AND r.actor_hash=community_clips.subject_hash($4) AND r.review_at IS NOT NULL AND r.operation_key=$8 AND r.channel_id=$9 AND p.channel_id=$9 AND c.provider='upload' AND c.source_id=r.asset_ref::text AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=p.guild_id AND t.asset_ref=r.asset_ref::text))")
+            .bind(g).bind(op).bind(clip).bind(subject).bind(asset).bind(grant).bind(reviewer_subject).bind(key).bind(channel).fetch_one(&mut *tx).await.map_err(db)?;
         if !still_current {
             return Err(Error::Rights);
         }
