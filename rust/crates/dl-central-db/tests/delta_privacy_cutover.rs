@@ -303,8 +303,15 @@ async fn protected_dm_verified_contract_backfill_generation_and_runtime_claim() 
     let second = dm::consent_generation(pool, user).await.unwrap().unwrap();
     assert_ne!(first, second);
     assert_eq!(dm::backfill_batch(pool, 100).await.unwrap(), 0);
-    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)")
-        .bind(raw).fetch_one(pool).await.unwrap());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)"
+        )
+        .bind(raw)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
     // Only a disposable fixture may establish the independently verified cutover.
     sqlx::query(
         "UPDATE core.dm_suppression_policy SET contract_ready=true,contract_verified_at=clock_timestamp(),contract_manifest_sha256=repeat('a',64) WHERE singleton",
@@ -328,7 +335,7 @@ async fn protected_dm_verified_contract_backfill_generation_and_runtime_claim() 
         dm::consent_generation(pool, user).await.unwrap().as_deref(),
         Some(second.as_str())
     );
-    let stale = "e9d64a02-1b12-45be-9a23-0ff9fd48372f";
+    let stale = "e9d64a02-1b12-45be-9a23-00ff9fd48372";
     let operation = "e9d64a02-1b12-45be-9a23-0ff9fd483730";
     assert!(
         !dm::confirm_dm_opt_in(pool, user, &first, stale)
