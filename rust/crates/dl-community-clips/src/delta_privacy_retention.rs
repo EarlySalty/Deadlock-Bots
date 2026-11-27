@@ -299,6 +299,145 @@ pub async fn original_decisions(
     Ok(decisions)
 }
 
+/// The exact stored export snapshot, not the mutable current project, is
+/// authoritative for ZIP rights. Unknown/missing snapshot facts never delete.
+pub async fn export_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    export: uuid::Uuid,
+    now: DateTime<Utc>,
+) -> Result<Decision, Error> {
+    let policy = ready_policy(tx).await?;
+    let row: Option<(i64, DateTime<Utc>, bool, bool)> = sqlx::query_as(
+        "SELECT e.revision,e.created_at,e.blocked,
+         CASE WHEN jsonb_typeof(e.manifest->'items')='array' THEN
+           jsonb_array_length(e.manifest->'items')>0 AND NOT EXISTS(
+             SELECT 1 FROM jsonb_array_elements(e.manifest->'items') item
+             WHERE NOT EXISTS(SELECT 1 FROM community_clips.guild_clips c
+              JOIN community_clips.effective_grants g USING(guild_id,grant_id)
+              WHERE c.guild_id=e.guild_id AND c.clip_id::text=item->>'clip_id'
+              AND c.grant_id::text=item->>'grant_id' AND c.rights='active'
+              AND g.status='active' AND g.revision::text=item->>'grant_revision'))
+         ELSE false END
+         FROM community_clips.exports e WHERE e.guild_id=$1 AND e.export_id=$2",
+    )
+    .bind(guild)
+    .bind(export)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    let (revision, anchor, blocked, valid) = row.ok_or(Error::NotFound)?;
+    let rights = if valid && !blocked {
+        RightsState::Valid
+    } else {
+        RightsState::Unknown
+    };
+    let hold = hold_for(tx, guild, "zip", &export.to_string()).await?;
+    Ok(policy.decide(
+        &Facts {
+            kind: DataKind::Zip,
+            subject_revision: revision,
+            rights,
+            anchor: Some(anchor),
+            publication_still_public: false,
+            active_need: None,
+            hold,
+            pending_ack: pending_for_guild(tx, guild).await?,
+            explicit_purpose_consent: false,
+        },
+        now,
+    ))
+}
+
+/// Conservative per-asset final/thumbnail retention: all uses need a confirmed
+/// publication anchor. Missing or unconfirmed use retains, not a guessed date.
+pub async fn final_decisions(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    asset: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<Decision>, Error> {
+    let policy = ready_policy(tx).await?;
+    let rows:Vec<(i64,Option<DateTime<Utc>>,bool)>=sqlx::query_as(
+       "SELECT u.project_revision,
+        (SELECT max(r.confirmed_at) FROM community_clips.media_public_refs r
+         JOIN community_clips.publication_intents i USING(guild_id,publication_id)
+         WHERE r.guild_id=u.guild_id AND r.asset_ref=u.asset_ref
+         AND (i.upload_id=u.upload_id OR i.thumbnail_upload_id=u.upload_id)),
+        EXISTS(SELECT 1 FROM community_clips.publication_intents i
+          JOIN community_clips.publications p USING(guild_id,publication_id)
+          WHERE i.guild_id=u.guild_id AND (i.upload_id=u.upload_id OR i.thumbnail_upload_id=u.upload_id)
+          AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain'))
+        FROM community_clips.verified_uploads u WHERE u.guild_id=$1 AND u.asset_ref=$2 ORDER BY u.upload_id"
+    ).bind(guild).bind(asset).fetch_all(&mut **tx).await.map_err(db)?;
+    if rows.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let hold = hold_for(tx, guild, "final", asset).await?;
+    let pending = pending_for_guild(tx, guild).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(revision, anchor, inflight)| {
+            policy.decide(
+                &Facts {
+                    kind: DataKind::FinalVideo,
+                    subject_revision: revision,
+                    rights: if inflight {
+                        RightsState::Unknown
+                    } else {
+                        RightsState::Valid
+                    },
+                    anchor,
+                    publication_still_public: false,
+                    active_need: None,
+                    hold: hold.clone(),
+                    pending_ack: pending,
+                    explicit_purpose_consent: false,
+                },
+                now,
+            )
+        })
+        .collect())
+}
+async fn ready_policy(tx: &mut Transaction<'_, Postgres>) -> Result<Policy, Error> {
+    let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    if !ready {
+        return Err(Error::Forbidden);
+    }
+    Policy::load(tx).await
+}
+async fn hold_for(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    kind: &str,
+    object: &str,
+) -> Result<Option<Hold>, Error> {
+    let row: Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT approved_at,review_at,expires_at FROM community_clips.retention_holds
+         WHERE guild_id=$1 AND object_kind=$2 AND object_ref=$3",
+    )
+    .bind(guild)
+    .bind(kind)
+    .bind(object)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(row.map(|(approved_at, review_at, expires_at)| Hold {
+        approved_at,
+        review_at,
+        expires_at,
+    }))
+}
+/// When exact subject attribution cannot be proven, hold the whole tenant
+/// rather than dropping an object needed by a pending erasure delivery.
+async fn pending_for_guild(tx: &mut Transaction<'_, Postgres>, guild: &str) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL)")
+      .bind(guild).fetch_one(&mut **tx).await.map_err(db)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
