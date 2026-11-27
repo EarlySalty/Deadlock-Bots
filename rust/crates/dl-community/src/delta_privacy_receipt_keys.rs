@@ -1,6 +1,6 @@
 //! Purpose-specific key ring for Scout ACK receipts. The caller supplies the
 //! protected Infisical/KMS snapshot; no environment fallback or default key.
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,22 +188,18 @@ mod tests {
     #[test]
     fn invalid_key_configuration_has_no_fallback() {
         assert!(ReceiptKeys::from_protected_snapshot("{}").is_err());
-        assert!(
-            ReceiptKeys::from_protected_snapshot(
-                &serde_json::json!({"active_version":2,"keys":[{"version":1,
+        assert!(ReceiptKeys::from_protected_snapshot(
+            &serde_json::json!({"active_version":2,"keys":[{"version":1,
                 "key_base64":STANDARD.encode([1u8;32])}]})
-                .to_string()
-            )
-            .is_err()
-        );
-        assert!(
-            ReceiptKeys::from_protected_snapshot(
-                &serde_json::json!({"active_version":1,"keys":[{"version":1,
+            .to_string()
+        )
+        .is_err());
+        assert!(ReceiptKeys::from_protected_snapshot(
+            &serde_json::json!({"active_version":1,"keys":[{"version":1,
                 "key_base64":STANDARD.encode([1u8;32])},{"version":1,
                 "key_base64":STANDARD.encode([2u8;32])}]})
-                .to_string()
-            )
-            .is_err()
-        );
+            .to_string()
+        )
+        .is_err());
     }
 }
