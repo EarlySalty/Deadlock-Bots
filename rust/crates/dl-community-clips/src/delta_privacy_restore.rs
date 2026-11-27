@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 #[path = "delta_privacy_scout_journal.rs"]
 pub mod scout_journal;
+#[path = "delta_privacy_twitch_recovery.rs"]
+pub mod twitch_recovery;
 
 const MAX_SEALED: usize = 1024 * 1024;
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -537,6 +539,33 @@ pub trait ReplayConsumer: Send + Sync {
     ) -> Result<(), Error>;
 }
 impl VerifiedArchive<'_> {
+    async fn require_bound_archive(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        restore: Uuid,
+    ) -> Result<(), Error> {
+        let expected: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+          JOIN community_clips.privacy_restore_requirements r USING(restore_id)
+          WHERE f.singleton AND f.blocked AND f.restore_id=$1 AND r.stream=$2 AND r.backup_id=$3
+          AND r.start_sequence=$4 AND r.start_tail=$5 AND r.end_sequence=$6 AND r.end_tail=$7)",
+        )
+        .bind(restore)
+        .bind(self.stream.name())
+        .bind(self.backup_id)
+        .bind(self.start)
+        .bind(self.start_tail.as_slice())
+        .bind(self.through)
+        .bind(self.end_tail.as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+        if !expected {
+            return Err(Error::Rights);
+        }
+        Ok(())
+    }
+
     /// Restore remains blocked; each event's mutation and exact receipt are
     /// atomically committed by the caller. The caller must supply a consumer
     /// for this archive's stream, not replay a Twitch event into Central.
@@ -573,6 +602,7 @@ impl VerifiedArchive<'_> {
         if !allowed || consumer.stream() != self.stream {
             return Err(Error::Forbidden);
         }
+        self.require_bound_archive(tx, restore).await?;
         sqlx::query("INSERT INTO community_clips.privacy_replay_batches(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail)
             VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(restore_id,stream) DO NOTHING")
             .bind(restore).bind(self.stream.name()).bind(self.backup_id).bind(self.start).bind(self.start_tail.as_slice())
@@ -828,6 +858,10 @@ mod tests {
         let end = checkpoint(&k, backup, 2, k.verify_entry(&second).unwrap());
         let events = vec![first, second];
         let archive = verify(&k, &start, &end, &events).unwrap();
+        sqlx::query("INSERT INTO community_clips.privacy_restore_requirements(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail,coverage_manifest_sha256)
+          VALUES($1,'central',$2,$3,$4,$5,$6,$7)")
+          .bind(restore).bind(backup).bind(start.through).bind(start.tail.as_slice()).bind(end.through).bind(end.tail.as_slice()).bind(Sha256::digest(checkpoint_bytes(&end).unwrap()).to_vec())
+          .execute(&mut *tx).await.unwrap();
         assert!(archive
             .replay(
                 &mut tx,

@@ -528,7 +528,10 @@ BEGIN
  OR (NEW.start_sequence=0 AND NEW.start_tail<>decode(repeat('00',32),'hex'))
  OR (NEW.start_sequence=NEW.end_sequence AND NEW.start_tail<>NEW.end_tail)
  OR NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
-   WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id)
+   JOIN community_clips.privacy_restore_requirements r USING(restore_id)
+   WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id AND r.stream=NEW.stream
+   AND (r.backup_id,r.start_sequence,r.start_tail,r.end_sequence,r.end_tail) IS NOT DISTINCT FROM
+       (NEW.backup_id,NEW.start_sequence,NEW.start_tail,NEW.end_sequence,NEW.end_tail))
  THEN RAISE EXCEPTION 'replay batch outside bound restore' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $batch$;
@@ -792,6 +795,8 @@ BEGIN
  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
  RETURN NEW;
 END $scout_recovery$;
+CREATE TRIGGER privacy_journal_recovery_bound BEFORE INSERT ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
 CREATE TRIGGER scout_recovery_epoch BEFORE INSERT OR UPDATE ON community.scout_privacy_epochs
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
 CREATE TRIGGER scout_recovery_pending BEFORE INSERT OR UPDATE OR DELETE ON community.scout_privacy_outbox
@@ -808,5 +813,57 @@ DO $scout_recovery_acl$ BEGIN
    GRANT SELECT,INSERT,DELETE ON community.scout_privacy_outbox TO ccs_privacy_restore;
    GRANT UPDATE(ack_key_version,ack_subject_tag) ON community.scout_privacy_outbox TO ccs_privacy_restore;
    GRANT SELECT,INSERT ON community.scout_privacy_ack_receipts TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community_clips.privacy_journal_outbox TO ccs_privacy_restore;
  END IF;
 END $scout_recovery_acl$;
+
+-- A recovery run is bound by the independent backup authority before
+-- replaying any event. A valid older archive cannot select its own target.
+CREATE TABLE community_clips.privacy_restore_requirements (
+ restore_id uuid NOT NULL,
+ stream text NOT NULL CHECK(stream IN ('central','twitch')),
+ backup_id uuid NOT NULL CHECK(backup_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ start_sequence bigint NOT NULL CHECK(start_sequence>=0),
+ start_tail bytea NOT NULL CHECK(octet_length(start_tail)=32),
+ end_sequence bigint NOT NULL CHECK(end_sequence>=start_sequence),
+ end_tail bytea NOT NULL CHECK(octet_length(end_tail)=32),
+ coverage_manifest_sha256 bytea NOT NULL CHECK(octet_length(coverage_manifest_sha256)=32),
+ PRIMARY KEY(restore_id,stream)
+);
+CREATE FUNCTION community_clips.guard_privacy_restore_requirement() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $req$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id)
+ OR (NEW.start_sequence=0 AND NEW.start_tail<>decode(repeat('00',32),'hex'))
+ OR (NEW.start_sequence=NEW.end_sequence AND NEW.start_tail<>NEW.end_tail)
+ THEN RAISE EXCEPTION 'restore requirement not bound' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $req$;
+CREATE TRIGGER privacy_restore_requirement_bound BEFORE INSERT ON community_clips.privacy_restore_requirements FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_restore_requirement();
+CREATE TRIGGER privacy_restore_requirement_immutable BEFORE UPDATE OR DELETE ON community_clips.privacy_restore_requirements FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_restore_requirement_no_truncate BEFORE TRUNCATE ON community_clips.privacy_restore_requirements FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.privacy_restore_requirements FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_restore_requirement() FROM PUBLIC;
+DO $acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT SELECT ON community_clips.privacy_restore_requirements TO ccs_privacy_restore;
+ END IF;
+END $acl$;
+-- No complete domain release proof is implemented yet. Once a real restore
+-- has a bound requirement, it cannot be unblocked by a mere row update or
+-- Scout-only proof. Fresh-install handling remains unchanged.
+CREATE FUNCTION community_clips.guard_privacy_restore_release() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $release$
+BEGIN
+ IF NOT NEW.blocked AND (OLD.required_through>0 OR NEW.required_through>0 OR EXISTS(
+     SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id IN (OLD.restore_id,NEW.restore_id)))
+ THEN RAISE EXCEPTION 'complete independently verified domain restore proof unavailable' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $release$;
+CREATE TRIGGER privacy_restore_release_guard BEFORE UPDATE ON community_clips.privacy_restore_fence FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_restore_release();
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_restore_release() FROM PUBLIC;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+ VALUES ('community_clips','privacy_restore_requirements','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent backup anchor'),
+ ('community_clips','privacy_restore_requirements','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent terminal recovery anchor'),
+ ('community_clips','privacy_restore_requirements','coverage_manifest_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent required recovery coverage manifest digest');
