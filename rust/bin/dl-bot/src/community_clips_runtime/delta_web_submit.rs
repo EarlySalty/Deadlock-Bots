@@ -21,7 +21,7 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const CHUNK_LIMIT: usize = 1024 * 1024;
+const CHUNK_LIMIT: usize = e::store::CHUNK_BYTES as usize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -47,9 +47,13 @@ pub enum Source {
 pub struct Intent {
     pub operation_id: Uuid,
     pub license_version: String,
+    pub policy_revision: i64,
+    pub wording_hash: String,
     pub age_18: bool,
     pub rights_confirmed: bool,
     pub third_party_rights: bool,
+    pub music_cleared: bool,
+    pub scope_confirmed: bool,
     pub credit_name: String,
     pub credit_platform: String,
     pub source: Source,
@@ -58,6 +62,8 @@ pub struct Intent {
 pub struct Configuration {
     pub license_version: String,
     pub license_url: String,
+    pub policy_revision: i64,
+    pub wording_hash: String,
     pub max_upload_bytes: String,
     pub providers: Vec<Provider>,
     pub file_upload: bool,
@@ -216,12 +222,20 @@ fn validate(intent: &Intent, cfg: &Configuration) -> Result<(), PortError> {
         || !intent.age_18
         || !intent.rights_confirmed
         || !intent.third_party_rights
+        || !intent.music_cleared
+        || !intent.scope_confirmed
         || !bounded(&intent.credit_name, 100)
         || !bounded(&intent.credit_platform, 32)
     {
         return Err(Error::Invalid.into());
     }
-    if !bounded(&cfg.license_version, 40) || intent.license_version != cfg.license_version {
+    if !bounded(&cfg.license_version, 40)
+        || intent.license_version != cfg.license_version
+        || cfg.policy_revision <= 0
+        || intent.policy_revision != cfg.policy_revision
+        || !e::valid_sha(&cfg.wording_hash)
+        || intent.wording_hash != cfg.wording_hash
+    {
         return Err(Error::Rights.into());
     }
     match &intent.source {
