@@ -1238,6 +1238,24 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     {
         tracing::warn!("Grant evidence key authority unavailable; new rights denied");
     }
+    if !dl_core::token_snapshot::value("CCS_WEB_INTENT_KEYS")
+        .is_some_and(|v| dl_community_clips::rights::web_intent::initialize(v).is_ok()) {
+        tracing::warn!("Web intent key authority unavailable; new submission denied");
+    }
+    let privacy_backfill_pool = central_pool.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100).await.is_err() {
+                tracing::warn!("DM suppression backfill pending");
+            }
+            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50).await.is_err() {
+                tracing::warn!("Grant evidence backfill pending");
+            }
+        }
+    });
     let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
         .and_then(|value| dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok())
         .map(Arc::new);
