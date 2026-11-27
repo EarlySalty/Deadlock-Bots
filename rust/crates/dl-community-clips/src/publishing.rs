@@ -548,8 +548,22 @@ impl Publisher {
         let (mut tx, enabled) = self.lock_any(guild).await?;
         let enabled = enabled && host_enabled;
         let g = guild.as_str();
-        let authorized:bool=sqlx::query_scalar("SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1")
-            .bind(g).bind(actor).bind(roles).fetch_one(&mut *tx).await.map_err(db)?;
+        let permission = match action {
+            "inspect" => "operator.inspect",
+            "retry" => "operator.retry",
+            "resolve" | "cancel" | "escalate" | "erase" | "compensate" => "operator.resolve",
+            _ => return Err(Error::Invalid),
+        };
+        let permission_revision: Option<i64> =
+            sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,$4)")
+                .bind(g)
+                .bind(actor)
+                .bind(roles)
+                .bind(permission)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        let authorized = permission_revision.is_some();
         if !authorized {
             return Err(Error::Forbidden);
         }

@@ -173,15 +173,22 @@ impl PgAuthority {
         tx: &mut Transaction<'_, Postgres>,
         p: &Principal,
         m: &Member,
-        read: bool,
+        action: &str,
     ) -> Result<()> {
         let id = p
             .actor_id
             .strip_prefix("discord:")
             .ok_or(Error::Forbidden)?;
-        let allowed:bool=sqlx::query_scalar("SELECT owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false) OR $4 FROM community_clips.guild_settings WHERE guild_id=$1")
-            .bind(&p.guild_id).bind(id).bind(&m.roles).bind(read&&m.dashboard_read).fetch_one(&mut **tx).await.map_err(db)?;
-        permit(allowed)
+        let revision: Option<i64> =
+            sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,$4)")
+                .bind(&p.guild_id)
+                .bind(id)
+                .bind(&m.roles)
+                .bind(action)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db)?;
+        permit(revision.is_some())
     }
     async fn project(
         &self,
@@ -394,7 +401,7 @@ impl PgAuthority {
         self.runtime.block_on(async{
             let m=self.member(reviewer).await?;
             let mut tx=self.lock(reviewer,true).await?;
-            self.role(&mut tx,reviewer,&m,false).await?;
+            self.role(&mut tx,reviewer,&m,"approve").await?;
             let n=sqlx::query("UPDATE community_clips.media_submission_receipts SET review_at=coalesce(review_at,clock_timestamp()),reviewer_hash=coalesce(reviewer_hash,community_clips.subject_hash($3)) WHERE guild_id=$1 AND asset_ref=$2 AND NOT consumed AND checksum IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects s WHERE s.subject_hash=media_submission_receipts.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=$1 AND t.asset_ref=$2::text)")
             .bind(&reviewer.guild_id).bind(id).bind(&reviewer.actor_id).execute(&mut *tx).await.map_err(db)?;
             permit(n.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(())
@@ -537,9 +544,9 @@ impl Gate for PgAuthority {
             let member=if matches!(c.action,Action::Upload|Action::Preview|Action::Export) || (c.action==Action::Import&&p.actor_id!="service:media"){Some(self.member(p).await?)}else{None};
             let mut tx=self.lock_mode(p,c.action!=Action::Retention,c.action==Action::Preview).await?;
             match c.action {
-                Action::Upload=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,false).await?;self.project(&mut tx,p,c.resource,rev(c.revision)?).await?;}
-                Action::Preview=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,true).await?;self.preview_row(&mut tx,p,c.resource,Some(rev(c.revision)?),Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
-                Action::Export=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,false).await?;self.export_row(&mut tx,p,c.resource,Some(rev(c.revision)?),c.asset).await?;}
+                Action::Upload=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"upload").await?;self.project(&mut tx,p,c.resource,rev(c.revision)?).await?;}
+                Action::Preview=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"read").await?;self.preview_row(&mut tx,p,c.resource,Some(rev(c.revision)?),Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
+                Action::Export=>{self.role(&mut tx,p,member.as_ref().ok_or(Error::Forbidden)?,"export").await?;self.export_row(&mut tx,p,c.resource,Some(rev(c.revision)?),c.asset).await?;}
                 Action::Import=>self.import_allowed(&mut tx,c).await?,
                 Action::PublishRead=>{self.publisher_row(&mut tx,p,c.resource,rev(c.revision)?,c.lease.ok_or(Error::Forbidden)?,None,Some(c.asset.ok_or(Error::Forbidden)?)).await?;}
                 Action::Retention=>{
@@ -557,7 +564,7 @@ impl Authority for PgAuthority {
         self.runtime.block_on(async {
             let m=self.member(p).await?;
             let mut tx = self.lock(p, true).await?;
-            self.role(&mut tx, p,&m,false).await?;
+            self.role(&mut tx, p,&m,"upload").await?;
             let r: i64 = sqlx::query_scalar(
                 "SELECT revision FROM community_clips.projects WHERE guild_id=$1 AND project_id=$2",
             )
@@ -579,7 +586,7 @@ impl Authority for PgAuthority {
         self.runtime.block_on(async {
             let m = self.member(p).await?;
             let mut tx = self.lock_mode(p, true, true).await?;
-            self.role(&mut tx, p, &m, true).await?;
+            self.role(&mut tx, p, &m, "read").await?;
             let r = self.preview_row(&mut tx, p, id, None, None).await?;
             let id = Uuid::parse_str(&r.try_get::<String, _>("blob_ref").map_err(db)?)
                 .map_err(|_| Error::Storage)?;
@@ -593,7 +600,7 @@ impl Authority for PgAuthority {
         self.runtime.block_on(async {
             let m = self.member(p).await?;
             let mut tx = self.lock(p, true).await?;
-            self.role(&mut tx, p, &m, false).await?;
+            self.role(&mut tx, p, &m, "export").await?;
             let r = self.export_row(&mut tx, p, id, None, None).await?;
             let v = ExportSnapshot {
                 export_id: id,
@@ -607,7 +614,7 @@ impl Authority for PgAuthority {
         })
     }
     fn branding(&self, p: &Principal) -> Result<Branding> {
-        self.runtime.block_on(async{let m=self.member(p).await?;let mut tx=self.lock_mode(p,true,true).await?;self.role(&mut tx,p,&m,false).await?;
+        self.runtime.block_on(async{let m=self.member(p).await?;let mut tx=self.lock_mode(p,true,true).await?;self.role(&mut tx,p,&m,"export").await?;
             let r=sqlx::query("SELECT community_pitch,invite_url,standard_hashtags FROM community_clips.guild_settings WHERE guild_id=$1").bind(&p.guild_id).fetch_one(&mut *tx).await.map_err(db)?;
             let v=Branding{community_pitch:r.try_get::<Option<String>,_>("community_pitch").map_err(db)?.unwrap_or_default(),invite_url:r.try_get::<Option<String>,_>("invite_url").map_err(db)?.unwrap_or_default(),hashtags:r.try_get::<Vec<String>,_>("standard_hashtags").map_err(db)?.join(" "),logo_png:None};
             tx.commit().await.map_err(db)?;Ok(v)})
