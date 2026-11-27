@@ -528,8 +528,15 @@ pub async fn bind_upload(
     Ok(())
 }
 /// Trusted MEDIA adapter uses the already-held tenant and privacy transaction.
-pub async fn bind_upload_locked(tx: &mut Transaction<'_, Postgres>, actor: &Actor, op: Uuid, upload: Uuid) -> Result<(), Error> {
-    if upload.is_nil() { return Err(Error::Invalid); }
+pub async fn bind_upload_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    op: Uuid,
+    upload: Uuid,
+) -> Result<(), Error> {
+    if upload.is_nil() {
+        return Err(Error::Invalid);
+    }
     let Status::Pending(s) = current(tx, actor, op).await? else {
         return Err(Error::Rights);
     };

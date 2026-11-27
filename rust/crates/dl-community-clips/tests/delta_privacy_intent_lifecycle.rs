@@ -59,14 +59,16 @@ async fn pending_intent_expiry_is_bounded_scrub_and_irreversible() {
     assert!(sqlx::query("UPDATE community_clips.submission_intents SET cancelled_at=NULL,
       actor_id='discord:42',creator_id='twitch:123',input='{}'::jsonb WHERE guild_id='123' AND operation_id=$1")
       .bind(one).execute(pool).await.is_err());
-    assert!(sqlx::query(
-        "UPDATE community_clips.submission_intents SET expires_epoch=expires_epoch+600
+    assert!(
+        sqlx::query(
+            "UPDATE community_clips.submission_intents SET expires_epoch=expires_epoch+600
        WHERE guild_id='123' AND operation_id=$1"
-    )
-    .bind(two)
-    .execute(pool)
-    .await
-    .is_err());
+        )
+        .bind(two)
+        .execute(pool)
+        .await
+        .is_err()
+    );
     assert!(sqlx::query("DELETE FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
       .bind(one).execute(pool).await.is_err());
     assert!(sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input)

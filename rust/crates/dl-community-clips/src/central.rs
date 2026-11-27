@@ -91,8 +91,15 @@ impl Central {
                 if grant["ingest_current"].as_bool() == Some(true) {
                     let id: Uuid = serde_json::from_value(grant["grant_id"].clone())
                         .map_err(|_| Error::Storage)?;
+                    // Preserve self-inspection even if a SQL evidence check aborts its savepoint.
                     let mut check = tx.begin().await.map_err(db)?;
-                    match crate::rights::attestation::require_grant(&mut check, actor.guild_id.as_str(), id).await {
+                    match crate::rights::attestation::require_grant(
+                        &mut check,
+                        actor.guild_id.as_str(),
+                        id,
+                    )
+                    .await
+                    {
                         Ok(()) => check.commit().await.map_err(db)?,
                         Err(_) => {
                             check.rollback().await.map_err(db)?;
