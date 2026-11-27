@@ -1296,7 +1296,7 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
     println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
     if std::env::var("CCS18_DRAIN_REGRESSION").as_deref() == Ok("1") {
-        drain_regression(&pool, pid).await;
+        drain_regression(&pool, pid, &guild, &fan, &mux, &runtime).await;
     }
     if std::env::var("CCS17_MONITOR").as_deref() == Ok("1")
         || std::env::var("CCS18_SOAK").as_deref() == Ok("1")
@@ -1681,16 +1681,24 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
 // Test-only drain accounting. Only the exact initial, validated publication
 // retention schedule may remain pending; future retries are never exempt.
 async fn drain_snapshot(pool: &sqlx::PgPool, publication: Uuid) -> Vec<Value> {
+    let mut conn = pool.acquire().await.unwrap();
+    drain_snapshot_conn(&mut conn, publication).await
+}
+async fn drain_snapshot_conn(conn: &mut sqlx::PgConnection, publication: Uuid) -> Vec<Value> {
     sqlx::query_scalar::<_,Value>(r#"SELECT jsonb_build_object(
-        'event_id',o.event_id,'request_id',o.request_id,'event_type',o.event_type,
+        'event_id',o.event_id,
+        'request_id',CASE WHEN o.request_id ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN o.request_id ELSE '[redacted]' END,
+        'event_type',CASE WHEN o.event_type IN ('discord.announce','creator.notify','team.alert','publication.public','retention.due','grant.changed','source.upserted','clip.blocked','project.changed','export.ready','publication.processing','publication.failed','publication.uncertain') THEN o.event_type ELSE '[unknown]' END,
         'occurred_at',o.occurred_at,'not_before',o.not_before,'attempts',o.attempts,
         'generation',o.lease_generation,'lease_until',o.lease_until,
-        'dead_letter',o.dead_letter,'delivered_at',o.delivered_at,
-        'reason',o.payload->>'reason','asset_ref',o.payload->>'asset_ref',
-        'payload_not_before',o.payload->>'not_before',
-        'receipts',(SELECT coalesce(jsonb_agg(d.consumer ORDER BY d.consumer),'[]')
+        'dead_letter',o.dead_letter,'delivered_at',o.delivered_at,'payload_redacted',o.payload='{}'::jsonb,
+        'reason',CASE WHEN o.payload->>'reason'='published_ttl' THEN 'published_ttl' END,
+        'asset_ref',CASE WHEN o.payload->>'asset_ref' ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN o.payload->>'asset_ref' END,
+        'payload_not_before',CASE WHEN o.event_type='retention.due' AND o.payload->>'not_before' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$' THEN o.payload->>'not_before' END,
+        'receipts',(SELECT coalesce(jsonb_agg(CASE WHEN d.consumer IN ('community-clips-fanout-v1','community-clips-media-retention','community-clips-ledger','community-clips-discord','community-clips-off-uncertain','community-clips-off-cancelled') THEN d.consumer ELSE '[unknown]' END ORDER BY d.consumer),'[]')
           FROM community_clips.delivery_log d WHERE (d.guild_id,d.event_id)=(o.guild_id,o.event_id)),
         'scheduled',CASE WHEN o.event_type='retention.due' AND o.payload->>'reason'='published_ttl'
+          AND o.request_id ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
           AND o.attempts=0 AND o.lease_generation=0 AND o.lease_until IS NULL
           AND NOT o.dead_letter AND o.delivered_at IS NULL
           AND o.not_before>clock_timestamp()+interval '180 seconds'
@@ -1699,12 +1707,15 @@ async fn drain_snapshot(pool: &sqlx::PgPool, publication: Uuid) -> Vec<Value> {
           AND EXISTS(SELECT 1 FROM community_clips.publication_items i
             JOIN community_clips.guild_clips c USING(guild_id,clip_id)
             JOIN community_clips.sources s USING(guild_id,provider,source_id)
-            WHERE i.guild_id=o.guild_id AND i.publication_id=$1 AND s.blob_ref=o.payload->>'asset_ref')
-          THEN coalesce(abs(extract(epoch FROM ((o.payload->>'not_before')::timestamptz-o.not_before)))<=0.000001,false)
+            WHERE i.guild_id=o.guild_id AND i.publication_id=$1 AND
+              (s.blob_ref=o.payload->>'asset_ref' OR (s.provider='upload' AND s.source_id=o.payload->>'asset_ref')))
+          AND EXISTS(SELECT 1 FROM community_clips.media_public_refs r WHERE r.guild_id=o.guild_id
+            AND r.publication_id=$1 AND r.asset_ref=o.payload->>'asset_ref')
+          THEN CASE WHEN pg_input_is_valid(o.payload->>'not_before','timestamp with time zone') THEN coalesce(abs(extract(epoch FROM ((o.payload->>'not_before')::timestamptz-o.not_before)))<=0.000001,false) ELSE false END
           ELSE false END)
         FROM community_clips.outbox o WHERE o.guild_id='123'
         AND (o.delivered_at IS NULL OR o.dead_letter) ORDER BY o.event_id"#)
-        .bind(publication).fetch_all(pool).await.unwrap()
+        .bind(publication).fetch_all(conn).await.unwrap()
 }
 fn scheduled_baseline(rows: &[Value]) -> Vec<Value> {
     let expected: Vec<_> = rows
@@ -1718,12 +1729,20 @@ fn scheduled_baseline(rows: &[Value]) -> Vec<Value> {
         "expected exactly two published-original retention schedules: {rows:?}"
     );
     assert_ne!(expected[0]["asset_ref"], expected[1]["asset_ref"]);
+    assert_eq!(expected[0]["request_id"], expected[1]["request_id"]);
     expected
 }
 fn drain_complete(rows: &[Value], expected: &[Value]) -> bool {
     rows == expected && expected.len() == 2 && expected.iter().all(|r| r["scheduled"] == true)
 }
-async fn drain_regression(pool: &sqlx::PgPool, publication: Uuid) {
+async fn drain_regression(
+    pool: &sqlx::PgPool,
+    publication: Uuid,
+    guild: &Snowflake,
+    fan: &a::worker::Worker,
+    mux: &fanout::Mux,
+    runtime: &Runtime,
+) {
     let rows = drain_snapshot(pool, publication).await;
     let expected = scheduled_baseline(&rows);
     assert_eq!(rows.len(), 2, "old drain would reject both future events");
@@ -1760,6 +1779,133 @@ async fn drain_regression(pool: &sqlx::PgPool, publication: Uuid) {
             .unwrap();
     assert_eq!(claimable, 0);
     assert_eq!(drain_snapshot(pool, publication).await, expected);
+    println!("CCS18 DRAIN BASELINE {}", json!(expected));
+    let id = Uuid::parse_str(expected[0]["event_id"].as_str().unwrap()).unwrap();
+    let asset = expected[0]["asset_ref"].as_str().unwrap();
+    let control = expected[1]["asset_ref"].as_str().unwrap();
+    // Real database negative cases, rolled back individually. The old
+    // snapshot comparison tests alone could miss a SQL-classification bug.
+    for (name, statement) in [
+        ("due", "UPDATE community_clips.outbox SET not_before=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND event_id=$1"),
+        ("changed_due", "UPDATE community_clips.outbox SET not_before=not_before+interval '1 day' WHERE guild_id='123' AND event_id=$1"),
+        ("retry", "UPDATE community_clips.outbox SET attempts=1,not_before=clock_timestamp()+interval '1 hour' WHERE guild_id='123' AND event_id=$1"),
+        ("lease", "UPDATE community_clips.outbox SET lease_until=clock_timestamp()+interval '60 seconds' WHERE guild_id='123' AND event_id=$1"),
+        ("generation", "UPDATE community_clips.outbox SET lease_generation=1 WHERE guild_id='123' AND event_id=$1"),
+        ("dead_letter", "UPDATE community_clips.outbox SET dead_letter=true WHERE guild_id='123' AND event_id=$1"),
+        ("unknown_type", "UPDATE community_clips.outbox SET event_type='fixture.unknown' WHERE guild_id='123' AND event_id=$1"),
+        ("extra_unknown", "INSERT INTO community_clips.outbox(guild_id,event_id,request_id,event_type,payload) SELECT guild_id,gen_random_uuid(),request_id,'fixture.unknown','{}'::jsonb FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1"),
+        ("partial_receipt", "INSERT INTO community_clips.delivery_log(guild_id,event_id,consumer) VALUES('123',$1,'community-clips-media-retention')"),
+    ] {
+        let mut tx=pool.begin().await.unwrap();
+        assert_eq!(sqlx::query(statement).bind(id).execute(&mut *tx).await.unwrap().rows_affected(),1);
+        let changed=drain_snapshot_conn(&mut *tx,publication).await;
+        assert!(!drain_complete(&changed,&expected),"accepted real database case {name}");
+        tx.rollback().await.unwrap();
+        assert_eq!(drain_snapshot(pool,publication).await,expected);
+        println!("CCS18 DRAIN SQL NEGATIVE PASS {name}");
+    }
+    // Controlled time ONLY in the short, isolated regression fixture.
+    // Move exactly one genuine publication schedule and corresponding
+    // authoritative public-ref timestamp onto a near-future test timeline.
+    // No clock change, no production migration, no fake ACK, no soak use.
+    assert_eq!(std::env::var("CCS18_DRAIN_REGRESSION").as_deref(), Ok("1"));
+    assert_ne!(std::env::var("CCS18_SOAK").as_deref(), Ok("1"));
+    let mut tx = pool.begin().await.unwrap();
+    let due: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp()+interval '5 seconds'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(sqlx::query("UPDATE community_clips.outbox SET occurred_at=$2-interval '14 days',not_before=$2,payload=jsonb_set(payload,'{not_before}',to_jsonb($2::timestamptz)) WHERE guild_id='123' AND event_id=$1 AND attempts=0 AND lease_generation=0 AND delivered_at IS NULL AND NOT dead_letter").bind(id).bind(due).execute(&mut *tx).await.unwrap().rows_affected(),1);
+    assert_eq!(sqlx::query("UPDATE community_clips.media_public_refs SET confirmed_at=$3-interval '14 days' WHERE guild_id='123' AND publication_id=$1 AND asset_ref=$2").bind(publication).bind(asset).bind(due).execute(&mut *tx).await.unwrap().rows_affected(),1);
+    tx.commit().await.unwrap();
+    assert!(
+        !fan.run_once(guild, mux).await.unwrap(),
+        "future event claimed prematurely"
+    );
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id='123' AND asset_ref=$1)").bind(asset).fetch_one(pool).await.unwrap());
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let ready:bool=sqlx::query_scalar("SELECT not_before<=clock_timestamp() FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "controlled due boundary not reached"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!drain_complete(
+        &drain_snapshot(pool, publication).await,
+        &expected
+    ));
+    // Probe a real claim and stale ACK inside an isolated rolled-back transaction;
+    // the actual worker below still has to claim and deliver the genuine event.
+    let mut tx = pool.begin().await.unwrap();
+    let claimed: (Uuid, i64) = sqlx::query_as(
+        "SELECT event_id,lease_generation FROM community_clips.claim_outbox_mode('123',60,true)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(claimed, (id, 1));
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT community_clips.ack_outbox('123',$1,0)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert!(
+        fan.run_once(guild, mux).await.unwrap(),
+        "due event not processed"
+    );
+    let ack: (i32,i64,bool,bool,bool)=sqlx::query_as("SELECT attempts,lease_generation,delivered_at IS NOT NULL,lease_until IS NULL,dead_letter FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1").bind(id).fetch_one(pool).await.unwrap();
+    assert_eq!(ack, (1, 1, true, true, false));
+    let receipts:Vec<String>=sqlx::query_scalar("SELECT consumer FROM community_clips.delivery_log WHERE guild_id='123' AND event_id=$1 ORDER BY consumer").bind(id).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        receipts,
+        vec![
+            "community-clips-fanout-v1".to_owned(),
+            "community-clips-media-retention".to_owned()
+        ]
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id='123' AND asset_ref=$1)").bind(asset).fetch_one(pool).await.unwrap(),"retention not committed");
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id='123' AND asset_ref=$1)").bind(control).fetch_one(pool).await.unwrap(),"unaged control retired");
+    let store = runtime.worker.store.clone();
+    let inventory = tokio::task::spawn_blocking(move || store.inventory("123").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !inventory.iter().any(|r| r.asset.to_string() == asset),
+        "retired original remains in inventory"
+    );
+    assert!(
+        inventory.iter().any(|r| r.asset.to_string() == control),
+        "unaged control missing"
+    );
+    assert!(
+        !fan.run_once(guild, mux).await.unwrap(),
+        "duplicate claim or control claimed"
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT community_clips.ack_outbox('123',$1,1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "duplicate ACK accepted"
+    );
+    assert_eq!(
+        drain_snapshot(pool, publication).await,
+        vec![expected[1].clone()]
+    );
+    println!(
+        "CCS18 DRAIN DUE ACK PASS {}",
+        json!({"event_id":id,"asset_ref":asset,"due":due,"attempts":ack.0,"generation":ack.1,"receipts":receipts,"retired":true,"control_preserved":true})
+    );
     println!("CCS18 DRAIN REGRESSION PASS {}", json!(expected));
 }
 
@@ -2413,6 +2559,45 @@ async fn soak18(
             >= 1
     );
     f.close().await;
+    // Final erasure can emit local ledger work. The already-proven 14-day
+    // schedules remain valid even when E has retired the underlying asset.
+    // A delivered row redacted by erasure is terminal evidence, not pending
+    // work; a still-undelivered dead letter is never exempt. Independent
+    // pre-teardown verification also checks prior ACKs of redacted rows.
+    let final_limit = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let rows = drain_snapshot(pool, pid).await;
+        let pending: Vec<_> = rows
+            .iter()
+            .filter(|r| r["delivered_at"].is_null())
+            .cloned()
+            .collect();
+        let terminal_redactions_ok =
+            rows.iter()
+                .filter(|r| !r["delivered_at"].is_null())
+                .all(|r| {
+                    r["dead_letter"] == true
+                        && r["payload_redacted"] == true
+                        && r["lease_until"].is_null()
+                        && matches!(
+                            r["event_type"].as_str(),
+                            Some("creator.notify" | "source.upserted")
+                        )
+                });
+        let complete = drain_complete(&pending, &expected_retention) && terminal_redactions_ok;
+        log(
+            &mut journal,
+            json!({"event":"post_erasure_drain","rows":rows,"complete":complete}),
+        );
+        if complete {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < final_limit,
+            "post-erasure drain incomplete: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     std::fs::write(dir.join("visibility-stop"), "stop").unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(30), visibility.wait())
