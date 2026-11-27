@@ -16,6 +16,11 @@ pub enum Response {
 #[async_trait]
 pub trait SettingsPort: Send + Sync {
     async fn settings(&self, guild: &str) -> Result<Settings, Error>;
+    /// Only the integrated, approved website authority may report ready.
+    /// Default preserves the existing native flow; no inferred readiness.
+    async fn web_submission_ready(&self, _guild: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// Stable error text without secret-bearing provider errors. Submission success
@@ -47,6 +52,16 @@ pub async fn dispatch(
         Ok(s) => s,
         Err(e) => return error_reply(e),
     };
+    // During the transition retain the existing approved native flow. Once the
+    // authoritative cutover is enabled, stale panels and modal replays are fenced.
+    if let Err(err) = actor.authorize(&s) {
+        return error_reply(err);
+    }
+    match settings.web_submission_ready(&actor.guild_id).await {
+        Ok(true) => return Response::Ephemeral(WEB_SUBMISSION_NOTICE),
+        Ok(false) => {}
+        Err(err) => return error_reply(err),
+    }
     if custom_id == PANEL_ID {
         if data.is_some() {
             return error_reply(Error::Invalid);

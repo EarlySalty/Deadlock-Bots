@@ -26,6 +26,62 @@ struct Host {
     origin: String,
     editorial: bool,
 }
+impl Host {
+    fn audience(&self) -> &'static str {
+        if self.editorial {
+            "editorial"
+        } else {
+            "self"
+        }
+    }
+    // Legacy isolated-host fixtures retain their original paths. The same-origin
+    // listeners must not share login/callback/session/logout paths or cookies.
+    fn same_origin_editorial(&self) -> bool {
+        self.editorial && self.origin == USER_ORIGIN
+    }
+    fn oauth_cookie(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "__Host-ccs_studio_oauth"
+        } else {
+            "__Host-ccs_oauth"
+        }
+    }
+    fn session_cookie(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "__Host-ccs_studio_session"
+        } else {
+            "__Host-ccs_session"
+        }
+    }
+    fn login_path(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "/community-clips/studio/login"
+        } else {
+            "/community-clips/login"
+        }
+    }
+    fn callback_path(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "/community-clips/studio/oauth-complete"
+        } else {
+            "/community-clips/oauth-complete"
+        }
+    }
+    fn session_path(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "/community-clips/studio/session"
+        } else {
+            "/community-clips/session"
+        }
+    }
+    fn logout_path(&self) -> &'static str {
+        if self.same_origin_editorial() {
+            "/community-clips/studio/logout"
+        } else {
+            "/community-clips/logout"
+        }
+    }
+}
 fn token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -50,16 +106,20 @@ fn canonical_origin(origin: &str) -> bool {
 }
 fn permitted_origin(origin: &str, allow: &str, editorial: bool) -> bool {
     canonical_origin(origin)
-        && (editorial == (origin != USER_ORIGIN))
+        && (editorial || origin == USER_ORIGIN)
         && allow.split(',').any(|v| v.trim() == origin)
 }
 fn bound_hash(h: &Host, purpose: &str, value: &str) -> Vec<u8> {
-    hash(&format!("ccs-v2:{purpose}\0{}\0{value}", h.origin))
+    hash(&format!(
+        "ccs-v3:{purpose}\0{}\0{}\0{value}",
+        h.origin,
+        h.audience()
+    ))
 }
 fn csrf_token(h: &Host, secret: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(format!("ccs-csrf-v2\0{}\0{secret}", h.origin).as_bytes())
+        Sha256::digest(format!("ccs-csrf-v3\0{}\0{}\0{secret}", h.origin, h.audience()).as_bytes())
     )
 }
 fn csrf_hash(token: &str) -> String {
@@ -71,9 +131,27 @@ async fn host_guard(State(h): State<Host>, req: Request, next: Next) -> Response
     let all = req.headers().get_all(header::HOST);
     let mut values = all.iter();
     if values.next().and_then(|v| v.to_str().ok()) != Some(host) || values.next().is_some() {
-        return fail();
+        return no_store(fail());
     }
-    next.run(req).await
+    no_store(next.run(req).await)
+}
+fn no_store(mut r: Response) -> Response {
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    r
+}
+fn exact_header(headers: &HeaderMap, name: &str, expected: &str) -> bool {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    values.next().and_then(|v| v.to_str().ok()) == Some(expected) && values.next().is_none()
 }
 fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
     let mut found = None;
@@ -124,7 +202,7 @@ async fn login(State(h): State<Host>) -> Response {
     let Some(flow) = h
         .relay
         .discord_initiate(
-            &format!("{}/community-clips/oauth-complete", h.origin),
+            &format!("{}{}", h.origin, h.callback_path()),
             "community-clips",
         )
         .await
@@ -152,7 +230,7 @@ async fn login(State(h): State<Host>) -> Response {
     }
     issue(
         Redirect::to(&flow.authorize_url).into_response(),
-        "__Host-ccs_oauth",
+        h.oauth_cookie(),
         &t,
         600,
     )
@@ -173,7 +251,7 @@ async fn complete(
     Query(q): Query<Complete>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(t) = cookie(&headers, "__Host-ccs_oauth") else {
+    let Some(t) = cookie(&headers, h.oauth_cookie()) else {
         return fail();
     };
     if q.state_id.len() > 512 {
@@ -213,21 +291,29 @@ async fn complete(
     };
     let r = issue(
         Redirect::to(&destination).into_response(),
-        "__Host-ccs_session",
+        h.session_cookie(),
         &t,
         28800,
     );
-    issue(r, "__Host-ccs_oauth", "", 0)
+    issue(r, h.oauth_cookie(), "", 0)
 }
 async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Response {
     req.extensions_mut().remove::<VerifiedSession>();
     req.extensions_mut().remove::<Actor>();
-    let Some(t) = cookie(req.headers(), "__Host-ccs_session") else {
+    let Some(t) = cookie(req.headers(), h.session_cookie()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(Some((id,stored_csrf)))=sqlx::query_as::<_,(String,String)>("SELECT discord_id,csrf_token FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await else{return fail()};
     let csrf = csrf_token(&h, &t);
     if stored_csrf != csrf_hash(&csrf) {
+        return fail();
+    }
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && (!exact_header(req.headers(), "origin", &h.origin)
+        || !exact_header(req.headers(), "x-csrf-token", &csrf))
+    {
         return fail();
     }
     // User session grants only self rights, independent of membership. Editorial
@@ -383,7 +469,7 @@ async fn csrf(Extension(s): Extension<VerifiedSession>) -> Json<serde_json::Valu
     Json(serde_json::json!({"csrf_token":s.csrf_token}))
 }
 async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
-    if let Some(t) = cookie(&headers, "__Host-ccs_session") {
+    if let Some(t) = cookie(&headers, h.session_cookie()) {
         if sqlx::query(
             "DELETE FROM community_clips.admin_sessions WHERE guild_id=$1 AND session_hash=$2",
         )
@@ -398,7 +484,7 @@ async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
     }
     issue(
         StatusCode::NO_CONTENT.into_response(),
-        "__Host-ccs_session",
+        h.session_cookie(),
         "",
         0,
     )
@@ -425,6 +511,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             let addr: SocketAddr = bind.parse().map_err(|_| ())?;
             if !super::super::env_bool_default("COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED", false)
                 || !permitted_origin(&origin, &allow, true)
+                || origin != user_origin
                 || !addr.ip().is_loopback()
                 || addr == user_addr
             {
@@ -512,11 +599,26 @@ mod host_tests;
 #[path = "review017.rs"]
 mod review017;
 
+#[path = "delta_web_submit.rs"]
+mod delta_web_submit;
+#[path = "delta_web_vote_routes.rs"]
+mod delta_web_vote_routes;
+
+// Existing callers retain default-deny behavior. QA wires the actual shared
+// authorities into build_with_web only after the integrated contracts pass.
 fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router, ()> {
+    build_with_web(h, media, None, None)
+}
+fn build_with_web(
+    h: Host,
+    media: Option<(Arc<e::export::Signer>, u64)>,
+    submit: Option<Arc<dyn delta_web_submit::SubmissionPort>>,
+    voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>>,
+) -> Result<Router, ()> {
     let runtime = h.runtime.clone();
     let mut common = Router::new()
-        .route("/community-clips/session", get(csrf))
-        .route("/community-clips/logout", post(logout));
+        .route(h.session_path(), get(csrf))
+        .route(h.logout_path(), post(logout));
     if !h.editorial {
         common = common
             .route("/community-clips/self/", get(self_page))
@@ -528,8 +630,20 @@ fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router
     let mut protected = common
         .with_state(h.clone())
         .layer(middleware::from_fn(self_guard));
+    if !h.editorial {
+        protected = protected
+            .merge(delta_web_submit::router(runtime.clone(), submit))
+            .merge(delta_web_vote_routes::self_router(
+                runtime.clone(),
+                voter.clone(),
+            ));
+    }
     if h.editorial {
         protected = protected
+            .merge(delta_web_vote_routes::editorial_router(
+                runtime.clone(),
+                voter,
+            ))
             .merge(super::owner::publication_operator_router(runtime.clone()))
             .merge(super::team::router(runtime.clone()))
             .merge(super::owner::safety_router(runtime.clone()));
@@ -554,8 +668,8 @@ fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router
             .merge(super::owner::router(runtime.clone()));
     }
     Ok(Router::new()
-        .route("/community-clips/login", get(login))
-        .route("/community-clips/oauth-complete", get(complete))
+        .route(h.login_path(), get(login))
+        .route(h.callback_path(), get(complete))
         .with_state(h.clone())
         .merge(protected.layer(middleware::from_fn_with_state(h.clone(), session)))
         .layer(middleware::from_fn_with_state(h, host_guard)))

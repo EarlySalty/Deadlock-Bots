@@ -2,7 +2,7 @@
 //! delete, message edit, channel create, or DM open. Owner identity must come
 //! from the authenticated A admin context; SQL rechecks it at commit.
 use super::repo_bridge::{parse_id, wire_body};
-use super::{Effect, Error, PANEL_ID};
+use super::{is_submission_button, Effect, Error};
 use dl_discord::DiscordAdapter;
 use serde_json::Value;
 use serenity::all::{Channel, ChannelId, ChannelType, MessageId};
@@ -222,7 +222,7 @@ impl Reconciler<'_> {
                     serde_json::to_value(&observed.components).map_err(|_| Error::Backend)?;
                 if buttons(&components)
                     .iter()
-                    .any(|b| b["custom_id"] == PANEL_ID && b["disabled"].as_bool() != Some(true))
+                    .any(|b| is_submission_button(b) && b["disabled"].as_bool() != Some(true))
                 {
                     return Err(Error::Uncertain);
                 }

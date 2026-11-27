@@ -527,3 +527,37 @@ async fn native_file_submission_e_and_a_receive_same_verified_operation_once() {
     assert!(submit.rights_confirmation);
     assert_eq!(submit.license_version, "ddc-v1");
 }
+#[tokio::test]
+async fn explicit_website_cutover_fences_old_modal_without_import() {
+    struct Ready(Settings);
+    #[async_trait]
+    impl dispatch_adapter::SettingsPort for Ready {
+        async fn settings(&self, guild: &str) -> Result<Settings, Error> {
+            if self.0.guild_id != guild {
+                return Err(Error::Forbidden);
+            }
+            Ok(self.0.clone())
+        }
+        async fn web_submission_ready(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+    let s = settings();
+    assert_eq!(
+        website_panel(&s).unwrap()["components"][0]["components"][0]["url"],
+        WEB_SUBMISSION_URL
+    );
+    let ready = Ready(s);
+    let a = actor();
+    let m = Mock::default();
+    let raw = raw_form(true);
+    let id = raw["custom_id"].as_str().unwrap();
+    for (route, data) in [(PANEL_ID, None), (id, Some(&raw)), (id, Some(&raw))] {
+        assert_eq!(
+            dispatch_adapter::dispatch(&a, route, data, &ready, &m).await,
+            dispatch_adapter::Response::Ephemeral(WEB_SUBMISSION_NOTICE)
+        );
+    }
+    assert_eq!(*m.uploads.lock().unwrap(), 0);
+    assert!(m.submissions.lock().unwrap().is_empty());
+}

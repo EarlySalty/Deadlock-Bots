@@ -19,18 +19,6 @@ async fn authorized(
     if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
         return Err(StatusCode::FORBIDDEN);
     }
-    let id = s
-        .actor
-        .discord_user_id
-        .as_ref()
-        .ok_or(StatusCode::FORBIDDEN)?
-        .as_str();
-    let roles = s
-        .actor
-        .roles
-        .iter()
-        .map(|x| x.as_str().to_owned())
-        .collect::<Vec<_>>();
     let mut tx = r
         .pool
         .begin()
@@ -44,14 +32,33 @@ async fn authorized(
     .execute(&mut *tx)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let ok:Option<bool>=sqlx::query_scalar(if write{
-        "SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
-    }else{
-        "SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
-    }).bind(&r.guild).bind(id).bind(roles).fetch_optional(&mut *tx).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
-    if ok != Some(true) {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let lock = if write {
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+    } else {
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
+    };
+    sqlx::query_scalar::<_, String>(lock)
+        .bind(&r.guild)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    use a::store::delta_web_permissions::{check_actor, Action};
+    check_actor(
+        &mut tx,
+        &r.guild,
+        &s.actor,
+        if write {
+            Action::TeamAck
+        } else {
+            Action::TeamRead
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        a::contract::Error::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    })?;
     Ok(tx)
 }
 async fn storage(r: &Runtime) -> e::Result<Value> {
@@ -112,8 +119,9 @@ async fn page(
     State(r): State<Runtime>,
     Extension(s): Extension<a::dashboard::VerifiedSession>,
 ) -> Response {
-    let Ok(tx) = authorized(&r, &s, false).await else {
-        return StatusCode::FORBIDDEN.into_response();
+    let tx = match authorized(&r, &s, false).await {
+        Ok(v) => v,
+        Err(v) => return v.into_response(),
     };
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -124,8 +132,9 @@ async fn script(
     State(r): State<Runtime>,
     Extension(s): Extension<a::dashboard::VerifiedSession>,
 ) -> Response {
-    let Ok(tx) = authorized(&r, &s, false).await else {
-        return StatusCode::FORBIDDEN.into_response();
+    let tx = match authorized(&r, &s, false).await {
+        Ok(v) => v,
+        Err(v) => return v.into_response(),
     };
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

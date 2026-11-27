@@ -63,24 +63,62 @@ fn principal(s: &VerifiedSession) -> e::Principal {
         actor_id: s.actor.actor_id.as_str().into(),
     }
 }
-async fn authorized(r: &Runtime, s: &VerifiedSession) -> bool {
+use a::store::delta_web_permissions::{check_subject, Action};
+async fn authorized(
+    r: &Runtime,
+    s: &VerifiedSession,
+    action: Action,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StatusCode> {
     if s.actor.guild_id.as_str() != r.guild || !r.active() {
-        return false;
+        return Err(StatusCode::FORBIDDEN);
     }
-    let Some(id) = s.actor.discord_user_id.as_ref() else {
-        return false;
-    };
-    let Ok(m) = r.members.fresh(&r.guild, id.as_str()).await else {
-        return false;
-    };
-    sqlx::query_scalar::<_,bool>("SELECT enabled AND (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) FROM community_clips.guild_settings WHERE guild_id=$1").bind(&r.guild).bind(id.as_str()).bind(m.roles).fetch_optional(&r.pool).await.ok().flatten().unwrap_or(false)
+    let id = s
+        .actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .as_str();
+    let m = r
+        .members
+        .fresh(&r.guild, id)
+        .await
+        .map_err(|err| match err {
+            e::Error::Provider => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::FORBIDDEN,
+        })?;
+    let mut tx = r
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+    )
+    .bind(&r.guild)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    check_subject(&mut tx, &r.guild, id, &m.roles, action)
+        .await
+        .map_err(|err| match err {
+            a::contract::Error::Storage => StatusCode::SERVICE_UNAVAILABLE,
+            a::contract::Error::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::FORBIDDEN,
+        })?;
+    Ok(tx)
 }
 async fn list(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if !authorized(&r, &s).await {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation_id',p.operation_id,'created_at',p.created_at,'reviewed',r.review_at IS NOT NULL,'committed',r.consumed,'duration_ms',r.duration_ms,'size_bytes',r.expected_bytes::text) FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.clip_id IS NULL AND (NOT r.consumed OR EXISTS(SELECT 1 FROM community_clips.editorial_receipts q WHERE q.guild_id=p.guild_id AND q.actor_id=p.actor_id AND q.idempotency_key=r.operation_key)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text) ORDER BY p.created_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await{
-       Ok(items)=>Json(json!({"data":{"items":items}})).into_response(),Err(_)=>StatusCode::SERVICE_UNAVAILABLE.into_response()
+    let mut tx = match authorized(&r, &s, Action::Review).await {
+        Ok(tx) => tx,
+        Err(e) => return e.into_response(),
+    };
+    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation_id',p.operation_id,'created_at',p.created_at,'reviewed',r.review_at IS NOT NULL,'committed',r.consumed,'duration_ms',r.duration_ms,'size_bytes',r.expected_bytes::text) FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.clip_id IS NULL AND (NOT r.consumed OR EXISTS(SELECT 1 FROM community_clips.editorial_receipts q WHERE q.guild_id=p.guild_id AND q.actor_id=p.actor_id AND q.idempotency_key=r.operation_key)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text) ORDER BY p.created_at LIMIT 100").bind(&r.guild).fetch_all(&mut *tx).await{
+       Ok(items)=>{if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()} Json(json!({"data":{"items":items}})).into_response()},Err(_)=>StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
 }
 // Only the quarantine route can instantiate this gate; every read/seek revalidates
@@ -106,8 +144,11 @@ impl e::Gate for ReviewGate {
             let m=self.r.members.fresh(&self.r.guild,id).await?;
             let mut tx=self.r.pool.begin().await.map_err(|_|e::Error::Storage)?;
             sqlx::query("SELECT community_clips.lock_privacy_fence()").execute(&mut *tx).await.map_err(|_|e::Error::Storage)?;
-            let allowed:Option<bool>=sqlx::query_scalar("SELECT enabled AND (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE").bind(&self.r.guild).bind(id).bind(m.roles).fetch_optional(&mut *tx).await.map_err(|_|e::Error::Storage)?;
-            if allowed!=Some(true){return Err(e::Error::Forbidden)}
+            sqlx::query_scalar::<_,String>("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
+                .bind(&self.r.guild).fetch_optional(&mut *tx).await.map_err(|_|e::Error::Storage)?.ok_or(e::Error::Forbidden)?;
+            check_subject(&mut tx,&self.r.guild,id,&m.roles,Action::Review).await.map_err(|err|match err{
+                a::contract::Error::Storage=>e::Error::Storage,_=>e::Error::Forbidden,
+            })?;
             let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.discord_config d USING(guild_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND r.asset_ref=$3 AND p.clip_id IS NULL AND NOT r.consumed AND r.checksum IS NOT NULL AND d.submit_channel_id=p.channel_id AND d.readonly_verified AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash OR subject_hash=community_clips.subject_hash($4)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text))").bind(&self.r.guild).bind(c.resource).bind(c.asset).bind(&c.principal.actor_id).fetch_one(&mut *tx).await.map_err(|_|e::Error::Storage)?;
             if !ok{return Err(e::Error::Forbidden)} tx.commit().await.map_err(|_|e::Error::Storage)
         })
@@ -119,8 +160,12 @@ async fn preview(
     Path(op): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&r, &s).await {
-        return StatusCode::FORBIDDEN.into_response();
+    let tx = match authorized(&r, &s, Action::Review).await {
+        Ok(tx) => tx,
+        Err(e) => return e.into_response(),
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Ok(Some(id))=sqlx::query_scalar::<_,Uuid>("SELECT asset_ref FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND operation_id=$2 AND asset_ref IS NOT NULL").bind(&r.guild).bind(op).fetch_optional(&r.pool).await else{return StatusCode::NOT_FOUND.into_response()};
     let p = principal(&s);
@@ -160,8 +205,12 @@ async fn approve(
     Path(op): Path<Uuid>,
     Json(d): Json<Decision>,
 ) -> Response {
-    if !authorized(&r, &s).await {
-        return StatusCode::FORBIDDEN.into_response();
+    let tx = match authorized(&r, &s, Action::Approve).await {
+        Ok(tx) => tx,
+        Err(e) => return e.into_response(),
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let row=sqlx::query_as::<_,(String,Value,String,String,Uuid,Option<Uuid>,bool)>("SELECT p.actor_id,p.input,p.channel_id,m.operation_key,m.asset_ref,p.clip_id,m.review_at IS NOT NULL FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.operation_id=$2").bind(&r.guild).bind(op).fetch_optional(&r.pool).await;
     let Ok(Some((actor, input, channel, key, id, existing, reviewed))) = row else {

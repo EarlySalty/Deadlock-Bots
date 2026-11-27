@@ -1,0 +1,402 @@
+//! Browser ingress for I2. The port is supplied by the integrated Privacy
+//! and Media authorities, never a browser or a mock in production. In its
+//! absence routes return unavailable; no grant, receipt or upload is fabricated.
+use super::{a, e, Runtime};
+use a::{
+    contract::{Error, Snowflake},
+    dashboard::VerifiedSession,
+    rights::Actor,
+};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use e::pg::Members as _;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::Arc;
+use uuid::Uuid;
+
+const CHUNK_LIMIT: usize = 1024 * 1024;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Twitch,
+    Youtube,
+    Medal,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Source {
+    File {
+        filename: String,
+        size_bytes: String,
+        sha256: String,
+    },
+    Link {
+        provider: Provider,
+        url: String,
+    },
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intent {
+    pub operation_id: Uuid,
+    pub license_version: String,
+    pub age_18: bool,
+    pub rights_confirmed: bool,
+    pub third_party_rights: bool,
+    pub credit_name: String,
+    pub credit_platform: String,
+    pub source: Source,
+}
+#[derive(Debug, Serialize)]
+pub struct Configuration {
+    pub license_version: String,
+    pub license_url: String,
+    pub max_upload_bytes: String,
+    pub providers: Vec<Provider>,
+    pub file_upload: bool,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Uploading,
+    Quarantined,
+    Processing,
+    Review,
+    Accepted,
+    Rejected,
+    Failed,
+}
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub operation_id: Uuid,
+    pub phase: Phase,
+    pub offset: String,
+    pub chunk_bytes: u32,
+    /// Opaque, public-safe status category only; never provider errors/URLs.
+    pub reason_code: Option<String>,
+}
+/// Port contract: all commands recheck actor/guild/operation, erasure and current
+/// consent under the authoritative lock. Begin binds exact body + expected
+/// digest; retries with different input conflict. Chunk checks offset and
+/// size, server-computed digest, no overwrite. Complete idempotently starts
+/// quarantine/scan/review and consumes only a trusted MEDIA receipt through
+/// PRIVACY's atomic grant+submission transaction; it never trusts a raw asset ID.
+/// Status is actor-scoped, current and redacted, and no accepted status before
+/// durable commit. Media busy is a distinct port error, never inferred from 503.
+#[derive(Debug)]
+pub enum PortError {
+    Contract(Error),
+    Busy,
+    Limit,
+}
+impl From<Error> for PortError {
+    fn from(e: Error) -> Self {
+        Self::Contract(e)
+    }
+}
+#[async_trait::async_trait]
+pub trait SubmissionPort: Send + Sync {
+    async fn configuration(&self, actor: &Actor) -> Result<Configuration, PortError>;
+    async fn begin(&self, actor: &Actor, intent: Intent) -> Result<Status, PortError>;
+    async fn status(&self, actor: &Actor, operation: Uuid) -> Result<Status, PortError>;
+    async fn chunk(
+        &self,
+        actor: &Actor,
+        operation: Uuid,
+        offset: u64,
+        bytes: Bytes,
+    ) -> Result<Status, PortError>;
+    async fn complete(&self, actor: &Actor, operation: Uuid) -> Result<Status, PortError>;
+}
+#[derive(Clone)]
+struct Context {
+    runtime: Runtime,
+    port: Option<Arc<dyn SubmissionPort>>,
+}
+fn response<T: Serialize>(result: Result<T, PortError>) -> Response {
+    match result {
+        Ok(data) => Json(json!({"data":data,"request_id":Uuid::new_v4()})).into_response(),
+        Err(PortError::Contract(err)) => (
+            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            Json(err.body(Uuid::new_v4().to_string())),
+        )
+            .into_response(),
+        Err(PortError::Busy) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("Retry-After", "1"), ("Cache-Control", "no-store")],
+            Json(json!({"code":"media_busy","request_id":Uuid::new_v4()})),
+        )
+            .into_response(),
+        Err(PortError::Limit) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"code":"limit","request_id":Uuid::new_v4()})),
+        )
+            .into_response(),
+    }
+}
+pub(super) async fn fresh_actor(
+    runtime: &Runtime,
+    session: VerifiedSession,
+) -> Result<Actor, Error> {
+    let mut actor = session.actor;
+    if actor.guild_id.as_str() != runtime.guild {
+        return Err(Error::NotFound);
+    }
+    if !runtime.active() {
+        return Err(Error::Forbidden);
+    }
+    let id = actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(Error::Unauthenticated)?
+        .as_str();
+    let m = runtime
+        .members
+        .fresh(&runtime.guild, id)
+        .await
+        .map_err(|e| match e {
+            e::Error::Provider => Error::Storage,
+            _ => Error::Forbidden,
+        })?;
+    actor.roles = m
+        .roles
+        .into_iter()
+        .map(Snowflake::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Storage)?;
+    actor.member = true;
+    actor.dashboard_read = false;
+    actor.auto_eligible = false;
+    Ok(actor)
+}
+fn bounded(v: &str, n: usize) -> bool {
+    !v.trim().is_empty() && v.chars().count() <= n && !v.chars().any(char::is_control)
+}
+fn decimal(v: &str) -> Option<u64> {
+    v.parse::<u64>().ok().filter(|n| n.to_string() == v)
+}
+fn link_ok(provider: Provider, raw: &str) -> bool {
+    if raw.len() > 2048 || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https"
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return false;
+    }
+    // This is only an input allowlist. MEDIA still resolves canonical IDs,
+    // metadata, provenance, provider consent and safe import endpoints.
+    match provider {
+        Provider::Twitch => matches!(
+            u.host_str(),
+            Some("clips.twitch.tv" | "www.twitch.tv" | "twitch.tv")
+        ),
+        Provider::Youtube => matches!(
+            u.host_str(),
+            Some("www.youtube.com" | "youtube.com" | "youtu.be")
+        ),
+        Provider::Medal => matches!(u.host_str(), Some("medal.tv" | "www.medal.tv")),
+    }
+}
+fn validate(intent: &Intent, cfg: &Configuration) -> Result<(), PortError> {
+    if intent.operation_id.is_nil()
+        || !intent.age_18
+        || !intent.rights_confirmed
+        || !intent.third_party_rights
+        || !bounded(&intent.credit_name, 100)
+        || !bounded(&intent.credit_platform, 32)
+    {
+        return Err(Error::Invalid.into());
+    }
+    if !bounded(&cfg.license_version, 40) || intent.license_version != cfg.license_version {
+        return Err(Error::Rights.into());
+    }
+    match &intent.source {
+        Source::File {
+            filename,
+            size_bytes,
+            sha256,
+        } => {
+            if !cfg.file_upload {
+                return Err(Error::Forbidden.into());
+            }
+            if !bounded(filename, 255)
+                || filename.contains('/')
+                || filename.contains('\\')
+                || sha256.len() != 64
+                || !sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::Invalid.into());
+            }
+            let size = decimal(size_bytes)
+                .filter(|n| *n > 0)
+                .ok_or(Error::Invalid)?;
+            let max = decimal(&cfg.max_upload_bytes)
+                .filter(|n| *n > 0)
+                .ok_or(Error::Storage)?;
+            if size > max {
+                return Err(PortError::Limit);
+            }
+        }
+        Source::Link { provider, url } => {
+            if !cfg.providers.contains(provider) {
+                return Err(Error::Forbidden.into());
+            }
+            if !link_ok(*provider, url) {
+                return Err(Error::Invalid.into());
+            }
+        }
+    }
+    Ok(())
+}
+async fn context(
+    c: Context,
+    s: VerifiedSession,
+) -> Result<(Actor, Arc<dyn SubmissionPort>), PortError> {
+    let actor = fresh_actor(&c.runtime, s).await?;
+    let port = c.port.ok_or(Error::Storage)?;
+    Ok((actor, port))
+}
+async fn configuration(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+) -> Response {
+    let result = async {
+        let (a, p) = context(c, s).await?;
+        p.configuration(&a).await
+    }
+    .await;
+    response(result)
+}
+async fn begin(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+    Json(intent): Json<Intent>,
+) -> Response {
+    let result = async {
+        let (a, p) = context(c, s).await?;
+        let cfg = p.configuration(&a).await?;
+        validate(&intent, &cfg)?;
+        p.begin(&a, intent).await
+    }
+    .await;
+    response(result)
+}
+async fn status(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+    Path(op): Path<Uuid>,
+) -> Response {
+    let result = async {
+        let (a, p) = context(c, s).await?;
+        p.status(&a, op).await
+    }
+    .await;
+    response(result)
+}
+fn offset(h: &HeaderMap) -> Result<u64, Error> {
+    let all = h.get_all("upload-offset");
+    let mut v = all.iter();
+    let n = v
+        .next()
+        .and_then(|x| x.to_str().ok())
+        .and_then(decimal)
+        .ok_or(Error::Invalid)?;
+    if v.next().is_some() {
+        return Err(Error::Invalid);
+    }
+    Ok(n)
+}
+async fn chunk(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+    Path(op): Path<Uuid>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        if body.is_empty() || body.len() > CHUNK_LIMIT {
+            return Err(PortError::Limit);
+        }
+        if h.get("content-type").and_then(|x| x.to_str().ok())
+            != Some("application/offset+octet-stream")
+        {
+            return Err(Error::Invalid.into());
+        }
+        let off = offset(&h)?;
+        let (a, p) = context(c, s).await?;
+        p.chunk(&a, op, off, body).await
+    }
+    .await;
+    response(result)
+}
+async fn complete(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+    Path(op): Path<Uuid>,
+) -> Response {
+    let result = async {
+        let (a, p) = context(c, s).await?;
+        p.complete(&a, op).await
+    }
+    .await;
+    response(result)
+}
+pub(super) fn router(runtime: Runtime, port: Option<Arc<dyn SubmissionPort>>) -> Router {
+    Router::new()
+        .route("/community-clips/submit/api/config", get(configuration))
+        .route(
+            "/community-clips/submit/api/operations",
+            post(begin).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/community-clips/submit/api/operations/{op}",
+            get(status)
+                .patch(chunk)
+                .layer(DefaultBodyLimit::max(CHUNK_LIMIT)),
+        )
+        .route(
+            "/community-clips/submit/api/operations/{op}/complete",
+            post(complete).layer(DefaultBodyLimit::max(1024)),
+        )
+        .with_state(Context { runtime, port })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_and_offset_inputs_are_strict() {
+        assert!(link_ok(Provider::Twitch, "https://clips.twitch.tv/Fixture"));
+        assert!(!link_ok(
+            Provider::Twitch,
+            "https://clips.twitch.tv.evil.invalid/Fixture"
+        ));
+        assert!(!link_ok(
+            Provider::Youtube,
+            "https://user@youtube.com/watch?v=x"
+        ));
+        assert!(!link_ok(Provider::Medal, "http://medal.tv/clips/x"));
+        assert!(decimal("01").is_none());
+        assert!(decimal("-1").is_none());
+        let mut h = HeaderMap::new();
+        h.append("upload-offset", "0".parse().unwrap());
+        assert_eq!(offset(&h).unwrap(), 0);
+        h.append("upload-offset", "1".parse().unwrap());
+        assert!(offset(&h).is_err());
+    }
+}

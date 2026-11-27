@@ -4,6 +4,12 @@ use chrono::Utc;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+#[path = "delta_web_permissions.rs"]
+pub mod delta_web_permissions;
+#[path = "delta_web_voting.rs"]
+pub mod delta_web_voting;
+use delta_web_permissions::{check_actor, Action};
+
 pub struct Store {
     pool: PgPool,
 }
@@ -131,22 +137,14 @@ impl Store {
     ) -> Result<u64, Error> {
         valid_key(key)?;
         let mut tx = self.lock(&actor.guild_id).await?;
-        let row = sqlx::query("SELECT c.revision,c.rights,g.creator_id,s.enabled,s.owner_id,s.moderator_role_id,s.cutter_role_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) WHERE c.guild_id=$1 AND c.clip_id=$2")
+        let row = sqlx::query("SELECT c.revision,c.rights,g.creator_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) WHERE c.guild_id=$1 AND c.clip_id=$2")
             .bind(actor.guild_id.as_str()).bind(clip).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
         let own = actor
             .creator_id
             .as_ref()
             .is_some_and(|id| id.as_str() == row.get::<String, _>("creator_id"));
         if block || !own {
-            let policy = Policy {
-                guild_id: actor.guild_id.clone(),
-                enabled: row.get("enabled"),
-                owner: Snowflake::try_from(row.get::<String, _>("owner_id"))
-                    .map_err(|_| Error::Storage)?,
-                moderator: role(row.get("moderator_role_id"))?,
-                cutter: role(row.get("cutter_role_id"))?,
-            };
-            authorize(&policy, actor, Operation::Incident)?;
+            check_actor(&mut tx, actor.guild_id.as_str(), actor, Action::Incident).await?;
         }
         let expected = i64::try_from(revision).map_err(|_| Error::Invalid)?;
         let operation = if block { "block" } else { "withdraw" };
@@ -204,17 +202,13 @@ impl Store {
             return Err(Error::Forbidden);
         }
         let mut tx = self.lock(&actor.guild_id).await?;
-        let row = sqlx::query("SELECT enabled,owner_id,moderator_role_id,cutter_role_id FROM community_clips.guild_settings WHERE guild_id=$1")
-            .bind(actor.guild_id.as_str()).fetch_one(&mut *tx).await.map_err(db)?;
-        let policy = Policy {
-            guild_id: actor.guild_id.clone(),
-            enabled: row.get("enabled"),
-            owner: Snowflake::try_from(row.get::<String, _>("owner_id"))
-                .map_err(|_| Error::Storage)?,
-            moderator: role(row.get("moderator_role_id"))?,
-            cutter: role(row.get("cutter_role_id"))?,
-        };
-        authorize(&policy, actor, op)?;
+        check_actor(
+            &mut tx,
+            actor.guild_id.as_str(),
+            actor,
+            Action::from_operation(op)?,
+        )
+        .await?;
         let current: i64 = sqlx::query_scalar(
             "SELECT revision FROM community_clips.projects WHERE guild_id=$1 AND project_id=$2",
         )

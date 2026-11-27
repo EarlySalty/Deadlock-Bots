@@ -3,8 +3,11 @@
 use crate::{
     contract::{Error, Response as Envelope, Snowflake},
     editor::Editor,
-    rights::{authorize, Actor, Operation, Policy},
-    store::{db, role},
+    rights::{Actor, Operation},
+    store::{
+        db,
+        delta_web_permissions::{check_actor, Action},
+    },
 };
 use axum::{
     extract::{Extension, Path, Request, State},
@@ -207,26 +210,36 @@ async fn bootstrap(
         scoped(&guild, &session)?;
         let a = &session.actor;
         let mut tx = s.editor.authorized(a, Operation::Read).await?;
-        let row = sqlx::query("SELECT owner_id,moderator_role_id,cutter_role_id,enabled,revision,target_channels,community_pitch,invite_url,standard_hashtags FROM community_clips.guild_settings WHERE guild_id=$1")
+        let row = sqlx::query("SELECT enabled,revision,target_channels,community_pitch,invite_url,standard_hashtags FROM community_clips.guild_settings WHERE guild_id=$1")
             .bind(&guild).fetch_one(&mut *tx).await.map_err(db)?;
-        let policy = Policy {
-            guild_id: a.guild_id.clone(),
-            enabled: row.try_get("enabled").map_err(db)?,
-            owner: Snowflake::try_from(row.try_get::<String,_>("owner_id").map_err(db)?).map_err(|_| Error::Storage)?,
-            moderator: role(row.try_get("moderator_role_id").map_err(db)?)?,
-            cutter: role(row.try_get("cutter_role_id").map_err(db)?)?,
-        };
-        let permitted = |op| authorize(&policy, a, op).is_ok();
+        let mut capabilities = serde_json::Map::new();
+        let policy_revision = check_actor(&mut tx, &guild, a, Action::Read).await?;
+        for (name, action) in [
+            ("read", Action::Read), ("edit", Action::Edit), ("download", Action::Export),
+            ("publish", Action::Publish), ("vote", Action::VoteManage), ("incident", Action::Incident),
+            ("configure", Action::Configure), ("review", Action::Review), ("upload", Action::Upload),
+            ("approve", Action::Approve), ("schedule", Action::Schedule),
+            ("team_read", Action::TeamRead), ("team_ack", Action::TeamAck),
+            ("roles_manage", Action::RolesManage), ("targets_manage", Action::TargetsManage),
+            ("operator_inspect", Action::OperatorInspect), ("operator_resolve", Action::OperatorResolve),
+            ("operator_retry", Action::OperatorRetry),
+        ] {
+            let permitted = match check_actor(&mut tx, &guild, a, action).await {
+                Ok(_) => true,
+                Err(Error::Forbidden) => false,
+                Err(e) => return Err(e),
+            };
+            capabilities.insert(name.into(), json!(permitted));
+        }
         let out = json!({
-            "guild_id": guild, "enabled": policy.enabled,
+            "guild_id": guild, "enabled": row.try_get::<bool,_>("enabled").map_err(db)?,
+            "permission_revision": policy_revision,
             "revision": row.try_get::<i64,_>("revision").map_err(db)?,
             "target_channels": row.try_get::<Vec<String>,_>("target_channels").map_err(db)?,
             "community_pitch": row.try_get::<Option<String>,_>("community_pitch").map_err(db)?,
             "invite_url": row.try_get::<Option<String>,_>("invite_url").map_err(db)?,
             "standard_hashtags": row.try_get::<Vec<String>,_>("standard_hashtags").map_err(db)?,
-            "capabilities": {"read": true, "edit": permitted(Operation::Edit),
-                "download": permitted(Operation::Download), "publish": permitted(Operation::Publish),
-                "vote": permitted(Operation::Vote), "incident": permitted(Operation::Incident),"configure": permitted(Operation::Configure)},
+            "capabilities": capabilities,
             "csrf_token": session.csrf_token,
             "media_ready": s.media_ready
         });
@@ -389,6 +402,10 @@ async fn asset(
         "ops.html" => static_response("text/html; charset=utf-8", OPS_HTML),
         "ops.mjs" => static_response("text/javascript; charset=utf-8", OPS_JS),
         "api.mjs" => static_response("text/javascript; charset=utf-8", API),
+        "delta_web_media_retry.mjs" => static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("delta_web_media_retry.mjs"),
+        ),
         _ => response(Err(Error::NotFound)),
     }
 }

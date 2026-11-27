@@ -1,0 +1,368 @@
+//! Website voting. All data changes use the same privacy and guild locks as
+//! editorial/rights operations. Neither the browser nor an outbox hint may
+//! assert publication visibility, candidate identity or voter identity.
+use super::{
+    db,
+    delta_web_permissions::{check_actor, Action},
+    Store,
+};
+use crate::{
+    contract::{Error, Snowflake},
+    rights::Actor,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TieRule {
+    SharedRank,
+    PublicationPosition,
+}
+impl TieRule {
+    fn parse(v: &str) -> Result<Self, Error> {
+        match v {
+            "shared_rank" => Ok(Self::SharedRank),
+            "publication_position" => Ok(Self::PublicationPosition),
+            _ => Err(Error::Storage),
+        }
+    }
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Rank {
+    pub clip_id: Uuid,
+    pub position: i32,
+    pub votes: i64,
+    pub rank: usize,
+}
+fn rank(mut rows: Vec<(Uuid, i32, i64)>, rule: TieRule) -> Vec<Rank> {
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    let mut previous = None;
+    let mut last_rank = 0;
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (clip_id, position, votes))| {
+            if rule == TieRule::PublicationPosition || previous != Some(votes) {
+                last_rank = i + 1;
+            }
+            previous = Some(votes);
+            Rank {
+                clip_id,
+                position,
+                votes,
+                rank: last_rank,
+            }
+        })
+        .collect()
+}
+/// Must be implemented by PRIVACY, with protected key custody, purpose/contest
+/// separation, stable replay across rotation and erasure under the same fence.
+/// No default/test key in product. Never deserialize a voter key from HTTP.
+#[async_trait::async_trait]
+pub trait VoterIdentity: Send + Sync {
+    /// Must return an approved positive key version; never from client input.
+    async fn active_key_version(&self) -> Result<i32, Error>;
+    async fn voter_key(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        contest: Uuid,
+        key_version: i32,
+    ) -> Result<[u8; 32], Error>;
+}
+fn member(actor: &Actor, guild: &Snowflake) -> Result<(), Error> {
+    if &actor.guild_id != guild {
+        return Err(Error::NotFound);
+    }
+    let id = actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(Error::Unauthenticated)?
+        .as_str();
+    if !actor.member || actor.actor_id.as_str() != format!("discord:{id}") {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+async fn member_gate(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> Result<(), Error> {
+    member(actor, &actor.guild_id)?;
+    let enabled: bool=sqlx::query_scalar("SELECT enabled AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2)) FROM community_clips.guild_settings WHERE guild_id=$1")
+        .bind(actor.guild_id.as_str()).bind(actor.actor_id.as_str()).fetch_one(&mut **tx).await.map_err(db)?;
+    if !enabled {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+/// Exact durable public event, not client-supplied video state or a scheduling
+/// intent. A new event must match the authoritative current publication tuple.
+pub async fn open_from_confirmation(
+    store: &Store,
+    actor: &Actor,
+    publication: Uuid,
+    event: Uuid,
+    generation: i64,
+    policy: i64,
+    key_version: i32,
+) -> Result<Uuid, Error> {
+    if generation < 0 || policy <= 0 || key_version <= 0 {
+        return Err(Error::Invalid);
+    }
+    let g = actor.guild_id.as_str();
+    let mut tx = store.lock(&actor.guild_id).await?;
+    check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,o.occurred_at FROM community_clips.publications p JOIN community_clips.outbox o ON o.guild_id=p.guild_id WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.video_id IS NOT NULL AND o.event_id=$4 AND o.event_type='publication.public' AND o.payload->>'publication_id'=p.publication_id::text AND o.payload->>'video_id'=p.video_id AND o.payload->>'lease_generation'=p.lease_generation::text AND o.payload->>'visibility'='public' AND o.payload->>'processing_status'='succeeded'")
+        .bind(g).bind(publication).bind(generation).bind(event).fetch_optional(&mut *tx).await.map_err(db)?;
+    let (manifest_hash, confirmed_at) = proof.ok_or(Error::Rights)?;
+    let previous:Option<(Uuid,Uuid,i64,i32)>=sqlx::query_as("SELECT contest_id,confirmation_event,policy_version,voter_key_version FROM community_clips.web_vote_contests WHERE guild_id=$1 AND publication_id=$2 AND generation=$3")
+        .bind(g).bind(publication).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?;
+    if let Some((id, e, p, k)) = previous {
+        if (e, p, k) != (event, policy, key_version) {
+            return Err(Error::Rights);
+        }
+        tx.commit().await.map_err(db)?;
+        return Ok(id);
+    }
+    let duration: i32=sqlx::query_scalar("SELECT duration_seconds FROM community_clips.web_vote_policies WHERE guild_id=$1 AND version=$2 AND approved_at<=clock_timestamp()")
+        .bind(g).bind(policy).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
+    let candidates: Vec<(Uuid,i32)>=sqlx::query_as("SELECT i.clip_id,min(i.position) FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' GROUP BY i.clip_id ORDER BY min(i.position)")
+        .bind(g).bind(publication).fetch_all(&mut *tx).await.map_err(db)?;
+    if candidates.len() < 2 {
+        return Err(Error::Rights);
+    }
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO community_clips.web_vote_contests(guild_id,contest_id,publication_id,generation,confirmation_event,manifest_hash,policy_version,voter_key_version,opens_at,closes_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9+make_interval(secs=>$10::double precision))")
+        .bind(g).bind(id).bind(publication).bind(generation).bind(event).bind(manifest_hash).bind(policy).bind(key_version).bind(confirmed_at).bind(duration).execute(&mut *tx).await.map_err(db)?;
+    for (clip, pos) in candidates {
+        sqlx::query("INSERT INTO community_clips.web_vote_candidates VALUES($1,$2,$3,$4)")
+            .bind(g)
+            .bind(id)
+            .bind(clip)
+            .bind(pos)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(id)
+}
+#[derive(sqlx::FromRow)]
+struct Contest {
+    state: String,
+    revision: i64,
+    voter_key_version: i32,
+    max_choices: i16,
+    tie_rule: String,
+    opens_at: DateTime<Utc>,
+    closes_at: DateTime<Utc>,
+    publication_id: Uuid,
+    now: DateTime<Utc>,
+}
+async fn current(tx: &mut Transaction<'_, Postgres>, g: &str, id: Uuid) -> Result<Contest, Error> {
+    sqlx::query_as("SELECT c.state,c.revision,c.voter_key_version,c.opens_at,c.closes_at,c.publication_id,r.max_choices,r.tie_rule,clock_timestamp() AS now FROM community_clips.web_vote_contests c JOIN community_clips.web_vote_policies r ON (r.guild_id,r.version)=(c.guild_id,c.policy_version) JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.contest_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash")
+        .bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)
+}
+async fn eligible(
+    tx: &mut Transaction<'_, Postgres>,
+    g: &str,
+    id: Uuid,
+    pub_id: Uuid,
+) -> Result<Vec<(Uuid, i32)>, Error> {
+    sqlx::query_as("SELECT DISTINCT v.clip_id,v.position FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' ORDER BY v.position")
+        .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)
+}
+fn selections(mut ids: Vec<Uuid>, max: i16) -> Result<Vec<Uuid>, Error> {
+    if ids.is_empty() || ids.len() > usize::try_from(max).map_err(|_| Error::Storage)? {
+        return Err(Error::Invalid);
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|p| p[0] == p[1]) {
+        return Err(Error::Invalid);
+    }
+    Ok(ids)
+}
+pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.read_lock(&actor.guild_id).await?;
+    member_gate(&mut tx, actor).await?;
+    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT c.contest_id FROM community_clips.web_vote_contests c JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.state IN ('open','finalized') AND p.state='public' AND p.privacy='public' AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash ORDER BY c.opens_at DESC LIMIT 50").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+    let mut contests = Vec::new();
+    for id in ids {
+        let c = current(&mut tx, g, id).await?;
+        let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
+        if candidates.len() >= 2 {
+            contests.push(json!({"contest_id":id,"opens_at":c.opens_at,"closes_at":c.closes_at,"state":c.state}));
+        }
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(json!({"items":contests}))
+}
+
+pub async fn view(store: &Store, actor: &Actor, id: Uuid) -> Result<Value, Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.read_lock(&actor.guild_id).await?;
+    member_gate(&mut tx, actor).await?;
+    let c = current(&mut tx, g, id).await?;
+    if c.state == "cancelled" {
+        return Err(Error::NotFound);
+    }
+    let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
+    let open =
+        c.state == "open" && c.now >= c.opens_at && c.now < c.closes_at && candidates.len() >= 2;
+    // A finalized tally is an immutable evidence snapshot. If any previously
+    // included candidate loses rights, conceal the entire snapshot rather than
+    // disclosing its former existence/rank through a filtered count.
+    let tally: Option<Value> = if c.state == "finalized" {
+        let v:Value=sqlx::query_scalar("SELECT result FROM community_clips.web_vote_tallies WHERE guild_id=$1 AND contest_id=$2").bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+        if v.as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["clip_id"]
+                    .as_str()
+                    .and_then(|x| Uuid::parse_str(x).ok())
+                    .is_some_and(|x| candidates.iter().any(|(cid, _)| *cid == x))
+            })
+        }) {
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let result = json!({"contest_id":id,"publication_id":c.publication_id,"revision":c.revision,
+        "opens_at":c.opens_at,"closes_at":c.closes_at,"open":open,"state":c.state,
+        "max_choices":c.max_choices,"tie_rule":c.tie_rule,"result":tally,
+        "candidates":candidates.iter().map(|(clip_id,position)|json!({"clip_id":clip_id,"position":position})).collect::<Vec<_>>()});
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
+pub async fn cast(
+    store: &Store,
+    identity: &dyn VoterIdentity,
+    actor: &Actor,
+    id: Uuid,
+    operation: Uuid,
+    revision: i64,
+    choices: Vec<Uuid>,
+) -> Result<(), Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.lock(&actor.guild_id).await?;
+    member_gate(&mut tx, actor).await?;
+    let c = current(&mut tx, g, id).await?;
+    let choices = selections(choices, c.max_choices)?;
+    let key = identity
+        .voter_key(&mut tx, actor, id, c.voter_key_version)
+        .await?;
+    let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
+    if candidates.len() < 2
+        || choices
+            .iter()
+            .any(|id| !candidates.iter().any(|(x, _)| x == id))
+    {
+        return Err(Error::Rights);
+    }
+    let previous:Option<(Uuid,Vec<Uuid>)>=sqlx::query_as("SELECT operation_id,choices FROM community_clips.web_vote_ballots WHERE guild_id=$1 AND contest_id=$2 AND voter_key=$3")
+        .bind(g).bind(id).bind(key.as_slice()).fetch_optional(&mut *tx).await.map_err(db)?;
+    if let Some((op, old)) = previous {
+        if op != operation || old != choices || c.state == "cancelled" {
+            return Err(Error::Rights);
+        }
+        tx.commit().await.map_err(db)?;
+        return Ok(());
+    }
+    if c.revision != revision {
+        return Err(Error::Conflict(
+            u64::try_from(c.revision).map_err(|_| Error::Storage)?,
+        ));
+    }
+    // Server clock at actual insert, not a browser timestamp or stale snapshot.
+    let inserted=sqlx::query("INSERT INTO community_clips.web_vote_ballots(guild_id,contest_id,voter_key,operation_id,choices) SELECT $1,$2,$3,$4,$5 FROM community_clips.web_vote_contests c WHERE c.guild_id=$1 AND c.contest_id=$2 AND c.state='open' AND clock_timestamp()>=c.opens_at AND clock_timestamp()<c.closes_at ON CONFLICT DO NOTHING")
+        .bind(g).bind(id).bind(key.as_slice()).bind(operation).bind(&choices).execute(&mut *tx).await.map_err(db)?;
+    if inserted.rows_affected() != 1 {
+        return Err(Error::Rights);
+    }
+    tx.commit().await.map_err(db)
+}
+pub async fn finalize(
+    store: &Store,
+    actor: &Actor,
+    id: Uuid,
+    revision: i64,
+) -> Result<Value, Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.lock(&actor.guild_id).await?;
+    check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    let c = current(&mut tx, g, id).await?;
+    if c.state != "open" || c.now < c.closes_at {
+        return Err(Error::Rights);
+    }
+    if c.revision != revision {
+        return Err(Error::Conflict(
+            u64::try_from(c.revision).map_err(|_| Error::Storage)?,
+        ));
+    }
+    let candidates = eligible(&mut tx, g, id, c.publication_id).await?;
+    if candidates.len() < 2 {
+        return Err(Error::Rights);
+    }
+    let mut rows = Vec::with_capacity(candidates.len());
+    for (clip, pos) in candidates {
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.web_vote_ballots WHERE guild_id=$1 AND contest_id=$2 AND $3=ANY(choices)")
+            .bind(g).bind(id).bind(clip).fetch_one(&mut *tx).await.map_err(db)?;
+        rows.push((clip, pos, n));
+    }
+    let result = json!(rank(rows, TieRule::parse(&c.tie_rule)?));
+    sqlx::query(
+        "INSERT INTO community_clips.web_vote_tallies(guild_id,contest_id,result) VALUES($1,$2,$3)",
+    )
+    .bind(g)
+    .bind(id)
+    .bind(&result)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query("UPDATE community_clips.web_vote_contests SET state='finalized',revision=revision+1 WHERE guild_id=$1 AND contest_id=$2").bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
+pub async fn cancel(store: &Store, actor: &Actor, id: Uuid, revision: i64) -> Result<(), Error> {
+    let g = actor.guild_id.as_str();
+    let mut tx = store.lock(&actor.guild_id).await?;
+    check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    let changed=sqlx::query("UPDATE community_clips.web_vote_contests SET state='cancelled',revision=revision+1 WHERE guild_id=$1 AND contest_id=$2 AND revision=$3 AND state='open'")
+        .bind(g).bind(id).bind(revision).execute(&mut *tx).await.map_err(db)?;
+    if changed.rows_affected() != 1 {
+        return Err(Error::Rights);
+    }
+    tx.commit().await.map_err(db)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tie_rules_and_duplicate_votes() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let rows = vec![(c, 3, 1), (b, 2, 4), (a, 1, 4)];
+        assert_eq!(
+            rank(rows.clone(), TieRule::SharedRank)
+                .iter()
+                .map(|x| x.rank)
+                .collect::<Vec<_>>(),
+            vec![1, 1, 3]
+        );
+        assert_eq!(
+            rank(rows, TieRule::PublicationPosition)
+                .iter()
+                .map(|x| x.rank)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(selections(vec![a, a], 2).is_err());
+        assert!(selections(vec![a, b], 1).is_err());
+        assert_eq!(selections(vec![b, a], 2).unwrap(), vec![a, b]);
+    }
+}
