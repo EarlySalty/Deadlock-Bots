@@ -1,7 +1,6 @@
 //! Persistence for consent and rights intents. Every operation scopes by guild.
 use crate::{contract::*, rights::*};
-use chrono::Utc;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub struct Store {
@@ -55,40 +54,15 @@ impl Store {
         }
         Ok(tx)
     }
-    pub async fn grant(&self, actor: &Actor, cmd: GrantCommand, key: &str) -> Result<Uuid, Error> {
-        valid_key(key)?;
-        let creator = actor.creator_id.as_ref().ok_or(Error::Forbidden)?;
-        if !creator.as_str().starts_with("twitch:") {
-            return Err(Error::Forbidden);
-        }
-        let mut tx = self.lock(&actor.guild_id).await?;
-        let previous = sqlx::query("SELECT grant_id,kind,creator_id,mode,license_version,history_from FROM community_clips.grant_events WHERE guild_id=$1 AND actor_id=$2 AND idempotency_key=$3")
-            .bind(actor.guild_id.as_str()).bind(actor.actor_id.as_str()).bind(key)
-            .fetch_optional(&mut *tx).await.map_err(db)?;
-        if let Some(row) = previous {
-            if !cmd.accept
-                || row.get::<String, _>("kind") != "grant"
-                || row.get::<String, _>("creator_id") != creator.as_str()
-                || row.get::<String, _>("mode") != cmd.mode.as_str()
-                || row.get::<String, _>("license_version") != cmd.license_version
-                || row.get::<Option<chrono::DateTime<Utc>>, _>("history_from") != cmd.history_from
-            {
-                return Err(Error::Rights);
-            }
-            return Ok(row.get("grant_id"));
-        }
-        let terms: Option<String> = sqlx::query_scalar("SELECT current_license_version FROM community_clips.guild_settings WHERE guild_id=$1 AND enabled")
-            .bind(actor.guild_id.as_str()).fetch_optional(&mut *tx).await.map_err(db)?.flatten();
-        let terms = terms.ok_or(Error::Forbidden)?;
-        let now = Utc::now();
-        validate_grant(&cmd, &terms, now)?;
-        let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,history_from,revision,idempotency_key) VALUES($1,$2,$3,'grant',$4,$5,$6,$7,$8,$9,1,$10)")
-            .bind(actor.guild_id.as_str()).bind(Uuid::new_v4()).bind(id).bind(creator.as_str()).bind(actor.actor_id.as_str())
-            .bind(cmd.mode.as_str()).bind(cmd.license_version).bind(now).bind(cmd.history_from).bind(key)
-            .execute(&mut *tx).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(id)
+    /// Legacy grant shape lacks explicit age, third-party and scope assent.
+    /// It cannot authorize either a new grant or an unverified positive replay.
+    pub async fn grant(
+        &self,
+        _actor: &Actor,
+        _cmd: GrantCommand,
+        _key: &str,
+    ) -> Result<Uuid, Error> {
+        Err(Error::Rights)
     }
     /// Self-revoke remains available even with the feature kill switch off.
     pub async fn revoke(&self, actor: &Actor, grant_id: Uuid, key: &str) -> Result<(), Error> {
@@ -114,9 +88,23 @@ impl Store {
         if row.get::<String, _>("status") != "active" {
             return Err(Error::Rights);
         }
+        let event = Uuid::new_v4();
         sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,history_from,revision,idempotency_key,scope_source_id) SELECT guild_id,$3,grant_id,'revoke',creator_id,$4,mode,license_version,effective_from,history_from,2,$5,scope_source_id FROM community_clips.effective_grants WHERE guild_id=$1 AND grant_id=$2")
-            .bind(actor.guild_id.as_str()).bind(grant_id).bind(Uuid::new_v4()).bind(actor.actor_id.as_str()).bind(key)
+            .bind(actor.guild_id.as_str()).bind(grant_id).bind(event).bind(actor.actor_id.as_str()).bind(key)
             .execute(&mut *tx).await.map_err(db)?;
+        // Safety revocation must commit even if evidence keys are unavailable.
+        // Its immutable event is the durable backfill work item.
+        let mut projection = tx.begin().await.map_err(db)?;
+        match crate::rights::evidence::project_event(
+            &mut projection,
+            actor.guild_id.as_str(),
+            event,
+        )
+        .await
+        {
+            Ok(()) => projection.commit().await.map_err(db)?,
+            Err(_) => projection.rollback().await.map_err(db)?,
+        }
         tx.commit().await.map_err(db)
     }
     /// Clip-level withdrawal is available to the licensor even when disabled.
@@ -238,6 +226,12 @@ impl Store {
         if !allowed {
             return Err(Error::Rights);
         }
+        crate::rights::attestation::verify_project_grants(
+            &mut tx,
+            actor.guild_id.as_str(),
+            project,
+        )
+        .await?;
         Ok(tx)
     }
 }
