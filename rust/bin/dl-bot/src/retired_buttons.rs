@@ -82,6 +82,84 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+    async fn legacy_never_buttons_persist_global_optout_for_clicking_user() {
+        use dl_discord::dm_gate::{
+            check_dm_allowed, DmError, DmIntent, DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID,
+            DM_OPTOUT_CONFIRMATION,
+        };
+
+        let db = dl_central_db::test_pool()
+            .await
+            .expect("private migrated database");
+        let pool = db.pool();
+        let mut router = InteractionRouter::new();
+        dl_discord::dm_gate::register(&mut router, pool.clone());
+        register(&mut router, pool.clone());
+        for (user_id, custom_id) in [
+            (5001, "voice_pair:never"),
+            (5002, "voice_mate:never"),
+            (5003, "solo_lfg:never:123:9999"),
+        ] {
+            assert!(!dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
+            let reply = router
+                .resolve_component(custom_id)
+                .expect("legacy button route")
+                .handle(BridgeInteraction {
+                    custom_id: custom_id.to_owned(),
+                    user_id,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(reply.content.as_deref(), Some(DM_OPTOUT_CONFIRMATION));
+            assert!(reply
+                .components
+                .unwrap()
+                .to_string()
+                .contains(DM_OPTIN_CUSTOM_ID));
+            assert!(dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
+            assert!(matches!(
+                check_dm_allowed(
+                    Some(pool),
+                    user_id,
+                    DmIntent::Proactive("ccs_creator_notify")
+                )
+                .await,
+                Err(DmError::OptedOut)
+            ));
+            check_dm_allowed(Some(pool), user_id, DmIntent::Reply)
+                .await
+                .expect("user-requested reply stays available");
+        }
+        // Embedded legacy IDs must never replace the clicking user's ID.
+        assert!(!dl_central_db::is_dm_opted_out(pool, 9999).await.unwrap());
+        let ordinary = router
+            .resolve_component("voice_mate:comment:42")
+            .unwrap()
+            .handle(BridgeInteraction {
+                custom_id: "voice_mate:comment:42".into(),
+                user_id: 5004,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(ordinary.content.as_deref(), Some(RETIRED_HINT));
+        assert!(!dl_central_db::is_dm_opted_out(pool, 5004).await.unwrap());
+        let undo = router
+            .resolve_component(DM_OPTIN_CUSTOM_ID)
+            .unwrap()
+            .handle(BridgeInteraction {
+                custom_id: DM_OPTIN_CUSTOM_ID.into(),
+                user_id: 5001,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(undo.content.as_deref(), Some(DM_OPTIN_CONFIRMATION));
+        assert!(!dl_central_db::is_dm_opted_out(pool, 5001).await.unwrap());
+        assert!(dl_central_db::is_dm_opted_out(pool, 5002).await.unwrap());
+        assert!(dl_central_db::is_dm_opted_out(pool, 5003).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn other_old_buttons_get_the_retired_hint() {
         let router = router();
         for custom_id in [
