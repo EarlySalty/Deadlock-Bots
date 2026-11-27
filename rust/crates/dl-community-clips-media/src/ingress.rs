@@ -26,6 +26,82 @@ pub fn provider_link(raw: &str) -> Result<(Provider, Url)> {
     };
     Ok((p, u))
 }
+/// Link syntax alone is not provenance or permission to download. Only these
+/// exact resource shapes are admitted to the separately authorized metadata port.
+/// Never normalize a clip into a different resource (e.g. a YouTube Clip into its
+/// parent video). Tracking query parameters have no effect on path-based IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderReference {
+    pub provider: Provider,
+    pub source_id: String,
+}
+fn opaque_id(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+pub fn provider_reference(raw: &str) -> Result<ProviderReference> {
+    let (provider, u) = provider_link(raw)?;
+    // URL parsing may remove dot segments. Reject those spellings up front;
+    // neither encoded path separators nor encoded resource IDs are accepted.
+    let raw_path = raw
+        .strip_prefix("https://")
+        .ok_or(Error::Invalid)?
+        .split_once('/')
+        .map(|(_, rest)| rest.split('?').next().unwrap_or(""))
+        .unwrap_or("");
+    if raw_path.contains('%') || raw_path.split('/').any(|s| matches!(s, "." | "..")) {
+        return Err(Error::Invalid);
+    }
+    let path: Vec<_> = u
+        .path()
+        .strip_prefix('/')
+        .ok_or(Error::Invalid)?
+        .split('/')
+        .collect();
+    let host = u.host_str().ok_or(Error::Invalid)?;
+    let id = match (provider, host, path.as_slice()) {
+        (Provider::Twitch, "clips.twitch.tv", [id]) => (*id).to_owned(),
+        (Provider::Twitch, "www.twitch.tv" | "twitch.tv", [channel, "clip", id])
+            if opaque_id(channel, 64) =>
+        {
+            (*id).to_owned()
+        }
+        (Provider::YouTube, "youtu.be", [id]) if id.len() == 11 => (*id).to_owned(),
+        (Provider::YouTube, "youtube.com" | "www.youtube.com", ["shorts", id])
+            if id.len() == 11 =>
+        {
+            (*id).to_owned()
+        }
+        (Provider::YouTube, "youtube.com" | "www.youtube.com", ["watch"]) => {
+            let ids: Vec<_> = u
+                .query_pairs()
+                .filter(|(k, _)| k == "v")
+                .map(|(_, v)| v)
+                .collect();
+            if ids.len() != 1 || ids[0].len() != 11 {
+                return Err(Error::Invalid);
+            }
+            ids[0].to_string()
+        }
+        (Provider::YouTube, "youtube.com" | "www.youtube.com", ["clip", id]) if id.len() > 11 => {
+            (*id).to_owned()
+        }
+        (Provider::Medal, _, ["games", "deadlock", "clips", id])
+        | (Provider::Medal, _, ["clips", id]) => (*id).to_owned(),
+        _ => return Err(Error::Provider),
+    };
+    if !opaque_id(&id, 256) {
+        return Err(Error::Invalid);
+    }
+    Ok(ProviderReference {
+        provider,
+        source_id: id,
+    })
+}
+
 fn parse_https(raw: &str) -> Result<Url> {
     if raw.len() > 4096
         || raw.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -291,6 +367,75 @@ fn copy_response(
     }
     Ok(())
 }
+#[cfg(test)]
+mod delta_media_reference_tests {
+    use super::*;
+
+    #[test]
+    fn exact_resource_shapes() {
+        for (raw, provider, id) in [
+            (
+                "https://clips.twitch.tv/Clip-id",
+                Provider::Twitch,
+                "Clip-id",
+            ),
+            (
+                "https://www.twitch.tv/creator/clip/Clip-id",
+                Provider::Twitch,
+                "Clip-id",
+            ),
+            (
+                "https://youtu.be/abcdefghijk",
+                Provider::YouTube,
+                "abcdefghijk",
+            ),
+            (
+                "https://www.youtube.com/watch?v=abcdefghijk",
+                Provider::YouTube,
+                "abcdefghijk",
+            ),
+            (
+                "https://www.youtube.com/shorts/abcdefghijk",
+                Provider::YouTube,
+                "abcdefghijk",
+            ),
+            (
+                "https://www.youtube.com/clip/Clip-token-example",
+                Provider::YouTube,
+                "Clip-token-example",
+            ),
+            (
+                "https://medal.tv/games/deadlock/clips/Medal-id",
+                Provider::Medal,
+                "Medal-id",
+            ),
+        ] {
+            let reference = provider_reference(raw).unwrap();
+            assert_eq!(reference.provider, provider);
+            assert_eq!(reference.source_id, id);
+        }
+    }
+
+    #[test]
+    fn reject_non_resources_and_ambiguous_paths() {
+        for raw in [
+            "https://twitch.tv/creator",
+            "https://twitch.tv/videos/123",
+            "https://www.youtube.com/watch?v=abcdefghijk&v=abcdefghijk",
+            "https://youtu.be/short",
+            "https://www.youtube.com/playlist?list=abc",
+            "https://medal.tv/games/other/clips/id",
+            "https://clips.twitch.tv/a/../id",
+            "https://clips.twitch.tv/%69d",
+            "https://clips.twitch.tv/id%2Fother",
+            "https://clips.twitch.tv.evil.invalid/id",
+            "https://cdn.discordapp.com/attachments/1/2/a.mp4",
+        ] {
+            assert!(provider_reference(raw).is_err(), "{raw}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod response_tests {
     use super::*;
