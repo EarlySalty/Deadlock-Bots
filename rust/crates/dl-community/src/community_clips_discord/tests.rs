@@ -561,3 +561,18 @@ async fn explicit_website_cutover_fences_old_modal_without_import() {
     assert_eq!(*m.uploads.lock().unwrap(), 0);
     assert!(m.submissions.lock().unwrap().is_empty());
 }
+#[tokio::test]
+async fn website_vote_announcement_has_no_native_poll_limit_or_new_poll() {
+    let s = settings();
+    let m = Mock::default();
+    let e = announcement(11);
+    assert_eq!(announce_website(&s, &e, &m).await, Ok(Delivery::Done));
+    assert_eq!(announce_website(&s, &e, &m).await, Ok(Delivery::Done));
+    assert_eq!(*m.effects.lock().unwrap(), vec![Effect::Announcement]);
+    let b = website_announcement_body(&e.payload).unwrap();
+    assert!(b["content"]
+        .as_str()
+        .unwrap()
+        .contains("deutsche-deadlock-community.de/community-clips/vote/"));
+    assert!(b["poll"].is_null());
+}

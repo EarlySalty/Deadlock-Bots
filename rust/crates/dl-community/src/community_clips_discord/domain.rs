@@ -556,7 +556,22 @@ pub async fn publish_panel(
     port: &impl DeliveryPort,
     config_revision: u64,
 ) -> Result<Delivery, Error> {
-    let body = panel(s)?;
+    publish_panel_mode(s, port, config_revision, false).await
+}
+/// Only the integrated readiness/owner control may select website mode.
+/// Configuration revision must be bumped on transition; old receipt keys
+/// and expected bodies remain unchanged.
+pub async fn publish_panel_mode(
+    s: &Settings,
+    port: &impl DeliveryPort,
+    config_revision: u64,
+    web_ready: bool,
+) -> Result<Delivery, Error> {
+    let body = if web_ready {
+        website_panel(s)?
+    } else {
+        panel(s)?
+    };
     deliver(
         port,
         &s.guild_id,
@@ -649,6 +664,41 @@ pub async fn announce(
     )
     .await?;
     Ok((a, Some(v)))
+}
+/// Stable body across retries. The website locates a contest by the confirmed
+/// publication ID; it may show no contest when policy/rights do not allow one.
+pub fn website_announcement_body(p: &Announce) -> Result<Value, Error> {
+    if !uuid(&p.publication_id) || !https(&p.public_url) {
+        return Err(Error::Invalid);
+    }
+    Ok(
+        json!({"content":format!("Neue Community-Highlights sind online!\n{}\nAbstimmung (falls verfügbar): https://deutsche-deadlock-community.de/community-clips/vote/?publication={}\nKommentare auf YouTube sind freiwillig.",p.public_url,p.publication_id.to_ascii_lowercase()),"allowed_mentions":safe_mentions(),"flags":4}),
+    )
+}
+pub async fn announce_website(
+    s: &Settings,
+    e: &Envelope<Announce>,
+    port: &impl DeliveryPort,
+) -> Result<Delivery, Error> {
+    e.check(s)?;
+    let p = &e.payload;
+    let body = website_announcement_body(p)?;
+    if !snowflake(&s.announce_channel_id)
+        || !port
+            .public_matches(&s.guild_id, &p.publication_id, &p.public_url)
+            .await?
+    {
+        return Err(Error::Forbidden);
+    }
+    deliver(
+        port,
+        &s.guild_id,
+        &format!("announce:{}", p.publication_id.to_ascii_lowercase()),
+        Effect::Announcement,
+        &s.announce_channel_id,
+        body,
+    )
+    .await
 }
 pub async fn notify(
     s: &Settings,
