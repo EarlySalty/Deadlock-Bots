@@ -95,7 +95,7 @@ pub async fn require_grant(
     if !allowed {
         return Err(Error::Rights);
     }
-    Ok(())
+    super::evidence::verify_grant(tx, guild, grant).await
 }
 #[cfg(test)]
 mod tests {
