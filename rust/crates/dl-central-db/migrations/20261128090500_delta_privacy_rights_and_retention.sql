@@ -428,18 +428,26 @@ BEGIN
  IF TG_OP='INSERT' AND (NEW.cancelled_at IS NOT NULL OR NEW.consumed_at IS NOT NULL OR NEW.operation_id='00000000-0000-0000-0000-000000000000') THEN RAISE EXCEPTION 'submission must begin pending' USING ERRCODE='23514'; END IF;
  IF TG_OP='UPDATE' AND (
   (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,NEW.expires_epoch,
-   NEW.actor_key_version,NEW.actor_binding,NEW.creator_key_version,NEW.creator_binding,NEW.rights_binding,NEW.created_at)
+   NEW.actor_key_version,NEW.actor_binding,NEW.creator_key_version,NEW.creator_binding,NEW.rights_binding,NEW.created_at,NEW.reimport_generation)
    IS DISTINCT FROM
   (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.expires_epoch,
-   OLD.actor_key_version,OLD.actor_binding,OLD.creator_key_version,OLD.creator_binding,OLD.rights_binding,OLD.created_at)
+   OLD.actor_key_version,OLD.actor_binding,OLD.creator_key_version,OLD.creator_binding,OLD.rights_binding,OLD.created_at,OLD.reimport_generation)
   OR OLD.consumed_at IS NOT NULL OR OLD.cancelled_at IS NOT NULL
   OR (OLD.upload_id IS NOT NULL AND NEW.upload_id IS DISTINCT FROM OLD.upload_id)
   OR (NEW.upload_id IS NOT NULL AND NEW.upload_id='00000000-0000-0000-0000-000000000000')
   OR (NEW.consumed_at IS NULL AND NEW.cancelled_at IS NULL AND (NEW.actor_id,NEW.creator_id,NEW.input) IS DISTINCT FROM (OLD.actor_id,OLD.creator_id,OLD.input)))
  THEN RAISE EXCEPTION 'immutable submission intent' USING ERRCODE='23514'; END IF;
- IF NEW.consumed_at IS NULL AND EXISTS(SELECT 1 FROM community_clips.erased_subjects e
- WHERE e.subject_hash IN (community_clips.subject_hash(NEW.actor_id),community_clips.subject_hash(NEW.creator_id)))
- THEN RAISE EXCEPTION 'erased submission subject' USING ERRCODE='23514'; END IF;
+ IF TG_OP='UPDATE' AND NEW.consumed_at IS NOT NULL AND OLD.reimport_generation IS NOT NULL
+ AND NOT community_clips.reimport_intent_allowed(OLD.guild_id,OLD.actor_id,OLD.creator_id,OLD.reimport_generation,OLD.created_at,OLD.input)
+ THEN RAISE EXCEPTION 'prospective upload consent not current' USING ERRCODE='23514'; END IF;
+ IF NEW.consumed_at IS NULL AND NEW.cancelled_at IS NULL THEN
+  IF NEW.reimport_generation IS NOT NULL THEN
+   IF NOT community_clips.reimport_intent_allowed(NEW.guild_id,NEW.actor_id,NEW.creator_id,NEW.reimport_generation,NEW.created_at,NEW.input)
+   THEN RAISE EXCEPTION 'prospective upload consent not current' USING ERRCODE='23514'; END IF;
+  ELSIF EXISTS(SELECT 1 FROM community_clips.erased_subjects e
+    WHERE e.subject_hash IN (community_clips.subject_hash(NEW.actor_id),community_clips.subject_hash(NEW.creator_id)))
+   THEN RAISE EXCEPTION 'erased submission subject' USING ERRCODE='23514'; END IF;
+ END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE OR DELETE ON community_clips.submission_intents
@@ -698,3 +706,321 @@ END $reuse$;
 CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community_clips.grant_events
  FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
 REVOKE ALL ON FUNCTION community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;
+
+-- O4.10: add a generation to the EXISTING global erasure tombstone. A new
+-- prospective manual-upload consent is not a deletion of the tombstone, not
+-- a generic account opt-in, and not a grant/receipt/submission authority.
+-- Deployment and consumer cutover remain separately approved, default-off.
+ALTER TABLE community_clips.erasure_blocks ADD COLUMN reimport_generation uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE community_clips.erased_subjects ADD COLUMN last_erased_at timestamptz;
+UPDATE community_clips.erased_subjects SET last_erased_at=created_at;
+ALTER TABLE community_clips.erased_subjects ALTER COLUMN last_erased_at SET NOT NULL;
+ALTER TABLE community_clips.erased_subjects ALTER COLUMN last_erased_at SET DEFAULT clock_timestamp();
+ALTER TABLE community_clips.submission_intents ADD COLUMN reimport_generation uuid;
+ALTER TABLE community_clips.submission_intent_policies ADD COLUMN allow_reimport_upload boolean NOT NULL DEFAULT false;
+ALTER TABLE community_clips.submission_intent_policies ADD CONSTRAINT reimport_requires_upload CHECK(NOT allow_reimport_upload OR allow_upload);
+CREATE FUNCTION community_clips.rotate_erasure_generation() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $rotate$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ -- Existing erase_identity_v1/v2 deliberately use ON CONFLICT DO NOTHING.
+ -- A repeated erasure must invalidate every preceding prospective consent,
+ -- even where the immutable global tombstone already exists.
+ UPDATE community_clips.erased_subjects SET last_erased_at=clock_timestamp() WHERE subject_hash=NEW.subject_hash;
+ IF FOUND THEN
+  UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid() WHERE subject_hash=NEW.subject_hash;
+  RETURN NULL;
+ END IF;
+ NEW.last_erased_at:=clock_timestamp();
+ RETURN NEW;
+END $rotate$;
+CREATE TRIGGER rotate_erasure_generation BEFORE INSERT ON community_clips.erased_subjects
+ FOR EACH ROW EXECUTE FUNCTION community_clips.rotate_erasure_generation();
+CREATE TABLE community_clips.reimport_consent_receipts (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'),
+ subject_hash bytea NOT NULL REFERENCES community_clips.erased_subjects,
+ generation uuid NOT NULL CHECK(generation<>'00000000-0000-0000-0000-000000000000'),
+ purpose text NOT NULL CHECK(purpose='web_manual_upload'),
+ policy_revision bigint NOT NULL,
+ license_version text NOT NULL,
+ license_policy_revision bigint NOT NULL,
+ wording_hash bytea NOT NULL CHECK(octet_length(wording_hash)=32),
+ key_version integer NOT NULL CHECK(key_version>0),
+ consent_binding text NOT NULL CHECK(consent_binding~'^[0-9a-f]{64}$'),
+ consented_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(guild_id,operation_id),
+ UNIQUE(guild_id,subject_hash,generation,purpose),
+ FOREIGN KEY(guild_id,policy_revision) REFERENCES community_clips.submission_intent_policies(guild_id,revision),
+ FOREIGN KEY(guild_id,license_version,license_policy_revision)
+ REFERENCES community_clips.grant_attestation_policies(guild_id,license_version,revision)
+);
+CREATE TRIGGER immutable_reimport_consent BEFORE UPDATE OR DELETE ON community_clips.reimport_consent_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+
+-- Called only for the fresh authenticated Discord identity, not a browser
+-- supplied user ID. Local CCS erasure remains distinct from global account
+-- privacy. Neither a rejoin nor a generic global opt-in creates a receipt.
+CREATE FUNCTION community_clips.reimport_upload_offer(g text,uid bigint)
+RETURNS TABLE(generation uuid,policy_revision bigint,license_version text,license_policy_revision bigint,wording_hash text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $offer$
+ SELECT b.reimport_generation,p.revision,l.version,a.revision,encode(a.wording_hash,'hex')
+ FROM community_clips.erased_subjects e
+ JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=g
+ JOIN community_clips.guild_settings s ON s.guild_id=b.guild_id
+ JOIN community_clips.submission_intent_policies p ON p.guild_id=s.guild_id AND p.active
+ JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(s.guild_id,s.current_license_version)
+ JOIN community_clips.grant_attestation_policies a ON (a.guild_id,a.license_version)=(l.guild_id,l.version) AND a.active
+ WHERE uid>0 AND e.subject_hash=community_clips.subject_hash('discord:'||uid::text)
+ AND s.enabled AND p.allow_upload AND p.allow_reimport_upload AND p.approved_at<=clock_timestamp()
+ AND a.approved_at<=clock_timestamp() AND a.revoked_at IS NULL
+ AND l.approved_at<=clock_timestamp() AND a.wording_hash=l.wording_hash
+ AND community_clips.privacy_restore_ready()
+ AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id=uid AND (u.opted_out OR u.deleted_at IS NOT NULL))
+ AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries d WHERE d.acked_at IS NULL
+   AND (d.subject_hash=e.subject_hash OR EXISTS(
+    SELECT 1 FROM core.discord_platform_connections x WHERE x.discord_id=uid AND x.platform='twitch' AND x.verified
+    AND d.subject_hash=community_clips.subject_hash('twitch:'||x.platform_user_id)))
+ )
+$offer$;
+
+
+CREATE TABLE community_clips.reimport_consent_revocations (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'),
+ consent_operation_id uuid NOT NULL,
+ revoked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(guild_id,operation_id),
+ UNIQUE(guild_id,consent_operation_id),
+ FOREIGN KEY(guild_id,consent_operation_id) REFERENCES community_clips.reimport_consent_receipts(guild_id,operation_id)
+);
+CREATE TRIGGER immutable_reimport_revocation BEFORE UPDATE OR DELETE ON community_clips.reimport_consent_revocations
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+
+CREATE FUNCTION community_clips.reimport_upload_receipt(g text,uid bigint)
+RETURNS TABLE(generation uuid,operation_id uuid,policy_revision bigint,license_version text,license_policy_revision bigint,wording_hash text,key_version integer,consent_binding text,consented_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $receipt$
+ SELECT r.generation,r.operation_id,r.policy_revision,r.license_version,r.license_policy_revision,encode(r.wording_hash,'hex'),r.key_version,r.consent_binding,r.consented_at
+ FROM community_clips.reimport_upload_offer(g,uid) o
+ JOIN community_clips.reimport_consent_receipts r
+ ON (r.generation,r.policy_revision,r.license_version,r.license_policy_revision)=(o.generation,o.policy_revision,o.license_version,o.license_policy_revision)
+ AND encode(r.wording_hash,'hex')=o.wording_hash
+ WHERE r.guild_id=g AND r.subject_hash=community_clips.subject_hash('discord:'||uid::text)
+ AND r.purpose='web_manual_upload'
+ AND NOT EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations v WHERE v.guild_id=r.guild_id AND v.consent_operation_id=r.operation_id)
+$receipt$;
+
+CREATE FUNCTION community_clips.confirm_reimport_upload(g text,uid bigint,gen uuid,op uuid,policy bigint,lic text,lic_policy bigint,wording text,kv integer,binding text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $confirm$
+DECLARE o record;
+BEGIN
+ IF gen IS NULL OR gen='00000000-0000-0000-0000-000000000000' OR op IS NULL OR op='00000000-0000-0000-0000-000000000000'
+ OR kv IS NULL OR kv<=0 OR binding IS NULL OR binding!~'^[0-9a-f]{64}$' OR wording IS NULL OR wording!~'^[0-9a-f]{64}$'
+ THEN RETURN false; END IF;
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO o FROM community_clips.reimport_upload_offer(g,uid);
+ IF NOT FOUND OR (o.generation,o.policy_revision,o.license_version,o.license_policy_revision,o.wording_hash)
+ IS DISTINCT FROM (gen,policy,lic,lic_policy,wording) THEN RETURN false; END IF;
+ INSERT INTO community_clips.reimport_consent_receipts(guild_id,operation_id,subject_hash,generation,purpose,policy_revision,license_version,license_policy_revision,wording_hash,key_version,consent_binding)
+ VALUES(g,op,community_clips.subject_hash('discord:'||uid::text),gen,'web_manual_upload',policy,lic,lic_policy,decode(wording,'hex'),kv,binding)
+ ON CONFLICT DO NOTHING;
+ RETURN EXISTS(SELECT 1 FROM community_clips.reimport_upload_receipt(g,uid) r
+   WHERE r.generation=gen AND r.operation_id=op AND r.key_version=kv AND r.consent_binding=binding);
+END $confirm$;
+
+REVOKE ALL ON community_clips.reimport_consent_receipts FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.rotate_erasure_generation(),
+ community_clips.reimport_upload_offer(text,bigint),community_clips.reimport_upload_receipt(text,bigint),
+ community_clips.confirm_reimport_upload(text,bigint,uuid,uuid,bigint,text,bigint,text,integer,text) FROM PUBLIC;
+DO $reimport_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  -- Erasure only via append/repeat. A service may never clear the historical
+  -- fence or directly mutate the approved prospective consent evidence.
+  REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.erased_subjects,community_clips.erasure_blocks FROM deadlock;
+  REVOKE ALL ON community_clips.reimport_consent_receipts FROM deadlock;
+  GRANT EXECUTE ON FUNCTION community_clips.reimport_upload_offer(text,bigint),
+   community_clips.reimport_upload_receipt(text,bigint),
+   community_clips.confirm_reimport_upload(text,bigint,uuid,uuid,bigint,text,bigint,text,integer,text) TO deadlock;
+ END IF;
+END $reimport_acl$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES ('community_clips','reimport_consent_receipts','subject_hash','pseudonym','retain_audit','retain_hash_only','dl-community-clips','Existing tombstone reference; immutable purpose-specific prospective consent, invalidated on erasure generation change'),
+('community_clips','reimport_consent_receipts','consent_binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','Keyed tenant/subject/purpose/operation/generation/approved-policy receipt, no raw identity');
+
+-- Only the canonical NEW, file-only intent may cross the erasure generation.
+-- Keep all non-I2 checks (native, DM, owner, auto capture, voting) untouched.
+CREATE FUNCTION community_clips.reimport_intent_allowed(g text,actor text,creator text,gen uuid,created timestamptz,input jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $gate$
+BEGIN
+ IF actor IS NULL OR actor!~'^discord:[1-9][0-9]{0,18}$' OR actor IS DISTINCT FROM creator
+ OR gen IS NULL OR created IS NULL OR input#>>'{source,kind}' IS DISTINCT FROM 'upload'
+ THEN RETURN false; END IF;
+ RETURN EXISTS(SELECT 1 FROM community_clips.reimport_upload_receipt(g,substring(actor from 9)::bigint) r
+   WHERE r.generation=gen AND created>r.consented_at AND created<=clock_timestamp()
+   AND r.license_version=input#>>'{attestation,license_version}'
+   AND r.license_policy_revision::text=input#>>'{attestation,policy_revision}'
+   AND r.wording_hash=input#>>'{attestation,wording_hash}');
+END $gate$;
+
+-- This helper is resolved when a post-expand grant is inserted (MEDIA
+-- migration 92000 then exists). A receipt-only or legacy grant cannot pass.
+CREATE FUNCTION community_clips.reimport_grant_allowed(g text,actor text,creator text,idem text,source text)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $grant_gate$
+BEGIN
+ IF actor IS NULL OR actor IS DISTINCT FROM creator OR source IS NULL OR idem IS NULL
+ OR to_regclass('community_clips.web_media_receipts') IS NULL THEN RETURN false; END IF;
+ RETURN EXISTS(SELECT 1 FROM community_clips.submission_intents i
+  JOIN community_clips.web_media_receipts w USING(guild_id,operation_id)
+  WHERE i.guild_id=g AND 'submission:'||i.operation_id::text=idem AND i.actor_id=actor AND i.creator_id=creator
+  AND i.reimport_generation IS NOT NULL AND i.upload_id IS NOT NULL AND i.consumed_at IS NULL AND i.cancelled_at IS NULL
+  AND community_clips.reimport_intent_allowed(g,actor,creator,i.reimport_generation,i.created_at,i.input)
+  AND i.expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint
+  AND w.asset_ref::text=source AND w.source_id=source AND w.provider='upload'
+  AND w.scan_policy='reputation_required' AND w.reviewed_at IS NOT NULL AND w.consumed_at IS NULL
+  AND w.actor_key_version=i.actor_key_version AND w.actor_binding=i.actor_binding
+  AND w.rights_binding=i.rights_binding AND w.intent_revision=i.revision AND w.expires_epoch=i.expires_epoch);
+END $grant_gate$;
+
+CREATE OR REPLACE FUNCTION community_clips.guard_twitch_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=NEW.guild_id FOR UPDATE;
+ IF NEW.kind='grant' THEN
+   IF EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash IN
+     (community_clips.subject_hash(NEW.creator_id),community_clips.subject_hash(NEW.actor_id)))
+   AND NOT (NEW.mode='manual' AND community_clips.reimport_grant_allowed(NEW.guild_id,NEW.actor_id,NEW.creator_id,NEW.idempotency_key,NEW.scope_source_id))
+   THEN RAISE EXCEPTION 'erased subject' USING ERRCODE='23514'; END IF;
+   IF NEW.creator_id LIKE 'twitch:%' AND NEW.scope_source_id IS NULL THEN
+     IF NOT EXISTS(SELECT 1 FROM community_clips.creator_eligibility
+      WHERE guild_id=NEW.guild_id AND creator_id=NEW.creator_id AND eligible AND observed_at>clock_timestamp()-interval '5 minutes')
+     THEN RAISE EXCEPTION 'not eligible' USING ERRCODE='23514'; END IF;
+     IF NEW.mode='auto' THEN
+       UPDATE community_clips.effective_grants SET ingest_current=false WHERE guild_id=NEW.guild_id AND creator_id=NEW.creator_id AND mode='auto' AND status='active' AND ingest_current
+       AND NOT EXISTS(SELECT 1 FROM community_clips.creator_eligibility WHERE guild_id=NEW.guild_id AND creator_id=NEW.creator_id AND auto_eligible);
+       UPDATE community_clips.creator_eligibility SET auto_eligible=true WHERE guild_id=NEW.guild_id AND creator_id=NEW.creator_id;
+     END IF;
+   END IF;
+ ELSIF NEW.mode='auto' AND EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id=NEW.guild_id AND grant_id=NEW.grant_id AND ingest_current) THEN
+   UPDATE community_clips.creator_eligibility SET auto_eligible=false WHERE guild_id=NEW.guild_id AND creator_id=NEW.creator_id;
+ END IF;
+ RETURN NEW;
+END $$;
+
+CREATE FUNCTION community_clips.reimport_editorial_receipt_allowed(g text,actor text,idem text,result jsonb)
+RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $editorial_gate$
+BEGIN
+ IF actor IS NULL OR actor!~'^discord:[1-9][0-9]{0,18}$' THEN RETURN false; END IF;
+ RETURN EXISTS(SELECT 1 FROM community_clips.submission_intents i
+  JOIN community_clips.reimport_upload_receipt(g,substring(actor from 9)::bigint) r ON r.generation=i.reimport_generation
+  JOIN community_clips.effective_grants a ON (a.guild_id,a.grant_id)=(i.guild_id,i.consumed_grant)
+  WHERE i.guild_id=g AND i.operation_id::text=idem AND i.consumed_at IS NOT NULL AND i.cancelled_at IS NULL
+  AND i.created_at>r.consented_at AND a.creator_id=actor AND a.status='active'
+  AND i.consumed_grant::text=result->>'grant_id' AND i.consumed_clip::text=result->>'clip_id');
+END $editorial_gate$;
+
+CREATE OR REPLACE FUNCTION community_clips.guard_erased_actor() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE subject text;
+BEGIN
+ IF TG_TABLE_NAME='guild_settings' THEN
+    IF NEW.owner_id='0' THEN
+      IF NEW.enabled THEN RAISE EXCEPTION 'missing owner' USING ERRCODE='23514'; END IF;
+      RETURN NEW;
+    END IF;
+    subject:='discord:'||NEW.owner_id;
+ ELSE subject:=NEW.actor_id;
+ END IF;
+ IF EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(subject))
+ THEN
+  IF TG_TABLE_NAME='editorial_receipts' THEN
+   IF community_clips.reimport_editorial_receipt_allowed(NEW.guild_id,subject,NEW.idempotency_key,NEW.result)
+   THEN RETURN NEW; END IF;
+  END IF;
+  RAISE EXCEPTION 'erased actor' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $$;
+
+REVOKE ALL ON FUNCTION community_clips.reimport_intent_allowed(text,text,text,uuid,timestamptz,jsonb),
+ community_clips.reimport_grant_allowed(text,text,text,text,text),
+ community_clips.reimport_editorial_receipt_allowed(text,text,text,jsonb) FROM PUBLIC;
+DO $consumer_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION community_clips.reimport_intent_allowed(text,text,text,uuid,timestamptz,jsonb),
+   community_clips.reimport_grant_allowed(text,text,text,text,text),
+   community_clips.reimport_editorial_receipt_allowed(text,text,text,jsonb) TO deadlock;
+ END IF;
+END $consumer_acl$;
+
+-- An approved reimport policy may be retired but never silently reopened.
+CREATE FUNCTION community_clips.guard_reimport_policy() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $policy$
+BEGIN
+ IF OLD.approved_at IS NOT NULL AND (OLD.allow_reimport_upload OR NEW.allow_reimport_upload) AND
+  ((to_jsonb(NEW)-'active') IS DISTINCT FROM (to_jsonb(OLD)-'active')
+   OR (NOT OLD.active AND NEW.active))
+ THEN RAISE EXCEPTION 'new approved reimport policy revision required' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $policy$;
+CREATE TRIGGER guard_reimport_policy BEFORE UPDATE ON community_clips.submission_intent_policies
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_reimport_policy();
+REVOKE ALL ON FUNCTION community_clips.guard_reimport_policy() FROM PUBLIC;
+
+-- Withdraw only this tenant's future purpose. Never restore an old grant,
+-- erase the global tombstone or affect a different tenant's consent.
+CREATE FUNCTION community_clips.revoke_reimport_upload(g text,uid bigint,gen uuid,op uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $withdraw$
+DECLARE prior uuid; digest bytea;
+BEGIN
+ IF uid IS NULL OR uid<=0 OR gen IS NULL OR op IS NULL OR op='00000000-0000-0000-0000-000000000000' THEN RETURN false; END IF;
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ digest:=community_clips.subject_hash('discord:'||uid::text);
+ SELECT r.operation_id INTO prior FROM community_clips.reimport_consent_receipts r
+ WHERE r.guild_id=g AND r.subject_hash=digest AND r.generation=gen AND r.purpose='web_manual_upload';
+ IF NOT FOUND THEN RETURN false; END IF;
+ IF EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations r
+  WHERE r.guild_id=g AND r.operation_id=op AND r.consent_operation_id=prior) THEN RETURN true; END IF;
+ IF NOT EXISTS(SELECT 1 FROM community_clips.erasure_blocks b
+   WHERE b.guild_id=g AND b.subject_hash=digest AND b.reimport_generation=gen) THEN RETURN false; END IF;
+ INSERT INTO community_clips.reimport_consent_revocations(guild_id,operation_id,consent_operation_id)
+ VALUES(g,op,prior) ON CONFLICT DO NOTHING;
+ IF NOT FOUND THEN RETURN false; END IF;
+ UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid()
+ WHERE guild_id=g AND subject_hash=digest AND reimport_generation=gen;
+ IF NOT FOUND THEN RAISE EXCEPTION 'reimport generation changed' USING ERRCODE='23514'; END IF;
+ UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
+ WHERE guild_id=g AND reimport_generation=gen AND actor_id='discord:'||uid::text AND consumed_at IS NULL AND cancelled_at IS NULL;
+ RETURN true;
+END $withdraw$;
+REVOKE ALL ON community_clips.reimport_consent_revocations FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.revoke_reimport_upload(text,bigint,uuid,uuid) FROM PUBLIC;
+DO $withdraw_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  REVOKE ALL ON community_clips.reimport_consent_revocations FROM deadlock;
+  GRANT EXECUTE ON FUNCTION community_clips.revoke_reimport_upload(text,bigint,uuid,uuid) TO deadlock;
+ END IF;
+END $withdraw_acl$;
+
+
+-- Safety-only discovery, independent of whether the positive policy is still active.
+CREATE FUNCTION community_clips.reimport_upload_revocable(g text,uid bigint,gen uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $revocable$
+ SELECT EXISTS(SELECT 1 FROM community_clips.reimport_consent_receipts r
+ JOIN community_clips.erasure_blocks b ON (b.guild_id,b.subject_hash,b.reimport_generation)=(r.guild_id,r.subject_hash,r.generation)
+ WHERE r.guild_id=g AND r.subject_hash=community_clips.subject_hash('discord:'||uid::text)
+ AND r.generation=gen AND r.purpose='web_manual_upload'
+ AND NOT EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations v WHERE (v.guild_id,v.consent_operation_id)=(r.guild_id,r.operation_id)))
+$revocable$;
+REVOKE ALL ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) FROM PUBLIC;
+DO $safety_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) TO deadlock;
+ END IF;
+END $safety_acl$;

@@ -1,0 +1,183 @@
+#![allow(clippy::unwrap_used)]
+//! Disposable central DB: exact purpose, generation, replay and retirement.
+use dl_community_clips::{
+    contract::{CreatorId, Credit, Snowflake},
+    rights::{attestation::RightsAttestation, evidence, Actor},
+    submission::intent::{self, reimport, Input, Source},
+};
+use uuid::Uuid;
+
+fn actor(guild: &str, member: bool) -> Actor {
+    Actor {
+        guild_id: Snowflake::try_from(guild.to_owned()).unwrap(),
+        actor_id: CreatorId::try_from("discord:43".to_owned()).unwrap(),
+        discord_user_id: Some(Snowflake::try_from("43".to_owned()).unwrap()),
+        creator_id: None,
+        roles: vec![],
+        member,
+        dashboard_read: false,
+        auto_eligible: false,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable migrated central fixture"]
+async fn prospective_reimport_generation_consent_and_revocation() {
+    evidence::initialize(
+        &format!("1;1:{}", "12".repeat(32)),
+        &format!("1;1:{}", "34".repeat(32)),
+    )
+    .unwrap();
+    intent::initialize(&format!("1;1:{}", "56".repeat(32))).unwrap();
+    let db = dl_central_db::test_pool().await.unwrap();
+    let pool = db.pool();
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
+    for guild in ["123", "456"] {
+        sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES($1,'90',true)").bind(guild).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.license_versions VALUES($1,'fixture','synthetic fixture',sha256(convert_to('synthetic fixture','UTF8')),now())").bind(guild).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.grant_attestation_policies(guild_id,license_version,revision,wording_hash,approved_at,active) SELECT guild_id,version,1,wording_hash,now(),true FROM community_clips.license_versions WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
+        sqlx::query("UPDATE community_clips.guild_settings SET current_license_version='fixture' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.submission_intent_policies(guild_id,revision,approved_at,active,max_upload_bytes,intent_ttl_seconds,allow_upload) VALUES($1,1,now(),true,1024,600,true)").bind(guild).execute(pool).await.unwrap();
+    }
+    let a = actor("123", true);
+    let cfg = intent::configuration(pool, &a).await.unwrap();
+    let input = Input {
+        source: Source::Upload {
+            bytes: 16,
+            sha256: "a".repeat(64),
+        },
+        credit: Credit {
+            name: "fixture".into(),
+            platform: "discord".into(),
+            profile_url: None,
+        },
+        attestation: RightsAttestation {
+            license_version: cfg.license_version,
+            policy_revision: cfg.license_policy_revision,
+            wording_hash: cfg.wording_hash,
+            adult_confirmed: true,
+            rights_confirmed: true,
+            third_party_cleared: true,
+            music_cleared: true,
+            scope_confirmed: true,
+        },
+    };
+    let old = Uuid::new_v4();
+    intent::begin(pool, &a, old, input.clone()).await.unwrap();
+    sqlx::query("SELECT community_clips.erase_identity('discord:43')")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(reimport::offer(pool, &a).await.unwrap().is_none());
+    assert!(intent::begin(pool, &a, Uuid::new_v4(), input.clone())
+        .await
+        .is_err());
+    assert!(sqlx::query("UPDATE community_clips.submission_intent_policies SET allow_reimport_upload=true WHERE guild_id='123' AND revision=1").execute(pool).await.is_err());
+    sqlx::query("UPDATE community_clips.submission_intent_policies SET active=false WHERE guild_id='123' AND revision=1").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.submission_intent_policies(guild_id,revision,approved_at,active,max_upload_bytes,intent_ttl_seconds,allow_upload,allow_reimport_upload) VALUES('123',2,now(),true,1024,600,true,true)").execute(pool).await.unwrap();
+    let offer = reimport::offer(pool, &a).await.unwrap().unwrap();
+    let consent = Uuid::new_v4();
+    assert!(
+        reimport::confirm(pool, &actor("123", false), consent, &offer, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        reimport::confirm(pool, &actor("456", true), consent, &offer, true)
+            .await
+            .is_err()
+    );
+    assert!(reimport::confirm(pool, &a, consent, &offer, false)
+        .await
+        .is_err());
+    let mut wrong = offer.clone();
+    wrong.wording_hash = "b".repeat(64);
+    assert!(reimport::confirm(pool, &a, consent, &wrong, true)
+        .await
+        .is_err());
+    assert!(
+        intent::begin_reimport(pool, &a, Uuid::new_v4(), input.clone(), offer.generation)
+            .await
+            .is_err()
+    );
+    reimport::confirm(pool, &a, consent, &offer, true)
+        .await
+        .unwrap();
+    reimport::confirm(pool, &a, consent, &offer, true)
+        .await
+        .unwrap();
+    assert!(reimport::confirm(pool, &a, Uuid::new_v4(), &offer, true)
+        .await
+        .is_err());
+    assert!(
+        intent::begin_reimport(pool, &a, old, input.clone(), offer.generation)
+            .await
+            .is_err()
+    );
+    let op = Uuid::new_v4();
+    intent::begin_reimport(pool, &a, op, input.clone(), offer.generation)
+        .await
+        .unwrap();
+    intent::require_session_scope(pool, &a, op, Some(offer.generation))
+        .await
+        .unwrap();
+    assert!(intent::require_session_scope(pool, &a, op, None)
+        .await
+        .is_err());
+    assert!(
+        intent::require_session_scope(pool, &a, op, Some(Uuid::new_v4()))
+            .await
+            .is_err()
+    );
+    let mut provider = input.clone();
+    provider.source = Source::Twitch {
+        source_id: "fixture".into(),
+        canonical_uri: "https://clips.twitch.tv/fixture".into(),
+    };
+    assert!(
+        intent::begin_reimport(pool, &a, Uuid::new_v4(), provider, offer.generation)
+            .await
+            .is_err()
+    );
+    let revoke = Uuid::new_v4();
+    reimport::revoke(pool, &actor("123", false), offer.generation, revoke)
+        .await
+        .unwrap();
+    reimport::revoke(pool, &actor("123", false), offer.generation, revoke)
+        .await
+        .unwrap();
+    assert!(intent::status(pool, &a, op).await.is_err());
+    let scrubbed:bool=sqlx::query_scalar("SELECT actor_id IS NULL AND creator_id IS NULL AND input IS NULL AND cancelled_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1").bind(op).fetch_one(pool).await.unwrap();
+    assert!(scrubbed);
+    let next = reimport::offer(pool, &a).await.unwrap().unwrap();
+    assert_ne!(next.generation, offer.generation);
+    assert!(reimport::confirm(pool, &a, consent, &offer, true)
+        .await
+        .is_err());
+    reimport::confirm(pool, &a, Uuid::new_v4(), &next, true)
+        .await
+        .unwrap();
+    assert!(
+        intent::begin_reimport(pool, &a, op, input.clone(), next.generation)
+            .await
+            .is_err()
+    );
+    let new_op = Uuid::new_v4();
+    intent::begin_reimport(pool, &a, new_op, input, next.generation)
+        .await
+        .unwrap();
+    reimport::revoke(pool, &actor("123", false), offer.generation, revoke)
+        .await
+        .unwrap();
+    assert!(intent::status(pool, &a, new_op).await.is_ok());
+    sqlx::query("SELECT community_clips.erase_identity('discord:43')")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(intent::status(pool, &a, new_op).await.is_err());
+    assert!(reimport::confirm(pool, &a, Uuid::new_v4(), &next, true)
+        .await
+        .is_err());
+    let tombstone:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:43'))").fetch_one(pool).await.unwrap();
+    assert!(tombstone);
+}
