@@ -4,10 +4,11 @@
 use super::{a, delta_web_submit as web, e, Runtime};
 use a::{
     contract::{CreatorId, Credit, Error, Snowflake},
-    rights::{attestation::RightsAttestation, web_intent as intent, Actor},
+    rights::{attestation::RightsAttestation, Actor},
     store::delta_web_permissions::{check_subject, Action},
     submission::{
-        self, CanonicalSubmission, ReviewedAsset, ReviewedSubmission, SourceInput, Submission,
+        self, intent, CanonicalSubmission, ReviewedAsset, ReviewedSubmission, SourceInput,
+        Submission,
     },
 };
 use axum::{
@@ -64,28 +65,23 @@ fn attestation(i: &web::Intent) -> RightsAttestation {
         scope_confirmed: i.scope_confirmed,
     }
 }
-fn media_intent(s: &intent::IntentSnapshot) -> Result<media::Intent, Error> {
-    let source = match &s.source {
-        intent::IntentSource::Upload { bytes, sha256 } => media::Source::Upload {
-            bytes: *bytes,
+fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
+    let source = match &s.input.source {
+        intent::Source::Upload { bytes, sha256 } => media::Source::Upload {
+            bytes: u64::try_from(*bytes).map_err(|_| Error::Storage)?,
             sha256: sha256.clone(),
         },
-        intent::IntentSource::Twitch { clip_id } => media::Source::Provider {
-            canonical_uri: format!("https://clips.twitch.tv/{clip_id}"),
-            creator: s
-                .creator_id
-                .strip_prefix("twitch:")
-                .filter(|v| e::snowflake(v))
-                .ok_or(Error::Rights)?
-                .to_owned(),
+        intent::Source::Twitch { canonical_uri, .. } => media::Source::Provider {
+            canonical_uri: canonical_uri.clone(),
+            creator: s.creator_id.strip_prefix("twitch:").ok_or(Error::Rights)?.to_owned(),
         },
     };
     Ok(media::Intent {
         operation: s.operation,
-        revision: s.revision,
-        expires_at: s.expires_at,
+        revision: u64::try_from(s.revision).map_err(|_| Error::Storage)?,
+        expires_at: u64::try_from(s.expires_epoch).map_err(|_| Error::Storage)?,
         actor_binding: s.actor_binding.clone(),
-        actor_key_version: s.actor_key_version,
+        actor_key_version: u32::try_from(s.actor_key_version).map_err(|_| Error::Storage)?,
         rights_binding: s.rights_binding.clone(),
         source,
     })
@@ -158,13 +154,12 @@ impl Policy {
         tx: &mut Transaction<'_, Postgres>,
         p: &e::Principal,
         op: Uuid,
-    ) -> Result<intent::IntentSnapshot, Error> {
+    ) -> Result<intent::Snapshot, Error> {
         let actor = self.actor(p).await?;
-        let s = intent::current(tx, &actor, op).await?;
-        if s.consumed.is_some() {
-            return Err(Error::Rights);
+        match intent::current(tx, &actor, op).await? {
+            intent::Status::Pending(s) => Ok(s),
+            _ => Err(Error::Rights),
         }
-        Ok(s)
     }
     async fn reviewer(
         &self,
@@ -173,7 +168,7 @@ impl Policy {
         op: Uuid,
         asset: Uuid,
         action: Action,
-    ) -> Result<(Actor, intent::IntentSnapshot), Error> {
+    ) -> Result<(Actor, intent::Snapshot), Error> {
         let actor = self.actor(p).await?;
         let roles: Vec<String> = actor.roles.iter().map(|v| v.as_str().to_owned()).collect();
         check_subject(
@@ -186,7 +181,8 @@ impl Policy {
             action,
         )
         .await?;
-        let creator = intent::pending_review_subject(tx, &p.guild_id, op).await?;
+        let creator = intent::review_subject(tx, &p.guild_id, op).await?;
+        if creator == p.actor_id {return Err(Error::Forbidden);}
         let s = self
             .pending(
                 tx,
@@ -197,7 +193,7 @@ impl Policy {
                 op,
             )
             .await?;
-        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3 AND intent_revision=$4 AND actor_binding=$5 AND rights_binding=$6 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))").bind(&p.guild_id).bind(op).bind(asset).bind(i64::try_from(s.revision).map_err(|_|Error::Storage)?).bind(&s.actor_binding).bind(&s.rights_binding).fetch_one(&mut **tx).await.map_err(db)?;
+        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3 AND intent_revision=$4 AND actor_binding=$5 AND rights_binding=$6 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))").bind(&p.guild_id).bind(op).bind(asset).bind(s.revision).bind(&s.actor_binding).bind(&s.rights_binding).fetch_one(&mut **tx).await.map_err(db)?;
         if !ok {
             return Err(Error::NotFound);
         }
@@ -225,8 +221,12 @@ impl media::IntentPolicy for Policy {
             .reviewer(tx, p, op, asset, Action::Approve)
             .await
             .map_err(em)?;
-        let (v, b) = intent::reviewer_binding(&actor, op).map_err(em)?;
-        Ok((media_intent(&s).map_err(em)?, v, b))
+        let (v, b) = intent::reviewer_binding(&p.guild_id, &actor, op, asset).map_err(em)?;
+        Ok((
+            media_intent(&s).map_err(em)?,
+            u32::try_from(v).map_err(|_| e::Error::Storage)?,
+            b,
+        ))
     }
 }
 struct Consume {
@@ -251,9 +251,9 @@ impl ReviewedSubmission for Consume {
             .pending(tx, &principal(actor), operation)
             .await?;
         if creator != s.creator_id
-            || proof != &s.attestation
+            || proof != &s.input.attestation
             || serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
-                != serde_json::to_value(&s.credit).map_err(|_| Error::Invalid)?
+                != serde_json::to_value(&s.input.credit).map_err(|_| Error::Invalid)?
         {
             return Err(Error::Rights);
         }
@@ -261,15 +261,15 @@ impl ReviewedSubmission for Consume {
         media::consume_reviewed(tx, actor.guild_id.as_str(), &i, &self.verified, grant, clip)
             .await
             .map_err(me)?;
-        // Signed and DB-matched native facts; no independent mutable row lookup.
-        let r = self.verified.receipt();
+        // Only facts captured by the actual MEDIA verification, not user JSON.
+        let asset = self.verified.receipt();
         Ok(ReviewedAsset {
-            asset: r.asset,
-            digest: r.digest.clone(),
-            bytes: r.bytes,
-            width: r.width,
-            height: r.height,
-            duration_ms: r.duration_ms,
+            asset: asset.asset,
+            digest: asset.digest.clone(),
+            bytes: asset.bytes,
+            width: asset.width,
+            height: asset.height,
+            duration_ms: asset.duration_ms,
         })
     }
 }
@@ -291,8 +291,7 @@ impl Binding {
         let (version, value) = signer.split_once(':').ok_or(Error::Storage)?;
         let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
         let raw = hex::decode(value).map_err(|_| Error::Storage)?;
-        let keys =
-            super::super::super::operating_value("CCS_WEB_INTENT_KEYS").ok_or(Error::Storage)?;
+        let keys = super::super::super::operating_value("CCS_WEB_INTENT_KEYS").ok_or(Error::Storage)?;
         for entry in keys.split(';').skip(1) {
             let (_, value) = entry.split_once(':').ok_or(Error::Storage)?;
             if hex::decode(value).map_err(|_| Error::Storage)? == raw {
@@ -318,7 +317,7 @@ impl Binding {
             )
             .map_err(me)?,
         );
-        // Reuse the same host-installed registry as automatic original capture.
+        // Explicit runtime registry; no inferred provider authority.
         let api = media::SubmissionApi {
             worker: runtime.worker.clone(),
             authority: authority.clone(),
@@ -378,33 +377,27 @@ impl Binding {
         &self,
         p: &e::Principal,
         op: Uuid,
-    ) -> Result<(intent::IntentSnapshot, Option<(Uuid, i64, bool)>), Error> {
+    ) -> Result<(intent::Status, Option<(Uuid, i64, bool)>), Error> {
         let mut tx = self.policy.lock().await?;
         let actor = self.policy.actor(p).await?;
         let state = intent::current(&mut tx, &actor, op).await?;
-        let receipt:Option<(Uuid,i64,bool)>=sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)")
-            .bind(&p.guild_id).bind(op).bind(&state.actor_binding).bind(&state.rights_binding).bind(i64::try_from(state.revision).map_err(|_|Error::Storage)?).fetch_optional(&mut *tx).await.map_err(db)?;
-        if let Some((clip, grant)) = state.consumed {
-            let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND w.consumed_clip=$3 AND w.consumed_grant=$4 AND w.actor_binding=$5 AND w.rights_binding=$6 AND w.consumed_at IS NOT NULL AND c.rights='active' AND g.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
-                .bind(&p.guild_id).bind(op).bind(clip).bind(grant).bind(&state.actor_binding).bind(&state.rights_binding).fetch_one(&mut *tx).await.map_err(db)?;
-            if !current {
-                return Err(Error::Rights);
-            }
-        }
+        let receipt=match &state{
+   intent::Status::Pending(s)=>sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)").bind(&p.guild_id).bind(op).bind(&s.actor_binding).bind(&s.rights_binding).bind(s.revision).fetch_optional(&mut *tx).await.map_err(db)?,
+   intent::Status::Accepted{grant,clip}=>{
+       let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g ON (g.guild_id,g.grant_id)=(c.guild_id,c.grant_id) JOIN community_clips.submission_intents i ON (i.guild_id,i.operation_id)=(w.guild_id,w.operation_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND w.consumed_clip=$3 AND w.consumed_grant=$4 AND i.actor_binding=w.actor_binding AND i.actor_key_version=w.actor_key_version AND i.rights_binding=w.rights_binding AND i.revision=w.intent_revision AND i.consumed_clip=w.consumed_clip AND i.consumed_grant=w.consumed_grant AND w.consumed_at IS NOT NULL AND c.rights='active' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            .bind(&p.guild_id).bind(op).bind(*clip).bind(*grant).fetch_one(&mut *tx).await.map_err(db)?;
+       if !current {return Err(Error::Rights);}
+       None
+   },
+  };
         tx.commit().await.map_err(db)?;
         Ok((state, receipt))
-    }
-    async fn bind_upload(&self, actor: &Actor, op: Uuid, id: Uuid) -> Result<(), Error> {
-        let mut tx = self.policy.lock().await?;
-        let actor = self.policy.actor(&principal(actor)).await?;
-        intent::bind_upload(&mut tx, &actor, op, id).await?;
-        tx.commit().await.map_err(db)
     }
     async fn finalize(
         &self,
         actor: &Actor,
         op: Uuid,
-        s: intent::IntentSnapshot,
+        s: intent::Snapshot,
         asset: Uuid,
         bytes: i64,
     ) -> Result<Status, PortError> {
@@ -415,20 +408,15 @@ impl Binding {
                 api.verify_reviewed_receipt(&p, op, asset, &token)
             })
             .await?;
-        let r = verified.receipt();
-        let (provider, source_id, uri, broadcaster, upload, created_at) = match &s.source {
-            intent::IntentSource::Upload { .. } => (
-                "upload",
-                asset.to_string(),
-                None,
-                None,
-                Some(asset),
-                s.created_at,
-            ),
-            intent::IntentSource::Twitch { clip_id } => (
+        let (provider, source_id, uri, broadcaster, upload) = match s.input.source {
+            intent::Source::Upload { .. } => ("upload", asset.to_string(), None, None, Some(s.upload_id.ok_or(Error::Rights)?)),
+            intent::Source::Twitch {
+                source_id,
+                canonical_uri,
+            } => (
                 "twitch",
-                clip_id.clone(),
-                Some(format!("https://clips.twitch.tv/{clip_id}")),
+                source_id,
+                Some(canonical_uri),
                 Some(
                     Snowflake::try_from(
                         s.creator_id
@@ -439,11 +427,6 @@ impl Binding {
                     .map_err(|_| Error::Rights)?,
                 ),
                 None,
-                chrono::DateTime::parse_from_rfc3339(
-                    r.source_created_at.as_deref().ok_or(Error::Media)?,
-                )
-                .map_err(|_| Error::Media)?
-                .with_timezone(&chrono::Utc),
             ),
         };
         let input = Submission {
@@ -453,9 +436,16 @@ impl Binding {
                 url: uri.clone(),
                 upload_id: upload,
             },
-            credit: s.credit.clone(),
+            credit: s.input.credit.clone(),
             rights_confirmation: true,
-            license_version: s.attestation.license_version.clone(),
+            license_version: s.input.attestation.license_version.clone(),
+        };
+        let receipt = verified.receipt();
+        let created_at = match &receipt.source_created_at {
+            Some(value) if provider == "twitch" => chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|_| Error::Media)?.with_timezone(&chrono::Utc),
+            None if provider == "upload" => s.created_at,
+            _ => return Err(Error::Media.into()),
         };
         let resolved = CanonicalSubmission {
             provider: provider.into(),
@@ -465,8 +455,8 @@ impl Binding {
             created_at,
             title: "Community-Original".into(),
             source_uri: uri,
-            duration_ms: Some(r.duration_ms),
-            credit: s.credit,
+            duration_ms: Some(receipt.duration_ms),
+            credit: s.input.credit,
         };
         // A rechecks the same PRIVACY intent and consumes both ledgers atomically.
         submission::submit_attested(
@@ -476,7 +466,7 @@ impl Binding {
             op,
             &input,
             resolved,
-            &s.attestation,
+            &s.input.attestation,
             &Consume {
                 policy: self.policy.clone(),
                 verified,
@@ -505,28 +495,18 @@ impl SubmissionPort for Binding {
         Ok(Configuration {
             license_version: cfg.license_version,
             license_url: url,
-            policy_revision: cfg.policy_revision,
+            policy_revision: cfg.license_policy_revision,
             wording_hash: cfg.wording_hash,
-            max_upload_bytes: cfg
-                .max_bytes
+            max_upload_bytes: u64::try_from(cfg.max_upload_bytes)
+                .map_err(|_| Error::Storage)?
                 .min(self.policy.runtime.worker.store.max_upload())
                 .to_string(),
-            providers: if self.policy.runtime.worker.store.admits_new()
-                && cfg.twitch_enabled
-                && actor
-                    .creator_id
-                    .as_ref()
-                    .and_then(|c| c.as_str().strip_prefix("twitch:"))
-                    .is_some_and(|id| {
-                        self.api
-                            .providers
-                            .supports_creator(e::ingress::Provider::Twitch, id)
-                    }) {
+            providers: if cfg.allow_twitch && self.policy.runtime.worker.store.admits_new()
+                && actor.creator_id.as_ref().and_then(|c|c.as_str().strip_prefix("twitch:"))
+                    .is_some_and(|id|self.api.providers.supports_creator(e::ingress::Provider::Twitch,id)) {
                 vec![web::Provider::Twitch]
-            } else {
-                vec![]
-            },
-            file_upload: cfg.file_enabled && self.policy.runtime.worker.store.admits_new(),
+            } else { vec![] },
+            file_upload: cfg.allow_upload && self.policy.runtime.worker.store.admits_new(),
         })
     }
     async fn begin(&self, actor: &Actor, i: web::Intent) -> Result<Status, PortError> {
@@ -538,21 +518,14 @@ impl SubmissionPort for Binding {
         let source = match i.source {
             web::Source::File {
                 size_bytes, sha256, ..
-            } => intent::IntentSource::Upload {
-                bytes: size_bytes.parse::<u64>().map_err(|_| Error::Invalid)?,
+            } => intent::Source::Upload {
+                bytes: size_bytes.parse::<i64>().map_err(|_| Error::Invalid)?,
                 sha256,
             },
-            web::Source::Link {
-                provider: web::Provider::Twitch,
-                url,
-            } => {
+            web::Source::Link { provider: web::Provider::Twitch, url } => {
                 let reference = e::ingress::provider_reference(&url).map_err(me)?;
-                if reference.provider != e::ingress::Provider::Twitch {
-                    return Err(Error::Invalid.into());
-                }
-                intent::IntentSource::Twitch {
-                    clip_id: reference.source_id,
-                }
+                if reference.provider != e::ingress::Provider::Twitch { return Err(Error::Forbidden.into()); }
+                intent::Source::Twitch { canonical_uri: format!("https://clips.twitch.tv/{}",reference.source_id), source_id: reference.source_id }
             }
             _ => return Err(Error::Forbidden.into()),
         };
@@ -560,31 +533,38 @@ impl SubmissionPort for Binding {
             &self.policy.runtime.pool,
             &actor,
             op,
-            source,
-            Credit {
-                name: i.credit_name,
-                platform: i.credit_platform,
-                profile_url: None,
+            intent::Input {
+                source,
+                credit: Credit {
+                    name: i.credit_name,
+                    platform: i.credit_platform,
+                    profile_url: None,
+                },
+                attestation: proof,
             },
-            proof,
         )
         .await?;
         let p = principal(&actor);
         let (state, receipt) = self.snapshot(&p, op).await?;
-        if state.consumed.is_some() || receipt.is_some() {
+        if receipt.is_some() || matches!(&state, intent::Status::Accepted { .. }) {
             return self.status(&actor, op).await;
         }
-        if matches!(&state.source, intent::IntentSource::Twitch { .. }) {
-            return Self::phase(op, Phase::Processing, 0);
+        if let intent::Status::Pending(s) = &state {
+            if matches!(&s.input.source, intent::Source::Twitch { .. }) {
+                if !self.api.providers.supports_creator(e::ingress::Provider::Twitch, s.creator_id.strip_prefix("twitch:").ok_or(Error::Rights)?) {
+                    return Err(Error::Forbidden.into());
+                }
+                return Self::phase(op, Phase::Processing, 0);
+            }
         }
         let v = self.media_call(move |api| api.begin_file(&p, op)).await?;
-        self.bind_upload(&actor, op, v.upload_id).await?;
+        intent::bind_upload(&self.policy.runtime.pool, &actor, op, v.upload_id).await?;
         Self::upload_status(op, &v)
     }
     async fn status(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
         let p = principal(actor);
         let (state, receipt) = self.snapshot(&p, op).await?;
-        if state.consumed.is_some() {
+        if matches!(state, intent::Status::Accepted { .. }) {
             return Self::phase(op, Phase::Accepted, 0);
         }
         if let Some((_, bytes, reviewed)) = receipt {
@@ -598,13 +578,11 @@ impl SubmissionPort for Binding {
                 bytes,
             );
         }
-        if matches!(&state.source, intent::IntentSource::Twitch { .. }) {
+        if matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Twitch{..})) {
             return Self::phase(op, Phase::Processing, 0);
         }
         let v = self.media_call(move |api| api.file_status(&p, op)).await?;
-        if state.upload_id.is_some_and(|id| id != v.upload_id) {
-            return Err(Error::Rights.into());
-        }
+        if matches!(&state,intent::Status::Pending(s) if s.upload_id.is_some_and(|id|id!=v.upload_id)) {return Err(Error::Rights.into());}
         Self::upload_status(op, &v)
     }
     async fn chunk(
@@ -616,51 +594,37 @@ impl SubmissionPort for Binding {
     ) -> Result<Status, PortError> {
         let p = principal(actor);
         let (state, receipt) = self.snapshot(&p, op).await?;
-        if state.consumed.is_some()
-            || !matches!(&state.source, intent::IntentSource::Upload { .. })
-            || receipt.is_some()
-        {
-            return Err(Error::Rights.into());
-        }
-        let expected = state.upload_id.ok_or(Error::Rights)?;
-        let v = self
-            .media_call(move |api| {
-                if api.file_status(&p, op)?.upload_id != expected {
-                    return Err(e::Error::Forbidden);
-                }
-                api.append_file(&p, op, offset, &bytes)
-            })
-            .await?;
-        if state.upload_id != Some(v.upload_id) {
-            return Err(Error::Rights.into());
-        }
-        Self::upload_status(op, &v)
+        let intent::Status::Pending(s) = state else {return Err(Error::Rights.into());};
+        if !matches!(&s.input.source, intent::Source::Upload{..}) || receipt.is_some() {return Err(Error::Rights.into());}
+        let expected = s.upload_id.ok_or(Error::Rights)?;
+        let v = self.media_call(move |api| {
+            if api.file_status(&p,op)?.upload_id!=expected {return Err(e::Error::Forbidden);}
+            api.append_file(&p,op,offset,&bytes)
+        }).await?;
+        if v.upload_id!=expected {return Err(Error::Rights.into());}
+        Self::upload_status(op,&v)
     }
     async fn complete(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
         let actor = self.policy.actor(&principal(actor)).await?;
         let p = principal(&actor);
-        let (s, receipt) = self.snapshot(&p, op).await?;
-        if s.consumed.is_some() {
+        let (state, receipt) = self.snapshot(&p, op).await?;
+        let intent::Status::Pending(s) = state else {
             return Self::phase(op, Phase::Accepted, 0);
-        }
+        };
         if let Some((asset, bytes, reviewed)) = receipt {
             if reviewed {
                 return self.finalize(&actor, op, s, asset, bytes).await;
             }
             return Self::phase(op, Phase::Quarantined, bytes);
         }
-        if matches!(&s.source, intent::IntentSource::Twitch { .. }) {
-            self.media_call(move |api| api.import_provider(&p, op))
-                .await?;
+        if matches!(s.input.source, intent::Source::Twitch{..}) {
+            self.media_call(move |api| api.import_provider(&p, op)).await?;
         } else {
-            let expected = s.upload_id.ok_or(Error::Rights)?;
+            let expected=s.upload_id.ok_or(Error::Rights)?;
             self.media_call(move |api| {
-                if api.file_status(&p, op)?.upload_id != expected {
-                    return Err(e::Error::Forbidden);
-                }
-                api.complete_file(&p, op)
-            })
-            .await?;
+                if api.file_status(&p,op)?.upload_id!=expected {return Err(e::Error::Forbidden);}
+                api.complete_file(&p,op)
+            }).await?;
         }
         self.status(&actor, op).await
     }
@@ -683,7 +647,7 @@ async fn list_review(
         let p=principal(&s.actor);let mut tx=b.policy.lock().await?;
         let actor=b.policy.actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
         check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
-        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.web_submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.cancelled_at IS NULL AND i.consumed_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
+        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
             .bind(&p.guild_id).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;Ok(json!({"items":items}))
     }.await;

@@ -50,7 +50,7 @@ impl SettingsPort for PgSettings {
     async fn web_submission_ready(&self, guild: &str) -> Result<bool, Error> {
         // Cutover is an independently approved release receipt, not an
         // inference from the presence of a website route. No runtime writer.
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.submission_cutovers WHERE guild_id=$1 AND website_ready_at<=clock_timestamp())")
+        sqlx::query_scalar("SELECT community_clips.website_submission_ready($1)")
             .bind(guild).fetch_one(&self.0).await.map_err(db)
     }
     async fn native_policy(&self, guild: &str) -> Result<Option<NativePolicy>, Error> {
