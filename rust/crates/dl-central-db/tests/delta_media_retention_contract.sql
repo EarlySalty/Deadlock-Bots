@@ -106,6 +106,42 @@ BEGIN
 END $test$;
 RESET ROLE;
 UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=now() WHERE singleton;
+-- Pending submission receipts pin the exact asset, regardless of a due
+-- tombstone. Expiry is not fabricated by a client-side timestamp.
+INSERT INTO community_clips.media_submission_receipts(guild_id,operation_id,operation_key,actor_hash,channel_id,attachment_id,expected_bytes,expires_at,asset_ref,checksum,duration_ms)
+ VALUES('99001',gen_random_uuid(),'fixture-retention-pending',community_clips.subject_hash('discord:99002'),'99005','99006',10,now()+interval '1 hour','00000000-0000-4000-8000-000000099001',repeat('a',64),1000);
+SET LOCAL ROLE deadlock;
+DO $test$ BEGIN
+ IF community_clips.delta_media_retirement_current('99001','00000000-0000-4000-8000-000000099001') THEN RAISE EXCEPTION 'live native receipt ignored'; END IF;
+END $test$;
+RESET ROLE;
+UPDATE community_clips.media_submission_receipts SET expires_at=now()-interval '1 hour' WHERE guild_id='99001';
+INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,scan_policy,source_id,asset_ref,digest,bytes,duration_ms,width,height,expires_epoch)
+ VALUES('99001','00000000-0000-4000-8000-000000099021',1,1,repeat('a',64),repeat('b',64),repeat('c',64),'upload','reputation_required','00000000-0000-4000-8000-000000099001','00000000-0000-4000-8000-000000099001',repeat('d',64),10,1000,1280,720,extract(epoch from now()+interval '1 hour')::bigint);
+SET LOCAL ROLE deadlock;
+DO $test$ BEGIN
+ IF community_clips.delta_media_retirement_current('99001','00000000-0000-4000-8000-000000099001') THEN RAISE EXCEPTION 'live WEB receipt ignored'; END IF;
+ BEGIN
+  UPDATE community_clips.web_media_receipts SET digest=repeat('e',64) WHERE guild_id='99001';
+  RAISE EXCEPTION 'WEB digest changed';
+ EXCEPTION WHEN insufficient_privilege OR check_violation THEN NULL; END;
+ BEGIN
+  UPDATE community_clips.web_media_receipts SET consumed_at=now(),consumed_clip=gen_random_uuid(),consumed_grant=gen_random_uuid() WHERE guild_id='99001';
+  RAISE EXCEPTION 'unreviewed WEB receipt consumed';
+ EXCEPTION WHEN check_violation THEN NULL; END;
+END $test$;
+RESET ROLE;
+-- Rollback-only synthetic owner cleanup, not an application retention path.
+DELETE FROM community_clips.web_media_receipts WHERE guild_id='99001';
+INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(community_clips.subject_hash('twitch:99007'));
+INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,subject_id)
+ VALUES('99001','twitch',community_clips.subject_hash('twitch:99007'),'twitch:99007');
+SET LOCAL ROLE deadlock;
+DO $test$ BEGIN
+ IF community_clips.delta_media_retirement_current('99001','00000000-0000-4000-8000-000000099001') THEN RAISE EXCEPTION 'pending privacy ACK ignored'; END IF;
+END $test$;
+RESET ROLE;
+DELETE FROM community_clips.privacy_deliveries WHERE guild_id='99001';
 -- Historical ACK timestamps are synthetic OWNER fixtures, never runtime input.
 INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed,acknowledged_at)
  VALUES('99001','00000000-0000-4000-8000-000000099001',extract(epoch from now()-interval '4 years')::bigint,false,now()-interval '4 years'),
