@@ -561,3 +561,117 @@ BEGIN
  END IF;
 END
 $native_acl$;
+
+-- Separate approved actor/creator minimization (continuation bba47a8e/e444db26).
+CREATE TABLE community_clips.grant_minimization_policy (
+ role text PRIMARY KEY CHECK(role IN ('actor','creator')),
+ revision bigint NOT NULL CHECK(revision>0),
+ enabled boolean NOT NULL DEFAULT false,
+ approved_at timestamptz,
+ CHECK(NOT enabled OR approved_at IS NOT NULL)
+);
+INSERT INTO community_clips.grant_minimization_policy(role,revision) VALUES('actor',1),('creator',1);
+CREATE TABLE community_clips.grant_minimization_receipts (
+ guild_id text NOT NULL,event_id uuid NOT NULL,role text NOT NULL CHECK(role IN ('actor','creator')),
+ policy_revision bigint NOT NULL CHECK(policy_revision>0),
+ key_version integer NOT NULL CHECK(key_version>0),
+ subject_tag bytea NOT NULL CHECK(octet_length(subject_tag)=32),
+ event_tag bytea NOT NULL CHECK(octet_length(event_tag)=32),
+ proof bytea NOT NULL CHECK(octet_length(proof)=32),
+ minimized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(guild_id,event_id,role),
+ FOREIGN KEY(guild_id,event_id) REFERENCES community_clips.grant_events(guild_id,event_id)
+);
+REVOKE ALL ON community_clips.grant_minimization_policy,community_clips.grant_minimization_receipts FROM PUBLIC;
+CREATE TRIGGER immutable_grant_minimization_receipts BEFORE UPDATE OR DELETE ON community_clips.grant_minimization_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE FUNCTION community_clips.grant_identity_minimization_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $guard$
+BEGIN
+ IF TG_OP='DELETE' OR (to_jsonb(NEW)-'actor_id'-'creator_id') IS DISTINCT FROM (to_jsonb(OLD)-'actor_id'-'creator_id')
+ OR (NEW.actor_id IS NOT DISTINCT FROM OLD.actor_id AND NEW.creator_id IS NOT DISTINCT FROM OLD.creator_id)
+ THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
+ IF NEW.actor_id IS DISTINCT FROM OLD.actor_id AND (
+ NEW.actor_id<>'erased:actor:'||OLD.event_id::text OR OLD.actor_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+ OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts r
+  JOIN community_clips.grant_minimization_policy p USING(role)
+  WHERE (r.guild_id,r.event_id)=(OLD.guild_id,OLD.event_id) AND r.role='actor'
+  AND p.enabled AND p.approved_at IS NOT NULL AND p.revision=r.policy_revision)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash(OLD.actor_id)))
+ THEN RAISE EXCEPTION 'actor identity minimization not authorized' USING ERRCODE='23514'; END IF;
+ IF NEW.creator_id IS DISTINCT FROM OLD.creator_id AND (
+ NEW.creator_id<>'erased:creator:'||OLD.event_id::text OR OLD.creator_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+ OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts r
+  JOIN community_clips.grant_minimization_policy p USING(role)
+  WHERE (r.guild_id,r.event_id)=(OLD.guild_id,OLD.event_id) AND r.role='creator'
+  AND p.enabled AND p.approved_at IS NOT NULL AND p.revision=r.policy_revision)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash(OLD.creator_id))
+ OR EXISTS(SELECT 1 FROM community_clips.effective_grants g WHERE (g.guild_id,g.grant_id)=(OLD.guild_id,OLD.grant_id) AND g.status='active'))
+ THEN RAISE EXCEPTION 'creator identity minimization not authorized' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $guard$;
+DROP TRIGGER immutable_grant ON community_clips.grant_events;
+CREATE TRIGGER immutable_grant BEFORE UPDATE OR DELETE ON community_clips.grant_events
+ FOR EACH ROW EXECUTE FUNCTION community_clips.grant_identity_minimization_guard();
+CREATE FUNCTION community_clips.minimize_grant_identity(g text,e uuid,which text,expected text,rev bigint,
+ v integer,subject_proof bytea,event_proof bytea,mac bytea) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $min$
+DECLARE actual text;
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF which NOT IN ('actor','creator') OR octet_length(mac)<>32
+ OR expected !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
+ OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_policy WHERE role=which
+ AND enabled AND approved_at IS NOT NULL AND revision=rev)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(expected))
+ THEN RETURN false; END IF;
+ SELECT CASE WHEN which='actor' THEN actor_id ELSE creator_id END INTO actual
+ FROM community_clips.grant_events WHERE guild_id=g AND event_id=e FOR UPDATE;
+ IF NOT FOUND OR actual IS DISTINCT FROM expected THEN RETURN false; END IF;
+ IF which='actor' THEN
+  IF NOT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence WHERE guild_id=g AND event_id=e
+   AND key_version=v AND subject_tag=subject_proof AND event_tag=event_proof AND identity_kind='person' AND erasure_requested_at IS NOT NULL)
+  THEN RETURN false; END IF;
+ ELSE
+  IF NOT EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence WHERE guild_id=g AND event_id=e
+   AND key_version=v AND subject_tag=subject_proof AND event_tag=event_proof AND identity_kind='person' AND erasure_requested_at IS NOT NULL)
+  THEN RETURN false; END IF;
+ END IF;
+ INSERT INTO community_clips.grant_minimization_receipts(guild_id,event_id,role,policy_revision,key_version,subject_tag,event_tag,proof)
+ VALUES(g,e,which,rev,v,subject_proof,event_proof,mac);
+ IF which='actor' THEN
+  UPDATE community_clips.grant_events SET actor_id='erased:actor:'||e::text WHERE guild_id=g AND event_id=e;
+ ELSE
+  UPDATE community_clips.grant_events SET creator_id='erased:creator:'||e::text WHERE guild_id=g AND event_id=e;
+ END IF;
+ RETURN true;
+END $min$;
+CREATE FUNCTION community_clips.reject_minimized_grant_operation_reuse() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $reuse$
+BEGIN
+ IF EXISTS(SELECT 1 FROM community_clips.grant_events e WHERE e.guild_id=NEW.guild_id
+ AND e.idempotency_key=NEW.idempotency_key AND e.actor_id LIKE 'erased:actor:%')
+ THEN RAISE EXCEPTION 'retired grant operation' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $reuse$;
+CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community_clips.grant_events
+ FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
+REVOKE ALL ON FUNCTION community_clips.minimize_grant_identity(text,uuid,text,text,bigint,integer,bytea,bytea,bytea),
+ community_clips.grant_identity_minimization_guard(),community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;
+DO $min_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT ON community_clips.grant_minimization_policy,community_clips.grant_minimization_receipts TO deadlock;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_minimizer') THEN
+  GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_minimizer;
+  GRANT SELECT ON community_clips.grant_minimization_policy,community_clips.grant_minimization_receipts,
+   community_clips.grant_events,community_clips.grant_actor_evidence,community_clips.grant_creator_evidence,
+   community_clips.license_versions,community_clips.erased_subjects,community_clips.effective_grants TO ccs_privacy_minimizer;
+  GRANT EXECUTE ON FUNCTION community_clips.minimize_grant_identity(text,uuid,text,text,bigint,integer,bytea,bytea,bytea),
+   community_clips.lock_privacy_fence() TO ccs_privacy_minimizer;
+ END IF;
+END $min_acl$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES ('community_clips','grant_minimization_receipts','subject_tag','pseudonym','retain_audit','retain_hash_only','dl-community-clips','Role-specific protected identity minimization proof'),
+ ('community_clips','grant_minimization_receipts','event_tag','pseudonym','retain_audit','retain_hash_only','dl-community-clips','Bound immutable event tag'),
+ ('community_clips','grant_minimization_receipts','proof','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated minimization receipt');
