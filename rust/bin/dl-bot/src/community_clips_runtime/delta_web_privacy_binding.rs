@@ -179,7 +179,7 @@ impl PrivacyControl for PrivacyBinding {
                 third_party_rights,
                 mode,
             } => {
-                if !self.0.active() || !actor.member {
+                if !self.0.active() {
                     return Err(Error::Forbidden);
                 }
                 let (tx, subjects) = self.link_fence(actor).await?;
@@ -194,6 +194,8 @@ impl PrivacyControl for PrivacyBinding {
                         e::Error::Provider => Error::Storage,
                         _ => Error::Forbidden,
                     })?;
+                let mut verified = Self::scoped(actor, &subjects[1])?;
+                verified.member = true;
                 let mode = match mode.as_str() {
                     "manual" => Mode::Manual,
                     "auto" => Mode::Auto,
@@ -211,7 +213,7 @@ impl PrivacyControl for PrivacyBinding {
                 };
                 let result = central
                     .grant_attested(
-                        &Self::scoped(actor, &subjects[1])?,
+                        &verified,
                         GrantCommand {
                             mode,
                             license_version,

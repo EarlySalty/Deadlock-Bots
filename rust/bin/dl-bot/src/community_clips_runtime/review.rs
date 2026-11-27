@@ -210,30 +210,23 @@ async fn approve(
     Path(op): Path<Uuid>,
     Json(d): Json<Decision>,
 ) -> Response {
-    let tx = match authorized(&r, &s, Action::Approve).await {
+    let mut tx = match authorized(&r, &s, Action::Approve).await {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
+    let row=sqlx::query_as::<_,(String,Value,String,String,Uuid,Option<Uuid>,bool)>("SELECT p.actor_id,p.input,p.channel_id,m.operation_key,m.asset_ref,p.clip_id,m.review_at IS NOT NULL FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=m.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=m.asset_ref::text)").bind(&r.guild).bind(op).fetch_optional(&mut *tx).await;
+    let (actor, input, channel, key, id, existing, reviewed) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    // Only the atomic native finalizer may persist a clip binding. A legacy
+    // orphan receipt cannot be promoted by a reviewer GET/retry.
+    if existing.is_some() {
+        return StatusCode::CONFLICT.into_response();
+    }
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let row=sqlx::query_as::<_,(String,Value,String,String,Uuid,Option<Uuid>,bool)>("SELECT p.actor_id,p.input,p.channel_id,m.operation_key,m.asset_ref,p.clip_id,m.review_at IS NOT NULL FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts m USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.operation_id=$2").bind(&r.guild).bind(op).fetch_optional(&r.pool).await;
-    let Ok(Some((actor, input, channel, key, id, existing, reviewed))) = row else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let committed:Option<Value>=sqlx::query_scalar("SELECT result FROM community_clips.editorial_receipts WHERE guild_id=$1 AND actor_id=$2 AND idempotency_key=$3").bind(&r.guild).bind(&actor).bind(&key).fetch_optional(&r.pool).await.ok().flatten();
-    if let Some(clip) = existing.or_else(|| {
-        committed
-            .as_ref()
-            .and_then(|v| v["clip_id"].as_str())
-            .and_then(|v| Uuid::parse_str(v).ok())
-    }) {
-        let valid=sqlx::query("UPDATE community_clips.pending_submissions SET clip_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND (clip_id IS NULL OR clip_id=$3)").bind(&r.guild).bind(op).bind(clip).execute(&r.pool).await;
-        return if valid.is_ok_and(|r| r.rows_affected() == 1) {
-            Json(json!({"data":{"clip_id":clip}})).into_response()
-        } else {
-            StatusCode::CONFLICT.into_response()
-        };
     }
     let Some(discord) = actor.strip_prefix("discord:") else {
         return StatusCode::FORBIDDEN.into_response();
@@ -261,6 +254,16 @@ async fn approve(
     let Ok(input) = serde_json::from_value::<a::submission::Submission>(input) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
+    let p = e::Principal {
+        guild_id: r.guild.clone(),
+        actor_id: actor.clone(),
+    };
+    let store = r.worker.store.clone();
+    let scan = tokio::task::spawn_blocking(move || store.web_scan_proof(&p, op, id)).await;
+    if !scan.is_ok_and(|v| v.is_ok_and(|policy| policy == e::scan::ScanPolicy::ReputationRequired))
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if !reviewed {
         if !d.confirmed_deadlock {
             return StatusCode::FORBIDDEN.into_response();
@@ -287,16 +290,6 @@ async fn approve(
     let Ok(resolved) = r.resolver.resolve_operation(&actor, &key, &input).await else {
         return StatusCode::CONFLICT.into_response();
     };
-    let p = e::Principal {
-        guild_id: r.guild.clone(),
-        actor_id: actor.actor_id.as_str().to_owned(),
-    };
-    let store = r.worker.store.clone();
-    let scan = tokio::task::spawn_blocking(move || store.web_scan_proof(&p, op, id)).await;
-    if !scan.is_ok_and(|v| v.is_ok_and(|policy| policy == e::scan::ScanPolicy::ReputationRequired))
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s).await {
         Ok(a) => a,
         Err(_) => return StatusCode::FORBIDDEN.into_response(),
@@ -322,7 +315,6 @@ async fn approve(
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if sqlx::query("UPDATE community_clips.pending_submissions SET clip_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND (clip_id IS NULL OR clip_id=$3)").bind(&r.guild).bind(op).bind(clip).execute(&r.pool).await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
     Json(json!({"data":{"clip_id":clip}})).into_response()
 }
 pub fn router(runtime: Runtime) -> Router {
