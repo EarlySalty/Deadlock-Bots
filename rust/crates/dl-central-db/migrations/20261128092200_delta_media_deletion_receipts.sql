@@ -12,6 +12,20 @@ ALTER TABLE community_clips.media_retired ADD COLUMN decision_created_epoch bigi
 ALTER TABLE community_clips.media_retired ADD CHECK(
  (decision_revision IS NULL AND decision_resource IS NULL AND decision_kind IS NULL AND decision_created_epoch IS NULL)
  OR (decision_revision IS NOT NULL AND decision_resource IS NOT NULL AND decision_kind IS NOT NULL AND decision_created_epoch IS NOT NULL));
+-- Additional media categories must be explicitly approved by the Privacy/
+-- operations authority. Neither the local orphan TTL nor final-video policy
+-- alone is permission to delete an unaccepted original or a thumbnail.
+CREATE TABLE community_clips.media_retention_parameters (
+ policy_revision bigint PRIMARY KEY REFERENCES community_clips.retention_policies(revision),
+ approved_at timestamptz NOT NULL,
+ unaccepted_grace_seconds bigint CHECK(unaccepted_grace_seconds BETWEEN 60 AND 7776000),
+ thumbnail_from_public boolean NOT NULL DEFAULT false
+);
+REVOKE ALL ON community_clips.media_retention_parameters FROM PUBLIC;
+DO $ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT SELECT ON community_clips.media_retention_parameters TO deadlock;
+END IF; END $;
+ALTER TABLE community_clips.media_retired ADD COLUMN receipt_pruned_at timestamptz;
 CREATE TABLE community_clips.media_deletion_receipts (
  guild_id text NOT NULL, asset_ref text NOT NULL,
  completed_epoch bigint NOT NULL CHECK(completed_epoch>0),
@@ -49,4 +63,56 @@ $$;
 REVOKE EXECUTE ON FUNCTION community_clips.delta_media_retirement_current(text,text) FROM PUBLIC;
 DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_retirement_current(text,text) TO deadlock;
+END IF; END $$;
+-- Only the explicit full-ACK observation may anchor the three-year evidence
+-- retention period. A local unlink or a lost ACK is not the legal anchor.
+-- Keep the permanent media_retired denial tombstone after pruning evidence.
+CREATE FUNCTION community_clips.prune_media_deletion_receipts(g text,batch_size integer)
+RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $prune$
+DECLARE n bigint;
+BEGIN
+ IF batch_size IS NULL OR batch_size NOT BETWEEN 1 AND 100 THEN
+   RAISE EXCEPTION 'invalid deletion receipt batch' USING ERRCODE='22023';
+ END IF;
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
+ IF NOT FOUND OR NOT community_clips.privacy_restore_ready()
+ OR EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=g AND acked_at IS NULL)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.retention_policies WHERE active AND approved_at<=clock_timestamp() AND receipt_from_full_ack)
+ THEN RETURN 0; END IF;
+ WITH due AS (
+   SELECT r.guild_id,r.asset_ref FROM community_clips.media_deletion_receipts r
+   JOIN LATERAL (SELECT max(o.observed_at) AS full_ack_at
+     FROM community_clips.retention_observations o
+     WHERE o.guild_id=r.guild_id AND o.object_kind='deletion_complete' AND o.object_ref=r.asset_ref
+   ) a ON a.full_ack_at IS NOT NULL
+   WHERE r.guild_id=g AND a.full_ack_at>=r.acknowledged_at
+     AND a.full_ack_at+interval '3 years'<=clock_timestamp()
+     AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds h WHERE h.guild_id=g AND h.object_ref=r.asset_ref AND h.expires_at>clock_timestamp())
+     AND NOT EXISTS(SELECT 1 FROM community_clips.sources s WHERE s.guild_id=g AND s.blob_ref=r.asset_ref)
+   ORDER BY r.acknowledged_at,r.asset_ref LIMIT batch_size FOR UPDATE OF r
+ ), marked AS (
+   UPDATE community_clips.media_retired t SET receipt_pruned_at=clock_timestamp()
+   FROM due WHERE (t.guild_id,t.asset_ref)=(due.guild_id,due.asset_ref)
+     AND t.receipt_pruned_at IS NULL
+   RETURNING t.guild_id,t.asset_ref
+ ) DELETE FROM community_clips.media_deletion_receipts r USING marked
+   WHERE (r.guild_id,r.asset_ref)=(marked.guild_id,marked.asset_ref);
+ GET DIAGNOSTICS n=ROW_COUNT;
+ RETURN n;
+END $prune$;
+-- A stale local replay must never resurrect pruned evidence.
+CREATE FUNCTION community_clips.media_no_pruned_receipt() RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+ IF EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=NEW.guild_id
+ AND t.asset_ref=NEW.asset_ref AND t.receipt_pruned_at IS NOT NULL) THEN
+   RAISE EXCEPTION 'retired deletion evidence' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $;
+CREATE TRIGGER media_no_pruned_receipt BEFORE INSERT ON community_clips.media_deletion_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.media_no_pruned_receipt();
+REVOKE ALL ON FUNCTION community_clips.prune_media_deletion_receipts(text,integer) FROM PUBLIC;
+DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.prune_media_deletion_receipts(text,integer) TO deadlock;
 END IF; END $$;
