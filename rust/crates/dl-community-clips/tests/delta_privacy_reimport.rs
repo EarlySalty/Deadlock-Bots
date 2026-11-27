@@ -181,7 +181,7 @@ async fn prospective_reimport_generation_consent_and_revocation() {
             .is_err()
     );
     let new_op = Uuid::new_v4();
-    intent::begin_reimport(pool, &a, new_op, input, next.generation)
+    intent::begin_reimport(pool, &a, new_op, input.clone(), next.generation)
         .await
         .unwrap();
     reimport::revoke(pool, &actor("123", false), offer.generation, revoke)
@@ -229,11 +229,130 @@ async fn prospective_reimport_generation_consent_and_revocation() {
         .await
         .unwrap();
     assert!(tombstone);
+    // Two different operations competing for the same current consent:
+    // only one can create the immutable receipt. Replay of its exact ID is
+    // accepted, but neither a different actor nor another tenant inherits it.
+    reimport::revoke(pool, &a, restored.generation, Uuid::new_v4())
+        .await
+        .unwrap();
+    let race_offer = reimport::offer(pool, &a).await.unwrap().unwrap();
+    let c1 = Uuid::new_v4();
+    let c2 = Uuid::new_v4();
+    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            reimport::confirm(pool, &a, c1, &race_offer, true),
+            reimport::confirm(pool, &a, c2, &race_offer, true)
+        )
+    })
+    .await
+    .unwrap();
+    assert_ne!(
+        r1.is_ok(),
+        r2.is_ok(),
+        "exactly one competing consent must commit"
+    );
+    let winner = if r1.is_ok() { c1 } else { c2 };
+    reimport::confirm(pool, &a, winner, &race_offer, true)
+        .await
+        .unwrap();
+    let mut other = a.clone();
+    other.discord_user_id = Some(Snowflake::try_from("44".to_owned()).unwrap());
+    other.actor_id = CreatorId::try_from("discord:44".to_owned()).unwrap();
+    assert!(reimport::confirm(pool, &other, winner, &race_offer, true)
+        .await
+        .is_err());
+    assert!(intent::begin_reimport(
+        pool,
+        &other,
+        Uuid::new_v4(),
+        input.clone(),
+        race_offer.generation
+    )
+    .await
+    .is_err());
+    let operation = Uuid::new_v4();
+    let (started, revoked) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            intent::begin_reimport(pool, &a, operation, input.clone(), race_offer.generation),
+            reimport::revoke(pool, &a, race_offer.generation, Uuid::new_v4())
+        )
+    })
+    .await
+    .unwrap();
+    revoked.unwrap();
+    assert!(intent::status(pool, &a, operation).await.is_err());
+    let retired:Option<bool>=sqlx::query_scalar("SELECT cancelled_at IS NOT NULL AND actor_id IS NULL AND creator_id IS NULL AND input IS NULL AND consumed_at IS NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
+        .bind(operation).fetch_optional(pool).await.unwrap();
+    assert_eq!(retired, if started.is_ok() { Some(true) } else { None });
+
+    // An upload binding may win the race before erasure, but it can never
+    // remain usable after erasure commits. A previous receipt cannot grant
+    // access even if a new consent is later obtained.
+    let upload_offer = reimport::offer(pool, &a).await.unwrap().unwrap();
+    reimport::confirm(pool, &a, Uuid::new_v4(), &upload_offer, true)
+        .await
+        .unwrap();
+    let upload_op = Uuid::new_v4();
+    intent::begin_reimport(pool, &a, upload_op, input.clone(), upload_offer.generation)
+        .await
+        .unwrap();
+    let upload = Uuid::new_v4();
+    let (_bound, erased) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            intent::bind_upload(pool, &a, upload_op, upload),
+            sqlx::query("SELECT community_clips.erase_identity('discord:43')").execute(pool)
+        )
+    })
+    .await
+    .unwrap();
+    erased.unwrap();
+    assert!(intent::status(pool, &a, upload_op).await.is_err());
+    let next_offer = reimport::offer(pool, &a).await.unwrap().unwrap();
+    assert_ne!(next_offer.generation, upload_offer.generation);
+    reimport::confirm(pool, &a, Uuid::new_v4(), &next_offer, true)
+        .await
+        .unwrap();
+    assert!(intent::bind_upload(pool, &a, upload_op, upload)
+        .await
+        .is_err());
+    assert!(
+        intent::begin_reimport(pool, &a, upload_op, input.clone(), next_offer.generation)
+            .await
+            .is_err()
+    );
+    assert!(intent::status(pool, &a, old).await.is_err());
+
+    // A fully rolled back erasure must not invalidate a current consent or
+    // leave a partially rotated tenant generation.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT community_clips.erase_identity('discord:43')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(reimport::state_locked(&mut tx, &a)
+        .await
+        .unwrap()
+        .is_some_and(|(o, ready)| o.generation != next_offer.generation && !ready));
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        reimport::state(pool, &a).await.unwrap(),
+        Some((next_offer, true))
+    );
+    let mut tx = pool.begin().await.unwrap();
+    assert!(reimport::state_locked(&mut tx, &actor("123", false))
+        .await
+        .unwrap()
+        .is_none());
+    tx.rollback().await.unwrap();
+
     let restore:Uuid=sqlx::query_scalar("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton RETURNING restore_id").fetch_one(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.privacy_restore_requirements(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail,coverage_manifest_sha256)
       VALUES($1,'central',$2,0,decode(repeat('00',32),'hex'),0,decode(repeat('00',32),'hex'),decode(repeat('ab',32),'hex'))").bind(restore).bind(Uuid::new_v4()).execute(pool).await.unwrap();
     assert!(sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp() WHERE singleton").execute(pool).await.is_err());
     assert!(reimport::offer(pool, &a).await.unwrap().is_none());
+    let mut tx = pool.begin().await.unwrap();
+    assert!(reimport::state_locked(&mut tx, &a).await.unwrap().is_none());
+    tx.rollback().await.unwrap();
     // Historical consumer can preserve the original evidence in this
     // blocked epoch; it cannot grant a fresh upload permission.
     use dl_community_clips::rights::restore::{
