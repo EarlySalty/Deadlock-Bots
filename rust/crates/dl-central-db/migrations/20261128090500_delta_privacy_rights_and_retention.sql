@@ -267,3 +267,34 @@ DO $g$ BEGIN
  community_clips.publication_use_gate(text,uuid),community_clips.publication_terminal_recovery_gate(text,uuid) TO deadlock;
  END IF;
 END $g$;
+-- Anchors must be actual observations. Do not assign migration time to
+-- historic rows whose submission/completion/deletion time is unknown.
+ALTER TABLE community_clips.guild_clips ADD COLUMN submitted_at timestamptz;
+ALTER TABLE community_clips.guild_clips ALTER COLUMN submitted_at SET DEFAULT clock_timestamp();
+CREATE TABLE community_clips.retention_project_need (
+ guild_id text NOT NULL, project_id uuid NOT NULL, clip_id uuid NOT NULL,
+ project_revision bigint NOT NULL CHECK(project_revision>0),
+ reviewed_at timestamptz NOT NULL, review_until timestamptz NOT NULL,
+ PRIMARY KEY(guild_id,project_id,clip_id),
+ FOREIGN KEY(guild_id,project_id) REFERENCES community_clips.projects,
+ FOREIGN KEY(guild_id,clip_id) REFERENCES community_clips.guild_clips,
+ CHECK(review_until>reviewed_at)
+);
+CREATE TABLE community_clips.retention_observations (
+ guild_id text NOT NULL REFERENCES community_clips.guild_settings,
+ object_kind text NOT NULL CHECK(object_kind IN ('publication_ended','clip_deleted','project_completed','backup_created','deletion_complete')),
+ object_ref text NOT NULL CHECK(length(object_ref) BETWEEN 1 AND 200),
+ event_id uuid NOT NULL,
+ observed_at timestamptz NOT NULL,
+ revision bigint NOT NULL CHECK(revision>0),
+ PRIMARY KEY(guild_id,object_kind,object_ref,event_id),
+ UNIQUE(guild_id,object_kind,object_ref,revision)
+);
+REVOKE ALL ON community_clips.retention_project_need,community_clips.retention_observations FROM PUBLIC;
+DO $r$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT SELECT ON community_clips.retention_project_need,community_clips.retention_observations TO deadlock;
+ END IF;
+END $r$;
+-- Only the approved review/observation authority may persist these facts;
+-- ordinary editors cannot manufacture the legal anchor or active-project hold.

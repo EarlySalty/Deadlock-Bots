@@ -202,6 +202,103 @@ impl Policy {
         decision(if now >= due { Due } else { RetainUntil }, Some(due))
     }
 }
+/// Authoritative original-media facts, evaluated in the caller's current
+/// privacy/guild transaction. Return one decision per reference: the physical
+/// executor may retire the asset only if ALL references authorize deletion.
+pub async fn original_decisions(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    asset: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<Decision>, Error> {
+    let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    if !ready {
+        return Err(Error::Forbidden);
+    }
+    let policy = Policy::load(tx).await?;
+    #[derive(sqlx::FromRow)]
+    struct Ref {
+        clip_id: uuid::Uuid,
+        revision: i64,
+        rights: String,
+        grant_status: String,
+        submitted_at: Option<DateTime<Utc>>,
+        public_at: Option<DateTime<Utc>>,
+        pending_ack: bool,
+    }
+    let refs:Vec<Ref>=sqlx::query_as("SELECT c.clip_id,c.revision,c.rights,a.status AS grant_status,c.submitted_at,
+      (SELECT max(r.confirmed_at) FROM community_clips.media_public_refs r
+       JOIN community_clips.publication_items i USING(guild_id,publication_id)
+       WHERE r.guild_id=c.guild_id AND r.asset_ref=$2 AND i.clip_id=c.clip_id) AS public_at,
+      EXISTS(SELECT 1 FROM community_clips.privacy_deliveries d WHERE d.guild_id=c.guild_id AND d.acked_at IS NULL
+       AND (d.subject_hash=community_clips.subject_hash(a.creator_id)
+       OR ('erased:'||encode(d.subject_hash,'hex'))=a.creator_id
+       OR EXISTS(SELECT 1 FROM community_clips.publication_items i WHERE i.guild_id=d.guild_id
+         AND i.publication_id=d.publication_id AND i.clip_id=c.clip_id))) AS pending_ack
+      FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id)
+      JOIN community_clips.effective_grants a USING(guild_id,grant_id)
+      WHERE c.guild_id=$1 AND s.blob_ref=$2 ORDER BY c.clip_id")
+      .bind(guild).bind(asset).fetch_all(&mut **tx).await.map_err(db)?;
+    if refs.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let hold:Option<(DateTime<Utc>,DateTime<Utc>,DateTime<Utc>)>=sqlx::query_as("SELECT approved_at,review_at,expires_at
+      FROM community_clips.retention_holds WHERE guild_id=$1 AND object_kind='original' AND object_ref=$2")
+      .bind(guild).bind(asset).fetch_optional(&mut **tx).await.map_err(db)?;
+    let mut decisions = Vec::with_capacity(refs.len());
+    for r in refs {
+        let need:Option<(String,DateTime<Utc>,DateTime<Utc>)>=sqlx::query_as("SELECT p.state,n.reviewed_at,n.review_until
+          FROM community_clips.retention_project_need n JOIN community_clips.projects p USING(guild_id,project_id)
+          JOIN community_clips.project_items i USING(guild_id,project_id,clip_id)
+          WHERE n.guild_id=$1 AND n.clip_id=$2 AND i.included AND p.revision=n.project_revision
+          AND p.state IN ('preparing','editing','review','ready','publishing')
+          ORDER BY n.review_until DESC LIMIT 1")
+          .bind(guild).bind(r.clip_id).fetch_optional(&mut **tx).await.map_err(db)?;
+        let active_need = need.map(|(state, reviewed_at, review_until)| ProjectNeed {
+            state: match state.as_str() {
+                "preparing" => ProjectState::Preparing,
+                "editing" => ProjectState::Editing,
+                "review" => ProjectState::Review,
+                "ready" => ProjectState::Ready,
+                "publishing" => ProjectState::Publishing,
+                _ => ProjectState::Blocked,
+            },
+            needed: true,
+            reviewed_at,
+            review_until,
+        });
+        let rights = match (r.rights.as_str(), r.grant_status.as_str()) {
+            ("active", "active") => RightsState::Valid,
+            ("revoked", _) | (_, "revoked") => RightsState::Revoked,
+            _ => RightsState::Unknown,
+        };
+        let facts = Facts {
+            kind: if r.public_at.is_some() {
+                DataKind::UsedOriginal
+            } else {
+                DataKind::UnpublishedOriginal
+            },
+            subject_revision: r.revision,
+            rights,
+            anchor: r.public_at.or(r.submitted_at),
+            publication_still_public: false,
+            active_need,
+            hold: hold.map(|(approved_at, review_at, expires_at)| Hold {
+                approved_at,
+                review_at,
+                expires_at,
+            }),
+            pending_ack: r.pending_ack,
+            explicit_purpose_consent: false,
+        };
+        decisions.push(policy.decide(&facts, now));
+    }
+    Ok(decisions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
