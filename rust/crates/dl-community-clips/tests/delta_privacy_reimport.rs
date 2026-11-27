@@ -179,5 +179,23 @@ async fn prospective_reimport_generation_consent_and_revocation() {
         .await
         .is_err());
     let tombstone:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:43'))").fetch_one(pool).await.unwrap();
+    // A verified restore must use a fresh canonical restore_id; old positive
+    // purpose evidence and all earlier intents stay unusable in that epoch.
+    let third = reimport::offer(pool, &a).await.unwrap().unwrap();
+    reimport::confirm(pool, &a, Uuid::new_v4(), &third, true)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton").execute(pool).await.unwrap();
+    assert!(reimport::offer(pool, &a).await.unwrap().is_none());
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
+    let restored = reimport::offer(pool, &a).await.unwrap().unwrap();
+    assert_ne!(restored.generation, third.generation);
+    assert!(reimport::confirm(pool, &a, Uuid::new_v4(), &third, true)
+        .await
+        .is_err());
+    assert_eq!(reimport::state(pool, &a).await.unwrap().unwrap().1, false);
+    reimport::confirm(pool, &a, Uuid::new_v4(), &restored, true)
+        .await
+        .unwrap();
     assert!(tombstone);
 }

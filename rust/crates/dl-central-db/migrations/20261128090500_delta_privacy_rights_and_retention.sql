@@ -736,6 +736,22 @@ BEGIN
 END $rotate$;
 CREATE TRIGGER rotate_erasure_generation BEFORE INSERT ON community_clips.erased_subjects
  FOR EACH ROW EXECUTE FUNCTION community_clips.rotate_erasure_generation();
+-- Bind the effective generation to the canonical restore epoch. Restoring
+-- an earlier backup must install a fresh restore_id before reopening the
+-- existing fence; old consent, pending intents and sessions then stay denied.
+CREATE FUNCTION community_clips.reimport_current_generation(g text,subject text)
+RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $generation$
+ SELECT substring(encode(sha256(convert_to('ccs:reimport:restore:v1:'||b.reimport_generation::text||':'||f.restore_id::text,'UTF8')),'hex') from 1 for 32)::uuid
+ FROM community_clips.erasure_blocks b CROSS JOIN community_clips.privacy_restore_fence f
+ WHERE b.guild_id=g AND b.subject_hash=community_clips.subject_hash(subject) AND f.singleton
+$generation$;
+REVOKE ALL ON FUNCTION community_clips.reimport_current_generation(text,text) FROM PUBLIC;
+DO $generation_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION community_clips.reimport_current_generation(text,text) TO deadlock;
+ END IF;
+END $generation_acl$;
 CREATE TABLE community_clips.reimport_consent_receipts (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'),
@@ -764,7 +780,7 @@ CREATE TRIGGER immutable_reimport_consent BEFORE UPDATE OR DELETE ON community_c
 CREATE FUNCTION community_clips.reimport_upload_offer(g text,uid bigint)
 RETURNS TABLE(generation uuid,policy_revision bigint,license_version text,license_policy_revision bigint,wording_hash text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $offer$
- SELECT b.reimport_generation,p.revision,l.version,a.revision,encode(a.wording_hash,'hex')
+ SELECT community_clips.reimport_current_generation(g,'discord:'||uid::text),p.revision,l.version,a.revision,encode(a.wording_hash,'hex')
  FROM community_clips.erased_subjects e
  JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=g
  JOIN community_clips.guild_settings s ON s.guild_id=b.guild_id
@@ -986,12 +1002,12 @@ BEGIN
  IF EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations r
   WHERE r.guild_id=g AND r.operation_id=op AND r.consent_operation_id=prior) THEN RETURN true; END IF;
  IF NOT EXISTS(SELECT 1 FROM community_clips.erasure_blocks b
-   WHERE b.guild_id=g AND b.subject_hash=digest AND b.reimport_generation=gen) THEN RETURN false; END IF;
+   WHERE b.guild_id=g AND b.subject_hash=digest AND community_clips.reimport_current_generation(g,'discord:'||uid::text)=gen) THEN RETURN false; END IF;
  INSERT INTO community_clips.reimport_consent_revocations(guild_id,operation_id,consent_operation_id)
  VALUES(g,op,prior) ON CONFLICT DO NOTHING;
  IF NOT FOUND THEN RETURN false; END IF;
  UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid()
- WHERE guild_id=g AND subject_hash=digest AND reimport_generation=gen;
+ WHERE guild_id=g AND subject_hash=digest AND community_clips.reimport_current_generation(g,'discord:'||uid::text)=gen;
  IF NOT FOUND THEN RAISE EXCEPTION 'reimport generation changed' USING ERRCODE='23514'; END IF;
  UPDATE community_clips.submission_intents SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
  WHERE guild_id=g AND reimport_generation=gen AND actor_id='discord:'||uid::text AND consumed_at IS NULL AND cancelled_at IS NULL;
@@ -1012,9 +1028,9 @@ END $withdraw_acl$;
 CREATE FUNCTION community_clips.reimport_upload_revocable(g text,uid bigint,gen uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $revocable$
  SELECT EXISTS(SELECT 1 FROM community_clips.reimport_consent_receipts r
- JOIN community_clips.erasure_blocks b ON (b.guild_id,b.subject_hash,b.reimport_generation)=(r.guild_id,r.subject_hash,r.generation)
+ JOIN community_clips.erasure_blocks b ON (b.guild_id,b.subject_hash)=(r.guild_id,r.subject_hash)
  WHERE r.guild_id=g AND r.subject_hash=community_clips.subject_hash('discord:'||uid::text)
- AND r.generation=gen AND r.purpose='web_manual_upload'
+ AND r.generation=gen AND community_clips.reimport_current_generation(g,'discord:'||uid::text)=gen AND r.purpose='web_manual_upload'
  AND NOT EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations v WHERE (v.guild_id,v.consent_operation_id)=(r.guild_id,r.operation_id)))
 $revocable$;
 REVOKE ALL ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) FROM PUBLIC;
