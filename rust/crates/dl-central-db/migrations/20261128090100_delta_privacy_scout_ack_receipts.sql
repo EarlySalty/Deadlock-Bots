@@ -34,7 +34,7 @@ $roles$;
 -- and verifies the HMAC; this trigger additionally prevents a raw SQL
 -- deletion without a matching durable receipt and the same proof.
 CREATE FUNCTION community.guard_scout_pending_ack() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $guard$
 BEGIN
  IF NOT EXISTS(
     SELECT 1 FROM community.scout_privacy_ack_receipts r
@@ -45,7 +45,7 @@ BEGIN
        AND r.subject_tag=OLD.ack_subject_tag)
  THEN RAISE EXCEPTION 'matching durable Scout receipt required' USING ERRCODE='23514'; END IF;
  RETURN OLD;
-END $;
+END $guard$;
 CREATE TRIGGER scout_pending_delete_requires_ack BEFORE DELETE ON community.scout_privacy_outbox
  FOR EACH ROW EXECUTE FUNCTION community.guard_scout_pending_ack();
 REVOKE ALL ON FUNCTION community.guard_scout_pending_ack() FROM PUBLIC;
