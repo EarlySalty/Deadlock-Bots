@@ -422,6 +422,11 @@ impl ReplayConsumer for ScoutReplay<'_> {
         tx: &mut Transaction<'_, Postgres>,
         entry: &Entry,
     ) -> Result<(), ReplayError> {
+        let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence WHERE singleton AND blocked)")
+            .fetch_one(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
+        if !blocked {
+            return Err(ReplayError::Forbidden);
+        }
         let event = self.sealing.open(entry)?;
         let (operation_id, discord_id, epoch, action, activity_since) = match &event {
             ScoutEvent::Request {
