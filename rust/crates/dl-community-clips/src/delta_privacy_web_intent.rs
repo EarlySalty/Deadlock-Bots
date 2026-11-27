@@ -92,6 +92,8 @@ pub enum IntentSource {
 }
 #[derive(Clone)]
 pub struct IntentSnapshot {
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub upload_id: Option<Uuid>,
     pub operation: Uuid,
     pub revision: u64,
     pub expires_at: u64,
@@ -106,6 +108,8 @@ pub struct IntentSnapshot {
 }
 #[derive(sqlx::FromRow)]
 struct Row {
+    created_at: chrono::DateTime<chrono::Utc>,
+    upload_id: Option<Uuid>,
     revision: i64,
     policy_revision: i64,
     actor_id: String,
@@ -261,6 +265,19 @@ async fn check_subjects(
     if erased {
         return Err(Error::Rights);
     }
+    let id = actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(Error::Forbidden)?
+        .as_str()
+        .parse::<i64>()
+        .map_err(|_| Error::Invalid)?;
+    let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL)) OR EXISTS(SELECT 1 FROM community_clips.erasure_blocks WHERE guild_id=$2 AND subject_hash IN (community_clips.subject_hash($3),community_clips.subject_hash($4)))")
+        .bind(id).bind(actor.guild_id.as_str()).bind(actor_subject(actor)?).bind(creator).fetch_one(&mut **tx).await.map_err(db)?;
+    if denied {
+        return Err(Error::Rights);
+    }
+
     Ok(())
 }
 fn bindings(g: &str, op: Uuid, r: &Row) -> Result<(String, String), Error> {
@@ -282,7 +299,7 @@ fn bindings(g: &str, op: Uuid, r: &Row) -> Result<(String, String), Error> {
     Ok((a, tag(r.actor_key_version, b"rights", &b)?))
 }
 async fn row(tx: &mut Transaction<'_, Postgres>, g: &str, op: Uuid) -> Result<Option<Row>, Error> {
-    sqlx::query_as("SELECT revision,policy_revision,actor_id,creator_id,actor_key_version,actor_binding,rights_binding,source,credit,attestation,expires_epoch,cancelled_at IS NOT NULL AS cancelled,consumed_clip,consumed_grant FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2")
+    sqlx::query_as("SELECT created_at,upload_id,revision,policy_revision,actor_id,creator_id,actor_key_version,actor_binding,rights_binding,source,credit,attestation,expires_epoch,cancelled_at IS NOT NULL AS cancelled,consumed_clip,consumed_grant FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2")
     .bind(g).bind(op).fetch_optional(&mut **tx).await.map_err(db)
 }
 pub async fn current(
@@ -323,6 +340,8 @@ pub async fn current(
         _ => return Err(Error::Storage),
     };
     Ok(IntentSnapshot {
+        created_at: r.created_at,
+        upload_id: r.upload_id,
         operation: op,
         revision: u64::try_from(r.revision).map_err(|_| Error::Storage)?,
         expires_at: u64::try_from(r.expires_epoch).map_err(|_| Error::Storage)?,
@@ -381,6 +400,8 @@ pub async fn begin(
             .checked_add(i64::from(p.ttl_seconds))
             .ok_or(Error::Storage)?;
         let mut r = Row {
+            created_at: chrono::Utc::now(),
+            upload_id: None,
             revision: 1,
             policy_revision: p.revision,
             actor_id: subject.to_owned(),
@@ -406,6 +427,32 @@ pub async fn begin(
     tx.commit().await.map_err(db)?;
     Ok(result)
 }
+/// Bind the E upload handle once. A lost start response cannot select a
+/// different upload; the MEDIA authority remains the source of its value.
+pub async fn bind_upload(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    op: Uuid,
+    upload: Uuid,
+) -> Result<(), Error> {
+    if upload.is_nil() {
+        return Err(Error::Invalid);
+    }
+    let state = current(tx, actor, op).await?;
+    if !matches!(state.source, IntentSource::Upload { .. })
+        || state.consumed.is_some()
+        || state.upload_id.is_some_and(|v| v != upload)
+    {
+        return Err(Error::Rights);
+    }
+    let changed=sqlx::query("UPDATE community_clips.web_submission_intents SET upload_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND cancelled_at IS NULL AND consumed_at IS NULL AND (upload_id IS NULL OR upload_id=$3)")
+        .bind(actor.guild_id.as_str()).bind(op).bind(upload).execute(&mut **tx).await.map_err(db)?.rows_affected();
+    if changed != 1 {
+        return Err(Error::Rights);
+    }
+    Ok(())
+}
+
 /// Same transaction as MEDIA consume_reviewed and C grant/source/clip insert.
 /// Only a verified, current snapshot can be consumed; a different tuple fails.
 pub async fn mark_consumed(

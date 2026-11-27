@@ -355,6 +355,7 @@ CREATE TABLE community_clips.web_submission_intents (
  attestation jsonb NOT NULL,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  expires_epoch bigint NOT NULL CHECK(expires_epoch>0),
+ upload_id uuid,
  cancelled_at timestamptz,
  consumed_at timestamptz, consumed_clip uuid, consumed_grant uuid,
  PRIMARY KEY(guild_id,operation_id),
@@ -371,6 +372,7 @@ BEGIN
  NEW.actor_key_version,NEW.actor_binding,NEW.rights_binding,NEW.source,NEW.credit,NEW.attestation,NEW.created_at,NEW.expires_epoch)
  IS DISTINCT FROM (OLD.guild_id,OLD.operation_id,OLD.revision,OLD.policy_revision,OLD.actor_id,OLD.creator_id,
  OLD.actor_key_version,OLD.actor_binding,OLD.rights_binding,OLD.source,OLD.credit,OLD.attestation,OLD.created_at,OLD.expires_epoch)
+ OR (OLD.upload_id IS NOT NULL AND NEW.upload_id IS DISTINCT FROM OLD.upload_id)
  OR (OLD.cancelled_at IS NOT NULL AND NEW.cancelled_at IS DISTINCT FROM OLD.cancelled_at)
  OR (OLD.consumed_at IS NOT NULL AND (NEW.consumed_at,NEW.consumed_clip,NEW.consumed_grant) IS DISTINCT FROM
  (OLD.consumed_at,OLD.consumed_clip,OLD.consumed_grant))
@@ -384,7 +386,7 @@ REVOKE ALL ON FUNCTION community_clips.web_intent_immutable() FROM PUBLIC;
 DO $intents$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
   GRANT SELECT ON community_clips.web_intent_policies TO deadlock;
-  GRANT SELECT,INSERT,DELETE,UPDATE(cancelled_at,consumed_at,consumed_clip,consumed_grant)
+  GRANT SELECT,INSERT,DELETE,UPDATE(upload_id,cancelled_at,consumed_at,consumed_clip,consumed_grant)
    ON community_clips.web_submission_intents TO deadlock;
  END IF;
 END $intents$;
