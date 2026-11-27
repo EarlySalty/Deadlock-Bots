@@ -120,6 +120,71 @@ pub async fn stage(
     tx.commit().await.map_err(db)?;
     Ok(op.to_string())
 }
+/// Read-only lost-response recovery: the exact staged consent and receipt must
+/// still describe an active grant and clip. No new grant or effect.
+pub async fn committed_status(
+    pool: &PgPool,
+    actor: &Actor,
+    reviewer: &Actor,
+    key: &str,
+    op: Uuid,
+    input: &Submission,
+    channel: &str,
+    att: &RightsAttestation,
+) -> Result<Value, Error> {
+    valid_key(key)?;
+    let asset = valid_input(input)?;
+    let subject = actor_subject(actor)?;
+    let reviewer_subject = actor_subject(reviewer)?;
+    let g = actor.guild_id.as_str();
+    if op.is_nil() || reviewer.guild_id != actor.guild_id || subject == reviewer_subject {
+        return Err(Error::Forbidden);
+    }
+    att.validate(&input.license_version)?;
+    let stored = declared(input, att)?;
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(&actor.guild_id).await?;
+    eligible(&mut tx, actor, channel, att).await?;
+    let roles: Vec<String> = reviewer
+        .roles
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    let permission: Option<i64> =
+        sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,'approve')")
+            .bind(g)
+            .bind(
+                reviewer
+                    .discord_user_id
+                    .as_ref()
+                    .ok_or(Error::Forbidden)?
+                    .as_str(),
+            )
+            .bind(roles)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+    if permission.is_none() {
+        return Err(Error::Forbidden);
+    }
+    let reviewer_erased: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
+      .bind(reviewer_subject).fetch_one(&mut *tx).await.map_err(db)?;
+    if reviewer_erased {
+        return Err(Error::Forbidden);
+    }
+    let row: Option<(Value,Uuid)> = sqlx::query_as("SELECT e.result,c.grant_id FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id)
+        JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id)=(p.guild_id,p.clip_id)
+        JOIN community_clips.editorial_receipts e ON e.guild_id=p.guild_id AND e.actor_id=p.actor_id AND e.idempotency_key=r.operation_key
+        WHERE p.guild_id=$1 AND p.operation_id=$2 AND p.actor_id=$3 AND p.input=$4 AND p.channel_id=$5
+        AND r.operation_key=$6 AND r.asset_ref=$7 AND r.consumed AND r.review_at IS NOT NULL AND c.rights='active'
+        AND e.result->>'clip_id'=c.clip_id::text AND e.result->>'grant_id'=c.grant_id::text")
+        .bind(g).bind(op).bind(subject).bind(stored).bind(channel).bind(key).bind(asset).fetch_optional(&mut *tx).await.map_err(db)?;
+    let (result, grant) = row.ok_or(Error::NotFound)?;
+    crate::rights::attestation::require_grant(&mut tx, g, grant).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
+
 /// Explicitly attested, independently reviewed native completion.
 /// The host obtains fresh membership for both actors and the ReviewedAsset
 /// from E's reputation-required scanned file, not from request JSON.

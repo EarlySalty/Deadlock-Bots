@@ -133,3 +133,137 @@ async fn suppression_policy_missing_or_incomplete_keyring_never_authorizes() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires private migrated CENTRAL_TEST_DSN"]
+async fn suppression_contract_is_explicit_irreversible_and_preserves_generation() {
+    let db = test_pool().await.unwrap();
+    let pool = db.pool();
+    let versions = vec![1, 2];
+    let tags = vec![vec![1u8; 32], vec![2u8; 32]];
+    let other_tags = vec![vec![3u8; 32], vec![4u8; 32]];
+    let proofs = vec![vec![5u8; 32], vec![6u8; 32]];
+    sqlx::query("UPDATE core.dm_suppression_policy SET active_version=2,lookup_versions=ARRAY[1,2] WHERE singleton").execute(pool).await.unwrap();
+    sqlx::query("SELECT core.set_dm_optout(42,'dm_optout_button')")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_put(42,$1,$2,2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    let generation: Option<String> =
+        sqlx::query_scalar("SELECT core.dm_suppression_consent_generation(42,$1,$2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let generation = generation.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=42)"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    // Only synthetic migrator policy. No real cutover is activated by migration.
+    sqlx::query("UPDATE core.dm_suppression_policy SET contract_ready=true,contract_verified_at=clock_timestamp(),contract_manifest_sha256=repeat('a',64) WHERE singleton").execute(pool).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(43,$1,$2)")
+            .bind(&versions)
+            .bind(&other_tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_put(42,$1,$2,2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=42)"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(42,$1,$2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(43,$1,$2)")
+            .bind(&versions)
+            .bind(&other_tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    let retained: Option<String> =
+        sqlx::query_scalar("SELECT core.dm_suppression_consent_generation(42,$1,$2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(retained.as_deref(), Some(generation.as_str()));
+    assert!(
+        sqlx::query("UPDATE core.dm_suppression_policy SET contract_ready=false WHERE singleton")
+            .execute(pool)
+            .await
+            .is_err()
+    );
+    let op: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_confirm(42,$1,$2,$3,2,$4,$5)")
+            .bind(&versions)
+            .bind(&tags)
+            .bind(&proofs)
+            .bind(&generation)
+            .bind(&op)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    sqlx::query("SELECT core.set_dm_optout(42,'dm_optout_button')")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_put(42,$1,$2,2)")
+            .bind(&versions)
+            .bind(&tags)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_confirm(42,$1,$2,$3,2,$4,$5)")
+            .bind(&versions)
+            .bind(&tags)
+            .bind(&proofs)
+            .bind(&generation)
+            .bind(&op)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+}
