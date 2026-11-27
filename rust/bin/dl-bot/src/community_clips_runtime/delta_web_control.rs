@@ -130,6 +130,8 @@ pub enum PrivacyCommand {
     },
     ReimportConsent {
         confirmed: bool,
+        generation: Uuid,
+        prospective_only: bool,
     },
     Erase {
         confirmed: bool,
@@ -160,7 +162,11 @@ impl PrivacyCommand {
                 confirmed: true,
                 generation,
             } if !generation.is_nil() => Ok(true),
-            Self::ReimportConsent { confirmed: true } => Ok(true),
+            Self::ReimportConsent {
+                confirmed: true,
+                generation,
+                prospective_only: true,
+            } if !generation.is_nil() => Ok(true),
             Self::Erase { confirmed: true }
             | Self::DmOptOut
             | Self::Revoke { .. }
