@@ -42,6 +42,9 @@ pub async fn erase(
         dl_community_clips::rights::evidence::mark_erased(tx, subject)
             .await
             .map_err(|_| sqlx::Error::Protocol("grant evidence erasure failed".into()))?;
+        dl_community_clips::delta_qa_runtime_keys::erase_voter(tx, subject)
+            .await
+            .map_err(|_| sqlx::Error::Protocol("voter erasure unavailable".into()))?;
         count = count.saturating_add(n);
     }
     Ok(count)
