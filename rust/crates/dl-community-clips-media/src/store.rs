@@ -1328,8 +1328,7 @@ impl Store {
             if pending.guild != p.guild_id {
                 return Err(Error::NotFound);
             }
-            authorize(gate, &check)?;
-            self.finish_deletion(&mut s, asset)?;
+            gate.retention_effect(&check, &mut || self.finish_deletion(&mut s, asset))?;
             return Ok(true);
         }
         let Some(r) = s.refs.get(&asset) else {
@@ -1345,35 +1344,36 @@ impl Store {
         {
             return Ok(false);
         }
-        authorize(gate, &check)?;
         let sha = r.asset.checksum.clone();
-        s.refs.remove(&asset);
-        if let Some(i) = s.imports.remove(&asset) {
-            s.retired_operations
-                .insert(Self::op_hash(&i.principal, i.operation));
-        }
-        let keys: Vec<_> = s
-            .uploads
-            .iter()
-            .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
-            .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
-            .collect();
-        for (id, key) in keys {
-            s.uploads.remove(&id);
-            s.retired_operations.insert(key);
-        }
-        s.leases.retain(|_, l| l.asset != asset && l.expires > at);
-        s.pending_deletions.insert(
-            asset,
-            PendingDeletion {
-                guild: p.guild_id.clone(),
-                checksum: sha,
-            },
-        );
-        // Commit the logical retirement and durable unlink intent before
-        // touching physical bytes. A crash cannot lose the deletion task.
-        self.save(&s)?;
-        self.finish_deletion(&mut s, asset)?;
+        gate.retention_effect(&check, &mut || {
+            s.refs.remove(&asset);
+            if let Some(i) = s.imports.remove(&asset) {
+                s.retired_operations
+                    .insert(Self::op_hash(&i.principal, i.operation));
+            }
+            let keys: Vec<_> = s
+                .uploads
+                .iter()
+                .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
+                .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
+                .collect();
+            for (id, key) in keys {
+                s.uploads.remove(&id);
+                s.retired_operations.insert(key);
+            }
+            s.leases.retain(|_, l| l.asset != asset && l.expires > at);
+            s.pending_deletions.insert(
+                asset,
+                PendingDeletion {
+                    guild: p.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            // Commit the logical retirement and durable unlink intent before
+            // touching physical bytes. A crash cannot lose the deletion task.
+            self.save(&s)?;
+            self.finish_deletion(&mut s, asset)
+        })?;
         Ok(true)
     }
     fn finish_deletion(&self, s: &mut State, asset: Uuid) -> Result<()> {
@@ -1826,5 +1826,139 @@ mod delta_media_reservation_tests {
             store.storage_health("123").unwrap()["import_spool_count"],
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod delta_media_deletion_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Fenced {
+        permit: AtomicBool,
+        effects: AtomicUsize,
+    }
+    impl Gate for Fenced {
+        fn allowed(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn retention_effect(
+            &self,
+            c: &Check<'_>,
+            effect: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            assert_eq!(c.action, Action::Retention);
+            if !self.permit.load(Ordering::SeqCst) {
+                return Err(Error::Forbidden);
+            }
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            effect()
+        }
+    }
+    fn ref_fixture(store: &Store, guild: &str, id: Uuid, sha: &str) {
+        let _lock = store.lock().unwrap();
+        let mut state = store.state().unwrap();
+        state.refs.insert(
+            id,
+            Ref {
+                guild: guild.into(),
+                resource: Uuid::new_v4(),
+                kind: Kind::Original,
+                asset: Asset {
+                    asset_ref: id,
+                    checksum: sha.into(),
+                    size_bytes: 7,
+                    native: Native {
+                        width: 1280,
+                        height: 720,
+                        duration_ms: Some(1000),
+                        mime: "video/mp4".into(),
+                    },
+                },
+                due: Some(now()),
+                created: now(),
+            },
+        );
+        store.save(&state).unwrap();
+    }
+    #[test]
+    fn deletion_effect_fence_and_shared_bytes_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let other = Principal {
+            guild_id: "456".into(),
+            actor_id: "service:retention".into(),
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        ref_fixture(&store, &p.guild_id, first, &sha);
+        ref_fixture(&store, &other.guild_id, second, &sha);
+        let gate = Fenced {
+            permit: AtomicBool::new(false),
+            effects: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            store.collect(&p, first, now(), &gate),
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(store.refcount(&sha).unwrap(), 2);
+        assert!(store.deletion_receipts(&p.guild_id).unwrap().is_empty());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert!(store.collect(&p, first, now(), &gate).unwrap());
+        let r = store.deletion_receipts(&p.guild_id).unwrap().pop().unwrap();
+        assert!(!r.physical_removed);
+        assert!(store.blob(&sha).unwrap().exists());
+        assert!(!store.collect(&p, first, now(), &gate).unwrap());
+        store.acknowledge_deletion(&r).unwrap();
+        assert!(store.collect(&other, second, now(), &gate).unwrap());
+        let r = store
+            .deletion_receipts(&other.guild_id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(r.physical_removed);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert_eq!(gate.effects.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn pending_unlink_survives_reconcile_and_denied_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let id = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        {
+            let _lock = store.lock().unwrap();
+            let mut state = store.state().unwrap();
+            state.pending_deletions.insert(
+                id,
+                PendingDeletion {
+                    guild: p.guild_id.clone(),
+                    checksum: sha.clone(),
+                },
+            );
+            store.save(&state).unwrap();
+        }
+        assert_eq!(store.reconcile(now(), 60).unwrap().orphan_blobs, 0);
+        let gate = Fenced {
+            permit: AtomicBool::new(false),
+            effects: AtomicUsize::new(0),
+        };
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 0);
+        assert!(store.blob(&sha).unwrap().exists());
+        gate.permit.store(true, Ordering::SeqCst);
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 1);
+        assert_eq!(store.retry_deletions(&p, &gate).unwrap(), 0);
+        assert!(!store.blob(&sha).unwrap().exists());
+        assert!(store.deletion_receipts(&p.guild_id).unwrap()[0].physical_removed);
     }
 }

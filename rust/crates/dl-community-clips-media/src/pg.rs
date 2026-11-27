@@ -531,6 +531,36 @@ impl PgAuthority {
     }
 }
 impl Gate for PgAuthority {
+    fn retention_effect(
+        &self,
+        c: &Check<'_>,
+        effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let p = c.principal;
+        permit(
+            c.action == Action::Retention
+                && p.actor_id == "service:retention"
+                && c.asset == Some(c.resource)
+                && !c.resource.is_nil(),
+        )?;
+        self.runtime.block_on(async {
+            // Store already holds its private filesystem lock. No callback
+            // may acquire another DB lock. The guild/privacy transaction
+            // serializes the current policy check and bounded local unlink.
+            let mut tx = self.lock(p, false).await?;
+            let ok: bool =
+                sqlx::query_scalar("SELECT community_clips.delta_media_retirement_current($1,$2)")
+                    .bind(&p.guild_id)
+                    .bind(c.resource.to_string())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            permit(ok)?;
+            effect()?;
+            tx.commit().await.map_err(db)?;
+            Ok(())
+        })
+    }
     fn allowed(&self, c: &Check<'_>) -> Result<()> {
         self.runtime.block_on(async {
             let p = c.principal;

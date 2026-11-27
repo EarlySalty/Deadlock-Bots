@@ -103,6 +103,20 @@ pub struct Check<'a> {
 }
 pub trait Gate: Send + Sync {
     fn allowed(&self, check: &Check<'_>) -> Result<()>;
+    /// Execute a bounded local unlink/fsync under the same authoritative
+    /// retention fence. Production PgAuthority holds the DB transaction;
+    /// simple local test gates use the default check.
+    fn retention_effect(
+        &self,
+        check: &Check<'_>,
+        effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if check.action != Action::Retention || check.asset != Some(check.resource) {
+            return Err(Error::Forbidden);
+        }
+        self.allowed(check)?;
+        effect()
+    }
 }
 pub fn authorize(gate: &dyn Gate, check: &Check<'_>) -> Result<()> {
     check.principal.validate()?;
