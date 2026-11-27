@@ -78,11 +78,11 @@ pub struct Resolver {
     pub authority: Arc<e::pg::PgAuthority>,
     pub links: Option<Arc<dyn a::submission::Resolver>>,
 }
-#[async_trait]
-impl a::submission::Resolver for Resolver {
-    async fn resolve(
+impl Resolver {
+    async fn resolve_link(
         &self,
         actor: &a::rights::Actor,
+        key: Option<&str>,
         input: &a::submission::Submission,
     ) -> Result<a::submission::CanonicalSubmission, a::contract::Error> {
         if !actor.member || !input.rights_confirmation || input.source.provider == "upload" {
@@ -94,24 +94,55 @@ impl a::submission::Resolver for Resolver {
             .url
             .as_ref()
             .ok_or(a::contract::Error::Invalid)?;
-        let (provider, _) = e::ingress::provider_link(url).map_err(a_error)?;
-        let expected = match provider {
+        let reference = e::ingress::provider_reference(url).map_err(a_error)?;
+        let expected = match reference.provider {
             e::ingress::Provider::Twitch => "twitch",
             e::ingress::Provider::YouTube => "youtube",
             e::ingress::Provider::Medal => "medal",
             e::ingress::Provider::Discord => return Err(a::contract::Error::Invalid),
         };
-        if expected != input.source.provider {
+        if expected != input.source.provider
+            || input.source.upload_id.is_some()
+            || input
+                .source
+                .source_id
+                .as_ref()
+                .is_some_and(|id| id != &reference.source_id)
+        {
             return Err(a::contract::Error::Invalid);
         }
-        let result = links.resolve(actor, input).await?;
+        let result = match key {
+            Some(key) => links.resolve_operation(actor, key, input).await?,
+            None => links.resolve(actor, input).await?,
+        };
         if result.provider != expected
             || result.game_id != a::rights::DEADLOCK_GAME_ID
-            || result.source_id.is_empty()
+            || result.source_id != reference.source_id
+            || (reference.provider == e::ingress::Provider::Twitch
+                && result.broadcaster_id.is_none())
         {
             return Err(a::contract::Error::Media);
         }
+        // An adapter may canonicalize the presentation URL, but not substitute
+        // another provider resource. An absent canonical URI is not link proof.
+        let canonical = result
+            .source_uri
+            .as_deref()
+            .ok_or(a::contract::Error::Media)?;
+        if e::ingress::provider_reference(canonical).map_err(a_error)? != reference {
+            return Err(a::contract::Error::Media);
+        }
         Ok(result)
+    }
+}
+#[async_trait]
+impl a::submission::Resolver for Resolver {
+    async fn resolve(
+        &self,
+        actor: &a::rights::Actor,
+        input: &a::submission::Submission,
+    ) -> Result<a::submission::CanonicalSubmission, a::contract::Error> {
+        self.resolve_link(actor, None, input).await
     }
     async fn resolve_operation(
         &self,
@@ -120,7 +151,7 @@ impl a::submission::Resolver for Resolver {
         input: &a::submission::Submission,
     ) -> Result<a::submission::CanonicalSubmission, a::contract::Error> {
         if input.source.provider != "upload" {
-            return self.resolve(actor, input).await;
+            return self.resolve_link(actor, Some(key), input).await;
         }
         if !actor.member || !input.rights_confirmation {
             return Err(a::contract::Error::Forbidden);

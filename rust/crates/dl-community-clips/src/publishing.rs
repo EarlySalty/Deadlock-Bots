@@ -131,7 +131,7 @@ pub(crate) async fn queue(
     // Publication state is a revisioned project mutation.
     let next:i64=sqlx::query_scalar("UPDATE community_clips.projects SET state='publishing',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 RETURNING revision").bind(g).bind(project).fetch_one(&mut **tx).await.map_err(db)?;
     sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility,scheduled_at,content_identity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(req.scheduled_at).bind(identity).execute(&mut **tx).await.map_err(db)?;
+        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(Option::<DateTime<Utc>>::None).bind(identity).execute(&mut **tx).await.map_err(db)?;
     sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) SELECT i.guild_id,$3,c.clip_id,c.grant_id,row_number() OVER (ORDER BY i.position)::integer,c.credit_snapshot,a.revision FROM community_clips.project_items i JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.project_id=$2 AND i.included")
         .bind(g).bind(project).bind(id).execute(&mut **tx).await.map_err(db)?;
     editor::emit(
@@ -144,6 +144,16 @@ pub(crate) async fn queue(
     .await?;
     editor::audit(tx, g, a, id, "publication.queued").await?;
     editor::publication_json(tx, g, id).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleCommand {
+    pub generation: i64,
+    pub revision: i64,
+    pub action: String,
+    pub due_at: Option<DateTime<Utc>>,
+    pub timezone: Option<String>,
 }
 
 #[derive(Clone)]
@@ -188,6 +198,136 @@ impl Publisher {
         }
         Ok(tx)
     }
+    /// The verified host must check fresh membership and the explicit action
+    /// permission. Until the shared I1 policy is wired, only the configured owner
+    /// can approve or change a publication. No legacy moderator/admin fallback.
+    pub async fn schedule_command(
+        &self,
+        guild: &Snowflake,
+        actor: &str,
+        id: Uuid,
+        command: ScheduleCommand,
+        host_enabled: bool,
+    ) -> Result<Value, Error> {
+        if id.is_nil()
+            || command.generation < 0
+            || command.revision < 0
+            || !matches!(command.action.as_str(), "approve" | "reschedule" | "cancel")
+        {
+            return Err(Error::Invalid);
+        }
+        let (mut tx, enabled) = self.lock_any(guild).await?;
+        let g = guild.as_str();
+        let settings: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM community_clips.guild_settings WHERE guild_id=$1 AND owner_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2))"
+        ).bind(g).bind(actor).fetch_optional(&mut *tx).await.map_err(db)?;
+        let settings = settings.ok_or(Error::Forbidden)?;
+        let row = sqlx::query("SELECT p.state,p.project_id,p.video_id,p.lease_generation,i.requested_visibility,community_clips.delta_media_schedule_binding($1,$2) AS binding,EXISTS(SELECT 1 FROM community_clips.publication_lease_history h WHERE h.guild_id=$1 AND h.publication_id=$2 AND h.phase='publish' AND h.effect_started) AS possible_visibility,EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=$1 AND q.publication_id=$2 AND q.released_at IS NULL) AS quarantined FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2")
+            .bind(g).bind(id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+        let generation: i64 = row.try_get("lease_generation").map_err(db)?;
+        let state: String = row.try_get("state").map_err(db)?;
+        let requested: String = row.try_get("requested_visibility").map_err(db)?;
+        let possible: bool = row.try_get("possible_visibility").map_err(db)?;
+        let quarantined: bool = row.try_get("quarantined").map_err(db)?;
+        let binding: Option<Vec<u8>> = row.try_get("binding").map_err(db)?;
+        let binding = binding.ok_or(Error::Rights)?;
+        let old = sqlx::query("SELECT revision,due_at,timezone,cancelled_at FROM community_clips.publication_schedules WHERE guild_id=$1 AND publication_id=$2")
+            .bind(g).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+        let revision = old
+            .as_ref()
+            .map(|r| r.try_get::<i64, _>("revision").map_err(db))
+            .transpose()?
+            .unwrap_or(0);
+        if generation != command.generation || revision != command.revision {
+            return Err(Error::Conflict(
+                u64::try_from(revision).map_err(|_| Error::Storage)?,
+            ));
+        }
+        if state != "ready_to_publish"
+            || quarantined
+            || !matches!(requested.as_str(), "public" | "unlisted")
+        {
+            return Err(Error::Rights);
+        }
+        let next_generation = generation.checked_add(1).ok_or(Error::Storage)?;
+        let next_revision = revision.checked_add(1).ok_or(Error::Storage)?;
+        let (due, zone, next_state) = if command.action == "cancel" {
+            if command.due_at.is_some() || command.timezone.is_some() {
+                return Err(Error::Invalid);
+            }
+            // Cancellation before a possible visibility effect fences the
+            // staged private object. After an effect marker it is uncertain,
+            // not a promise that a remote request can be undone.
+            let (due, zone) = if let Some(ref old) = old {
+                (
+                    old.try_get::<DateTime<Utc>, _>("due_at").map_err(db)?,
+                    old.try_get::<String, _>("timezone").map_err(db)?,
+                )
+            } else {
+                (Utc::now(), "UTC".to_owned())
+            };
+            (due, zone, if possible { "uncertain" } else { "cancelled" })
+        } else {
+            if !host_enabled || !enabled || possible {
+                return Err(Error::Rights);
+            }
+            if (command.action == "approve") != old.is_none() {
+                return Err(Error::Rights);
+            }
+            let due = command.due_at.ok_or(Error::Invalid)?;
+            let zone = command.timezone.ok_or(Error::Invalid)?;
+            if zone.len() > 128 || (zone != "UTC" && !zone.contains('/')) {
+                return Err(Error::Invalid);
+            }
+            let valid: bool = sqlx::query_scalar("SELECT $1::timestamptz>clock_timestamp() AND EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$2)")
+                .bind(due).bind(&zone).fetch_one(&mut *tx).await.map_err(db)?;
+            let allowed: bool =
+                sqlx::query_scalar("SELECT community_clips.publication_use_gate($1,$2)")
+                    .bind(g)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            if !valid || !allowed {
+                return Err(Error::Rights);
+            }
+            (due, zone, "ready_to_publish")
+        };
+        // All command and lease updates hold the same tenant/privacy fence.
+        // No reschedule/reapproval can cross a previously started effect.
+        sqlx::query("UPDATE community_clips.publications SET state=$3,lease_generation=$4 WHERE guild_id=$1 AND publication_id=$2")
+            .bind(g).bind(id).bind(next_state).bind(next_generation).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("UPDATE community_clips.publication_intents SET lease_until=NULL,lease_token_hash=NULL,phase=NULL WHERE guild_id=$1 AND publication_id=$2")
+            .bind(g).bind(id).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("INSERT INTO community_clips.publication_schedules(guild_id,publication_id,revision,approved_generation,settings_revision,binding,due_at,timezone,cancelled_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $9 THEN clock_timestamp() ELSE NULL END) ON CONFLICT(guild_id,publication_id) DO UPDATE SET revision=EXCLUDED.revision,approved_generation=EXCLUDED.approved_generation,settings_revision=EXCLUDED.settings_revision,binding=EXCLUDED.binding,due_at=EXCLUDED.due_at,timezone=EXCLUDED.timezone,approved_at=clock_timestamp(),cancelled_at=EXCLUDED.cancelled_at")
+            .bind(g).bind(id).bind(next_revision).bind(next_generation).bind(settings).bind(&binding).bind(due).bind(&zone).bind(command.action=="cancel").execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("INSERT INTO community_clips.publication_schedule_events(guild_id,publication_id,revision,generation,action,binding,due_at,timezone) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(g).bind(id).bind(next_revision).bind(next_generation).bind(&command.action).bind(&binding).bind(due).bind(&zone).execute(&mut *tx).await.map_err(db)?;
+        if command.action == "cancel" {
+            let project: Uuid = row.try_get("project_id").map_err(db)?;
+            sqlx::query("UPDATE community_clips.projects SET state='blocked',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 AND state='publishing'")
+                .bind(g).bind(project).execute(&mut *tx).await.map_err(db)?;
+            if possible {
+                sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES($1,$2,$3,'schedule_cancel_effect_uncertain')")
+                    .bind(g).bind(Uuid::new_v4()).bind(id).execute(&mut *tx).await.map_err(db)?;
+                editor::emit(&mut tx,g,&id.to_string(),"publication.uncertain",json!({"publication_id":id,"processing_status":"unknown","reason_code":"schedule_cancel_effect_uncertain"})).await?;
+            }
+        }
+        editor::audit(
+            &mut tx,
+            g,
+            &format!("discord:{actor}"),
+            id,
+            &format!("publication.schedule.{}", command.action),
+        )
+        .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(
+            json!({"publication_id":id,"state":next_state,"generation":next_generation,
+            "revision":next_revision,"due_at":due,"timezone":zone,"cancelled":command.action=="cancel"}),
+        )
+    }
+
     /// Renew only the same live, rights-authorized operation; never create or revive a lease.
     pub async fn renew(
         &self,
@@ -215,7 +355,7 @@ impl Publisher {
         }
         let hash = Sha256::digest(token.as_bytes()).to_vec();
         let until: DateTime<Utc> = sqlx::query_scalar(
-            "UPDATE community_clips.publication_intents i SET lease_until=clock_timestamp()+interval '5 minutes' FROM community_clips.publications p WHERE (p.guild_id,p.publication_id)=(i.guild_id,i.publication_id) AND i.guild_id=$1 AND i.publication_id=$2 AND p.lease_generation=$3 AND i.lease_token_hash=$4 AND i.phase=$5 AND i.lease_until>clock_timestamp() AND ((i.phase='upload' AND p.state='uploading') OR (i.phase='poll' AND p.state='processing') OR (i.phase='publish' AND p.state='ready_to_publish' AND i.requested_visibility IN ('public','unlisted') AND (i.scheduled_at IS NULL OR i.scheduled_at<=clock_timestamp()))) RETURNING i.lease_until"
+            "UPDATE community_clips.publication_intents i SET lease_until=clock_timestamp()+interval '5 minutes' FROM community_clips.publications p WHERE (p.guild_id,p.publication_id)=(i.guild_id,i.publication_id) AND i.guild_id=$1 AND i.publication_id=$2 AND p.lease_generation=$3 AND i.lease_token_hash=$4 AND i.phase=$5 AND i.lease_until>clock_timestamp() AND ((i.phase='upload' AND p.state='uploading') OR (i.phase='poll' AND p.state='processing') OR (i.phase='publish' AND p.state='ready_to_publish' AND i.requested_visibility IN ('public','unlisted') AND community_clips.delta_media_schedule_gate(p.guild_id,p.publication_id,'effect'))) RETURNING i.lease_until"
         ).bind(g).bind(id).bind(generation).bind(hash).bind(phase)
          .fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
         tx.commit().await.map_err(db)?;
@@ -274,7 +414,7 @@ impl Publisher {
             sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES($1,$2,$3,'lease_expired_uncertain')").bind(g).bind(Uuid::new_v4()).bind(id).execute(&mut *tx).await.map_err(db)?;
             editor::emit(&mut tx,g,&id.to_string(),"publication.uncertain",json!({"publication_id":id,"visibility":"private","processing_status":"unknown","reason_code":"lease_expired_uncertain"})).await?;
         }
-        let row=sqlx::query("SELECT p.publication_id,p.state,p.video_id,p.manifest_hash,p.target_channel_ref,i.metadata,i.requested_visibility,u.asset_ref,u.bytes AS final_bytes,u.sha256 AS final_sha,th.asset_ref AS thumbnail_ref,th.bytes AS thumbnail_bytes,th.sha256 AS thumbnail_sha FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE p.guild_id=$1 AND i.retry_not_before<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL) AND (i.lease_until IS NULL OR i.lease_until<=clock_timestamp()) AND (p.state='queued' OR p.state='processing' OR (p.state='ready_to_publish' AND i.requested_visibility<>'private' AND (i.scheduled_at IS NULL OR i.scheduled_at<=clock_timestamp()))) ORDER BY p.publication_id LIMIT 1").bind(g).fetch_optional(&mut *tx).await.map_err(db)?;
+        let row=sqlx::query("SELECT p.publication_id,p.state,p.video_id,p.manifest_hash,p.target_channel_ref,i.metadata,i.requested_visibility,(SELECT s.due_at FROM community_clips.publication_schedules s WHERE (s.guild_id,s.publication_id)=(p.guild_id,p.publication_id)) AS approved_due,u.asset_ref,u.bytes AS final_bytes,u.sha256 AS final_sha,th.asset_ref AS thumbnail_ref,th.bytes AS thumbnail_bytes,th.sha256 AS thumbnail_sha FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE p.guild_id=$1 AND i.retry_not_before<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL) AND (i.lease_until IS NULL OR i.lease_until<=clock_timestamp()) AND (p.state='queued' OR p.state='processing' OR (p.state='ready_to_publish' AND i.requested_visibility<>'private' AND community_clips.delta_media_schedule_gate(p.guild_id,p.publication_id,'claim'))) ORDER BY p.publication_id LIMIT 1").bind(g).fetch_optional(&mut *tx).await.map_err(db)?;
         let Some(r) = row else {
             tx.commit().await.map_err(db)?;
             return Ok(json!([]));
@@ -309,6 +449,13 @@ impl Publisher {
         metadata["thumbnail_ref"] = json!(r
             .try_get::<Option<String>, _>("thumbnail_ref")
             .map_err(db)?);
+        metadata["scheduled_at"] = if phase == "publish" {
+            json!(r
+                .try_get::<Option<DateTime<Utc>>, _>("approved_due")
+                .map_err(db)?)
+        } else {
+            Value::Null
+        };
         metadata["visibility"] = json!(if phase == "publish" {
             requested.as_str()
         } else {
@@ -350,7 +497,20 @@ impl Publisher {
                 .await
                 .map_err(db)?;
         let phase: Option<String> = row.try_get("phase").map_err(db)?;
-        if allowed && phase.is_some() {
+        let state: String = row.try_get("state").map_err(db)?;
+        let requested: String = row.try_get("requested_visibility").map_err(db)?;
+        // Recheck the due time on the database clock at the actual effect gate,
+        // not just when issuing or renewing the lease.
+        let due: bool = row.try_get("schedule_due").map_err(db)?;
+        let effect_allowed = allowed
+            && match (phase.as_deref(), state.as_str()) {
+                (Some("upload"), "uploading") | (Some("poll"), "processing") => true,
+                (Some("publish"), "ready_to_publish") => {
+                    due && matches!(requested.as_str(), "public" | "unlisted")
+                }
+                _ => false,
+            };
+        if effect_allowed {
             let n = sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND token_hash=$4 AND (quota_until IS NULL OR quota_until<=clock_timestamp())")
                 .bind(guild.as_str()).bind(id).bind(gen).bind(Sha256::digest(token.as_bytes()).to_vec())
                 .execute(&mut *tx).await.map_err(db)?.rows_affected();
@@ -359,7 +519,7 @@ impl Publisher {
             }
         }
         tx.commit().await.map_err(db)?;
-        Ok(allowed && phase.is_some())
+        Ok(effect_allowed)
     }
     /// Fresh host membership is checked before this call; recheck the actual
     /// role, tenant, generation and erasure fence inside the transaction.
@@ -468,7 +628,7 @@ impl Publisher {
                     .bind(g).bind(id).bind(generation).bind(&video).fetch_optional(&mut *tx).await.map_err(db)?;
                 let (review_id, visibility, processing) = review.ok_or(Error::Rights)?;
                 let recovered:bool=enabled && state=="uncertain" && processing=="succeeded" &&
-                    sqlx::query_scalar::<_,bool>("SELECT community_clips.publication_terminal_recovery_gate($1,$2) AND EXISTS(SELECT 1 FROM community_clips.publication_intents i WHERE i.guild_id=$1 AND i.publication_id=$2 AND i.requested_visibility=$3 AND (($3='private' AND i.thumbnail_upload_id IS NULL AND EXISTS(SELECT 1 FROM community_clips.publication_lease_history h WHERE h.guild_id=$1 AND h.publication_id=$2 AND h.phase='upload' AND h.effect_started)) OR ($3 IN ('public','unlisted') AND EXISTS(SELECT 1 FROM community_clips.publication_lease_history h WHERE h.guild_id=$1 AND h.publication_id=$2 AND h.phase='publish' AND h.effect_started))))").bind(g).bind(id).bind(&visibility).fetch_one(&mut *tx).await.map_err(db)?;
+                    sqlx::query_scalar::<_,bool>("SELECT community_clips.publication_terminal_recovery_gate($1,$2) AND EXISTS(SELECT 1 FROM community_clips.publication_intents i WHERE i.guild_id=$1 AND i.publication_id=$2 AND i.requested_visibility=$3 AND (($3='private' AND i.thumbnail_upload_id IS NULL AND EXISTS(SELECT 1 FROM community_clips.publication_lease_history h WHERE h.guild_id=$1 AND h.publication_id=$2 AND h.phase='upload' AND h.effect_started)) OR ($3 IN ('public','unlisted') AND community_clips.delta_media_schedule_gate($1,$2,'recovery'))))").bind(g).bind(id).bind(&visibility).fetch_one(&mut *tx).await.map_err(db)?;
                 if recovered {
                     let next = if visibility == "public" {
                         "public"
@@ -1048,7 +1208,26 @@ impl Publisher {
             && payload.reason_code.as_deref() == Some("publisher_quarantined");
         let observed_only = payload.processing_status == "unknown"
             && payload.reason_code.as_deref() == Some("remote_visibility_observed");
-        if r.is_none() || !allowed || conflict || quarantine_report || observed_only {
+        let history_phase: String = history.try_get("phase").map_err(db)?;
+        let approved_effect = if history_phase == "publish" {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT community_clips.delta_media_schedule_gate($1,$2,'effect')",
+            )
+            .bind(g)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?
+        } else {
+            true
+        };
+        if r.is_none()
+            || !allowed
+            || !approved_effect
+            || conflict
+            || quarantine_report
+            || observed_only
+        {
             let retry_safe = quarantine_report
                 && !effect_started
                 && !conflict
@@ -1316,7 +1495,7 @@ async fn lease(
     gen: i64,
     token: Uuid,
 ) -> Result<sqlx::postgres::PgRow, Error> {
-    let row=sqlx::query("SELECT p.state,p.video_id,p.lease_generation,i.requested_visibility,i.phase,i.lease_token_hash,i.lease_until FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL)").bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
+    let row=sqlx::query("SELECT p.state,p.video_id,p.lease_generation,i.requested_visibility,i.phase,i.lease_token_hash,i.lease_until,community_clips.delta_media_schedule_gate(p.guild_id,p.publication_id,'effect') AS schedule_due FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL)").bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
     let hash = Sha256::digest(token.as_bytes()).to_vec();
     if row.try_get::<i64, _>("lease_generation").map_err(db)? != gen
         || row
