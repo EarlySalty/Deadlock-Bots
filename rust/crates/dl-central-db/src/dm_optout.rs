@@ -1,43 +1,242 @@
-use sqlx::PgPool;
-
+//! Global DM suppression. Raw legacy rows remain a denying fence during expand;
+//! only explicitly authorized consent can clear protected entries.
 use crate::CentralDbError;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use sqlx::{PgPool, Postgres, Transaction};
+use std::{collections::BTreeMap, sync::OnceLock};
 
+type TagMac = Hmac<Sha256>;
+pub struct SuppressionKeys {
+    active: i32,
+    keys: BTreeMap<i32, TagMac>,
+}
+static KEYS: OnceLock<SuppressionKeys> = OnceLock::new();
+
+fn unavailable() -> CentralDbError {
+    CentralDbError::InvalidInput("DM suppression authority unavailable".into())
+}
 fn db_user_id(user_id: u64) -> Result<i64, CentralDbError> {
     i64::try_from(user_id)
         .ok()
         .filter(|value| *value > 0)
-        .ok_or_else(|| CentralDbError::InvalidInput(format!("Discord-ID {user_id} ungueltig")))
+        .ok_or_else(unavailable)
 }
-
+impl SuppressionKeys {
+    /// Protected secret-manager snapshot only: active;version:64-hex;...
+    /// No default key; no logging, Debug, or serialization.
+    pub fn from_protected_snapshot(value: &str) -> Result<Self, CentralDbError> {
+        let mut parts = value.split(';');
+        let active = parts
+            .next()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(unavailable)?;
+        let mut keys = BTreeMap::new();
+        for entry in parts {
+            let (version, encoded) = entry.split_once(':').ok_or_else(unavailable)?;
+            let version = version
+                .parse::<i32>()
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or_else(unavailable)?;
+            let raw = hex::decode(encoded).map_err(|_| unavailable())?;
+            if raw.len() != 32 || keys.contains_key(&version) {
+                return Err(unavailable());
+            }
+            keys.insert(
+                version,
+                TagMac::new_from_slice(&raw).map_err(|_| unavailable())?,
+            );
+        }
+        if !keys.contains_key(&active) {
+            return Err(unavailable());
+        }
+        Ok(Self { active, keys })
+    }
+    fn tags(&self, user_id: i64) -> (Vec<i32>, Vec<Vec<u8>>) {
+        self.keys
+            .iter()
+            .map(|(&version, template)| {
+                let mut mac = template.clone();
+                mac.update(b"deadlock:global-dm-suppression:v1\0");
+                mac.update(&version.to_be_bytes());
+                mac.update(&user_id.to_be_bytes());
+                (version, mac.finalize().into_bytes().to_vec())
+            })
+            .unzip()
+    }
+}
+pub fn initialize_suppression_keys(protected_snapshot: &str) -> Result<(), CentralDbError> {
+    KEYS.set(SuppressionKeys::from_protected_snapshot(
+        protected_snapshot,
+    )?)
+    .map_err(|_| unavailable())
+}
+async fn lock(tx: &mut Transaction<'_, Postgres>, user_id: i64) -> Result<(), CentralDbError> {
+    sqlx::query("SELECT core.dm_suppression_lock($1)")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+async fn lookup(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: i64,
+    keys: &SuppressionKeys,
+) -> Result<bool, CentralDbError> {
+    let (versions, tags) = keys.tags(user_id);
+    Ok(
+        sqlx::query_scalar("SELECT core.dm_suppression_lookup($1,$2,$3)")
+            .bind(user_id)
+            .bind(versions)
+            .bind(tags)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+/// Read within an existing transaction, e.g. a survey outbox preflight.
+pub async fn lookup_dm_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: i64,
+) -> Result<bool, CentralDbError> {
+    if user_id <= 0 {
+        return Err(unavailable());
+    }
+    lookup(tx, user_id, KEYS.get().ok_or_else(unavailable)?).await
+}
 pub async fn is_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<bool, CentralDbError> {
     let user_id = db_user_id(user_id)?;
-    let opted_out: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id = $1)")
-            .bind(user_id)
-            .fetch_one(pool)
-            .await?;
-    Ok(opted_out)
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let mut tx = pool.begin().await?;
+    let result = lookup(&mut tx, user_id, keys).await?;
+    tx.commit().await?;
+    Ok(result)
 }
-
+/// Keep the claim alive through the bounded external dispatch. Writers and
+/// legacy refresh triggers take the same transaction lock.
+pub async fn claim_dm_send(
+    pool: &PgPool,
+    user_id: u64,
+) -> Result<Option<Transaction<'static, Postgres>>, CentralDbError> {
+    let user_id = db_user_id(user_id)?;
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, user_id).await?;
+    if lookup(&mut tx, user_id, keys).await? {
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
 pub async fn set_dm_opted_out(
     pool: &PgPool,
     user_id: u64,
     source: &str,
 ) -> Result<(), CentralDbError> {
     let user_id = db_user_id(user_id)?;
-    sqlx::query("SELECT core.set_dm_optout($1, $2)")
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, user_id).await?;
+    sqlx::query("SELECT core.set_dm_optout($1,$2)")
         .bind(user_id)
         .bind(source)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    if let Some(keys) = KEYS.get() {
+        let (versions, tags) = keys.tags(user_id);
+        // A stale key policy must not discard the durable legacy deny.
+        let protected: bool = sqlx::query_scalar("SELECT core.dm_suppression_put($1,$2,$3,$4)")
+            .bind(user_id)
+            .bind(versions)
+            .bind(tags)
+            .bind(keys.active)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !protected {
+            tracing::warn!("DM suppression protected write pending");
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
-
 pub async fn clear_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<(), CentralDbError> {
     let user_id = db_user_id(user_id)?;
-    sqlx::query("DELETE FROM core.dm_optout WHERE user_id = $1")
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let (versions, tags) = keys.tags(user_id);
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, user_id).await?;
+    let cleared: bool = sqlx::query_scalar("SELECT core.dm_suppression_clear($1,$2,$3)")
         .bind(user_id)
-        .execute(pool)
+        .bind(versions)
+        .bind(tags)
+        .fetch_one(&mut *tx)
         .await?;
+    if !cleared {
+        return Err(unavailable());
+    }
+    tx.commit().await?;
     Ok(())
+}
+/// Resume from the previous cursor in a protected job. Each subject commits
+/// independently; a concurrent clear is checked again under its lock. A
+/// complete final sweep under a legacy-writer fence is required before cutover.
+pub async fn backfill_batch(
+    pool: &PgPool,
+    after: i64,
+    limit: i64,
+) -> Result<(i64, u64), CentralDbError> {
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM core.dm_optout WHERE user_id>$1 ORDER BY user_id LIMIT $2",
+    )
+    .bind(after)
+    .bind(limit.clamp(1, 500))
+    .fetch_all(pool)
+    .await?;
+    let mut cursor = after;
+    let mut done = 0;
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        lock(&mut tx, id).await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=$1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            let (versions, tags) = keys.tags(id);
+            let wrote: bool = sqlx::query_scalar("SELECT core.dm_suppression_put($1,$2,$3,$4)")
+                .bind(id)
+                .bind(versions)
+                .bind(tags)
+                .bind(keys.active)
+                .fetch_one(&mut *tx)
+                .await?;
+            if !wrote {
+                return Err(unavailable());
+            }
+            done += 1;
+        }
+        tx.commit().await?;
+        cursor = id;
+    }
+    Ok((cursor, done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tags_bind_subject_and_version_and_retain_old_key() {
+        let k = SuppressionKeys::from_protected_snapshot(&format!(
+            "2;1:{};2:{}",
+            hex::encode([1u8; 32]),
+            hex::encode([2u8; 32])
+        ))
+        .unwrap();
+        let (versions, tags) = k.tags(42);
+        assert_eq!(versions, vec![1, 2]);
+        assert_ne!(tags[0], tags[1]);
+        assert_ne!(tags, k.tags(43).1);
+        assert!(SuppressionKeys::from_protected_snapshot("2").is_err());
+    }
 }
