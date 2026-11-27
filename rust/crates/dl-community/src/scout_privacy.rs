@@ -219,21 +219,31 @@ async fn acknowledge(
     // Restored pending rows may already have a durable, authenticated
     // receipt. Reuse the original operation rather than issuing a new
     // consent or requiring the remote high-water mark to roll back.
-    let stored: Option<(i32, Vec<u8>, i64, String, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT key_version,subject_tag,epoch,action,activity_since
+    let stored: Option<(i32, Vec<u8>, i64, String, Option<DateTime<Utc>>, String)> =
+        sqlx::query_as(
+            "SELECT key_version,subject_tag,epoch,action,activity_since,status
          FROM community.scout_privacy_ack_receipts WHERE operation_id=$1
          AND consumer='twitch-scout' AND tenant='global' AND status IN ('applied','replayed')",
-    )
-    .bind(operation_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| "Scout receipt lookup failed")?;
-    if let Some((version, digest, receipt_epoch, receipt_action, receipt_since)) = stored {
+        )
+        .bind(operation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| "Scout receipt lookup failed")?;
+    if let Some((version, digest, receipt_epoch, receipt_action, receipt_since, status)) = stored {
         let keys = keys.ok_or("Scout receipt key unavailable; operation remains pending")?;
         if receipt_epoch != epoch
             || receipt_action != action
             || receipt_since != activity_since
-            || !keys.verifies(version, discord_id, operation_id, &digest)
+            || !keys.verifies(
+                version,
+                discord_id,
+                operation_id,
+                epoch,
+                action,
+                activity_since,
+                &status,
+                &digest,
+            )
         {
             return Err("Scout receipt binding conflict; operation remains pending".into());
         }
@@ -258,10 +268,17 @@ async fn acknowledge(
             activity_since,
         )?;
         let keys = keys.ok_or("Scout receipt key unavailable; operation remains pending")?;
-        let (version, tag) = keys
-            .tag(discord_id, operation_id)
-            .ok_or("Scout receipt key unavailable")?;
         let status = response["status"].as_str().ok_or("invalid ACK status")?;
+        let (version, tag) = keys
+            .tag(
+                discord_id,
+                operation_id,
+                epoch,
+                action,
+                activity_since,
+                status,
+            )
+            .ok_or("Scout receipt key unavailable")?;
         let inserted=sqlx::query("INSERT INTO community.scout_privacy_ack_receipts
           (operation_id,consumer,tenant,epoch,action,activity_since,status,key_version,subject_tag)
           VALUES($1,'twitch-scout','global',$2,$3,$4,$5,$6,$7) ON CONFLICT(operation_id) DO NOTHING")
