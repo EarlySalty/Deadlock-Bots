@@ -553,13 +553,14 @@ impl PgAuthority {
             let epoch = i64::try_from(receipt.completed_at).map_err(|_| Error::Invalid)?;
             self.runtime.block_on(async {
                 let mut tx = self.lock(&p, false).await?;
-                sqlx::query("INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed) SELECT $1,$2,$3,$4 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 ON CONFLICT DO NOTHING")
+                sqlx::query("INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed) SELECT $1,$2,$3,$4 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NULL ON CONFLICT DO NOTHING")
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .execute(&mut *tx).await.map_err(db)?;
                 let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_deletion_receipts WHERE guild_id=$1 AND asset_ref=$2 AND completed_epoch=$3 AND physical_removed=$4)")
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .fetch_one(&mut *tx).await.map_err(db)?;
-                permit(same)?;
+                let pruned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NOT NULL AND receipt_pruned_at>=to_timestamp($3::double precision))").bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch as f64).fetch_one(&mut *tx).await.map_err(db)?;
+                permit(same || pruned)?;
                 // Only an actual durable local receipt permits removal of the
                 // reference and checksum. An ACK retry is a no-op.
                 sqlx::query("UPDATE community_clips.sources SET blob_ref=NULL,checksum=NULL WHERE guild_id=$1 AND blob_ref=$2")
@@ -569,6 +570,17 @@ impl PgAuthority {
             })?;
             store.acknowledge_deletion(&receipt)?;
         }
+        // Evidence pruning is separate from unlink and requires the actual
+        // complete privacy ACK observation plus the approved policy.
+        self.runtime.block_on(async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT community_clips.prune_media_deletion_receipts($1,100)",
+            )
+            .bind(&p.guild_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)
+        })?;
         Ok(n)
     }
     /// A outbox generation must still be active. Consumer calls only for
