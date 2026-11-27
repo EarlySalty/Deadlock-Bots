@@ -77,7 +77,7 @@ impl PrivacyBinding {
         scope: Option<Uuid>,
     ) -> Result<(), Error> {
         let id = self.subject(actor)?;
-        let current:Option<(Option<Uuid>,)>=sqlx::query_as("SELECT b.reimport_generation FROM community_clips.erased_subjects e LEFT JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=$2 WHERE e.subject_hash=community_clips.subject_hash($1)")
+        let current:Option<(Option<Uuid>,)>=sqlx::query_as("SELECT community_clips.reimport_current_generation($2,$1) FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash($1)")
             .bind(actor.actor_id.as_str()).bind(&self.0.guild).fetch_optional(&mut **tx).await.map_err(db)?;
         match (scope, current) {
             (None, None) => (),
