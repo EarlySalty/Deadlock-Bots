@@ -1267,3 +1267,228 @@ impl e::scan::HashReputation for FixtureHash {
         e::scan::Reputation::Harmless
     }
 }
+
+// In-process synthetic I2 authority. It models the exact upload CAS and
+// durable reviewed tuple, without a network, production key or positive
+// provider action. The separate SQL fixture exercises the database boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedTuple {
+    intent: e::delta_media_submission::Intent,
+    asset: Uuid,
+    digest: String,
+    bytes: u64,
+    dimensions: (u32, u32, Option<u64>),
+    provenance: String,
+    policy: e::scan::ScanPolicy,
+    source_created_at: Option<String>,
+}
+impl VerifiedTuple {
+    fn new(
+        intent: &e::delta_media_submission::Intent,
+        asset: &e::store::Asset,
+        provenance: &str,
+        policy: e::scan::ScanPolicy,
+        created: Option<&str>,
+    ) -> Self {
+        Self {
+            intent: intent.clone(),
+            asset: asset.asset_ref,
+            digest: asset.checksum.clone(),
+            bytes: asset.size_bytes,
+            dimensions: (
+                asset.native.width,
+                asset.native.height,
+                asset.native.duration_ms,
+            ),
+            provenance: provenance.into(),
+            policy,
+            source_created_at: created.map(str::to_owned),
+        }
+    }
+}
+struct IntentFixture {
+    principal: Principal,
+    intent: std::sync::Mutex<e::delta_media_submission::Intent>,
+    recorded: std::sync::Mutex<Option<VerifiedTuple>>,
+    deny: AtomicBool,
+    reviewed: AtomicBool,
+    fail_bind: AtomicBool,
+    lose_record_ack: AtomicBool,
+}
+impl e::delta_media_submission::SubmissionAuthority for IntentFixture {
+    fn intent(
+        &self,
+        principal: &Principal,
+        operation: Uuid,
+    ) -> Result<e::delta_media_submission::Intent> {
+        let intent = self.intent.lock().unwrap();
+        if principal != &self.principal
+            || operation != intent.operation
+            || self.deny.load(Ordering::SeqCst)
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(intent.clone())
+    }
+    fn bind_upload(&self, principal: &Principal, operation: Uuid, upload: Uuid) -> Result<()> {
+        let mut intent = self.intent.lock().unwrap();
+        if principal != &self.principal
+            || operation != intent.operation
+            || self.deny.load(Ordering::SeqCst)
+            || upload.is_nil()
+            || intent.upload_id.is_some_and(|old| old != upload)
+        {
+            return Err(Error::Forbidden);
+        }
+        if self.fail_bind.swap(false, Ordering::SeqCst) {
+            return Err(Error::Storage);
+        }
+        intent.upload_id = Some(upload);
+        Ok(())
+    }
+    fn record_verified(
+        &self,
+        principal: &Principal,
+        intent: &e::delta_media_submission::Intent,
+        asset: &e::store::Asset,
+        provenance: &str,
+        policy: e::scan::ScanPolicy,
+        created: Option<&str>,
+    ) -> Result<()> {
+        if self.intent(principal, intent.operation)? != *intent || intent.upload_id.is_none() {
+            return Err(Error::Forbidden);
+        }
+        let evidence = VerifiedTuple::new(intent, asset, provenance, policy, created);
+        let mut record = self.recorded.lock().unwrap();
+        match record.as_ref() {
+            Some(old) if old != &evidence => return Err(Error::Conflict),
+            Some(_) => {}
+            None => *record = Some(evidence),
+        }
+        if self.lose_record_ack.swap(false, Ordering::SeqCst) {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+    fn reviewed(
+        &self,
+        principal: &Principal,
+        intent: &e::delta_media_submission::Intent,
+        asset: &e::store::Asset,
+        provenance: &str,
+        policy: e::scan::ScanPolicy,
+        created: Option<&str>,
+    ) -> Result<bool> {
+        if self.intent(principal, intent.operation)? != *intent {
+            return Err(Error::Forbidden);
+        }
+        Ok(self.reviewed.load(Ordering::SeqCst)
+            && self.recorded.lock().unwrap().as_ref()
+                == Some(&VerifiedTuple::new(
+                    intent, asset, provenance, policy, created,
+                )))
+    }
+}
+#[test]
+fn web_original_upload_binding_survives_lost_bind_and_receipt_ack() {
+    use e::delta_media_submission::{Intent, ReceiptSigner, Source as IntentSource, SubmissionApi};
+    let dir = tempfile::tempdir().unwrap();
+    let p = principal("100");
+    let bytes = fs::read(&fixtures().landscape).unwrap();
+    let op = Uuid::new_v4();
+    let authority = Arc::new(IntentFixture {
+        principal: p.clone(),
+        intent: std::sync::Mutex::new(Intent {
+            operation: op,
+            revision: 1,
+            expires_at: now() + 600,
+            actor_binding: "a".repeat(64),
+            actor_key_version: 1,
+            rights_binding: "b".repeat(64),
+            upload_id: None,
+            source: IntentSource::Upload {
+                bytes: bytes.len() as u64,
+                sha256: sha256(&bytes),
+            },
+        }),
+        recorded: std::sync::Mutex::new(None),
+        deny: AtomicBool::new(false),
+        reviewed: AtomicBool::new(false),
+        fail_bind: AtomicBool::new(true),
+        lose_record_ack: AtomicBool::new(true),
+    });
+    let reopen = || SubmissionApi {
+        worker: Arc::new(MediaWorker {
+            store: store(&dir),
+            probe: sandbox(),
+        }),
+        authority: authority.clone(),
+        providers: Arc::new(e::worker::AuthorizedOriginals::new(vec![]).unwrap()),
+        fetch: Arc::new(FakeFetch(vec![])),
+        signer: Arc::new(ReceiptSigner::new(1, vec![7; 32]).unwrap()),
+    };
+    let api = reopen();
+    assert!(api.begin_file(&p, op).is_err()); // durable local allocation, no central binding
+    assert!(api.file_status(&p, op).is_err());
+    assert!(api.append_file(&p, op, 0, &bytes).is_err());
+    assert_eq!(fs::read_dir(dir.path().join("chunks")).unwrap().count(), 1);
+    let bound = api.begin_file(&p, op).unwrap();
+    assert_eq!(
+        authority.intent.lock().unwrap().upload_id,
+        Some(bound.upload_id)
+    );
+    assert_eq!(api.begin_file(&p, op).unwrap().upload_id, bound.upload_id);
+    assert_eq!(fs::read_dir(dir.path().join("chunks")).unwrap().count(), 1);
+    let mut wrong_actor = p.clone();
+    wrong_actor.actor_id = "discord:999".into();
+    assert!(api.file_status(&wrong_actor, op).is_err());
+    assert!(api.begin_file(&principal("200"), op).is_err());
+    assert!(api.append_file(&p, Uuid::new_v4(), 0, &bytes).is_err());
+    authority.intent.lock().unwrap().upload_id = Some(Uuid::new_v4());
+    assert!(api.file_status(&p, op).is_err());
+    assert!(api.append_file(&p, op, 0, &bytes).is_err());
+    authority.intent.lock().unwrap().upload_id = Some(bound.upload_id);
+    let split = bytes.len() / 2;
+    assert_eq!(
+        api.append_file(&p, op, 0, &bytes[..split]).unwrap().offset,
+        split as u64
+    );
+    authority.deny.store(true, Ordering::SeqCst);
+    assert!(api
+        .append_file(&p, op, split as u64, &bytes[split..])
+        .is_err());
+    authority.deny.store(false, Ordering::SeqCst);
+    assert_eq!(api.file_status(&p, op).unwrap().offset, split as u64);
+    assert_eq!(
+        api.append_file(&p, op, split as u64, &bytes[split..])
+            .unwrap()
+            .offset,
+        bytes.len() as u64
+    );
+    assert!(api.complete_file(&p, op).is_err()); // local success + lost durable ledger response
+    let first = authority.recorded.lock().unwrap().clone().unwrap();
+    assert_ne!(first.asset, bound.upload_id);
+    drop(api);
+    let api = reopen();
+    let asset = api.complete_file(&p, op).unwrap();
+    assert_eq!(asset.asset_ref, first.asset);
+    assert_eq!(asset.checksum, sha256(&bytes));
+    assert_eq!(api.file_status(&p, op).unwrap().upload_id, bound.upload_id);
+    assert!(api.reviewed_receipt(&p, op, asset.asset_ref).is_err());
+    authority.reviewed.store(true, Ordering::SeqCst);
+    let receipt = api.reviewed_receipt(&p, op, asset.asset_ref).unwrap();
+    let verified = api
+        .verify_reviewed_receipt(&p, op, asset.asset_ref, &receipt)
+        .unwrap();
+    assert_eq!(verified.receipt().asset, first.asset);
+    assert_eq!(verified.receipt().digest, first.digest);
+    authority.intent.lock().unwrap().upload_id = Some(Uuid::new_v4());
+    assert!(api
+        .verify_reviewed_receipt(&p, op, asset.asset_ref, &receipt)
+        .is_err());
+    authority.intent.lock().unwrap().upload_id = Some(bound.upload_id);
+    authority.deny.store(true, Ordering::SeqCst);
+    assert!(api
+        .verify_reviewed_receipt(&p, op, asset.asset_ref, &receipt)
+        .is_err());
+}
