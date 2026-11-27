@@ -233,6 +233,23 @@ pub async fn confirm_dm_opt_in(
             .await?,
     )
 }
+/// Approved raw compaction only. The database policy (not this caller)
+/// authorizes the irreversible minimization. Older binaries must be drained
+/// and all consumers proven before an operator enables the policy.
+pub async fn compact_protected_dm(pool: &PgPool, user_id: u64) -> Result<bool, CentralDbError> {
+    let id = db_user_id(user_id)?;
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let (versions, tags) = keys.tags(id);
+    Ok(
+        sqlx::query_scalar("SELECT core.dm_suppression_compact($1,$2,$3,$4)")
+            .bind(id)
+            .bind(versions)
+            .bind(tags)
+            .bind(keys.active)
+            .fetch_one(pool)
+            .await?,
+    )
+}
 /// Durable resumable expand backfill. The protected_version on each existing
 /// raw row is committed with the protected tag, so interruption needs no
 /// separate raw subject cursor and rows added below any prior cursor are seen.

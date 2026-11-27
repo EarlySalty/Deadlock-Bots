@@ -183,6 +183,101 @@ fn evidence_tags(
     Ok((kind, subject_tag, binding))
 }
 
+fn minimized_subject(role: Role, event: Uuid, subject: Option<&str>) -> bool {
+    subject.is_some_and(|s| s == format!("erased:{}:{event}", role.name()))
+}
+fn minimization_proof(
+    ring: &Ring,
+    role: Role,
+    version: i32,
+    guild: &str,
+    event: Uuid,
+    rev: i64,
+    subject_tag: &[u8],
+    event_tag: &[u8],
+    facts: &[u8],
+) -> Result<Vec<u8>, Error> {
+    ring.mac(
+        role,
+        version,
+        b"minimization",
+        &[
+            guild.as_bytes(),
+            event.as_bytes(),
+            &rev.to_be_bytes(),
+            subject_tag,
+            event_tag,
+            facts,
+        ],
+    )
+}
+async fn verify_minimized(
+    tx: &mut Transaction<'_, Postgres>,
+    ring: &Ring,
+    role: Role,
+    guild: &str,
+    event: Uuid,
+    facts: &[u8],
+) -> Result<(), Error> {
+    let (version,revision,subject_tag,event_tag,proof):(i32,i64,Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as(
+        "SELECT key_version,policy_revision,subject_tag,event_tag,proof FROM community_clips.grant_minimization_receipts WHERE guild_id=$1 AND event_id=$2 AND role=$3")
+        .bind(guild).bind(event).bind(role.name()).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Rights)?;
+    if proof
+        != minimization_proof(
+            ring,
+            role,
+            version,
+            guild,
+            event,
+            revision,
+            &subject_tag,
+            &event_tag,
+            facts,
+        )?
+    {
+        return Err(Error::Rights);
+    }
+    let q = format!(
+        "SELECT key_version,identity_kind,subject_tag,event_tag,facts_hash FROM {} WHERE guild_id=$1 AND event_id=$2",
+        role.table()
+    );
+    let rows: Vec<(i32, String, Option<Vec<u8>>, Vec<u8>, Vec<u8>)> = sqlx::query_as(&q)
+        .bind(guild)
+        .bind(event)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    let mut found = false;
+    for (v, kind, tag, binding, stored_facts) in rows {
+        let tag = tag.ok_or(Error::Rights)?;
+        if kind != "person"
+            || stored_facts != facts
+            || binding
+                != ring.mac(
+                    role,
+                    v,
+                    b"event",
+                    &[
+                        guild.as_bytes(),
+                        event.as_bytes(),
+                        facts,
+                        b"person",
+                        &tag,
+                        b"",
+                    ],
+                )?
+        {
+            return Err(Error::Rights);
+        }
+        if v == version && tag == subject_tag && binding == event_tag {
+            found = true;
+        }
+    }
+    if !found {
+        return Err(Error::Rights);
+    }
+    Ok(())
+}
 async fn project_role(
     tx: &mut Transaction<'_, Postgres>,
     ring: &Ring,
@@ -193,6 +288,9 @@ async fn project_role(
     facts: &[u8],
     erased: Option<DateTime<Utc>>,
 ) -> Result<(), Error> {
+    if minimized_subject(role, event, subject) {
+        return verify_minimized(tx, ring, role, guild, event, facts).await;
+    }
     let version = ring.active;
     let (kind, subject_tag, binding) =
         evidence_tags(ring, role, version, guild, event, subject, facts)?;
@@ -286,7 +384,14 @@ pub async fn verify_event(
         (Role::Actor, &keys.actor, row.actor_id.as_deref()),
         (Role::Creator, &keys.creator, row.creator_id.as_deref()),
     ] {
-        let q = format!("SELECT key_version,identity_kind,subject_tag,event_tag,facts_hash FROM {} WHERE guild_id=$1 AND event_id=$2", role.table());
+        if minimized_subject(role, event, subject) {
+            verify_minimized(tx, ring, role, guild, event, &row.facts_hash).await?;
+            continue;
+        }
+        let q = format!(
+            "SELECT key_version,identity_kind,subject_tag,event_tag,facts_hash FROM {} WHERE guild_id=$1 AND event_id=$2",
+            role.table()
+        );
         let projections: Vec<(i32, String, Option<Vec<u8>>, Vec<u8>, Vec<u8>)> = sqlx::query_as(&q)
             .bind(guild)
             .bind(event)
@@ -330,8 +435,8 @@ pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
         .await
         .map_err(db)?;
     let ids:Vec<(String,Uuid)>=sqlx::query_as("SELECT e.guild_id,e.event_id FROM community_clips.grant_events e
-      WHERE NOT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence a WHERE (a.guild_id,a.event_id,a.key_version)=(e.guild_id,e.event_id,$1))
-         OR NOT EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence c WHERE (c.guild_id,c.event_id,c.key_version)=(e.guild_id,e.event_id,$2))
+      WHERE (e.actor_id NOT LIKE 'erased:actor:%' AND NOT EXISTS(SELECT 1 FROM community_clips.grant_actor_evidence a WHERE (a.guild_id,a.event_id,a.key_version)=(e.guild_id,e.event_id,$1)))
+         OR (e.creator_id NOT LIKE 'erased:creator:%' AND NOT EXISTS(SELECT 1 FROM community_clips.grant_creator_evidence c WHERE (c.guild_id,c.event_id,c.key_version)=(e.guild_id,e.event_id,$2)))
       ORDER BY e.guild_id,e.event_id LIMIT $3").bind(keys.actor.active).bind(keys.creator.active).bind(limit.clamp(1,100))
       .fetch_all(&mut *tx).await.map_err(db)?;
     for (g, e) in &ids {
@@ -341,6 +446,82 @@ pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
     Ok(ids.len())
 }
 
+/// The separate, approved minimizer role may process already-erased events.
+/// Missing Legal policy, missing key version or mismatched evidence keeps raw
+/// evidence protected and pending. No general runtime UPDATE is granted.
+pub async fn minimize_erased_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
+    let keys = KEYS.get().ok_or(Error::Forbidden)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let candidates:Vec<(String,Uuid,String,String,i64)>=sqlx::query_as(
+        "SELECT e.guild_id,e.event_id,p.role,CASE WHEN p.role='actor' THEN e.actor_id ELSE e.creator_id END,p.revision
+        FROM community_clips.grant_events e CROSS JOIN community_clips.grant_minimization_policy p
+        WHERE p.enabled AND p.approved_at IS NOT NULL
+        AND EXISTS(SELECT 1 FROM community_clips.erased_subjects x WHERE x.subject_hash=community_clips.subject_hash(CASE WHEN p.role='actor' THEN e.actor_id ELSE e.creator_id END))
+        AND NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts r WHERE (r.guild_id,r.event_id,r.role)=(e.guild_id,e.event_id,p.role))
+        ORDER BY e.guild_id,e.event_id,p.role LIMIT $1")
+        .bind(limit.clamp(1,100)).fetch_all(&mut *tx).await.map_err(db)?;
+    for (guild, event, which, subject, revision) in &candidates {
+        verify_event(&mut tx, guild, *event).await?;
+        let (role, ring) = match which.as_str() {
+            "actor" => (Role::Actor, &keys.actor),
+            "creator" => (Role::Creator, &keys.creator),
+            _ => return Err(Error::Storage),
+        };
+        let row: Event = sqlx::query_as(EVENT_QUERY)
+            .bind(guild)
+            .bind(event)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let q = format!(
+            "SELECT key_version,subject_tag,event_tag FROM {} WHERE guild_id=$1 AND event_id=$2 AND identity_kind='person' AND erasure_requested_at IS NOT NULL ORDER BY key_version DESC LIMIT 1",
+            role.table()
+        );
+        let (version, tag, event_tag): (i32, Vec<u8>, Vec<u8>) = sqlx::query_as(&q)
+            .bind(guild)
+            .bind(event)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .ok_or(Error::Rights)?;
+        let proof = minimization_proof(
+            ring,
+            role,
+            version,
+            guild,
+            *event,
+            *revision,
+            &tag,
+            &event_tag,
+            &row.facts_hash,
+        )?;
+        let applied: bool = sqlx::query_scalar(
+            "SELECT community_clips.minimize_grant_identity($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(guild)
+        .bind(event)
+        .bind(which)
+        .bind(subject)
+        .bind(revision)
+        .bind(version)
+        .bind(tag)
+        .bind(event_tag)
+        .bind(proof)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !applied {
+            return Err(Error::Rights);
+        }
+        verify_event(&mut tx, guild, *event).await?;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(candidates.len())
+}
 /// Projection-level erasure disposition. Existing raw event association is
 /// used only while the additive schema is in expand. This does NOT revoke a
 /// creator merely because a different actor requested erasure.
