@@ -12,7 +12,7 @@ use dl_central_db::kv;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use crate::db::{utc_from_unix, CommunityDbError, CommunityDbResult};
+use crate::db::{CommunityDbError, CommunityDbResult, utc_from_unix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnType {
@@ -72,7 +72,8 @@ impl TableSpec {
     fn lookup_predicate(self) -> String {
         match self.col_type {
             ColumnType::TwitchHash => format!(
-                "{} IN (SELECT sha256(convert_to('community-points:twitch-viewer-privacy:v1:' || platform_user_id, 'UTF8')) FROM core.discord_platform_connections WHERE discord_id = $1 AND platform = 'twitch')", self.col
+                "{} IN (SELECT sha256(convert_to('community-points:twitch-viewer-privacy:v1:' || platform_user_id, 'UTF8')) FROM core.discord_platform_connections WHERE discord_id = $1 AND platform = 'twitch')",
+                self.col
             ),
             ColumnType::TwitchUser => format!(
                 "{} IN (SELECT platform_user_id FROM core.discord_platform_connections \
@@ -2942,8 +2943,7 @@ async fn select_json_user_rows_for_user(
             JsonUserColumnExport::GenericProjected => {
                 let sql = format!(
                     "SELECT row_to_json(t)::text AS row_json FROM (SELECT id, {} FROM {} WHERE EXISTS (SELECT 1 FROM unnest($1::TEXT[]) AS target(target_ref) WHERE scrim.jsonb_contains_user_ref({}, target.target_ref)) ORDER BY id) t",
-                    spec.col,
-                    spec.relation, spec.col
+                    spec.col, spec.relation, spec.col
                 );
                 sqlx::query(&sql)
                     .bind(target_refs)
@@ -2964,10 +2964,7 @@ async fn select_json_user_rows_for_user(
             JsonUserColumnExport::HashOnly => {
                 let sql = format!(
                     "SELECT row_to_json(t)::text AS row_json FROM (SELECT id, jsonb_build_object('md5', md5(COALESCE({}, 'null'::jsonb)::text)) AS {} FROM {} WHERE EXISTS (SELECT 1 FROM unnest($1::TEXT[]) AS target(target_ref) WHERE scrim.jsonb_contains_user_ref({}, target.target_ref)) ORDER BY id) t",
-                    spec.col,
-                    spec.col,
-                    spec.relation,
-                    spec.col
+                    spec.col, spec.col, spec.relation, spec.col
                 );
                 sqlx::query(&sql)
                     .bind(target_refs)
@@ -4975,15 +4972,21 @@ mod privacy_contract_tests {
 
     #[test]
     fn steam_bot_event_log_ist_ueber_beide_identitaeten_im_privacy_vertrag() {
-        assert!(USER_TABLES
-            .iter()
-            .any(|spec| { spec.relation == "steam.bot_event_log" && spec.col == "discord_id" }));
-        assert!(STEAM_SIDE_TABLES
-            .iter()
-            .any(|spec| { spec.relation == "steam.bot_event_log" && spec.col == "steam_id" }));
+        assert!(
+            USER_TABLES
+                .iter()
+                .any(|spec| { spec.relation == "steam.bot_event_log" && spec.col == "discord_id" })
+        );
+        assert!(
+            STEAM_SIDE_TABLES
+                .iter()
+                .any(|spec| { spec.relation == "steam.bot_event_log" && spec.col == "steam_id" })
+        );
 
         let allowlist = privacy_contract_allowlist();
-        assert!(!allowlist.contains(&("steam.bot_event_log".to_string(), "discord_id".to_string())));
+        assert!(
+            !allowlist.contains(&("steam.bot_event_log".to_string(), "discord_id".to_string()))
+        );
         assert!(!allowlist.contains(&("steam.bot_event_log".to_string(), "steam_id".to_string())));
     }
 
@@ -5066,8 +5069,8 @@ mod runtime_gate_privacy_tests {
     use dl_central_db::testing::{set_scrim_runtime_turniere, test_pool};
 
     #[tokio::test]
-    async fn privacy_loeschung_funktioniert_im_turniere_runtime(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn privacy_loeschung_funktioniert_im_turniere_runtime()
+    -> Result<(), Box<dyn std::error::Error>> {
         let db = test_pool().await?;
         sqlx::query(
             "INSERT INTO scrim.participants(
@@ -5096,7 +5099,7 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Duration, Utc};
     use dl_activity::journey::compact_raw_events;
-    use dl_central_db::testing::{test_pool, TestDb};
+    use dl_central_db::testing::{TestDb, test_pool};
     use std::collections::BTreeSet;
 
     type SteamAccountRefRow = (String, Option<String>, Option<String>, Value, Option<Value>);
@@ -5222,7 +5225,7 @@ mod tests {
 
     async fn seed_privacy_twitch_link(pool: &PgPool, discord_id: i64, twitch_user_id: &str) {
         use dl_central_db::platform_connections::{
-            upsert_twitch_connection, TwitchConnection, TwitchUpsertOutcome,
+            TwitchConnection, TwitchUpsertOutcome, upsert_twitch_connection,
         };
         let outcome = upsert_twitch_connection(
             pool,
@@ -5240,7 +5243,7 @@ mod tests {
 
     #[tokio::test]
     async fn twitch_viewer_privacy_export_erasure_und_dauerhafter_reimportschutz() {
-        use dl_central_db::community_points::{apply_viewer_page, load_cursor, CURSOR_VIEWERS};
+        use dl_central_db::community_points::{CURSOR_VIEWERS, apply_viewer_page, load_cursor};
         let db = mk_db().await;
         let pool = db.pool();
         seed_privacy_twitch_link(pool, 42, "111").await;
@@ -5447,8 +5450,8 @@ mod tests {
     #[tokio::test]
     async fn twitch_viewer_privacy_optin_link_neuaktivitaet_altwerte_und_epochenschutz() {
         use dl_central_db::community_points::{
-            apply_viewer_page, apply_viewer_page_with_activity, berlin_day, load_viewer_consents,
-            ViewerActivityDay,
+            ViewerActivityDay, apply_viewer_page, apply_viewer_page_with_activity, berlin_day,
+            load_viewer_consents,
         };
         let db = mk_db().await;
         let pool = db.pool();
@@ -5466,10 +5469,12 @@ mod tests {
         set_opt_in(pool, 42, Utc::now().timestamp())
             .await
             .expect("Bewusste Einwilligung");
-        assert!(load_viewer_consents(pool)
-            .await
-            .expect("Noch kein Link")
-            .is_empty());
+        assert!(
+            load_viewer_consents(pool)
+                .await
+                .expect("Noch kein Link")
+                .is_empty()
+        );
         seed_privacy_twitch_link(pool, 42, "111").await;
         let consents = load_viewer_consents(pool)
             .await
@@ -5503,7 +5508,7 @@ mod tests {
             1
         );
         use dl_central_db::community_points::{
-            apply_streamer_page, streamer_board, Period, StreamerDailyRow,
+            Period, StreamerDailyRow, apply_streamer_page, streamer_board,
         };
         apply_streamer_page(
             pool,
@@ -5530,8 +5535,7 @@ mod tests {
             .await
             .expect("Export nach Optin");
         assert_eq!(
-            exported["tables"]["community_points_twitch_viewer_daily.twitch_user_id"][0]
-                ["watch_minutes"],
+            exported["tables"]["community_points_twitch_viewer_daily.twitch_user_id"][0]["watch_minutes"],
             2
         );
         assert_eq!(
@@ -5626,7 +5630,7 @@ mod tests {
     async fn twitch_viewer_privacy_optin_und_link_beide_sperrreihenfolgen() {
         use dl_central_db::community_points::load_viewer_consents;
         use dl_central_db::platform_connections::{
-            upsert_twitch_connection, TwitchConnection, TwitchUpsertOutcome,
+            TwitchConnection, TwitchUpsertOutcome, upsert_twitch_connection,
         };
         for optin_first in [false, true] {
             let db = mk_db().await;
@@ -5676,10 +5680,12 @@ mod tests {
                 assert_eq!(load_viewer_consents(pool).await.expect("Consent").len(), 1);
             } else {
                 assert_eq!(result, TwitchUpsertOutcome::PrivacyOptedOut);
-                assert!(load_viewer_consents(pool)
-                    .await
-                    .expect("Kein vorgezogenes Consent")
-                    .is_empty());
+                assert!(
+                    load_viewer_consents(pool)
+                        .await
+                        .expect("Kein vorgezogenes Consent")
+                        .is_empty()
+                );
                 seed_privacy_twitch_link(pool, 42, "111").await;
                 assert_eq!(
                     load_viewer_consents(pool)
@@ -5695,7 +5701,7 @@ mod tests {
     #[tokio::test]
     async fn twitch_viewer_privacy_neuaktivitaet_und_erasure_beide_sperrreihenfolgen() {
         use dl_central_db::community_points::{
-            apply_viewer_page_with_activity, berlin_day, load_viewer_consents, ViewerActivityDay,
+            ViewerActivityDay, apply_viewer_page_with_activity, berlin_day, load_viewer_consents,
         };
         for erase_first in [false, true] {
             let db = mk_db().await;
@@ -5757,10 +5763,12 @@ mod tests {
             );
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM community_points.twitch_viewer_daily WHERE twitch_user_id = '111'").fetch_one(pool).await.expect("Leer nach Löschung");
             assert_eq!(count, 0);
-            assert!(load_viewer_consents(pool)
-                .await
-                .expect("Consent gelöscht")
-                .is_empty());
+            assert!(
+                load_viewer_consents(pool)
+                    .await
+                    .expect("Consent gelöscht")
+                    .is_empty()
+            );
         }
     }
 
@@ -5771,7 +5779,7 @@ mod tests {
         submitted_at: Option<DateTime<Utc>>,
     ) -> dl_central_db::community_points::SuggestionOutcomeEvent {
         use dl_central_db::community_points::{
-            LedgerEvent, LedgerRecipient, SuggestionOutcomeEvent, SOURCE_STREAMER_SUGGESTION,
+            LedgerEvent, LedgerRecipient, SOURCE_STREAMER_SUGGESTION, SuggestionOutcomeEvent,
         };
         SuggestionOutcomeEvent {
             event: LedgerEvent {
@@ -5805,14 +5813,17 @@ mod tests {
             1
         );
         let exported = export_user_data(pool, 42, 1000).await.expect("Export");
-        assert!(exported["tables"]
-            .as_object()
-            .expect("Tabellen")
-            .values()
-            .any(|v| {
-                v.as_array()
-                    .is_some_and(|a| a.iter().any(|row| row["ref"] == "streamer_suggestion:456"))
-            }));
+        assert!(
+            exported["tables"]
+                .as_object()
+                .expect("Tabellen")
+                .values()
+                .any(|v| {
+                    v.as_array().is_some_and(|a| {
+                        a.iter().any(|row| row["ref"] == "streamer_suggestion:456")
+                    })
+                })
+        );
         delete_user_data(pool, 42, "test".into(), Utc::now().timestamp())
             .await
             .expect("Erasure");
@@ -5849,10 +5860,7 @@ mod tests {
         let outbox_since: DateTime<Utc> = sqlx::query_scalar("SELECT activity_since FROM community.scout_privacy_outbox WHERE discord_id = 42 AND epoch = $1")
             .bind(epoch).fetch_one(pool).await.expect("Originale Outboxgrenze");
         assert_eq!(since, outbox_since);
-        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42")
-            .execute(pool)
-            .await
-            .expect("Erfolgreichen ACK simulieren");
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
         assert_eq!(scout_consent_for_test(pool).await, (epoch, since));
         let exported = export_user_data(pool, 42, 2000)
             .await
@@ -5911,8 +5919,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scout_outcome_privacy_upgrade_sichert_credit_ohne_autor_und_erneuert_unbelegten_consent(
-    ) {
+    async fn scout_outcome_privacy_upgrade_sichert_credit_ohne_autor_und_erneuert_unbelegten_consent()
+     {
         use dl_central_db::community_points::apply_suggestion_outcome_page;
         let db = mk_db().await;
         let pool = db.pool();
@@ -5950,8 +5958,8 @@ mod tests {
             .await
             .expect("Optin");
         let (old_epoch, _) = scout_consent_for_test(pool).await;
-        sqlx::raw_sql("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42;
-            UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
+        sqlx::raw_sql("UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
             .execute(pool).await.expect("Unbelegte alte Consentgrenze");
         assert_eq!(
             apply_suggestion_outcome_page(
@@ -7223,18 +7231,26 @@ mod tests {
             !projected_payloads.contains("\\\"43\\\""),
             "foreign nested id leaked: {projected_payloads}"
         );
-        assert!(exported_candidates
-            .iter()
-            .any(|row| row["discord_user_id"] == serde_json::json!(42)));
-        assert!(exported_candidates
-            .iter()
-            .any(|row| row["participant_id"] == serde_json::json!("redacted")));
-        assert!(exported_requests
-            .iter()
-            .any(|row| row["discord_user_id"] == serde_json::json!(42)));
-        assert!(exported_requests
-            .iter()
-            .any(|row| row["requested_by_user_id"] == serde_json::json!("redacted")));
+        assert!(
+            exported_candidates
+                .iter()
+                .any(|row| row["discord_user_id"] == serde_json::json!(42))
+        );
+        assert!(
+            exported_candidates
+                .iter()
+                .any(|row| row["participant_id"] == serde_json::json!("redacted"))
+        );
+        assert!(
+            exported_requests
+                .iter()
+                .any(|row| row["discord_user_id"] == serde_json::json!(42))
+        );
+        assert!(
+            exported_requests
+                .iter()
+                .any(|row| row["requested_by_user_id"] == serde_json::json!("redacted"))
+        );
 
         let foreign_candidate_export = exported_candidates
             .iter()
@@ -7263,10 +7279,10 @@ mod tests {
             );
         }
 
-        let created_announcements = export["tables"]
-            ["scrim_announcement_drafts.created_by_user_id.redacted"]
-            .as_array()
-            .expect("created announcement export");
+        let created_announcements =
+            export["tables"]["scrim_announcement_drafts.created_by_user_id.redacted"]
+                .as_array()
+                .expect("created announcement export");
         let created_announcement = created_announcements
             .iter()
             .find(|row| row["id"] == serde_json::json!(announcement_draft_id))
@@ -7282,10 +7298,10 @@ mod tests {
         assert_eq!(created_announcement["title"], serde_json::json!("redacted"));
         assert!(created_announcement["payload"]["md5"].is_string());
 
-        let approved_announcements = export["tables"]
-            ["scrim_announcement_drafts.approved_by_user_id.redacted"]
-            .as_array()
-            .expect("approved announcement export");
+        let approved_announcements =
+            export["tables"]["scrim_announcement_drafts.approved_by_user_id.redacted"]
+                .as_array()
+                .expect("approved announcement export");
         let approved_announcement = approved_announcements
             .iter()
             .find(|row| row["id"] == serde_json::json!(approved_announcement_id))
@@ -7299,10 +7315,10 @@ mod tests {
             serde_json::json!("42")
         );
 
-        let announcement_approvals = export["tables"]
-            ["scrim_announcement_approvals.decided_by_user_id.redacted"]
-            .as_array()
-            .expect("announcement approval export");
+        let announcement_approvals =
+            export["tables"]["scrim_announcement_approvals.decided_by_user_id.redacted"]
+                .as_array()
+                .expect("announcement approval export");
         assert_eq!(announcement_approvals.len(), 1);
         assert_eq!(
             announcement_approvals[0]["decided_by_user_id"],
@@ -7310,10 +7326,10 @@ mod tests {
         );
         assert!(announcement_approvals[0]["decision_data"]["md5"].is_string());
 
-        let status_approvals = export["tables"]
-            ["scrim_status_publication_approvals.decided_by_user_id.redacted"]
-            .as_array()
-            .expect("status publication export");
+        let status_approvals =
+            export["tables"]["scrim_status_publication_approvals.decided_by_user_id.redacted"]
+                .as_array()
+                .expect("status publication export");
         assert_eq!(status_approvals.len(), 1);
         assert_eq!(
             status_approvals[0]["target_id"],
@@ -7339,10 +7355,10 @@ mod tests {
         assert!(source_ref["raw_result_json"]["md5"].is_string());
         assert!(source_ref["normalized_result_json"]["md5"].is_string());
 
-        let selected_refs = export["tables"]
-            ["scrim_match_result_refs.selected_by_user_id.redacted"]
-            .as_array()
-            .expect("selected result refs export");
+        let selected_refs =
+            export["tables"]["scrim_match_result_refs.selected_by_user_id.redacted"]
+                .as_array()
+                .expect("selected result refs export");
         let selected_ref = selected_refs
             .iter()
             .find(|row| row["id"] == serde_json::json!(selected_result_ref_id))
@@ -7358,10 +7374,10 @@ mod tests {
         );
         assert!(selected_ref["last_error"]["md5"].is_string());
 
-        let canonical_selections = export["tables"]
-            ["scrim_match_result_selections.selected_by_user_id.redacted"]
-            .as_array()
-            .expect("canonical selection export");
+        let canonical_selections =
+            export["tables"]["scrim_match_result_selections.selected_by_user_id.redacted"]
+                .as_array()
+                .expect("canonical selection export");
         assert_eq!(canonical_selections.len(), 1);
         assert_eq!(
             canonical_selections[0]["selected_by_user_id"],
@@ -7376,10 +7392,10 @@ mod tests {
             serde_json::json!("privacy_reselection")
         );
 
-        let selection_events = export["tables"]
-            ["scrim_match_result_selection_events.actor_pseudonym"]
-            .as_array()
-            .expect("selection history export");
+        let selection_events =
+            export["tables"]["scrim_match_result_selection_events.actor_pseudonym"]
+                .as_array()
+                .expect("selection history export");
         assert_eq!(selection_events.len(), 2);
         assert_eq!(
             selection_events[0]["event_type"],
@@ -7411,10 +7427,10 @@ mod tests {
             serde_json::to_string(selection_events).expect("serialize selection history export");
         assert!(!selection_events_serialized.contains("DeleteMe"));
 
-        let clarifications = export["tables"]
-            ["scrim_match_result_clarifications.requested_by_user_id.redacted"]
-            .as_array()
-            .expect("result clarification export");
+        let clarifications =
+            export["tables"]["scrim_match_result_clarifications.requested_by_user_id.redacted"]
+                .as_array()
+                .expect("result clarification export");
         assert_eq!(clarifications.len(), 1);
         assert_eq!(
             clarifications[0]["requested_by_user_id"],
@@ -8825,10 +8841,10 @@ mod tests {
         );
         assert!(match_actor["lobby_code_message_ids"]["md5"].is_string());
 
-        let request_actor_rows = export["tables"]
-            ["scrim_match_requests.released_by_user_id.redacted"]
-            .as_array()
-            .expect("match request actor export");
+        let request_actor_rows =
+            export["tables"]["scrim_match_requests.released_by_user_id.redacted"]
+                .as_array()
+                .expect("match request actor export");
         assert_eq!(request_actor_rows.len(), 1);
         let request_actor = &request_actor_rows[0];
         assert_eq!(
@@ -9062,13 +9078,15 @@ mod tests {
             .expect("Voice-Update wird nicht verschluckt");
             assert_eq!(updated.rows_affected(), 1);
             tx.commit().await.expect("Voice-Commit");
-            assert!(sqlx::query_scalar::<_, bool>(
-                "SELECT voice_qualified_at IS NOT NULL
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT voice_qualified_at IS NOT NULL
                 FROM activity.twitch_invite_members WHERE guild_id = 1 AND user_id = 42"
-            )
-            .fetch_one(pool)
-            .await
-            .expect("Qualifikation bleibt möglich"));
+                )
+                .fetch_one(pool)
+                .await
+                .expect("Qualifikation bleibt möglich")
+            );
         }
     }
 
@@ -10126,8 +10144,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pate_scrub_und_raw_retention_deadlocken_nicht_cross_user(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn pate_scrub_und_raw_retention_deadlocken_nicht_cross_user()
+    -> Result<(), Box<dyn std::error::Error>> {
         let db = mk_db().await;
         let pool = db.pool().clone();
         let old = Utc::now() - Duration::days(181);
@@ -10192,8 +10210,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_retention_serialisiert_am_gemeinsamen_erasure_lock(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn raw_retention_serialisiert_am_gemeinsamen_erasure_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
         let db = mk_db().await;
         let pool = db.pool().clone();
         sqlx::query("INSERT INTO core.users(discord_id) VALUES(42)")

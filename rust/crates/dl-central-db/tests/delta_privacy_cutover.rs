@@ -40,6 +40,19 @@ async fn pending_scout_delete_requires_exact_durable_receipt_after_cutover() {
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',1,'erase','replayed',1,decode(repeat('ab',32),'hex'))").bind(&op).execute(&mut *tx).await.unwrap();
+    assert!(
+        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
+            .bind(&op)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    // A failed statement aborts the savepoint, so retry the exact receipt
+    // and marker inside a fresh transaction before testing atomic rollback.
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',1,'erase','replayed',1,decode(repeat('ab',32),'hex'))").bind(&op).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE community.scout_privacy_outbox SET ack_key_version=1,ack_subject_tag=decode(repeat('ab',32),'hex') WHERE operation_id=$1").bind(&op).execute(&mut *tx).await.unwrap();
     assert_eq!(
         sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
             .bind(&op)
