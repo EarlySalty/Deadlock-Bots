@@ -36,12 +36,37 @@ CREATE TABLE community_clips.media_deletion_receipts (
 );
 REVOKE ALL ON community_clips.media_deletion_receipts FROM PUBLIC;
 DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
- GRANT SELECT,INSERT ON community_clips.media_deletion_receipts TO deadlock;
+ -- The historical runtime role had table-wide UPDATE/DELETE/INSERT on
+ -- media_retired. Narrow it explicitly; a column GRANT alone does not
+ -- revoke those older privileges. Only the SECURITY DEFINER pruner may
+ -- set receipt_pruned_at, and no runtime path may remove a tombstone.
+ REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.media_retired FROM deadlock;
+ GRANT SELECT ON community_clips.media_retired TO deadlock;
+ GRANT INSERT(guild_id,asset_ref,decision_revision,decision_due_epoch,decision_resource,decision_kind,decision_created_epoch) ON community_clips.media_retired TO deadlock;
  GRANT UPDATE(decision_revision,decision_due_epoch) ON community_clips.media_retired TO deadlock;
+ GRANT SELECT ON community_clips.media_deletion_receipts TO deadlock;
+ GRANT INSERT(guild_id,asset_ref,completed_epoch,physical_removed) ON community_clips.media_deletion_receipts TO deadlock;
 END IF; END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','media_deletion_receipts','asset_ref','domain_id','retain_audit','manual_review','dl-community-clips','opaque retired local reference; completion evidence, not proof all shared bytes were removed'),
  ('community_clips','media_retired','decision_resource','domain_id','retain_audit','manual_review','dl-community-clips','opaque resource for current retirement re-evaluation');
+-- Owner/Legal policy maintenance may write directly under a separate role.
+-- Protect the current decision even if such a writer has not yet acquired the
+-- common advisory fence. NOWAIT makes a competing writer a retryable denial,
+-- not an unbounded wait while E holds its local filesystem lock.
+CREATE FUNCTION community_clips.delta_media_lock_retention_policy()
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $policy_lock$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ LOCK TABLE community_clips.privacy_restore_fence,
+  community_clips.retention_policies,community_clips.retention_holds,
+  community_clips.retention_project_need,community_clips.retention_observations,
+  community_clips.media_retention_parameters IN SHARE MODE NOWAIT;
+END $policy_lock$;
+REVOKE ALL ON FUNCTION community_clips.delta_media_lock_retention_policy() FROM PUBLIC;
+DO $policy_acl$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.delta_media_lock_retention_policy() TO deadlock;
+END IF; END $policy_acl$;
 -- A current retirement decision is required even when the logical tombstone
 -- already exists. Unknown historic decisions require review, not a TTL guess.
 -- A tenant-wide outstanding privacy delivery is a conservative temporary hold
@@ -74,7 +99,7 @@ BEGIN
  IF batch_size IS NULL OR batch_size NOT BETWEEN 1 AND 100 THEN
    RAISE EXCEPTION 'invalid deletion receipt batch' USING ERRCODE='22023';
  END IF;
- PERFORM community_clips.lock_privacy_fence();
+ PERFORM community_clips.delta_media_lock_retention_policy();
  PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
  IF NOT FOUND OR NOT community_clips.privacy_restore_ready()
  OR EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=g AND acked_at IS NULL)

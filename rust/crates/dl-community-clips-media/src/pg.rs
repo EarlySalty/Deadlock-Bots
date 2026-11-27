@@ -421,6 +421,12 @@ impl PgAuthority {
         guild: &str,
         item: &crate::store::LocalRef,
     ) -> Result<Option<RetentionDecision>> {
+        // Lock the approved policy/hold/restore facts until this transaction
+        // commits, even against separately authorized direct owner writes.
+        sqlx::query("SELECT community_clips.delta_media_lock_retention_policy()")
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
         let asset = item.asset.to_string();
         let importing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases WHERE guild_id=$1 AND (clip_id=$2 OR clip_id IN (SELECT consumed_clip FROM community_clips.web_media_receipts WHERE guild_id=$1 AND asset_ref=$3 AND consumed_at IS NOT NULL)) AND expires_at>clock_timestamp())").bind(guild).bind(item.resource).bind(item.asset).fetch_one(&mut **tx).await.map_err(db)?;
         let pinned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.project_items i JOIN community_clips.projects p USING(guild_id,project_id) JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.included AND p.state IN ('preparing','editing','review','ready','publishing') AND c.rights='active' AND g.status='active' AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL))) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u JOIN community_clips.projects p USING(guild_id,project_id) WHERE u.guild_id=$1 AND u.asset_ref=$2 AND community_clips.upload_current(p.guild_id,p.project_id,p.revision,u.upload_id) AND p.state NOT IN ('published','blocked')) OR EXISTS(SELECT 1 FROM community_clips.publication_intents i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=$1 AND p.state IN ('queued','uploading','processing','private','ready_to_publish','uncertain') AND (EXISTS(SELECT 1 FROM jsonb_array_elements(i.manifest->'items') m WHERE m->>'asset_ref'=$2) OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u WHERE u.guild_id=i.guild_id AND (u.upload_id=i.upload_id OR u.upload_id=i.thumbnail_upload_id) AND u.asset_ref=$2)))").bind(guild).bind(&asset).fetch_one(&mut **tx).await.map_err(db)?;
