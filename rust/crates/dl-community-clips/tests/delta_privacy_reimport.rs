@@ -175,6 +175,19 @@ async fn prospective_reimport_generation_consent_and_revocation() {
         .await
         .unwrap();
     assert!(intent::status(pool, &a, new_op).await.is_err());
+    let scrubbed:bool=sqlx::query_scalar("SELECT actor_id IS NULL AND creator_id IS NULL AND input IS NULL AND cancelled_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
+        .bind(new_op).fetch_one(pool).await.unwrap();
+    assert!(
+        scrubbed,
+        "repeat erasure must cancel and scrub the new pending intent"
+    );
+    assert!(sqlx::query("DELETE FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:43')").execute(pool).await.is_err());
+    assert!(
+        sqlx::query("TRUNCATE community_clips.reimport_consent_receipts")
+            .execute(pool)
+            .await
+            .is_err()
+    );
     assert!(reimport::confirm(pool, &a, Uuid::new_v4(), &next, true)
         .await
         .is_err());
@@ -198,4 +211,9 @@ async fn prospective_reimport_generation_consent_and_revocation() {
         .await
         .unwrap();
     assert!(tombstone);
+    let restore:Uuid=sqlx::query_scalar("UPDATE community_clips.privacy_restore_fence SET blocked=true,restore_id=gen_random_uuid(),revision=revision+1,verified_at=NULL WHERE singleton RETURNING restore_id").fetch_one(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.privacy_restore_requirements(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail,coverage_manifest_sha256)
+      VALUES($1,'central',$2,0,decode(repeat('00',32),'hex'),0,decode(repeat('00',32),'hex'),decode(repeat('ab',32),'hex'))").bind(restore).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    assert!(sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=clock_timestamp() WHERE singleton").execute(pool).await.is_err());
+    assert!(reimport::offer(pool, &a).await.unwrap().is_none());
 }

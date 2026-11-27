@@ -509,23 +509,52 @@ kind text NOT NULL CHECK(kind IN ('erase','ack','suppress','consent','revoke','g
 );
 CREATE FUNCTION community_clips.guard_privacy_replay_receipt() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $replay$
+DECLARE first_seq bigint; last_seq bigint;
 BEGIN
- IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+ PERFORM community_clips.lock_privacy_fence();
+ SELECT b.start_sequence,b.end_sequence INTO first_seq,last_seq
+ FROM community_clips.privacy_restore_fence f
  JOIN community_clips.privacy_replay_batches b ON b.restore_id=f.restore_id
- WHERE f.singleton AND f.blocked AND b.restore_id=NEW.restore_id AND b.stream=NEW.stream
- AND NEW.sequence>b.start_sequence AND NEW.sequence<=b.end_sequence)
- THEN RAISE EXCEPTION 'replay receipt outside bound restore range' USING ERRCODE='23514'; END IF;
+ WHERE f.singleton AND f.blocked AND b.restore_id=NEW.restore_id AND b.stream=NEW.stream;
+ IF NOT FOUND OR NEW.event_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR NEW.sequence<=first_seq OR NEW.sequence>last_seq
+ OR NEW.sequence-1<>COALESCE((SELECT max(r.sequence)
+   FROM community_clips.privacy_replay_receipts r
+   WHERE r.restore_id=NEW.restore_id AND r.stream=NEW.stream),first_seq)
+ THEN RAISE EXCEPTION 'replay receipt outside contiguous bound restore range' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END
 $replay$;
 CREATE TRIGGER privacy_replay_receipt_range BEFORE INSERT ON community_clips.privacy_replay_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_replay_receipt();
+CREATE FUNCTION community_clips.guard_privacy_replay_batch() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $batch$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NEW.backup_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR NEW.restore_id='00000000-0000-0000-0000-000000000000'::uuid
+ OR (NEW.start_sequence=0 AND NEW.start_tail<>decode(repeat('00',32),'hex'))
+ OR (NEW.start_sequence=NEW.end_sequence AND NEW.start_tail<>NEW.end_tail)
+ OR NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+   JOIN community_clips.privacy_restore_requirements r USING(restore_id)
+   WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id AND r.stream=NEW.stream
+   AND (r.backup_id,r.start_sequence,r.start_tail,r.end_sequence,r.end_tail) IS NOT DISTINCT FROM
+       (NEW.backup_id,NEW.start_sequence,NEW.start_tail,NEW.end_sequence,NEW.end_tail))
+ THEN RAISE EXCEPTION 'replay batch outside bound restore' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $batch$;
+CREATE TRIGGER privacy_replay_batch_bound BEFORE INSERT ON community_clips.privacy_replay_batches
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_replay_batch();
 CREATE TRIGGER immutable_privacy_replay_receipt BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 CREATE TRIGGER immutable_privacy_replay_batch BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_batches
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_privacy_replay_receipt_truncate BEFORE TRUNCATE ON community_clips.privacy_replay_receipts
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_privacy_replay_batch_truncate BEFORE TRUNCATE ON community_clips.privacy_replay_batches
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON community_clips.privacy_replay_batches,community_clips.privacy_replay_receipts FROM PUBLIC;
-REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt() FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt(),community_clips.guard_privacy_replay_batch() FROM PUBLIC;
 -- Proposed separate recovery principal. Never create or assign production
 -- roles from this migration; absence of a provisioned role is fail-closed.
 DO $restore_acl$
@@ -707,6 +736,150 @@ CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community
  FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
 REVOKE ALL ON FUNCTION community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;
 
+-- One transactional central journal sequence. This first writer covers
+-- Scout request and bound ACK only; other domains must use this same ledger.
+-- NULL ciphertext is a permanent evidence gap, not an archive event.
+CREATE TABLE community_clips.privacy_journal_outbox (
+ sequence bigint PRIMARY KEY CHECK(sequence>0),
+ event_id uuid NOT NULL UNIQUE CHECK(event_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ operation_id uuid NOT NULL CHECK(operation_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ kind text NOT NULL CHECK(kind IN ('erase','consent','ack')),
+ journal_key_version integer CHECK(journal_key_version>0),
+ sealed_payload bytea,
+ payload_sha256 bytea,
+ recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(operation_id,kind),
+ CHECK((kind='ack')=(event_id<>operation_id)),
+ CHECK((sealed_payload IS NULL AND journal_key_version IS NULL AND payload_sha256 IS NULL)
+ OR (sealed_payload IS NOT NULL AND journal_key_version IS NOT NULL AND payload_sha256 IS NOT NULL
+ AND octet_length(sealed_payload) BETWEEN 33 AND 1048576
+ AND octet_length(payload_sha256)=32 AND sha256(sealed_payload)=payload_sha256))
+);
+CREATE FUNCTION community_clips.guard_privacy_journal_append() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $journal$
+BEGIN
+ PERFORM pg_advisory_xact_lock(hashtextextended('ccs:restore:central-journal:v1',0));
+ IF NEW.sequence-1<>COALESCE((SELECT max(sequence) FROM community_clips.privacy_journal_outbox),0)
+ THEN RAISE EXCEPTION 'noncontiguous privacy journal append' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $journal$;
+CREATE TRIGGER privacy_journal_append BEFORE INSERT ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_journal_append();
+CREATE TRIGGER privacy_journal_immutable BEFORE UPDATE OR DELETE ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_journal_no_truncate BEFORE TRUNCATE ON community_clips.privacy_journal_outbox
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.privacy_journal_outbox FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_journal_append() FROM PUBLIC;
+DO $journal_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+   GRANT SELECT(sequence) ON community_clips.privacy_journal_outbox TO deadlock;
+   GRANT INSERT(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256) ON community_clips.privacy_journal_outbox TO deadlock;
+   REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.privacy_journal_outbox FROM deadlock;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_archiver') THEN
+   GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_archiver;
+   GRANT SELECT ON community_clips.privacy_journal_outbox TO ccs_privacy_archiver;
+ END IF;
+END $journal_acl$;
+-- Ciphertext is still sensitive personal evidence, not a hash or anonymous
+-- data. Until independent backup expiry is implemented, retain for review.
+ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_data_category_check;
+ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_data_category_check
+ CHECK(data_category IN ('user_id','display_name','json_payload','free_text','domain_id','machine_code','machine_timestamp','content_hash','pseudonym','encrypted_payload'));
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+ VALUES ('community_clips','privacy_journal_outbox','sealed_payload','encrypted_payload','manual_review','manual_review','dl-community-clips',
+ 'Restricted AEAD-sealed recovery evidence; independent archive coverage and approved backup expiry required before payload disposal'),
+ ('community_clips','privacy_journal_outbox','payload_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Ciphertext integrity digest, not a raw identity');
+
+-- The dedicated recovery principal may replay the original Scout domain
+-- transaction while recovery is blocked, never modify general consent.
+CREATE FUNCTION community_clips.guard_scout_recovery_write() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $scout_recovery$
+BEGIN
+ IF current_user='ccs_privacy_restore' AND NOT EXISTS(
+    SELECT 1 FROM community_clips.privacy_restore_fence WHERE singleton AND blocked)
+ THEN RAISE EXCEPTION 'Scout recovery is not fenced' USING ERRCODE='23514'; END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $scout_recovery$;
+CREATE TRIGGER privacy_journal_recovery_bound BEFORE INSERT ON community_clips.privacy_journal_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER scout_recovery_epoch BEFORE INSERT OR UPDATE ON community.scout_privacy_epochs
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER scout_recovery_pending BEFORE INSERT OR UPDATE OR DELETE ON community.scout_privacy_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER scout_recovery_ack BEFORE INSERT ON community.scout_privacy_ack_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+REVOKE ALL ON FUNCTION community_clips.guard_scout_recovery_write() FROM PUBLIC;
+DO $scout_recovery_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT USAGE ON SCHEMA core,community TO ccs_privacy_restore;
+   GRANT SELECT(user_id,opted_out,deleted_at) ON core.user_privacy TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community.scout_privacy_epochs TO ccs_privacy_restore;
+   GRANT UPDATE(epoch,action,activity_since) ON community.scout_privacy_epochs TO ccs_privacy_restore;
+   GRANT SELECT,INSERT,DELETE ON community.scout_privacy_outbox TO ccs_privacy_restore;
+   GRANT UPDATE(ack_key_version,ack_subject_tag) ON community.scout_privacy_outbox TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community.scout_privacy_ack_receipts TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community_clips.privacy_journal_outbox TO ccs_privacy_restore;
+ END IF;
+END $scout_recovery_acl$;
+
+-- A recovery run is bound by the independent backup authority before
+-- replaying any event. A valid older archive cannot select its own target.
+CREATE TABLE community_clips.privacy_restore_requirements (
+ restore_id uuid NOT NULL,
+ stream text NOT NULL CHECK(stream IN ('central','twitch')),
+ backup_id uuid NOT NULL CHECK(backup_id<>'00000000-0000-0000-0000-000000000000'::uuid),
+ start_sequence bigint NOT NULL CHECK(start_sequence>=0),
+ start_tail bytea NOT NULL CHECK(octet_length(start_tail)=32),
+ end_sequence bigint NOT NULL CHECK(end_sequence>=start_sequence),
+ end_tail bytea NOT NULL CHECK(octet_length(end_tail)=32),
+ coverage_manifest_sha256 bytea NOT NULL CHECK(octet_length(coverage_manifest_sha256)=32),
+ PRIMARY KEY(restore_id,stream)
+);
+CREATE FUNCTION community_clips.guard_privacy_restore_requirement() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $req$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f WHERE f.singleton AND f.blocked AND f.restore_id=NEW.restore_id)
+ OR (NEW.start_sequence=0 AND NEW.start_tail<>decode(repeat('00',32),'hex'))
+ OR (NEW.start_sequence=NEW.end_sequence AND NEW.start_tail<>NEW.end_tail)
+ THEN RAISE EXCEPTION 'restore requirement not bound' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $req$;
+CREATE TRIGGER privacy_restore_requirement_bound BEFORE INSERT ON community_clips.privacy_restore_requirements FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_restore_requirement();
+CREATE TRIGGER privacy_restore_requirement_immutable BEFORE UPDATE OR DELETE ON community_clips.privacy_restore_requirements FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_restore_requirement_no_truncate BEFORE TRUNCATE ON community_clips.privacy_restore_requirements FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.privacy_restore_requirements FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_restore_requirement() FROM PUBLIC;
+DO $acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT SELECT ON community_clips.privacy_restore_requirements TO ccs_privacy_restore;
+ END IF;
+END $acl$;
+-- No complete domain release proof is implemented yet. Once a real restore
+-- has a bound requirement, it cannot be unblocked by a mere row update or
+-- Scout-only proof. Fresh-install handling remains unchanged.
+CREATE FUNCTION community_clips.guard_privacy_restore_release() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $release$
+BEGIN
+ IF (EXISTS(SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id=OLD.restore_id)
+     AND NEW.restore_id<>OLD.restore_id)
+ OR (NOT NEW.blocked AND (OLD.required_through>0 OR NEW.required_through>0 OR EXISTS(
+     SELECT 1 FROM community_clips.privacy_restore_requirements r WHERE r.restore_id IN (OLD.restore_id,NEW.restore_id))))
+ THEN RAISE EXCEPTION 'complete independently verified domain restore proof unavailable' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $release$;
+CREATE TRIGGER privacy_restore_release_guard BEFORE UPDATE ON community_clips.privacy_restore_fence FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_restore_release();
+CREATE TRIGGER privacy_restore_fence_no_delete BEFORE DELETE ON community_clips.privacy_restore_fence FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER privacy_restore_fence_no_truncate BEFORE TRUNCATE ON community_clips.privacy_restore_fence FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_restore_release() FROM PUBLIC;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+ VALUES ('community_clips','privacy_restore_requirements','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent backup anchor'),
+ ('community_clips','privacy_restore_requirements','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent terminal recovery anchor'),
+ ('community_clips','privacy_restore_requirements','coverage_manifest_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent required recovery coverage manifest digest');
+
 -- O4.10: add a generation to the EXISTING global erasure tombstone. A new
 -- prospective manual-upload consent is not a deletion of the tombstone, not
 -- a generic account opt-in, and not a grant/receipt/submission authority.
@@ -729,6 +902,12 @@ BEGIN
  UPDATE community_clips.erased_subjects SET last_erased_at=clock_timestamp() WHERE subject_hash=NEW.subject_hash;
  IF FOUND THEN
   UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid() WHERE subject_hash=NEW.subject_hash;
+  -- BEFORE INSERT returns NULL on a repeated tombstone. The original
+  -- AFTER INSERT cancellation therefore cannot run on this path.
+  UPDATE community_clips.submission_intents i
+    SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
+    WHERE i.consumed_at IS NULL AND i.cancelled_at IS NULL
+    AND NEW.subject_hash IN (community_clips.subject_hash(i.actor_id),community_clips.subject_hash(i.creator_id));
   RETURN NULL;
  END IF;
  NEW.last_erased_at:=clock_timestamp();
@@ -773,6 +952,8 @@ CREATE TABLE community_clips.reimport_consent_receipts (
 );
 CREATE TRIGGER immutable_reimport_consent BEFORE UPDATE OR DELETE ON community_clips.reimport_consent_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_reimport_consent_truncate BEFORE TRUNCATE ON community_clips.reimport_consent_receipts
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 
 -- Called only for the fresh authenticated Discord identity, not a browser
 -- supplied user ID. Local CCS erasure remains distinct from global account
@@ -812,6 +993,8 @@ CREATE TABLE community_clips.reimport_consent_revocations (
 );
 CREATE TRIGGER immutable_reimport_revocation BEFORE UPDATE OR DELETE ON community_clips.reimport_consent_revocations
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_reimport_revocation_truncate BEFORE TRUNCATE ON community_clips.reimport_consent_revocations
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 
 CREATE FUNCTION community_clips.reimport_upload_receipt(g text,uid bigint)
 RETURNS TABLE(generation uuid,operation_id uuid,policy_revision bigint,license_version text,license_policy_revision bigint,wording_hash text,key_version integer,consent_binding text,consented_at timestamptz)
@@ -823,6 +1006,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $rece
  AND encode(r.wording_hash,'hex')=o.wording_hash
  WHERE r.guild_id=g AND r.subject_hash=community_clips.subject_hash('discord:'||uid::text)
  AND r.purpose='web_manual_upload'
+ AND EXISTS(SELECT 1 FROM community_clips.erased_subjects e WHERE e.subject_hash=r.subject_hash AND r.consented_at>e.last_erased_at)
  AND NOT EXISTS(SELECT 1 FROM community_clips.reimport_consent_revocations v WHERE v.guild_id=r.guild_id AND v.consent_operation_id=r.operation_id)
 $receipt$;
 
@@ -1040,3 +1224,25 @@ BEGIN
   GRANT EXECUTE ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) TO deadlock;
  END IF;
 END $safety_acl$;
+
+CREATE FUNCTION community_clips.guard_erasure_tombstone() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $f$
+BEGIN
+ IF TG_OP<>'UPDATE' THEN
+   RAISE EXCEPTION 'global erasure tombstone is permanent' USING ERRCODE='23514';
+ END IF;
+ IF (NEW.subject_hash,NEW.created_at) IS DISTINCT FROM (OLD.subject_hash,OLD.created_at)
+ OR NEW.last_erased_at<OLD.last_erased_at THEN
+   RAISE EXCEPTION 'erasure tombstone regression' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $f$;
+CREATE TRIGGER erasure_tombstone_guard BEFORE UPDATE OR DELETE ON community_clips.erased_subjects
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_erasure_tombstone();
+CREATE TRIGGER erasure_tombstone_no_truncate BEFORE TRUNCATE ON community_clips.erased_subjects
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER erasure_blocks_no_delete BEFORE DELETE ON community_clips.erasure_blocks
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER erasure_blocks_no_truncate BEFORE TRUNCATE ON community_clips.erasure_blocks
+ FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON FUNCTION community_clips.guard_erasure_tombstone() FROM PUBLIC;

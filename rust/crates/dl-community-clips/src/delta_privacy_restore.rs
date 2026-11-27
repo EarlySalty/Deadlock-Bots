@@ -6,7 +6,7 @@ use crate::{contract::Error, store::db};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Acquire, Postgres, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -15,6 +15,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+#[path = "delta_privacy_scout_journal.rs"]
+pub mod scout_journal;
+#[path = "delta_privacy_twitch_recovery.rs"]
+pub mod twitch_recovery;
 
 const MAX_SEALED: usize = 1024 * 1024;
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,7 +90,7 @@ impl JournalKeys {
         let mut result = BTreeMap::new();
         let mut values = BTreeSet::new();
         for (v, k) in keys {
-            if v <= 0 || !values.insert(k) || result.insert(v, k).is_some() {
+            if v <= 0 || k == [0; 32] || !values.insert(k) || result.insert(v, k).is_some() {
                 return Err(Error::Forbidden);
             }
         }
@@ -534,10 +539,55 @@ pub trait ReplayConsumer: Send + Sync {
     ) -> Result<(), Error>;
 }
 impl VerifiedArchive<'_> {
+    async fn require_bound_archive(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        restore: Uuid,
+    ) -> Result<(), Error> {
+        let expected: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+          JOIN community_clips.privacy_restore_requirements r USING(restore_id)
+          WHERE f.singleton AND f.blocked AND f.restore_id=$1 AND r.stream=$2 AND r.backup_id=$3
+          AND r.start_sequence=$4 AND r.start_tail=$5 AND r.end_sequence=$6 AND r.end_tail=$7)",
+        )
+        .bind(restore)
+        .bind(self.stream.name())
+        .bind(self.backup_id)
+        .bind(self.start)
+        .bind(self.start_tail.as_slice())
+        .bind(self.through)
+        .bind(self.end_tail.as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+        if !expected {
+            return Err(Error::Rights);
+        }
+        Ok(())
+    }
+
     /// Restore remains blocked; each event's mutation and exact receipt are
     /// atomically committed by the caller. The caller must supply a consumer
     /// for this archive's stream, not replay a Twitch event into Central.
     pub async fn replay(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        restore: Uuid,
+        consumer: &dyn ReplayConsumer,
+    ) -> Result<(), Error> {
+        // A consumer error must not leave domain changes or a partial batch
+        // committable even if an upstream caller catches the error.
+        let mut attempt = tx.begin().await.map_err(db)?;
+        match self.replay_locked(&mut attempt, restore, consumer).await {
+            Ok(()) => attempt.commit().await.map_err(db),
+            Err(error) => {
+                attempt.rollback().await.map_err(db)?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn replay_locked(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         restore: Uuid,
@@ -552,6 +602,7 @@ impl VerifiedArchive<'_> {
         if !allowed || consumer.stream() != self.stream {
             return Err(Error::Forbidden);
         }
+        self.require_bound_archive(tx, restore).await?;
         sqlx::query("INSERT INTO community_clips.privacy_replay_batches(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail)
             VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(restore_id,stream) DO NOTHING")
             .bind(restore).bind(self.stream.name()).bind(self.backup_id).bind(self.start).bind(self.start_tail.as_slice())
@@ -565,12 +616,15 @@ impl VerifiedArchive<'_> {
         }
         for v in &self.entries {
             let e = v.entry;
-            let existing:Option<(i64,Uuid,Vec<u8>,String,String)>=sqlx::query_as(
+            let existing:Vec<(i64,Uuid,Vec<u8>,String,String)>=sqlx::query_as(
                "SELECT sequence,event_id,digest,kind,tenant FROM community_clips.privacy_replay_receipts
                 WHERE restore_id=$1 AND stream=$2 AND (sequence=$3 OR event_id=$4)")
                .bind(restore).bind(e.stream.name()).bind(e.sequence).bind(e.event_id)
-               .fetch_optional(&mut **tx).await.map_err(db)?;
-            if let Some((seq, id, digest, kind, tenant)) = existing {
+               .fetch_all(&mut **tx).await.map_err(db)?;
+            if existing.len() > 1 {
+                return Err(Error::Rights);
+            }
+            if let Some((seq, id, digest, kind, tenant)) = existing.into_iter().next() {
                 if seq != e.sequence
                     || id != e.event_id
                     || digest != v.digest
@@ -586,6 +640,12 @@ impl VerifiedArchive<'_> {
               VALUES($1,$2,$3,$4,$5,$6,$7)")
               .bind(restore).bind(e.stream.name()).bind(e.sequence).bind(e.event_id).bind(v.digest.as_slice())
               .bind(e.kind.name()).bind(&e.tenant).execute(&mut **tx).await.map_err(db)?;
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM community_clips.privacy_replay_receipts WHERE restore_id=$1 AND stream=$2",
+        ).bind(restore).bind(self.stream.name()).fetch_one(&mut **tx).await.map_err(db)?;
+        if count != self.through - self.start {
+            return Err(Error::Rights);
         }
         Ok(())
     }
@@ -694,6 +754,170 @@ mod tests {
         fs::remove_file(root.join(FileJournal::entry_name(1))).unwrap();
         assert!(journal.entries().is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable migrated central fixture"]
+    async fn transactional_scout_capture_drains_committed_prefix_and_stops_at_gap() {
+        use scout_journal::{ScoutEvent, SealingKeys};
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture = dl_central_db::test_pool().await.unwrap();
+        let pool = fixture.pool();
+        let seal = SealingKeys::new(1, vec![(1, [13; 32])]).unwrap();
+        scout_journal::initialize_capture(&format!("1;1:{}", "0d".repeat(32)), 1).unwrap();
+        let op = Uuid::new_v4();
+        let request = ScoutEvent::Request {
+            operation_id: op.to_string(),
+            discord_id: 42421001,
+            epoch: 1,
+            action: "erase".into(),
+            activity_since: None,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        scout_journal::stage(&mut tx, &request).await.unwrap();
+        tx.rollback().await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community_clips.privacy_journal_outbox")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        let mut tx = pool.begin().await.unwrap();
+        scout_journal::stage(&mut tx, &request).await.unwrap();
+        tx.commit().await.unwrap();
+        let gap = Uuid::new_v4();
+        sqlx::query("INSERT INTO community_clips.privacy_journal_outbox(sequence,event_id,operation_id,kind) VALUES(2,$1,$1,'erase')").bind(gap).execute(pool).await.unwrap();
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("ccs-journal-db-fixture-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            scout_journal::drain(&mut tx, &journal, &seal, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(scout_journal::drain(&mut tx, &journal, &seal, 10)
+            .await
+            .is_err());
+        let entries = journal.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event_id, op);
+        assert!(seal.open(&entries[0]).unwrap() == request);
+        tx.rollback().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct TransactionProbe {
+        reject: Option<Uuid>,
+    }
+    #[async_trait::async_trait]
+    impl ReplayConsumer for TransactionProbe {
+        fn stream(&self) -> Stream {
+            Stream::Central
+        }
+        async fn apply_original(
+            &self,
+            tx: &mut Transaction<'_, Postgres>,
+            entry: &Entry,
+        ) -> Result<(), Error> {
+            sqlx::query("INSERT INTO restore_probe(event_id) VALUES($1)")
+                .bind(entry.event_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            if self.reject == Some(entry.event_id) {
+                return Err(Error::Rights);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable migrated central fixture"]
+    async fn replay_savepoint_is_atomic_and_receipts_are_contiguous() {
+        let fixture = dl_central_db::test_pool().await.unwrap();
+        let mut tx = fixture.pool().begin().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE restore_probe(event_id uuid PRIMARY KEY)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let restore: Uuid =
+            sqlx::query_scalar("SELECT restore_id FROM community_clips.privacy_restore_fence")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let first = entry(&k, 1, [0; 32]);
+        let second = entry(&k, 2, k.verify_entry(&first).unwrap());
+        let end = checkpoint(&k, backup, 2, k.verify_entry(&second).unwrap());
+        let events = vec![first, second];
+        let archive = verify(&k, &start, &end, &events).unwrap();
+        sqlx::query("INSERT INTO community_clips.privacy_restore_requirements(restore_id,stream,backup_id,start_sequence,start_tail,end_sequence,end_tail,coverage_manifest_sha256)
+          VALUES($1,'central',$2,$3,$4,$5,$6,$7)")
+          .bind(restore).bind(backup).bind(start.through).bind(start.tail.as_slice()).bind(end.through).bind(end.tail.as_slice()).bind(Sha256::digest(checkpoint_bytes(&end).unwrap()).to_vec())
+          .execute(&mut *tx).await.unwrap();
+        assert!(archive
+            .replay(
+                &mut tx,
+                restore,
+                &TransactionProbe {
+                    reject: Some(events[1].event_id)
+                }
+            )
+            .await
+            .is_err());
+        // The caller may continue and commit after catching the error.
+        for table in [
+            "restore_probe",
+            "community_clips.privacy_replay_batches",
+            "community_clips.privacy_replay_receipts",
+        ] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        archive
+            .replay(&mut tx, restore, &TransactionProbe { reject: None })
+            .await
+            .unwrap();
+        archive
+            .replay(&mut tx, restore, &TransactionProbe { reject: None })
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM restore_probe")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community_clips.privacy_replay_receipts")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        );
+        let mut probe = tx.begin().await.unwrap();
+        assert!(
+            sqlx::query("TRUNCATE community_clips.privacy_replay_receipts")
+                .execute(&mut *probe)
+                .await
+                .is_err()
+        );
+        probe.rollback().await.unwrap();
+        tx.rollback().await.unwrap();
     }
 
     #[test]
