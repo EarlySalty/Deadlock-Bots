@@ -118,6 +118,16 @@ impl PrivacyControl for PrivacyBinding {
             .ok();
         let mut actions = vec!["revoke", "withdraw", "dm_opt_out", "erase"];
         let mut value = json!({"grants":grants,"clips":clips,"erase_status":"none","dm_status":match dm {Some(true)=>"disabled",Some(false)=>"enabled",None=>"unknown"}});
+        // The opaque generation is valid only for this authenticated subject;
+        // a stale browser cannot authorize clearing a later suppression.
+        if self.0.active() && dm == Some(true) {
+            if let Ok(Some(generation)) =
+                dl_central_db::dm_optout::consent_generation(&self.0.pool, id as u64).await
+            {
+                actions.push("dm_opt_in");
+                value["dm_consent_generation"] = json!(generation);
+            }
+        }
         // Status does not itself grant membership. Mutations recheck it.
         if self.0.active() && subjects.len() == 2 {
             if let Some((version, url, rev, hash)) = terms {
@@ -237,11 +247,37 @@ impl PrivacyControl for PrivacyBinding {
                 tx.commit().await.map_err(db)?;
                 Ok(json!({"erase_status":"pending","local_fence_committed":true}))
             }
+            PrivacyCommand::DmOptIn {
+                confirmed: true,
+                generation,
+            } => {
+                if !self.0.active() || !actor.member || generation.is_nil() {
+                    return Err(Error::Forbidden);
+                }
+                self.0
+                    .members
+                    .fresh(&self.0.guild, &id.to_string())
+                    .await
+                    .map_err(|e| match e {
+                        e::Error::Provider => Error::Storage,
+                        _ => Error::Forbidden,
+                    })?;
+                let accepted = dl_central_db::dm_optout::confirm_dm_opt_in(
+                    &self.0.pool,
+                    id as u64,
+                    &generation.to_string(),
+                    &key,
+                )
+                .await
+                .map_err(|_| Error::Storage)?;
+                if !accepted {
+                    return Err(Error::Rights);
+                }
+                Ok(json!({"dm_status":"enabled"}))
+            }
             // No stale replay may clear a later suppression or reimport fence.
             // These require an atomic purpose-specific receipt from PRIVACY.
-            PrivacyCommand::DmOptIn { .. } | PrivacyCommand::ReimportConsent { .. } => {
-                Err(Error::Forbidden)
-            }
+            PrivacyCommand::ReimportConsent { .. } => Err(Error::Forbidden),
             _ => Err(Error::Invalid),
         }
     }
