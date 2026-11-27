@@ -775,8 +775,22 @@ mod tests {
             action: "erase".into(),
             activity_since: None,
         };
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("ccs-journal-db-fixture-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        // The archiver owns a separate read-only committed snapshot.
+        // An uncommitted source mutation is not an archive event.
         let mut tx = pool.begin().await.unwrap();
         scout_journal::stage(&mut tx, &request).await.unwrap();
+        assert_eq!(
+            coordinator::archive_committed_prefix(pool, &journal, &seal, 1)
+                .await
+                .unwrap(),
+            0
+        );
         tx.rollback().await.unwrap();
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM community_clips.privacy_journal_outbox")
@@ -784,32 +798,36 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+        assert!(journal.entries().unwrap().is_empty());
         let mut tx = pool.begin().await.unwrap();
         scout_journal::stage(&mut tx, &request).await.unwrap();
         tx.commit().await.unwrap();
-        let gap = Uuid::new_v4();
-        sqlx::query("INSERT INTO community_clips.privacy_journal_outbox(sequence,event_id,operation_id,kind) VALUES(2,$1,$1,'erase')").bind(gap).execute(pool).await.unwrap();
-        let k = keys();
-        let backup = Uuid::new_v4();
-        let root = std::env::temp_dir().join(format!("ccs-journal-db-fixture-{}", Uuid::new_v4()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let start = checkpoint(&k, backup, 0, [0; 32]);
-        let journal = FileJournal::open(&root, &k, &start).unwrap();
-        let mut tx = pool.begin().await.unwrap();
         assert_eq!(
-            scout_journal::drain(&mut tx, &journal, &seal, 1)
+            coordinator::archive_committed_prefix(pool, &journal, &seal, 1)
                 .await
                 .unwrap(),
             1
         );
-        assert!(scout_journal::drain(&mut tx, &journal, &seal, 10)
-            .await
-            .is_err());
+        drop(journal);
+        // Simulate a restarted archiver: never append a new event on retry.
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        assert_eq!(
+            coordinator::archive_committed_prefix(pool, &journal, &seal, 1)
+                .await
+                .unwrap(),
+            0
+        );
+        let gap = Uuid::new_v4();
+        sqlx::query("INSERT INTO community_clips.privacy_journal_outbox(sequence,event_id,operation_id,kind) VALUES(2,$1,$1,'erase')").bind(gap).execute(pool).await.unwrap();
+        assert!(
+            coordinator::archive_committed_prefix(pool, &journal, &seal, 10)
+                .await
+                .is_err()
+        );
         let entries = journal.entries().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event_id, op);
         assert!(seal.open(&entries[0]).unwrap() == request);
-        tx.rollback().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
