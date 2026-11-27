@@ -291,6 +291,17 @@ pub async fn process_event<L: VerifiedLinks>(
     e: Envelope<Value>,
     port: &impl DeliveryPort,
 ) -> Result<(), Error> {
+    process_event_with_vote_mode(a, s, e, port, false).await
+}
+/// The mode is trusted composition configuration, never event/browser data.
+/// New Website effects are forbidden until readiness is explicitly confirmed.
+pub async fn process_event_with_vote_mode<L: VerifiedLinks>(
+    a: &PgAuthority<L>,
+    s: &Settings,
+    e: Envelope<Value>,
+    port: &impl DeliveryPort,
+    website_ready: bool,
+) -> Result<(), Error> {
     let Scope::Event {
         id,
         event_type,
@@ -330,7 +341,7 @@ pub async fn process_event<L: VerifiedLinks>(
             )
         }
         "discord.announce" => {
-            let typed = Envelope {
+            let typed: Envelope<Announce> = Envelope {
                 version: e.version,
                 event_id: e.event_id,
                 request_id: e.request_id,
@@ -338,8 +349,35 @@ pub async fn process_event<L: VerifiedLinks>(
                 occurred_at: e.occurred_at,
                 payload: serde_json::from_value(e.payload).map_err(|_| Error::Invalid)?,
             };
-            let (announce, poll) = announce(s, &typed, port).await?;
-            announce == Delivery::Done && poll.is_none_or(|p| p == Delivery::Done)
+            if website_ready {
+                let pub_id = typed.payload.publication_id.to_ascii_lowercase();
+                let key = format!("announce:{pub_id}");
+                let poll_key = format!("poll:{pub_id}");
+                // Never overwrite or retry an old native effect with different
+                // content. A cutover must drain old nonterminal receipts first.
+                let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.discord_effects WHERE guild_id=$1 AND operation=$2 AND state NOT IN ('sent','skipped'))")
+                    .bind(&a.guild).bind(poll_key).fetch_one(&a.pool).await.map_err(db)?;
+                if pending {
+                    return Err(Error::Uncertain);
+                }
+                let existing:Option<(String,Value)>=sqlx::query_as("SELECT state,expected_body FROM community_clips.discord_effects WHERE guild_id=$1 AND operation=$2")
+                    .bind(&a.guild).bind(&key).fetch_optional(&a.pool).await.map_err(db)?;
+                let expected = website_announcement_body(&typed.payload)?;
+                match existing {
+                    Some((state, body)) if body != expected => {
+                        if state != "sent" && state != "skipped" {
+                            return Err(Error::Uncertain);
+                        }
+                        // Preserve already completed announcement; do not send
+                        // a replacement or create a new native poll.
+                        true
+                    }
+                    _ => matches!(announce_website(s, &typed, port).await?, Delivery::Done),
+                }
+            } else {
+                let (announce, poll) = announce(s, &typed, port).await?;
+                announce == Delivery::Done && poll.is_none_or(|p| p == Delivery::Done)
+            }
         }
         "creator.notify" => {
             let expected:Vec<i32>=sqlx::query_scalar("SELECT i.position FROM community_clips.publication_items i JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2::text::uuid AND g.creator_id=$3 ORDER BY i.position").bind(&a.guild).bind(a.event_publication()?).bind(e.payload["creator_id"].as_str().ok_or(Error::Invalid)?).fetch_all(&a.pool).await.map_err(db)?;
@@ -565,6 +603,17 @@ pub async fn handle_leased_event<L: VerifiedLinks>(
     event_id: &str,
     generation: i64,
 ) -> Result<(), Error> {
+    handle_leased_event_mode(pool, discord, links, guild, event_id, generation, false).await
+}
+pub async fn handle_leased_event_mode<L: VerifiedLinks>(
+    pool: PgPool,
+    discord: Arc<dl_discord::DiscordAdapter>,
+    links: Arc<L>,
+    guild: &str,
+    event_id: &str,
+    generation: i64,
+    website_ready: bool,
+) -> Result<(), Error> {
     let (authority, settings, envelope) =
         PgAuthority::for_event(pool.clone(), links, guild, event_id, generation).await?;
     let authority = Arc::new(authority);
@@ -573,7 +622,7 @@ pub async fn handle_leased_event<L: VerifiedLinks>(
         discord,
         pool,
     };
-    process_event(&authority, &settings, envelope, &port).await
+    process_event_with_vote_mode(&authority, &settings, envelope, &port, website_ready).await
 }
 /// Explicit owner operation, never a public route accepting arbitrary owner ID.
 pub async fn handle_owner_panel<L: VerifiedLinks>(
@@ -584,6 +633,17 @@ pub async fn handle_owner_panel<L: VerifiedLinks>(
     owner: &str,
     revision: u64,
 ) -> Result<Delivery, Error> {
+    handle_owner_panel_mode(pool, discord, links, guild, owner, revision, false).await
+}
+pub async fn handle_owner_panel_mode<L: VerifiedLinks>(
+    pool: PgPool,
+    discord: Arc<dl_discord::DiscordAdapter>,
+    links: Arc<L>,
+    guild: &str,
+    owner: &str,
+    revision: u64,
+    web_ready: bool,
+) -> Result<Delivery, Error> {
     let (authority, settings) =
         PgAuthority::for_panel(pool.clone(), links, guild, owner, revision).await?;
     let port = super::repo_bridge::RepoDelivery {
@@ -591,5 +651,5 @@ pub async fn handle_owner_panel<L: VerifiedLinks>(
         discord,
         pool,
     };
-    publish_panel(&settings, &port, revision).await
+    publish_panel_mode(&settings, &port, revision, web_ready).await
 }
