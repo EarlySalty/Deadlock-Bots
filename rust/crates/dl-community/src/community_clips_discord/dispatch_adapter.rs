@@ -16,6 +16,11 @@ pub enum Response {
 #[async_trait]
 pub trait SettingsPort: Send + Sync {
     async fn settings(&self, guild: &str) -> Result<Settings, Error>;
+    /// Only the integrated, approved website authority may report ready.
+    /// Default preserves the existing native flow; no inferred readiness.
+    async fn web_submission_ready(&self, _guild: &str) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// Stable error text without secret-bearing provider errors. Submission success
@@ -30,15 +35,12 @@ pub fn error_reply(err: Error) -> Response {
     })
 }
 
-/// Manual submissions now enter through the Website. Keep the exact legacy
-/// component routes registered so an already rendered panel/modal cannot fall
-/// through to another handler or create a new upload. No import or submit call.
 pub async fn dispatch(
     actor: &Actor,
     custom_id: &str,
-    _data: Option<&Value>,
+    data: Option<&Value>,
     settings: &impl SettingsPort,
-    _submission: &impl SubmissionPort,
+    submission: &impl SubmissionPort,
 ) -> Response {
     if custom_id != PANEL_ID && !custom_id.starts_with(FORM_PREFIX) {
         return Response::NotHandled;
@@ -50,10 +52,39 @@ pub async fn dispatch(
         Ok(s) => s,
         Err(e) => return error_reply(e),
     };
-    if !s.enabled || s.guild_id != actor.guild_id || s.submit_channel_id != actor.channel_id {
-        return error_reply(Error::Forbidden);
+    // During the transition retain the existing approved native flow. Once the
+    // authoritative cutover is enabled, stale panels and modal replays are fenced.
+    if let Err(err) = actor.authorize(&s) {
+        return error_reply(err);
     }
-    Response::Ephemeral(WEB_SUBMISSION_NOTICE)
+    match settings.web_submission_ready(&actor.guild_id).await {
+        Ok(true) => return Response::Ephemeral(WEB_SUBMISSION_NOTICE),
+        Ok(false) => {}
+        Err(err) => return error_reply(err),
+    }
+    if custom_id == PANEL_ID {
+        if data.is_some() {
+            return error_reply(Error::Invalid);
+        }
+        return match modal(&s, actor) {
+            Ok(value) => Response::Modal(value),
+            Err(e) => error_reply(e),
+        };
+    }
+    let Some(data) = data else {
+        return error_reply(Error::Invalid);
+    };
+    if data["custom_id"].as_str() != Some(custom_id) {
+        return error_reply(Error::Invalid);
+    }
+    let form = match decode_form(data) {
+        Ok(f) => f,
+        Err(e) => return error_reply(e),
+    };
+    match submit(&s, actor, form, submission).await {
+        Ok(_) => Response::Ephemeral("Dein Clip wurde zur Prüfung eingereicht. Danke!"),
+        Err(e) => error_reply(e),
+    }
 }
 
 /// Narrow E port. Only an attachment already resolved by Discord is handed over.

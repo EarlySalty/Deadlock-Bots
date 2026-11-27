@@ -1,7 +1,7 @@
 //! Integration adapter to the existing DiscordAdapter, global DM gate and A's
 //! durable receipt/authorization backend. Register only after A's wiring review.
 //! This file is deliberately not included in the independent test harness.
-use super::{Actor, Candidate, Claim, DeliveryPort, Effect, Error, Outcome, is_submission_button};
+use super::{is_submission_button, Actor, Candidate, Claim, DeliveryPort, Effect, Error, Outcome};
 use async_trait::async_trait;
 use dl_discord::dm_gate::{DmError, DmIntent};
 use dl_discord::{BridgeInteraction, DiscordAdapter};

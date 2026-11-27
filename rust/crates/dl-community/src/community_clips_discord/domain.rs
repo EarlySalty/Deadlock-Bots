@@ -9,11 +9,13 @@ use url::Url;
 pub const PANEL_ID: &str = "ccs:v1:submit";
 // The existing DDC user origin is authoritative; never take this URL from a
 // Discord component, channel setting or external caller.
-pub const WEB_SUBMISSION_URL: &str = "https://deutsche-deadlock-community.de/community-clips/submit";
+pub const WEB_SUBMISSION_URL: &str =
+    "https://deutsche-deadlock-community.de/community-clips/submit";
 pub const WEB_SUBMISSION_NOTICE: &str = "Manuelle Clip-Einreichungen erfolgen über die Website: https://deutsche-deadlock-community.de/community-clips/submit";
 pub fn is_submission_button(button: &Value) -> bool {
-    button["type"] == 2 && (button["custom_id"] == PANEL_ID
-        || (button["style"] == 5 && button["url"] == WEB_SUBMISSION_URL))
+    button["type"] == 2
+        && (button["custom_id"] == PANEL_ID
+            || (button["style"] == 5 && button["url"] == WEB_SUBMISSION_URL))
 }
 pub const MAX_POLL_OPTIONS: usize = 10;
 
@@ -108,7 +110,7 @@ pub struct Actor {
     pub member_present: bool,
 }
 impl Actor {
-    fn authorize(&self, s: &Settings) -> Result<(), Error> {
+    pub(crate) fn authorize(&self, s: &Settings) -> Result<(), Error> {
         s.submission_gate(&self.guild_id)?;
         if !self.member_present
             || self.channel_id != s.submit_channel_id
@@ -123,6 +125,17 @@ impl Actor {
 
 /// Channel must already be owner-configured and verified as read-only for submitters.
 pub fn panel(s: &Settings) -> Result<Value, Error> {
+    s.submission_gate(&s.guild_id)?;
+    Ok(
+        json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Bitte lade die Originaldatei hoch. Link-Einreichungen werden derzeit nicht unterstützt. Bitte lies die Nutzungsbedingungen.",
+        "allowed_mentions":safe_mentions(),
+        "components":[{"type":1,"components":[
+            {"type":2,"style":1,"label":"Clip einsenden","custom_id":PANEL_ID},
+            {"type":2,"style":5,"label":"Nutzungsbedingungen","url":s.license_url}
+        ]}]}),
+    )
+}
+pub fn website_panel(s: &Settings) -> Result<Value, Error> {
     s.submission_gate(&s.guild_id)?;
     Ok(
         json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Manuelle Einreichungen erfolgen ausschließlich auf der Website. Bitte lies dort die Nutzungsbedingungen.",
