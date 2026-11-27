@@ -240,7 +240,7 @@ pub async fn original_decisions(
          AND i.publication_id=d.publication_id AND i.clip_id=c.clip_id))) AS pending_ack
       FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id)
       JOIN community_clips.effective_grants a USING(guild_id,grant_id)
-      WHERE c.guild_id=$1 AND s.blob_ref=$2 ORDER BY c.clip_id")
+      WHERE c.guild_id=$1 AND (s.blob_ref=$2 OR (s.provider='upload' AND s.source_id=$2) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_grant=c.grant_id AND w.provider=c.provider AND w.source_id=c.source_id AND w.asset_ref::text=$2 AND w.consumed_at IS NOT NULL)) ORDER BY c.clip_id")
       .bind(guild).bind(asset).fetch_all(&mut **tx).await.map_err(db)?;
     if refs.is_empty() {
         return Err(Error::NotFound);
