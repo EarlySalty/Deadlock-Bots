@@ -403,3 +403,66 @@ VALUES
 -- Historical ZIP creation dates are unknown unless independently established.
 ALTER TABLE community_clips.exports ADD COLUMN retention_created_at timestamptz;
 ALTER TABLE community_clips.exports ALTER COLUMN retention_created_at SET DEFAULT clock_timestamp();
+
+
+-- Restore archive binding and receipts are not a restore authorization.
+-- The external archive/decryption authority and domain replay consumers
+-- must be deployed and verified before the restore fence can be opened.
+CREATE TABLE community_clips.privacy_replay_batches (
+ restore_id uuid NOT NULL,
+ stream text NOT NULL CHECK(stream IN ('central','twitch')),
+ backup_id uuid NOT NULL,
+ start_sequence bigint NOT NULL CHECK(start_sequence>=0),
+ start_tail bytea NOT NULL CHECK(octet_length(start_tail)=32),
+ end_sequence bigint NOT NULL CHECK(end_sequence>=start_sequence),
+ end_tail bytea NOT NULL CHECK(octet_length(end_tail)=32),
+ PRIMARY KEY(restore_id,stream)
+);
+CREATE TABLE community_clips.privacy_replay_receipts (
+ restore_id uuid NOT NULL,
+ stream text NOT NULL CHECK(stream IN ('central','twitch')),
+ sequence bigint NOT NULL CHECK(sequence>0),
+ event_id uuid NOT NULL,
+ digest bytea NOT NULL CHECK(octet_length(digest)=32),
+ kind text NOT NULL CHECK(kind IN ('erase','ack','suppress','consent','revoke','grant')),
+ tenant text NOT NULL CHECK(length(tenant) BETWEEN 1 AND 128),
+ applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(restore_id,stream,sequence),
+ UNIQUE(restore_id,stream,event_id),
+ FOREIGN KEY(restore_id,stream) REFERENCES community_clips.privacy_replay_batches(restore_id,stream)
+);
+CREATE FUNCTION community_clips.guard_privacy_replay_receipt() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $replay$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence f
+ JOIN community_clips.privacy_replay_batches b ON b.restore_id=f.restore_id
+ WHERE f.singleton AND f.blocked AND b.restore_id=NEW.restore_id AND b.stream=NEW.stream
+ AND NEW.sequence>b.start_sequence AND NEW.sequence<=b.end_sequence)
+ THEN RAISE EXCEPTION 'replay receipt outside bound restore range' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END
+$replay$;
+CREATE TRIGGER privacy_replay_receipt_range BEFORE INSERT ON community_clips.privacy_replay_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_privacy_replay_receipt();
+CREATE TRIGGER immutable_privacy_replay_receipt BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+CREATE TRIGGER immutable_privacy_replay_batch BEFORE UPDATE OR DELETE ON community_clips.privacy_replay_batches
+ FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
+REVOKE ALL ON community_clips.privacy_replay_batches,community_clips.privacy_replay_receipts FROM PUBLIC;
+REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt() FROM PUBLIC;
+-- Proposed separate recovery principal. Never create or assign production
+-- roles from this migration; absence of a provisioned role is fail-closed.
+DO $restore_acl$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+ GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_restore;
+ GRANT SELECT ON community_clips.privacy_restore_fence TO ccs_privacy_restore;
+ GRANT SELECT,INSERT ON community_clips.privacy_replay_batches,community_clips.privacy_replay_receipts TO ccs_privacy_restore;
+ GRANT EXECUTE ON FUNCTION community_clips.lock_privacy_fence(),community_clips.guard_privacy_replay_receipt() TO ccs_privacy_restore;
+ END IF;
+END
+$restore_acl$;
+INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
+VALUES ('community_clips','privacy_replay_receipts','digest','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated sealed original event replay proof, no raw replay payload'),
+ ('community_clips','privacy_replay_batches','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated archive checkpoint'),
+ ('community_clips','privacy_replay_batches','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated independent terminal checkpoint');
