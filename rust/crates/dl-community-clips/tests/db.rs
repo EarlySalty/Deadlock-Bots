@@ -15,12 +15,23 @@ fn actor(guild: &str) -> Actor {
     }
 }
 async fn setup(pool: &PgPool, guild: &str) {
+    // Synthetic approvals and keys exist only in isolated migrated test DBs.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        dl_community_clips::rights::evidence::initialize(
+            &format!("1;1:{}", "31".repeat(32)),
+            &format!("1;1:{}", "42".repeat(32)),
+        )
+        .unwrap()
+    });
+    sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES($1,'42')")
         .bind(guild)
         .execute(pool)
         .await
         .unwrap();
     sqlx::query("INSERT INTO community_clips.license_versions VALUES($1,'fixture-v1','fixture-only',sha256(convert_to('fixture-only','UTF8')),now())").bind(guild).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.grant_attestation_policies(guild_id,license_version,revision,wording_hash,approved_at,active) SELECT guild_id,version,1,wording_hash,now(),true FROM community_clips.license_versions WHERE guild_id=$1 AND version='fixture-v1'").bind(guild).execute(pool).await.unwrap();
     sqlx::query("UPDATE community_clips.guild_settings SET enabled=true,current_license_version='fixture-v1' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
     sqlx::query(
         "SELECT community_clips.observe_eligibility($1,'twitch:123',true,clock_timestamp())",
@@ -29,6 +40,25 @@ async fn setup(pool: &PgPool, guild: &str) {
     .execute(pool)
     .await
     .unwrap();
+}
+async fn fixture_grant(pool: &PgPool, a: &Actor, cmd: GrantCommand, key: &str) -> Uuid {
+    use dl_community_clips::{central::Central, rights::attestation::RightsAttestation};
+    let wording_hash: String = sqlx::query_scalar("SELECT encode(wording_hash,'hex') FROM community_clips.license_versions WHERE guild_id=$1 AND version=$2").bind(a.guild_id.as_str()).bind(&cmd.license_version).fetch_one(pool).await.unwrap();
+    let attestation = RightsAttestation {
+        license_version: cmd.license_version.clone(),
+        policy_revision: 1,
+        wording_hash,
+        adult_confirmed: true,
+        rights_confirmed: true,
+        third_party_cleared: true,
+        music_cleared: true,
+        scope_confirmed: true,
+    };
+    let result = Central::new(pool.clone())
+        .grant_attested(a, cmd, key, &attestation)
+        .await
+        .unwrap();
+    serde_json::from_value(result["grant_id"].clone()).unwrap()
 }
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
@@ -45,8 +75,12 @@ async fn consent_revoke_gate_and_tenant_fk() {
         history_from: None,
         accept: true,
     };
-    let grant = store.grant(&a, cmd.clone(), "grant-1").await.unwrap();
-    assert_eq!(store.grant(&a, cmd, "grant-1").await.unwrap(), grant);
+    assert!(matches!(
+        store.grant(&a, cmd.clone(), "unattested").await,
+        Err(Error::Rights)
+    ));
+    let grant = fixture_grant(pool, &a, cmd.clone(), "grant-1").await;
+    assert_eq!(fixture_grant(pool, &a, cmd, "grant-1").await, grant);
     assert!(matches!(
         store.revoke(&actor("456"), grant, "revoke-1").await,
         Err(Error::NotFound)
@@ -156,7 +190,7 @@ async fn central_ingestion_project_publication_and_erasure() {
         history_from: None,
         accept: true,
     };
-    let grant = store.grant(&a, cmd.clone(), "auto-1").await.unwrap();
+    let grant = fixture_grant(pool, &a, cmd.clone(), "auto-1").await;
     let make_event = |grant: Uuid, slug: &str| Event {
         version: 1,
         event_id: Uuid::new_v4(),
@@ -215,7 +249,7 @@ async fn central_ingestion_project_publication_and_erasure() {
         .await
         .unwrap());
     assert!(central.ingest(e, false).await.is_err());
-    let new_grant = store.grant(&a, cmd, "auto-2").await.unwrap();
+    let new_grant = fixture_grant(pool, &a, cmd, "auto-2").await;
     assert_ne!(grant, new_grant);
     let state:bool=sqlx::query_scalar("SELECT status='active' AND NOT ingest_current FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
     assert!(state);
@@ -879,19 +913,18 @@ async fn recovery_fixture(pool: &PgPool, guild: &str, visibility: &str) -> (Uuid
     let g = actor(guild);
     sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'],moderator_role_id='77' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
     let key = Uuid::new_v4().to_string();
-    let grant = Store::new(pool.clone())
-        .grant(
-            &g,
-            GrantCommand {
-                mode: Mode::Auto,
-                license_version: "fixture-v1".into(),
-                history_from: None,
-                accept: true,
-            },
-            "recovery-fixture-grant",
-        )
-        .await
-        .unwrap();
+    let grant = fixture_grant(
+        pool,
+        &g,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "recovery-fixture-grant",
+    )
+    .await;
     let source = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES($1,'twitch',$2,'123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").bind(guild).bind(&source).execute(pool).await.unwrap();
     let clip = Uuid::new_v4();
@@ -1530,19 +1563,18 @@ async fn publication_terminal_transition_matrix() {
     let a = actor("123");
     let g = a.guild_id.clone();
     sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'] WHERE guild_id='123'").execute(pool).await.unwrap();
-    let grant = Store::new(pool.clone())
-        .grant(
-            &a,
-            GrantCommand {
-                mode: Mode::Auto,
-                license_version: "fixture-v1".into(),
-                history_from: None,
-                accept: true,
-            },
-            "matrix-grant",
-        )
-        .await
-        .unwrap();
+    let grant = fixture_grant(
+        pool,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "matrix-grant",
+    )
+    .await;
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES('123','twitch','matrix','123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").execute(pool).await.unwrap();
     let clip = Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','matrix',$2,'{}','active','selected','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
@@ -1978,19 +2010,18 @@ async fn integrated_revocation_redacts_and_erasure_survives_off() {
     setup(pool, "123").await;
     let a = actor("123");
     let store = Store::new(pool.clone());
-    let grant = store
-        .grant(
-            &a,
-            GrantCommand {
-                mode: Mode::Auto,
-                license_version: "fixture-v1".into(),
-                history_from: None,
-                accept: true,
-            },
-            "g07-grant",
-        )
-        .await
-        .unwrap();
+    let grant = fixture_grant(
+        pool,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "g07-grant",
+    )
+    .await;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title) VALUES('123','twitch','secret-fixture','123','2132205352',now(),'secret-title')").execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','secret-fixture',$2,$3,'active','inbox','metadata')").bind(id).bind(grant).bind(json!({"name":"secret-credit"})).execute(pool).await.unwrap();
@@ -2288,19 +2319,18 @@ async fn catalog_search_tags_bulk_and_assignment() {
     let a = actor("123");
     let ed = Editor::new(p.clone());
     let store = Store::new(p.clone());
-    let grant = store
-        .grant(
-            &a,
-            GrantCommand {
-                mode: Mode::Auto,
-                license_version: "fixture-v1".into(),
-                history_from: None,
-                accept: true,
-            },
-            "cat-grant",
-        )
-        .await
-        .unwrap();
+    let grant = fixture_grant(
+        p,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "cat-grant",
+    )
+    .await;
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
     for (id, name) in [(first, "unique-needle"), (second, "unrelated")] {

@@ -83,6 +83,7 @@ fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
         actor_binding: s.actor_binding.clone(),
         actor_key_version: u32::try_from(s.actor_key_version).map_err(|_| Error::Storage)?,
         rights_binding: s.rights_binding.clone(),
+        upload_id: s.upload_id,
         source,
     })
 }
@@ -110,7 +111,7 @@ impl Policy {
         }
         Ok(tx)
     }
-    async fn actor(&self, p: &e::Principal) -> Result<Actor, Error> {
+    async fn member_actor(&self, p: &e::Principal) -> Result<Actor, Error> {
         if p.guild_id != self.runtime.guild || !self.runtime.active() {
             return Err(Error::Forbidden);
         }
@@ -125,19 +126,13 @@ impl Policy {
             .fresh(&p.guild_id, id)
             .await
             .map_err(me)?;
-        let linked:Vec<String>=sqlx::query_scalar("SELECT DISTINCT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2").bind(id.parse::<i64>().map_err(|_|Error::Forbidden)?).fetch_all(&self.runtime.pool).await.map_err(db)?;
-        let creator_id = if linked.len() == 1 {
-            Some(CreatorId::try_from(format!("twitch:{}", linked[0])).map_err(|_| Error::Storage)?)
-        } else {
-            None
-        };
         Ok(Actor {
             guild_id: Snowflake::try_from(p.guild_id.clone()).map_err(|_| Error::Forbidden)?,
             actor_id: CreatorId::try_from(p.actor_id.clone()).map_err(|_| Error::Forbidden)?,
             discord_user_id: Some(
                 Snowflake::try_from(id.to_owned()).map_err(|_| Error::Forbidden)?,
             ),
-            creator_id,
+            creator_id: None,
             roles: m
                 .roles
                 .into_iter()
@@ -149,13 +144,25 @@ impl Policy {
             auto_eligible: false,
         })
     }
+    async fn actor(&self, p: &e::Principal) -> Result<Actor, Error> {
+        let mut actor=self.member_actor(p).await?;
+        let id=p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?;
+        let linked:Vec<String>=sqlx::query_scalar("SELECT DISTINCT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2").bind(id.parse::<i64>().map_err(|_|Error::Forbidden)?).fetch_all(&self.runtime.pool).await.map_err(db)?;
+        let creator_id = if linked.len() == 1 {
+            Some(CreatorId::try_from(format!("twitch:{}", linked[0])).map_err(|_| Error::Storage)?)
+        } else {
+            None
+        };
+        actor.creator_id=creator_id;
+        Ok(actor)
+    }
     async fn pending(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         p: &e::Principal,
         op: Uuid,
     ) -> Result<intent::Snapshot, Error> {
-        let actor = self.actor(p).await?;
+        let actor = self.member_actor(p).await?;
         match intent::current(tx, &actor, op).await? {
             intent::Status::Pending(s) => Ok(s),
             _ => Err(Error::Rights),
@@ -169,7 +176,7 @@ impl Policy {
         asset: Uuid,
         action: Action,
     ) -> Result<(Actor, intent::Snapshot), Error> {
-        let actor = self.actor(p).await?;
+        let actor = self.member_actor(p).await?;
         let roles: Vec<String> = actor.roles.iter().map(|v| v.as_str().to_owned()).collect();
         check_subject(
             tx,
@@ -209,6 +216,10 @@ impl media::IntentPolicy for Policy {
         op: Uuid,
     ) -> e::Result<media::Intent> {
         media_intent(&self.pending(tx, p, op).await.map_err(em)?).map_err(em)
+    }
+    async fn bind_upload(&self, tx: &mut Transaction<'_, Postgres>, p: &e::Principal, op: Uuid, upload: Uuid) -> e::Result<()> {
+        let actor=self.member_actor(p).await.map_err(em)?;
+        intent::bind_upload_locked(tx,&actor,op,upload).await.map_err(em)
     }
     async fn review(
         &self,
@@ -379,7 +390,7 @@ impl Binding {
         op: Uuid,
     ) -> Result<(intent::Status, Option<(Uuid, i64, bool)>), Error> {
         let mut tx = self.policy.lock().await?;
-        let actor = self.policy.actor(p).await?;
+        let actor = self.policy.member_actor(p).await?;
         let state = intent::current(&mut tx, &actor, op).await?;
         let receipt=match &state{
    intent::Status::Pending(s)=>sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)").bind(&p.guild_id).bind(op).bind(&s.actor_binding).bind(&s.rights_binding).bind(s.revision).fetch_optional(&mut *tx).await.map_err(db)?,
@@ -558,7 +569,6 @@ impl SubmissionPort for Binding {
             }
         }
         let v = self.media_call(move |api| api.begin_file(&p, op)).await?;
-        intent::bind_upload(&self.policy.runtime.pool, &actor, op, v.upload_id).await?;
         Self::upload_status(op, &v)
     }
     async fn status(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
@@ -645,7 +655,7 @@ async fn list_review(
 ) -> Response {
     let result=async{
         let p=principal(&s.actor);let mut tx=b.policy.lock().await?;
-        let actor=b.policy.actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
+        let actor=b.policy.member_actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
         check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
         let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
             .bind(&p.guild_id).fetch_all(&mut *tx).await.map_err(db)?;

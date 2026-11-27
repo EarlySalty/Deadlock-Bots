@@ -521,12 +521,16 @@ pub async fn bind_upload(
     op: Uuid,
     upload: Uuid,
 ) -> Result<(), Error> {
-    if upload.is_nil() {
-        return Err(Error::Invalid);
-    }
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
-    let Status::Pending(s) = current(&mut tx, actor, op).await? else {
+    bind_upload_locked(&mut tx, actor, op, upload).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
+/// Trusted MEDIA adapter uses the already-held tenant and privacy transaction.
+pub async fn bind_upload_locked(tx: &mut Transaction<'_, Postgres>, actor: &Actor, op: Uuid, upload: Uuid) -> Result<(), Error> {
+    if upload.is_nil() { return Err(Error::Invalid); }
+    let Status::Pending(s) = current(tx, actor, op).await? else {
         return Err(Error::Rights);
     };
     if !matches!(s.input.source, Source::Upload { .. }) || s.upload_id.is_some_and(|v| v != upload)
@@ -534,11 +538,10 @@ pub async fn bind_upload(
         return Err(Error::Rights);
     }
     let n=sqlx::query("UPDATE community_clips.submission_intents SET upload_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND consumed_at IS NULL AND cancelled_at IS NULL AND (upload_id IS NULL OR upload_id=$3)")
-        .bind(actor.guild_id.as_str()).bind(op).bind(upload).execute(&mut *tx).await.map_err(db)?.rows_affected();
+        .bind(actor.guild_id.as_str()).bind(op).bind(upload).execute(&mut **tx).await.map_err(db)?.rows_affected();
     if n != 1 {
         return Err(Error::Rights);
     }
-    tx.commit().await.map_err(db)?;
     Ok(())
 }
 /// For trusted reviewer composition only. Returns the pending subject to the

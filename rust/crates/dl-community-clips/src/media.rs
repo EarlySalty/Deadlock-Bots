@@ -179,6 +179,7 @@ pub async fn upload(pool: &PgPool, g: &Snowflake, a: UploadAttestation) -> Resul
     if !allowed {
         return Err(Error::Rights);
     }
+    crate::rights::attestation::verify_project_grants(&mut tx, g.as_str(), a.project_id).await?;
     sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).bind(&identity).execute(&mut *tx).await.map_err(db)?;
     let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads WHERE guild_id=$1 AND upload_id=$2 AND project_id=$3 AND project_revision=$4 AND kind=$5 AND asset_ref=$6 AND sha256=$7 AND bytes=$8 AND content_identity=$9)").bind(g.as_str()).bind(a.upload_id).bind(a.project_id).bind(rev).bind(&a.kind).bind(&a.asset_ref).bind(&a.sha256).bind(bytes).bind(&identity).fetch_one(&mut *tx).await.map_err(db)?;
     if !same {
