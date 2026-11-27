@@ -1264,6 +1264,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
+    if !dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_SEAL_KEYS")
+        .zip(dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_HMAC_VERSION"))
+        .and_then(|(keys, version)| version.parse::<i32>().ok().map(|v| (keys,v)))
+        .is_some_and(|(keys, version)| dl_community_clips::rights::restore::scout_journal::initialize_capture(keys,version).is_ok())
+    {
+        tracing::warn!("Privacy journal sealing unavailable; recovery coverage is incomplete");
+    }
     let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
         .and_then(|value| {
             dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
@@ -1551,9 +1558,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                             Some(runtime)
                                 if runtime.active() && runtime.guild == guild.as_str() =>
                             {
-                                service
-                                    .with_visibility_members(runtime.publisher_members())
-                                    .publisher_router_with_assets(runtime.publisher_assets())
+                                service.with_visibility_members(runtime.publisher_members()).publisher_router_with_assets(runtime.publisher_assets())
                             }
                             _ => service.publisher_privacy_router(),
                         },

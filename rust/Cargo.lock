@@ -1614,6 +1614,7 @@ dependencies = [
  "chrono",
  "dl-central-db",
  "hmac",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
