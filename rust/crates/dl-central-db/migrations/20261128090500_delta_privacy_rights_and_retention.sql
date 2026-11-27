@@ -352,3 +352,25 @@ BEGIN
  END IF;
 END
 $ingress$;
+
+-- Cross-service evidence descriptor. B receives a checked event reference,
+-- not raw subject identifiers or their keyed lookup tags. No legacy grant is
+-- silently upgraded into an attested one.
+CREATE FUNCTION community_clips.grant_evidence_descriptor(g text,gr uuid) RETURNS jsonb
+ LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
+ SELECT jsonb_build_object('version',1,'event_id',e.event_id,
+ 'policy_revision',a.policy_revision,'wording_hash',encode(a.wording_hash,'hex'),
+ 'actor_key_version',(SELECT max(x.key_version) FROM community_clips.grant_actor_evidence x WHERE (x.guild_id,x.event_id)=(e.guild_id,e.event_id)),
+ 'creator_key_version',(SELECT max(x.key_version) FROM community_clips.grant_creator_evidence x WHERE (x.guild_id,x.event_id)=(e.guild_id,e.event_id)))
+ FROM community_clips.grant_events e
+ JOIN community_clips.grant_attestations a USING(guild_id,event_id)
+ WHERE e.guild_id=g AND e.grant_id=gr AND e.kind='grant' AND community_clips.grant_attestation_ok(g,gr)
+$$;
+REVOKE ALL ON FUNCTION community_clips.grant_evidence_descriptor(text,uuid) FROM PUBLIC;
+DO $descriptor$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  GRANT EXECUTE ON FUNCTION community_clips.grant_evidence_descriptor(text,uuid) TO deadlock;
+ END IF;
+END
+$descriptor$;
