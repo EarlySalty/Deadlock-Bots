@@ -3,8 +3,8 @@
 //! trusted. All mutating calls are under the existing privacy/guild fence.
 use crate::{
     contract::{Credit, Error},
-    rights::{attestation::RightsAttestation, Actor},
-    store::{db, Store},
+    rights::{Actor, attestation::RightsAttestation},
+    store::{Store, db},
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,43 @@ async fn policy(tx: &mut Transaction<'_, Postgres>, g: &str) -> Result<Policy, E
     FROM community_clips.web_intent_policies WHERE guild_id=$1 AND approved_at<=clock_timestamp() FOR SHARE")
     .bind(g).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
 }
+/// Only the currently approved terms may be presented by the authenticated
+/// host. This projection cannot manufacture assent or enable an import.
+#[derive(Clone, Serialize)]
+pub struct Configuration {
+    pub license_version: String,
+    pub policy_revision: i64,
+    pub wording_hash: String,
+    pub file_enabled: bool,
+    pub twitch_enabled: bool,
+    pub max_bytes: u64,
+}
+pub async fn configuration(pool: &PgPool, actor: &Actor) -> Result<Configuration, Error> {
+    actor_subject(actor)?;
+    let store = Store::new(pool.clone());
+    let mut tx = store.lock(&actor.guild_id).await?;
+    let guild = actor.guild_id.as_str();
+    let p = policy(&mut tx, guild).await?;
+    let terms: (String, i64, String) = sqlx::query_as("SELECT a.license_version,a.revision,encode(a.wording_hash,'hex')
+        FROM community_clips.grant_attestation_policies a
+        JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(a.guild_id,a.license_version)
+        JOIN community_clips.guild_settings g ON g.guild_id=a.guild_id
+        WHERE a.guild_id=$1 AND a.active AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
+        AND l.approved_at IS NOT NULL AND a.wording_hash=l.wording_hash AND g.enabled
+        AND g.current_license_version=a.license_version AND community_clips.privacy_restore_ready()
+        AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2))")
+        .bind(guild).bind(actor_subject(actor)?).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+    let result = Configuration {
+        license_version: terms.0,
+        policy_revision: terms.1,
+        wording_hash: terms.2,
+        file_enabled: p.file_enabled,
+        twitch_enabled: p.twitch_enabled,
+        max_bytes: u64::try_from(p.max_bytes).map_err(|_| Error::Storage)?,
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(result)
+}
 fn actor_subject(actor: &Actor) -> Result<&str, Error> {
     let id = actor
         .discord_user_id
@@ -146,7 +183,12 @@ fn actor_subject(actor: &Actor) -> Result<&str, Error> {
     }
     Ok(subject)
 }
-fn source_creator(actor: &Actor, source: &IntentSource, p: &Policy) -> Result<String, Error> {
+async fn source_creator(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    source: &IntentSource,
+    p: &Policy,
+) -> Result<String, Error> {
     match source {
         IntentSource::Upload { bytes, sha256 }
             if p.file_enabled
@@ -167,11 +209,27 @@ fn source_creator(actor: &Actor, source: &IntentSource, p: &Policy) -> Result<St
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
         {
-            let c = actor.creator_id.as_ref().ok_or(Error::Rights)?.as_str();
-            if !c.starts_with("twitch:") {
+            let discord = actor
+                .discord_user_id
+                .as_ref()
+                .ok_or(Error::Forbidden)?
+                .as_str()
+                .parse::<i64>()
+                .map_err(|_| Error::Invalid)?;
+            let linked:Vec<String> = sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id FOR SHARE")
+                .bind(discord).fetch_all(&mut **tx).await.map_err(db)?;
+            if linked.len() != 1
+                || linked[0]
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .map(|v| v.to_string())
+                    .as_deref()
+                    != Some(linked[0].as_str())
+            {
                 return Err(Error::Rights);
             }
-            Ok(c.to_owned())
+            Ok(format!("twitch:{}", linked[0]))
         }
         _ => Err(Error::Forbidden),
     }
@@ -191,6 +249,11 @@ async fn check_subjects(
     creator: &str,
     att: &RightsAttestation,
 ) -> Result<(), Error> {
+    let allowed:bool=sqlx::query_scalar("SELECT community_clips.privacy_restore_ready() AND EXISTS(SELECT 1 FROM community_clips.guild_settings WHERE guild_id=$1 AND enabled)")
+        .bind(actor.guild_id.as_str()).fetch_one(&mut **tx).await.map_err(db)?;
+    if !allowed {
+        return Err(Error::Forbidden);
+    }
     att.require_current(tx, actor.guild_id.as_str(), &att.license_version)
         .await?;
     let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash IN (community_clips.subject_hash($1),community_clips.subject_hash($2)))")
@@ -246,7 +309,7 @@ pub async fn current(
     let credit: Credit = serde_json::from_value(r.credit.clone()).map_err(|_| Error::Storage)?;
     let attestation: RightsAttestation =
         serde_json::from_value(r.attestation.clone()).map_err(|_| Error::Storage)?;
-    if source_creator(actor, &source, &p)? != r.creator_id || !valid_credit(&credit) {
+    if source_creator(tx, actor, &source, &p).await? != r.creator_id || !valid_credit(&credit) {
         return Err(Error::Rights);
     }
     let (a, b) = bindings(g, op, &r)?;
@@ -291,7 +354,7 @@ pub async fn begin(
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
     let p = policy(&mut tx, g).await?;
-    let creator = source_creator(actor, &source, &p)?;
+    let creator = source_creator(&mut tx, actor, &source, &p).await?;
     check_subjects(&mut tx, actor, &creator, &attestation).await?;
     let source = serde_json::to_value(source).map_err(|_| Error::Invalid)?;
     let credit = serde_json::to_value(credit).map_err(|_| Error::Invalid)?;
@@ -370,6 +433,21 @@ pub async fn mark_consumed(
     }
     Ok(())
 }
+/// In-process review authority lookup. The caller MUST first verify I1 review
+/// permission in this transaction, then resolve fresh membership for this
+/// exact submitter and call current(). Never serialize this to an HTTP client.
+pub async fn pending_review_subject(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    operation: Uuid,
+) -> Result<String, Error> {
+    let r = row(tx, guild, operation).await?.ok_or(Error::NotFound)?;
+    if r.cancelled || r.consumed_clip.is_some() {
+        return Err(Error::Rights);
+    }
+    Ok(r.actor_id)
+}
+
 /// Reviewer identity is deliberately separate from the submitter binding.
 pub fn reviewer_binding(reviewer: &Actor, operation: Uuid) -> Result<(u32, String), Error> {
     let subject = actor_subject(reviewer)?;

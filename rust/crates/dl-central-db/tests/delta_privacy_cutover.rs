@@ -12,7 +12,10 @@ async fn pending_scout_delete_requires_exact_durable_receipt_after_cutover() {
     .execute(pool)
     .await
     .unwrap();
-    let op = uuid::Uuid::new_v4().to_string();
+    let op: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO community.scout_privacy_outbox(operation_id,discord_id,epoch,action) VALUES($1,42,1,'erase')").bind(&op).execute(pool).await.unwrap();
     assert!(
         sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE operation_id=$1")
