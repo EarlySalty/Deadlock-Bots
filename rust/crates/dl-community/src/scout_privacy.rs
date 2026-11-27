@@ -3,7 +3,7 @@
 //! liefert die Aufträge; der flüchtige HTTP-Zustand entscheidet keinen Erfolg.
 
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
 #[cfg(all(test, feature = "testing"))]
 use std::sync::Arc;
@@ -361,16 +361,16 @@ pub async fn export(client: &TwitchApiClient, discord_id: i64) -> Result<Value, 
 mod tests {
     use super::*;
     use axum::{
-        Json, Router,
         extract::{Path, State},
         http::{HeaderMap, StatusCode},
         response::IntoResponse,
         routing::{get, post},
+        Json, Router,
     };
     use std::sync::Mutex;
 
     fn fixture_keys() -> ReceiptKeys {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         ReceiptKeys::from_protected_snapshot(
             &json!({
                 "active_version":1,"keys":[{"version":1,"key_base64":STANDARD.encode([42u8;32])}]
@@ -552,21 +552,17 @@ mod tests {
         .await
         .expect("Aufträge");
         assert_eq!(original.len(), 2);
-        assert!(
-            deliver_user_with_receipts(pool, &client, 42, Some(&keys))
-                .await
-                .is_err()
-        );
+        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys))
+            .await
+            .is_err());
         assert!(remote.lock().expect("Testzustand").suggestions.is_empty());
         // Erfolgreiches Remote-Erase, aber zentraler Rollback beim Bestätigen.
         sqlx::raw_sql("CREATE FUNCTION community.reject_scout_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'gezielter ACK-Rollback'; END $$;
           CREATE TRIGGER reject_scout_ack BEFORE DELETE ON community.scout_privacy_outbox FOR EACH ROW EXECUTE FUNCTION community.reject_scout_ack();")
             .execute(pool).await.expect("Rollbackfixture");
-        assert!(
-            deliver_user_with_receipts(pool, &client, 42, Some(&keys))
-                .await
-                .is_err()
-        );
+        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys))
+            .await
+            .is_err());
         let after: Vec<(String, i64)> = sqlx::query_as(
             "SELECT operation_id, epoch FROM community.scout_privacy_outbox ORDER BY epoch",
         )
@@ -619,6 +615,23 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(receipts, 2);
+        // Restore an original pending row from before the ACK commit, without
+        // rolling back the remote service's newer consent epoch.
+        sqlx::query("INSERT INTO community.scout_privacy_outbox(operation_id,discord_id,epoch,action) VALUES($1,42,1,'erase')")
+            .bind(&original[0].0).execute(pool).await.unwrap();
+        let calls = remote.lock().unwrap().requests.len();
+        deliver_user_with_receipts(pool, &client, 42, Some(&keys))
+            .await
+            .expect("Authenticated local receipt replay");
+        assert_eq!(remote.lock().unwrap().requests.len(), calls);
+        assert_eq!(remote.lock().unwrap().epoch, 2);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_outbox")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+
         crate::privacy::set_opt_in(pool, 42, Utc::now().timestamp())
             .await
             .expect("Idempotentes Optin");
