@@ -37,6 +37,11 @@ pub async fn erase(
             .bind(subject)
             .fetch_one(&mut **tx)
             .await?;
+        // Both projections have independent erasure dispositions. No key is
+        // needed to preserve the safety fence during an erasure request.
+        dl_community_clips::rights::evidence::mark_erased(tx, subject)
+            .await
+            .map_err(|_| sqlx::Error::Protocol("grant evidence erasure failed".into()))?;
         count = count.saturating_add(n);
     }
     Ok(count)
@@ -81,6 +86,18 @@ pub async fn export(
         }
         out.insert(format!("{}.{}", f.relation, f.column), Value::Array(rows));
     }
+    let mut evidence = Vec::new();
+    for subject in &subjects {
+        evidence.extend(
+            dl_community_clips::rights::evidence::export_subject(pool, subject)
+                .await
+                .map_err(|_| sqlx::Error::Protocol("grant evidence export unavailable".into()))?,
+        );
+    }
+    out.insert(
+        "community_clips.grant_evidence".into(),
+        Value::Array(evidence),
+    );
     Ok(out)
 }
 
