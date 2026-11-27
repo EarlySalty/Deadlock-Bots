@@ -163,6 +163,9 @@ pub struct Receipt {
     pub asset: Uuid,
     pub digest: String,
     pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
     pub expires_at: u64,
 }
 /// Separate domain/key from download URLs and provider credentials.
@@ -198,8 +201,16 @@ impl ReceiptSigner {
         if !crate::valid_sha(&a.checksum) || a.asset_ref.is_nil() || a.size_bytes == 0 {
             return Err(Error::Invalid);
         }
+        let duration_ms = a
+            .native
+            .duration_ms
+            .filter(|v| *v > 0)
+            .ok_or(Error::Invalid)?;
+        if a.native.width.min(a.native.height) < 720 || a.native.width.max(a.native.height) < 1280 {
+            return Err(Error::Invalid);
+        }
         Ok(Receipt {
-            version: 1,
+            version: 2,
             key_version: self.version,
             tenant: p.guild_id.clone(),
             actor_binding: i.actor_binding.clone(),
@@ -212,12 +223,15 @@ impl ReceiptSigner {
             asset: a.asset_ref,
             digest: a.checksum.clone(),
             bytes: a.size_bytes,
+            width: a.native.width,
+            height: a.native.height,
+            duration_ms,
             expires_at: i.expires_at,
         })
     }
     fn mac(&self, data: &[u8]) -> Result<Hmac<Sha256>> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| Error::Invalid)?;
-        mac.update(b"ccs-media-reviewed-receipt-v1\0");
+        mac.update(b"ccs-media-reviewed-receipt-v2\0");
         mac.update(data);
         Ok(mac)
     }
@@ -809,15 +823,18 @@ impl SubmissionAuthority for PgSubmissionAuthority {
                 if *bytes!=a.size_bytes||sha256!=&a.checksum{return Err(Error::Conflict);}
             }
             let (provider,source)=source_fields(i,a.asset_ref)?;
-            let duration=integer(a.native.duration_ms.ok_or(Error::Invalid)?)?;
+            let duration=integer(a.native.duration_ms.filter(|v|*v>0).ok_or(Error::Invalid)?)?;
+            let width=i32::try_from(a.native.width).map_err(|_|Error::Invalid)?;
+            let height=i32::try_from(a.native.height).map_err(|_|Error::Invalid)?;
+            if width.min(height)<720 || width.max(height)<1280 {return Err(Error::Invalid);}
             let version=i32::try_from(i.actor_key_version).map_err(|_|Error::Invalid)?;
-            sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,source_id,asset_ref,digest,bytes,duration_ms,expires_epoch,scan_policy) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15 WHERE NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$10::uuid::text) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,source_id,asset_ref,digest,bytes,duration_ms,expires_epoch,scan_policy,width,height) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17 WHERE NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$10::uuid::text) ON CONFLICT DO NOTHING")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(version).bind(&i.actor_binding).bind(&i.rights_binding)
-                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy)
+                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy).bind(width).bind(height)
                 .execute(&mut *tx).await.map_err(db)?;
-            let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND provider=$8 AND source_id=$9 AND asset_ref=$10 AND digest=$11 AND bytes=$12 AND duration_ms=$13 AND expires_epoch=$14 AND scan_policy=$15 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND provider=$8 AND source_id=$9 AND asset_ref=$10 AND digest=$11 AND bytes=$12 AND duration_ms=$13 AND expires_epoch=$14 AND scan_policy=$15 AND width=$16 AND height=$17 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(version).bind(&i.actor_binding).bind(&i.rights_binding)
-                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy)
+                .bind(provenance).bind(provider).bind(&source).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(duration).bind(integer(i.expires_at)?).bind(policy).bind(width).bind(height)
                 .fetch_one(&mut *tx).await.map_err(db)?;
             if !same{return Err(Error::Conflict);}
             tx.commit().await.map_err(db)?;Ok(())
@@ -837,9 +854,9 @@ impl SubmissionAuthority for PgSubmissionAuthority {
             let current=self.policy.current(&mut tx,p,i.operation).await?;
             current.validate(i.operation)?;
             if current!=*i||provenance!=i.provenance()?{return Err(Error::Conflict);}
-            let result:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND scan_policy=$12 AND reviewed_at IS NOT NULL AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+            let result:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND scan_policy=$12 AND width=$13 AND height=$14 AND duration_ms=$15 AND reviewed_at IS NOT NULL AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
                 .bind(&self.guild).bind(i.operation).bind(integer(i.revision)?).bind(i32::try_from(i.actor_key_version).map_err(|_|Error::Invalid)?)
-                .bind(&i.actor_binding).bind(&i.rights_binding).bind(provenance).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(integer(i.expires_at)?).bind(policy)
+                .bind(&i.actor_binding).bind(&i.rights_binding).bind(provenance).bind(a.asset_ref).bind(&a.checksum).bind(integer(a.size_bytes)?).bind(integer(i.expires_at)?).bind(policy).bind(i32::try_from(a.native.width).map_err(|_|Error::Invalid)?).bind(i32::try_from(a.native.height).map_err(|_|Error::Invalid)?).bind(integer(a.native.duration_ms.ok_or(Error::Invalid)?)?)
                 .fetch_one(&mut *tx).await.map_err(db)?;
             tx.commit().await.map_err(db)?;Ok(result)
         })
@@ -859,7 +876,7 @@ pub async fn consume_reviewed(
 ) -> Result<()> {
     let receipt = verified.receipt();
     current.validate(receipt.operation)?;
-    if receipt.version != 1
+    if receipt.version != 2
         || receipt.key_version == 0
         || receipt.tenant != tenant
         || receipt.revision != current.revision
@@ -876,10 +893,10 @@ pub async fn consume_reviewed(
     }
     let policy = validate_scan_policy(current, receipt.scan_policy)?;
     let (provider, source) = source_fields(current, receipt.asset)?;
-    let changed=sqlx::query("UPDATE community_clips.web_media_receipts w SET consumed_at=coalesce(consumed_at,clock_timestamp()),consumed_grant=$13,consumed_clip=$14 WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND provider=$12 AND source_id=$15 AND scan_policy=$16 AND reviewed_at IS NOT NULL AND expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint AND (consumed_at IS NULL OR (consumed_grant=$13 AND consumed_clip=$14)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)")
+    let changed=sqlx::query("UPDATE community_clips.web_media_receipts w SET consumed_at=coalesce(consumed_at,clock_timestamp()),consumed_grant=$13,consumed_clip=$14 WHERE guild_id=$1 AND operation_id=$2 AND intent_revision=$3 AND actor_key_version=$4 AND actor_binding=$5 AND rights_binding=$6 AND provenance=$7 AND asset_ref=$8 AND digest=$9 AND bytes=$10 AND expires_epoch=$11 AND provider=$12 AND source_id=$15 AND scan_policy=$16 AND width=$17 AND height=$18 AND duration_ms=$19 AND reviewed_at IS NOT NULL AND expires_epoch>floor(extract(epoch from clock_timestamp()))::bigint AND (consumed_at IS NULL OR (consumed_grant=$13 AND consumed_clip=$14)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)")
         .bind(tenant).bind(receipt.operation).bind(integer(receipt.revision)?).bind(i32::try_from(receipt.actor_key_version).map_err(|_|Error::Invalid)?)
         .bind(&receipt.actor_binding).bind(&receipt.rights_binding).bind(&receipt.provenance).bind(receipt.asset).bind(&receipt.digest)
-        .bind(integer(receipt.bytes)?).bind(integer(receipt.expires_at)?).bind(provider).bind(grant).bind(clip).bind(source).bind(policy)
+        .bind(integer(receipt.bytes)?).bind(integer(receipt.expires_at)?).bind(provider).bind(grant).bind(clip).bind(source).bind(policy).bind(i32::try_from(receipt.width).map_err(|_|Error::Invalid)?).bind(i32::try_from(receipt.height).map_err(|_|Error::Invalid)?).bind(integer(receipt.duration_ms)?)
         .execute(&mut **tx).await.map_err(db)?.rows_affected();
     if changed != 1 {
         return Err(Error::Conflict);
@@ -948,6 +965,16 @@ mod delta_media_receipt_tests {
         changed.expires_at = now();
         assert!(signer
             .verify(&signed, &p, &changed, &a, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = a.clone();
+        changed.native.duration_ms = Some(999);
+        assert!(signer
+            .verify(&signed, &p, &i, &changed, ScanPolicy::ReputationRequired)
+            .is_err());
+        let mut changed = a.clone();
+        changed.native.width = 1920;
+        assert!(signer
+            .verify(&signed, &p, &i, &changed, ScanPolicy::ReputationRequired)
             .is_err());
         let mut changed = a.clone();
         changed.asset_ref = Uuid::new_v4();

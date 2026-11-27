@@ -152,8 +152,13 @@ impl PgAuthority {
         .await
         .map_err(db)?
         .ok_or(Error::NotFound)?;
-        if enabled && !on {
-            return Err(Error::Forbidden);
+        if enabled {
+            permit(on)?;
+            let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+            permit(ready)?;
         }
         let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(&p.actor_id).fetch_one(&mut *tx).await.map_err(db)?;
         permit(!erased)?;
@@ -219,7 +224,7 @@ impl PgAuthority {
         r: Option<i64>,
         asset: Option<Uuid>,
     ) -> Result<sqlx::postgres::PgRow> {
-        sqlx::query("SELECT c.revision,s.blob_ref FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND ($3::bigint IS NULL OR c.revision=$3) AND ($4::text IS NULL OR s.blob_ref=$4) AND c.rights='active' AND c.asset='ready' AND g.status='active' AND s.game_id='2132205352' AND least(s.width,s.height)>=720 AND greatest(s.width,s.height)>=1280 AND s.checksum ~ '^[0-9a-f]{64}$' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref=s.blob_ref)")
+        sqlx::query("SELECT c.revision,s.blob_ref FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND ($3::bigint IS NULL OR c.revision=$3) AND ($4::text IS NULL OR s.blob_ref=$4) AND c.rights='active' AND c.asset='ready' AND g.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) AND s.game_id='2132205352' AND least(s.width,s.height)>=720 AND greatest(s.width,s.height)>=1280 AND s.checksum ~ '^[0-9a-f]{64}$' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref=s.blob_ref)")
          .bind(&p.guild_id).bind(id).bind(r).bind(asset.map(|u|u.to_string())).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
     }
     // Keep all fenced identity fields explicit, rather than accepting a loose payload.
@@ -318,7 +323,7 @@ impl PgAuthority {
         if p.actor_id == "service:media" {
             let r = rev(c.revision)?;
             let hash = token_hash(c.lease.ok_or(Error::Forbidden)?)?;
-            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases l JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE l.guild_id=$1 AND l.clip_id=$2 AND l.revision=$3 AND l.token_hash=$4 AND l.expires_at>clock_timestamp() AND (c.revision=l.revision OR (c.asset='ready' AND c.revision=l.revision+1)) AND c.rights='active' AND c.asset IN ('metadata','fetching','ready') AND g.status='active' AND s.game_id='2132205352' AND ($5::text IS NULL OR (s.provider='upload' AND s.source_id=$5) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_grant=c.grant_id AND w.provider=c.provider AND w.source_id=c.source_id AND w.asset_ref::text=$5 AND w.consumed_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired z WHERE z.guild_id=w.guild_id AND z.asset_ref=w.asset_ref::text))) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)))")
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.media_import_leases l JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE l.guild_id=$1 AND l.clip_id=$2 AND l.revision=$3 AND l.token_hash=$4 AND l.expires_at>clock_timestamp() AND (c.revision=l.revision OR (c.asset='ready' AND c.revision=l.revision+1)) AND c.rights='active' AND c.asset IN ('metadata','fetching','ready') AND g.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) AND s.game_id='2132205352' AND ($5::text IS NULL OR (s.provider='upload' AND s.source_id=$5) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_grant=c.grant_id AND w.provider=c.provider AND w.source_id=c.source_id AND w.asset_ref::text=$5 AND w.consumed_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired z WHERE z.guild_id=w.guild_id AND z.asset_ref=w.asset_ref::text))) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)))")
             .bind(&p.guild_id).bind(c.resource).bind(r).bind(hash).bind(c.asset.map(|u|u.to_string())).fetch_one(&mut **tx).await.map_err(db)?;
             return permit(ok);
         }
@@ -333,7 +338,7 @@ impl PgAuthority {
             let mut tx=self.lock(&p,true).await?;
             let r=i64::try_from(revision).map_err(|_|Error::Invalid)?;
             let token=Uuid::new_v4();
-            let row=sqlx::query("INSERT INTO community_clips.media_import_leases(guild_id,clip_id,revision,token_hash,expires_at) SELECT c.guild_id,c.clip_id,c.revision,$4,clock_timestamp()+interval '5 minutes' FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND c.revision=$3 AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.game_id='2132205352' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)) ON CONFLICT(guild_id,clip_id) DO UPDATE SET revision=EXCLUDED.revision,token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,generation=community_clips.media_import_leases.generation+1 WHERE community_clips.media_import_leases.expires_at<=clock_timestamp()")
+            let row=sqlx::query("INSERT INTO community_clips.media_import_leases(guild_id,clip_id,revision,token_hash,expires_at) SELECT c.guild_id,c.clip_id,c.revision,$4,clock_timestamp()+interval '5 minutes' FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND c.revision=$3 AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) AND s.game_id='2132205352' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(s.blob_ref,s.source_id)) ON CONFLICT(guild_id,clip_id) DO UPDATE SET revision=EXCLUDED.revision,token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,generation=community_clips.media_import_leases.generation+1 WHERE community_clips.media_import_leases.expires_at<=clock_timestamp()")
             .bind(&p.guild_id).bind(clip).bind(r).bind(token_hash(&token.to_string())?).execute(&mut *tx).await.map_err(db)?;
             permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(token)
         })
