@@ -15,7 +15,10 @@ use uuid::Uuid;
 pub mod intent;
 #[path = "delta_privacy_native.rs"]
 mod native;
-pub use native::{finish as submit_from_discord_attested, stage as stage_from_discord_attested};
+pub use native::{
+    committed_status as native_submission_committed_status, finish as submit_from_discord_attested,
+    stage as stage_from_discord_attested,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceInput {
