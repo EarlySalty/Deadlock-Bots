@@ -190,6 +190,9 @@ pub struct ProviderEvidence {
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
     /// Availability hint only; resolve_original must independently authorize.
+    fn configured_creators(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn supports_creator(&self, _creator: &str) -> bool {
         false
     }
@@ -216,6 +219,13 @@ pub struct AuthorizedOriginals {
     providers: Vec<AuthorizedProvider>,
 }
 impl AuthorizedOriginals {
+    pub fn twitch_creators(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .filter(|p| p.provider == crate::ingress::Provider::Twitch)
+            .flat_map(|p| p.adapter.configured_creators())
+            .collect()
+    }
     pub fn new(providers: Vec<AuthorizedProvider>) -> Result<Self> {
         for (index, entry) in providers.iter().enumerate() {
             if entry.provider == crate::ingress::Provider::Discord

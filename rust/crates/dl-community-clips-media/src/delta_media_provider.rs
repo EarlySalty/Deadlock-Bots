@@ -83,6 +83,9 @@ struct TwitchAccounts {
     by_broadcaster: std::collections::BTreeMap<String, TwitchHelix>,
 }
 impl ProviderOriginalAdapter for TwitchAccounts {
+    fn configured_creators(&self) -> Vec<String> {
+        self.by_broadcaster.keys().cloned().collect()
+    }
     fn supports_creator(&self, creator: &str) -> bool {
         self.by_broadcaster.contains_key(creator)
     }
@@ -252,6 +255,9 @@ fn exactly_one(value: &Value) -> Result<&Value> {
     Ok(&data[0])
 }
 impl ProviderOriginalAdapter for TwitchHelix {
+    fn configured_creators(&self) -> Vec<String> {
+        vec![self.broadcaster.clone()]
+    }
     fn supports_creator(&self, creator: &str) -> bool {
         creator == self.broadcaster
     }

@@ -134,6 +134,7 @@ pub struct Store {
     global_quota: u64,
     slots: u32,
     disk_reserve: u64,
+    new_admission: bool,
     scanner: Arc<dyn crate::scan::Scanner>,
 }
 impl Store {
@@ -162,6 +163,7 @@ impl Store {
             global_quota: u64::MAX,
             slots: 8,
             disk_reserve: 0,
+            new_admission: true,
             scanner: Arc::new(crate::scan::ClamScan),
         })
     }
@@ -272,7 +274,18 @@ impl Store {
         self.disk_reserve = reserve;
         Ok(self)
     }
+    /// Leave existing reads, privacy retirement and reconciliation available.
+    pub fn without_new_admission(mut self) -> Self {
+        self.new_admission = false;
+        self
+    }
+    pub fn admits_new(&self) -> bool {
+        self.new_admission
+    }
     fn require_disk(&self, additional: u64) -> Result<()> {
+        if !self.new_admission {
+            return Err(Error::Storage);
+        }
         if self.disk_reserve != 0
             && fs2::available_space(&self.root)?
                 < self
@@ -285,6 +298,9 @@ impl Store {
         Ok(())
     }
     fn require_disk_admission(&self, s: &State, bytes: u64) -> Result<()> {
+        if !self.new_admission {
+            return Err(Error::Storage);
+        }
         if self.disk_reserve == 0 {
             return Ok(());
         }
