@@ -82,8 +82,8 @@ BEGIN
     -- After verified cutover, unexpected legacy writes are queued and
     -- fail the entire suppression authority closed until projected.
     OR (contracted AND EXISTS(SELECT 1 FROM core.dm_optout))
-    OR (NOT contracted AND (EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target)
-      OR core.dm_optout_active_source(target) IS NOT NULL))
+    OR core.dm_optout_active_source(target) IS NOT NULL
+    OR (NOT contracted AND EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target))
     OR EXISTS(SELECT 1 FROM core.dm_suppression s
        JOIN unnest(versions,tags) AS t(v,tag) ON (s.key_version,s.subject_tag)=(t.v,t.tag));
 END

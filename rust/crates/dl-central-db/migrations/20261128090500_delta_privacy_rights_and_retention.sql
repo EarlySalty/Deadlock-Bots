@@ -424,6 +424,8 @@ CREATE INDEX submission_intents_expiry ON community_clips.submission_intents(exp
 CREATE FUNCTION community_clips.guard_submission_intent() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'submission operation tombstone must not be deleted' USING ERRCODE='23514'; END IF;
+ IF TG_OP='INSERT' AND (NEW.cancelled_at IS NOT NULL OR NEW.consumed_at IS NOT NULL OR NEW.operation_id='00000000-0000-0000-0000-000000000000') THEN RAISE EXCEPTION 'submission must begin pending' USING ERRCODE='23514'; END IF;
  IF TG_OP='UPDATE' AND (
   (NEW.guild_id,NEW.operation_id,NEW.revision,NEW.policy_revision,NEW.expires_epoch,
    NEW.actor_key_version,NEW.actor_binding,NEW.creator_key_version,NEW.creator_binding,NEW.rights_binding,NEW.created_at)
@@ -440,7 +442,7 @@ BEGIN
  THEN RAISE EXCEPTION 'erased submission subject' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $$;
-CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE ON community_clips.submission_intents
+CREATE TRIGGER submission_intent_guard BEFORE INSERT OR UPDATE OR DELETE ON community_clips.submission_intents
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_submission_intent();
 CREATE FUNCTION community_clips.erase_pending_submission_intents() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -456,6 +458,7 @@ REVOKE ALL ON FUNCTION community_clips.guard_submission_intent(),community_clips
 DO $intent$
 BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  REVOKE DELETE,TRUNCATE ON community_clips.submission_intents FROM deadlock;
   GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
   GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at,upload_id) ON community_clips.submission_intents TO deadlock;
  END IF;
@@ -562,8 +565,6 @@ BEGIN
 END
 $native_acl$;
 
--- Identity-only contract. No policy is activated by migration, and the
--- normal service role cannot authorize minimization or manufacture receipts.
 CREATE TABLE community_clips.grant_minimization_policies(
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  role text NOT NULL CHECK(role IN ('actor','creator')),
@@ -592,10 +593,10 @@ CREATE FUNCTION community_clips.guard_minimized_grant() RETURNS trigger
 BEGIN
  IF TG_OP<>'UPDATE' THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
  IF (to_jsonb(NEW)-'actor_id'-'creator_id') IS DISTINCT FROM (to_jsonb(OLD)-'actor_id'-'creator_id')
- OR (NEW.actor_id=OLD.actor_id AND NEW.creator_id=OLD.creator_id)
- OR (NEW.actor_id<>OLD.actor_id AND NEW.creator_id<>OLD.creator_id)
+ OR (NEW.actor_id IS NOT DISTINCT FROM OLD.actor_id AND NEW.creator_id IS NOT DISTINCT FROM OLD.creator_id)
+ OR (NEW.actor_id IS DISTINCT FROM OLD.actor_id AND NEW.creator_id IS DISTINCT FROM OLD.creator_id)
  THEN RAISE EXCEPTION 'immutable community clip evidence' USING ERRCODE='23514'; END IF;
- IF NEW.actor_id<>OLD.actor_id THEN
+ IF NEW.actor_id IS DISTINCT FROM OLD.actor_id THEN
   IF OLD.actor_id !~ '^(discord|twitch):[1-9][0-9]{0,19}$'
    OR NEW.actor_id<>'erased:actor:'||OLD.event_id::text
    OR NOT EXISTS(SELECT 1 FROM community_clips.grant_minimization_receipts WHERE guild_id=OLD.guild_id AND event_id=OLD.event_id AND role='actor')
@@ -684,3 +685,16 @@ BEGIN
  GRANT EXECUTE ON FUNCTION community_clips.website_submission_ready(text) TO deadlock;
  END IF;
 END $web_acl$;
+
+-- Retired operation cannot authorize a new grant after actor minimization.
+CREATE FUNCTION community_clips.reject_minimized_grant_operation_reuse() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $reuse$
+BEGIN
+ IF EXISTS(SELECT 1 FROM community_clips.grant_events e WHERE e.guild_id=NEW.guild_id
+ AND e.idempotency_key=NEW.idempotency_key AND e.actor_id LIKE 'erased:actor:%')
+ THEN RAISE EXCEPTION 'retired grant operation' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $reuse$;
+CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community_clips.grant_events
+ FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
+REVOKE ALL ON FUNCTION community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;

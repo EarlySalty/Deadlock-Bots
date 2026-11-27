@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -91,16 +91,21 @@ impl Central {
                 if grant["ingest_current"].as_bool() == Some(true) {
                     let id: Uuid = serde_json::from_value(grant["grant_id"].clone())
                         .map_err(|_| Error::Storage)?;
-                    if crate::rights::attestation::require_grant(
-                        &mut tx,
+                    // Preserve self-inspection even if a SQL evidence check aborts its savepoint.
+                    let mut check = tx.begin().await.map_err(db)?;
+                    match crate::rights::attestation::require_grant(
+                        &mut check,
                         actor.guild_id.as_str(),
                         id,
                     )
                     .await
-                    .is_err()
                     {
-                        grant["ingest_current"] = json!(false);
-                        grant["evidence"] = Value::Null;
+                        Ok(()) => check.commit().await.map_err(db)?,
+                        Err(_) => {
+                            check.rollback().await.map_err(db)?;
+                            grant["ingest_current"] = json!(false);
+                            grant["evidence"] = Value::Null;
+                        }
                     }
                 }
             }

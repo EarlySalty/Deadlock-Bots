@@ -425,6 +425,7 @@ pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
       .fetch_all(&mut *tx).await.map_err(db)?;
     for (g, e) in &ids {
         project_event(&mut tx, g, *e).await?;
+        verify_event(&mut tx, g, *e).await?;
     }
     tx.commit().await.map_err(db)?;
     Ok(ids.len())
