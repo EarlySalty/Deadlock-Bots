@@ -1473,8 +1473,10 @@ impl Store {
         };
         let mut completed = 0;
         for id in ids {
-            if self.collect(p, id, now(), gate)? {
-                completed += 1;
+            match self.collect(p, id, now(), gate) {
+                Ok(true) => completed += 1,
+                Ok(false) | Err(Error::Forbidden) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(completed)
@@ -1996,7 +1998,7 @@ mod delta_media_deletion_tests {
             state.pending_deletions.insert(
                 second,
                 PendingDeletion {
-                    guild_id: other.guild_id.clone(),
+                    guild: other.guild_id.clone(),
                     checksum: sha.clone(),
                 },
             );
