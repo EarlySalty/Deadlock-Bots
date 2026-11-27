@@ -1251,6 +1251,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100).await.is_err() {
                 tracing::warn!("DM suppression backfill pending");
             }
+            // Raw-ID compaction is bounded and remains disabled until the
+            // independently approved database cutover policy is enabled.
+            if dl_central_db::dm_optout::compact_batch(&privacy_backfill_pool, 100).await.is_err() {
+                tracing::warn!("DM suppression compaction pending");
+            }
             if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50).await.is_err() {
                 tracing::warn!("Grant evidence backfill pending");
             }
