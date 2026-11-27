@@ -406,10 +406,6 @@ mod tests {
             .await
             .expect("Echte Wegwerf-DB");
         let pool = db.pool();
-        // Until QA moves the reserved migration into the SQLx ledger, apply
-        // only this draft to the private test database.
-        sqlx::raw_sql(include_str!("../../dl-central-db/src/delta_privacy_p1_expand.sql"))
-            .execute(pool).await.expect("isolated P1 expand");
         let keys = fixture_keys();
         let remote = Arc::new(Mutex::new(Remote {
             lose_first_response: true,

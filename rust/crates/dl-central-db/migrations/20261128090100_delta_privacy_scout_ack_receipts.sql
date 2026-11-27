@@ -1,5 +1,5 @@
--- DRAFT for reserved A slot 20261128090100, NOT auto-applied.
--- Move verbatim to migrations after QA validates target slots and role layout.
+-- Additive A expand, reserved slot 20261128090100 (QA local-ref preflight PASS).
+-- No productive execution or cutover without migration/role/recovery acceptance.
 -- Never backfill receipts for operations without proof. Existing pending rows remain.
 SET LOCAL lock_timeout = '5s';
 ALTER TABLE community.scout_privacy_outbox
