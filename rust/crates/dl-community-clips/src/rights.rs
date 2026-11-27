@@ -3,6 +3,8 @@ use crate::contract::*;
 pub mod attestation;
 #[path = "delta_privacy_evidence.rs"]
 pub mod evidence;
+#[path = "delta_privacy_restore.rs"]
+pub mod restore;
 #[path = "delta_privacy_retention.rs"]
 pub mod retention;
 use chrono::{DateTime, Utc};
