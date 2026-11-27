@@ -89,6 +89,18 @@ async fn cast(
     .await;
     reply(r)
 }
+async fn manage_view(
+    State(c): State<Context>,
+    Extension(s): Extension<VerifiedSession>,
+) -> Response {
+    let r = async {
+        let actor = fresh_actor(&c.runtime, s).await?;
+        c.identity.ok_or(Error::Storage)?;
+        vote::manage_view(&Store::new(c.runtime.pool.clone()), &actor).await
+    }
+    .await;
+    reply(r)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
@@ -173,7 +185,10 @@ pub(super) fn editorial_router(
     identity: Option<Arc<dyn vote::VoterIdentity>>,
 ) -> Router {
     Router::new()
-        .route("/community-clips/studio/vote/api/contests", post(open))
+        .route(
+            "/community-clips/studio/vote/api/contests",
+            get(manage_view).post(open),
+        )
         .route(
             "/community-clips/studio/vote/api/contests/{id}/finalize",
             post(finalize),
