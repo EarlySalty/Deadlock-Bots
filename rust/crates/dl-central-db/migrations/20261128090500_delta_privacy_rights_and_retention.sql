@@ -298,3 +298,57 @@ DO $r$ BEGIN
 END $r$;
 -- Only the approved review/observation authority may persist these facts;
 -- ordinary editors cannot manufacture the legal anchor or active-project hold.
+
+-- Leaving stops *all* new collection. Prior licensed uses remain valid.
+-- Rejoin observations never restore ingest_current. Only a fresh, explicit
+-- grant event can do so; duplicate operation keys return the retired grant.
+CREATE OR REPLACE FUNCTION community_clips.observe_eligibility(g text,c text,e boolean,observed timestamptz)
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE changed boolean;
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;
+ IF NOT FOUND OR observed>clock_timestamp() OR c !~ '^twitch:[1-9][0-9]{0,19}$'
+ OR EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash(c))
+ THEN RETURN false; END IF;
+ INSERT INTO community_clips.creator_eligibility(guild_id,creator_id,eligible,observed_at)
+ VALUES(g,c,e,observed)
+ ON CONFLICT(guild_id,creator_id) DO UPDATE SET eligible=excluded.eligible,
+ auto_eligible=community_clips.creator_eligibility.auto_eligible AND excluded.eligible,
+ observed_at=excluded.observed_at
+ WHERE community_clips.creator_eligibility.observed_at<excluded.observed_at
+    OR (community_clips.creator_eligibility.observed_at=excluded.observed_at AND NOT excluded.eligible AND community_clips.creator_eligibility.eligible);
+ changed:=FOUND;
+ IF changed AND NOT e THEN
+   UPDATE community_clips.effective_grants SET ingest_current=false
+   WHERE guild_id=g AND creator_id=c AND status='active' AND scope_source_id IS NULL AND ingest_current;
+ END IF;
+ RETURN changed;
+END $$;
+
+-- A direct SQL ingress caller is subject to the same new rights/restore gate
+-- as the service adapter. Keep all existing ingress validation and replay rules.
+ALTER FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea)
+ RENAME TO ingest_twitch_pre_privacy;
+CREATE FUNCTION community_clips.ingest_twitch(g text,eid uuid,req text,grant_ref uuid,grant_rev bigint,
+ src jsonb,manual boolean,fingerprint bytea) RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM community_clips.lock_privacy_fence();
+ PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g AND enabled FOR UPDATE;
+ IF NOT FOUND OR NOT community_clips.grant_attestation_ok(g,grant_ref)
+ THEN RAISE EXCEPTION 'current attested grant required' USING ERRCODE='23514'; END IF;
+ RETURN community_clips.ingest_twitch_pre_privacy(g,eid,req,grant_ref,grant_rev,src,manual,fingerprint);
+END $$;
+-- Keep the delegated original callable only through the checked entry point.
+ALTER FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea)
+ SECURITY DEFINER SET search_path=pg_catalog,pg_temp;
+REVOKE ALL ON FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea),
+ community_clips.ingest_twitch_pre_privacy(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) FROM PUBLIC;
+DO $ingress$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ REVOKE ALL ON FUNCTION community_clips.ingest_twitch_pre_privacy(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) FROM deadlock;
+ GRANT EXECUTE ON FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) TO deadlock;
+ END IF;
+END
+$ingress$;

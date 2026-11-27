@@ -126,6 +126,22 @@ impl Central {
                 return Err(Error::Rights);
             }
             crate::rights::attestation::require_grant(&mut tx, g, id).await?;
+            // A replay cannot reactivate a grant retired on membership loss.
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+              SELECT 1 FROM community_clips.effective_grants a
+              JOIN community_clips.creator_eligibility e USING(guild_id,creator_id)
+              WHERE a.guild_id=$1 AND a.grant_id=$2 AND a.ingest_current
+              AND e.eligible AND e.observed_at>clock_timestamp()-interval '5 minutes')",
+            )
+            .bind(g)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if !current {
+                return Err(Error::Rights);
+            }
             id
         } else {
             let event = Uuid::new_v4();
