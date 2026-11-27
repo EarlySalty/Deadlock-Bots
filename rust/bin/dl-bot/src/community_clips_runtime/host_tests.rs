@@ -153,6 +153,33 @@ async fn studio_local_host_auth_and_fanout() {
         None,
     )
     .unwrap();
+    // Same-origin audience separation must remain effective even when the same
+    // browser sends both __Host cookies to either listener.
+    let same_origin_studio = Host { origin: USER_ORIGIN.into(), ..h.clone() };
+    let same_origin_self = Host {
+        origin: USER_ORIGIN.into(),
+        editorial: false,
+        ..h.clone()
+    };
+    let fixture_secret = token();
+    assert_ne!(same_origin_studio.session_cookie(), same_origin_self.session_cookie());
+    assert_ne!(same_origin_studio.oauth_cookie(), same_origin_self.oauth_cookie());
+    assert_ne!(same_origin_studio.callback_path(), same_origin_self.callback_path());
+    assert_ne!(bound_hash(&same_origin_studio, "session", &fixture_secret),
+               bound_hash(&same_origin_self, "session", &fixture_secret));
+    assert_ne!(csrf_token(&same_origin_studio, &fixture_secret),
+               csrf_token(&same_origin_self, &fixture_secret));
+    let shared_app = build(same_origin_studio.clone(), Some((
+        Arc::new(e::export::Signer::new(vec![7; 32]).unwrap()), 10_000_000,
+    ))).unwrap();
+    let shared_cookie = format!("{}={}", same_origin_self.session_cookie(), fixture_secret);
+    let response = shared_app.oneshot(HttpRequest::builder()
+        .uri(same_origin_studio.session_path())
+        .header("Host", "deutsche-deadlock-community.de")
+        .header("Cookie", shared_cookie)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()["cache-control"], "no-store");
     let app = build(
         h,
         Some((
@@ -301,7 +328,7 @@ async fn studio_local_host_auth_and_fanout() {
         StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
     ));
     assert!(permitted_origin(USER_ORIGIN, USER_ORIGIN, false));
-    assert!(!permitted_origin(USER_ORIGIN, USER_ORIGIN, true));
+    assert!(permitted_origin(USER_ORIGIN, USER_ORIGIN, true));
     assert!(!permitted_origin(
         "https://example.invalid",
         "https://other.invalid",
