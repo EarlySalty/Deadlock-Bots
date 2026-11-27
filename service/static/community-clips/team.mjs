@@ -13,7 +13,7 @@ async function refresh(){
  if(busy||document.hidden)return;
  busy=true;const n=++epoch;
  try{
-  const [{csrf_token},{data}]=await Promise.all([req('session'),req('team/inbox')]);
+  const [{csrf_token},{data}]=await Promise.all([req('studio/session'),req('team/inbox')]);
   if(n!==epoch||document.hidden)return;
   reset();
   for(const [k,v] of Object.entries({...data.health,...data.storage,active_issues:data.active_issues})){
