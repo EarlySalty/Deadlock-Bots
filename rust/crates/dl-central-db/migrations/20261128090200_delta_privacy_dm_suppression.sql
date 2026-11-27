@@ -49,7 +49,8 @@ BEGIN
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags) THEN
    RAISE EXCEPTION 'DM suppression policy unavailable' USING ERRCODE='55000';
  END IF;
- RETURN EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target)
+ RETURN EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=target AND (opted_out OR deleted_at IS NOT NULL))
+    OR EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target)
     OR core.dm_optout_active_source(target) IS NOT NULL
     OR EXISTS(SELECT 1 FROM core.dm_suppression s
        JOIN unnest(versions,tags) AS t(v,tag) ON (s.key_version,s.subject_tag)=(t.v,t.tag));
@@ -166,7 +167,7 @@ BEGIN
  PERFORM 1 FROM core.dm_suppression_policy WHERE singleton FOR SHARE;
  IF target IS NULL OR target<=0 OR NOT core.dm_suppression_keys_valid(versions,tags)
  OR expected IS NULL OR operation IS NULL OR expected::uuid::text<>expected OR operation::uuid::text<>operation
- OR cardinality(proofs)<>cardinality(versions)
+ OR proofs IS NULL OR cardinality(proofs)<>cardinality(versions)
  OR EXISTS(SELECT 1 FROM unnest(proofs) AS p(tag) WHERE tag IS NULL OR octet_length(tag)<>32)
  OR NOT EXISTS(SELECT 1 FROM core.dm_suppression_policy WHERE singleton AND active_version=active)
  THEN RETURN false; END IF;
@@ -191,6 +192,7 @@ REVOKE ALL ON FUNCTION core.dm_suppression_consent_generation(bigint,integer[],b
  core.dm_suppression_confirm(bigint,integer[],bytea[],bytea[],integer,text,text) FROM PUBLIC;
 DO $consent_roles$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+  REVOKE DELETE,TRUNCATE ON core.dm_optout FROM deadlock;
   REVOKE EXECUTE ON FUNCTION core.dm_suppression_clear(bigint,integer[],bytea[]) FROM deadlock;
   GRANT EXECUTE ON FUNCTION core.dm_suppression_consent_generation(bigint,integer[],bytea[]),
    core.dm_suppression_confirm(bigint,integer[],bytea[],bytea[],integer,text,text) TO deadlock;
