@@ -12,9 +12,9 @@ use a::{
     submission::{self, CanonicalSubmission, ReviewedSubmission, SourceInput, Submission},
 };
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, Method, Request, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
@@ -24,7 +24,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use std::sync::Arc;
-use tower::Service;
 use uuid::Uuid;
 use web::{Configuration, Phase, PortError, Status, SubmissionPort};
 
@@ -378,74 +377,35 @@ impl Binding {
             authority,
         })
     }
-    // Use the existing private in-process Media router. It is never mounted
-    // publicly; only the already authenticated WEB action supplies VerifiedMedia.
-    async fn media_call(
+    // MEDIA's actual in-process facade. Blocking scanner, probe and disk work
+    // never run on an async reactor. Error::Busy stays distinct from Limit.
+    async fn media_call<T: Send + 'static>(
         &self,
-        p: &e::Principal,
-        op: Uuid,
-        tail: &str,
-        method: Method,
-        body: Bytes,
-        offset: Option<u64>,
-    ) -> Result<Value, PortError> {
-        if p.guild_id != self.policy.runtime.guild {
-            return Err(Error::NotFound.into());
-        }
-        let uri = format!(
-            "/api/community-clips/v1/guilds/{}/submission-media/{}{}",
-            p.guild_id, op, tail
-        );
-        let mut req = Request::builder().uri(uri).method(method);
-        if let Some(n) = offset {
-            req = req
-                .header("content-type", "application/offset+octet-stream")
-                .header("upload-offset", n.to_string());
-        }
-        let mut req = req.body(Body::from(body)).map_err(|_| Error::Invalid)?;
-        req.extensions_mut()
-            .insert(e::api::VerifiedMedia(p.clone()));
-        let response = self
-            .api
-            .clone()
-            .router()
-            .call(req)
+        f: impl FnOnce(media::SubmissionApi) -> e::Result<T> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let api = self.api.clone();
+        tokio::task::spawn_blocking(move || f(api))
             .await
-            .map_err(|_| Error::Storage)?;
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 32 * 1024)
-            .await
-            .map_err(|_| Error::Storage)?;
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if status == StatusCode::SERVICE_UNAVAILABLE && body["code"] == "media_busy" {
-            return Err(PortError::Busy);
-        }
-        if status == StatusCode::PAYLOAD_TOO_LARGE {
-            return Err(PortError::Limit);
-        }
-        if !status.is_success() {
-            return Err(match status {
-                StatusCode::NOT_FOUND => Error::NotFound,
-                StatusCode::FORBIDDEN => Error::Forbidden,
-                StatusCode::CONFLICT => Error::Rights,
-                StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST => Error::Media,
-                _ => Error::Storage,
-            }
-            .into());
-        }
-        body.get("data").cloned().ok_or(Error::Storage.into())
+            .map_err(|_| Error::Storage)?
+            .map_err(|e| match e {
+                e::Error::Busy => PortError::Busy,
+                e::Error::Limit => PortError::Limit,
+                other => PortError::Contract(me(other)),
+            })
     }
-    fn upload_status(op: Uuid, v: &Value) -> Result<Status, PortError> {
-        let off = v["offset"].as_u64().ok_or(Error::Storage)?;
-        let chunk = v["chunk_bytes"].as_u64().unwrap_or(e::store::CHUNK_BYTES);
-        if chunk == 0 || chunk > e::store::CHUNK_BYTES {
+    fn upload_status(op: Uuid, v: &e::store::UploadStatus) -> Result<Status, PortError> {
+        if v.chunk_bytes == 0 || v.chunk_bytes > e::store::CHUNK_BYTES {
             return Err(Error::Storage.into());
         }
         Ok(Status {
             operation_id: op,
-            phase: Phase::Uploading,
-            offset: off.to_string(),
-            chunk_bytes: u32::try_from(chunk).map_err(|_| Error::Storage)?,
+            phase: if v.completed.is_some() {
+                Phase::Processing
+            } else {
+                Phase::Uploading
+            },
+            offset: v.offset.to_string(),
+            chunk_bytes: u32::try_from(v.chunk_bytes).map_err(|_| Error::Storage)?,
             reason_code: None,
         })
     }
@@ -619,12 +579,9 @@ impl SubmissionPort for Binding {
         if row.upload_id.is_some() {
             return self.status(actor, op).await;
         }
-        let v = self
-            .media_call(&p, op, "/uploads", Method::POST, Bytes::new(), None)
-            .await?;
-        let upload: Uuid =
-            serde_json::from_value(v["upload_id"].clone()).map_err(|_| Error::Storage)?;
-        self.save_upload(&p, op, upload).await?;
+        let p2 = p.clone();
+        let v = self.media_call(move |api| api.begin_file(&p2, op)).await?;
+        self.save_upload(&p, op, v.upload_id).await?;
         Self::upload_status(op, &v)
     }
     async fn status(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
@@ -643,17 +600,10 @@ impl SubmissionPort for Binding {
                 bytes,
             );
         }
-        let upload = row.upload_id.ok_or(Error::Rights)?;
-        let v = self
-            .media_call(
-                &p,
-                op,
-                &format!("/uploads/{upload}"),
-                Method::GET,
-                Bytes::new(),
-                None,
-            )
-            .await?;
+        let v = self.media_call(move |api| api.file_status(&p, op)).await?;
+        if row.upload_id.is_some_and(|id| id != v.upload_id) {
+            return Err(Error::Rights.into());
+        }
         Self::upload_status(op, &v)
     }
     async fn chunk(
@@ -668,17 +618,12 @@ impl SubmissionPort for Binding {
         if receipt.is_some() {
             return Err(Error::Rights.into());
         }
-        let upload = row.upload_id.ok_or(Error::NotFound)?;
         let v = self
-            .media_call(
-                &p,
-                op,
-                &format!("/uploads/{upload}"),
-                Method::PATCH,
-                bytes,
-                Some(offset),
-            )
+            .media_call(move |api| api.append_file(&p, op, offset, &bytes))
             .await?;
+        if row.upload_id.is_some_and(|id| id != v.upload_id) {
+            return Err(Error::Rights.into());
+        }
         Self::upload_status(op, &v)
     }
     async fn complete(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
@@ -693,16 +638,8 @@ impl SubmissionPort for Binding {
             }
             return Self::phase(op, Phase::Quarantined, bytes);
         }
-        let upload = row.upload_id.ok_or(Error::NotFound)?;
-        self.media_call(
-            &p,
-            op,
-            &format!("/uploads/{upload}/complete"),
-            Method::POST,
-            Bytes::new(),
-            None,
-        )
-        .await?;
+        self.media_call(move |api| api.complete_file(&p, op))
+            .await?;
         self.status(actor, op).await
     }
 }
