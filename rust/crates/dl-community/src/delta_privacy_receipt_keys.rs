@@ -1,9 +1,9 @@
 //! Purpose-specific key ring for Scout ACK receipts. The caller supplies the
 //! protected Infisical/KMS snapshot; no environment fallback or default key.
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type ReceiptMac = Hmac<Sha256>;
 
@@ -30,11 +30,16 @@ impl ReceiptKeys {
         let config: KeyRingConfig =
             serde_json::from_str(value).map_err(|_| "invalid Scout receipt key configuration")?;
         let mut keys = BTreeMap::new();
+        let mut used = BTreeSet::new();
         for entry in config.keys {
             let raw = STANDARD
                 .decode(entry.key_base64)
                 .map_err(|_| "invalid Scout receipt key configuration")?;
-            if entry.version <= 0 || raw.len() != 32 || keys.contains_key(&entry.version) {
+            if entry.version <= 0
+                || raw.len() != 32
+                || keys.contains_key(&entry.version)
+                || !used.insert(raw.clone())
+            {
                 return Err("invalid Scout receipt key configuration");
             }
             let mac = ReceiptMac::new_from_slice(&raw)
@@ -84,12 +89,21 @@ mod tests {
     use super::*;
 
     fn ring(active: i32, versions: &[i32]) -> ReceiptKeys {
-        let keys = versions.iter().map(|v| serde_json::json!({
-            "version":v, "key_base64":STANDARD.encode([*v as u8;32])
-        })).collect::<Vec<_>>();
-        ReceiptKeys::from_protected_snapshot(&serde_json::json!({
-            "active_version":active,"keys":keys
-        }).to_string()).unwrap()
+        let keys = versions
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "version":v, "key_base64":STANDARD.encode([*v as u8;32])
+                })
+            })
+            .collect::<Vec<_>>();
+        ReceiptKeys::from_protected_snapshot(
+            &serde_json::json!({
+                "active_version":active,"keys":keys
+            })
+            .to_string(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -108,14 +122,22 @@ mod tests {
     #[test]
     fn invalid_key_configuration_has_no_fallback() {
         assert!(ReceiptKeys::from_protected_snapshot("{}").is_err());
-        assert!(ReceiptKeys::from_protected_snapshot(
-            &serde_json::json!({"active_version":2,"keys":[{"version":1,
-                "key_base64":STANDARD.encode([1u8;32])}]}).to_string()
-        ).is_err());
-        assert!(ReceiptKeys::from_protected_snapshot(
-            &serde_json::json!({"active_version":1,"keys":[{"version":1,
+        assert!(
+            ReceiptKeys::from_protected_snapshot(
+                &serde_json::json!({"active_version":2,"keys":[{"version":1,
+                "key_base64":STANDARD.encode([1u8;32])}]})
+                .to_string()
+            )
+            .is_err()
+        );
+        assert!(
+            ReceiptKeys::from_protected_snapshot(
+                &serde_json::json!({"active_version":1,"keys":[{"version":1,
                 "key_base64":STANDARD.encode([1u8;32])},{"version":1,
-                "key_base64":STANDARD.encode([2u8;32])}]}).to_string()
-        ).is_err());
+                "key_base64":STANDARD.encode([2u8;32])}]})
+                .to_string()
+            )
+            .is_err()
+        );
     }
 }
