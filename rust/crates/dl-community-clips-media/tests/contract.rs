@@ -1054,3 +1054,127 @@ fn mandatory_scan_quarantine_survives_restart() {
     let a = upload(&s, &p, g.as_ref(), project, &good, Kind::FinalVideo);
     assert_eq!(a.checksum, sha256(&good));
 }
+
+struct ExportFixture {
+    gate: Arc<Authority>,
+    id: Uuid,
+    raw: String,
+}
+impl Gate for ExportFixture {
+    fn allowed(&self, c: &Check<'_>) -> Result<()> {
+        self.gate.allowed(c)?;
+        if c.action != Action::Export
+            || c.resource != self.id
+            || c.principal.guild_id != "100"
+            || c.revision != Some(3)
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+}
+impl e::api::Authority for ExportFixture {
+    fn project_revision(&self, _: &Principal, _: Uuid) -> Result<u64> {
+        Err(Error::NotFound)
+    }
+    fn preview(&self, _: &Principal, _: Uuid) -> Result<(Uuid, u64)> {
+        Err(Error::NotFound)
+    }
+    fn export_snapshot(&self, p: &Principal, id: Uuid) -> Result<ExportSnapshot> {
+        self.allowed(&Check {
+            principal: p,
+            action: Action::Export,
+            resource: id,
+            revision: Some(3),
+            asset: None,
+            lease: None,
+        })?;
+        Ok(ExportSnapshot {
+            export_id: id,
+            manifest_hash: sha256(self.raw.as_bytes()),
+            canonical_json: self.raw.clone(),
+            expires_at: now() + 300,
+        })
+    }
+    fn branding(&self, _: &Principal) -> Result<Branding> {
+        Ok(Branding::default())
+    }
+}
+#[tokio::test]
+async fn export_slot_contention_http_413_reproduction() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        Extension,
+    };
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir);
+    let p = principal("100");
+    let gate = Authority::new();
+    let asset = original(
+        &s,
+        &p,
+        gate.as_ref(),
+        &fs::read(&fixtures().landscape).unwrap(),
+    );
+    let raw=json!({"guild_id":"100","project_id":Uuid::new_v4(),"revision":3,"items":[{"item_id":Uuid::new_v4(),"clip_id":Uuid::new_v4(),"position":1,"note":"soak","grant_id":Uuid::new_v4(),"grant_revision":1,"license_version":"ddc-v1","credit":{"name":"Fixture","platform":"twitch","profile_url":null},"asset_ref":asset.asset_ref,"checksum":asset.checksum}]}).to_string();
+    let fixture = Arc::new(ExportFixture {
+        gate: gate.clone(),
+        id: Uuid::new_v4(),
+        raw,
+    });
+    let router = |max_zip_bytes| {
+        e::api::MediaApi {
+            worker: Arc::new(MediaWorker {
+                store: s.clone(),
+                probe: sandbox(),
+            }),
+            gate: fixture.clone(),
+            authority: fixture.clone(),
+            central: Arc::new(Ledger {
+                count: std::sync::Mutex::new(vec![]),
+                fail: AtomicBool::new(false),
+            }),
+            signer: Arc::new(Signer::new(vec![1; 32]).unwrap()),
+            max_zip_bytes,
+        }
+        .router()
+        .layer(Extension(e::api::VerifiedMedia(p.clone())))
+    };
+    let path = format!(
+        "/api/community-clips/v1/guilds/100/exports/{}/download",
+        fixture.id
+    );
+    let req = || Request::get(&path).body(Body::empty()).unwrap();
+    let a = router(10_000_000);
+    let r = a.clone().oneshot(req()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let zip = to_bytes(r.into_body(), 10_000_000).await.unwrap();
+    assert!(zip.starts_with(b"PK"));
+    println!(
+        "valid ZIP bytes={}, asset={}, manifest={}",
+        zip.len(),
+        asset.size_bytes,
+        fixture.raw.len()
+    );
+    let slots = (0..8).map(|_| s.slot().unwrap()).collect::<Vec<_>>();
+    let r = a.clone().oneshot(req()).await.unwrap();
+    let status = r.status();
+    let body = to_bytes(r.into_body(), 65536).await.unwrap();
+    println!(
+        "all eight slots held: {status} {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    drop(slots);
+    let r = a.oneshot(req()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(to_bytes(r.into_body(), 10_000_000)
+        .await
+        .unwrap()
+        .starts_with(b"PK"));
+    let r = router(1).oneshot(req()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    println!("true ZIP cap=1: 413; release slots: 200");
+}
