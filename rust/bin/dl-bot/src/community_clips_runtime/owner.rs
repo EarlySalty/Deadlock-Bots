@@ -156,13 +156,22 @@ async fn panel(
         pool: r.pool.clone(),
         discord: r.discord.clone(),
     });
-    match discord_clips::pg_authority::handle_owner_panel(
+    use discord_clips::dispatch_adapter::SettingsPort as _;
+    let web_ready = match discord_clips::pg_authority::PgSettings(r.pool.clone())
+        .web_submission_ready(&r.guild)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match discord_clips::pg_authority::handle_owner_panel_mode(
         r.pool.clone(),
         r.discord.clone(),
         links,
         &r.guild,
         &owner,
         p.revision,
+        web_ready,
     )
     .await
     {

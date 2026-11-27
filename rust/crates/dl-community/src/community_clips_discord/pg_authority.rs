@@ -47,6 +47,12 @@ impl SettingsPort for PgSettings {
     async fn settings(&self, guild: &str) -> Result<Settings, Error> {
         Ok(self.load(guild).await?.0)
     }
+    async fn web_submission_ready(&self, guild: &str) -> Result<bool, Error> {
+        // Cutover is an independently approved release receipt, not an
+        // inference from the presence of a website route. No runtime writer.
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.submission_cutovers WHERE guild_id=$1 AND website_ready_at<=clock_timestamp())")
+            .bind(guild).fetch_one(&self.0).await.map_err(db)
+    }
     async fn native_policy(&self, guild: &str) -> Result<Option<NativePolicy>, Error> {
         let (version,revision,wording_hash):(String,i64,String)=sqlx::query_as("SELECT p.license_version,p.revision,encode(p.wording_hash,'hex') FROM community_clips.grant_attestation_policies p JOIN community_clips.guild_settings s ON s.guild_id=p.guild_id JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(p.guild_id,p.license_version) WHERE p.guild_id=$1 AND s.enabled AND s.current_license_version=p.license_version AND p.active AND p.approved_at IS NOT NULL AND p.revoked_at IS NULL AND l.approved_at IS NOT NULL AND p.wording_hash=l.wording_hash AND community_clips.privacy_restore_ready()").bind(guild).fetch_optional(&self.0).await.map_err(db)?.ok_or(Error::Disabled)?;
         Ok(Some(NativePolicy {

@@ -195,8 +195,8 @@ fn member(actor: &Actor, guild: &Snowflake) -> Result<(), Error> {
 }
 async fn member_gate(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> Result<(), Error> {
     member(actor, &actor.guild_id)?;
-    let enabled: bool=sqlx::query_scalar("SELECT enabled AND community_clips.privacy_restore_ready() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2)) FROM community_clips.guild_settings WHERE guild_id=$1")
-        .bind(actor.guild_id.as_str()).bind(actor.actor_id.as_str()).fetch_one(&mut **tx).await.map_err(db)?;
+    let enabled: bool=sqlx::query_scalar("SELECT enabled AND community_clips.privacy_restore_ready() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($2)) AND NOT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$3 AND (opted_out OR deleted_at IS NOT NULL)) FROM community_clips.guild_settings WHERE guild_id=$1")
+        .bind(actor.guild_id.as_str()).bind(actor.actor_id.as_str()).bind(actor.discord_user_id.as_ref().ok_or(Error::Unauthenticated)?.as_str().parse::<i64>().map_err(|_|Error::Forbidden)?).fetch_one(&mut **tx).await.map_err(db)?;
     if !enabled {
         return Err(Error::Forbidden);
     }
@@ -220,51 +220,144 @@ pub async fn open_from_confirmation(
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
+    let id = open_locked(
+        &mut tx,
+        g,
+        publication,
+        event,
+        generation,
+        policy,
+        key_version,
+    )
+    .await?
+    .ok_or(Error::Rights)?;
+    tx.commit().await.map_err(db)?;
+    Ok(id)
+}
+async fn open_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    g: &str,
+    publication: Uuid,
+    event: Uuid,
+    generation: i64,
+    policy: i64,
+    key_version: i32,
+) -> Result<Option<Uuid>, Error> {
     let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,k.public_at FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.publication_public_confirmations k USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND k.public_at<=clock_timestamp() AND k.event_id=$4 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL)")
-        .bind(g).bind(publication).bind(generation).bind(event).fetch_optional(&mut *tx).await.map_err(db)?;
+        .bind(g).bind(publication).bind(generation).bind(event).fetch_optional(&mut **tx).await.map_err(db)?;
     let (manifest_hash, confirmed_at) = proof.ok_or(Error::Rights)?;
     let previous:Option<(Uuid,Uuid,i64,i32)>=sqlx::query_as("SELECT contest_id,confirmation_event,policy_version,voter_key_version FROM community_clips.web_vote_contests WHERE guild_id=$1 AND publication_id=$2 AND generation=$3")
-        .bind(g).bind(publication).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?;
+        .bind(g).bind(publication).bind(generation).fetch_optional(&mut **tx).await.map_err(db)?;
     if let Some((id, e, p, k)) = previous {
         // Key rotation never rewrites the key version pinned by an existing contest.
         if (e, p) != (event, policy) || k <= 0 {
             return Err(Error::Rights);
         }
-        tx.commit().await.map_err(db)?;
-        return Ok(id);
+        return Ok(Some(id));
     }
     let duration: i32=sqlx::query_scalar("SELECT duration_seconds FROM community_clips.web_vote_policies WHERE guild_id=$1 AND version=$2 AND approved_at<=clock_timestamp()")
-        .bind(g).bind(policy).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
-    let candidates: Vec<(Uuid,i32)>=sqlx::query_as("SELECT i.clip_id,min(i.position) FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id ORDER BY min(i.position)")
-        .bind(g).bind(publication).fetch_all(&mut *tx).await.map_err(db)?;
+        .bind(g).bind(policy).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)?;
+    let candidates: Vec<(Uuid,i32)>=sqlx::query_as("SELECT i.clip_id,min(i.position) FROM community_clips.publication_items i JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE i.guild_id=$1 AND i.publication_id=$2 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) GROUP BY i.clip_id ORDER BY min(i.position)")
+        .bind(g).bind(publication).fetch_all(&mut **tx).await.map_err(db)?;
     if candidates.len() < 2 {
-        return Err(Error::Rights);
+        return Ok(None);
     }
     let closes = confirmed_at
         .checked_add_signed(chrono::Duration::seconds(i64::from(duration)))
         .ok_or(Error::Storage)?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
     if now >= closes {
-        return Err(Error::Rights);
+        return Ok(None);
     }
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.web_vote_contests(guild_id,contest_id,publication_id,generation,confirmation_event,manifest_hash,policy_version,voter_key_version,opens_at,closes_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9+make_interval(secs=>$10::double precision))")
-        .bind(g).bind(id).bind(publication).bind(generation).bind(event).bind(manifest_hash).bind(policy).bind(key_version).bind(confirmed_at).bind(f64::from(duration)).execute(&mut *tx).await.map_err(db)?;
+        .bind(g).bind(id).bind(publication).bind(generation).bind(event).bind(manifest_hash).bind(policy).bind(key_version).bind(confirmed_at).bind(f64::from(duration)).execute(&mut **tx).await.map_err(db)?;
     for (clip, pos) in candidates {
         sqlx::query("INSERT INTO community_clips.web_vote_candidates VALUES($1,$2,$3,$4)")
             .bind(g)
             .bind(id)
             .bind(clip)
             .bind(pos)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db)?;
     }
+    Ok(Some(id))
+}
+
+/// Trusted fanout entry point. No synthetic owner identity, client policy or
+/// public URL is authority. The leased announcement, current confirmation and
+/// approved cutover select a durable mode in one privacy/guild transaction.
+/// A stopped website after cutover defers delivery instead of starting a poll.
+pub async fn announcement_mode(
+    store: &Store,
+    guild: &Snowflake,
+    event: Uuid,
+    lease_generation: i64,
+    identity: Option<&dyn VoterIdentity>,
+    host_ready: bool,
+) -> Result<bool, Error> {
+    let g = guild.as_str();
+    let mut tx = store.lock(guild).await?;
+    let payload: Value=sqlx::query_scalar("SELECT o.payload FROM community_clips.outbox o JOIN community_clips.guild_settings s USING(guild_id) WHERE o.guild_id=$1 AND o.event_id=$2 AND o.event_type='discord.announce' AND o.lease_generation=$3 AND o.lease_until>clock_timestamp() AND o.delivered_at IS NULL AND NOT o.dead_letter AND s.enabled AND community_clips.privacy_restore_ready() FOR UPDATE OF o")
+        .bind(g).bind(event).bind(lease_generation).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+    let publication: Uuid =
+        serde_json::from_value(payload["publication_id"].clone()).map_err(|_| Error::Invalid)?;
+    let previous:Option<(Uuid,String,Option<i64>,Option<Uuid>)>=sqlx::query_as("SELECT announcement_event,mode,policy_version,confirmation_event FROM community_clips.web_vote_dispatch_modes WHERE guild_id=$1 AND publication_id=$2")
+        .bind(g).bind(publication).fetch_optional(&mut *tx).await.map_err(db)?;
+    let (mode, policy, confirmation) = if let Some((old, mode, policy, confirmation)) = previous {
+        if old != event {
+            return Err(Error::Rights);
+        }
+        (mode, policy, confirmation)
+    } else {
+        let approved:Option<i64>=sqlx::query_scalar("SELECT policy_version FROM community_clips.web_vote_cutovers WHERE guild_id=$1 AND approved_at<=clock_timestamp() FOR SHARE")
+            .bind(g).fetch_optional(&mut *tx).await.map_err(db)?;
+        // A legacy native effect must drain under its original body. No
+        // second announcement or replacement poll is created at cutover.
+        let legacy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.discord_effects WHERE guild_id=$1 AND operation=ANY($2::text[]))")
+            .bind(g).bind(vec![format!("announce:{publication}"),format!("poll:{publication}")]).fetch_one(&mut *tx).await.map_err(db)?;
+        if approved.is_none() || legacy {
+            ("native".to_owned(), None, None)
+        } else {
+            let confirmation:Uuid=sqlx::query_scalar("SELECT k.event_id FROM community_clips.publication_public_confirmations k JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_intents i USING(guild_id,publication_id) WHERE k.guild_id=$1 AND k.publication_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url=$3 AND k.video_id=p.video_id AND k.generation=p.lease_generation AND k.content_identity=i.content_identity")
+                .bind(g).bind(publication).bind(payload["public_url"].as_str().ok_or(Error::Invalid)?).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+            ("web".to_owned(), approved, Some(confirmation))
+        }
+    };
+    if mode == "web" {
+        if !host_ready {
+            return Err(Error::Storage);
+        }
+        let key = identity.ok_or(Error::Storage)?.active_key_version().await?;
+        if key <= 0 {
+            return Err(Error::Storage);
+        }
+        let confirmation = confirmation.ok_or(Error::Storage)?;
+        let generation:i64=sqlx::query_scalar("SELECT generation FROM community_clips.publication_public_confirmations WHERE guild_id=$1 AND publication_id=$2 AND event_id=$3")
+            .bind(g).bind(publication).bind(confirmation).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
+        // Fewer than two eligible candidates or an elapsed interval means
+        // no contest, not a fresh native poll. The website shows no voting.
+        open_locked(
+            &mut tx,
+            g,
+            publication,
+            confirmation,
+            generation,
+            policy.ok_or(Error::Storage)?,
+            key,
+        )
+        .await?;
+    } else if mode != "native" {
+        return Err(Error::Storage);
+    }
+    sqlx::query("INSERT INTO community_clips.web_vote_dispatch_modes(guild_id,publication_id,announcement_event,mode,policy_version,confirmation_event) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(guild_id,publication_id) DO NOTHING")
+        .bind(g).bind(publication).bind(event).bind(&mode).bind(policy).bind(confirmation).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(id)
+    Ok(mode == "web")
 }
 #[derive(sqlx::FromRow)]
 struct Contest {
@@ -289,7 +382,7 @@ async fn eligible(
     id: Uuid,
     pub_id: Uuid,
 ) -> Result<Vec<(Uuid, i32)>, Error> {
-    sqlx::query_as("SELECT DISTINCT v.clip_id,v.position FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
+    sqlx::query_as("SELECT DISTINCT v.clip_id,v.position FROM community_clips.web_vote_candidates v JOIN community_clips.publication_items i ON (i.guild_id,i.clip_id)=(v.guild_id,v.clip_id) JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(i.guild_id,i.clip_id,i.grant_id) JOIN community_clips.effective_grants e ON (e.guild_id,e.grant_id)=(i.guild_id,i.grant_id) WHERE v.guild_id=$1 AND v.contest_id=$2 AND i.publication_id=$3 AND c.rights='active' AND e.status='active' AND i.grant_revision=e.revision AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) ORDER BY v.position")
         .bind(g).bind(id).bind(pub_id).fetch_all(&mut **tx).await.map_err(db)
 }
 fn selections(mut ids: Vec<Uuid>, max: i16) -> Result<Vec<Uuid>, Error> {
