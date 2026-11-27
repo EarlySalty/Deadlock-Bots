@@ -29,8 +29,14 @@ pub fn router(pool: sqlx::PgPool) -> Router {
             get(settings),
         )
         .route("/api/community-clips/v1/guilds/{guild}/clips", get(clips))
-        .route("/api/community-clips/v1/guilds/{guild}/clips/bulk",post(bulk_clips))
-        .route("/api/community-clips/v1/guilds/{guild}/clips/{id}/annotations",patch(annotate))
+        .route(
+            "/api/community-clips/v1/guilds/{guild}/clips/bulk",
+            post(bulk_clips),
+        )
+        .route(
+            "/api/community-clips/v1/guilds/{guild}/clips/{id}/annotations",
+            patch(annotate),
+        )
         .route(
             "/api/community-clips/v1/guilds/{guild}/clips/{id}",
             get(clip),
@@ -162,11 +168,14 @@ async fn submission(
         );
         return r;
     }
-    response(async {
-        let resolver = resolver.ok_or(Error::Storage)?.0;
-        let resolved = resolver.resolve_operation(&a, key, &input).await?;
-        crate::submission::submit(&e.pool, &a, key, &input, resolved).await
-    }.await)
+    response(
+        async {
+            let resolver = resolver.ok_or(Error::Storage)?.0;
+            let resolved = resolver.resolve_operation(&a, key, &input).await?;
+            crate::submission::submit(&e.pool, &a, key, &input, resolved).await
+        }
+        .await,
+    )
 }
 async fn settings(
     State(e): State<Editor>,
@@ -572,12 +581,63 @@ async fn self_grants(
 }
 
 #[derive(Deserialize)]
-struct Annotation{revision:u64,tags:Vec<String>,clip_note:String}
-async fn annotate(State(e):State<Editor>,Path((g,id)):Path<(String,String)>,a:Option<Extension<Actor>>,h:HeaderMap,b:Result<Json<Annotation>,JsonRejection>)->HttpResponse{
- response(async{let a=actor(&g,a)?;let b=body(b)?;e.command(&a,key(&h)?,Command::Annotate{clip:uuid(&id)?,revision:b.revision,tags:b.tags,clip_note:b.clip_note}).await}.await)
+struct Annotation {
+    revision: u64,
+    tags: Vec<String>,
+    clip_note: String,
+}
+async fn annotate(
+    State(e): State<Editor>,
+    Path((g, id)): Path<(String, String)>,
+    a: Option<Extension<Actor>>,
+    h: HeaderMap,
+    b: Result<Json<Annotation>, JsonRejection>,
+) -> HttpResponse {
+    response(
+        async {
+            let a = actor(&g, a)?;
+            let b = body(b)?;
+            e.command(
+                &a,
+                key(&h)?,
+                Command::Annotate {
+                    clip: uuid(&id)?,
+                    revision: b.revision,
+                    tags: b.tags,
+                    clip_note: b.clip_note,
+                },
+            )
+            .await
+        }
+        .await,
+    )
 }
 #[derive(Deserialize)]
-struct Bulk{action:String,clips:Vec<crate::editor::ClipRevision>}
-async fn bulk_clips(State(e):State<Editor>,Path(g):Path<String>,a:Option<Extension<Actor>>,h:HeaderMap,b:Result<Json<Bulk>,JsonRejection>)->HttpResponse{
- response(async{let a=actor(&g,a)?;let b=body(b)?;e.command(&a,key(&h)?,Command::BulkClip{action:b.action,clips:b.clips}).await}.await)
+struct Bulk {
+    action: String,
+    clips: Vec<crate::editor::ClipRevision>,
+}
+async fn bulk_clips(
+    State(e): State<Editor>,
+    Path(g): Path<String>,
+    a: Option<Extension<Actor>>,
+    h: HeaderMap,
+    b: Result<Json<Bulk>, JsonRejection>,
+) -> HttpResponse {
+    response(
+        async {
+            let a = actor(&g, a)?;
+            let b = body(b)?;
+            e.command(
+                &a,
+                key(&h)?,
+                Command::BulkClip {
+                    action: b.action,
+                    clips: b.clips,
+                },
+            )
+            .await
+        }
+        .await,
+    )
 }

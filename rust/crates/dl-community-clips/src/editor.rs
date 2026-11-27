@@ -71,9 +71,21 @@ pub enum Command {
         action: String,
         revision: u64,
     },
-    Annotate { clip:Uuid, revision:u64, tags:Vec<String>, clip_note:String },
-    BulkClip { action:String, clips:Vec<ClipRevision> },
-    Assign { project:Uuid, revision:u64, responsible:Option<Snowflake> },
+    Annotate {
+        clip: Uuid,
+        revision: u64,
+        tags: Vec<String>,
+        clip_note: String,
+    },
+    BulkClip {
+        action: String,
+        clips: Vec<ClipRevision>,
+    },
+    Assign {
+        project: Uuid,
+        revision: u64,
+        responsible: Option<Snowflake>,
+    },
     Export {
         project: Uuid,
         revision: u64,
@@ -90,7 +102,10 @@ pub enum Command {
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClipRevision {pub clip_id:Uuid,pub revision:u64}
+pub struct ClipRevision {
+    pub clip_id: Uuid,
+    pub revision: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VotePlace {
     pub position: u32,
@@ -103,8 +118,8 @@ pub struct ClipFilter {
     pub rights: Option<Rights>,
     pub provider: Option<String>,
     pub date: Option<chrono::DateTime<chrono::Utc>>,
-    pub search:Option<String>,
-    pub tag:Option<String>,
+    pub search: Option<String>,
+    pub tag: Option<String>,
     pub cursor: Option<Uuid>,
     pub limit: Option<u32>,
 }
@@ -177,8 +192,12 @@ impl Editor {
     pub async fn clips(&self, actor: &Actor, f: ClipFilter) -> Result<Value, Error> {
         let mut tx = self.authorized(actor, Operation::Read).await?;
         let limit = f.limit.unwrap_or(50).clamp(1, 100);
-        if let Some(q)=f.search.as_deref(){bounded(q,200)?;}
-        if let Some(t)=f.tag.as_deref(){bounded(t,40)?;}
+        if let Some(q) = f.search.as_deref() {
+            bounded(q, 200)?;
+        }
+        if let Some(t) = f.tag.as_deref() {
+            bounded(t, 40)?;
+        }
         let editorial = f.editorial.map(state_name).transpose()?;
         let rights = f.rights.map(state_name).transpose()?;
         let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('clip_id',c.clip_id,'guild_id',c.guild_id,'source_id',CASE WHEN c.rights='active' AND g.status='active' THEN c.source_id ELSE NULL END,'grant_id',CASE WHEN c.rights='active' AND g.status='active' THEN c.grant_id ELSE NULL END,'credit',CASE WHEN c.rights='active' AND g.status='active' THEN c.credit_snapshot ELSE NULL END,'rights',CASE WHEN c.rights='active' AND g.status<>'active' THEN 'revoked' ELSE c.rights END,'editorial',c.editorial,'asset',c.asset,'revision',c.revision,'provider',CASE WHEN c.rights='active' AND g.status='active' THEN c.provider ELSE NULL END,'creator_id',CASE WHEN c.rights='active' AND g.status='active' THEN g.creator_id ELSE NULL END,'tags',CASE WHEN c.rights='active' AND g.status='active' THEN to_jsonb(c.tags) ELSE '[]'::jsonb END,'clip_note',CASE WHEN c.rights='active' AND g.status='active' THEN c.clip_note ELSE NULL END,'project_uses',CASE WHEN c.rights='active' AND g.status='active' THEN (SELECT count(DISTINCT i.project_id) FROM community_clips.project_items i WHERE i.guild_id=c.guild_id AND i.clip_id=c.clip_id AND i.included) ELSE 0 END,'public_uses',CASE WHEN c.rights='active' AND g.status='active' THEN (SELECT count(*) FROM community_clips.publication_items i JOIN community_clips.publications p USING(guild_id,publication_id) WHERE i.guild_id=c.guild_id AND i.clip_id=c.clip_id AND p.state='public') ELSE 0 END,'source',CASE WHEN c.rights='active' AND g.status='active' THEN jsonb_build_object('title',s.title,'created_at',s.created_at,'duration_ms',s.duration_ms,'width',s.width,'height',s.height) ELSE NULL END) FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.sources s USING(guild_id,provider,source_id) WHERE c.guild_id=$1 AND ($2::text IS NULL OR (c.rights='active' AND g.status='active' AND g.creator_id=$2)) AND ($3::text IS NULL OR c.editorial=$3) AND ($4::text IS NULL OR c.rights=$4) AND ($5::text IS NULL OR (c.rights='active' AND g.status='active' AND c.provider=$5)) AND ($6::timestamptz IS NULL OR (c.rights='active' AND g.status='active' AND s.created_at>=$6)) AND ($7::uuid IS NULL OR c.clip_id>$7) AND ($9::text IS NULL OR (c.rights='active' AND g.status='active' AND strpos(lower(concat_ws(' ',s.title,g.creator_id,c.provider,c.credit_snapshot->>'name',c.clip_note,array_to_string(c.tags,' '))),lower($9))>0)) AND ($10::text IS NULL OR (c.rights='active' AND g.status='active' AND $10=ANY(c.tags))) ORDER BY c.clip_id LIMIT $8")
@@ -273,7 +292,18 @@ impl Editor {
                 _ => Ok(stored),
             };
         }
-        let minimize_receipt=matches!(&command,Command::Create{..}|Command::Patch{..}|Command::Reorder{..}|Command::Assign{..}|Command::Clip{..}|Command::Annotate{..}|Command::BulkClip{..}|Command::Add{..}|Command::Item{..});
+        let minimize_receipt = matches!(
+            &command,
+            Command::Create { .. }
+                | Command::Patch { .. }
+                | Command::Reorder { .. }
+                | Command::Assign { .. }
+                | Command::Clip { .. }
+                | Command::Annotate { .. }
+                | Command::BulkClip { .. }
+                | Command::Add { .. }
+                | Command::Item { .. }
+        );
         let result = match command {
             Command::Create { title } => {
                 bounded(&title, 200)?;
@@ -420,34 +450,60 @@ impl Editor {
                 audit(&mut tx, guild, actor_id, clip, &action).await?;
                 clip_json(&mut tx, guild, clip).await?
             }
-            Command::Annotate { clip, revision, mut tags, clip_note } => {
+            Command::Annotate {
+                clip,
+                revision,
+                mut tags,
+                clip_note,
+            } => {
                 note(&clip_note)?;
-                if tags.len()>20{return Err(Error::Invalid)}
-                for t in &tags{bounded(t,40)?;}
-                tags.sort();tags.dedup();
-                active_revision(&mut tx,guild,clip,revision).await?;
+                if tags.len() > 20 {
+                    return Err(Error::Invalid);
+                }
+                for t in &tags {
+                    bounded(t, 40)?;
+                }
+                tags.sort();
+                tags.dedup();
+                active_revision(&mut tx, guild, clip, revision).await?;
                 sqlx::query("UPDATE community_clips.guild_clips SET tags=$3,clip_note=$4,annotation_actor_hash=community_clips.subject_hash($5),revision=revision+1 WHERE guild_id=$1 AND clip_id=$2").bind(guild).bind(clip).bind(tags).bind(clip_note).bind(actor_id).execute(&mut *tx).await.map_err(db)?;
-                audit(&mut tx,guild,actor_id,clip,"annotate").await?;
-                clip_json(&mut tx,guild,clip).await?
+                audit(&mut tx, guild, actor_id, clip, "annotate").await?;
+                clip_json(&mut tx, guild, clip).await?
             }
             Command::BulkClip { action, clips } => {
-                let state=match action.as_str(){"save"=>"saved","reject"=>"rejected","restore"=>"inbox",_=>return Err(Error::Invalid)};
-                if clips.is_empty()||clips.len()>100{return Err(Error::Invalid)}
-                let mut seen=std::collections::HashSet::new();
-                for c in &clips{if !seen.insert(c.clip_id){return Err(Error::Invalid)} active_revision(&mut tx,guild,c.clip_id,c.revision).await?;}
-                let mut rows=Vec::new();
-                for c in clips{
+                let state = match action.as_str() {
+                    "save" => "saved",
+                    "reject" => "rejected",
+                    "restore" => "inbox",
+                    _ => return Err(Error::Invalid),
+                };
+                if clips.is_empty() || clips.len() > 100 {
+                    return Err(Error::Invalid);
+                }
+                let mut seen = std::collections::HashSet::new();
+                for c in &clips {
+                    if !seen.insert(c.clip_id) {
+                        return Err(Error::Invalid);
+                    }
+                    active_revision(&mut tx, guild, c.clip_id, c.revision).await?;
+                }
+                let mut rows = Vec::new();
+                for c in clips {
                     sqlx::query("UPDATE community_clips.guild_clips SET editorial=$3,revision=revision+1 WHERE guild_id=$1 AND clip_id=$2").bind(guild).bind(c.clip_id).bind(state).execute(&mut *tx).await.map_err(db)?;
-                    audit(&mut tx,guild,actor_id,c.clip_id,&action).await?;
-                    rows.push(clip_json(&mut tx,guild,c.clip_id).await?);
+                    audit(&mut tx, guild, actor_id, c.clip_id, &action).await?;
+                    rows.push(clip_json(&mut tx, guild, c.clip_id).await?);
                 }
                 json!({"items":rows})
             }
-            Command::Assign { project, revision, responsible } => {
-                editable_project(&mut tx,guild,project,Some(revision)).await?;
+            Command::Assign {
+                project,
+                revision,
+                responsible,
+            } => {
+                editable_project(&mut tx, guild, project, Some(revision)).await?;
                 sqlx::query("UPDATE community_clips.projects SET responsible_id=$3,revision=revision+1 WHERE guild_id=$1 AND project_id=$2").bind(guild).bind(project).bind(responsible.as_ref().map(Snowflake::as_str)).execute(&mut *tx).await.map_err(db)?;
-                changed(&mut tx,guild,actor_id,project,key).await?;
-                project_json(&mut tx,guild,project).await?
+                changed(&mut tx, guild, actor_id, project, key).await?;
+                project_json(&mut tx, guild, project).await?
             }
             Command::Export { project, revision } => {
                 let manifest = manifest(&mut tx, guild, project, revision).await?;
@@ -497,7 +553,11 @@ impl Editor {
                 out
             }
         };
-        let receipt=if minimize_receipt{json!({"project_id":result.get("project_id"),"clip_id":result.get("clip_id"),"item_id":result.get("item_id")})}else{result.clone()};
+        let receipt = if minimize_receipt {
+            json!({"project_id":result.get("project_id"),"clip_id":result.get("clip_id"),"item_id":result.get("item_id")})
+        } else {
+            result.clone()
+        };
         sqlx::query("INSERT INTO community_clips.editorial_receipts VALUES($1,$2,$3,$4,$5)")
             .bind(guild)
             .bind(actor_id)
@@ -511,9 +571,19 @@ impl Editor {
         Ok(result)
     }
 }
-async fn active_revision(tx:&mut Transaction<'_,Postgres>,guild:&str,id:Uuid,revision:u64)->Result<(),Error>{
- let row:Option<(i64,bool)>=sqlx::query_as("SELECT c.revision,c.rights='active' AND a.status='active' FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2").bind(guild).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
- let (rev,active)=row.ok_or(Error::NotFound)?;check_revision(revision,rev)?;if !active{return Err(Error::Rights)} Ok(())
+async fn active_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    id: Uuid,
+    revision: u64,
+) -> Result<(), Error> {
+    let row:Option<(i64,bool)>=sqlx::query_as("SELECT c.revision,c.rights='active' AND a.status='active' FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2").bind(guild).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
+    let (rev, active) = row.ok_or(Error::NotFound)?;
+    check_revision(revision, rev)?;
+    if !active {
+        return Err(Error::Rights);
+    }
+    Ok(())
 }
 pub(crate) async fn project_json(
     tx: &mut Transaction<'_, Postgres>,

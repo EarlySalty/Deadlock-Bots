@@ -10,13 +10,20 @@ use axum::{
     extract::{Extension, Path, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{sse::{Event as SseEvent, KeepAlive, Sse}, IntoResponse, Response},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::get,
     Json, Router,
 };
 use serde_json::{json, Value};
 use sqlx::{postgres::PgListener, PgPool, Row};
-use std::{convert::Infallible, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -45,7 +52,10 @@ struct LiveHub {
 impl LiveHub {
     fn new() -> Self {
         let (tx, _) = broadcast::channel(128);
-        Self { tx, task: Mutex::new(None) }
+        Self {
+            tx,
+            task: Mutex::new(None),
+        }
     }
     fn subscribe(&self, pool: PgPool) -> Result<broadcast::Receiver<Option<String>>, Error> {
         let receiver = self.tx.subscribe();
@@ -54,15 +64,21 @@ impl LiveHub {
             let tx = self.tx.clone();
             *task = Some(tokio::spawn(async move {
                 loop {
-                    if pool.is_closed() { break; }
+                    if pool.is_closed() {
+                        break;
+                    }
                     if let Ok(mut listener) = PgListener::connect_with(&pool).await {
                         if listener.listen("community_clips_studio").await.is_ok() {
                             // Close the snapshot/LISTEN gap and recover after any loss.
                             let _ = tx.send(None);
                             loop {
                                 match listener.try_recv().await {
-                                    Ok(Some(n)) => { let _ = tx.send(Some(n.payload().to_owned())); }
-                                    Ok(None) => { let _ = tx.send(None); }
+                                    Ok(Some(n)) => {
+                                        let _ = tx.send(Some(n.payload().to_owned()));
+                                    }
+                                    Ok(None) => {
+                                        let _ = tx.send(None);
+                                    }
                                     Err(_) => break,
                                 }
                             }
@@ -80,7 +96,9 @@ impl LiveHub {
 impl Drop for LiveHub {
     fn drop(&mut self) {
         if let Ok(task) = self.task.get_mut() {
-            if let Some(task) = task.take() { task.abort(); }
+            if let Some(task) = task.take() {
+                task.abort();
+            }
         }
     }
 }
@@ -286,8 +304,15 @@ async fn events(
     let hub = s.live.clone();
     tokio::spawn(async move {
         let _hub = hub;
-        let event = || Ok(SseEvent::default().event("refresh").data("{}").retry(Duration::from_secs(5)));
-        if tx.try_send(event()).is_err() { return; }
+        let event = || {
+            Ok(SseEvent::default()
+                .event("refresh")
+                .data("{}")
+                .retry(Duration::from_secs(5)))
+        };
+        if tx.try_send(event()).is_err() {
+            return;
+        }
         // Jitter the lifetime, so simultaneous tabs do not reconnect together.
         let lifetime = Duration::from_secs(15 + u64::from(Uuid::new_v4().as_bytes()[0] % 6));
         let end = tokio::time::sleep(lifetime);
@@ -316,7 +341,10 @@ async fn events(
     let mut r = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
         .into_response();
-    r.headers_mut().insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    r.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     security(&mut r);
     r
 }
@@ -328,8 +356,8 @@ async fn allowed(s: &Dashboard, guild: &str, session: &VerifiedSession) -> Resul
 const HTML: &str = include_str!("../../../../service/static/community-clips/index.html");
 const CSS: &str = include_str!("../../../../service/static/community-clips/studio.css");
 const JS: &str = include_str!("../../../../service/static/community-clips/studio.mjs");
-const OPS_HTML:&str=include_str!("../../../../service/static/community-clips/ops.html");
-const OPS_JS:&str=include_str!("../../../../service/static/community-clips/ops.mjs");
+const OPS_HTML: &str = include_str!("../../../../service/static/community-clips/ops.html");
+const OPS_JS: &str = include_str!("../../../../service/static/community-clips/ops.mjs");
 const API: &str = include_str!("../../../../service/static/community-clips/api.mjs");
 fn static_response(mime: &'static str, body: &'static str) -> Response {
     let mut r = ([(header::CONTENT_TYPE, mime)], body).into_response();

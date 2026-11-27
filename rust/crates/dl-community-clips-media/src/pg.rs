@@ -83,18 +83,29 @@ impl PgAuthority {
         permit(p.guild_id == self.guild)
     }
     async fn lock(&self, p: &Principal, enabled: bool) -> Result<Transaction<'static, Postgres>> {
-        self.lock_mode(p,enabled,false).await
+        self.lock_mode(p, enabled, false).await
     }
-    async fn lock_mode(&self,p:&Principal,enabled:bool,read:bool)->Result<Transaction<'static,Postgres>>{
+    async fn lock_mode(
+        &self,
+        p: &Principal,
+        enabled: bool,
+        read: bool,
+    ) -> Result<Transaction<'static, Postgres>> {
         self.scope(p)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query(if read{"SELECT community_clips.lock_privacy_read_fence()"}else{"SELECT community_clips.lock_privacy_fence()"})
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let on: bool = sqlx::query_scalar(
-            if read{"SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"}else{"SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"},
-        )
+        sqlx::query(if read {
+            "SELECT community_clips.lock_privacy_read_fence()"
+        } else {
+            "SELECT community_clips.lock_privacy_fence()"
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let on: bool = sqlx::query_scalar(if read {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
+        } else {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+        })
         .bind(&p.guild_id)
         .fetch_optional(&mut *tx)
         .await
@@ -107,13 +118,26 @@ impl PgAuthority {
         permit(!erased)?;
         Ok(tx)
     }
-    async fn member(&self,p:&Principal)->Result<Member>{
+    async fn member(&self, p: &Principal) -> Result<Member> {
         self.scope(p)?;
-        let id=p.actor_id.strip_prefix("discord:").filter(|s|crate::snowflake(s)).ok_or(Error::Forbidden)?;
-        self.members.fresh(&p.guild_id,id).await
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .filter(|s| crate::snowflake(s))
+            .ok_or(Error::Forbidden)?;
+        self.members.fresh(&p.guild_id, id).await
     }
-    async fn role(&self,tx:&mut Transaction<'_,Postgres>,p:&Principal,m:&Member,read:bool)->Result<()>{
-        let id=p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?;
+    async fn role(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        p: &Principal,
+        m: &Member,
+        read: bool,
+    ) -> Result<()> {
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .ok_or(Error::Forbidden)?;
         let allowed:bool=sqlx::query_scalar("SELECT owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false) OR $4 FROM community_clips.guild_settings WHERE guild_id=$1")
             .bind(&p.guild_id).bind(id).bind(&m.roles).bind(read&&m.dashboard_read).fetch_one(&mut **tx).await.map_err(db)?;
         permit(allowed)
@@ -481,9 +505,9 @@ impl Authority for PgAuthority {
     }
     fn preview(&self, p: &Principal, id: Uuid) -> Result<(Uuid, u64)> {
         self.runtime.block_on(async {
-            let m=self.member(p).await?;
-            let mut tx = self.lock_mode(p,true,true).await?;
-            self.role(&mut tx,p,&m,true).await?;
+            let m = self.member(p).await?;
+            let mut tx = self.lock_mode(p, true, true).await?;
+            self.role(&mut tx, p, &m, true).await?;
             let r = self.preview_row(&mut tx, p, id, None, None).await?;
             let id = Uuid::parse_str(&r.try_get::<String, _>("blob_ref").map_err(db)?)
                 .map_err(|_| Error::Storage)?;
@@ -495,9 +519,9 @@ impl Authority for PgAuthority {
     }
     fn export_snapshot(&self, p: &Principal, id: Uuid) -> Result<ExportSnapshot> {
         self.runtime.block_on(async {
-            let m=self.member(p).await?;
+            let m = self.member(p).await?;
             let mut tx = self.lock(p, true).await?;
-            self.role(&mut tx, p,&m,false).await?;
+            self.role(&mut tx, p, &m, false).await?;
             let r = self.export_row(&mut tx, p, id, None, None).await?;
             let v = ExportSnapshot {
                 export_id: id,

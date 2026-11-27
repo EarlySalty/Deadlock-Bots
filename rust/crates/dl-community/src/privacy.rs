@@ -4562,7 +4562,10 @@ mod privacy_contract_tests {
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
         );
         // Real domain-specific export and erasure, not an exemption.
-        out.extend(crate::community_clips_privacy::handled_columns().map(|(r,c)|(r.to_owned(),c.to_owned())));
+        out.extend(
+            crate::community_clips_privacy::handled_columns()
+                .map(|(r, c)| (r.to_owned(), c.to_owned())),
+        );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
         out

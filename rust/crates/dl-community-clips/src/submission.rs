@@ -46,10 +46,17 @@ pub trait Resolver: Send + Sync {
         actor: &Actor,
         input: &Submission,
     ) -> Result<CanonicalSubmission, Error>;
-    async fn resolve_operation(&self, actor:&Actor,key:&str,input:&Submission)->Result<CanonicalSubmission,Error>{
-        let _=key;
-        if input.source.provider=="upload" {return Err(Error::Forbidden)}
-        self.resolve(actor,input).await
+    async fn resolve_operation(
+        &self,
+        actor: &Actor,
+        key: &str,
+        input: &Submission,
+    ) -> Result<CanonicalSubmission, Error> {
+        let _ = key;
+        if input.source.provider == "upload" {
+            return Err(Error::Forbidden);
+        }
+        self.resolve(actor, input).await
     }
 }
 fn valid_text(s: &str, max: usize) -> bool {

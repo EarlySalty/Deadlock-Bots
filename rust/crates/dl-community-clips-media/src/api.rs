@@ -363,10 +363,10 @@ fn preview_file(
         },
         expiry,
     )?;
-    review_stream(reader,h)
+    review_stream(reader, h)
 }
 /// Only callers holding a GuardedReader obtained through an authenticated gate.
-pub fn review_stream(mut reader:GuardedReader,h:&HeaderMap)->Result<Response>{
+pub fn review_stream(mut reader: GuardedReader, h: &HeaderMap) -> Result<Response> {
     let size = reader.metadata.size_bytes;
     let mime = reader.metadata.native.mime.clone();
     let rg = match range(h, size) {

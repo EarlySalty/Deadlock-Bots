@@ -132,7 +132,9 @@ fn request(project: Uuid, bytes: &[u8], kind: Kind) -> CreateUpload {
     }
 }
 fn store(dir: &tempfile::TempDir) -> Store {
-    Store::new(dir.path(), 10_000_000, 50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner))
+    Store::new(dir.path(), 10_000_000, 50_000_000)
+        .unwrap()
+        .with_scanner(std::sync::Arc::new(FixtureScanner))
 }
 fn upload(
     s: &Store,
@@ -990,35 +992,65 @@ fn native_modal_original_persisted_before_expiry_and_reopened() {
 
 struct FixtureScanner;
 impl e::scan::Scanner for FixtureScanner {
- fn scan(&self,_:&std::path::Path,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
- fn available(&self)->bool{true}
+    fn scan(&self, _: &std::path::Path, _: u64) -> e::scan::Verdict {
+        e::scan::Verdict::Clean
+    }
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 struct FixedVerdict(e::scan::Verdict);
 impl e::scan::Scanner for FixedVerdict {
- fn scan(&self,_:&Path,_:u64)->e::scan::Verdict{self.0}
- fn available(&self)->bool{self.0!=e::scan::Verdict::Unavailable}
+    fn scan(&self, _: &Path, _: u64) -> e::scan::Verdict {
+        self.0
+    }
+    fn available(&self) -> bool {
+        self.0 != e::scan::Verdict::Unavailable
+    }
 }
 #[test]
-fn mandatory_scan_quarantine_survives_restart(){
- let dir=tempfile::tempdir().unwrap();
- let bytes=fs::read(&fixtures().landscape).unwrap();
- let p=principal("100");let g=Authority::new();let project=Uuid::new_v4();
- let new=|v|Store::new(dir.path(),10_000_000,50_000_000).unwrap().with_scanner(Arc::new(FixedVerdict(v)));
- let s=new(e::scan::Verdict::Unavailable);
- let u=s.create(&p,request(project,&bytes,Kind::FinalVideo),g.as_ref()).unwrap();
- s.append(&p,project,u.upload_id,0,&bytes,g.as_ref()).unwrap();
- assert!(s.complete(&p,project,u.upload_id,&sandbox(),g.as_ref()).is_err());
- drop(s);
- let s=new(e::scan::Verdict::Quarantined);
- assert!(s.complete(&p,project,u.upload_id,&sandbox(),g.as_ref()).is_err());
- drop(s);
- let s=new(e::scan::Verdict::Clean);
- assert!(s.complete(&p,project,u.upload_id,&sandbox(),g.as_ref()).is_err());
- let h=s.storage_health("100").unwrap();
- assert_eq!(h["quarantined_content_count"].as_u64().unwrap(),1);
- assert!(h["guild_reserved_bytes"].as_str().unwrap().parse::<u64>().unwrap()>=bytes.len() as u64);
- let good=fs::read(&fixtures().portrait).unwrap();
- let a=upload(&s,&p,g.as_ref(),project,&good,Kind::FinalVideo);
- assert_eq!(a.checksum,sha256(&good));
+fn mandatory_scan_quarantine_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = fs::read(&fixtures().landscape).unwrap();
+    let p = principal("100");
+    let g = Authority::new();
+    let project = Uuid::new_v4();
+    let new = |v| {
+        Store::new(dir.path(), 10_000_000, 50_000_000)
+            .unwrap()
+            .with_scanner(Arc::new(FixedVerdict(v)))
+    };
+    let s = new(e::scan::Verdict::Unavailable);
+    let u = s
+        .create(&p, request(project, &bytes, Kind::FinalVideo), g.as_ref())
+        .unwrap();
+    s.append(&p, project, u.upload_id, 0, &bytes, g.as_ref())
+        .unwrap();
+    assert!(s
+        .complete(&p, project, u.upload_id, &sandbox(), g.as_ref())
+        .is_err());
+    drop(s);
+    let s = new(e::scan::Verdict::Quarantined);
+    assert!(s
+        .complete(&p, project, u.upload_id, &sandbox(), g.as_ref())
+        .is_err());
+    drop(s);
+    let s = new(e::scan::Verdict::Clean);
+    assert!(s
+        .complete(&p, project, u.upload_id, &sandbox(), g.as_ref())
+        .is_err());
+    let h = s.storage_health("100").unwrap();
+    assert_eq!(h["quarantined_content_count"].as_u64().unwrap(), 1);
+    assert!(
+        h["guild_reserved_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= bytes.len() as u64
+    );
+    let good = fs::read(&fixtures().portrait).unwrap();
+    let a = upload(&s, &p, g.as_ref(), project, &good, Kind::FinalVideo);
+    assert_eq!(a.checksum, sha256(&good));
 }

@@ -1,40 +1,97 @@
 //! Private editorial safety surface; works while capture/publication is off.
-use super::{a,e,Runtime};
-use axum::{Router,Json,Extension,extract::{State,Path},routing::{get,post},http::StatusCode,response::{Response,IntoResponse}};
-use serde_json::{json,Value};
-use sqlx::{Postgres,Transaction};
+use super::{a, e, Runtime};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-async fn authorized(r:&Runtime,s:&a::dashboard::VerifiedSession,write:bool)->Result<Transaction<'static,Postgres>,StatusCode>{
-    if !s.actor.member||s.actor.guild_id.as_str()!=r.guild{return Err(StatusCode::FORBIDDEN)}
-    let id=s.actor.discord_user_id.as_ref().ok_or(StatusCode::FORBIDDEN)?.as_str();
-    let roles=s.actor.roles.iter().map(|x|x.as_str().to_owned()).collect::<Vec<_>>();
-    let mut tx=r.pool.begin().await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
-    sqlx::query(if write{"SELECT community_clips.lock_privacy_fence()"}else{"SELECT community_clips.lock_privacy_read_fence()"}).execute(&mut *tx).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+async fn authorized(
+    r: &Runtime,
+    s: &a::dashboard::VerifiedSession,
+    write: bool,
+) -> Result<Transaction<'static, Postgres>, StatusCode> {
+    if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let id = s
+        .actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(StatusCode::FORBIDDEN)?
+        .as_str();
+    let roles = s
+        .actor
+        .roles
+        .iter()
+        .map(|x| x.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut tx = r
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    sqlx::query(if write {
+        "SELECT community_clips.lock_privacy_fence()"
+    } else {
+        "SELECT community_clips.lock_privacy_read_fence()"
+    })
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let ok:Option<bool>=sqlx::query_scalar(if write{
         "SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
     }else{
         "SELECT (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
     }).bind(&r.guild).bind(id).bind(roles).fetch_optional(&mut *tx).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
-    if ok!=Some(true){return Err(StatusCode::FORBIDDEN)}
+    if ok != Some(true) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     Ok(tx)
 }
-async fn storage(r:&Runtime)->e::Result<Value>{
-    let store=r.worker.store.clone();let g=r.guild.clone();
-    tokio::task::spawn_blocking(move||store.storage_health(&g)).await.map_err(|_|e::Error::Storage)?
+async fn storage(r: &Runtime) -> e::Result<Value> {
+    let store = r.worker.store.clone();
+    let g = r.guild.clone();
+    tokio::task::spawn_blocking(move || store.storage_health(&g))
+        .await
+        .map_err(|_| e::Error::Storage)?
 }
-async fn inbox(State(r):State<Runtime>,Extension(s):Extension<a::dashboard::VerifiedSession>)->Response{
-    let mut tx=match authorized(&r,&s,false).await{Ok(v)=>v,Err(v)=>return v.into_response()};
+async fn inbox(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+) -> Response {
+    let mut tx = match authorized(&r, &s, false).await {
+        Ok(v) => v,
+        Err(v) => return v.into_response(),
+    };
     let result=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('alerts',coalesce((SELECT jsonb_agg(to_jsonb(x)) FROM (SELECT a.alert_id,a.kind,a.subject_id,a.revision,a.created_at,a.acknowledged_at,h.code,CASE WHEN d.state IN ('sending','uncertain') THEN 'uncertain' WHEN d.state='sent' THEN 'sent' WHEN o.dead_letter THEN 'dead_letter' WHEN o.delivered_at IS NOT NULL THEN 'completed' ELSE 'pending' END AS delivery FROM community_clips.team_alerts a LEFT JOIN community_clips.outbox o ON (o.guild_id,o.event_id)=(a.guild_id,a.alert_id) LEFT JOIN community_clips.discord_effects d ON d.guild_id=a.guild_id AND d.operation='team:'||a.alert_id::text LEFT JOIN community_clips.health_episodes h ON (h.guild_id,h.episode_id)=(a.guild_id,a.subject_id) WHERE a.guild_id=$1 ORDER BY (a.acknowledged_at IS NOT NULL),a.created_at DESC,a.alert_id LIMIT 100)x),'[]'::jsonb),'health',community_clips.operational_health($1),'active_issues',coalesce((SELECT jsonb_agg(code ORDER BY code) FROM community_clips.health_episodes WHERE guild_id=$1 AND active),'[]'::jsonb))")
         .bind(&r.guild).fetch_one(&mut *tx).await;
-    let Ok(mut data)=result else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
-    if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+    let Ok(mut data) = result else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // File inventory uses its own lock; never hold a DB fence across disk I/O.
-    data["storage"]=storage(&r).await.unwrap_or_else(|_|json!({"unavailable":true}));
+    data["storage"] = storage(&r)
+        .await
+        .unwrap_or_else(|_| json!({"unavailable":true}));
     Json(json!({"data":data})).into_response()
 }
-async fn ack(State(r):State<Runtime>,Extension(s):Extension<a::dashboard::VerifiedSession>,Path(id):Path<Uuid>)->Response{
-    let mut tx=match authorized(&r,&s,true).await{Ok(v)=>v,Err(v)=>return v.into_response()};
+async fn ack(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let mut tx = match authorized(&r, &s, true).await {
+        Ok(v) => v,
+        Err(v) => return v.into_response(),
+    };
     let changed=sqlx::query("UPDATE community_clips.team_alerts SET acknowledged_at=clock_timestamp() WHERE guild_id=$1 AND alert_id=$2 AND acknowledged_at IS NULL").bind(&r.guild).bind(id).execute(&mut *tx).await;
     match changed{
         Ok(v) if v.rows_affected()==1=>{
@@ -46,40 +103,118 @@ async fn ack(State(r):State<Runtime>,Extension(s):Extension<a::dashboard::Verifi
         }
         Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
-    if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
-async fn page(State(r):State<Runtime>,Extension(s):Extension<a::dashboard::VerifiedSession>)->Response{
-    let Ok(tx)=authorized(&r,&s,false).await else{return StatusCode::FORBIDDEN.into_response()};
-    if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
-     ([(axum::http::header::CONTENT_TYPE,"text/html; charset=utf-8"),(axum::http::header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(axum::http::header::X_CONTENT_TYPE_OPTIONS,"nosniff")],include_str!("../../../../../service/static/community-clips/team.html")).into_response()
+async fn page(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+) -> Response {
+    let Ok(tx) = authorized(&r, &s, false).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    ([(axum::http::header::CONTENT_TYPE,"text/html; charset=utf-8"),(axum::http::header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(axum::http::header::X_CONTENT_TYPE_OPTIONS,"nosniff")],include_str!("../../../../../service/static/community-clips/team.html")).into_response()
 }
-async fn script(State(r):State<Runtime>,Extension(s):Extension<a::dashboard::VerifiedSession>)->Response{
-    let Ok(tx)=authorized(&r,&s,false).await else{return StatusCode::FORBIDDEN.into_response()};
-    if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
-     ([(axum::http::header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../../../../../service/static/community-clips/team.mjs")).into_response()
+async fn script(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+) -> Response {
+    let Ok(tx) = authorized(&r, &s, false).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        include_str!("../../../../../service/static/community-clips/team.mjs"),
+    )
+        .into_response()
 }
-pub fn router(r:Runtime)->Router{
-    Router::new().route("/community-clips/team/",get(page)).route("/community-clips/team/team.mjs",get(script))
-        .route("/community-clips/team/inbox",get(inbox)).route("/community-clips/team/inbox/{id}/ack",post(ack))
-        .with_state(r).layer(axum::middleware::from_fn(a::dashboard::verified_guard))
+pub fn router(r: Runtime) -> Router {
+    Router::new()
+        .route("/community-clips/team/", get(page))
+        .route("/community-clips/team/team.mjs", get(script))
+        .route("/community-clips/team/inbox", get(inbox))
+        .route("/community-clips/team/inbox/{id}/ack", post(ack))
+        .with_state(r)
+        .layer(axum::middleware::from_fn(a::dashboard::verified_guard))
 }
-pub async fn monitor(r:&Runtime)->Result<(),sqlx::Error>{
-    let local=storage(r).await.ok();
-    let mut tx=r.pool.begin().await?;
-    sqlx::query("SELECT community_clips.lock_privacy_fence()").execute(&mut *tx).await?;
-    let found=sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE").bind(&r.guild).fetch_optional(&mut *tx).await?;
-    if found.is_none(){return Ok(())}
-    let health:Value=sqlx::query_scalar("SELECT community_clips.operational_health($1)").bind(&r.guild).fetch_one(&mut *tx).await?;
-    let count=|key:&str|health[key].as_u64().unwrap_or(0)>0;
-    let budget=local.as_ref().is_some_and(|v|{
-        let n=|key:&str|v[key].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
-        let over=|used:u64,budget:u64|budget==0||u128::from(used)*10>=u128::from(budget)*9;
-        over(n("guild_reserved_bytes"),n("guild_budget_bytes"))||over(n("global_reserved_bytes"),n("global_budget_bytes"))||n("filesystem_available_bytes")<r.worker.store.max_upload()
+pub async fn monitor(r: &Runtime) -> Result<(), sqlx::Error> {
+    let local = storage(r).await.ok();
+    let mut tx = r.pool.begin().await?;
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await?;
+    let found = sqlx::query(
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
+    )
+    .bind(&r.guild)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Ok(());
+    }
+    let health: Value = sqlx::query_scalar("SELECT community_clips.operational_health($1)")
+        .bind(&r.guild)
+        .fetch_one(&mut *tx)
+        .await?;
+    let count = |key: &str| health[key].as_u64().unwrap_or(0) > 0;
+    let budget = local.as_ref().is_some_and(|v| {
+        let n = |key: &str| {
+            v[key]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let over =
+            |used: u64, budget: u64| budget == 0 || u128::from(used) * 10 >= u128::from(budget) * 9;
+        over(n("guild_reserved_bytes"), n("guild_budget_bytes"))
+            || over(n("global_reserved_bytes"), n("global_budget_bytes"))
+            || n("filesystem_available_bytes") < r.worker.store.max_upload()
     });
-    let problems=[("dead_letters",count("dead_letters")),("rights_incidents",count("rights_incidents")),("uncertain",count("uncertain")),("rights_gate",count("rights_gate")),("visibility",count("visibility")),
-        ("storage_budget",budget),("storage_unavailable",local.is_none()),("scan_unavailable",!local.as_ref().is_some_and(|v|v["scanner_available"].as_bool()==Some(true))),
-        ("unscanned_media",local.as_ref().is_some_and(|v|v["unscanned_refs"].as_u64().unwrap_or(0)>0)),("quarantined_media",local.as_ref().is_some_and(|v|v["quarantined_content_count"].as_u64().unwrap_or(0)>0))];
-    for (code,problem) in problems{sqlx::query("SELECT community_clips.health_episode($1,$2,$3)").bind(&r.guild).bind(code).bind(problem).execute(&mut *tx).await?;}
+    let problems = [
+        ("dead_letters", count("dead_letters")),
+        ("rights_incidents", count("rights_incidents")),
+        ("uncertain", count("uncertain")),
+        ("rights_gate", count("rights_gate")),
+        ("visibility", count("visibility")),
+        ("storage_budget", budget),
+        ("storage_unavailable", local.is_none()),
+        (
+            "scan_unavailable",
+            !local
+                .as_ref()
+                .is_some_and(|v| v["scanner_available"].as_bool() == Some(true)),
+        ),
+        (
+            "unscanned_media",
+            local
+                .as_ref()
+                .is_some_and(|v| v["unscanned_refs"].as_u64().unwrap_or(0) > 0),
+        ),
+        (
+            "quarantined_media",
+            local
+                .as_ref()
+                .is_some_and(|v| v["quarantined_content_count"].as_u64().unwrap_or(0) > 0),
+        ),
+    ];
+    for (code, problem) in problems {
+        sqlx::query("SELECT community_clips.health_episode($1,$2,$3)")
+            .bind(&r.guild)
+            .bind(code)
+            .bind(problem)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await
 }

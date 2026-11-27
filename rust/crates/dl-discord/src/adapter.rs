@@ -55,11 +55,18 @@ impl DiscordAdapter {
     }
     #[cfg(feature = "testing")]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
-        assert!(addr.ip().is_loopback(),"fixture HTTP must stay on loopback");
-        Self::with_http(serenity::http::HttpBuilder::new("fixture-only-not-a-token")
-            .proxy(format!("http://{addr}")).ratelimiter_disabled(true).build())
+        assert!(
+            addr.ip().is_loopback(),
+            "fixture HTTP must stay on loopback"
+        );
+        Self::with_http(
+            serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+                .proxy(format!("http://{addr}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        )
     }
-    fn with_http(http:Http)->Arc<Self>{
+    fn with_http(http: Http) -> Arc<Self> {
         Arc::new(Self {
             http: Arc::new(http),
             cache: OnceLock::new(),

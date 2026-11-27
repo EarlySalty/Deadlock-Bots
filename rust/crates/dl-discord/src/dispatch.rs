@@ -237,11 +237,16 @@ async fn dispatch_modal(
         return;
     };
     let native_modal_data = if custom_id.starts_with("ccs:v1:form:") {
-        modal.data.ccs_native_data_json()
+        modal
+            .data
+            .ccs_native_data_json()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .map(crate::interactions::NativeModalData)
-    } else { None };
-    let defer_immediately = custom_id.starts_with("ccs:v1:form:") || needs_immediate_defer(&custom_id);
+    } else {
+        None
+    };
+    let defer_immediately =
+        custom_id.starts_with("ccs:v1:form:") || needs_immediate_defer(&custom_id);
     // Eingabefelder: custom_id → Wert
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
@@ -629,10 +634,16 @@ async fn send_initial(
     if let Some(response) = &reply.native_modal {
         // Only a C modal callback, no generic raw response injection.
         if response["type"] == CB_MODAL
-            && response["data"]["custom_id"].as_str().is_some_and(|id| id.starts_with("ccs:v1:form:"))
+            && response["data"]["custom_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("ccs:v1:form:"))
             && response["data"]["components"].is_array()
         {
-            if http.create_interaction_response(interaction_id.into(), token, response, Vec::new()).await.is_err() {
+            if http
+                .create_interaction_response(interaction_id.into(), token, response, Vec::new())
+                .await
+                .is_err()
+            {
                 tracing::warn!("Native C modal callback failed");
             }
         }
@@ -803,12 +814,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-
     #[test]
     fn serenity_legacy_modal_inputs_are_preserved() {
         // Actual legacy modal namespace and the same ActionRow/InputText
         // deserialization used by dispatch_modal.
-        for custom_id in ["clip_submit_modal_v1", "aimod:denysubmit:case-1", "ticket:reason"] {
+        for custom_id in [
+            "clip_submit_modal_v1",
+            "aimod:denysubmit:case-1",
+            "ticket:reason",
+        ] {
             let data: serenity::all::ModalInteractionData = serde_json::from_value(json!({
                 "custom_id": custom_id,
                 "components": [{"type": 1, "components": [
@@ -829,13 +843,18 @@ mod tests {
 
     #[test]
     fn serenity_native_modal_keeps_upload_checkbox_and_redacts_url() {
-        let raw: Value = serde_json::from_str(include_str!("../../../fixtures/ccs-native-modal.json")).unwrap();
-        let data: serenity::all::ModalInteractionData = serde_json::from_value(raw.clone()).unwrap();
+        let raw: Value =
+            serde_json::from_str(include_str!("../../../fixtures/ccs-native-modal.json")).unwrap();
+        let data: serenity::all::ModalInteractionData =
+            serde_json::from_value(raw.clone()).unwrap();
         assert!(data.components.is_empty());
         let retained: Value = serde_json::from_str(data.ccs_native_data_json().unwrap()).unwrap();
         assert_eq!(retained, raw);
         assert_eq!(retained["components"][0]["component"]["type"], 19);
-        assert_eq!(retained["components"][3]["component"]["values"], json!(["accept"]));
+        assert_eq!(
+            retained["components"][3]["component"]["values"],
+            json!(["accept"])
+        );
         assert!(!format!("{data:?}").contains("hm=fixture"));
         assert!(!serde_json::to_string(&data).unwrap().contains("hm=fixture"));
         let mut oversized = raw;

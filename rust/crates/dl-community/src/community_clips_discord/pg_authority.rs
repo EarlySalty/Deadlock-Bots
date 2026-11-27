@@ -249,7 +249,13 @@ impl<L: VerifiedLinks> PgAuthority<L> {
         Ok(())
     }
     async fn mark_event_received(&self) -> Result<(), Error> {
-        let Scope::Event { id, generation, event_type, .. } = &self.scope else {
+        let Scope::Event {
+            id,
+            generation,
+            event_type,
+            ..
+        } = &self.scope
+        else {
             return Err(Error::Forbidden);
         };
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -261,7 +267,7 @@ impl<L: VerifiedLinks> PgAuthority<L> {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        if enabled.is_none() || (enabled!=Some(true)&&event_type!="team.alert") {
+        if enabled.is_none() || (enabled != Some(true) && event_type != "team.alert") {
             return Err(Error::Forbidden);
         }
         // Lock the exact outbox row so stale workers cannot record terminal receipt.
@@ -307,10 +313,21 @@ pub async fn process_event<L: VerifiedLinks>(
     }
     let terminal = match event_type.as_str() {
         "team.alert" => {
-            let target:Option<String>=sqlx::query_scalar("SELECT team_channel_id FROM community_clips.discord_config WHERE guild_id=$1").bind(&a.guild).fetch_one(&a.pool).await.map_err(db)?;
-            let target=target.ok_or(Error::Retry)?;
-            if e.payload["alert_id"].as_str()!=Some(id.as_str()){return Err(Error::Invalid)}
-            matches!(team_notify(&a.guild,id,&target,port).await?,Delivery::Done)
+            let target: Option<String> = sqlx::query_scalar(
+                "SELECT team_channel_id FROM community_clips.discord_config WHERE guild_id=$1",
+            )
+            .bind(&a.guild)
+            .fetch_one(&a.pool)
+            .await
+            .map_err(db)?;
+            let target = target.ok_or(Error::Retry)?;
+            if e.payload["alert_id"].as_str() != Some(id.as_str()) {
+                return Err(Error::Invalid);
+            }
+            matches!(
+                team_notify(&a.guild, id, &target, port).await?,
+                Delivery::Done
+            )
         }
         "discord.announce" => {
             let typed = Envelope {

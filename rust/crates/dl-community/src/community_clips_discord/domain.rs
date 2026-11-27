@@ -548,8 +548,15 @@ pub async fn publish_panel(
 }
 
 /// Only opaque alert correlation in external messages, never creator data.
-pub async fn team_notify(guild:&str,alert:&str,target:&str,port:&impl DeliveryPort)->Result<Delivery,Error>{
-    if !snowflake(guild)||!snowflake(target)||!uuid(alert){return Err(Error::Invalid)}
+pub async fn team_notify(
+    guild: &str,
+    alert: &str,
+    target: &str,
+    port: &impl DeliveryPort,
+) -> Result<Delivery, Error> {
+    if !snowflake(guild) || !snowflake(target) || !uuid(alert) {
+        return Err(Error::Invalid);
+    }
     deliver(port,guild,&format!("team:{alert}"),Effect::Announcement,target,
         serde_json::json!({"content":"Community Clip Studio: Eine Sicherheits- oder Betriebsmeldung wartet in der privaten Team-Inbox.","allowed_mentions":{"parse":[]}})).await
 }

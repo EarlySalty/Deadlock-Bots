@@ -34,12 +34,25 @@ impl Store {
     }
     /// Shared privacy and tenant locks: readers coexist; existing exclusive
     /// writers/erasure still fence every snapshot. Never upgrade this lock.
-    pub(crate) async fn read_lock(&self, guild: &Snowflake) -> Result<Transaction<'static, Postgres>, Error> {
+    pub(crate) async fn read_lock(
+        &self,
+        guild: &Snowflake,
+    ) -> Result<Transaction<'static, Postgres>, Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("SELECT community_clips.lock_privacy_read_fence()").execute(&mut *tx).await.map_err(db)?;
-        let found = sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE")
-            .bind(guild.as_str()).fetch_optional(&mut *tx).await.map_err(db)?;
-        if found.is_none() { return Err(Error::NotFound); }
+        sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let found = sqlx::query(
+            "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+        )
+        .bind(guild.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if found.is_none() {
+            return Err(Error::NotFound);
+        }
         Ok(tx)
     }
     pub async fn grant(&self, actor: &Actor, cmd: GrantCommand, key: &str) -> Result<Uuid, Error> {
@@ -125,14 +138,14 @@ impl Store {
             .as_ref()
             .is_some_and(|id| id.as_str() == row.get::<String, _>("creator_id"));
         if block || !own {
-        let policy = Policy {
-            guild_id: actor.guild_id.clone(),
-            enabled: row.get("enabled"),
-            owner: Snowflake::try_from(row.get::<String, _>("owner_id"))
-                .map_err(|_| Error::Storage)?,
-            moderator: role(row.get("moderator_role_id"))?,
-            cutter: role(row.get("cutter_role_id"))?,
-        };
+            let policy = Policy {
+                guild_id: actor.guild_id.clone(),
+                enabled: row.get("enabled"),
+                owner: Snowflake::try_from(row.get::<String, _>("owner_id"))
+                    .map_err(|_| Error::Storage)?,
+                moderator: role(row.get("moderator_role_id"))?,
+                cutter: role(row.get("cutter_role_id"))?,
+            };
             authorize(&policy, actor, Operation::Incident)?;
         }
         let expected = i64::try_from(revision).map_err(|_| Error::Invalid)?;

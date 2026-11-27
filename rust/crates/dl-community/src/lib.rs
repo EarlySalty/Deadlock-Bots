@@ -7,10 +7,10 @@
 mod answer_support;
 pub mod clip_contest;
 pub mod clips;
-pub mod community_clips_discord;
-mod community_clips_privacy;
 pub mod coaching;
 pub mod coaching_requests;
+pub mod community_clips_discord;
+mod community_clips_privacy;
 pub mod concierge;
 pub mod concierge_community;
 mod db;

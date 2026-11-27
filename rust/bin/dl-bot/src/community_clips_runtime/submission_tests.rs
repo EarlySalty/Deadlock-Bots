@@ -107,7 +107,10 @@ fn actor(id: &str) -> a::rights::Actor {
         auto_eligible: false,
     }
 }
-pub(super) fn router(runtime: &Runtime, addr: std::net::SocketAddr) -> Arc<dl_discord::InteractionRouter> {
+pub(super) fn router(
+    runtime: &Runtime,
+    addr: std::net::SocketAddr,
+) -> Arc<dl_discord::InteractionRouter> {
     let mut router = dl_discord::InteractionRouter::new();
     c::register_c(
         &mut router,
@@ -205,12 +208,14 @@ async fn native_discord_upload_to_reviewed_catalog() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, sim).await.unwrap() });
     let discord = dl_discord::DiscordAdapter::local_simulator(addr);
-    discord.http.set_application_id(serenity::all::ApplicationId::new(7));
+    discord
+        .http
+        .set_application_id(serenity::all::ApplicationId::new(7));
     let members = Arc::new(Members {
         discord: discord.clone(),
         guild: "123".into(),
         read_roles: vec![],
-        membership_slots:Arc::new(tokio::sync::Semaphore::new(16)),
+        membership_slots: Arc::new(tokio::sync::Semaphore::new(16)),
     });
     let authority = Arc::new(
         e::pg::PgAuthority::new(
@@ -221,7 +226,9 @@ async fn native_discord_upload_to_reviewed_catalog() {
         )
         .unwrap(),
     );
-    let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
+    let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000)
+        .unwrap()
+        .with_scanner(std::sync::Arc::new(FixtureScanner));
     let worker = Arc::new(e::worker::MediaWorker {
         store: store.clone(),
         probe: e::probe::Sandbox {
@@ -281,8 +288,9 @@ async fn native_discord_upload_to_reviewed_catalog() {
         let receipt:(bool,bool)=sqlx::query_as("SELECT checksum IS NOT NULL, consumed FROM community_clips.media_submission_receipts WHERE guild_id='123' AND operation_id=$1").bind(pending).fetch_one(&pool).await.unwrap();
         assert_eq!(receipt, (true, false));
         // Simulate a restart of the durable store and replay an expired URL.
-        let store =
-            e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000).unwrap().with_scanner(std::sync::Arc::new(FixtureScanner));
+        let store = e::store::Store::new(dir.path().join("private"), 10_000_000, 50_000_000)
+            .unwrap()
+            .with_scanner(std::sync::Arc::new(FixtureScanner));
         runtime.worker = Arc::new(e::worker::MediaWorker {
             store,
             probe: e::probe::Sandbox {
@@ -369,6 +377,10 @@ async fn native_discord_upload_to_reviewed_catalog() {
 
 struct FixtureScanner;
 impl e::scan::Scanner for FixtureScanner {
- fn scan(&self,_:&std::path::Path,_:u64)->e::scan::Verdict{e::scan::Verdict::Clean}
- fn available(&self)->bool{true}
+    fn scan(&self, _: &std::path::Path, _: u64) -> e::scan::Verdict {
+        e::scan::Verdict::Clean
+    }
+    fn available(&self) -> bool {
+        true
+    }
 }

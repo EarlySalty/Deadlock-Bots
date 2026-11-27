@@ -37,11 +37,20 @@ impl Worker {
         guild: &Snowflake,
         consumer: &dyn Consumer,
     ) -> Result<bool, Error> {
-        self.run_once_mode(guild,consumer,true).await
+        self.run_once_mode(guild, consumer, true).await
     }
-    pub async fn run_once_mode(&self,guild:&Snowflake,consumer:&dyn Consumer,active:bool)->Result<bool,Error>{
-        let row=sqlx::query("SELECT * FROM community_clips.claim_outbox_mode($1,60,$2)")
-          .bind(guild.as_str()).bind(active).fetch_optional(&self.pool).await.map_err(db)?;
+    pub async fn run_once_mode(
+        &self,
+        guild: &Snowflake,
+        consumer: &dyn Consumer,
+        active: bool,
+    ) -> Result<bool, Error> {
+        let row = sqlx::query("SELECT * FROM community_clips.claim_outbox_mode($1,60,$2)")
+            .bind(guild.as_str())
+            .bind(active)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
         let Some(r) = row else { return Ok(false) };
         let d = Delivery {
             event: Envelope {

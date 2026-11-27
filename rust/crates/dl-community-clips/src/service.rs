@@ -70,12 +70,27 @@ impl Service {
     /// Separate token instance for F. Never use a source token here.
     pub fn publisher_privacy_router(self) -> Router {
         Router::new()
-            .route("/internal/master/v1/community-clips/privacy/publisher-events", get(publisher_erasure_events))
-            .route("/internal/master/v1/community-clips/privacy/publisher-ack", post(publisher_erasure_ack))
+            .route(
+                "/internal/master/v1/community-clips/privacy/publisher-events",
+                get(publisher_erasure_events),
+            )
+            .route(
+                "/internal/master/v1/community-clips/privacy/publisher-ack",
+                post(publisher_erasure_ack),
+            )
             // Evidence-only result handling remains available with activation off.
-            .route("/internal/master/v1/community-clips/publish-results", post(publish_evidence))
-            .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
-            .route("/internal/master/v1/community-clips/publish-policy",get(publish_policy).post(publish_policy_ack))
+            .route(
+                "/internal/master/v1/community-clips/publish-results",
+                post(publish_evidence),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-evidence",
+                post(publish_evidence),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-policy",
+                get(publish_policy).post(publish_policy_ack),
+            )
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
@@ -93,12 +108,30 @@ impl Service {
                 "/internal/master/v1/community-clips/publish-results",
                 post(publish_result),
             )
-            .route("/internal/master/v1/community-clips/publish-evidence", post(publish_evidence))
-            .route("/internal/master/v1/community-clips/publish-policy",get(publish_policy).post(publish_policy_ack))
-            .route("/internal/master/v1/community-clips/publish-reviews",get(publish_reviews).post(publish_review_result))
-            .route("/internal/master/v1/community-clips/publish-visibility",get(publish_visibility).post(publish_visibility_result))
-            .route("/internal/master/v1/community-clips/publish-resume",get(publish_resume).post(publish_resume_ack))
-            .route("/internal/master/v1/community-clips/publish-jobs/{id}/quota-wait",post(publish_quota_wait))
+            .route(
+                "/internal/master/v1/community-clips/publish-evidence",
+                post(publish_evidence),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-policy",
+                get(publish_policy).post(publish_policy_ack),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-reviews",
+                get(publish_reviews).post(publish_review_result),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-visibility",
+                get(publish_visibility).post(publish_visibility_result),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-resume",
+                get(publish_resume).post(publish_resume_ack),
+            )
+            .route(
+                "/internal/master/v1/community-clips/publish-jobs/{id}/quota-wait",
+                post(publish_quota_wait),
+            )
             .route(
                 "/internal/master/v1/community-clips/publish-jobs/{id}/gate",
                 post(publish_gate),
@@ -107,8 +140,14 @@ impl Service {
                 "/internal/master/v1/community-clips/publish-jobs/{id}/renew",
                 post(publish_renew),
             )
-            .route("/internal/master/v1/community-clips/privacy/publisher-events", get(publisher_erasure_events))
-            .route("/internal/master/v1/community-clips/privacy/publisher-ack", post(publisher_erasure_ack))
+            .route(
+                "/internal/master/v1/community-clips/privacy/publisher-events",
+                get(publisher_erasure_events),
+            )
+            .route(
+                "/internal/master/v1/community-clips/privacy/publisher-ack",
+                post(publisher_erasure_ack),
+            )
             .with_state(self.clone())
             .merge(assets)
             .layer(middleware::from_fn_with_state(self, authenticate))
@@ -167,8 +206,14 @@ impl Service {
                 "/internal/master/v1/community-clips/self/submissions",
                 post(submit),
             )
-            .route("/internal/master/v1/community-clips/privacy/erasure-events", get(twitch_erasure_events))
-            .route("/internal/master/v1/community-clips/privacy/erasure-ack", post(twitch_erasure_ack))
+            .route(
+                "/internal/master/v1/community-clips/privacy/erasure-events",
+                get(twitch_erasure_events),
+            )
+            .route(
+                "/internal/master/v1/community-clips/privacy/erasure-ack",
+                post(twitch_erasure_ack),
+            )
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
@@ -212,7 +257,9 @@ async fn authenticate(State(s): State<Service>, req: Request, next: Next) -> Htt
             || path.ends_with("/withdraw")
             || path.ends_with("/privacy/erasure-events")
             || path.ends_with("/privacy/erasure-ack");
-        if !permitted { return respond(Err(Error::Forbidden)); }
+        if !permitted {
+            return respond(Err(Error::Forbidden));
+        }
     }
     next.run(req).await
 }
@@ -272,12 +319,12 @@ async fn communities(State(s): State<Service>, headers: HeaderMap) -> HttpRespon
         match s.central.self_community(&a).await {
             Ok(mut c) => {
                 if s.rights_only {
-                    c["enabled"]=json!(false);
-                    c["auto_eligible"]=json!(false);
-                    c["manual_eligible"]=json!(false);
+                    c["enabled"] = json!(false);
+                    c["auto_eligible"] = json!(false);
+                    c["manual_eligible"] = json!(false);
                 }
                 Ok(json!([c]))
-            },
+            }
             Err(Error::NotFound) => Ok(json!([])),
             Err(e) => Err(e),
         }
@@ -383,40 +430,98 @@ async fn publish_result(
     )
 }
 async fn publish_evidence(
-    State(s): State<Service>, value: Result<Json<Event>, JsonRejection>,
+    State(s): State<Service>,
+    value: Result<Json<Event>, JsonRejection>,
 ) -> HttpResponse {
-    respond(async {
-        let e = body(value)?;
-        e.validate(&s.guild)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).evidence(e).await
-    }.await)
+    respond(
+        async {
+            let e = body(value)?;
+            e.validate(&s.guild)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .evidence(e)
+                .await
+        }
+        .await,
+    )
 }
-async fn publish_resume(State(s):State<Service>)->HttpResponse{
-    respond(crate::publishing::Publisher::new(s.central.pool.clone()).resume_jobs(&s.guild).await)
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResumeAck{publication_id:Uuid,review_id:Uuid,generation:i64,source_generation:i64}
-async fn publish_resume_ack(State(s):State<Service>,value:Result<Json<ResumeAck>,JsonRejection>)->HttpResponse{
-    respond(async{
-        let v=body(value)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).resume_ack(&s.guild,v.publication_id,v.review_id,v.generation,v.source_generation).await
-    }.await)
-}
-async fn publish_policy(State(s):State<Service>)->HttpResponse{
-    respond(crate::publishing::Publisher::new(s.central.pool.clone()).policy_jobs(&s.guild).await)
+async fn publish_resume(State(s): State<Service>) -> HttpResponse {
+    respond(
+        crate::publishing::Publisher::new(s.central.pool.clone())
+            .resume_jobs(&s.guild)
+            .await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyAck{request_id:Uuid,publication_id:Uuid,generation:i64,source_generation:i64,result:String}
-async fn publish_policy_ack(State(s):State<Service>,value:Result<Json<PolicyAck>,JsonRejection>)->HttpResponse{
-    respond(async{
-        let v=body(value)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).policy_ack(&s.guild,v.request_id,v.publication_id,v.generation,v.source_generation,&v.result).await
-    }.await)
+struct ResumeAck {
+    publication_id: Uuid,
+    review_id: Uuid,
+    generation: i64,
+    source_generation: i64,
+}
+async fn publish_resume_ack(
+    State(s): State<Service>,
+    value: Result<Json<ResumeAck>, JsonRejection>,
+) -> HttpResponse {
+    respond(
+        async {
+            let v = body(value)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .resume_ack(
+                    &s.guild,
+                    v.publication_id,
+                    v.review_id,
+                    v.generation,
+                    v.source_generation,
+                )
+                .await
+        }
+        .await,
+    )
+}
+async fn publish_policy(State(s): State<Service>) -> HttpResponse {
+    respond(
+        crate::publishing::Publisher::new(s.central.pool.clone())
+            .policy_jobs(&s.guild)
+            .await,
+    )
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyAck {
+    request_id: Uuid,
+    publication_id: Uuid,
+    generation: i64,
+    source_generation: i64,
+    result: String,
+}
+async fn publish_policy_ack(
+    State(s): State<Service>,
+    value: Result<Json<PolicyAck>, JsonRejection>,
+) -> HttpResponse {
+    respond(
+        async {
+            let v = body(value)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .policy_ack(
+                    &s.guild,
+                    v.request_id,
+                    v.publication_id,
+                    v.generation,
+                    v.source_generation,
+                    &v.result,
+                )
+                .await
+        }
+        .await,
+    )
 }
 async fn publish_visibility(State(s): State<Service>) -> HttpResponse {
-    respond(crate::publishing::Publisher::new(s.central.pool.clone()).visibility_jobs(&s.guild).await)
+    respond(
+        crate::publishing::Publisher::new(s.central.pool.clone())
+            .visibility_jobs(&s.guild)
+            .await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -429,34 +534,89 @@ struct VisibilityResult {
     visibility: Option<String>,
     processing: Option<String>,
 }
-async fn publish_visibility_result(State(s): State<Service>, value: Result<Json<VisibilityResult>,JsonRejection>) -> HttpResponse {
-    respond(async {
-        let v = body(value)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).visibility_result(
-            &s.guild,v.task_id,v.publication_id,v.generation,&v.video_id,&v.outcome,
-            v.visibility.as_deref(),v.processing.as_deref()).await
-    }.await)
+async fn publish_visibility_result(
+    State(s): State<Service>,
+    value: Result<Json<VisibilityResult>, JsonRejection>,
+) -> HttpResponse {
+    respond(
+        async {
+            let v = body(value)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .visibility_result(
+                    &s.guild,
+                    v.task_id,
+                    v.publication_id,
+                    v.generation,
+                    &v.video_id,
+                    &v.outcome,
+                    v.visibility.as_deref(),
+                    v.processing.as_deref(),
+                )
+                .await
+        }
+        .await,
+    )
 }
-async fn publish_reviews(State(s):State<Service>)->HttpResponse{
-    respond(crate::publishing::Publisher::new(s.central.pool.clone()).review_jobs(&s.guild).await)
+async fn publish_reviews(State(s): State<Service>) -> HttpResponse {
+    respond(
+        crate::publishing::Publisher::new(s.central.pool.clone())
+            .review_jobs(&s.guild)
+            .await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewResult{review_id:Uuid,publication_id:Uuid,generation:i64,video_id:Option<String>,visibility:Option<String>,processing:String}
-async fn publish_review_result(State(s):State<Service>,value:Result<Json<ReviewResult>,JsonRejection>)->HttpResponse{
-    respond(async{
-        let v=body(value)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).review_result(&s.guild,v.review_id,v.publication_id,v.generation,v.video_id.as_deref(),v.visibility.as_deref(),&v.processing).await
-    }.await)
+struct ReviewResult {
+    review_id: Uuid,
+    publication_id: Uuid,
+    generation: i64,
+    video_id: Option<String>,
+    visibility: Option<String>,
+    processing: String,
+}
+async fn publish_review_result(
+    State(s): State<Service>,
+    value: Result<Json<ReviewResult>, JsonRejection>,
+) -> HttpResponse {
+    respond(
+        async {
+            let v = body(value)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .review_result(
+                    &s.guild,
+                    v.review_id,
+                    v.publication_id,
+                    v.generation,
+                    v.video_id.as_deref(),
+                    v.visibility.as_deref(),
+                    &v.processing,
+                )
+                .await
+        }
+        .await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QuotaWait{lease_token:Uuid,lease_generation:i64,attempt:i32}
-async fn publish_quota_wait(State(s):State<Service>,Path(id):Path<Uuid>,value:Result<Json<QuotaWait>,JsonRejection>)->HttpResponse{
-    respond(async{
-        let v=body(value)?;
-        crate::publishing::Publisher::new(s.central.pool.clone()).quota_wait(&s.guild,id,v.lease_generation,v.lease_token,v.attempt).await
-    }.await)
+struct QuotaWait {
+    lease_token: Uuid,
+    lease_generation: i64,
+    attempt: i32,
+}
+async fn publish_quota_wait(
+    State(s): State<Service>,
+    Path(id): Path<Uuid>,
+    value: Result<Json<QuotaWait>, JsonRejection>,
+) -> HttpResponse {
+    respond(
+        async {
+            let v = body(value)?;
+            crate::publishing::Publisher::new(s.central.pool.clone())
+                .quota_wait(&s.guild, id, v.lease_generation, v.lease_token, v.attempt)
+                .await
+        }
+        .await,
+    )
 }
 #[derive(Deserialize)]
 struct LeaseProof {
@@ -491,7 +651,8 @@ struct Renewal {
     phase: String,
 }
 async fn publish_renew(
-    State(s): State<Service>, Path(id): Path<String>,
+    State(s): State<Service>,
+    Path(id): Path<String>,
     value: Result<Json<Renewal>, JsonRejection>,
 ) -> HttpResponse {
     respond(async {
@@ -512,7 +673,14 @@ async fn native_attestation(
     State(s): State<Service>,
     value: Result<Json<LeasedNative>, JsonRejection>,
 ) -> HttpResponse {
-    respond(async { let v=body(value)?; crate::media::native_leased(&s.central.pool, &s.guild, v.attestation,v.lease_token).await }.await)
+    respond(
+        async {
+            let v = body(value)?;
+            crate::media::native_leased(&s.central.pool, &s.guild, v.attestation, v.lease_token)
+                .await
+        }
+        .await,
+    )
 }
 async fn upload_attestation(
     State(s): State<Service>,
@@ -528,7 +696,7 @@ async fn media_sources(State(s): State<Service>) -> HttpResponse {
     }.await)
 }
 
-async fn privacy_events(s:Service,consumer:&str)->HttpResponse {
+async fn privacy_events(s: Service, consumer: &str) -> HttpResponse {
     respond(async {
         let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('event_id',event_id,'guild_id',guild_id,'subject_hash',encode(subject_hash,'hex'),'subject_id',subject_id,'publication_id',publication_id,'fence_generation',fence_generation) FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND consumer=$2 AND acked_at IS NULL ORDER BY created_at,event_id LIMIT 100")
         .bind(s.guild.as_str()).bind(consumer).fetch_all(&s.central.pool).await.map_err(crate::store::db)?;
@@ -536,8 +704,11 @@ async fn privacy_events(s:Service,consumer:&str)->HttpResponse {
     }.await)
 }
 #[derive(Deserialize)]
-struct ErasureAck {event_id:Uuid,subject_hash:String}
-async fn privacy_ack(s:Service,consumer:&str,v:ErasureAck)->HttpResponse {
+struct ErasureAck {
+    event_id: Uuid,
+    subject_hash: String,
+}
+async fn privacy_ack(s: Service, consumer: &str, v: ErasureAck) -> HttpResponse {
     respond(async {
         if v.event_id.is_nil()||v.subject_hash.len()!=64||!v.subject_hash.bytes().all(|b|b.is_ascii_hexdigit()){return Err(Error::Invalid);}
         let n=sqlx::query("UPDATE community_clips.privacy_deliveries SET acked_at=coalesce(acked_at,clock_timestamp()),subject_id=NULL WHERE guild_id=$1 AND consumer=$2 AND event_id=$3 AND encode(subject_hash,'hex')=$4")
@@ -546,7 +717,27 @@ async fn privacy_ack(s:Service,consumer:&str,v:ErasureAck)->HttpResponse {
         Ok(json!({"acknowledged":true,"event_id":v.event_id}))
     }.await)
 }
-async fn twitch_erasure_events(State(s):State<Service>)->HttpResponse{privacy_events(s,"twitch").await}
-async fn publisher_erasure_events(State(s):State<Service>)->HttpResponse{privacy_events(s,"publisher").await}
-async fn twitch_erasure_ack(State(s):State<Service>,v:Result<Json<ErasureAck>,JsonRejection>)->HttpResponse{match body(v){Ok(v)=>privacy_ack(s,"twitch",v).await,Err(e)=>respond(Err(e))}}
-async fn publisher_erasure_ack(State(s):State<Service>,v:Result<Json<ErasureAck>,JsonRejection>)->HttpResponse{match body(v){Ok(v)=>privacy_ack(s,"publisher",v).await,Err(e)=>respond(Err(e))}}
+async fn twitch_erasure_events(State(s): State<Service>) -> HttpResponse {
+    privacy_events(s, "twitch").await
+}
+async fn publisher_erasure_events(State(s): State<Service>) -> HttpResponse {
+    privacy_events(s, "publisher").await
+}
+async fn twitch_erasure_ack(
+    State(s): State<Service>,
+    v: Result<Json<ErasureAck>, JsonRejection>,
+) -> HttpResponse {
+    match body(v) {
+        Ok(v) => privacy_ack(s, "twitch", v).await,
+        Err(e) => respond(Err(e)),
+    }
+}
+async fn publisher_erasure_ack(
+    State(s): State<Service>,
+    v: Result<Json<ErasureAck>, JsonRejection>,
+) -> HttpResponse {
+    match body(v) {
+        Ok(v) => privacy_ack(s, "publisher", v).await,
+        Err(e) => respond(Err(e)),
+    }
+}

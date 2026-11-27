@@ -53,7 +53,15 @@ impl c::dispatch_adapter::ConsentSubmission for AConsentSubmission {
             serde_json::from_value(serde_json::to_value(input).map_err(|_| c::Error::Invalid)?)
                 .map_err(|_| c::Error::Invalid)?;
         if input.source.provider == "upload" {
-            return super::review::stage(&self.pool,&gateway_actor,key,&input,&actor.channel_id).await.map_err(from_a);
+            return super::review::stage(
+                &self.pool,
+                &gateway_actor,
+                key,
+                &input,
+                &actor.channel_id,
+            )
+            .await
+            .map_err(from_a);
         }
         let resolved = self
             .resolver

@@ -664,7 +664,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
     let mut router = dl_discord::InteractionRouter::new();
     // Storage is shared across D/E/F. No implicit default location or quota.
-    let ccs = community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
+    let ccs =
+        community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
     if let Some(runtime) = ccs.as_ref() {
         runtime.register_discord(&mut router);
     }
@@ -1480,17 +1481,32 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             ) {
                 Ok(service) => {
                     broker_app = broker_app.merge(match index {
-                        0 => if ccs.as_ref().is_some_and(|r| r.active() && r.guild == guild.as_str()) {
-                            service.router()
-                        } else {
-                            service.rights_only_router()
-                        },
-                        1 => if ccs.as_ref().is_some_and(|r| r.active() && r.guild == guild.as_str()) {
-                            service.media_router()
-                        } else { axum::Router::new() },
+                        0 => {
+                            if ccs
+                                .as_ref()
+                                .is_some_and(|r| r.active() && r.guild == guild.as_str())
+                            {
+                                service.router()
+                            } else {
+                                service.rights_only_router()
+                            }
+                        }
+                        1 => {
+                            if ccs
+                                .as_ref()
+                                .is_some_and(|r| r.active() && r.guild == guild.as_str())
+                            {
+                                service.media_router()
+                            } else {
+                                axum::Router::new()
+                            }
+                        }
                         _ => match ccs.as_ref() {
-                            Some(runtime) if runtime.active() && runtime.guild == guild.as_str() =>
-                                service.publisher_router_with_assets(runtime.publisher_assets()),
+                            Some(runtime)
+                                if runtime.active() && runtime.guild == guild.as_str() =>
+                            {
+                                service.publisher_router_with_assets(runtime.publisher_assets())
+                            }
                             _ => service.publisher_privacy_router(),
                         },
                     })
