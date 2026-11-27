@@ -1503,35 +1503,49 @@ impl Store {
         s.deletion_receipts.remove(&receipt.asset);
         self.save(&s)
     }
-    pub fn purge_erased_uploads(
+    /// The caller must hold the canonical privacy fence across the actual
+    /// local effect. Collect candidates while holding the store lock first,
+    /// matching the existing retention-effect lock order (store -> DB).
+    pub(crate) fn purge_erased_uploads(
         &self,
         guild: &str,
-        mut erased: impl FnMut(&str) -> Result<bool>,
+        fenced: impl FnOnce(
+            &[(Uuid, String)],
+            &mut dyn FnMut(&[Uuid]) -> Result<usize>,
+        ) -> Result<usize>,
     ) -> Result<usize> {
         let _lock = self.lock()?;
         let mut s = self.state()?;
-        let mut ids = Vec::new();
-        for (id, u) in &s.uploads {
-            if u.principal.guild_id == guild
-                && u.completed.is_none()
-                && erased(&u.principal.actor_id)?
-            {
-                ids.push((*id, Self::op_hash(&u.principal, u.request.operation_key)));
+        let candidates = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.principal.guild_id == guild && u.completed.is_none())
+            .map(|(id, u)| (*id, u.principal.actor_id.clone()))
+            .collect::<Vec<_>>();
+        fenced(&candidates, &mut |ids| {
+            let mut keys = Vec::new();
+            for id in ids {
+                let u = s.uploads.get(id).ok_or(Error::Conflict)?;
+                if u.principal.guild_id != guild || u.completed.is_some() {
+                    return Err(Error::Forbidden);
+                }
+                keys.push((*id, Self::op_hash(&u.principal, u.request.operation_key)));
             }
-        }
-        for (id, key) in &ids {
-            s.uploads.remove(id);
-            s.retired_operations.insert(key.clone());
-        }
-        self.save(&s)?;
-        for (id, _) in &ids {
-            match fs::remove_file(self.part(*id)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err(Error::Storage),
+            for (id, key) in &keys {
+                s.uploads.remove(id);
+                s.retired_operations.insert(key.clone());
             }
-        }
-        Ok(ids.len())
+            self.save(&s)?;
+            for (id, _) in &keys {
+                match fs::remove_file(self.part(*id)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Error::Storage),
+                }
+            }
+            File::open(self.root.join("chunks"))?.sync_all()?;
+            Ok(keys.len())
+        })
     }
     /// Local inventory for a scoped trusted lifecycle worker; never browser data.
     pub fn inventory(&self, guild: &str) -> Result<Vec<LocalRef>> {
@@ -1562,6 +1576,14 @@ impl Store {
     /// Remove abandoned unverified chunks and reconcile crash tails/orphan
     /// blobs. Acquire all worker slots first: no concurrent E spool/probe.
     pub fn reconcile(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
+        self.reconcile_fenced(at, upload_ttl, |effect| effect())
+    }
+    pub(crate) fn reconcile_fenced(
+        &self,
+        at: u64,
+        upload_ttl: u64,
+        fenced: impl FnOnce(&mut dyn FnMut() -> Result<Recovery>) -> Result<Recovery>,
+    ) -> Result<Recovery> {
         if at > now() || upload_ttl == 0 {
             return Err(Error::Invalid);
         }
@@ -1572,6 +1594,9 @@ impl Store {
             slots.push(self.try_slot()?);
         }
         let _lock = self.lock()?;
+        fenced(&mut || self.reconcile_locked(at, upload_ttl))
+    }
+    fn reconcile_locked(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
         let mut s = self.state()?;
         let mut result = Recovery::default();
         // No live spool can coexist with ownership of all worker slots.
@@ -2019,6 +2044,31 @@ mod delta_media_deletion_tests {
         assert_eq!(store.retry_deletions(&other, &gate).unwrap(), 1);
         assert!(!store.blob(&sha).unwrap().exists());
         assert!(store.deletion_receipts(&other.guild_id).unwrap()[0].physical_removed);
+    }
+    #[test]
+    fn delta_media_restore_fence_preserves_local_recovery_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let sha = crate::sha256(b"unreferenced fixture");
+        let blob = store.blob(&sha).unwrap();
+        std::fs::write(&blob, b"unreferenced fixture").unwrap();
+        let chunk = store.root.join("chunks").join(Uuid::new_v4().to_string());
+        std::fs::write(&chunk, b"uncommitted fixture").unwrap();
+        // An unavailable or blocked canonical authority must not run even
+        // orphan reconciliation. Reopen the same store after denial.
+        assert!(matches!(
+            store.reconcile_fenced(now(), 60, |_| Err(Error::Forbidden)),
+            Err(Error::Forbidden)
+        ));
+        assert!(blob.exists() && chunk.exists());
+        drop(store);
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        assert!(blob.exists() && chunk.exists());
+        let report = store
+            .reconcile_fenced(now(), 60, |effect| effect())
+            .unwrap();
+        assert_eq!((report.orphan_blobs, report.orphan_chunks), (1, 1));
+        assert!(!blob.exists() && !chunk.exists());
     }
     #[test]
     fn pending_unlink_survives_reconcile_and_denied_retry() {

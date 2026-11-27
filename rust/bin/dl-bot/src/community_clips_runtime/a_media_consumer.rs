@@ -14,7 +14,8 @@ impl Lifecycle {
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             me.authority.retention_tick(&me.store, me.orphan_ttl)?;
-            me.store.reconcile(e::store::now(), me.upload_ttl)?;
+            me.authority
+                .reconcile_local(&me.store, e::store::now(), me.upload_ttl)?;
             Ok::<_, e::Error>(())
         })
         .await

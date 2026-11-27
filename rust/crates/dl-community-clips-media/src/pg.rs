@@ -524,18 +524,55 @@ impl PgAuthority {
             Ok(true)
         })
     }
+    async fn require_restore_ready(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+        permit(ready)
+    }
+    /// Only ordinary lifecycle housekeeping; never opens the restore fence
+    /// or grants replay authority. All local worker slots and the store lock
+    /// are obtained before the canonical DB fence, as with collect().
+    pub fn reconcile_local(
+        &self,
+        store: &Store,
+        at: u64,
+        upload_ttl: u64,
+    ) -> Result<crate::store::Recovery> {
+        let p = self.service("retention");
+        store.reconcile_fenced(at, upload_ttl, |effect| {
+            self.runtime.block_on(async {
+                let mut tx = self.lock(&p, false).await?;
+                Self::require_restore_ready(&mut tx).await?;
+                let recovered = effect()?;
+                tx.commit().await.map_err(db)?;
+                Ok(recovered)
+            })
+        })
+    }
     /// Scan durable local inventory. A's authoritative public ledger governs
     /// eligibility; an event is a wakeup, never the source of truth.
     pub fn retention_tick(&self, store: &Store, orphan_ttl: u64) -> Result<usize> {
         let p = self.service("retention");
-        let mut n=store.purge_erased_uploads(&p.guild_id,|actor|{
-            self.runtime.block_on(async{
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
-                    .bind(actor).fetch_one(&self.pool).await.map_err(db)
+        let mut n = store.purge_erased_uploads(&p.guild_id, |candidates, effect| {
+            self.runtime.block_on(async {
+                let mut tx = self.lock(&p, false).await?;
+                Self::require_restore_ready(&mut tx).await?;
+                let mut ids = Vec::new();
+                for (id, actor) in candidates {
+                    let erased: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))")
+                        .bind(actor).fetch_one(&mut *tx).await.map_err(db)?;
+                    if erased { ids.push(*id); }
+                }
+                let removed = effect(&ids)?;
+                tx.commit().await.map_err(db)?;
+                Ok(removed)
             })
         })?;
         self.runtime.block_on(async{
             let mut tx=self.lock(&p,false).await?;
+            Self::require_restore_ready(&mut tx).await?;
             sqlx::query("UPDATE community_clips.media_submission_receipts r SET attachment_id='[erased]',operation_key='erased:'||r.operation_id::text WHERE r.guild_id=$1 AND EXISTS(SELECT 1 FROM community_clips.erased_subjects s WHERE s.subject_hash=r.actor_hash)")
               .bind(&p.guild_id).execute(&mut *tx).await.map_err(db)?;
             tx.commit().await.map_err(db)?;Ok::<(),Error>(())
@@ -560,6 +597,7 @@ impl PgAuthority {
             let epoch = i64::try_from(receipt.completed_at).map_err(|_| Error::Invalid)?;
             self.runtime.block_on(async {
                 let mut tx = self.lock(&p, false).await?;
+                Self::require_restore_ready(&mut tx).await?;
                 sqlx::query("INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed) SELECT $1,$2,$3,$4 FROM community_clips.media_retired WHERE guild_id=$1 AND asset_ref=$2 AND receipt_pruned_at IS NULL ON CONFLICT DO NOTHING")
                     .bind(&p.guild_id).bind(receipt.asset.to_string()).bind(epoch).bind(receipt.physical_removed)
                     .execute(&mut *tx).await.map_err(db)?;
