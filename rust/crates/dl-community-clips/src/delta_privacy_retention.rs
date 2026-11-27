@@ -120,16 +120,6 @@ impl Policy {
         if f.pending_ack {
             return decision(RetainPendingAck, None);
         }
-        if matches!(f.kind, DmSuppression | ReimportFence) {
-            return decision(
-                if f.explicit_purpose_consent {
-                    Due
-                } else {
-                    RetainFence
-                },
-                None,
-            );
-        }
         if let Some(h) = &f.hold {
             if h.approved_at > now || h.approved_at >= h.review_at || h.review_at > h.expires_at {
                 return decision(ReviewRequired, None);
@@ -141,6 +131,16 @@ impl Policy {
                     decision(RetainLegalHold, Some(h.review_at))
                 };
             }
+        }
+        if matches!(f.kind, DmSuppression | ReimportFence) {
+            return decision(
+                if f.explicit_purpose_consent {
+                    Due
+                } else {
+                    RetainFence
+                },
+                None,
+            );
         }
         if f.kind == PublishedEvidence && f.publication_still_public {
             return decision(RetainPublicEvidence, None);
@@ -437,6 +437,121 @@ async fn pending_for_guild(tx: &mut Transaction<'_, Postgres>, guild: &str) -> R
       .bind(guild).fetch_one(&mut **tx).await.map_err(db)
 }
 
+/// Derive the legal-evidence deadline from all actual grant uses. No caller
+/// may choose an earlier category, assume a provider takedown, or use an
+/// asset retirement timestamp as evidence of clip deletion.
+pub async fn evidence_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    kind: DataKind,
+    event: uuid::Uuid,
+    now: DateTime<Utc>,
+) -> Result<Decision, Error> {
+    if !matches!(
+        kind,
+        DataKind::PublishedEvidence | DataKind::UnpublishedEvidence
+    ) {
+        return Err(Error::Invalid);
+    }
+    let policy = ready_policy(tx).await?;
+    super::evidence::verify_event(tx, guild, event).await?;
+    let (grant, revision, status): (uuid::Uuid, i64, String) = sqlx::query_as(
+        "SELECT g.grant_id,g.revision,g.status FROM community_clips.grant_events e
+         JOIN community_clips.effective_grants g USING(guild_id,grant_id)
+         WHERE e.guild_id=$1 AND e.event_id=$2",
+    )
+    .bind(guild)
+    .bind(event)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or(Error::NotFound)?;
+    let pubs:Vec<(bool,bool,Option<DateTime<Utc>>)>=sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM community_clips.media_public_refs r
+                       WHERE (r.guild_id,r.publication_id)=(p.guild_id,p.publication_id)),
+                (p.state IN ('queued','uploading','processing','ready_to_publish','uncertain','public') OR p.privacy='public'),
+                (SELECT max(o.observed_at) FROM community_clips.retention_observations o
+                 WHERE o.guild_id=p.guild_id AND o.object_kind='publication_ended'
+                 AND o.object_ref=p.publication_id::text AND o.revision=p.lease_generation
+                 AND o.observed_at >= COALESCE((SELECT max(r.confirmed_at) FROM community_clips.media_public_refs r
+                 WHERE (r.guild_id,r.publication_id)=(p.guild_id,p.publication_id)),'infinity'::timestamptz))
+         FROM community_clips.publications p
+         WHERE p.guild_id=$1 AND EXISTS(SELECT 1 FROM community_clips.publication_items i
+             WHERE (i.guild_id,i.publication_id)=(p.guild_id,p.publication_id) AND i.grant_id=$2)")
+        .bind(guild).bind(grant).fetch_all(&mut **tx).await.map_err(db)?;
+    let was_public = pubs.iter().any(|(published, _, _)| *published);
+    let uncertain = pubs.iter().any(|(_, inflight, _)| *inflight);
+    let actual = if was_public {
+        DataKind::PublishedEvidence
+    } else {
+        DataKind::UnpublishedEvidence
+    };
+    if actual != kind {
+        return Err(Error::Rights);
+    }
+    let pending = pending_for_guild(tx, guild).await?;
+    // Conservative guild-wide hold when exact attribution is unavailable.
+    let hold: Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT approved_at,review_at,expires_at FROM community_clips.retention_holds
+         WHERE guild_id=$1 AND object_kind IN ('actor_evidence','creator_evidence')
+           AND expires_at>$2 ORDER BY review_at LIMIT 1",
+    )
+    .bind(guild)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    let anchor = if status != "revoked" || uncertain {
+        None
+    } else if was_public {
+        if pubs
+            .iter()
+            .any(|(published, _, ended)| *published && ended.is_none())
+        {
+            None
+        } else {
+            pubs.iter()
+                .filter_map(|(published, _, ended)| if *published { *ended } else { None })
+                .max()
+        }
+    } else {
+        let clips:Vec<(String,Option<DateTime<Utc>>)>=sqlx::query_as(
+            "SELECT c.asset,(SELECT max(o.observed_at) FROM community_clips.retention_observations o
+             WHERE o.guild_id=c.guild_id AND o.object_kind='clip_deleted'
+             AND o.object_ref=c.clip_id::text AND o.revision=c.revision)
+             FROM community_clips.guild_clips c WHERE c.guild_id=$1 AND c.grant_id=$2")
+            .bind(guild).bind(grant).fetch_all(&mut **tx).await.map_err(db)?;
+        if clips.is_empty()
+            || clips
+                .iter()
+                .any(|(asset, at)| asset != "deleted" || at.is_none())
+        {
+            None
+        } else {
+            clips.iter().filter_map(|(_, at)| *at).max()
+        }
+    };
+    Ok(policy.decide(
+        &Facts {
+            kind,
+            subject_revision: revision,
+            rights: RightsState::Valid,
+            anchor,
+            publication_still_public: was_public
+                && (uncertain || pubs.iter().any(|(p, _, end)| *p && end.is_none())),
+            active_need: None,
+            hold: hold.map(|(approved_at, review_at, expires_at)| Hold {
+                approved_at,
+                review_at,
+                expires_at,
+            }),
+            pending_ack: pending,
+            explicit_purpose_consent: false,
+        },
+        now,
+    ))
+}
+
 /// Evaluate a persisted object, not caller-supplied rights or timestamps.
 /// Callers hold the existing privacy/guild fence throughout evaluation.
 /// A decision is not physical deletion authorization: MEDIA rechecks all
@@ -469,6 +584,9 @@ pub async fn object_decision(
                 .or_else(|| all.into_iter().max_by_key(|d| d.deadline))
                 .ok_or(Error::Rights);
         }
+        DataKind::PublishedEvidence | DataKind::UnpublishedEvidence => {
+            return evidence_decision(tx, guild, kind, object, now).await;
+        }
         DataKind::Project => {
             let (r,state,a): (i64,String,Option<DateTime<Utc>>)=sqlx::query_as("SELECT p.revision,p.state,(SELECT max(o.observed_at) FROM community_clips.retention_observations o WHERE o.guild_id=p.guild_id AND o.object_kind='project_completed' AND o.object_ref=p.project_id::text AND o.revision=p.revision) FROM community_clips.projects p WHERE p.guild_id=$1 AND p.project_id=$2")
                 .bind(guild).bind(object).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
@@ -481,7 +599,7 @@ pub async fn object_decision(
                 } else {
                     RightsState::Unknown
                 },
-                false,
+                pending_for_guild(tx, guild).await?,
                 false,
             )
         }
@@ -493,9 +611,8 @@ pub async fn object_decision(
             };
             let (r,a): (i64,DateTime<Utc>)=sqlx::query_as("SELECT revision,observed_at FROM community_clips.retention_observations WHERE guild_id=$1 AND object_kind=$2 AND object_ref=$3 ORDER BY revision DESC LIMIT 1")
                 .bind(guild).bind(observation).bind(object.to_string()).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
-            // Receipt completion must additionally have no pending delivery.
-            let pending=kind==DataKind::DeletionReceipt && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL)")
-                .bind(guild).fetch_one(&mut **tx).await.map_err(db)?;
+            // Backup/receipt deletion also retains while delivery is pending.
+            let pending = pending_for_guild(tx, guild).await?;
             (
                 if kind == DataKind::Backup {
                     "backup"

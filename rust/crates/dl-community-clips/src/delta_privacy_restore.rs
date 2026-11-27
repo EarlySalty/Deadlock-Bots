@@ -88,7 +88,7 @@ impl JournalKeys {
         let mut result = BTreeMap::new();
         let mut values = BTreeSet::new();
         for (v, k) in keys {
-            if v <= 0 || !values.insert(k) || result.insert(v, k).is_some() {
+            if v <= 0 || k == [0; 32] || !values.insert(k) || result.insert(v, k).is_some() {
                 return Err(Error::Forbidden);
             }
         }
@@ -723,6 +723,61 @@ mod tests {
         assert!(journal.entries().is_ok());
         fs::remove_file(root.join(FileJournal::entry_name(1))).unwrap();
         assert!(journal.entries().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable migrated central fixture"]
+    async fn transactional_scout_capture_drains_committed_prefix_and_stops_at_gap() {
+        use scout_journal::{ScoutEvent, SealingKeys};
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture = dl_central_db::test_pool().await.unwrap();
+        let pool = fixture.pool();
+        let seal = SealingKeys::new(1, vec![(1, [13; 32])]).unwrap();
+        scout_journal::initialize_capture(&format!("1;1:{}", "0d".repeat(32)), 1).unwrap();
+        let op = Uuid::new_v4();
+        let request = ScoutEvent::Request {
+            operation_id: op.to_string(),
+            discord_id: 42421001,
+            epoch: 1,
+            action: "erase".into(),
+            activity_since: None,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        scout_journal::stage(&mut tx, &request).await.unwrap();
+        tx.rollback().await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community_clips.privacy_journal_outbox")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        let mut tx = pool.begin().await.unwrap();
+        scout_journal::stage(&mut tx, &request).await.unwrap();
+        tx.commit().await.unwrap();
+        let gap = Uuid::new_v4();
+        sqlx::query("INSERT INTO community_clips.privacy_journal_outbox(sequence,event_id,operation_id,kind) VALUES(2,$1,$1,'erase')").bind(gap).execute(pool).await.unwrap();
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("ccs-journal-db-fixture-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let journal = FileJournal::open(&root, &k, &start).unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            scout_journal::drain(&mut tx, &journal, &seal, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(scout_journal::drain(&mut tx, &journal, &seal, 10)
+            .await
+            .is_err());
+        let entries = journal.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event_id, op);
+        assert!(seal.open(&entries[0]).unwrap() == request);
+        tx.rollback().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

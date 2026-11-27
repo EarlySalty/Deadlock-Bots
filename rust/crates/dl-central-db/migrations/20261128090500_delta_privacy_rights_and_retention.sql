@@ -762,11 +762,13 @@ REVOKE ALL ON community_clips.privacy_journal_outbox FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.guard_privacy_journal_append() FROM PUBLIC;
 DO $journal_acl$ BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
-   GRANT SELECT,INSERT ON community_clips.privacy_journal_outbox TO deadlock;
+   GRANT SELECT(sequence) ON community_clips.privacy_journal_outbox TO deadlock;
+   GRANT INSERT(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256) ON community_clips.privacy_journal_outbox TO deadlock;
    REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.privacy_journal_outbox FROM deadlock;
  END IF;
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
-   GRANT SELECT ON community_clips.privacy_journal_outbox TO ccs_privacy_restore;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_archiver') THEN
+   GRANT USAGE ON SCHEMA community_clips TO ccs_privacy_archiver;
+   GRANT SELECT ON community_clips.privacy_journal_outbox TO ccs_privacy_archiver;
  END IF;
 END $journal_acl$;
 -- Ciphertext is still sensitive personal evidence, not a hash or anonymous
@@ -778,3 +780,33 @@ INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_
  VALUES ('community_clips','privacy_journal_outbox','sealed_payload','encrypted_payload','manual_review','manual_review','dl-community-clips',
  'Restricted AEAD-sealed recovery evidence; independent archive coverage and approved backup expiry required before payload disposal'),
  ('community_clips','privacy_journal_outbox','payload_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Ciphertext integrity digest, not a raw identity');
+
+-- The dedicated recovery principal may replay the original Scout domain
+-- transaction while recovery is blocked, never modify general consent.
+CREATE FUNCTION community_clips.guard_scout_recovery_write() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $scout_recovery$
+BEGIN
+ IF current_user='ccs_privacy_restore' AND NOT EXISTS(
+    SELECT 1 FROM community_clips.privacy_restore_fence WHERE singleton AND blocked)
+ THEN RAISE EXCEPTION 'Scout recovery is not fenced' USING ERRCODE='23514'; END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $scout_recovery$;
+CREATE TRIGGER scout_recovery_epoch BEFORE INSERT OR UPDATE ON community.scout_privacy_epochs
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER scout_recovery_pending BEFORE INSERT OR UPDATE OR DELETE ON community.scout_privacy_outbox
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+CREATE TRIGGER scout_recovery_ack BEFORE INSERT ON community.scout_privacy_ack_receipts
+ FOR EACH ROW EXECUTE FUNCTION community_clips.guard_scout_recovery_write();
+REVOKE ALL ON FUNCTION community_clips.guard_scout_recovery_write() FROM PUBLIC;
+DO $scout_recovery_acl$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
+   GRANT USAGE ON SCHEMA core,community TO ccs_privacy_restore;
+   GRANT SELECT(user_id,opted_out,deleted_at) ON core.user_privacy TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community.scout_privacy_epochs TO ccs_privacy_restore;
+   GRANT UPDATE(epoch,action,activity_since) ON community.scout_privacy_epochs TO ccs_privacy_restore;
+   GRANT SELECT,INSERT,DELETE ON community.scout_privacy_outbox TO ccs_privacy_restore;
+   GRANT UPDATE(ack_key_version,ack_subject_tag) ON community.scout_privacy_outbox TO ccs_privacy_restore;
+   GRANT SELECT,INSERT ON community.scout_privacy_ack_receipts TO ccs_privacy_restore;
+ END IF;
+END $scout_recovery_acl$;

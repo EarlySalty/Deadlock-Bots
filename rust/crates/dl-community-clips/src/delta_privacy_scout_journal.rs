@@ -299,21 +299,18 @@ pub async fn drain(
     if journal.start.stream != Stream::Central || !(1..=256).contains(&limit) {
         return Err(Error::Invalid);
     }
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('ccs:restore:central-journal:v1',0))",
-    )
-    .execute(&mut **tx)
-    .await
-    .map_err(db)?;
+    // Committed rows are immutable; do not hold the live mutation lock
+    // across slow archive filesystem I/O. A concurrent append can only
+    // extend the source; file publication is no-clobber.
     let (tail, _) = journal.observed_tail()?;
     // Revalidate every already-published event against the live source.
     // A restored or truncated source cannot bless an older archive prefix.
     for entry in journal.entries()? {
-        sealing.open(&entry)?;
+        let event = sealing.open(&entry)?;
         let matched:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_journal_outbox
-          WHERE sequence=$1 AND event_id=$2 AND kind=$3 AND journal_key_version=$4 AND sealed_payload=$5 AND payload_sha256=$6)")
+          WHERE sequence=$1 AND event_id=$2 AND kind=$3 AND journal_key_version=$4 AND sealed_payload=$5 AND payload_sha256=$6 AND operation_id=$7::uuid)")
             .bind(entry.sequence).bind(entry.event_id).bind(entry.kind.name()).bind(entry.key_version)
-            .bind(&entry.sealed_payload).bind(Sha256::digest(&entry.sealed_payload).to_vec())
+            .bind(&entry.sealed_payload).bind(Sha256::digest(&entry.sealed_payload).to_vec()).bind(event.operation_id())
             .fetch_one(&mut **tx).await.map_err(db)?;
         if !matched {
             return Err(Error::Rights);
@@ -322,12 +319,13 @@ pub async fn drain(
     let rows: Vec<(
         i64,
         Uuid,
+        Uuid,
         String,
         Option<i32>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
     )> = sqlx::query_as(
-        "SELECT sequence,event_id,kind,journal_key_version,sealed_payload,payload_sha256
+        "SELECT sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256
           FROM community_clips.privacy_journal_outbox WHERE sequence>$1 ORDER BY sequence LIMIT $2",
     )
     .bind(tail)
@@ -337,7 +335,7 @@ pub async fn drain(
     .map_err(db)?;
     let mut sequence = tail;
     let mut appended = 0;
-    for (n, id, kind, version, payload, digest) in rows {
+    for (n, id, operation, kind, version, payload, digest) in rows {
         if sequence.checked_add(1) != Some(n) {
             return Err(Error::Rights);
         }
@@ -363,7 +361,9 @@ pub async fn drain(
             sealed_payload: payload,
             tag: [0; 32],
         };
-        sealing.open(&envelope)?;
+        if sealing.open(&envelope)?.operation_id() != operation.to_string() {
+            return Err(Error::Rights);
+        }
         let entry = journal.append_sealed(id, kind, "global", version, &envelope.sealed_payload)?;
         if entry.sequence != n {
             return Err(Error::Rights);
