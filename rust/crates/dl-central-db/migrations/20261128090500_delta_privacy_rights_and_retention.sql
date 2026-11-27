@@ -134,3 +134,136 @@ BEGIN
  END IF;
 END
 $roles$;
+
+-- Erasing the submitting actor alone must not manufacture a creator revocation.
+-- Existing source/broadcaster and creator safety fences remain in place.
+CREATE OR REPLACE FUNCTION community_clips.erase_identity_v1(subject text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE g text; a community_clips.effective_grants%ROWTYPE; digest bytea; cnt bigint:=0;
+BEGIN
+ IF subject !~ '^(discord|twitch):[1-9][0-9]{0,19}$' THEN RAISE EXCEPTION 'invalid erasure identity' USING ERRCODE='22023'; END IF;
+ PERFORM community_clips.lock_privacy_fence();
+ digest:=community_clips.subject_hash(subject);
+ INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(digest) ON CONFLICT DO NOTHING;
+ -- Deterministic lock order across tenants; same transaction as existing
+ -- account erasure, before linked Twitch identity is removed.
+ FOR g IN SELECT guild_id FROM community_clips.guild_settings ORDER BY guild_id FOR UPDATE LOOP
+   INSERT INTO community_clips.erasure_blocks(guild_id,subject_hash) VALUES(g,digest) ON CONFLICT DO NOTHING;
+   IF EXISTS(SELECT 1 FROM community_clips.grant_events WHERE guild_id=g AND (creator_id=subject OR actor_id=subject))
+   OR EXISTS(SELECT 1 FROM community_clips.audit WHERE guild_id=g AND actor_id=subject)
+   OR EXISTS(SELECT 1 FROM community_clips.guild_settings WHERE guild_id=g AND 'discord:'||owner_id=subject)
+   THEN
+     INSERT INTO community_clips.erasure_review(guild_id,subject_hash) VALUES(g,digest) ON CONFLICT DO NOTHING;
+   END IF;
+   FOR a IN SELECT x.* FROM community_clips.effective_grants x WHERE x.guild_id=g AND x.status='active'
+    AND x.creator_id=subject LOOP
+     INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,history_from,revision,idempotency_key,scope_source_id)
+     VALUES(g,gen_random_uuid(),a.grant_id,'revoke',a.creator_id,'system:privacy',a.mode,a.license_version,a.effective_from,a.history_from,2,'erasure:'||a.grant_id::text,a.scope_source_id);
+     cnt:=cnt+1;
+   END LOOP;
+   -- Stop access even for a previously revoked source. No raw original blob
+   -- deletion here: E must check shared refs and leases.
+   UPDATE community_clips.guild_clips c SET credit_snapshot=jsonb_build_object('name','[redacted]','platform',c.provider,'profile_url',NULL),
+     submission=NULL,revision=c.revision+1
+   FROM community_clips.effective_grants x WHERE c.guild_id=g AND (c.guild_id,c.grant_id)=(x.guild_id,x.grant_id) AND x.creator_id=subject;
+   UPDATE community_clips.sources s SET broadcaster_id=NULL,title='[redacted]',source_uri=NULL
+   WHERE s.guild_id=g AND subject='twitch:'||s.broadcaster_id;
+   UPDATE community_clips.outbox o SET payload='{}'::jsonb,dead_letter=true,lease_generation=lease_generation+1,lease_until=NULL
+   WHERE o.guild_id=g AND (o.payload->>'creator_id'=subject OR (o.event_type='source.upserted' AND 'twitch:'||(o.payload->>'broadcaster_id')=subject));
+   -- Any current export potentially included the affected evidence, hence
+   -- conservative invalidation. Do not remove immutable public evidence.
+   UPDATE community_clips.exports x SET manifest=NULL,blocked=true
+   WHERE x.guild_id=g AND x.manifest IS NOT NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(x.manifest->'items') i
+     JOIN community_clips.effective_grants a2 ON a2.guild_id=g AND a2.grant_id::text=i->>'grant_id' WHERE a2.creator_id=subject);
+   DELETE FROM community_clips.editorial_receipts r WHERE r.guild_id=g AND (r.actor_id=subject OR EXISTS(
+     SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a2 USING(guild_id,grant_id)
+     WHERE c.guild_id=g AND a2.creator_id=subject AND r.result::text LIKE '%'||c.clip_id::text||'%'));
+   DELETE FROM community_clips.command_receipts WHERE guild_id=g AND actor_id=subject;
+   DELETE FROM community_clips.creator_eligibility WHERE guild_id=g AND creator_id=subject;
+   UPDATE community_clips.effective_grants SET creator_id='erased:'||encode(digest,'hex') WHERE guild_id=g AND creator_id=subject AND status='revoked';
+   UPDATE community_clips.guild_settings SET enabled=false,owner_id='0',revision=revision+1 WHERE guild_id=g AND 'discord:'||owner_id=subject;
+ END LOOP;
+ RETURN cnt;
+END $$;
+
+CREATE OR REPLACE FUNCTION community_clips.erase_identity_v2(subject text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE digest bytea; g text; affected_clip record; cnt bigint;
+BEGIN
+ IF subject !~ '^(discord|twitch):[1-9][0-9]{0,19}$' THEN RAISE EXCEPTION 'invalid erasure identity' USING ERRCODE='22023'; END IF;
+ PERFORM community_clips.lock_privacy_fence();
+ digest:=community_clips.subject_hash(subject);
+ INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(digest) ON CONFLICT DO NOTHING;
+ FOR g IN SELECT guild_id FROM community_clips.guild_settings ORDER BY guild_id FOR UPDATE LOOP
+   IF subject LIKE 'twitch:%' THEN
+    INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,subject_id)
+      VALUES(g,'twitch',digest,subject) ON CONFLICT DO NOTHING;
+   END IF;
+   INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,publication_id,fence_generation)
+    SELECT DISTINCT g,'publisher',digest,p.publication_id,p.lease_generation FROM community_clips.publications p
+      JOIN community_clips.publication_items i USING(guild_id,publication_id)
+      JOIN community_clips.effective_grants a USING(guild_id,grant_id)
+      JOIN community_clips.guild_clips c USING(guild_id,clip_id,grant_id)
+      JOIN community_clips.sources s USING(guild_id,provider,source_id)
+      WHERE p.guild_id=g AND (a.creator_id=subject OR a.creator_id='erased:'||encode(digest,'hex') OR 'twitch:'||s.broadcaster_id=subject)
+      ON CONFLICT DO NOTHING;
+   DELETE FROM community_clips.admin_sessions WHERE guild_id=g AND 'discord:'||discord_id=subject;
+   -- Third-party submitted material of an erased broadcaster is not usable either.
+   FOR affected_clip IN SELECT x.clip_id,x.revision FROM community_clips.guild_clips x JOIN community_clips.sources s USING(guild_id,provider,source_id)
+    JOIN community_clips.effective_grants a USING(guild_id,grant_id)
+    WHERE x.guild_id=g AND x.rights IN ('active','pending') AND 'twitch:'||s.broadcaster_id=subject AND a.creator_id<>subject LOOP
+    PERFORM community_clips.withdraw_clip(g,affected_clip.clip_id,affected_clip.revision,'system:privacy','erasure:'||affected_clip.clip_id::text,true);
+   END LOOP;
+   UPDATE community_clips.project_items i SET note='',revision=i.revision+1 WHERE i.guild_id=g AND i.note<>'' AND EXISTS(
+     SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id)
+       JOIN community_clips.sources s USING(guild_id,provider,source_id)
+       WHERE c.guild_id=g AND c.clip_id=i.clip_id AND (a.creator_id=subject OR 'twitch:'||s.broadcaster_id=subject));
+   UPDATE community_clips.sources s SET title='[redacted]',source_uri=NULL WHERE s.guild_id=g AND EXISTS(
+     SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id)
+       WHERE c.guild_id=s.guild_id AND c.provider=s.provider AND c.source_id=s.source_id AND a.creator_id=subject);
+   -- Fence unresolved recipient effects. Keep evidence for restricted legal review; never compensate blindly.
+   UPDATE community_clips.discord_effects d SET state=CASE WHEN d.state='sending' OR d.state='uncertain' THEN 'uncertain' ELSE 'skipped' END,
+     generation=d.generation+1,lease_until=clock_timestamp(),updated_at=clock_timestamp()
+     WHERE d.guild_id=g AND d.state NOT IN ('sent','skipped') AND
+       (d.operation LIKE 'dm:%:'||subject OR ('discord:'||d.target=subject AND d.operation LIKE 'dm:%'));
+ END LOOP;
+ cnt:=community_clips.erase_identity_v1(subject);
+ RETURN cnt;
+END $$;
+
+-- Preserve current content/recovery checks; add attestation and restore fencing
+-- at the DB authorization boundary (not only at the HTTP handler).
+ALTER FUNCTION community_clips.project_use_gate(text,uuid,bigint) RENAME TO project_use_gate_pre_privacy;
+CREATE FUNCTION community_clips.project_use_gate(g text,p uuid,expected bigint) RETURNS boolean
+LANGUAGE plpgsql AS $$
+BEGIN
+ RETURN community_clips.privacy_restore_ready()
+ AND community_clips.project_use_gate_pre_privacy(g,p,expected)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.project_items i
+ JOIN community_clips.guild_clips c USING(guild_id,clip_id)
+ WHERE i.guild_id=g AND i.project_id=p AND i.included
+ AND NOT community_clips.grant_attestation_ok(g,c.grant_id));
+END $$;
+ALTER FUNCTION community_clips.publication_use_gate(text,uuid) RENAME TO publication_use_gate_pre_privacy;
+CREATE FUNCTION community_clips.publication_use_gate(g text,p uuid) RETURNS boolean
+LANGUAGE plpgsql AS $$
+BEGIN
+ RETURN community_clips.privacy_restore_ready()
+ AND community_clips.publication_use_gate_pre_privacy(g,p)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_items i WHERE i.guild_id=g AND i.publication_id=p
+ AND NOT community_clips.grant_attestation_ok(g,i.grant_id));
+END $$;
+ALTER FUNCTION community_clips.publication_terminal_recovery_gate(text,uuid) RENAME TO publication_terminal_recovery_gate_pre_privacy;
+CREATE FUNCTION community_clips.publication_terminal_recovery_gate(g text,p uuid) RETURNS boolean
+LANGUAGE sql AS $$
+ SELECT community_clips.privacy_restore_ready()
+ AND community_clips.publication_terminal_recovery_gate_pre_privacy(g,p)
+ AND NOT EXISTS(SELECT 1 FROM community_clips.publication_items i WHERE i.guild_id=g AND i.publication_id=p
+ AND NOT community_clips.grant_attestation_ok(g,i.grant_id))
+$$;
+REVOKE ALL ON FUNCTION community_clips.project_use_gate(text,uuid,bigint),
+ community_clips.publication_use_gate(text,uuid),community_clips.publication_terminal_recovery_gate(text,uuid) FROM PUBLIC;
+DO $g$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ GRANT EXECUTE ON FUNCTION community_clips.project_use_gate(text,uuid,bigint),
+ community_clips.publication_use_gate(text,uuid),community_clips.publication_terminal_recovery_gate(text,uuid) TO deadlock;
+ END IF;
+END $g$;
