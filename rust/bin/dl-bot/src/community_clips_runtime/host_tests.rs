@@ -29,8 +29,10 @@ async fn studio_local_host_auth_and_fanout() {
     let member_calls = Arc::new(AtomicUsize::new(0));
     let mc = member_calls.clone();
     let fixture_pool = pool.clone();
+    let oauth_user = Arc::new(AtomicUsize::new(42));
+    let fixture_user = oauth_user.clone();
     let simulator=Router::new().fallback(move |req:Request| {
-        let counts=counts.clone();let effects=effects.clone();let m=m.clone();let mc=mc.clone();let fp=fixture_pool.clone();
+        let counts=counts.clone();let effects=effects.clone();let m=m.clone();let mc=mc.clone();let fp=fixture_pool.clone();let fu=fixture_user.clone();
         async move{
             let path=req.uri().path().to_string();
             match path.as_str(){
@@ -50,14 +52,14 @@ async fn studio_local_host_auth_and_fanout() {
                 "/internal/v1/discord/consume-result"=>{
                     if req.headers().get("X-Internal-Token").and_then(|v|v.to_str().ok())!=Some("fixture-relay-token-only-aaaaaaaaaaa"){return StatusCode::FORBIDDEN.into_response()}
                     counts.fetch_add(1,Ordering::SeqCst);
-                    Json(json!({"discord_id":"42","discord_name":"Fixture"})).into_response()
+                    Json(json!({"discord_id":fu.load(Ordering::SeqCst).to_string(),"discord_name":"Fixture"})).into_response()
                 }
-                _ if path.ends_with("/guilds/123/members/42")=>{
+                _ if path.ends_with("/guilds/123/members/42") || path.ends_with("/guilds/123/members/43")=>{
                     mc.fetch_add(1,Ordering::SeqCst);
                     if m.load(Ordering::SeqCst)==1{return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"code":0,"message":"fixture outage"}))).into_response()}
                     if m.load(Ordering::SeqCst)==2{return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"message":"rate limited","retry_after":0.1,"global":false}))).into_response()}
                     let mut value=serde_json::to_value(serenity::all::Member::default()).unwrap();
-                    value["user"]["id"]=json!("42");value["user"]["username"]=json!("Fixture");value["roles"]=json!([]);
+                    value["user"]["id"]=json!(path.rsplit('/').next().unwrap());value["user"]["username"]=json!("Fixture");value["roles"]=json!([]);
                     Json(value).into_response()
                 }
                 _ if path.ends_with("/channels/333")=>{
@@ -981,7 +983,11 @@ async fn studio_local_host_auth_and_fanout() {
         StatusCode::UNAUTHORIZED
     );
     let mut previous = String::new();
-    for (step, purpose) in ["submit", "privacy", "privacy"].into_iter().enumerate() {
+    let mut backup_rows = None;
+    for (step, purpose) in ["submit", "privacy", "privacy", "privacy"]
+        .into_iter()
+        .enumerate()
+    {
         if step == 2 {
             // Synthetic fixture only: start a new canonical restore epoch.
             // Do not release the fence or invent a complete replay proof.
@@ -1003,6 +1009,9 @@ async fn studio_local_host_auth_and_fanout() {
                     .status(),
                 StatusCode::UNAUTHORIZED
             );
+        }
+        if step == 2 {
+            backup_rows = Some(seed_blocked_backup_rows(&pool).await);
         }
         let response = recovery
             .clone()
@@ -1079,7 +1088,15 @@ async fn studio_local_host_auth_and_fanout() {
         let status: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(status["data"]["reimport_ready"], false);
-        if step == 2 {
+        if step >= 2 {
+            let (scoped_grant, scoped_clip, _, _) = backup_rows.unwrap();
+            // Check exactly the rows the scoped status used to select, not
+            // merely a total count in the database.
+            assert_backup_rows(&pool, 42, scoped_grant, scoped_clip, true).await;
+            assert!(!status.to_string().contains(&scoped_grant.to_string()));
+            assert!(!status.to_string().contains(&scoped_clip.to_string()));
+            assert!(status["data"].get("reimport_offer").is_none());
+            assert!(status["data"].get("reimport_generation").is_none());
             assert_eq!(status["data"]["erase_status"], "restore_blocked");
             assert_eq!(status["data"]["grants"], json!([]));
             assert_eq!(status["data"]["clips"], json!([]));
@@ -1096,16 +1113,419 @@ async fn studio_local_host_auth_and_fanout() {
                     &cookie,
                     "",
                     USER_ORIGIN,
-                    command
+                    command.clone()
                 ))
                 .await
                 .unwrap()
                 .status(),
             StatusCode::FORBIDDEN
         );
+        // Obtain the actual CSRF token from the authenticated session route.
+        let response = recovery
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/community-clips/session",
+                &cookie,
+                "",
+                USER_ORIGIN,
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        let csrf = body["csrf_token"].as_str().unwrap().to_owned();
+        assert!(!csrf.is_empty());
+        if step >= 2 {
+            for denied in [
+                json!({"action":"dm_opt_out"}),
+                json!({"action":"dm_opt_in","confirmed":true,"generation":Uuid::new_v4()}),
+                json!({"action":"reimport_consent","confirmed":true,"prospective_only":true,
+                  "offer":{"generation":Uuid::new_v4(),"policy_revision":8123,"license_version":"backup-fixture",
+                    "license_policy_revision":1,"wording_hash":"a".repeat(64)}}),
+            ] {
+                let response = recovery
+                    .clone()
+                    .oneshot(req(
+                        "POST",
+                        "/community-clips/self/privacy/api/commands",
+                        &cookie,
+                        &csrf,
+                        USER_ORIGIN,
+                        json!({"operation_id":Uuid::new_v4(),"command":denied}),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        if step == 2 {
+            // Force a real in-flight request past session middleware and
+            // onto the privacy read lock while a new epoch is uncommitted.
+            let mut rotate = pool.begin().await.unwrap();
+            sqlx::query("SELECT community_clips.lock_privacy_fence()")
+                .execute(&mut *rotate)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE community_clips.privacy_restore_fence SET restore_id=gen_random_uuid(),revision=revision+1 WHERE singleton AND blocked")
+                .execute(&mut *rotate).await.unwrap();
+            let pending = tokio::spawn(recovery.clone().oneshot(req(
+                "GET",
+                "/community-clips/self/privacy/api/status",
+                &cookie,
+                "",
+                USER_ORIGIN,
+                Value::Null,
+            )));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='advisory' AND query='SELECT community_clips.lock_privacy_read_fence()')")
+                        .fetch_one(&pool).await.unwrap();
+                    if waiting { break; }
+                    assert!(!pending.is_finished(), "status must wait on the real read fence");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }).await.expect("in-flight status request did not reach privacy read fence");
+            rotate.commit().await.unwrap();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                recovery
+                    .clone()
+                    .oneshot(req(
+                        "GET",
+                        "/community-clips/session",
+                        &cookie,
+                        "",
+                        USER_ORIGIN,
+                        Value::Null
+                    ))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        if step == 3 {
+            // Confirmed, authenticated, correctly CSRF-bound safety mutation.
+            let response = recovery
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/community-clips/self/privacy/api/commands",
+                    &cookie,
+                    &csrf,
+                    USER_ORIGIN,
+                    command,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(result["data"]["local_fence_committed"], true);
+            let (g, c, _, _) = backup_rows.unwrap();
+            assert_erased_backup(&pool, 42, g, c).await;
+            assert_eq!(
+                recovery
+                    .clone()
+                    .oneshot(req(
+                        "GET",
+                        "/community-clips/session",
+                        &cookie,
+                        "",
+                        USER_ORIGIN,
+                        Value::Null
+                    ))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
         previous = cookie;
     }
+
+    // A second synthetic OAuth identity has no tombstone and gets an
+    // ordinary session even though the restore remains blocked.
+    oauth_user.store(43, Ordering::SeqCst);
+    let response = recovery
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/community-clips/login?next=privacy",
+            "",
+            "",
+            USER_ORIGIN,
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection());
+    let nonce = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let response = recovery
+        .clone()
+        .oneshot(req("GET", callback, &nonce, "", USER_ORIGIN, Value::Null))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection());
+    let raw = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|v| {
+            v.to_str()
+                .ok()
+                .filter(|v| v.starts_with("__Host-ccs_session="))
+        })
+        .unwrap();
+    assert!(raw.contains("Max-Age=28800"));
+    let cookie = raw.split(';').next().unwrap().to_owned();
+    let (_, _, g, c) = backup_rows.unwrap();
+    assert_backup_rows(&pool, 43, g, c, false).await;
+    let legacy = recovery
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/community-clips/self/status",
+            &cookie,
+            "",
+            USER_ORIGIN,
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::FORBIDDEN);
+    let legacy_body = to_bytes(legacy.into_body(), 65536).await.unwrap();
+    let legacy_text = String::from_utf8_lossy(&legacy_body);
+    assert!(!legacy_text.contains(&g.to_string()) && !legacy_text.contains(&c.to_string()));
+
+    let response = recovery
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/community-clips/self/privacy/api/status",
+            &cookie,
+            "",
+            USER_ORIGIN,
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let status: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(status["data"]["grants"], json!([]));
+    assert_eq!(status["data"]["clips"], json!([]));
+    assert_eq!(status["data"]["erase_status"], "restore_blocked");
+    assert_eq!(
+        status["data"]["allowed_actions"],
+        json!(["erase", "dm_opt_out"])
+    );
+    assert_eq!(status["data"]["reimport_ready"], false);
+    assert!(status["data"].get("reimport_offer").is_none());
+    assert!(status["data"].get("dm_consent_generation").is_none());
+    assert!(
+        !status.to_string().contains(&g.to_string())
+            && !status.to_string().contains(&c.to_string())
+    );
+    let response = recovery
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/community-clips/session",
+            &cookie,
+            "",
+            USER_ORIGIN,
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_owned();
+    let dm = json!({"operation_id":Uuid::new_v4(),"command":{"action":"dm_opt_out"}});
+    assert_eq!(
+        recovery
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/community-clips/self/privacy/api/commands",
+                &cookie,
+                "",
+                USER_ORIGIN,
+                dm.clone()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = recovery
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/community-clips/self/privacy/api/commands",
+            &cookie,
+            &csrf,
+            USER_ORIGIN,
+            dm,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=43)"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap());
+    let erase =
+        json!({"operation_id":Uuid::new_v4(),"command":{"action":"erase","confirmed":true}});
+    let response = recovery
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/community-clips/self/privacy/api/commands",
+            &cookie,
+            &csrf,
+            USER_ORIGIN,
+            erase,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_erased_backup(&pool, 43, g, c).await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT community_clips.privacy_restore_ready()")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
     server.abort();
+}
+
+// A logical data-only backup may contain rows that ordinary live writers
+// could no longer create. Model precisely that state in the disposable DB,
+// never disable the production guards or use a privileged HTTP endpoint.
+// CHECK/NOT NULL constraints remain active; FK/row triggers are restored before
+// commit and before any status/mutation is exercised.
+async fn seed_blocked_backup_rows(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid, Uuid) {
+    assert_eq!(
+        std::env::var("CCS_QA_ISOLATED").as_deref(),
+        Ok("1"),
+        "private QA driver required"
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let isolated:bool=sqlx::query_scalar("SELECT current_database() LIKE 'dlcentral_test_%' AND session_user='postgres'
+      AND current_user=session_user AND inet_server_addr() IS NULL AND current_setting('session_replication_role')='origin'
+      AND NOT community_clips.privacy_restore_ready()").fetch_one(&mut *tx).await.unwrap();
+    assert!(
+        isolated,
+        "backup import requires the disposable local owner fixture"
+    );
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO community_clips.license_versions VALUES('123','backup-fixture','fixture-only',sha256(convert_to('fixture-only','UTF8')),clock_timestamp())")
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.submission_intent_policies(guild_id,revision,approved_at,active,max_upload_bytes,intent_ttl_seconds,allow_upload) VALUES('123',8123,clock_timestamp(),false,1024,600,true)")
+        .execute(&mut *tx).await.unwrap();
+    // Data-only import, transaction-local, synthetic IDs only. Restore the
+    // original trigger mode explicitly before the test exercises any API.
+    sqlx::query("SET LOCAL session_replication_role='replica'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for uid in [42_i64, 43] {
+        let grant = Uuid::new_v4();
+        let clip = Uuid::new_v4();
+        let source = Uuid::new_v4().to_string();
+        let subject = format!("discord:{uid}");
+        sqlx::query("INSERT INTO community_clips.grant_events(guild_id,event_id,grant_id,kind,creator_id,actor_id,mode,license_version,effective_from,revision,idempotency_key,scope_source_id)
+          VALUES('123',$1,$2,'grant',$3,$3,'manual','backup-fixture',clock_timestamp(),1,$4,$5)")
+            .bind(Uuid::new_v4()).bind(grant).bind(&subject).bind(format!("backup-fixture:{uid}")).bind(&source).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.effective_grants(guild_id,grant_id,creator_id,mode,license_version,effective_from,status,revision,scope_source_id)
+          VALUES('123',$1,$2,'manual','backup-fixture',clock_timestamp(),'active',1,$3)")
+            .bind(grant).bind(&subject).bind(&source).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,game_id,created_at,title) VALUES('123','upload',$1,'2132205352',clock_timestamp(),'backup-fixture-private')")
+            .bind(&source).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'upload',$2,$3,'{}','active','inbox','metadata')")
+            .bind(clip).bind(&source).bind(grant).execute(&mut *tx).await.unwrap();
+        if uid == 42 {
+            // This is the exact shape the restricted status query would
+            // expose: a consumed purpose-bound operation after last erasure.
+            let generation: Uuid = sqlx::query_scalar(
+                "SELECT community_clips.reimport_current_generation('123','discord:42')",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,created_at,consumed_at,consumed_grant,consumed_clip,upload_id,reimport_generation)
+              VALUES('123',$1,8123,extract(epoch from clock_timestamp())::bigint+600,1,repeat('a',64),1,repeat('b',64),repeat('c',64),clock_timestamp(),clock_timestamp(),$2,$3,$4,$5)")
+                .bind(Uuid::new_v4()).bind(grant).bind(clip).bind(Uuid::new_v4()).bind(generation).execute(&mut *tx).await.unwrap();
+        }
+        ids.push((grant, clip));
+    }
+    sqlx::query("SET LOCAL session_replication_role='origin'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let complete:i64=sqlx::query_scalar("SELECT count(*) FROM community_clips.guild_clips c
+      JOIN community_clips.effective_grants g USING(guild_id,grant_id)
+      JOIN community_clips.grant_events e ON (e.guild_id,e.grant_id,e.revision)=(g.guild_id,g.grant_id,g.revision)
+      JOIN community_clips.sources s ON (s.guild_id,s.provider,s.source_id)=(c.guild_id,c.provider,c.source_id)
+      JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(g.guild_id,g.license_version)
+      WHERE c.guild_id='123' AND c.clip_id=ANY($1) AND g.creator_id=e.creator_id")
+        .bind(vec![ids[0].1,ids[1].1]).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(complete, 2);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW session_replication_role")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "origin"
+    );
+    (ids[0].0, ids[0].1, ids[1].0, ids[1].1)
+}
+async fn assert_backup_rows(pool: &sqlx::PgPool, uid: i64, grant: Uuid, clip: Uuid, scoped: bool) {
+    let (grants,clips):(i64,i64)=sqlx::query_as("SELECT
+      (SELECT count(*) FROM community_clips.effective_grants a WHERE a.guild_id='123' AND a.grant_id=$2 AND a.creator_id=$1 AND a.status='active'
+       AND (NOT $4 OR EXISTS(SELECT 1 FROM community_clips.submission_intents i WHERE i.guild_id=a.guild_id AND i.consumed_grant=a.grant_id AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))))),
+      (SELECT count(*) FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE c.guild_id='123' AND c.clip_id=$3 AND c.grant_id=$2 AND a.creator_id=$1 AND c.rights='active'
+       AND (NOT $4 OR EXISTS(SELECT 1 FROM community_clips.submission_intents i WHERE i.guild_id=c.guild_id AND i.consumed_grant=c.grant_id AND i.consumed_clip=c.clip_id AND i.reimport_generation IS NOT NULL AND i.created_at>(SELECT last_erased_at FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1)))))")
+       .bind(format!("discord:{uid}")).bind(grant).bind(clip).bind(scoped).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        (grants, clips),
+        (1, 1),
+        "actual backup rows must match the status projection"
+    );
+}
+async fn assert_erased_backup(pool: &sqlx::PgPool, uid: i64, grant: Uuid, clip: Uuid) {
+    let (tombstone,revoked,blocked):(bool,bool,bool)=sqlx::query_as("SELECT
+      EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1)),
+      EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$2 AND status='revoked'),
+      EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id='123' AND clip_id=$3 AND rights NOT IN ('active','pending'))")
+        .bind(format!("discord:{uid}")).bind(grant).bind(clip).fetch_one(pool).await.unwrap();
+    assert_eq!((tombstone, revoked, blocked), (true, true, true));
 }
 
 struct ReservationFixtureGate(Uuid);
