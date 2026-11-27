@@ -76,10 +76,13 @@ LANGUAGE sql AS $$
  SELECT community_clips.privacy_restore_ready() AND EXISTS(
  SELECT 1 FROM community_clips.media_retired t
  JOIN community_clips.retention_policies p ON p.revision=t.decision_revision
- WHERE t.guild_id=g AND t.asset_ref=a AND t.decision_resource IS NOT NULL AND t.decision_kind IS NOT NULL AND t.decision_created_epoch IS NOT NULL AND p.active AND p.approved_at IS NOT NULL
+ WHERE t.guild_id=g AND t.asset_ref=a AND t.decision_resource IS NOT NULL AND t.decision_kind IS NOT NULL AND t.decision_created_epoch IS NOT NULL AND p.active AND p.approved_at<=clock_timestamp()
  AND t.decision_due_epoch<=floor(extract(epoch FROM clock_timestamp()))::bigint
  AND NOT EXISTS(SELECT 1 FROM community_clips.retention_holds h
- WHERE h.guild_id=g AND h.object_kind IN ('original','final','zip') AND h.object_ref=a AND h.expires_at>clock_timestamp())
+ WHERE h.guild_id=g AND h.expires_at>clock_timestamp()
+ AND (h.object_ref IN (a,t.decision_resource::text)
+ OR EXISTS(SELECT 1 FROM community_clips.verified_uploads u
+ WHERE u.guild_id=g AND u.asset_ref=a AND h.object_ref IN (u.upload_id::text,u.project_id::text))))
  AND NOT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries d WHERE d.guild_id=g AND d.acked_at IS NULL)
  AND NOT EXISTS(SELECT 1 FROM community_clips.media_submission_receipts r WHERE r.guild_id=g AND r.asset_ref::text=a AND NOT r.consumed AND r.expires_at>clock_timestamp())
  AND NOT EXISTS(SELECT 1 FROM community_clips.web_media_receipts r WHERE r.guild_id=g AND r.asset_ref::text=a AND r.consumed_at IS NULL AND r.expires_epoch>floor(extract(epoch FROM clock_timestamp()))::bigint)

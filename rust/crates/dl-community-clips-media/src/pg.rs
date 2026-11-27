@@ -445,11 +445,12 @@ impl PgAuthority {
             Err(Error::Forbidden | Error::NotFound) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let epoch: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(db)?;
+        let revision = i64::try_from(decision.revision).map_err(|_| Error::Invalid)?;
+        let (epoch, active): (i64, bool) = sqlx::query_as("SELECT floor(extract(epoch from clock_timestamp()))::bigint,EXISTS(SELECT 1 FROM community_clips.retention_policies WHERE revision=$1 AND active AND approved_at<=clock_timestamp())")
+            .bind(revision).fetch_one(&mut **tx).await.map_err(db)?;
+        if !active {
+            return Ok(None);
+        }
         Ok(decision
             .permits(
                 guild,
