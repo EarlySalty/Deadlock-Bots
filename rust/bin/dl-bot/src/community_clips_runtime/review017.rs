@@ -86,26 +86,54 @@ async fn fault_external(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use std::sync::atomic::Ordering::SeqCst;
-    let method = req.method().as_str();
-    let path = req.uri().path();
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path().to_owned();
     let chunk = req
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.starts_with("bytes */"));
-    let kind = match (method, path, chunk) {
-        ("POST", "/upload/youtube/v3/videos", _) => "init",
-        ("PUT", "/upload/youtube/v3/videos", true) => "chunk",
-        ("PUT", "/youtube/v3/videos", _) => "visibility",
-        _ => "",
+    let (kind, req) = if method == "POST"
+        && (path.ends_with("/channels/789/messages") || path.ends_with("/channels/888/messages"))
+    {
+        let (parts, body) = req.into_parts();
+        let raw = to_bytes(body, 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        let kind = if path.ends_with("/888/messages") {
+            "dm"
+        } else if value.get("poll").is_some() {
+            "poll"
+        } else {
+            "announce"
+        };
+        (
+            kind,
+            AxRequest::from_parts(parts, axum::body::Body::from(raw)),
+        )
+    } else {
+        (
+            match (method.as_str(), path.as_str(), chunk) {
+                ("POST", "/upload/youtube/v3/videos", _) => "init",
+                ("PUT", "/upload/youtube/v3/videos", true) => "chunk",
+                ("PUT", "/youtube/v3/videos", _) => "visibility",
+                ("POST", p, _) if p.ends_with("/users/@me/channels") => "dm-open",
+                _ => "",
+            },
+            req,
+        )
     };
-    if !kind.is_empty() && fault.scenario == format!("{kind}-before") {
+    let scenario = if fault.scenario == "revoke-after-chunk" {
+        "chunk-after"
+    } else {
+        fault.scenario.as_str()
+    };
+    if !kind.is_empty() && scenario == format!("{kind}-before") {
         fault.hits.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_secs(30)).await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let response = next.run(req).await;
-    if !kind.is_empty() && fault.scenario == format!("{kind}-after") {
+    if !kind.is_empty() && scenario == format!("{kind}-after") {
         assert!(response.status().is_success());
         fault.hits.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -155,6 +183,107 @@ async fn crash_external(
     assert_eq!(child.wait().await.unwrap().signal(), Some(9));
     assert_eq!(fault.hits.load(SeqCst), 1);
     println!("CCS17 EXTERNAL SIGKILL {}", fault.scenario);
+}
+async fn fanout_process(sim: &str, fault: Option<&ExternalFault>) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    let p = std::env::current_exe().unwrap();
+    assert!(p.starts_with("/var/tmp/ccs-"));
+    let mut child = tokio::process::Command::new(p)
+        .args([
+            "review017_fanout_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CCS017_SIM", sim)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    if let Some(fault) = fault {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while fault.hits.load(SeqCst) == 0 {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "fanout exited before mutation"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Discord boundary reached");
+        child.start_kill().unwrap();
+        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+        assert_eq!(fault.hits.load(SeqCst), 1);
+        println!("CCS17 DISCORD SIGKILL {}", fault.scenario);
+    } else {
+        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "fanout restart {status}");
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "only isolated REVIEW-017 parent with actual connected fixture"]
+async fn review017_fanout_child() {
+    let dsn = std::env::var("CCS017_A_DSN").unwrap();
+    assert!(dsn.starts_with("postgresql://deadlock@localhost/") && dsn.contains("ccs-review017-"));
+    let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let role: (String, bool) = sqlx::query_as(
+        "SELECT current_user::text,(SELECT rolsuper FROM pg_roles WHERE rolname=current_user)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(role, ("deadlock".into(), false));
+    let dir = PathBuf::from(std::env::var("CCS017_DIR").unwrap());
+    assert!(dir.starts_with("/tmp/ccs-review017-"));
+    let sim = std::env::var("CCS017_SIM").unwrap();
+    let addr: SocketAddr = sim
+        .strip_prefix("http://127.0.0.1:")
+        .map(|p| format!("127.0.0.1:{p}"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let discord = dl_discord::DiscordAdapter::local_simulator(addr);
+    discord
+        .http
+        .set_application_id(serenity::all::ApplicationId::new(7));
+    discord.link_dm_gate(pool.clone());
+    let members = Arc::new(Members {
+        discord: discord.clone(),
+        guild: "123".into(),
+        read_roles: vec![],
+        membership_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+    });
+    let authority = Arc::new(
+        e::pg::PgAuthority::new(
+            pool.clone(),
+            tokio::runtime::Handle::current(),
+            members,
+            "123".into(),
+        )
+        .unwrap(),
+    );
+    let store = e::store::Store::new(dir.join("private-media"), 10_000_000, 50_000_000)
+        .unwrap()
+        .with_scanner(Arc::new(Scanner));
+    let lifecycle = Lifecycle {
+        authority,
+        store,
+        orphan_ttl: 3600,
+        upload_ttl: 3600,
+    };
+    let mux = fanout::Mux::new(pool.clone(), discord, lifecycle);
+    let fan = a::worker::Worker::new(pool.clone());
+    let guild = Snowflake::try_from("123".to_string()).unwrap();
+    for _ in 0..100 {
+        if !fan.run_once(&guild, &mux).await.unwrap() {
+            break;
+        }
+    }
+    pool.close().await;
 }
 const PREFIX: &str = "/api/community-clips/v1/guilds/123";
 const ORIGIN: &str = "https://admin.deutsche-deadlock-community.de";
@@ -892,7 +1021,10 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
         )
         .await;
     };
-    if !ext_fault.scenario.is_empty() {
+    if ["init-", "chunk-", "visibility-", "revoke-"]
+        .iter()
+        .any(|p| ext_fault.scenario.starts_with(p))
+    {
         let publisher = a::publishing::Publisher::new(pool.clone());
         let first = publisher.claim(&guild).await.unwrap();
         assert_eq!(first.as_array().unwrap().len(), 1);
@@ -921,12 +1053,40 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
             let expected = match ext_fault.scenario.as_str() {
                 "init-before" => (0, 0, 0),
                 "init-after" | "chunk-before" => (1, 0, 0),
-                "chunk-after" | "visibility-before" => (1, 1, 0),
+                "chunk-after" | "visibility-before" | "revoke-after-chunk" => (1, 1, 0),
                 "visibility-after" => (1, 1, 1),
                 _ => panic!("unknown fault"),
             };
             assert_eq!((e.start, e.chunk, e.visibility_write), expected);
             assert_eq!((e.announcement, e.dm, e.poll), (0, 0, 0));
+        }
+        if ext_fault.scenario == "revoke-after-chunk" {
+            let (grant,creator):(Uuid,String)=sqlx::query_as("SELECT a.grant_id,a.creator_id FROM community_clips.publication_items i JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE i.guild_id='123' AND i.publication_id=$1 ORDER BY i.position LIMIT 1").bind(pid).fetch_one(&pool).await.unwrap();
+            assert_eq!(creator, "discord:321");
+            let creator = a::contract::CreatorId::try_from(creator).unwrap();
+            let actor = a::rights::Actor {
+                guild_id: guild.clone(),
+                actor_id: creator.clone(),
+                discord_user_id: Some(Snowflake::try_from("321".to_string()).unwrap()),
+                creator_id: Some(creator),
+                roles: vec![],
+                member: true,
+                dashboard_read: false,
+                auto_eligible: false,
+            };
+            a::store::Store::new(pool.clone())
+                .revoke(&actor, grant, &Uuid::new_v4().to_string())
+                .await
+                .unwrap();
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(&pool).await.unwrap(),"revoked");
+            assert!(!sqlx::query_scalar::<_, bool>(
+                "SELECT community_clips.publication_use_gate('123',$1)"
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap());
+            println!("CCS17 REVOKE active native grant after chunk effect while old generation remains unresolved");
         }
         sqlx::query("UPDATE community_clips.publication_intents SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND publication_id=$1").bind(pid).execute(&pool).await.unwrap();
         assert_eq!(publisher.claim(&guild).await.unwrap(), json!([]));
@@ -990,6 +1150,59 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
         11,
         format!("same remote object verified public {REMOTE_ID}"),
     );
+    if ["announce-", "poll-", "dm-"]
+        .iter()
+        .any(|p| ext_fault.scenario.starts_with(p))
+    {
+        fanout_process(&sim_base, Some(&ext_fault)).await;
+        let operation = if ext_fault.scenario.starts_with("announce-") {
+            format!("announce:{publication}")
+        } else if ext_fault.scenario.starts_with("poll-") {
+            format!("poll:{publication}")
+        } else {
+            format!("dm:{publication}:discord:321")
+        };
+        let (state,msg,event):(String,Option<String>,Uuid)=sqlx::query_as("SELECT state,message_id,event_id FROM community_clips.discord_effects WHERE guild_id='123' AND operation=$1").bind(&operation).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "sending");
+        assert!(msg.is_none());
+        let target_count = || {
+            let e = effects.lock().unwrap();
+            if ext_fault.scenario.starts_with("announce-") {
+                e.announcement
+            } else if ext_fault.scenario.starts_with("poll-") {
+                e.poll
+            } else if ext_fault.scenario.starts_with("dm-open-") {
+                e.dm_open
+            } else {
+                e.dm
+            }
+        };
+        assert_eq!(
+            target_count(),
+            usize::from(ext_fault.scenario.ends_with("-after"))
+        );
+        sqlx::query("UPDATE community_clips.discord_effects SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND operation=$1").bind(&operation).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE community_clips.outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE guild_id='123' AND event_id=$1").bind(event).execute(&pool).await.unwrap();
+        fanout_process(&sim_base, None).await;
+        let (state,msg):(String,Option<String>)=sqlx::query_as("SELECT state,message_id FROM community_clips.discord_effects WHERE guild_id='123' AND operation=$1").bind(&operation).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "uncertain");
+        assert!(msg.is_none());
+        assert_eq!(
+            target_count(),
+            usize::from(ext_fault.scenario.ends_with("-after"))
+        );
+        assert_eq!(ext_fault.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT delivered_at IS NULL FROM community_clips.outbox WHERE guild_id='123' AND event_id=$1").bind(event).fetch_one(&pool).await.unwrap());
+        println!("CCS17 DISCORD PASS {}: durable sending->uncertain, restart does not re-send, unresolved event not ACKed",ext_fault.scenario);
+        manager.shutdown_all().await;
+        gateway_task.abort();
+        sim_task.abort();
+        source_task.abort();
+        publish_task.abort();
+        admin_task.abort();
+        pool.close().await;
+        return;
+    }
     let mux = fanout::Mux::new(pool.clone(), discord.clone(), lifecycle);
     let fan = a::worker::Worker::new(pool.clone());
     // Actual outbox loop drains all due events; no synthetic result or fanout rows.
