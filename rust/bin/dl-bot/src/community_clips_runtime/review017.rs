@@ -13,6 +13,68 @@ use std::{
     time::Duration,
 };
 
+#[derive(Default)]
+struct AckFault {
+    mode: std::sync::atomic::AtomicUsize,
+    hits: std::sync::atomic::AtomicUsize,
+}
+async fn fault_ack(
+    axum::extract::State(fault): axum::extract::State<Arc<AckFault>>,
+    req: AxRequest,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use std::sync::atomic::Ordering::SeqCst;
+    if req.method() == axum::http::Method::POST
+        && (req.uri().path().ends_with("/privacy/erasure-ack")
+            || req.uri().path().ends_with("/privacy/publisher-ack"))
+    {
+        match fault.mode.load(SeqCst) {
+            1 => {
+                fault.hits.fetch_add(1, SeqCst);
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            2 => {
+                let response = next.run(req).await;
+                assert!(response.status().is_success());
+                fault.hits.fetch_add(1, SeqCst);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            _ => {}
+        }
+    }
+    next.run(req).await
+}
+async fn crash_at_ack(binary: &str, filter: &str, values: &[(&str, &str)], fault: &AckFault) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    fault.hits.store(0, SeqCst);
+    fault.mode.store(1, SeqCst);
+    let p = std::env::var(binary).unwrap();
+    assert!(p.starts_with("/var/tmp/ccs-"));
+    let mut child = tokio::process::Command::new(p)
+        .args([filter, "--ignored", "--nocapture", "--test-threads=1"])
+        .envs(values.iter().copied())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fault.hits.load(SeqCst) == 0 {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "consumer exited before ACK"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("consumer reached ACK after local commit");
+    child.start_kill().unwrap();
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.signal(), Some(9));
+    assert_eq!(fault.hits.load(SeqCst), 1);
+    println!("CCS OPS SIGKILL at ACK boundary: {filter}");
+}
 const PREFIX: &str = "/api/community-clips/v1/guilds/123";
 const ORIGIN: &str = "https://admin.deutsche-deadlock-community.de";
 const HOST: &str = "admin.deutsche-deadlock-community.de";
@@ -327,6 +389,8 @@ async fn review017_connected_workflow() {
         lifecycle: lifecycle.clone(),
         enabled: true,
     };
+    let source_fault = Arc::new(AckFault::default());
+    let publisher_fault = Arc::new(AckFault::default());
     let (a_source, source_task) = serve(
         a::service::Service::new(
             a::central::Central::new(pool.clone()),
@@ -334,7 +398,11 @@ async fn review017_connected_workflow() {
             "review017-source-token-only-aaaaaaaa",
         )
         .unwrap()
-        .router(),
+        .router()
+        .layer(axum::middleware::from_fn_with_state(
+            source_fault.clone(),
+            fault_ack,
+        )),
     )
     .await;
     let (a_publish, publish_task) = serve(
@@ -344,7 +412,11 @@ async fn review017_connected_workflow() {
             "review017-publish-token-only-bbbbbbb",
         )
         .unwrap()
-        .publisher_router_with_assets(runtime.publisher_assets()),
+        .publisher_router_with_assets(runtime.publisher_assets())
+        .layer(axum::middleware::from_fn_with_state(
+            publisher_fault.clone(),
+            fault_ack,
+        )),
     )
     .await;
     let app = build(
@@ -729,6 +801,165 @@ subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','concat','-safe','1
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.outbox WHERE guild_id='123' AND event_type IN ('discord.announce','creator.notify') AND payload->>'publication_id'=$1 AND delivered_at IS NOT NULL").bind(&publication).fetch_one(&pool).await.unwrap(),2);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.publication_items WHERE guild_id='123' AND publication_id=$1").bind(pid).fetch_one(&pool).await.unwrap(),2);
     println!("CCS017 COMPLETE same project {project} publication {publication} export {exid} upload {upload}");
+    if std::env::var("CCS017_OPS").as_deref() == Ok("1") {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Use the real legacy erasure entry point, which resolves the verified
+        // Twitch identity before unlink. No manually fabricated privacy event.
+        sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        dl_community::privacy::delete_user_data(
+            &pool,
+            321,
+            "ops-fixture".into(),
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM core.discord_platform_connections WHERE discord_id=321"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.erased_subjects WHERE subject_hash IN (community_clips.subject_hash('twitch:321'),community_clips.subject_hash('discord:321'))").fetch_one(&pool).await.unwrap(),2);
+        let bp = sqlx::PgPool::connect(&std::env::var("CCS017_B_DASH_DSN").unwrap())
+            .await
+            .unwrap();
+        let fp = sqlx::PgPool::connect(&std::env::var("CCS017_B_BOT_DSN").unwrap())
+            .await
+            .unwrap();
+        let pending = |consumer: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.privacy_deliveries WHERE guild_id='123' AND consumer=$1 AND acked_at IS NULL").bind(consumer).fetch_one(&pool).await.unwrap()
+            }
+        };
+        let source_pending = pending("twitch").await;
+        let publisher_pending = pending("publisher").await;
+        assert_eq!(source_pending, 1);
+        assert!(publisher_pending >= 1);
+        crash_at_ack(
+            "CCS017_B_DASH_BINARY",
+            "review017_promotion_child",
+            &[
+                ("CCS017_A_SOURCE", &a_source),
+                ("CCS017_B_MODE", "privacy-crash"),
+            ],
+            &source_fault,
+        )
+        .await;
+        assert_eq!(pending("twitch").await, source_pending);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community_promotion.erasure_receipts WHERE guild_id='123'"
+            )
+            .fetch_one(&bp)
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community_promotion.sources WHERE owner_id='321'"
+            )
+            .fetch_one(&bp)
+            .await
+            .unwrap(),
+            0
+        );
+        source_fault.hits.store(0, SeqCst);
+        source_fault.mode.store(2, SeqCst);
+        child(
+            "CCS017_B_DASH_BINARY",
+            "review017_promotion_child",
+            &[
+                ("CCS017_A_SOURCE", &a_source),
+                ("CCS017_B_MODE", "privacy-error"),
+            ],
+        )
+        .await;
+        assert_eq!(source_fault.hits.load(SeqCst), 1);
+        assert_eq!(pending("twitch").await, 0);
+        source_fault.mode.store(0, SeqCst);
+        child(
+            "CCS017_B_DASH_BINARY",
+            "review017_promotion_child",
+            &[
+                ("CCS017_A_SOURCE", &a_source),
+                ("CCS017_B_MODE", "privacy-drain"),
+            ],
+        )
+        .await;
+        crash_at_ack(
+            "CCS017_B_SOCIAL_BINARY",
+            "review017_publisher_child",
+            &[
+                ("CCS017_A_PUBLISH", &a_publish),
+                ("CCS017_SIM", &sim_base),
+                ("CCS017_PUBLICATION", &publication),
+                ("CCS017_F_PHASE", "privacy-crash"),
+            ],
+            &publisher_fault,
+        )
+        .await;
+        assert_eq!(pending("publisher").await, publisher_pending);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community_publish.privacy_receipts WHERE guild_id='123'"
+            )
+            .fetch_one(&fp)
+            .await
+            .unwrap(),
+            1
+        );
+        publisher_fault.hits.store(0, SeqCst);
+        publisher_fault.mode.store(2, SeqCst);
+        publish_child("privacy-error").await;
+        assert_eq!(publisher_fault.hits.load(SeqCst), 1);
+        assert_eq!(pending("publisher").await, publisher_pending - 1);
+        publisher_fault.mode.store(0, SeqCst);
+        publish_child("privacy-drain").await;
+        assert_eq!(pending("publisher").await, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community_publish.privacy_receipts WHERE guild_id='123'"
+            )
+            .fetch_one(&fp)
+            .await
+            .unwrap(),
+            publisher_pending
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.privacy_deliveries WHERE guild_id='123' AND (acked_at IS NULL OR subject_id IS NOT NULL)").fetch_one(&pool).await.unwrap(),0);
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT community_clips.observe_eligibility('123','twitch:321',true,now())"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM community_clips.discord_effects WHERE guild_id='123' AND operation LIKE 'dm:%' AND target='321'").fetch_one(&pool).await.unwrap(),0);
+        {
+            let e = effects.lock().unwrap();
+            assert_eq!(
+                (
+                    e.start,
+                    e.chunk,
+                    e.visibility_write,
+                    e.announcement,
+                    e.dm,
+                    e.poll
+                ),
+                (1, 1, 1, 1, 1, 1)
+            );
+        }
+        bp.close().await;
+        fp.close().await;
+        println!("CCS OPS ERASURE ACK PASS B={source_pending} F={publisher_pending}; both SIGKILL, lost ACK after A commit, restart and drain, no duplicate provider effect");
+    }
     manager.shutdown_all().await;
     gateway_task.abort();
     sim_task.abort();
