@@ -301,6 +301,50 @@ pub(super) struct Binding {
     authority: Arc<media::PgSubmissionAuthority>,
 }
 impl Binding {
+    /// Only protected operating configuration may supply the two independent
+    /// key domains. The web feature remains explicitly off by default.
+    pub(super) fn from_config(runtime: Runtime) -> Result<Option<Self>, Error> {
+        if !super::super::super::env_bool_default("COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED", false)
+        {
+            return Ok(None);
+        }
+        if !runtime.active() {
+            return Ok(None);
+        }
+        let values =
+            super::super::super::operating_value("CCS_WEB_INTENT_KEYS").ok_or(Error::Storage)?;
+        let signer = super::super::super::operating_value("CCS_WEB_RECEIPT_SIGNING_KEY")
+            .ok_or(Error::Storage)?;
+        let mut entries = values.split(';');
+        let active = entries
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .ok_or(Error::Storage)?;
+        let mut keys = std::collections::BTreeMap::new();
+        for entry in entries {
+            let (version, value) = entry.split_once(':').ok_or(Error::Storage)?;
+            let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
+            let bytes: [u8; 32] = hex::decode(value)
+                .map_err(|_| Error::Storage)?
+                .try_into()
+                .map_err(|_| Error::Storage)?;
+            if keys.insert(version, bytes).is_some() {
+                return Err(Error::Storage);
+            }
+        }
+        let (version, value) = signer.split_once(':').ok_or(Error::Storage)?;
+        let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
+        let raw: [u8; 32] = hex::decode(value)
+            .map_err(|_| Error::Storage)?
+            .try_into()
+            .map_err(|_| Error::Storage)?;
+        if keys.values().any(|k| k == &raw) {
+            return Err(Error::Storage);
+        }
+        let keys = Arc::new(IntentKeys::new(active, keys)?);
+        let signer = Arc::new(media::ReceiptSigner::new(version, raw.to_vec()).map_err(me)?);
+        Self::new(runtime, keys, signer).map(Some)
+    }
     /// Real media scanner/probe/store and approved receipt signer are injected
     /// by integration startup. No fallback key or provider capability.
     pub(super) fn new(
