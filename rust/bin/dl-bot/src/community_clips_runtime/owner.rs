@@ -322,9 +322,32 @@ async fn assign(
         let Ok(m) = r.members.fresh(&guild, id.as_str()).await else {
             return denied();
         };
-        let allowed=sqlx::query_scalar::<_,bool>("SELECT enabled AND (owner_id=$2 OR coalesce(moderator_role_id=ANY($3),false) OR coalesce(cutter_role_id=ANY($3),false)) FROM community_clips.guild_settings WHERE guild_id=$1").bind(&guild).bind(id.as_str()).bind(m.roles).fetch_optional(&r.pool).await;
-        if !allowed.is_ok_and(|v| v == Some(true)) {
-            return denied();
+        use a::store::delta_web_permissions::{check_subject, Action};
+        let Ok(mut tx) = r.pool.begin().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+            .execute(&mut *tx)
+            .await
+            .is_err()
+            || sqlx::query_scalar::<_, String>(
+                "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+            )
+            .bind(&guild)
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if let Err(err) = check_subject(&mut tx, &guild, id.as_str(), &m.roles, Action::Read).await
+        {
+            return permission_error(err);
+        }
+        if tx.commit().await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     }
     match a::editor::Editor::new(r.pool.clone())
@@ -402,31 +425,59 @@ struct PermissionChange {
     permissions: Vec<PermissionEntry>,
 }
 fn permission_error(e: a::contract::Error) -> Response {
-    (StatusCode::from_u16(e.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-     Json(e.body(Uuid::new_v4().to_string()))).into_response()
+    (
+        StatusCode::from_u16(e.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        Json(e.body(Uuid::new_v4().to_string())),
+    )
+        .into_response()
 }
-async fn permission_tx(r: &Runtime, s: &VerifiedSession)
-    -> Result<sqlx::Transaction<'static, sqlx::Postgres>, a::contract::Error> {
-    use a::{contract::Error, store::delta_web_permissions::{check_subject, Action}};
+async fn permission_tx(
+    r: &Runtime,
+    s: &VerifiedSession,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, a::contract::Error> {
+    use a::{
+        contract::Error,
+        store::delta_web_permissions::{check_subject, Action},
+    };
     if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
         return Err(Error::Forbidden);
     }
-    let id = s.actor.discord_user_id.as_ref().ok_or(Error::Unauthenticated)?.as_str();
+    let id = s
+        .actor
+        .discord_user_id
+        .as_ref()
+        .ok_or(Error::Unauthenticated)?
+        .as_str();
     let m = r.members.fresh(&r.guild, id).await.map_err(|e| {
-        if matches!(e, e::Error::Provider) { Error::Storage } else { Error::Forbidden }
+        if matches!(e, e::Error::Provider) {
+            Error::Storage
+        } else {
+            Error::Forbidden
+        }
     })?;
     let mut tx = r.pool.begin().await.map_err(|_| Error::Storage)?;
     sqlx::query("SELECT community_clips.lock_privacy_fence()")
-        .execute(&mut *tx).await.map_err(|_| Error::Storage)?;
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Storage)?;
     sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
-        .bind(&r.guild).fetch_optional(&mut *tx).await.map_err(|_| Error::Storage)?
+        .bind(&r.guild)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Storage)?
         .ok_or(Error::NotFound)?;
     check_subject(&mut tx, &r.guild, id, &m.roles, Action::RolesManage).await?;
     Ok(tx)
 }
-async fn permissions(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
+async fn permissions(
+    State(r): State<Runtime>,
+    Extension(s): Extension<VerifiedSession>,
+) -> Response {
     use a::contract::Error;
-    let mut tx = match permission_tx(&r, &s).await { Ok(tx) => tx, Err(e) => return permission_error(e) };
+    let mut tx = match permission_tx(&r, &s).await {
+        Ok(tx) => tx,
+        Err(e) => return permission_error(e),
+    };
     let data = sqlx::query_scalar::<_, Value>("SELECT jsonb_build_object('revision',coalesce((SELECT revision FROM community_clips.web_permission_policy WHERE guild_id=$1),0),'permissions',coalesce((SELECT jsonb_agg(jsonb_build_object('role_id',role_id,'action',action) ORDER BY role_id,action) FROM community_clips.web_role_permissions WHERE guild_id=$1),'[]'::jsonb))")
         .bind(&r.guild).fetch_one(&mut *tx).await;
     match data {
@@ -434,23 +485,48 @@ async fn permissions(State(r): State<Runtime>, Extension(s): Extension<VerifiedS
         _ => permission_error(Error::Storage),
     }
 }
-async fn replace_permissions(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>, Json(v): Json<PermissionChange>) -> Response {
+async fn replace_permissions(
+    State(r): State<Runtime>,
+    Extension(s): Extension<VerifiedSession>,
+    Json(v): Json<PermissionChange>,
+) -> Response {
     use a::contract::Error;
-    if safety_owner(&r, &s).await.is_none() { return denied(); }
-    if v.revision < 0 || v.permissions.len() > 256 { return permission_error(Error::Invalid); }
-    let Ok(guild) = r.guild.parse::<u64>() else { return denied(); };
-    if guild == 0 { return denied(); }
-    let Ok(actual) = r.discord.http.get_guild_roles(serenity::all::GuildId::new(guild)).await else {
+    if safety_owner(&r, &s).await.is_none() {
+        return denied();
+    }
+    if v.revision < 0 || v.permissions.len() > 256 {
+        return permission_error(Error::Invalid);
+    }
+    let Ok(guild) = r.guild.parse::<u64>() else {
+        return denied();
+    };
+    if guild == 0 {
+        return denied();
+    }
+    let Ok(actual) = r
+        .discord
+        .http
+        .get_guild_roles(serenity::all::GuildId::new(guild))
+        .await
+    else {
         return permission_error(Error::Storage);
     };
     let mut mapping = std::collections::BTreeSet::new();
     for entry in v.permissions {
-        if entry.action.owner_only() || entry.role_id == r.guild
-            || !actual.iter().any(|role| role.id.get().to_string() == entry.role_id)
+        if entry.action.owner_only()
+            || entry.role_id == r.guild
+            || !actual
+                .iter()
+                .any(|role| role.id.get().to_string() == entry.role_id)
             || !mapping.insert((entry.role_id, entry.action.as_str()))
-        { return permission_error(Error::Invalid); }
+        {
+            return permission_error(Error::Invalid);
+        }
     }
-    let mut tx = match permission_tx(&r, &s).await { Ok(tx) => tx, Err(e) => return permission_error(e) };
+    let mut tx = match permission_tx(&r, &s).await {
+        Ok(tx) => tx,
+        Err(e) => return permission_error(e),
+    };
     let result: Result<i64, Error> = async {
         sqlx::query("INSERT INTO community_clips.web_permission_policy(guild_id) VALUES($1) ON CONFLICT DO NOTHING")
             .bind(&r.guild).execute(&mut *tx).await.map_err(|_| Error::Storage)?;
@@ -476,7 +552,9 @@ async fn replace_permissions(State(r): State<Runtime>, Extension(s): Extension<V
         Ok(next)
     }.await;
     match result {
-        Ok(revision) if tx.commit().await.is_ok() => Json(json!({"data":{"revision":revision}})).into_response(),
+        Ok(revision) if tx.commit().await.is_ok() => {
+            Json(json!({"data":{"revision":revision}})).into_response()
+        }
         Ok(_) => permission_error(Error::Storage),
         Err(e) => permission_error(e),
     }
@@ -484,7 +562,10 @@ async fn replace_permissions(State(r): State<Runtime>, Extension(s): Extension<V
 
 pub fn safety_router(r: Runtime) -> Router {
     Router::new()
-        .route("/community-clips/owner/permissions", get(permissions).post(replace_permissions))
+        .route(
+            "/community-clips/owner/permissions",
+            get(permissions).post(replace_permissions),
+        )
         .route("/community-clips/owner/uncertain", get(uncertain))
         .route("/community-clips/owner/reconcile", post(confirm))
         .route("/community-clips/owner/dlq", get(dlq))

@@ -37,15 +37,28 @@ async fn authorized(
     } else {
         "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
     };
-    sqlx::query_scalar::<_, String>(lock).bind(&r.guild)
-        .fetch_optional(&mut *tx).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    sqlx::query_scalar::<_, String>(lock)
+        .bind(&r.guild)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
     use a::store::delta_web_permissions::{check_actor, Action};
-    check_actor(&mut tx, &r.guild, &s.actor, if write { Action::TeamAck } else { Action::TeamRead })
-        .await.map_err(|e| match e {
-            a::contract::Error::Storage => StatusCode::SERVICE_UNAVAILABLE,
-            _ => StatusCode::FORBIDDEN,
-        })?;
+    check_actor(
+        &mut tx,
+        &r.guild,
+        &s.actor,
+        if write {
+            Action::TeamAck
+        } else {
+            Action::TeamRead
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        a::contract::Error::Storage => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    })?;
     Ok(tx)
 }
 async fn storage(r: &Runtime) -> e::Result<Value> {

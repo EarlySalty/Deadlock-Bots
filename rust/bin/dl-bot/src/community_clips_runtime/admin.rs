@@ -28,7 +28,11 @@ struct Host {
 }
 impl Host {
     fn audience(&self) -> &'static str {
-        if self.editorial { "editorial" } else { "self" }
+        if self.editorial {
+            "editorial"
+        } else {
+            "self"
+        }
     }
     // Legacy isolated-host fixtures retain their original paths. The same-origin
     // listeners must not share login/callback/session/logout paths or cookies.
@@ -36,22 +40,46 @@ impl Host {
         self.editorial && self.origin == USER_ORIGIN
     }
     fn oauth_cookie(&self) -> &'static str {
-        if self.same_origin_editorial() { "__Host-ccs_studio_oauth" } else { "__Host-ccs_oauth" }
+        if self.same_origin_editorial() {
+            "__Host-ccs_studio_oauth"
+        } else {
+            "__Host-ccs_oauth"
+        }
     }
     fn session_cookie(&self) -> &'static str {
-        if self.same_origin_editorial() { "__Host-ccs_studio_session" } else { "__Host-ccs_session" }
+        if self.same_origin_editorial() {
+            "__Host-ccs_studio_session"
+        } else {
+            "__Host-ccs_session"
+        }
     }
     fn login_path(&self) -> &'static str {
-        if self.same_origin_editorial() { "/community-clips/studio/login" } else { "/community-clips/login" }
+        if self.same_origin_editorial() {
+            "/community-clips/studio/login"
+        } else {
+            "/community-clips/login"
+        }
     }
     fn callback_path(&self) -> &'static str {
-        if self.same_origin_editorial() { "/community-clips/studio/oauth-complete" } else { "/community-clips/oauth-complete" }
+        if self.same_origin_editorial() {
+            "/community-clips/studio/oauth-complete"
+        } else {
+            "/community-clips/oauth-complete"
+        }
     }
     fn session_path(&self) -> &'static str {
-        if self.same_origin_editorial() { "/community-clips/studio/session" } else { "/community-clips/session" }
+        if self.same_origin_editorial() {
+            "/community-clips/studio/session"
+        } else {
+            "/community-clips/session"
+        }
     }
     fn logout_path(&self) -> &'static str {
-        if self.same_origin_editorial() { "/community-clips/studio/logout" } else { "/community-clips/logout" }
+        if self.same_origin_editorial() {
+            "/community-clips/studio/logout"
+        } else {
+            "/community-clips/logout"
+        }
     }
 }
 fn token() -> String {
@@ -82,7 +110,11 @@ fn permitted_origin(origin: &str, allow: &str, editorial: bool) -> bool {
         && allow.split(',').any(|v| v.trim() == origin)
 }
 fn bound_hash(h: &Host, purpose: &str, value: &str) -> Vec<u8> {
-    hash(&format!("ccs-v3:{purpose}\0{}\0{}\0{value}", h.origin, h.audience()))
+    hash(&format!(
+        "ccs-v3:{purpose}\0{}\0{}\0{value}",
+        h.origin,
+        h.audience()
+    ))
 }
 fn csrf_token(h: &Host, secret: &str) -> String {
     format!(
@@ -104,9 +136,16 @@ async fn host_guard(State(h): State<Host>, req: Request, next: Next) -> Response
     no_store(next.run(req).await)
 }
 fn no_store(mut r: Response) -> Response {
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     r
 }
 fn exact_header(headers: &HeaderMap, name: &str, expected: &str) -> bool {
@@ -269,9 +308,11 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
     if stored_csrf != csrf_hash(&csrf) {
         return fail();
     }
-    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
-        && (!exact_header(req.headers(), "origin", &h.origin)
-            || !exact_header(req.headers(), "x-csrf-token", &csrf))
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && (!exact_header(req.headers(), "origin", &h.origin)
+        || !exact_header(req.headers(), "x-csrf-token", &csrf))
     {
         return fail();
     }

@@ -4,7 +4,10 @@ use crate::{
     contract::{Error, Response as Envelope, Snowflake},
     editor::Editor,
     rights::{Actor, Operation},
-    store::{db, delta_web_permissions::{check_actor, Action}},
+    store::{
+        db,
+        delta_web_permissions::{check_actor, Action},
+    },
 };
 use axum::{
     extract::{Extension, Path, Request, State},
@@ -399,7 +402,10 @@ async fn asset(
         "ops.html" => static_response("text/html; charset=utf-8", OPS_HTML),
         "ops.mjs" => static_response("text/javascript; charset=utf-8", OPS_JS),
         "api.mjs" => static_response("text/javascript; charset=utf-8", API),
-        "delta_web_media_retry.mjs" => static_response("text/javascript; charset=utf-8", include_str!("delta_web_media_retry.mjs")),
+        "delta_web_media_retry.mjs" => static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("delta_web_media_retry.mjs"),
+        ),
         _ => response(Err(Error::NotFound)),
     }
 }

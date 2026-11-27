@@ -166,9 +166,12 @@ impl Editor {
             store.lock(&actor.guild_id).await?
         };
         crate::store::delta_web_permissions::check_actor(
-            &mut tx, actor.guild_id.as_str(), actor,
+            &mut tx,
+            actor.guild_id.as_str(),
+            actor,
             crate::store::delta_web_permissions::Action::from_operation(op)?,
-        ).await?;
+        )
+        .await?;
         Ok(tx)
     }
     pub async fn settings(&self, actor: &Actor) -> Result<Value, Error> {
