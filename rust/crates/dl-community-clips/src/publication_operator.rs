@@ -144,15 +144,22 @@ async fn publication_schedule(
     let Some(actor) = s.actor.discord_user_id.as_ref() else {
         return denied();
     };
-    match r.members.fresh_roles(&r.guild, actor.as_str()).await {
-        Ok(_) => {}
+    let roles = match r.members.fresh_roles(&r.guild, actor.as_str()).await {
+        Ok(roles) => roles,
         Err(crate::contract::Error::Storage) => {
             return StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         Err(_) => return denied(),
-    }
+    };
     let mut response = match crate::publishing::Publisher::new(r.pool.clone())
-        .schedule_command(&s.actor.guild_id, actor.as_str(), id, command, r.enabled)
+        .schedule_command(
+            &s.actor.guild_id,
+            actor.as_str(),
+            &roles,
+            id,
+            command,
+            r.enabled,
+        )
         .await
     {
         Ok(data) => Json(json!({"data":data})).into_response(),
