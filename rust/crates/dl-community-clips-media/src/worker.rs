@@ -415,6 +415,9 @@ impl MediaWorker {
             .store
             .import_receipt(p, operation, &identity, None, gate, None)?
         {
+            if self.store.web_scan_proof(p, operation, a.asset_ref)? != crate::scan::ScanPolicy::ReputationRequired {
+                return Err(Error::Provider);
+            }
             return Ok(a);
         }
         crate::ingress::discord_fresh(&u, crate::store::now())?;
@@ -433,15 +436,8 @@ impl MediaWorker {
         if t.as_file().metadata()?.len() != bytes {
             return Err(Error::Invalid);
         }
-        self.store.finish_reserved_import(
-            p,
-            operation,
-            &identity,
-            &t,
-            &self.probe,
-            None,
-            gate,
-            None,
+        self.store.finish_reserved_discord_import(
+            p, operation, &identity, &t, &self.probe, gate,
         )
     }
     /// Concrete PostgreSQL import entrypoint: central source and grant identity

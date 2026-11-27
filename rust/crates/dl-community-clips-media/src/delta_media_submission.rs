@@ -174,11 +174,12 @@ pub struct Receipt {
 /// Separate domain/key from download URLs and provider credentials.
 /// Privacy must consume the verified receipt in its transaction, not treat
 /// this signature as sufficient authority. No raw actor ID in token.
-pub struct VerifiedReceipt(Receipt);
+pub struct VerifiedReceipt(Receipt, Asset);
 impl VerifiedReceipt {
     pub fn receipt(&self) -> &Receipt {
         &self.0
     }
+    pub fn asset(&self) -> &Asset { &self.1 }
 }
 pub struct ReceiptSigner {
     version: u32,
@@ -555,7 +556,7 @@ impl SubmissionApi {
             &a,
             policy,
             created_at.as_deref(),
-        )?))
+        )?, a))
     }
 }
 fn principal(guild: &str, v: VerifiedMedia) -> Result<Principal> {
