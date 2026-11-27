@@ -426,11 +426,34 @@ impl Client {
         serde_json::from_str::<Value>(&b).unwrap()["data"].clone()
     }
     async fn bytes(&self, path: &str) -> Vec<u8> {
-        let r = self.req("GET", path).send().await.unwrap();
-        let status = r.status();
-        let b = r.bytes().await.unwrap();
-        assert!(status.is_success(), "GET {path}: {status}");
-        b.to_vec()
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut retries = 0;
+        loop {
+            let r = self.req("GET", path).send().await.unwrap();
+            let status = r.status();
+            let retry_after =
+                r.headers().get("retry-after").and_then(|h| h.to_str().ok()) == Some("1");
+            let b = r.bytes().await.unwrap();
+            if status.is_success() {
+                return b.to_vec();
+            }
+            let code = serde_json::from_slice::<Value>(&b)
+                .ok()
+                .and_then(|v| v["code"].as_str().map(str::to_owned));
+            if std::env::var("CCS18_SOAK").as_deref() == Ok("1")
+                && status == StatusCode::SERVICE_UNAVAILABLE
+                && retry_after
+                && code.as_deref() == Some("media_busy")
+                && retries < 4
+                && tokio::time::Instant::now() + Duration::from_secs(1) < deadline
+            {
+                retries += 1;
+                println!("CCS18 MEDIA_BUSY GET {path} retry {retries}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            panic!("GET {path}: {status} code={code:?} retries={retries}");
+        }
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -2023,6 +2046,11 @@ async fn soak18(
         latest_export = exid.to_owned();
         let zip = c.bytes(&format!("{PREFIX}/exports/{exid}/download")).await;
         assert!(zip.starts_with(b"PK"));
+        println!(
+            "CCS18 EXPORT round {} bytes={} limit=10000000",
+            rounds + 1,
+            zip.len()
+        );
         export_ok += 1;
         let up = if up.status().is_success() {
             up.json::<Value>().await.unwrap()["data"].clone()

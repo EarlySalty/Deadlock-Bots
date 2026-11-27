@@ -24,6 +24,8 @@ pub enum Error {
     Invalid,
     #[error("size or quota exceeded")]
     Limit,
+    #[error("media workers busy; retry later")]
+    Busy,
     #[error("offset or immutable identity conflict")]
     Conflict,
     #[error("storage unavailable")]

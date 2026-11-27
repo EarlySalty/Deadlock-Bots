@@ -87,13 +87,23 @@ fn err(e: Error) -> Response {
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_media"),
         Error::Limit => (StatusCode::PAYLOAD_TOO_LARGE, "limit"),
+        Error::Busy => (StatusCode::SERVICE_UNAVAILABLE, "media_busy"),
         Error::Provider | Error::Storage => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
-    (
+    let mut response = (
         status,
         Json(json!({"code":code,"message":e.to_string(),"request_id":Uuid::new_v4()})),
     )
-        .into_response()
+        .into_response();
+    if matches!(e, Error::Busy) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 async fn run(f: impl FnOnce() -> Result<Response> + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(f).await {

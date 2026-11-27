@@ -224,6 +224,19 @@ impl Store {
     /// Cross-process bounded work on a single private storage root. Kernel
     /// releases the slot on process death; no persisted lease can get stuck.
     pub fn slot(&self) -> Result<File> {
+        // Temporary contention is not an oversized payload. Bound the wait;
+        // each attempt still acquires the same kernel-enforced worker slot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.try_slot() {
+                Err(Error::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+    }
+    fn try_slot(&self) -> Result<File> {
         for i in 0..self.slots {
             let f = OpenOptions::new()
                 .create(true)
@@ -237,7 +250,7 @@ impl Store {
                 Err(_) => return Err(Error::Storage),
             }
         }
-        Err(Error::Limit)
+        Err(Error::Busy)
     }
     fn op_hash(p: &Principal, op: Uuid) -> String {
         crate::sha256(format!("ccs-retired:{}:{}:{op}", p.guild_id, p.actor_id).as_bytes())
@@ -962,7 +975,9 @@ impl Store {
         }
         let mut slots = Vec::new();
         for _ in 0..self.slots {
-            slots.push(self.slot()?);
+            // Never wait while holding a partial set: abandon this sweep
+            // promptly and let the regular lifecycle tick retry.
+            slots.push(self.try_slot()?);
         }
         let _lock = self.lock()?;
         let mut s = self.state()?;

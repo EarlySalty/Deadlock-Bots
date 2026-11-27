@@ -9,7 +9,7 @@ fn c_error(e: e::Error) -> c::Error {
     match e {
         e::Error::Forbidden | e::Error::NotFound => c::Error::Forbidden,
         e::Error::Invalid | e::Error::Limit | e::Error::Conflict => c::Error::Invalid,
-        e::Error::Storage | e::Error::Provider => c::Error::Retry,
+        e::Error::Storage | e::Error::Provider | e::Error::Busy => c::Error::Retry,
     }
 }
 fn a_error(e: e::Error) -> a::contract::Error {
@@ -18,7 +18,7 @@ fn a_error(e: e::Error) -> a::contract::Error {
         e::Error::NotFound => a::contract::Error::NotFound,
         e::Error::Invalid | e::Error::Limit => a::contract::Error::Media,
         e::Error::Conflict => a::contract::Error::Rights,
-        e::Error::Storage | e::Error::Provider => a::contract::Error::Storage,
+        e::Error::Storage | e::Error::Provider | e::Error::Busy => a::contract::Error::Storage,
     }
 }
 pub struct DiscordImporter {

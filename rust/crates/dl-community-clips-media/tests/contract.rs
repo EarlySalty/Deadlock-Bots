@@ -824,7 +824,7 @@ fn recovery_truncates_uncommitted_tail_and_reclaims_abandoned_bytes() {
     fs::write(dir.path().join("chunks").join("orphan"), b"orphan").unwrap();
     fs::write(dir.path().join("blobs").join("0".repeat(64)), b"orphan").unwrap();
     let slot = s.slot().unwrap();
-    assert!(matches!(s.reconcile(now(), 3600), Err(Error::Limit)));
+    assert!(matches!(s.reconcile(now(), 3600), Err(Error::Busy)));
     drop(slot);
     let report = s.reconcile(now(), 3600).unwrap();
     assert_eq!(report.truncated_tails, 1);
@@ -1101,7 +1101,7 @@ impl e::api::Authority for ExportFixture {
     }
 }
 #[tokio::test]
-async fn export_slot_contention_http_413_reproduction() {
+async fn export_slot_contention_http_busy_and_size_limit() {
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
@@ -1159,22 +1159,48 @@ async fn export_slot_contention_http_413_reproduction() {
         fixture.raw.len()
     );
     let slots = (0..8).map(|_| s.slot().unwrap()).collect::<Vec<_>>();
+    let started = std::time::Instant::now();
     let r = a.clone().oneshot(req()).await.unwrap();
     let status = r.status();
+    assert_eq!(r.headers()["retry-after"], "1");
+    assert_eq!(r.headers()["cache-control"], "no-store");
     let body = to_bytes(r.into_body(), 65536).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["code"], "media_busy");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+    );
     println!(
         "all eight slots held: {status} {}",
         String::from_utf8_lossy(&body)
     );
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    drop(slots);
-    let r = a.oneshot(req()).await.unwrap();
+    assert!(matches!(s.reconcile(now(), 3600), Err(Error::Busy)));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(slots);
+    });
+    let r = a.clone().oneshot(req()).await.unwrap();
+    release.join().unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    assert!(to_bytes(r.into_body(), 10_000_000)
-        .await
+    let zip2 = to_bytes(r.into_body(), 10_000_000).await.unwrap();
+    let mut z = zip::ZipArchive::new(Cursor::new(zip2)).unwrap();
+    let mut native = Vec::new();
+    z.by_name("clips/001.mp4")
         .unwrap()
-        .starts_with(b"PK"));
+        .read_to_end(&mut native)
+        .unwrap();
+    assert_eq!(sha256(&native), asset.checksum);
     let r = router(1).oneshot(req()).await.unwrap();
     assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    println!("true ZIP cap=1: 413; release slots: 200");
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(v["code"], "limit");
+    gate.open.store(false, Ordering::SeqCst);
+    let r = a.oneshot(req()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    println!(
+        "temporary contention recovered: 200 exact media hash; true ZIP cap=1: 413; revoke: 403"
+    );
 }

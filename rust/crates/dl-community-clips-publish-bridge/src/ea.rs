@@ -19,7 +19,9 @@ fn error(e: MediaError) -> StatusCode {
         MediaError::Forbidden | MediaError::NotFound => StatusCode::FORBIDDEN,
         MediaError::Conflict | MediaError::Invalid => StatusCode::CONFLICT,
         MediaError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
-        MediaError::Storage | MediaError::Provider => StatusCode::SERVICE_UNAVAILABLE,
+        MediaError::Storage | MediaError::Provider | MediaError::Busy => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 impl Authority for PgMediaAuthority {
