@@ -1062,7 +1062,7 @@ impl Publisher {
     /// Only separately approved tasks are delivered; no route can approve them.
     pub async fn policy_jobs(&self, guild: &Snowflake) -> Result<Value, Error> {
         let (mut tx, _) = self.lock_any(guild).await?;
-        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('request_id',r.request_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'action',r.action,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref,'cutoff',a.cutoff) FROM community_clips.publication_policy_requests r JOIN community_clips.publication_policy_approvals a USING(guild_id,request_id) JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_quarantines q USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.action IN ('erase','compensate') AND q.released_at IS NULL AND r.source_generation=q.generation AND p.lease_generation=r.generation AND p.state IN ('uncertain','cancelled','failed','private','public') AND (r.action='erase' OR (p.state IN ('uncertain','cancelled','failed') AND r.video_id=p.video_id AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.observed_visibility IN ('public','unlisted')))) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_policy_receipts d WHERE (d.guild_id,d.request_id)=(r.guild_id,r.request_id)) ORDER BY r.requested_at LIMIT 1")
+        let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('request_id',r.request_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'action',r.action,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref,'cutoff',a.cutoff) || CASE WHEN r.automatic_failure_event IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('automatic_failure',jsonb_build_object('event_id',r.automatic_failure_event,'manifest_hash',p.manifest_hash,'final_asset',jsonb_build_object('asset_ref',u.asset_ref,'bytes',u.bytes,'sha256',u.sha256),'thumbnail_asset',CASE WHEN th.upload_id IS NULL THEN NULL ELSE jsonb_build_object('asset_ref',th.asset_ref,'bytes',th.bytes,'sha256',th.sha256) END)) END FROM community_clips.publication_policy_requests r JOIN community_clips.publication_policy_approvals a USING(guild_id,request_id) JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_quarantines q USING(guild_id,publication_id) JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE r.guild_id=$1 AND r.action IN ('erase','compensate') AND q.released_at IS NULL AND r.source_generation=q.generation AND p.lease_generation=r.generation AND p.state IN ('uncertain','cancelled','failed','private','public') AND (r.action='erase' OR (p.state IN ('uncertain','cancelled','failed') AND r.video_id=p.video_id AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.observed_visibility IN ('public','unlisted')))) AND (r.automatic_failure_event IS NULL OR community_clips.delta_media_failed_compensation_eligible(r.guild_id,r.publication_id,r.generation,r.automatic_failure_event)) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_policy_receipts d WHERE (d.guild_id,d.request_id)=(r.guild_id,r.request_id)) ORDER BY r.requested_at LIMIT 1")
             .bind(guild.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(json!(jobs))
@@ -1356,6 +1356,27 @@ impl Publisher {
         sqlx::query("UPDATE community_clips.publication_intents SET lease_until=NULL,lease_token_hash=NULL,phase=NULL,retry_not_before=CASE WHEN $3 THEN clock_timestamp()+interval '15 minutes' ELSE '-infinity'::timestamptz END WHERE guild_id=$1 AND publication_id=$2")
             .bind(g).bind(id).bind(matches!(payload.reason_code.as_deref(),Some("quota"|"quota_init"))).execute(&mut *tx).await.map_err(db)?;
         record_evidence(&mut tx, g, &event, &payload, &fingerprint, false, false).await?;
+        // Request only; separate policy approval and F's local ownership proof
+        // remain mandatory. A result from a stale or uncertain lease never
+        // reaches this branch.
+        if state == "failed" {
+            let eligible: bool = sqlx::query_scalar(
+                "SELECT community_clips.delta_media_failed_compensation_eligible($1,$2,$3,$4)",
+            )
+            .bind(g)
+            .bind(id)
+            .bind(payload.lease_generation)
+            .bind(event.event_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if eligible {
+                sqlx::query("INSERT INTO community_clips.publication_quarantines(guild_id,publication_id,generation) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+                    .bind(g).bind(id).bind(payload.lease_generation).execute(&mut *tx).await.map_err(db)?;
+                sqlx::query("INSERT INTO community_clips.publication_policy_requests(guild_id,publication_id,generation,source_generation,action,video_id,automatic_failure_event) VALUES($1,$2,$3,$3,'compensate',$4,$5) ON CONFLICT DO NOTHING")
+                    .bind(g).bind(id).bind(payload.lease_generation).bind(&video).bind(event.event_id).execute(&mut *tx).await.map_err(db)?;
+            }
+        }
         let event_type = match state {
             "public" => "publication.public",
             "failed" => "publication.failed",
