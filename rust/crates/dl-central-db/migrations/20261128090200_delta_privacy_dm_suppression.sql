@@ -98,7 +98,7 @@ BEGIN
  UPDATE core.dm_optout SET protected_version=active WHERE user_id=target;
  RETURN true;
 END
-$;
+$$;
 
 -- Only the authorized explicit consent caller may invoke this operation.
 -- An independent still-active legacy preference blocks clearing all fences.
