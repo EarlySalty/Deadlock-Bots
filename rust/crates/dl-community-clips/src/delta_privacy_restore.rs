@@ -725,4 +725,193 @@ mod tests {
         )
         .is_err());
     }
+
+    // QA composition only. A synthetic transactional consumer records original
+    // IDs in a session-local table; no external archive, production role
+    // assignment, domain replay or restore-unblock authorization is implied.
+    #[tokio::test]
+    #[ignore = "requires admitted QA private PostgreSQL restore role fixture"]
+    async fn delta_media_restore_role_exact_replay_and_rollback() {
+        use sqlx::{
+            postgres::{PgConnectOptions, PgPoolOptions},
+            Connection,
+        };
+        assert_eq!(std::env::var("CCS_QA_ISOLATED").as_deref(), Ok("1"));
+        let socket = std::env::var("CCS_QA_RESTORE_SOCKET").expect("private fixture socket");
+        assert!(socket.starts_with("/tmp/ccs-pg-"));
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                PgConnectOptions::new()
+                    .socket(&socket)
+                    .port(5432)
+                    .username("ccs_privacy_restore")
+                    .database("central_fixture"),
+            )
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let role_ok: bool = sqlx::query_scalar(
+            "SELECT current_user='ccs_privacy_restore' AND session_user=current_user
+             AND current_database()='central_fixture' AND inet_server_addr() IS NULL
+             AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper)
+             AND NOT has_table_privilege(current_user,'community_clips.privacy_restore_fence','INSERT,UPDATE,DELETE,TRUNCATE')
+             AND has_table_privilege(current_user,'community_clips.privacy_restore_fence','SELECT')
+             AND NOT has_table_privilege('deadlock','community_clips.privacy_restore_fence','SELECT,UPDATE')"
+        ).fetch_one(&mut *conn).await.unwrap();
+        assert!(role_ok);
+        let (restore, blocked): (Uuid, bool) = sqlx::query_as(
+            "SELECT restore_id,blocked FROM community_clips.privacy_restore_fence WHERE singleton",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(blocked);
+        sqlx::query("CREATE TEMP TABLE media_replay_effects(event_id uuid PRIMARY KEY, sequence bigint UNIQUE NOT NULL)")
+            .execute(&mut *conn).await.unwrap();
+
+        struct FixtureConsumer {
+            fail_on: Option<Uuid>,
+        }
+        #[async_trait::async_trait]
+        impl ReplayConsumer for FixtureConsumer {
+            fn stream(&self) -> Stream {
+                Stream::Central
+            }
+            async fn apply_original(
+                &self,
+                tx: &mut Transaction<'_, Postgres>,
+                entry: &Entry,
+            ) -> Result<(), Error> {
+                sqlx::query(
+                    "INSERT INTO pg_temp.media_replay_effects(event_id,sequence) VALUES($1,$2)",
+                )
+                .bind(entry.event_id)
+                .bind(entry.sequence)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+                if self.fail_on == Some(entry.event_id) {
+                    return Err(Error::Forbidden);
+                }
+                Ok(())
+            }
+        }
+        let k = keys();
+        let backup = Uuid::new_v4();
+        let start = checkpoint(&k, backup, 0, [0; 32]);
+        let first = entry(&k, 1, [0; 32]);
+        let second = entry(&k, 2, k.verify_entry(&first).unwrap());
+        let end = checkpoint(&k, backup, 2, k.verify_entry(&second).unwrap());
+        let entries = vec![first, second];
+        let archive = verify(&k, &start, &end, &entries).unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        assert!(archive
+            .replay(
+                &mut tx,
+                restore,
+                &FixtureConsumer {
+                    fail_on: Some(entries[1].event_id)
+                }
+            )
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+            (SELECT count(*) FROM pg_temp.media_replay_effects),
+            (SELECT count(*) FROM community_clips.privacy_replay_batches WHERE restore_id=$1),
+            (SELECT count(*) FROM community_clips.privacy_replay_receipts WHERE restore_id=$1)",
+        )
+        .bind(restore)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+        let mut tx = conn.begin().await.unwrap();
+        archive
+            .replay(&mut tx, restore, &FixtureConsumer { fail_on: None })
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let receipts:Vec<(Uuid,i64)> = sqlx::query_as(
+            "SELECT event_id,sequence FROM community_clips.privacy_replay_receipts WHERE restore_id=$1 AND stream='central' ORDER BY sequence"
+        ).bind(restore).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(
+            receipts,
+            entries
+                .iter()
+                .map(|e| (e.event_id, e.sequence))
+                .collect::<Vec<_>>()
+        );
+        let effects: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT event_id,sequence FROM pg_temp.media_replay_effects ORDER BY sequence",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(effects, receipts);
+        let mut tx = conn.begin().await.unwrap();
+        // Any re-executed event would fail (duplicate PK), instead exact
+        // receipts authorize an idempotent replay.
+        archive
+            .replay(
+                &mut tx,
+                restore,
+                &FixtureConsumer {
+                    fail_on: Some(entries[0].event_id),
+                },
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        assert!(archive
+            .replay(&mut tx, Uuid::new_v4(), &FixtureConsumer { fail_on: None })
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+        let different_backup = Uuid::new_v4();
+        let other_start = checkpoint(&k, different_backup, 0, [0; 32]);
+        let other_end = checkpoint(
+            &k,
+            different_backup,
+            2,
+            k.verify_entry(&entries[1]).unwrap(),
+        );
+        let different = verify(&k, &other_start, &other_end, &entries).unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        assert!(different
+            .replay(&mut tx, restore, &FixtureConsumer { fail_on: None })
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT blocked FROM community_clips.privacy_restore_fence WHERE restore_id=$1",
+        )
+        .bind(restore)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(unchanged);
+        let update = sqlx::query(
+            "UPDATE community_clips.privacy_restore_fence SET blocked=false WHERE singleton",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            update.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("42501")
+        );
+        let update = sqlx::query("UPDATE community_clips.privacy_replay_receipts SET sequence=sequence+10 WHERE restore_id=$1")
+            .bind(restore).execute(&mut *conn).await.unwrap_err();
+        assert_eq!(
+            update.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("42501")
+        );
+        let replay:Vec<(Uuid,i64)> = sqlx::query_as("SELECT event_id,sequence FROM community_clips.privacy_replay_receipts WHERE restore_id=$1 AND stream='central' ORDER BY sequence")
+            .bind(restore).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(replay, receipts);
+    }
 }
