@@ -198,19 +198,21 @@ pub async fn open_from_confirmation(
     policy: i64,
     key_version: i32,
 ) -> Result<Uuid, Error> {
-    if generation < 0 || policy <= 0 || key_version <= 0 {
+    if generation <= 0 || publication.is_nil() || event.is_nil() || policy <= 0 || key_version <= 0
+    {
         return Err(Error::Invalid);
     }
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
-    let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,o.occurred_at FROM community_clips.publications p JOIN community_clips.outbox o ON o.guild_id=p.guild_id WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.video_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) AND o.event_id=$4 AND o.event_type='publication.public' AND o.payload->>'publication_id'=p.publication_id::text AND o.payload->>'video_id'=p.video_id AND o.payload->>'lease_generation'=p.lease_generation::text AND o.payload->>'visibility'='public' AND o.payload->>'processing_status'='succeeded'")
+    let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,k.public_at FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.publication_public_confirmations k USING(guild_id,publication_id) WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND k.public_at<=clock_timestamp() AND k.event_id=$4 AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL)")
         .bind(g).bind(publication).bind(generation).bind(event).fetch_optional(&mut *tx).await.map_err(db)?;
     let (manifest_hash, confirmed_at) = proof.ok_or(Error::Rights)?;
     let previous:Option<(Uuid,Uuid,i64,i32)>=sqlx::query_as("SELECT contest_id,confirmation_event,policy_version,voter_key_version FROM community_clips.web_vote_contests WHERE guild_id=$1 AND publication_id=$2 AND generation=$3")
         .bind(g).bind(publication).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?;
     if let Some((id, e, p, k)) = previous {
-        if (e, p, k) != (event, policy, key_version) {
+        // Key rotation never rewrites the key version pinned by an existing contest.
+        if (e, p) != (event, policy) || k <= 0 {
             return Err(Error::Rights);
         }
         tx.commit().await.map_err(db)?;
@@ -252,7 +254,7 @@ struct Contest {
     now: DateTime<Utc>,
 }
 async fn current(tx: &mut Transaction<'_, Postgres>, g: &str, id: Uuid) -> Result<Contest, Error> {
-    sqlx::query_as("SELECT c.state,c.revision,c.voter_key_version,c.opens_at,c.closes_at,c.publication_id,r.max_choices,r.tie_rule,clock_timestamp() AS now FROM community_clips.web_vote_contests c JOIN community_clips.web_vote_policies r ON (r.guild_id,r.version)=(c.guild_id,c.policy_version) JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.contest_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL)")
+    sqlx::query_as("SELECT c.state,c.revision,c.voter_key_version,c.opens_at,c.closes_at,c.publication_id,r.max_choices,r.tie_rule,clock_timestamp() AS now FROM community_clips.web_vote_contests c JOIN community_clips.web_vote_policies r ON (r.guild_id,r.version)=(c.guild_id,c.policy_version) JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) JOIN community_clips.publication_intents i ON (i.guild_id,i.publication_id)=(p.guild_id,p.publication_id) JOIN community_clips.publication_public_confirmations k ON (k.guild_id,k.publication_id)=(p.guild_id,p.publication_id) WHERE k.event_id=c.confirmation_event AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND c.guild_id=$1 AND c.contest_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL)")
         .bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)
 }
 async fn eligible(
@@ -278,7 +280,7 @@ pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
     let g = actor.guild_id.as_str();
     let mut tx = store.read_lock(&actor.guild_id).await?;
     member_gate(&mut tx, actor).await?;
-    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT c.contest_id FROM community_clips.web_vote_contests c JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.state IN ('open','finalized') AND p.state='public' AND p.privacy='public' AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash ORDER BY c.opens_at DESC LIMIT 50").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
+    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT c.contest_id FROM community_clips.web_vote_contests c JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) JOIN community_clips.publication_intents i ON (i.guild_id,i.publication_id)=(p.guild_id,p.publication_id) JOIN community_clips.publication_public_confirmations k ON (k.guild_id,k.publication_id)=(p.guild_id,p.publication_id) WHERE k.event_id=c.confirmation_event AND k.generation=p.lease_generation AND k.video_id=p.video_id AND k.content_identity=i.content_identity AND c.guild_id=$1 AND c.state IN ('open','finalized') AND p.state='public' AND p.privacy='public' AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash AND p.public_url IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) ORDER BY c.opens_at DESC LIMIT 50").bind(g).fetch_all(&mut *tx).await.map_err(db)?;
     let mut contests = Vec::new();
     for id in ids {
         let c = current(&mut tx, g, id).await?;
@@ -338,6 +340,9 @@ pub async fn cast(
     revision: i64,
     choices: Vec<Uuid>,
 ) -> Result<(), Error> {
+    if operation.is_nil() || revision < 0 {
+        return Err(Error::Invalid);
+    }
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     member_gate(&mut tx, actor).await?;
