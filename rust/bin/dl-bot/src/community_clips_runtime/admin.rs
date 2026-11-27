@@ -335,7 +335,7 @@ async fn complete(
     {
         return unavailable();
     }
-    let scope_row=match sqlx::query_as::<_,(Option<Uuid>,)>("SELECT b.reimport_generation FROM community_clips.erased_subjects e LEFT JOIN community_clips.erasure_blocks b ON b.subject_hash=e.subject_hash AND b.guild_id=$2 WHERE e.subject_hash=community_clips.subject_hash('discord:'||$1::bigint::text)")
+    let scope_row=match sqlx::query_as::<_,(Option<Uuid>,)>("SELECT community_clips.reimport_current_generation($2,'discord:'||$1::bigint::text) FROM community_clips.erased_subjects e WHERE e.subject_hash=community_clips.subject_hash('discord:'||$1::bigint::text)")
         .bind(uid).bind(&h.runtime.guild).fetch_optional(&mut *tx).await {
         Ok(v)=>v,Err(_)=>return unavailable(),
     };
@@ -435,7 +435,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
     let Some(t) = cookie(req.headers(), h.session_cookie()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let row=sqlx::query_as::<_,(String,String,Option<Uuid>)>("SELECT discord_id,csrf_token,s.reimport_generation FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND ((s.reimport_generation IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))) OR (s.reimport_generation IS NOT NULL AND EXISTS(SELECT 1 FROM community_clips.erasure_blocks b WHERE b.guild_id=s.guild_id AND b.subject_hash=community_clips.subject_hash('discord:'||s.discord_id) AND b.reimport_generation=s.reimport_generation) AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id::text=s.discord_id AND (u.opted_out OR u.deleted_at IS NOT NULL))))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
+    let row=sqlx::query_as::<_,(String,String,Option<Uuid>)>("SELECT discord_id,csrf_token,s.reimport_generation FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND ((s.reimport_generation IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))) OR (s.reimport_generation IS NOT NULL AND community_clips.reimport_current_generation(s.guild_id,'discord:'||s.discord_id)=s.reimport_generation AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id::text=s.discord_id AND (u.opted_out OR u.deleted_at IS NOT NULL))))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
     let (id, stored_csrf, generation) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
