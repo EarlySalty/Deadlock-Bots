@@ -139,10 +139,8 @@ pub async fn state_locked(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
 ) -> Result<Option<(Offer, bool)>, Error> {
+    // user() already requires fresh membership and matching identity.
     let (who, id) = user(actor)?;
-    if !actor.member {
-        return Ok(None);
-    }
     let g = actor.guild_id.as_str();
     // Acquire the existing read fence here as well. Reentrant when the
     // caller already holds the exclusive fence; no read-to-write upgrade.
