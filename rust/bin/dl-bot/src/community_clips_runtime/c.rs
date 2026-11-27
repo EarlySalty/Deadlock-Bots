@@ -49,6 +49,11 @@ impl c::dispatch_adapter::ConsentSubmission for AConsentSubmission {
             dashboard_read: false,
             auto_eligible: false,
         };
+        let attestation: a::rights::attestation::RightsAttestation = serde_json::from_value(
+            serde_json::to_value(input.attestation.as_ref().ok_or(c::Error::Invalid)?)
+                .map_err(|_| c::Error::Invalid)?,
+        )
+        .map_err(|_| c::Error::Invalid)?;
         let input: a::submission::Submission =
             serde_json::from_value(serde_json::to_value(input).map_err(|_| c::Error::Invalid)?)
                 .map_err(|_| c::Error::Invalid)?;
@@ -59,31 +64,12 @@ impl c::dispatch_adapter::ConsentSubmission for AConsentSubmission {
                 key,
                 &input,
                 &actor.channel_id,
+                &attestation,
             )
             .await
             .map_err(from_a);
         }
-        let resolved = self
-            .resolver
-            .resolve_operation(&gateway_actor, key, &input)
-            .await
-            .map_err(from_a)?;
-        // A's separate patch checks the configured submission channel in the same
-        // privacy/tenant-locked transaction as license, consent, clip and receipt.
-        let result = a::submission::submit_from_discord(
-            &self.pool,
-            &gateway_actor,
-            key,
-            &input,
-            resolved,
-            &actor.channel_id,
-        )
-        .await
-        .map_err(from_a)?;
-        result["clip_id"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(c::Error::Uncertain)
+        Err(c::Error::Invalid)
     }
 }
 

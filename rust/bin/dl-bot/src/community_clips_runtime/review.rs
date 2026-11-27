@@ -21,6 +21,7 @@ pub async fn stage(
     key: &str,
     input: &a::submission::Submission,
     channel: &str,
+    attestation: &a::rights::attestation::RightsAttestation,
 ) -> Result<String, a::contract::Error> {
     use a::contract::Error;
     let id = input.source.upload_id.ok_or(Error::Invalid)?;
@@ -33,7 +34,8 @@ pub async fn stage(
         return Err(Error::Forbidden);
     }
     let op = e::worker::MediaWorker::discord_operation(key).map_err(|_| Error::Invalid)?;
-    let value = serde_json::to_value(input).map_err(|_| Error::Invalid)?;
+    let mut value = serde_json::to_value(input).map_err(|_| Error::Invalid)?;
+    value["attestation"] = serde_json::to_value(attestation).map_err(|_| Error::Invalid)?;
     let mut tx = pool.begin().await.map_err(|_| Error::Storage)?;
     sqlx::query("SELECT community_clips.lock_privacy_fence()")
         .execute(&mut *tx)
@@ -49,7 +51,10 @@ pub async fn stage(
     if enabled != Some(true) {
         return Err(Error::Forbidden);
     }
-    let r=sqlx::query("INSERT INTO community_clips.pending_submissions(guild_id,operation_id,actor_id,input,channel_id) SELECT r.guild_id,r.operation_id,$3,$4,$5 FROM community_clips.media_submission_receipts r JOIN community_clips.guild_settings g USING(guild_id) JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(g.guild_id,g.current_license_version) JOIN community_clips.discord_config d ON d.guild_id=r.guild_id WHERE r.guild_id=$1 AND r.operation_id=$2 AND r.operation_key=$6 AND r.actor_hash=community_clips.subject_hash($3) AND r.asset_ref=$7 AND r.channel_id=$5 AND d.submit_channel_id=$5 AND d.readonly_verified AND g.enabled AND l.version=$8 AND l.approved_at IS NOT NULL AND r.checksum IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=r.guild_id AND asset_ref=r.asset_ref::text) ON CONFLICT(guild_id,operation_id) DO UPDATE SET input=EXCLUDED.input WHERE pending_submissions.actor_id=EXCLUDED.actor_id AND pending_submissions.input=EXCLUDED.input AND pending_submissions.channel_id=EXCLUDED.channel_id")
+    attestation
+        .require_current(&mut tx, actor.guild_id.as_str(), &input.license_version)
+        .await?;
+    let r=sqlx::query("INSERT INTO community_clips.pending_submissions(guild_id,operation_id,actor_id,input,channel_id) SELECT r.guild_id,r.operation_id,$3,$4,$5 FROM community_clips.media_submission_receipts r JOIN community_clips.guild_settings g USING(guild_id) JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(g.guild_id,g.current_license_version) JOIN community_clips.discord_config d ON d.guild_id=r.guild_id WHERE r.guild_id=$1 AND r.operation_id=$2 AND r.operation_key=$6 AND r.actor_hash=community_clips.subject_hash($3) AND r.asset_ref=$7 AND r.channel_id=$5 AND d.submit_channel_id=$5 AND d.readonly_verified AND g.enabled AND l.version=$8 AND l.approved_at IS NOT NULL AND r.checksum IS NOT NULL AND r.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=r.guild_id AND asset_ref=r.asset_ref::text) ON CONFLICT(guild_id,operation_id) DO UPDATE SET input=EXCLUDED.input WHERE pending_submissions.actor_id=EXCLUDED.actor_id AND pending_submissions.input=EXCLUDED.input AND pending_submissions.channel_id=EXCLUDED.channel_id")
       .bind(actor.guild_id.as_str()).bind(op).bind(actor.actor_id.as_str()).bind(value).bind(channel).bind(key).bind(id).bind(&input.license_version).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
     if r.rows_affected() != 1 {
         return Err(Error::Rights);
@@ -243,6 +248,16 @@ async fn approve(
     ) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    let Ok(attestation) = serde_json::from_value::<a::rights::attestation::RightsAttestation>(
+        input["attestation"].clone(),
+    ) else {
+        // Old pending requests need new explicit assent, never inferred declarations.
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"code":"fresh_native_assent_required"})),
+        )
+            .into_response();
+    };
     let Ok(input) = serde_json::from_value::<a::submission::Submission>(input) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
@@ -272,8 +287,32 @@ async fn approve(
     let Ok(resolved) = r.resolver.resolve_operation(&actor, &key, &input).await else {
         return StatusCode::CONFLICT.into_response();
     };
-    let Ok(result) =
-        a::submission::submit_from_discord(&r.pool, &actor, &key, &input, resolved, &channel).await
+    let p = e::Principal {
+        guild_id: r.guild.clone(),
+        actor_id: actor.actor_id.as_str().to_owned(),
+    };
+    let store = r.worker.store.clone();
+    let scan = tokio::task::spawn_blocking(move || store.web_scan_proof(&p, op, id)).await;
+    if !scan.is_ok_and(|v| v.is_ok_and(|policy| policy == e::scan::ScanPolicy::ReputationRequired))
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s).await {
+        Ok(a) => a,
+        Err(_) => return StatusCode::FORBIDDEN.into_response(),
+    };
+    let Ok(result) = a::submission::submit_from_discord_attested(
+        &r.pool,
+        &actor,
+        &reviewer,
+        &key,
+        op,
+        &input,
+        resolved,
+        &channel,
+        &attestation,
+    )
+    .await
     else {
         return StatusCode::CONFLICT.into_response();
     };
