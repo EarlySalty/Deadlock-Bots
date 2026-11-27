@@ -602,7 +602,7 @@ mod review017;
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
 #[path = "delta_web_submit.rs"]
-mod delta_web_submit;
+pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
 
