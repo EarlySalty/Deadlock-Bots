@@ -69,6 +69,7 @@ DO $$ BEGIN
   GRANT SELECT ON community_clips.web_vote_policies TO deadlock;
   GRANT SELECT,INSERT,UPDATE(state,revision) ON community_clips.web_vote_contests TO deadlock;
   GRANT SELECT,INSERT ON community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies TO deadlock;
+  GRANT DELETE ON community_clips.web_vote_ballots TO deadlock;
  END IF;
 END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)

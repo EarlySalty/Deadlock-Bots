@@ -73,6 +73,97 @@ pub trait VoterIdentity: Send + Sync {
         key_version: i32,
     ) -> Result<[u8; 32], Error>;
 }
+/// A concrete protected identity adapter. Key bytes are injected through the
+/// authorized secret manager by QA; never serialized, logged or derived from
+/// a public identifier. A contest pins a key version for its whole lifetime.
+pub struct VoterKeys {
+    active: i32,
+    keys: std::collections::BTreeMap<i32, [u8; 32]>,
+}
+impl VoterKeys {
+    pub fn new(
+        active: i32,
+        keys: std::collections::BTreeMap<i32, [u8; 32]>,
+    ) -> Result<Self, Error> {
+        if active <= 0 || !keys.contains_key(&active) || keys.keys().any(|v| *v <= 0) {
+            return Err(Error::Storage);
+        }
+        Ok(Self { active, keys })
+    }
+    fn derive(
+        &self,
+        guild: &str,
+        subject: &str,
+        contest: Uuid,
+        version: i32,
+    ) -> Result<[u8; 32], Error> {
+        use hmac::{Hmac, Mac};
+        let key = self.keys.get(&version).ok_or(Error::Storage)?;
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).map_err(|_| Error::Storage)?;
+        // All identifiers use unambiguous canonical encodings and a dedicated
+        // purpose. The same user in another contest/tenant is unlinkable.
+        mac.update(b"ccs:web-vote:v1\0");
+        mac.update(&version.to_be_bytes());
+        mac.update(guild.as_bytes());
+        mac.update(b"\0");
+        mac.update(subject.as_bytes());
+        mac.update(b"\0");
+        mac.update(contest.as_bytes());
+        Ok(mac.finalize().into_bytes().into())
+    }
+    /// I3 integration hook, called exclusively inside PRIVACY's existing
+    /// exclusive subject/guild transaction. Missing historical keys are a
+    /// retryable erasure blocker, never a silent success. No raw subject
+    /// enters the ballot table or the return value.
+    pub async fn erase_ballots(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        guild: &str,
+        subject: &str,
+    ) -> Result<u64, Error> {
+        if !subject.strip_prefix("discord:").is_some_and(|id| {
+            id.parse::<u64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == id)
+        }) {
+            return Err(Error::Invalid);
+        }
+        let contests:Vec<(Uuid,i32)>=sqlx::query_as("SELECT contest_id,voter_key_version FROM community_clips.web_vote_contests WHERE guild_id=$1")
+            .bind(guild).fetch_all(&mut **tx).await.map_err(db)?;
+        // Compute every required key before removing any row. Transaction
+        // rollback still protects the caller if a later statement fails.
+        let keyed = contests
+            .into_iter()
+            .map(|(id, v)| Ok((id, self.derive(guild, subject, id, v)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut count = 0u64;
+        for (id, key) in keyed {
+            count=count.checked_add(sqlx::query("DELETE FROM community_clips.web_vote_ballots WHERE guild_id=$1 AND contest_id=$2 AND voter_key=$3")
+                .bind(guild).bind(id).bind(key.as_slice()).execute(&mut **tx).await.map_err(db)?.rows_affected()).ok_or(Error::Storage)?;
+        }
+        Ok(count)
+    }
+}
+#[async_trait::async_trait]
+impl VoterIdentity for VoterKeys {
+    async fn active_key_version(&self) -> Result<i32, Error> {
+        Ok(self.active)
+    }
+    async fn voter_key(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        contest: Uuid,
+        version: i32,
+    ) -> Result<[u8; 32], Error> {
+        member_gate(tx, actor).await?;
+        self.derive(
+            actor.guild_id.as_str(),
+            actor.actor_id.as_str(),
+            contest,
+            version,
+        )
+    }
+}
 fn member(actor: &Actor, guild: &Snowflake) -> Result<(), Error> {
     if &actor.guild_id != guild {
         return Err(Error::NotFound);
@@ -113,7 +204,7 @@ pub async fn open_from_confirmation(
     let g = actor.guild_id.as_str();
     let mut tx = store.lock(&actor.guild_id).await?;
     check_actor(&mut tx, g, actor, Action::VoteManage).await?;
-    let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,o.occurred_at FROM community_clips.publications p JOIN community_clips.outbox o ON o.guild_id=p.guild_id WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.video_id IS NOT NULL AND o.event_id=$4 AND o.event_type='publication.public' AND o.payload->>'publication_id'=p.publication_id::text AND o.payload->>'video_id'=p.video_id AND o.payload->>'lease_generation'=p.lease_generation::text AND o.payload->>'visibility'='public' AND o.payload->>'processing_status'='succeeded'")
+    let proof: Option<(String,DateTime<Utc>)>=sqlx::query_as("SELECT p.manifest_hash,o.occurred_at FROM community_clips.publications p JOIN community_clips.outbox o ON o.guild_id=p.guild_id WHERE p.guild_id=$1 AND p.publication_id=$2 AND p.lease_generation=$3 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.video_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL) AND o.event_id=$4 AND o.event_type='publication.public' AND o.payload->>'publication_id'=p.publication_id::text AND o.payload->>'video_id'=p.video_id AND o.payload->>'lease_generation'=p.lease_generation::text AND o.payload->>'visibility'='public' AND o.payload->>'processing_status'='succeeded'")
         .bind(g).bind(publication).bind(generation).bind(event).fetch_optional(&mut *tx).await.map_err(db)?;
     let (manifest_hash, confirmed_at) = proof.ok_or(Error::Rights)?;
     let previous:Option<(Uuid,Uuid,i64,i32)>=sqlx::query_as("SELECT contest_id,confirmation_event,policy_version,voter_key_version FROM community_clips.web_vote_contests WHERE guild_id=$1 AND publication_id=$2 AND generation=$3")
@@ -161,7 +252,7 @@ struct Contest {
     now: DateTime<Utc>,
 }
 async fn current(tx: &mut Transaction<'_, Postgres>, g: &str, id: Uuid) -> Result<Contest, Error> {
-    sqlx::query_as("SELECT c.state,c.revision,c.voter_key_version,c.opens_at,c.closes_at,c.publication_id,r.max_choices,r.tie_rule,clock_timestamp() AS now FROM community_clips.web_vote_contests c JOIN community_clips.web_vote_policies r ON (r.guild_id,r.version)=(c.guild_id,c.policy_version) JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.contest_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash")
+    sqlx::query_as("SELECT c.state,c.revision,c.voter_key_version,c.opens_at,c.closes_at,c.publication_id,r.max_choices,r.tie_rule,clock_timestamp() AS now FROM community_clips.web_vote_contests c JOIN community_clips.web_vote_policies r ON (r.guild_id,r.version)=(c.guild_id,c.policy_version) JOIN community_clips.publications p ON (p.guild_id,p.publication_id)=(c.guild_id,c.publication_id) WHERE c.guild_id=$1 AND c.contest_id=$2 AND p.state='public' AND p.privacy='public' AND p.public_url IS NOT NULL AND p.lease_generation=c.generation AND p.manifest_hash=c.manifest_hash AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE q.guild_id=p.guild_id AND q.publication_id=p.publication_id AND q.released_at IS NULL)")
         .bind(g).bind(id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)
 }
 async fn eligible(
@@ -341,6 +432,22 @@ pub async fn cancel(store: &Store, actor: &Actor, id: Uuid, revision: i64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voter_key_is_purpose_contest_tenant_and_version_bound() {
+        let keys = VoterKeys::new(2, [(1, [11; 32]), (2, [22; 32])].into_iter().collect()).unwrap();
+        let contest = Uuid::from_u128(1);
+        let old = keys.derive("123", "discord:42", contest, 1).unwrap();
+        assert_eq!(old, keys.derive("123", "discord:42", contest, 1).unwrap());
+        assert_ne!(old, keys.derive("123", "discord:42", contest, 2).unwrap());
+        assert_ne!(old, keys.derive("456", "discord:42", contest, 1).unwrap());
+        assert_ne!(old, keys.derive("123", "discord:43", contest, 1).unwrap());
+        assert_ne!(
+            old,
+            keys.derive("123", "discord:42", Uuid::from_u128(2), 1)
+                .unwrap()
+        );
+        assert!(keys.derive("123", "discord:42", contest, 3).is_err());
+    }
     #[test]
     fn tie_rules_and_duplicate_votes() {
         let a = Uuid::from_u128(1);
