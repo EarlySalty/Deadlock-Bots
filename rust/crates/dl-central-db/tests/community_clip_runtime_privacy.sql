@@ -1,5 +1,18 @@
 -- Execute as non-owner deadlock on a private fully migrated DB.
 BEGIN;
+\if :{?ccs_qa_isolated}
+\if :ccs_qa_isolated
+DO $fixture_guard$
+BEGIN
+ IF session_user <> 'postgres' OR current_database() <> 'central_fixture' OR inet_server_addr() IS NOT NULL THEN
+  RAISE EXCEPTION 'isolated fixture owner connection required';
+ END IF;
+END $fixture_guard$;
+SET LOCAL ROLE deadlock;
+\else
+\quit 3
+\endif
+\endif
 INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('100','42'),('200','99');
 INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token) VALUES('100',decode('01','hex'),'42','sha256:'||repeat('a',64)),('200',decode('02','hex'),'99','sha256:'||repeat('b',64));
 INSERT INTO community_clips.audit(guild_id,audit_id,actor_id,action,subject_id) VALUES('100',gen_random_uuid(),'discord:42','fixture',gen_random_uuid()),('200',gen_random_uuid(),'discord:99','other',gen_random_uuid());
@@ -59,6 +72,15 @@ BEGIN
    VALUES('300',gen_random_uuid(),gen_random_uuid(),'grant','twitch:9876543210','twitch:9876543210','auto','fixture-v1',now(),1,'fixture-replay');
   RAISE EXCEPTION 'erased grant replay accepted';
  EXCEPTION WHEN check_violation THEN NULL; END;
+END $test$;
+\if :{?ccs_qa_isolated}
+-- Test-only owner scan of every CCS table, after the actual runtime operations.
+-- No table grants or raw-ID scan exemptions are introduced.
+RESET ROLE;
+\endif
+DO $test$
+DECLARE r record; hits bigint;
+BEGIN
  -- Raw fixture ID scan over actual CCS tables. Only documented immutable
  -- evidence and not-yet-acknowledged deliveries may still contain it.
  FOR r IN SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname='community_clips' AND tablename NOT IN ('grant_events','privacy_deliveries') LOOP

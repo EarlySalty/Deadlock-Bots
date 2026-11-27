@@ -349,6 +349,7 @@ impl Publisher {
             if !allowed {
                 return Err(Error::Rights);
             }
+            crate::rights::attestation::verify_publication_grants(&mut tx, g, id).await?;
             if command.action == "approve" {
                 // Explicit approval is independent from a publication time.
                 // A reapproval invalidates any previous time and generation.
@@ -493,6 +494,7 @@ impl Publisher {
         if !allowed {
             return Err(Error::Rights);
         }
+        crate::rights::attestation::verify_publication_grants(&mut tx, g, id).await?;
         if phase == "publish" && !self.fresh_visibility(&mut tx, g).await? {
             return Err(Error::Forbidden);
         }
@@ -531,6 +533,7 @@ impl Publisher {
         if phase.as_deref() != Some("upload") || !allowed {
             return Err(Error::Rights);
         }
+        crate::rights::attestation::verify_publication_grants(&mut tx, g, id).await?;
         let (previous,until):(i32,Option<DateTime<Utc>>)=sqlx::query_as("SELECT quota_attempt,quota_until FROM community_clips.publication_lease_history WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND effect_started").bind(g).bind(id).bind(generation).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::Rights)?;
         if previous == attempt {
             return Ok(json!({"accepted":true,"duplicate":true,"retry_not_before":until}));
@@ -576,6 +579,7 @@ impl Publisher {
             tx.commit().await.map_err(db)?;
             return Ok(json!([]));
         }
+        crate::rights::attestation::verify_publication_grants(&mut tx, g, id).await?;
         let state: String = r.try_get("state").map_err(db)?;
         let phase = match state.as_str() {
             "queued" => "upload",
@@ -664,6 +668,8 @@ impl Publisher {
                 _ => false,
             };
         if effect_allowed {
+            crate::rights::attestation::verify_publication_grants(&mut tx, guild.as_str(), id)
+                .await?;
             let n = sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id=$1 AND publication_id=$2 AND generation=$3 AND token_hash=$4 AND (quota_until IS NULL OR quota_until<=clock_timestamp())")
                 .bind(guild.as_str()).bind(id).bind(gen).bind(Sha256::digest(token.as_bytes()).to_vec())
                 .execute(&mut *tx).await.map_err(db)?.rows_affected();
