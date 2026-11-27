@@ -3,13 +3,13 @@
 //! when both authorities are present. No second storage or consent pipeline.
 use super::{a, delta_web_submit as web, e, Runtime};
 use a::{
-    contract::{Credit, Error},
+    contract::{CreatorId, Credit, Error, Snowflake},
     rights::{attestation::RightsAttestation, Actor},
-    store::{
-        delta_web_intent_keys::IntentKeys,
-        delta_web_permissions::{check_subject, Action},
+    store::delta_web_permissions::{check_subject, Action},
+    submission::{
+        self, intent, CanonicalSubmission, ReviewedAsset, ReviewedSubmission, SourceInput,
+        Submission,
     },
-    submission::{self, CanonicalSubmission, ReviewedSubmission, SourceInput, Submission},
 };
 use axum::{
     body::Bytes,
@@ -21,7 +21,6 @@ use axum::{
 };
 use e::{delta_media_submission as media, pg::Members as _};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -54,11 +53,6 @@ fn principal(actor: &Actor) -> e::Principal {
         actor_id: actor.actor_id.as_str().to_owned(),
     }
 }
-fn digest(value: &impl serde::Serialize) -> Result<String, Error> {
-    Ok(hex::encode(Sha256::digest(
-        serde_json::to_vec(value).map_err(|_| Error::Invalid)?,
-    )))
-}
 fn attestation(i: &web::Intent) -> RightsAttestation {
     RightsAttestation {
         license_version: i.license_version.clone(),
@@ -71,25 +65,30 @@ fn attestation(i: &web::Intent) -> RightsAttestation {
         scope_confirmed: i.scope_confirmed,
     }
 }
-#[derive(sqlx::FromRow)]
-struct Pending {
-    actor_id: String,
-    actor_key_version: i32,
-    actor_binding: String,
-    rights_binding: String,
-    fingerprint: String,
-    revision: i64,
-    expires_epoch: i64,
-    attestation: Value,
-    credit: Value,
-    source: Value,
-    upload_id: Option<Uuid>,
-    created_at: chrono::DateTime<chrono::Utc>,
+fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
+    let source = match &s.input.source {
+        intent::Source::Upload { bytes, sha256 } => media::Source::Upload {
+            bytes: u64::try_from(*bytes).map_err(|_| Error::Storage)?,
+            sha256: sha256.clone(),
+        },
+        intent::Source::Twitch { canonical_uri, .. } => media::Source::Provider {
+            canonical_uri: canonical_uri.clone(),
+            creator: s.creator_id.clone(),
+        },
+    };
+    Ok(media::Intent {
+        operation: s.operation,
+        revision: u64::try_from(s.revision).map_err(|_| Error::Storage)?,
+        expires_at: u64::try_from(s.expires_epoch).map_err(|_| Error::Storage)?,
+        actor_binding: s.actor_binding.clone(),
+        actor_key_version: u32::try_from(s.actor_key_version).map_err(|_| Error::Storage)?,
+        rights_binding: s.rights_binding.clone(),
+        source,
+    })
 }
 #[derive(Clone)]
 struct Policy {
     runtime: Runtime,
-    keys: Arc<IntentKeys>,
 }
 impl Policy {
     async fn lock(&self) -> Result<Transaction<'static, Postgres>, Error> {
@@ -111,91 +110,56 @@ impl Policy {
         }
         Ok(tx)
     }
-    async fn row(&self, tx: &mut Transaction<'_, Postgres>, op: Uuid) -> Result<Pending, Error> {
-        sqlx::query_as("SELECT actor_id,actor_key_version,actor_binding,rights_binding,fingerprint,revision,expires_epoch,attestation,credit,source,upload_id,created_at FROM community_clips.web_submission_intents WHERE guild_id=$1 AND operation_id=$2")
-            .bind(&self.runtime.guild).bind(op).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)
-    }
-    async fn member(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        p: &e::Principal,
-    ) -> Result<e::pg::Member, Error> {
-        if p.guild_id != self.runtime.guild {
-            return Err(Error::NotFound);
+    async fn actor(&self, p: &e::Principal) -> Result<Actor, Error> {
+        if p.guild_id != self.runtime.guild || !self.runtime.active() {
+            return Err(Error::Forbidden);
         }
         let id = p
             .actor_id
             .strip_prefix("discord:")
             .filter(|x| e::snowflake(x))
             .ok_or(Error::Forbidden)?;
-        let allowed:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1)) AND NOT EXISTS(SELECT 1 FROM community_clips.erasure_blocks WHERE guild_id=$2 AND subject_hash=community_clips.subject_hash($1)) AND NOT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$3 AND (opted_out OR deleted_at IS NOT NULL))")
-            .bind(&p.actor_id).bind(&p.guild_id).bind(id.parse::<i64>().map_err(|_|Error::Forbidden)?).fetch_one(&mut **tx).await.map_err(db)?;
-        if !allowed {
-            return Err(Error::Forbidden);
-        }
-        self.runtime
+        let m = self
+            .runtime
             .members
             .fresh(&p.guild_id, id)
             .await
-            .map_err(me)
+            .map_err(me)?;
+        let linked:Vec<String>=sqlx::query_scalar("SELECT DISTINCT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2").bind(id.parse::<i64>().map_err(|_|Error::Forbidden)?).fetch_all(&self.runtime.pool).await.map_err(db)?;
+        let creator_id = if linked.len() == 1 {
+            Some(CreatorId::try_from(format!("twitch:{}", linked[0])).map_err(|_| Error::Storage)?)
+        } else {
+            None
+        };
+        Ok(Actor {
+            guild_id: Snowflake::try_from(p.guild_id.clone()).map_err(|_| Error::Forbidden)?,
+            actor_id: CreatorId::try_from(p.actor_id.clone()).map_err(|_| Error::Forbidden)?,
+            discord_user_id: Some(
+                Snowflake::try_from(id.to_owned()).map_err(|_| Error::Forbidden)?,
+            ),
+            creator_id,
+            roles: m
+                .roles
+                .into_iter()
+                .map(Snowflake::try_from)
+                .collect::<Result<_, _>>()
+                .map_err(|_| Error::Storage)?,
+            member: true,
+            dashboard_read: false,
+            auto_eligible: false,
+        })
     }
-    async fn exact(
+    async fn pending(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         p: &e::Principal,
         op: Uuid,
-        row: &Pending,
-    ) -> Result<media::Intent, Error> {
-        if p.guild_id != self.runtime.guild || row.actor_id != p.actor_id {
-            return Err(Error::NotFound);
+    ) -> Result<intent::Snapshot, Error> {
+        let actor = self.actor(p).await?;
+        match intent::current(tx, &actor, op).await? {
+            intent::Status::Pending(s) => Ok(s),
+            _ => Err(Error::Rights),
         }
-        if row.expires_epoch <= i64::try_from(e::store::now()).map_err(|_| Error::Storage)? {
-            return Err(Error::Rights);
-        }
-        let version = u32::try_from(row.actor_key_version).map_err(|_| Error::Storage)?;
-        if self
-            .keys
-            .binding(false, version, &p.guild_id, &p.actor_id, op)?
-            != row.actor_binding
-        {
-            return Err(Error::Rights);
-        }
-        let proof: RightsAttestation =
-            serde_json::from_value(row.attestation.clone()).map_err(|_| Error::Storage)?;
-        proof
-            .require_current(tx, &p.guild_id, &proof.license_version)
-            .await?;
-        if digest(&(&row.attestation, &row.credit, &row.source, &row.fingerprint))?
-            != row.rights_binding
-        {
-            return Err(Error::Rights);
-        }
-        // No approved non-file creator binding is fabricated. A provider path
-        // must add verified canonical creator and provenance through I2 first.
-        if row.source["kind"] != "upload" {
-            return Err(Error::Forbidden);
-        }
-        let bytes = row.source["bytes"]
-            .as_u64()
-            .filter(|v| *v > 0)
-            .ok_or(Error::Storage)?;
-        let sha = row.source["sha256"]
-            .as_str()
-            .filter(|v| e::valid_sha(v))
-            .ok_or(Error::Storage)?;
-        self.member(tx, p).await?;
-        Ok(media::Intent {
-            operation: op,
-            revision: u64::try_from(row.revision).map_err(|_| Error::Storage)?,
-            expires_at: u64::try_from(row.expires_epoch).map_err(|_| Error::Storage)?,
-            actor_binding: row.actor_binding.clone(),
-            actor_key_version: version,
-            rights_binding: row.rights_binding.clone(),
-            source: media::Source::Upload {
-                bytes,
-                sha256: sha.to_owned(),
-            },
-        })
     }
     async fn reviewer(
         &self,
@@ -204,30 +168,35 @@ impl Policy {
         op: Uuid,
         asset: Uuid,
         action: Action,
-    ) -> Result<(Pending, media::Intent), Error> {
-        let m = self.member(tx, p).await?;
+    ) -> Result<(Actor, intent::Snapshot), Error> {
+        let actor = self.actor(p).await?;
+        let roles: Vec<String> = actor.roles.iter().map(|v| v.as_str().to_owned()).collect();
         check_subject(
             tx,
             &p.guild_id,
             p.actor_id
                 .strip_prefix("discord:")
                 .ok_or(Error::Forbidden)?,
-            &m.roles,
+            &roles,
             action,
         )
         .await?;
-        let row = self.row(tx, op).await?;
-        let creator = e::Principal {
-            guild_id: p.guild_id.clone(),
-            actor_id: row.actor_id.clone(),
-        };
-        let i = self.exact(tx, &creator, op, &row).await?;
-        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3 AND intent_revision=$4 AND actor_binding=$5 AND rights_binding=$6 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
-            .bind(&p.guild_id).bind(op).bind(asset).bind(row.revision).bind(&row.actor_binding).bind(&row.rights_binding).fetch_one(&mut **tx).await.map_err(db)?;
+        let creator = intent::review_subject(tx, &p.guild_id, op).await?;
+        let s = self
+            .pending(
+                tx,
+                &e::Principal {
+                    guild_id: p.guild_id.clone(),
+                    actor_id: creator,
+                },
+                op,
+            )
+            .await?;
+        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3 AND intent_revision=$4 AND actor_binding=$5 AND rights_binding=$6 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))").bind(&p.guild_id).bind(op).bind(asset).bind(s.revision).bind(&s.actor_binding).bind(&s.rights_binding).fetch_one(&mut **tx).await.map_err(db)?;
         if !ok {
             return Err(Error::NotFound);
         }
-        Ok((row, i))
+        Ok((actor, s))
     }
 }
 #[async_trait::async_trait]
@@ -238,26 +207,25 @@ impl media::IntentPolicy for Policy {
         p: &e::Principal,
         op: Uuid,
     ) -> e::Result<media::Intent> {
-        let row = self.row(tx, op).await.map_err(em)?;
-        self.exact(tx, p, op, &row).await.map_err(em)
+        media_intent(&self.pending(tx, p, op).await.map_err(em)?).map_err(em)
     }
     async fn review(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        reviewer: &e::Principal,
+        p: &e::Principal,
         op: Uuid,
         asset: Uuid,
     ) -> e::Result<(media::Intent, u32, String)> {
-        let (_, i) = self
-            .reviewer(tx, reviewer, op, asset, Action::Approve)
+        let (actor, s) = self
+            .reviewer(tx, p, op, asset, Action::Approve)
             .await
             .map_err(em)?;
-        let version = self.keys.active();
-        let binding = self
-            .keys
-            .binding(true, version, &reviewer.guild_id, &reviewer.actor_id, op)
-            .map_err(em)?;
-        Ok((i, version, binding))
+        let (v, b) = intent::reviewer_binding(&p.guild_id, &actor, op, asset).map_err(em)?;
+        Ok((
+            media_intent(&s).map_err(em)?,
+            u32::try_from(v).map_err(|_| e::Error::Storage)?,
+            b,
+        ))
     }
 }
 struct Consume {
@@ -276,21 +244,32 @@ impl ReviewedSubmission for Consume {
         resolved: &CanonicalSubmission,
         grant: Uuid,
         clip: Uuid,
-    ) -> Result<(), Error> {
-        let p = principal(actor);
-        let row = self.policy.row(tx, operation).await?;
-        let current = self.policy.exact(tx, &p, operation, &row).await?;
-        if creator != p.actor_id
-            || resolved.provider != "upload"
-            || resolved.source_id != self.verified.receipt().asset.to_string()
-            || serde_json::to_value(proof).map_err(|_| Error::Invalid)? != row.attestation
-            || serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)? != row.credit
+    ) -> Result<ReviewedAsset, Error> {
+        let s = self
+            .policy
+            .pending(tx, &principal(actor), operation)
+            .await?;
+        if creator != s.creator_id
+            || proof != &s.input.attestation
+            || serde_json::to_value(&resolved.credit).map_err(|_| Error::Invalid)?
+                != serde_json::to_value(&s.input.credit).map_err(|_| Error::Invalid)?
         {
             return Err(Error::Rights);
         }
-        media::consume_reviewed(tx, &p.guild_id, &current, &self.verified, grant, clip)
+        let i = media_intent(&s)?;
+        media::consume_reviewed(tx, actor.guild_id.as_str(), &i, &self.verified, grant, clip)
             .await
-            .map_err(me)
+            .map_err(me)?;
+        // Only facts captured by the actual MEDIA verification, not user JSON.
+        let asset = self.verified.asset();
+        Ok(ReviewedAsset {
+            asset: asset.asset_ref,
+            digest: asset.checksum.clone(),
+            bytes: asset.size_bytes,
+            width: asset.native.width,
+            height: asset.native.height,
+            duration_ms: asset.native.duration_ms.ok_or(Error::Media)?,
+        })
     }
 }
 #[derive(Clone)]
@@ -300,60 +279,26 @@ pub(super) struct Binding {
     authority: Arc<media::PgSubmissionAuthority>,
 }
 impl Binding {
-    /// Only protected operating configuration may supply the two independent
-    /// key domains. The web feature remains explicitly off by default.
     pub(super) fn from_config(runtime: Runtime) -> Result<Option<Self>, Error> {
         if !super::super::super::env_bool_default("COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED", false)
+            || !runtime.active()
         {
             return Ok(None);
         }
-        if !runtime.active() {
-            return Ok(None);
-        }
-        let values =
-            super::super::super::operating_value("CCS_WEB_INTENT_KEYS").ok_or(Error::Storage)?;
         let signer = super::super::super::operating_value("CCS_WEB_RECEIPT_SIGNING_KEY")
             .ok_or(Error::Storage)?;
-        let mut entries = values.split(';');
-        let active = entries
-            .next()
-            .and_then(|v| v.parse::<u32>().ok())
-            .ok_or(Error::Storage)?;
-        let mut keys = std::collections::BTreeMap::new();
-        for entry in entries {
-            let (version, value) = entry.split_once(':').ok_or(Error::Storage)?;
-            let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
-            let bytes: [u8; 32] = hex::decode(value)
-                .map_err(|_| Error::Storage)?
-                .try_into()
-                .map_err(|_| Error::Storage)?;
-            if keys.insert(version, bytes).is_some() {
-                return Err(Error::Storage);
-            }
-        }
         let (version, value) = signer.split_once(':').ok_or(Error::Storage)?;
         let version = version.parse::<u32>().map_err(|_| Error::Storage)?;
-        let raw: [u8; 32] = hex::decode(value)
-            .map_err(|_| Error::Storage)?
-            .try_into()
-            .map_err(|_| Error::Storage)?;
-        if keys.values().any(|k| k == &raw) {
-            return Err(Error::Storage);
-        }
-        let keys = Arc::new(IntentKeys::new(active, keys)?);
-        let signer = Arc::new(media::ReceiptSigner::new(version, raw.to_vec()).map_err(me)?);
-        Self::new(runtime, keys, signer).map(Some)
+        let raw = hex::decode(value).map_err(|_| Error::Storage)?;
+        Self::new(
+            runtime,
+            Arc::new(media::ReceiptSigner::new(version, raw).map_err(me)?),
+        )
+        .map(Some)
     }
-    /// Real media scanner/probe/store and approved receipt signer are injected
-    /// by integration startup. No fallback key or provider capability.
-    pub(super) fn new(
-        runtime: Runtime,
-        keys: Arc<IntentKeys>,
-        signer: Arc<media::ReceiptSigner>,
-    ) -> Result<Self, Error> {
+    pub(super) fn new(runtime: Runtime, signer: Arc<media::ReceiptSigner>) -> Result<Self, Error> {
         let policy = Policy {
             runtime: runtime.clone(),
-            keys,
         };
         let authority = Arc::new(
             media::PgSubmissionAuthority::new(
@@ -364,6 +309,7 @@ impl Binding {
             )
             .map_err(me)?,
         );
+        // Until the authorized provider registry is supplied, only original files.
         let api = media::SubmissionApi {
             worker: runtime.worker.clone(),
             authority: authority.clone(),
@@ -377,8 +323,6 @@ impl Binding {
             authority,
         })
     }
-    // MEDIA's actual in-process facade. Blocking scanner, probe and disk work
-    // never run on an async reactor. Error::Busy stays distinct from Limit.
     async fn media_call<T: Send + 'static>(
         &self,
         f: impl FnOnce(media::SubmissionApi) -> e::Result<T> + Send + 'static,
@@ -425,77 +369,76 @@ impl Binding {
         &self,
         p: &e::Principal,
         op: Uuid,
-    ) -> Result<(Pending, Option<(Uuid, i64, bool, bool)>), Error> {
+    ) -> Result<(intent::Status, Option<(Uuid, i64, bool)>), Error> {
         let mut tx = self.policy.lock().await?;
-        let row = self.policy.row(&mut tx, op).await?;
-        self.policy.exact(&mut tx, p, op, &row).await?;
-        let receipt=sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL,consumed_at IS NOT NULL FROM community_clips.web_media_receipts WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=$1 AND r.asset_ref=web_media_receipts.asset_ref::text)")
-            .bind(&p.guild_id).bind(op).bind(&row.actor_binding).bind(&row.rights_binding).fetch_optional(&mut *tx).await.map_err(db)?;
-        if let Some((_, _, _, true)) = receipt {
-            let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND c.rights='active' AND g.status='active')")
-                .bind(&p.guild_id).bind(op).fetch_one(&mut *tx).await.map_err(db)?;
-            if !current {
-                return Err(Error::Rights);
-            }
-        }
+        let actor = self.policy.actor(p).await?;
+        let state = intent::current(&mut tx, &actor, op).await?;
+        let receipt=match &state{
+   intent::Status::Pending(s)=>sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)").bind(&p.guild_id).bind(op).bind(&s.actor_binding).bind(&s.rights_binding).bind(s.revision).fetch_optional(&mut *tx).await.map_err(db)?,
+   intent::Status::Accepted{..}=>None,
+  };
         tx.commit().await.map_err(db)?;
-        Ok((row, receipt))
-    }
-    async fn save_upload(&self, p: &e::Principal, op: Uuid, upload: Uuid) -> Result<(), Error> {
-        let mut tx = self.policy.lock().await?;
-        let row = self.policy.row(&mut tx, op).await?;
-        self.policy.exact(&mut tx, p, op, &row).await?;
-        let count=sqlx::query("UPDATE community_clips.web_submission_intents SET upload_id=$3 WHERE guild_id=$1 AND operation_id=$2 AND (upload_id IS NULL OR upload_id=$3)")
-            .bind(&p.guild_id).bind(op).bind(upload).execute(&mut *tx).await.map_err(db)?.rows_affected();
-        if count != 1 {
-            return Err(Error::Rights);
-        }
-        tx.commit().await.map_err(db)
+        Ok((state, receipt))
     }
     async fn finalize(
         &self,
         actor: &Actor,
         op: Uuid,
-        row: Pending,
+        s: intent::Snapshot,
         asset: Uuid,
         bytes: i64,
     ) -> Result<Status, PortError> {
         let p = principal(actor);
-        let p2 = p.clone();
         let verified = self
             .media_call(move |api| {
-                let token = api.reviewed_receipt(&p2, op, asset)?;
-                api.verify_reviewed_receipt(&p2, op, asset, &token)
+                let token = api.reviewed_receipt(&p, op, asset)?;
+                api.verify_reviewed_receipt(&p, op, asset, &token)
             })
             .await?;
-        let proof: RightsAttestation =
-            serde_json::from_value(row.attestation).map_err(|_| Error::Storage)?;
-        let credit: Credit = serde_json::from_value(row.credit).map_err(|_| Error::Storage)?;
-        let duration:i64=sqlx::query_scalar("SELECT duration_ms FROM community_clips.web_media_receipts WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3")
-            .bind(&p.guild_id).bind(op).bind(asset).fetch_one(&self.policy.runtime.pool).await.map_err(db)?;
+        let (provider, source_id, uri, broadcaster, upload) = match s.input.source {
+            intent::Source::Upload { .. } => ("upload", asset.to_string(), None, None, Some(asset)),
+            intent::Source::Twitch {
+                source_id,
+                canonical_uri,
+            } => (
+                "twitch",
+                source_id,
+                Some(canonical_uri),
+                Some(
+                    Snowflake::try_from(
+                        s.creator_id
+                            .strip_prefix("twitch:")
+                            .ok_or(Error::Rights)?
+                            .to_owned(),
+                    )
+                    .map_err(|_| Error::Rights)?,
+                ),
+                None,
+            ),
+        };
         let input = Submission {
             source: SourceInput {
-                provider: "upload".into(),
+                provider: provider.into(),
                 source_id: None,
-                url: None,
-                upload_id: Some(asset),
+                url: uri.clone(),
+                upload_id: upload,
             },
-            credit: credit.clone(),
+            credit: s.input.credit.clone(),
             rights_confirmation: true,
-            license_version: proof.license_version.clone(),
+            license_version: s.input.attestation.license_version.clone(),
         };
-        // Positive durable review is the only source of the game classification.
         let resolved = CanonicalSubmission {
-            provider: "upload".into(),
-            source_id: asset.to_string(),
-            broadcaster_id: None,
+            provider: provider.into(),
+            source_id,
+            broadcaster_id: broadcaster,
             game_id: a::rights::DEADLOCK_GAME_ID.into(),
-            created_at: row.created_at,
+            created_at: chrono::Utc::now(),
             title: "Community-Original".into(),
-            source_uri: None,
-            duration_ms: Some(u64::try_from(duration).map_err(|_| Error::Storage)?),
-            credit,
+            source_uri: uri,
+            duration_ms: verified.asset().native.duration_ms,
+            credit: s.input.credit,
         };
+        // A rechecks the same PRIVACY intent and consumes both ledgers atomically.
         submission::submit_attested(
             &self.policy.runtime.pool,
             actor,
@@ -503,7 +446,7 @@ impl Binding {
             op,
             &input,
             resolved,
-            &proof,
+            &s.input.attestation,
             &Consume {
                 policy: self.policy.clone(),
                 verified,
@@ -519,85 +462,77 @@ impl SubmissionPort for Binding {
         reviewer_router(self.clone())
     }
     async fn configuration(&self, actor: &Actor) -> Result<Configuration, PortError> {
-        let p = principal(actor);
-        let mut tx = self.policy.lock().await?;
-        self.policy.member(&mut tx, &p).await?;
-        let row:Option<(String,String,i64,String,i64)>=sqlx::query_as("SELECT s.current_license_version,d.license_url,t.revision,encode(t.wording_hash,'hex'),d.max_upload_bytes FROM community_clips.guild_settings s JOIN community_clips.discord_config d USING(guild_id) JOIN community_clips.grant_attestation_policies t ON (t.guild_id,t.license_version)=(s.guild_id,s.current_license_version) JOIN community_clips.license_versions l ON (l.guild_id,l.version)=(t.guild_id,t.license_version) WHERE s.guild_id=$1 AND s.enabled AND community_clips.privacy_restore_ready() AND t.active AND t.approved_at IS NOT NULL AND t.revoked_at IS NULL AND l.approved_at IS NOT NULL AND t.wording_hash=l.wording_hash")
-            .bind(&p.guild_id).fetch_optional(&mut *tx).await.map_err(db)?;
-        let (license_version, license_url, policy_revision, wording_hash, limit) =
-            row.ok_or(Error::Rights)?;
-        tx.commit().await.map_err(db)?;
+        let actor = self.policy.actor(&principal(actor)).await?;
+        let cfg = intent::configuration(&self.policy.runtime.pool, &actor).await?;
+        let url: String = sqlx::query_scalar(
+            "SELECT license_url FROM community_clips.discord_config WHERE guild_id=$1",
+        )
+        .bind(actor.guild_id.as_str())
+        .fetch_optional(&self.policy.runtime.pool)
+        .await
+        .map_err(db)?
+        .ok_or(Error::Rights)?;
         Ok(Configuration {
-            license_version,
-            license_url,
-            policy_revision,
-            wording_hash,
-            max_upload_bytes: u64::try_from(limit)
+            license_version: cfg.license_version,
+            license_url: url,
+            policy_revision: cfg.license_policy_revision,
+            wording_hash: cfg.wording_hash,
+            max_upload_bytes: u64::try_from(cfg.max_upload_bytes)
                 .map_err(|_| Error::Storage)?
                 .min(self.policy.runtime.worker.store.max_upload())
                 .to_string(),
             providers: vec![],
-            file_upload: true,
+            file_upload: cfg.allow_upload,
         })
     }
     async fn begin(&self, actor: &Actor, i: web::Intent) -> Result<Status, PortError> {
-        let p = principal(actor);
-        let op = i.operation_id;
-        let fingerprint = digest(&i)?;
-        let cfg = self.configuration(actor).await?;
+        let actor = self.policy.actor(&principal(actor)).await?;
+        let cfg = self.configuration(&actor).await?;
         web::validate(&i, &cfg)?;
         let proof = attestation(&i);
-        let att = serde_json::to_value(&proof).map_err(|_| Error::Invalid)?;
-        let credit = json!({"name":i.credit_name,"platform":i.credit_platform,"profile_url":null});
+        let op = i.operation_id;
         let source = match i.source {
             web::Source::File {
                 size_bytes, sha256, ..
-            } => {
-                json!({"kind":"upload","bytes":size_bytes.parse::<u64>().map_err(|_|Error::Invalid)?,"sha256":sha256})
-            }
+            } => intent::Source::Upload {
+                bytes: size_bytes.parse::<i64>().map_err(|_| Error::Invalid)?,
+                sha256,
+            },
             _ => return Err(Error::Forbidden.into()),
         };
-        let rights = digest(&(&att, &credit, &source, &fingerprint))?;
-        let mut tx = self.policy.lock().await?;
-        self.policy.member(&mut tx, &p).await?;
-        proof
-            .require_current(&mut tx, &p.guild_id, &proof.license_version)
-            .await?;
-        let version = self.policy.keys.active();
-        let key = self
-            .policy
-            .keys
-            .binding(false, version, &p.guild_id, &p.actor_id, op)?;
-        // Conservative pending intent lifetime. Never renew expired proof
-        // implicitly; a new operation requires a fresh explicit declaration.
-        let expires = i64::try_from(e::store::now() + 86400).map_err(|_| Error::Storage)?;
-        sqlx::query("INSERT INTO community_clips.web_submission_intents(guild_id,operation_id,actor_id,actor_key_version,actor_binding,rights_binding,fingerprint,expires_epoch,license_version,policy_revision,wording_hash,attestation,credit,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING")
-            .bind(&p.guild_id).bind(op).bind(&p.actor_id).bind(i32::try_from(version).map_err(|_|Error::Storage)?).bind(key).bind(rights).bind(&fingerprint).bind(expires)
-            .bind(&proof.license_version).bind(proof.policy_revision).bind(&proof.wording_hash).bind(att).bind(credit).bind(source).execute(&mut *tx).await.map_err(db)?;
-        let row = self.policy.row(&mut tx, op).await?;
-        self.policy.exact(&mut tx, &p, op, &row).await?;
-        if row.fingerprint != fingerprint {
-            return Err(Error::Rights.into());
+        intent::begin(
+            &self.policy.runtime.pool,
+            &actor,
+            op,
+            intent::Input {
+                source,
+                credit: Credit {
+                    name: i.credit_name,
+                    platform: i.credit_platform,
+                    profile_url: None,
+                },
+                attestation: proof,
+            },
+        )
+        .await?;
+        let p = principal(&actor);
+        let (_, receipt) = self.snapshot(&p, op).await?;
+        if receipt.is_some() {
+            return self.status(&actor, op).await;
         }
-        tx.commit().await.map_err(db)?;
-        // A lost create response is resumed with the exact same E operation.
-        if row.upload_id.is_some() {
-            return self.status(actor, op).await;
-        }
-        let p2 = p.clone();
-        let v = self.media_call(move |api| api.begin_file(&p2, op)).await?;
-        self.save_upload(&p, op, v.upload_id).await?;
+        let v = self.media_call(move |api| api.begin_file(&p, op)).await?;
         Self::upload_status(op, &v)
     }
     async fn status(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
         let p = principal(actor);
-        let (row, receipt) = self.snapshot(&p, op).await?;
-        if let Some((_, bytes, reviewed, consumed)) = receipt {
+        let (state, receipt) = self.snapshot(&p, op).await?;
+        if matches!(state, intent::Status::Accepted { .. }) {
+            return Self::phase(op, Phase::Accepted, 0);
+        }
+        if let Some((_, bytes, reviewed)) = receipt {
             return Self::phase(
                 op,
-                if consumed {
-                    Phase::Accepted
-                } else if reviewed {
+                if reviewed {
                     Phase::Reviewed
                 } else {
                     Phase::Quarantined
@@ -606,9 +541,6 @@ impl SubmissionPort for Binding {
             );
         }
         let v = self.media_call(move |api| api.file_status(&p, op)).await?;
-        if row.upload_id.is_some_and(|id| id != v.upload_id) {
-            return Err(Error::Rights.into());
-        }
         Self::upload_status(op, &v)
     }
     async fn chunk(
@@ -619,33 +551,31 @@ impl SubmissionPort for Binding {
         bytes: Bytes,
     ) -> Result<Status, PortError> {
         let p = principal(actor);
-        let (row, receipt) = self.snapshot(&p, op).await?;
-        if receipt.is_some() {
+        let (state, receipt) = self.snapshot(&p, op).await?;
+        if !matches!(state, intent::Status::Pending(_)) || receipt.is_some() {
             return Err(Error::Rights.into());
         }
         let v = self
             .media_call(move |api| api.append_file(&p, op, offset, &bytes))
             .await?;
-        if row.upload_id.is_some_and(|id| id != v.upload_id) {
-            return Err(Error::Rights.into());
-        }
         Self::upload_status(op, &v)
     }
     async fn complete(&self, actor: &Actor, op: Uuid) -> Result<Status, PortError> {
-        let p = principal(actor);
-        let (row, receipt) = self.snapshot(&p, op).await?;
-        if let Some((asset, bytes, reviewed, consumed)) = receipt {
-            if consumed {
-                return Self::phase(op, Phase::Accepted, bytes);
-            }
+        let actor = self.policy.actor(&principal(actor)).await?;
+        let p = principal(&actor);
+        let (state, receipt) = self.snapshot(&p, op).await?;
+        let intent::Status::Pending(s) = state else {
+            return Self::phase(op, Phase::Accepted, 0);
+        };
+        if let Some((asset, bytes, reviewed)) = receipt {
             if reviewed {
-                return self.finalize(actor, op, row, asset, bytes).await;
+                return self.finalize(&actor, op, s, asset, bytes).await;
             }
             return Self::phase(op, Phase::Quarantined, bytes);
         }
         self.media_call(move |api| api.complete_file(&p, op))
             .await?;
-        self.status(actor, op).await
+        self.status(&actor, op).await
     }
 }
 fn response(result: Result<Value, Error>) -> Response {
@@ -664,9 +594,9 @@ async fn list_review(
 ) -> Response {
     let result=async{
         let p=principal(&s.actor);let mut tx=b.policy.lock().await?;
-        let m=b.policy.member(&mut tx,&p).await?;
-        check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&m.roles,Action::Review).await?;
-        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.web_submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
+        let actor=b.policy.actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
+        check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
+        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
             .bind(&p.guild_id).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;Ok(json!({"items":items}))
     }.await;
