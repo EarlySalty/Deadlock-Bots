@@ -126,44 +126,123 @@ pub async fn deliver_user_with_receipts(
     discord_id: i64,
     keys: Option<&ReceiptKeys>,
 ) -> Result<(), String> {
+    deliver_user_inner(pool, client, discord_id, keys, false).await
+}
+
+// Hold the subject lock throughout the attempt. A savepoint isolates a failed
+// receipt transaction so retry scheduling can update the exact operation
+// before another worker has any opportunity to advance the epoch.
+async fn deliver_user_inner(
+    pool: &PgPool,
+    client: &TwitchApiClient,
+    discord_id: i64,
+    keys: Option<&ReceiptKeys>,
+    scheduled: bool,
+) -> Result<(), String> {
+    use sqlx::Acquire;
     loop {
-        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| "Scout privacy transaction unavailable")?;
         crate::privacy::lock_user_privacy(&mut tx, discord_id)
             .await
-            .map_err(|e| e.to_string())?;
-        let operation: Option<(String, i64, String, Option<DateTime<Utc>>)> = sqlx::query_as(
-            "SELECT operation_id, epoch, action, activity_since
-               FROM community.scout_privacy_outbox WHERE discord_id = $1 ORDER BY epoch LIMIT 1",
+            .map_err(|_| "Scout privacy lock unavailable")?;
+        let pending: Option<(String, i64, String, Option<DateTime<Utc>>, bool)> = sqlx::query_as(
+            "SELECT operation_id,epoch,action,activity_since,next_attempt_at<=clock_timestamp()
+             FROM community.scout_privacy_outbox WHERE discord_id=$1 ORDER BY epoch LIMIT 1",
         )
         .bind(discord_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
-        let Some((operation_id, epoch, action, activity_since)) = operation else {
-            tx.commit().await.map_err(|e| e.to_string())?;
+        .map_err(|_| "Scout pending lookup unavailable")?;
+        let Some((operation_id, epoch, action, activity_since, due)) = pending else {
+            tx.commit()
+                .await
+                .map_err(|_| "Scout privacy commit unavailable")?;
             return Ok(());
         };
-        if action == "consent" && keys.is_none() {
-            return Err("Scout receipt key unavailable; consent remains pending".into());
+        // Only the explicit user-triggered retry may bypass the worker delay.
+        if scheduled && !due {
+            return Err("Scout privacy retry not yet due".into());
         }
-        let mut payload = json!({ "discord_user_id": discord_id.to_string(), "operation_id": operation_id, "epoch": epoch });
-        if let Some(since) = activity_since {
-            payload["activity_since"] = json!(since.to_rfc3339());
+        let mut attempt = tx.begin().await.map_err(|_| "Scout attempt unavailable")?;
+        let result = deliver_operation(
+            &mut attempt,
+            client,
+            discord_id,
+            &operation_id,
+            epoch,
+            &action,
+            activity_since,
+            keys,
+        )
+        .await;
+        match result {
+            Ok(()) => attempt
+                .commit()
+                .await
+                .map_err(|_| "Scout attempt commit failed")?,
+            Err(error) => {
+                attempt
+                    .rollback()
+                    .await
+                    .map_err(|_| "Scout attempt rollback failed")?;
+                if scheduled {
+                    sqlx::query("UPDATE community.scout_privacy_outbox SET attempts=LEAST(attempts+1,30),
+                       next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(21600,120*(1 << LEAST(attempts,7))))
+                       WHERE operation_id=$1 AND discord_id=$2 AND epoch=$3 AND action=$4 AND activity_since IS NOT DISTINCT FROM $5")
+                        .bind(&operation_id).bind(discord_id).bind(epoch).bind(&action).bind(activity_since)
+                        .execute(&mut *tx).await.map_err(|_|"Scout retry schedule failed")?;
+                }
+                tx.commit().await.map_err(|_| "Scout retry commit failed")?;
+                return Err(error);
+            }
         }
-        let response = client
-            .post_scout_privacy(&action, &payload)
+        tx.commit()
             .await
-            .map_err(|e| e.to_string())?;
-        validate_ack(&response, discord_id, &operation_id, epoch, &action, activity_since)?;
-        let keys = keys.ok_or("Scout receipt key unavailable; operation remains pending")?;
-        let (version, tag) = keys
-            .tag(discord_id, &operation_id)
-            .ok_or("Scout receipt key unavailable; operation remains pending")?;
-        let status = response["status"].as_str().ok_or("invalid ACK status")?;
-        // Insert the receipt before deleting the matching pending row, in this
-        // same transaction. A restored pending operation may find its receipt
-        // already replayed; verify the original version rather than re-sign it.
-        sqlx::query(
+            .map_err(|_| "Scout privacy commit unavailable")?;
+    }
+}
+
+async fn deliver_operation(
+    tx: &mut Transaction<'_, Postgres>,
+    client: &TwitchApiClient,
+    discord_id: i64,
+    operation_id: &str,
+    epoch: i64,
+    action: &str,
+    activity_since: Option<DateTime<Utc>>,
+    keys: Option<&ReceiptKeys>,
+) -> Result<(), String> {
+    if action == "consent" && keys.is_none() {
+        return Err("Scout receipt key unavailable; consent remains pending".into());
+    }
+    let mut payload = json!({ "discord_user_id": discord_id.to_string(), "operation_id": operation_id, "epoch": epoch });
+    if let Some(since) = activity_since {
+        payload["activity_since"] = json!(since.to_rfc3339());
+    }
+    let response = client
+        .post_scout_privacy(&action, &payload)
+        .await
+        .map_err(|_| "Scout remote operation unavailable")?;
+    validate_ack(
+        &response,
+        discord_id,
+        &operation_id,
+        epoch,
+        &action,
+        activity_since,
+    )?;
+    let keys = keys.ok_or("Scout receipt key unavailable; operation remains pending")?;
+    let (version, tag) = keys
+        .tag(discord_id, &operation_id)
+        .ok_or("Scout receipt key unavailable; operation remains pending")?;
+    let status = response["status"].as_str().ok_or("invalid ACK status")?;
+    // Insert the receipt before deleting the matching pending row, in this
+    // same transaction. A restored pending operation may find its receipt
+    // already replayed; verify the original version rather than re-sign it.
+    sqlx::query(
             "INSERT INTO community.scout_privacy_ack_receipts
               (operation_id,consumer,tenant,epoch,action,activity_since,status,key_version,subject_tag)
              VALUES ($1,'twitch-scout','global',$2,$3,$4,$5,$6,$7)
@@ -171,30 +250,60 @@ pub async fn deliver_user_with_receipts(
         )
         .bind(&operation_id).bind(epoch).bind(&action).bind(activity_since)
         .bind(status).bind(version).bind(tag)
-        .execute(&mut *tx).await.map_err(|_| "Scout receipt insert failed")?;
-        let stored: Option<(i32, Vec<u8>)> = sqlx::query_as(
-            "SELECT key_version,subject_tag FROM community.scout_privacy_ack_receipts
+        .execute(&mut **tx).await.map_err(|_| "Scout receipt insert failed")?;
+    let stored: Option<(i32, Vec<u8>)> = sqlx::query_as(
+        "SELECT key_version,subject_tag FROM community.scout_privacy_ack_receipts
               WHERE operation_id=$1 AND consumer='twitch-scout' AND tenant='global'
                 AND epoch=$2 AND action=$3 AND activity_since IS NOT DISTINCT FROM $4
                 AND status IN ('applied','replayed')",
-        ).bind(&operation_id).bind(epoch).bind(&action).bind(activity_since)
-        .fetch_optional(&mut *tx).await.map_err(|_| "Scout receipt lookup failed")?;
-        if !stored.is_some_and(|(v, digest)| keys.verifies(v, discord_id, &operation_id, &digest)) {
-            return Err("Scout receipt binding conflict; operation remains pending".into());
-        }
-        let deleted = sqlx::query(
-            "DELETE FROM community.scout_privacy_outbox
+    )
+    .bind(&operation_id)
+    .bind(epoch)
+    .bind(&action)
+    .bind(activity_since)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| "Scout receipt lookup failed")?;
+    let (stored_version, stored_tag) = stored
+        .filter(|(v, digest)| keys.verifies(*v, discord_id, operation_id, digest))
+        .ok_or("Scout receipt binding conflict; operation remains pending")?;
+    let marked = sqlx::query(
+        "UPDATE community.scout_privacy_outbox
+            SET ack_key_version=$6,ack_subject_tag=$7
+            WHERE operation_id=$1 AND discord_id=$2 AND epoch=$3 AND action=$4
+             AND activity_since IS NOT DISTINCT FROM $5",
+    )
+    .bind(operation_id)
+    .bind(discord_id)
+    .bind(epoch)
+    .bind(action)
+    .bind(activity_since)
+    .bind(stored_version)
+    .bind(stored_tag)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| "Scout receipt marker failed")?;
+    if marked.rows_affected() != 1 {
+        return Err("Scout pending row changed".into());
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM community.scout_privacy_outbox
               WHERE operation_id=$1 AND discord_id=$2 AND epoch=$3 AND action=$4
                 AND activity_since IS NOT DISTINCT FROM $5",
-        ).bind(&operation_id).bind(discord_id).bind(epoch).bind(&action).bind(activity_since)
-        .execute(&mut *tx).await.map_err(|_| "Scout pending row delete failed")?;
-        if deleted.rows_affected() != 1 {
-            return Err("Scout pending row changed; receipt not committed".into());
-        }
-        // Jede Bestätigung einzeln committen. Ein späterer Fehler darf bereits
-        // bestätigte Löschaufträge nicht vor eine neuere Consentepoche zurücksetzen.
-        tx.commit().await.map_err(|e| e.to_string())?;
+    )
+    .bind(&operation_id)
+    .bind(discord_id)
+    .bind(epoch)
+    .bind(&action)
+    .bind(activity_since)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| "Scout pending row delete failed")?;
+    if deleted.rows_affected() != 1 {
+        return Err("Scout pending row changed; receipt not committed".into());
     }
+
+    Ok(())
 }
 
 pub async fn deliver_pending(pool: &PgPool, client: &TwitchApiClient) -> Result<(), String> {
@@ -214,25 +323,19 @@ pub async fn deliver_pending_with_receipts(
               FROM community.scout_privacy_outbox ORDER BY discord_id, epoch
          ) pending WHERE next_attempt_at <= clock_timestamp()
          ORDER BY next_attempt_at,discord_id LIMIT 100",
-    ).fetch_all(pool).await.map_err(|_| "Scout retry selection failed")?;
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|_| "Scout retry selection failed")?;
     let mut failed = false;
     for id in ids {
-        if deliver_user_with_receipts(pool, client, id, keys).await.is_err() {
+        if deliver_user_inner(pool, client, id, keys, true)
+            .await
+            .is_err()
+        {
             // No raw identifiers, HTTP bodies, or database errors in the log.
             tracing::warn!("Scout-Datenschutzauftrag bleibt zur Wiederholung gespeichert");
             failed = true;
-            let mut tx = pool.begin().await.map_err(|_| "Scout retry transaction failed")?;
-            crate::privacy::lock_user_privacy(&mut tx, id).await
-                .map_err(|_| "Scout retry lock failed")?;
-            sqlx::query(
-                "UPDATE community.scout_privacy_outbox
-                    SET attempts=LEAST(attempts+1,30),
-                        next_attempt_at=clock_timestamp() +
-                          make_interval(secs => LEAST(21600,120 * (1 << LEAST(attempts,7))))
-                  WHERE operation_id=(SELECT operation_id FROM community.scout_privacy_outbox
-                   WHERE discord_id=$1 ORDER BY epoch LIMIT 1)",
-            ).bind(id).execute(&mut *tx).await.map_err(|_| "Scout retry schedule failed")?;
-            tx.commit().await.map_err(|_| "Scout retry commit failed")?;
         }
     }
     if failed {
@@ -257,7 +360,7 @@ pub async fn export(client: &TwitchApiClient, discord_id: i64) -> Result<Value, 
 }
 
 #[cfg(all(test, feature = "testing"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{
         extract::{Path, State},
@@ -270,9 +373,13 @@ mod tests {
 
     fn fixture_keys() -> ReceiptKeys {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        ReceiptKeys::from_protected_snapshot(&json!({
-            "active_version":1,"keys":[{"version":1,"key_base64":STANDARD.encode([42u8;32])}]
-        }).to_string()).unwrap()
+        ReceiptKeys::from_protected_snapshot(
+            &json!({
+                "active_version":1,"keys":[{"version":1,"key_base64":STANDARD.encode([42u8;32])}]
+            })
+            .to_string(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -281,28 +388,42 @@ mod tests {
             "ack_version":2,"consumer":"twitch-scout","tenant":"global","action":"erase",
             "discord_user_id":"42","operation_id":"op","epoch":1,"status":"applied","activity_since":null
         });
-        assert!(validate_ack(&ack,42,"op",1,"erase",None).is_ok());
-        for (field,wrong) in [
-            ("ack_version",json!(1)),("consumer",json!("foreign")),("tenant",json!("foreign")),
-            ("action",json!("consent")),("discord_user_id",json!("43")),("operation_id",json!("other")),
-            ("epoch",json!(2)),("status",json!("stale")),("activity_since",json!("2026-10-01T00:00:00Z")),
+        assert!(validate_ack(&ack, 42, "op", 1, "erase", None).is_ok());
+        for (field, wrong) in [
+            ("ack_version", json!(1)),
+            ("consumer", json!("foreign")),
+            ("tenant", json!("foreign")),
+            ("action", json!("consent")),
+            ("discord_user_id", json!("43")),
+            ("operation_id", json!("other")),
+            ("epoch", json!(2)),
+            ("status", json!("stale")),
+            ("activity_since", json!("2026-10-01T00:00:00Z")),
         ] {
             let mut bad = ack.clone();
             bad[field] = wrong;
-            assert!(validate_ack(&bad,42,"op",1,"erase",None).is_err(),"{field}");
+            assert!(
+                validate_ack(&bad, 42, "op", 1, "erase", None).is_err(),
+                "{field}"
+            );
             let mut absent = ack.clone();
             absent.as_object_mut().unwrap().remove(field);
-            assert!(validate_ack(&absent,42,"op",1,"erase",None).is_err(),"{field} missing");
+            assert!(
+                validate_ack(&absent, 42, "op", 1, "erase", None).is_err(),
+                "{field} missing"
+            );
         }
         let mut replay = ack.clone();
         replay["status"] = json!("replayed");
-        assert!(validate_ack(&replay,42,"op",1,"erase",None).is_ok());
-        let floor = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z").unwrap().with_timezone(&Utc);
+        assert!(validate_ack(&replay, 42, "op", 1, "erase", None).is_ok());
+        let floor = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let mut consent = replay;
         consent["action"] = json!("consent");
         consent["activity_since"] = json!(floor.to_rfc3339());
-        assert!(validate_ack(&consent,42,"op",1,"consent",Some(floor)).is_ok());
-        assert!(validate_ack(&consent,42,"op",1,"consent",None).is_err());
+        assert!(validate_ack(&consent, 42, "op", 1, "consent", Some(floor)).is_ok());
+        assert!(validate_ack(&consent, 42, "op", 1, "consent", None).is_err());
     }
 
     #[derive(Default)]
@@ -400,6 +521,72 @@ mod tests {
         (client, server)
     }
 
+    // Shared test fixture: exercise the real signed receipt path rather than
+    // bypassing the pending-delete trigger to simulate an acknowledgement.
+    pub(crate) async fn acknowledge_fixture(pool: &PgPool, user: i64) {
+        let (client, server) = server(Arc::new(Mutex::new(Remote::default()))).await;
+        let keys = fixture_keys();
+        deliver_user_with_receipts(pool, &client, user, Some(&keys))
+            .await
+            .expect("verified fixture ACK");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn delta_privacy_pending_delete_guard_and_exact_retry_schedule() {
+        let db = dl_central_db::testing::test_pool().await.unwrap();
+        let pool = db.pool();
+        let keys = fixture_keys();
+        let remote = Arc::new(Mutex::new(Remote {
+            lose_first_response: true,
+            ..Remote::default()
+        }));
+        let (client, server) = server(remote.clone()).await;
+        let mut tx = pool.begin().await.unwrap();
+        crate::privacy::lock_user_privacy(&mut tx, 42)
+            .await
+            .unwrap();
+        enqueue(&mut tx, 42, "erase").await.unwrap();
+        enqueue(&mut tx, 42, "consent").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id=42")
+                .execute(pool)
+                .await
+                .is_err()
+        );
+        assert!(deliver_pending_with_receipts(pool, &client, Some(&keys))
+            .await
+            .is_err());
+        let pending:Vec<(i64,i32,bool)>=sqlx::query_as("SELECT epoch,attempts,next_attempt_at>clock_timestamp() FROM community.scout_privacy_outbox ORDER BY epoch").fetch_all(pool).await.unwrap();
+        assert_eq!(pending, vec![(1, 1, true), (2, 0, false)]);
+        deliver_pending_with_receipts(pool, &client, Some(&keys))
+            .await
+            .unwrap();
+        assert_eq!(remote.lock().unwrap().requests.len(), 1);
+        sqlx::query("UPDATE community.scout_privacy_outbox SET next_attempt_at=clock_timestamp() WHERE epoch=1").execute(pool).await.unwrap();
+        deliver_pending_with_receipts(pool, &client, Some(&keys))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM community.scout_privacy_outbox")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM community.scout_privacy_ack_receipts"
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            2
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn scout_privacy_verlorene_antwort_db_rollback_retry_und_alte_epoche() {
         let db = dl_central_db::testing::test_pool()
@@ -433,13 +620,17 @@ mod tests {
         .await
         .expect("Aufträge");
         assert_eq!(original.len(), 2);
-        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys)).await.is_err());
+        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys))
+            .await
+            .is_err());
         assert!(remote.lock().expect("Testzustand").suggestions.is_empty());
         // Erfolgreiches Remote-Erase, aber zentraler Rollback beim Bestätigen.
         sqlx::raw_sql("CREATE FUNCTION community.reject_scout_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'gezielter ACK-Rollback'; END $$;
           CREATE TRIGGER reject_scout_ack BEFORE DELETE ON community.scout_privacy_outbox FOR EACH ROW EXECUTE FUNCTION community.reject_scout_ack();")
             .execute(pool).await.expect("Rollbackfixture");
-        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys)).await.is_err());
+        assert!(deliver_user_with_receipts(pool, &client, 42, Some(&keys))
+            .await
+            .is_err());
         let after: Vec<(String, i64)> = sqlx::query_as(
             "SELECT operation_id, epoch FROM community.scout_privacy_outbox ORDER BY epoch",
         )
@@ -447,8 +638,11 @@ mod tests {
         .await
         .expect("Unveränderte Retryaufträge");
         assert_eq!(after, original);
-        let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
-            .fetch_one(pool).await.unwrap();
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
         assert_eq!(receipts, 0);
         sqlx::query("DROP TRIGGER reject_scout_ack ON community.scout_privacy_outbox")
             .execute(pool)
@@ -483,8 +677,11 @@ mod tests {
                 .await
                 .expect("Bestätigte Aufträge");
         assert_eq!(remaining, 0);
-        let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
-            .fetch_one(pool).await.unwrap();
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
         assert_eq!(receipts, 2);
         crate::privacy::set_opt_in(pool, 42, Utc::now().timestamp())
             .await

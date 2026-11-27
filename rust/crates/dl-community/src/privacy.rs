@@ -5849,10 +5849,7 @@ mod tests {
         let outbox_since: DateTime<Utc> = sqlx::query_scalar("SELECT activity_since FROM community.scout_privacy_outbox WHERE discord_id = 42 AND epoch = $1")
             .bind(epoch).fetch_one(pool).await.expect("Originale Outboxgrenze");
         assert_eq!(since, outbox_since);
-        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42")
-            .execute(pool)
-            .await
-            .expect("Erfolgreichen ACK simulieren");
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
         assert_eq!(scout_consent_for_test(pool).await, (epoch, since));
         let exported = export_user_data(pool, 42, 2000)
             .await
@@ -5950,8 +5947,8 @@ mod tests {
             .await
             .expect("Optin");
         let (old_epoch, _) = scout_consent_for_test(pool).await;
-        sqlx::raw_sql("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42;
-            UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
+        sqlx::raw_sql("UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
             .execute(pool).await.expect("Unbelegte alte Consentgrenze");
         assert_eq!(
             apply_suggestion_outcome_page(
