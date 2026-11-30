@@ -36,4 +36,7 @@ close_76, legacy_cards, legacy_threads, role_back, delete_old_cards, collected_d
 
 ## AC 33 rollback rehearsal
 
-Pending.
+Done on a throwaway DB (detached worktree of origin/main plus the three new migrations): the old coaching suite passes 49/49 on the
+new schema, plus one rehearsal pg test (50/50); `cargo-slot check -p dl-bot` on origin/main is green. The old bot does not repost open
+cards by itself; the proven procedure (delete new cards, one SQL reset so the old 60 s website notification reposts each open row into
+💬coaching-chat, check query, permissions back) and the gaps are in `ROLLBACK.md`. No code change on the branch was needed.
