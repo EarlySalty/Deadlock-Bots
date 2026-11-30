@@ -4711,9 +4711,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn send_request_message(
         &self,
         channel_id: u64,
-        body: serde_json::Map<String, serde_json::Value>,
+        mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) -> Result<u64, String> {
+        self.recipients.restrict_legacy(&mut body);
         self.uploader.post(channel_id, &body, files).await
     }
 
@@ -4721,9 +4722,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         &self,
         channel_id: u64,
         message_id: u64,
-        body: serde_json::Map<String, serde_json::Value>,
+        mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) {
+        self.recipients.restrict_legacy(&mut body);
         if let Err(err) = self
             .uploader
             .edit(channel_id, message_id, &body, files)
@@ -4737,10 +4739,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
+        self.recipients.restrict_legacy(&mut body);
         let _ = self.adapter.send_raw_public(channel_id, &body).await;
     }
 
     async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+        if !self.recipients.dm_allowed(user_id) {
+            return false;
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         self.adapter
@@ -4788,6 +4794,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn send_dm_embed(&self, user_id: u64, embed: serde_json::Value) -> bool {
+        if !self.recipients.dm_allowed(user_id) {
+            return false;
+        }
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         self.adapter
@@ -4868,8 +4877,13 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         {
             Ok(()) => Ok(()),
             Err(err)
-                if crate::coaching_seam::discord_code(&err)
-                    == Some(crate::coaching_seam::UNKNOWN_MESSAGE) =>
+                if matches!(
+                    crate::coaching_seam::discord_code(&err),
+                    Some(
+                        crate::coaching_seam::UNKNOWN_MESSAGE
+                            | crate::coaching_seam::UNKNOWN_CHANNEL
+                    )
+                ) =>
             {
                 Ok(())
             }

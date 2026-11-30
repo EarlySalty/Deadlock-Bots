@@ -59,6 +59,12 @@ impl RecipientPolicy {
             json!({ "parse": [], "users": users, "roles": [], "replied_user": false }),
         );
     }
+
+    pub fn restrict_legacy(&self, body: &mut Map<String, Value>) {
+        if self.is_active() {
+            self.apply_mentions(body, &[]);
+        }
+    }
 }
 
 pub fn card_nonce(request_id: i32, cycle: i32) -> String {
@@ -287,6 +293,20 @@ mod tests {
         let mut body = Map::new();
         policy.apply_mentions(&mut body, &[5]);
         assert_eq!(body["allowed_mentions"]["users"], json!([]));
+    }
+
+    #[test]
+    fn legacy_sends_keep_mentions_when_off_and_lose_them_when_on() {
+        let original = json!({ "parse": ["users"] });
+        let mut body = Map::new();
+        body.insert("allowed_mentions".into(), original.clone());
+        RecipientPolicy::new(None).restrict_legacy(&mut body);
+        assert_eq!(body["allowed_mentions"], original);
+        RecipientPolicy::new(Some(vec![5])).restrict_legacy(&mut body);
+        assert_eq!(
+            body["allowed_mentions"],
+            json!({ "parse": [], "users": [], "roles": [], "replied_user": false })
+        );
     }
 
     #[test]
