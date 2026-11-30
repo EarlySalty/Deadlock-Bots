@@ -62,6 +62,8 @@ Alle Infos findest du hier: {link}";
 
 pub const ALREADY_CLAIMED: &str = "Diese Anfrage ist bereits vergeben.";
 
+pub const SESSION_NOT_ACTIVE: &str = "Diese Session läuft nicht mehr.";
+
 pub const THREAD_PANEL: &str = "{coach_mention} {spieler_mention} Hier läuft euer Coaching. Sprecht euch ab und findet einen Termin.
 
 Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Freigeben“ an einen anderen Coach weiter.";
@@ -330,6 +332,10 @@ pub fn owner_fallback_dm(details: &RequestDetails<'_>) -> String {
             ("link", &request_link(details.bot_request_id)),
         ],
     )
+}
+
+pub fn session_not_active() -> &'static str {
+    SESSION_NOT_ACTIVE
 }
 
 pub fn already_claimed() -> &'static str {

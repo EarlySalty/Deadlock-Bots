@@ -771,3 +771,297 @@ async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_anna
     assert_eq!(posted.len(), 2);
     assert_eq!(posted[1].mention_users, vec![WISH_COACH, PLAYER]);
 }
+
+async fn claimed_thread(
+    db: &TestDb,
+    coaching: &Arc<CoachingRequests>,
+    website: &str,
+) -> (i32, u64) {
+    let request_id = create_new_flow_request(coaching, website).await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    let thread_id = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("thread id")
+    .and_then(|raw| raw.parse().ok())
+    .expect("thread id stored");
+    (request_id, thread_id)
+}
+
+async fn session_id_of(db: &TestDb, request_id: i32) -> String {
+    sqlx::query_scalar::<_, String>(
+        "SELECT id FROM coaching.sessions WHERE bot_request_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("session id")
+}
+
+fn set_voice(port: &MockCoachingPort, channel: Option<u64>) {
+    let mut voice = port.voice_channels.lock().expect("voice_channels lock");
+    voice.clear();
+    if let Some(channel) = channel {
+        voice.insert(PLAYER, channel);
+        voice.insert(MATCH_COACH, channel);
+    }
+}
+
+fn dm_contents_for(port: &MockCoachingPort, user: u64) -> Vec<(CoachingDmIntent, String)> {
+    port.dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .iter()
+        .filter(|(recipient, _, _)| *recipient == user)
+        .map(|(_, intent, body)| {
+            (
+                *intent,
+                body.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn voice_abschluss_erst_nach_zehn_minuten_trennung_mit_thread_link_vor_dem_schliessen() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "voice-10").await;
+    let session_id = session_id_of(&db, request_id).await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(5));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    coaching.scan_survey_sessions().await;
+    assert_eq!(
+        sessions_of(&db, request_id).await[0].1,
+        "active",
+        "5 Minuten getrennt beendet die Session nicht"
+    );
+    assert!(port
+        .locked_threads
+        .lock()
+        .expect("locked_threads lock")
+        .is_empty());
+
+    clock.advance(chrono::Duration::minutes(5));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    let sessions = sessions_of(&db, request_id).await;
+    assert_eq!(sessions[0].1, "completed");
+    assert_eq!(sessions[0].2.as_deref(), Some("completed"));
+
+    let events = port.events.lock().expect("events lock").clone();
+    let post_at = events
+        .iter()
+        .rposition(|event| *event == format!("post:{thread_id}"))
+        .expect("dashboard link posted in thread");
+    let lock_at = events
+        .iter()
+        .position(|event| *event == format!("lock:{thread_id}"))
+        .expect("thread locked");
+    assert!(post_at < lock_at, "{events:?}");
+    let posted = port.posted.lock().expect("posted lock").clone();
+    let link = posted
+        .iter()
+        .rev()
+        .find(|call| call.channel_id == thread_id)
+        .expect("thread post");
+    assert_eq!(link.mention_users, vec![PLAYER]);
+    assert!(link.body["content"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("https://deutsche-deadlock-community.de/coaching/mein-coaching"));
+
+    let coach_dms = dm_contents_for(&port, MATCH_COACH);
+    assert_eq!(coach_dms.len(), 1);
+    assert_eq!(coach_dms[0].0, CoachingDmIntent::Regular);
+    assert!(coach_dms[0].1.contains(&format!(
+        "https://deutsche-deadlock-community.de/coaching/coach/coachings/{session_id}"
+    )));
+    let player_dms = dm_contents_for(&port, PLAYER);
+    assert_eq!(player_dms.len(), 1);
+    assert_eq!(player_dms[0].0, CoachingDmIntent::Regular);
+    assert!(player_dms[0]
+        .1
+        .contains("https://deutsche-deadlock-community.de/coaching/mein-coaching"));
+    assert!(port
+        .dm_embeds
+        .lock()
+        .expect("dm_embeds lock")
+        .iter()
+        .any(|(user, _)| *user == PLAYER));
+    let takeaway_sent = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        "SELECT takeaway_link_sent_at FROM coaching.sessions WHERE id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("takeaway_link_sent_at");
+    assert_eq!(takeaway_sent, Some(t0() + chrono::Duration::minutes(10)));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1"
+        )
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("request status"),
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn takeaway_link_geht_bei_geschlossener_dm_in_den_coach_chat() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, _thread_id) = claimed_thread(&db, &coaching, "voice-closed").await;
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(MATCH_COACH, DmOutcome::Closed);
+    let posted_before = port.posted.lock().expect("posted lock").len();
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.survey_sessions_for_member(PLAYER).await;
+
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+    let posted = port.posted.lock().expect("posted lock").clone();
+    let fallback = posted[posted_before..]
+        .iter()
+        .find(|call| call.channel_id == COACH_CHAT_CHANNEL_ID)
+        .expect("coach-chat fallback");
+    assert_eq!(fallback.mention_users, vec![MATCH_COACH]);
+    assert!(fallback.body["content"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("/coaching/coach/coachings/"));
+}
+
+#[tokio::test]
+async fn abbrechen_schliesst_den_thread_mit_no_show() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "no-show").await;
+    let session_id = session_id_of(&db, request_id).await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let cancel = format!("coach_cancel_{session_id}_{PLAYER}");
+
+    handler.handle(click(cancel.clone(), MATCH_COACH, 1)).await;
+
+    let sessions = sessions_of(&db, request_id).await;
+    assert_eq!(sessions[0].1, "cancelled");
+    assert_eq!(sessions[0].2.as_deref(), Some("no_show"));
+    assert_eq!(
+        port.locked_threads
+            .lock()
+            .expect("locked_threads lock")
+            .clone(),
+        vec![thread_id]
+    );
+    let again = handler.handle(click(cancel, MATCH_COACH, 1)).await;
+    assert_eq!(
+        again.content.as_deref(),
+        Some("Diese Session läuft nicht mehr.")
+    );
+    assert_eq!(
+        port.locked_threads
+            .lock()
+            .expect("locked_threads lock")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn silent_close_schliesst_still_und_ist_idempotent() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "silent-1").await;
+    let open_id = create_new_flow_request(&coaching, "silent-2").await;
+    let posted_before = port.posted.lock().expect("posted lock").len();
+    let dms_before = port.dm_messages.lock().expect("dm_messages lock").len();
+
+    assert_eq!(coaching.silent_close(request_id).await, Ok(true));
+
+    let row = sqlx::query(
+        "SELECT status, silent_closed_at FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request row");
+    assert_eq!(
+        row.get::<Option<String>, _>("status").as_deref(),
+        Some("closed")
+    );
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("silent_closed_at"),
+        Some(t0())
+    );
+    let sessions = sessions_of(&db, request_id).await;
+    assert_eq!(sessions[0].1, "aborted");
+    assert_eq!(sessions[0].2.as_deref(), Some("silent_close"));
+    assert_eq!(
+        port.locked_threads
+            .lock()
+            .expect("locked_threads lock")
+            .clone(),
+        vec![thread_id]
+    );
+    assert!(port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .is_empty());
+    assert_eq!(
+        port.posted.lock().expect("posted lock").len(),
+        posted_before
+    );
+    assert_eq!(
+        port.dm_messages.lock().expect("dm_messages lock").len(),
+        dms_before
+    );
+
+    let deleted_before = port.deleted.lock().expect("deleted lock").len();
+    assert_eq!(coaching.silent_close(open_id).await, Ok(true));
+    assert_eq!(
+        port.deleted.lock().expect("deleted lock").len(),
+        deleted_before + 1
+    );
+    assert!(port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .iter()
+        .any(|(_, user, role, _)| *user == PLAYER && *role == COACHING_ACTIVE_ROLE_ID));
+    assert_eq!(coaching.silent_close(request_id).await, Ok(false));
+    assert_eq!(
+        port.locked_threads
+            .lock()
+            .expect("locked_threads lock")
+            .len(),
+        1
+    );
+}

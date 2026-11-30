@@ -34,6 +34,7 @@ use crate::db::{
 };
 
 mod claim;
+mod completion;
 mod flow;
 
 use flow::{card_components, CardLocation};
@@ -66,6 +67,7 @@ const COACH_DISCORD_ID_SQL: &str =
     "COALESCE(c.discord_user_id, CASE WHEN s.coach_id ~ '^[0-9]+$' THEN s.coach_id::bigint END)";
 pub const CLAIM_RESERVATION_HOURS: i64 = 24;
 pub const ROLE_EXPIRY_HOURS: i64 = 168;
+const VOICE_SEPARATION_SECS: i64 = 600;
 pub const COACHING_WEBSITE_URL: &str = "https://deutsche-deadlock-community.de/coaching";
 pub const COACHING_WEBSITE_CTA_TEXT: &str = "👉 **Bereit loszulegen?** Stell deine Coaching-Anfrage direkt über den Button unten auf unserer Website — dort füllst du in einer Minute alles aus, der Rest läuft von selbst.";
 pub const COACHING_WEBSITE_BUTTON_LABEL: &str = "Coaching-Anfrage starten";
@@ -2131,8 +2133,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
     pub async fn scan_survey_sessions(&self) {
         self.reconcile_terminal_requests().await;
         for session in self.load_survey_sessions(None).await {
-            self.process_survey_session(session, SurveyTrigger::Poll)
-                .await;
+            self.process_survey_session(session).await;
         }
     }
 
@@ -2158,7 +2159,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
-               AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
+               AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
                    SELECT 1
@@ -2277,7 +2278,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                           FROM coaching.requests
                          WHERE discord_user_id = $1
                            AND bot_request_id IS DISTINCT FROM $2
-                           AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
+                           AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
                     ) OR EXISTS (
                         SELECT 1
                           FROM coaching.sessions
@@ -2320,7 +2321,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                        role_removed_at = COALESCE(role_removed_at, $2),
                        updated_at = $3
                  WHERE bot_request_id = $4
-                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
+                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
                 "#,
             )
             .bind(request_status)
@@ -2348,14 +2349,9 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     /// Voice-getriggerte Prüfung (Python `on_voice_state_update`): nur die
     /// Sessions, an denen dieses Mitglied als User oder Coach beteiligt ist.
-    pub async fn survey_sessions_for_member(&self, member_id: u64, voice_transition_can_end: bool) {
-        let trigger = if voice_transition_can_end {
-            SurveyTrigger::VoiceTransition
-        } else {
-            SurveyTrigger::Poll
-        };
+    pub async fn survey_sessions_for_member(&self, member_id: u64) {
         for session in self.load_survey_sessions(Some(member_id)).await {
-            self.process_survey_session(session, trigger).await;
+            self.process_survey_session(session).await;
         }
     }
 
@@ -2367,7 +2363,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             r#"
             SELECT DISTINCT ON (s.id)
                    s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                   s.discord_user_id, s.voice_started_at,
+                   s.discord_user_id, s.voice_started_at, s.voice_last_seen_at,
                    COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
@@ -2410,6 +2406,10 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                         .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_started_at")
                         .ok()?
                         .map(unix_from_utc),
+                    voice_last_seen_at: row
+                        .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_last_seen_at")
+                        .ok()?
+                        .map(unix_from_utc),
                     request_id: i64::from(row.try_get::<Option<i32>, _>("bot_request_id").ok()??),
                 })
             })
@@ -2420,7 +2420,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
     /// noch im selben Coaching-VC, läuft die Session (Tracking-Update). Sind sie
     /// es nicht mehr und war zuvor eine Voice-Session aktiv, gilt sie als beendet
     /// → Active-Rolle weg, Reward-Rolle (5 Tage) und Survey-DM.
-    async fn process_survey_session(&self, session: SurveySession, trigger: SurveyTrigger) {
+    async fn process_survey_session(&self, session: SurveySession) {
         let guild = self.guild_id;
         let Some(coach_id) = session.coach_id else {
             tracing::warn!(
@@ -2437,7 +2437,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .port
             .member_voice_channel_in_category(guild, coach_id, COACHING_VOICE_CATEGORY_ID)
             .await;
-        let now = chrono::Utc::now();
+        let now = self.now();
 
         // Beide noch im selben Coaching-VC → Voice-Tracking aktualisieren.
         if user_vc.is_some() && user_vc == coach_vc {
@@ -2466,23 +2466,8 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             return;
         }
 
-        let has_end_evidence = match trigger {
-            // Der Poll darf nicht "beide unbekannt" als Ende interpretieren:
-            // direkt nach Start kann der Gateway-Cache leer sein. Sicher ist
-            // nur: mindestens ein Beteiligter wurde in einem anderen Coaching-
-            // Zustand gesehen, aber beide sind nicht mehr im selben VC.
-            SurveyTrigger::Poll => user_vc.is_some() || coach_vc.is_some(),
-            // Leave/Move eines Beteiligten ist ein echtes Voice-Endsignal, auch
-            // wenn der Cache danach fuer beide Mitglieder leer ist.
-            SurveyTrigger::VoiceTransition => true,
-        };
-        if !has_end_evidence {
-            tracing::debug!(
-                session_id = %session.id,
-                user_id = session.user_id,
-                coach_id,
-                "Coaching-Survey: Poll ohne eindeutigen Voice-Cache, Session bleibt aktiv"
-            );
+        let separated_since = session.voice_last_seen_at.or(session.voice_started_at);
+        if separated_since.is_some_and(|since| now.timestamp() - since < VOICE_SEPARATION_SECS) {
             return;
         }
 
@@ -2491,7 +2476,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     async fn complete_session(&self, session: SurveySession, coach_id: u64) -> bool {
         let guild = self.guild_id;
-        let now = chrono::Utc::now();
+        let now = self.now();
         let reward_expiry = now + chrono::Duration::seconds(REWARD_ROLE_DURATION_SECS);
         let claimed = sqlx::query!(
             r#"
@@ -2542,15 +2527,24 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             );
         }
 
+        if let Err(err) =
+            sqlx::query("UPDATE coaching.sessions SET end_reason = 'completed' WHERE id = $1")
+                .bind(&session.id)
+                .execute(&self.pool)
+                .await
+        {
+            tracing::warn!(%err, session_id = %session.id, "end_reason konnte nicht gesetzt werden");
+        }
+        self.finish_new_flow_session(
+            &session.id,
+            session.request_id,
+            coach_id,
+            session.user_id,
+            &coach_name,
+        )
+        .await;
+
         let rid = session.request_id;
-        // role_already_removed=true: die Rolle ist gerade eben schon per
-        // remove_role_if_present oben in diesem Aufruf entfernt worden. Ohne
-        // dieses Flag wuerde der interne Guard in
-        // sync_request_to_session_terminal (der auf offene Zweitanfragen
-        // prueft) role_removed_at faelschlich NULL lassen, wenn derselbe
-        // Nutzer noch eine andere Anfrage offen hat — obwohl die Rolle real
-        // schon weg ist. expire_roles haette die Zeile 48h spaeter erneut
-        // aufgegriffen und der Rolle mitten in einer neuen Session gezogen.
         self.sync_request_to_session_terminal(
             rid,
             "completed",
@@ -2604,13 +2598,8 @@ struct SurveySession {
     coach_id: Option<u64>,
     user_id: u64,
     voice_started_at: Option<i64>,
+    voice_last_seen_at: Option<i64>,
     request_id: i64,
-}
-
-#[derive(Clone, Copy)]
-enum SurveyTrigger {
-    Poll,
-    VoiceTransition,
 }
 
 /// Survey-Embed wie Python `send_survey_dm` (grün, Link in den Feedback-Kanal).
@@ -3089,6 +3078,7 @@ impl InteractionHandler for CoachingHandler {
                     coach_id: Some(coach_id),
                     user_id,
                     voice_started_at,
+                    voice_last_seen_at: None,
                     request_id,
                 })
             }) else {
@@ -3232,20 +3222,29 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Nur der zugewiesene Coach oder ein Admin kann abbrechen.",
                 );
             }
-            let now_dt = chrono::Utc::now();
+            let now_dt = c.now();
             let ban_expiry = now_dt + chrono::Duration::days(7);
-            let _ = sqlx::query!(
+            let cancelled = sqlx::query(
                 r#"
                 UPDATE coaching.sessions
                    SET status = 'cancelled',
+                       end_reason = 'no_show',
                        completed_at = $1
                  WHERE id = $2
+                   AND status = 'active'
                 "#,
-                now_dt,
-                session_id,
             )
+            .bind(now_dt)
+            .bind(&session_id)
             .execute(&c.pool)
-            .await;
+            .await
+            .map(|result| result.rows_affected())
+            .unwrap_or(0);
+            if cancelled == 0 {
+                return BridgeReply::ephemeral_text(
+                    crate::coaching_rework::texts::session_not_active(),
+                );
+            }
             if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
                 let _ = sqlx::query!(
                     r#"
@@ -3327,6 +3326,9 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("cancelled".to_string()),
                 ..MirrorOpts::default()
             });
+            if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
+                c.close_request_thread(request_id_i32).await;
+            }
             return BridgeReply::ephemeral_text(
                 "✅ Coaching erfolgreich abgebrochen und User für 7 Tage gesperrt.",
             );
@@ -3404,24 +3406,22 @@ pub fn spawn(
         loop {
             match voice_events.recv().await {
                 Ok(event) => {
-                    let (guild_id, user_id, voice_transition_can_end) = match event {
+                    let (guild_id, user_id) = match event {
                         dl_discord::VoiceEvent::Join {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, false),
-                        dl_discord::VoiceEvent::Leave {
+                        }
+                        | dl_discord::VoiceEvent::Leave {
                             guild_id, user_id, ..
                         }
                         | dl_discord::VoiceEvent::Move {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, true),
-                        dl_discord::VoiceEvent::Update {
+                        }
+                        | dl_discord::VoiceEvent::Update {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, false),
+                        } => (guild_id, user_id),
                     };
                     if guild_id == coaching.guild_id {
-                        coaching
-                            .survey_sessions_for_member(user_id, voice_transition_can_end)
-                            .await;
+                        coaching.survey_sessions_for_member(user_id).await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -4817,22 +4817,20 @@ mod pg_tests {
                     'active', $1, $1)
             "#,
         )
-        .bind(now - chrono::Duration::minutes(5))
+        .bind(now - chrono::Duration::minutes(15))
         .execute(db.pool())
         .await
         .expect("session insert");
 
         coaching
-            .process_survey_session(
-                SurveySession {
-                    id: "sess-complete".to_string(),
-                    coach_id: Some(12345),
-                    user_id: 900,
-                    voice_started_at: Some(now.timestamp() - 300),
-                    request_id: 1,
-                },
-                SurveyTrigger::VoiceTransition,
-            )
+            .process_survey_session(SurveySession {
+                id: "sess-complete".to_string(),
+                coach_id: Some(12345),
+                user_id: 900,
+                voice_started_at: Some(now.timestamp() - 900),
+                voice_last_seen_at: Some(now.timestamp() - 660),
+                request_id: 1,
+            })
             .await;
 
         let request_status = sqlx::query_scalar::<_, String>(
@@ -5731,6 +5729,7 @@ mod pg_tests {
             coach_id: Some(12345),
             user_id: 904,
             voice_started_at: Some(now.timestamp() - 600),
+            voice_last_seen_at: None,
             request_id: 9,
         };
         let completed = coaching.complete_session(session, 12345).await;
