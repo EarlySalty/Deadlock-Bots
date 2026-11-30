@@ -184,6 +184,20 @@ async fn launch_execute_twice_equals_execute_once() {
     let first = run_all_steps(&coaching).await;
     clock.advance(chrono::Duration::hours(1));
     let second = run_all_steps(&coaching).await;
+    sqlx::query("UPDATE coaching.launch_steps SET done_at = NULL WHERE step = ANY($1)")
+        .bind(LAUNCH_STEPS.to_vec())
+        .execute(db.pool())
+        .await
+        .expect("reopen steps");
+    let rerun = run_all_steps(&coaching).await;
+    for (step, outcome) in LAUNCH_STEPS.iter().zip(&rerun) {
+        let expected = usize::from(*step == "role_back") * 2;
+        assert_eq!(
+            *outcome,
+            LaunchStepOutcome::Done { items: expected },
+            "{step}"
+        );
+    }
 
     assert!(first
         .iter()
@@ -252,7 +266,10 @@ async fn launch_execute_twice_equals_execute_once() {
         .filter(|(_, _, role, _)| *role == COACHING_ACTIVE_ROLE_ID)
         .map(|(_, user, _, _)| *user)
         .collect();
-    assert_eq!(restored, vec![OPEN_PLAYER, HANGING_PLAYER]);
+    assert_eq!(
+        restored,
+        vec![OPEN_PLAYER, HANGING_PLAYER, OPEN_PLAYER, HANGING_PLAYER]
+    );
 
     assert_eq!(
         port.deleted.lock().expect("deleted lock").clone(),
