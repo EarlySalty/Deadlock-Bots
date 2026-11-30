@@ -1053,8 +1053,7 @@ pub trait CoachingPort: Send + Sync {
         role_id: u64,
         reason: &str,
     ) -> Result<(), String>;
-    /// Voice-Channel des Mitglieds, falls es in einem VC unter `category_id`
-    /// sitzt; sonst `None` (für die Coaching-Voice-Erkennung).
+    async fn voice_state_known(&self, guild_id: u64) -> bool;
     async fn member_voice_channel_in_category(
         &self,
         guild_id: u64,
@@ -2471,7 +2470,6 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .await;
         let now = self.now();
 
-        // Beide noch im selben Coaching-VC → Voice-Tracking aktualisieren.
         if user_vc.is_some() && user_vc == coach_vc {
             let Ok(vc) = u64_to_i64(user_vc.unwrap_or_default(), "voice_channel_id") else {
                 return;
@@ -2493,8 +2491,10 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             return;
         }
 
-        // Noch nie gemeinsam im Voice → es gibt keine Session zu beenden.
         if session.voice_started_at.is_none() {
+            return;
+        }
+        if user_vc.is_none() && coach_vc.is_none() && !self.port.voice_state_known(guild).await {
             return;
         }
 
@@ -4037,6 +4037,7 @@ mod pg_tests {
         role_guilds: Mutex<Vec<u64>>,
         role_errors: Mutex<BTreeSet<u64>>,
         coach_ids_error: std::sync::atomic::AtomicBool,
+        voice_cache_missing: std::sync::atomic::AtomicBool,
         regular_dm_opted_out: Mutex<BTreeSet<u64>>,
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
@@ -4226,6 +4227,12 @@ mod pg_tests {
                 .expect("removed_roles lock")
                 .push((guild_id, user_id, role_id, reason.to_string()));
             Ok(())
+        }
+
+        async fn voice_state_known(&self, _guild_id: u64) -> bool {
+            !self
+                .voice_cache_missing
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         async fn member_voice_channel_in_category(

@@ -1269,3 +1269,27 @@ async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
     assert!(player_role_removed(&port));
     assert!(thread_locked(&port, thread_id));
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn empty_voice_cache_never_completes_a_running_session() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "voice-cache").await;
+
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    port.voice_cache_missing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.scan_survey_sessions().await;
+    coaching.survey_sessions_for_member(PLAYER).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "active");
+    assert!(!thread_locked(&port, thread_id));
+
+    port.voice_cache_missing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.survey_sessions_for_member(PLAYER).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+}

@@ -4829,6 +4829,13 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
     }
 
+    async fn voice_state_known(&self, guild_id: u64) -> bool {
+        self.adapter
+            .cache()
+            .guild(GuildId::new(guild_id))
+            .is_some_and(|guild| !guild.unavailable && !guild.channels.is_empty())
+    }
+
     async fn member_voice_channel_in_category(
         &self,
         guild_id: u64,
