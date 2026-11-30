@@ -38,6 +38,9 @@ mod coach_followups;
 mod completion;
 mod deadline_runner;
 mod flow;
+mod launch;
+
+pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
 use flow::{card_components, CardLocation};
 
@@ -6382,4 +6385,5 @@ mod pg_tests {
     mod deadline_tests;
     mod flow_tests;
     mod followup_tests;
+    mod launch_tests;
 }

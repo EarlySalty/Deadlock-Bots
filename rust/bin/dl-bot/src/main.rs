@@ -8,6 +8,7 @@
 
 mod aiglue;
 mod build_publisher;
+mod coaching_launch;
 mod coaching_seam;
 mod discord_pages;
 mod journeyglue;
@@ -583,6 +584,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         config_fingerprint = dl_core::config::process_bot_config()?.fingerprint(),
         "Betriebskonfiguration geladen"
     );
+    if let Some(command) = coaching_launch::requested(std::env::args().skip(1)) {
+        return coaching_launch::run(command, &operating.runtime.community).await;
+    }
     let _pid_lock = master::PidLock::acquire_default().context("Single-Instance-PID-Lock")?;
     let startup_text = master::startup_text_now();
 
@@ -1152,33 +1156,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // geteilt. None = kein interner Token → Sync inaktiv.
     let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
     let coaching_options = &operating.runtime.community;
-    let coaching_upload = coaching_seam::upload_client(std::time::Duration::from_millis(
-        coaching_options
-            .coaching_upload_timeout_ms
-            .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_UPLOAD_TIMEOUT_MS),
-    ))
-    .context("HTTP-Client für Coaching-Karten")?;
-    let coaching_recipients =
-        coaching_seam::RecipientPolicy::new(coaching_options.coaching_recipient_allowlist.clone());
-    if coaching_recipients.is_active() {
-        tracing::warn!("Coaching: Testempfänger-Liste aktiv, andere Empfänger werden unterdrückt");
-    }
     let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
         central_pool.clone(),
-        Arc::new(modglue::CoachingReqGlue {
-            adapter: adapter.clone(),
-            uploader: coaching_seam::CardUploader {
-                client: coaching_upload,
-                token: adapter.http.token().to_string(),
-            },
-            recipients: coaching_recipients,
-            website: coaching_website.clone(),
-            precheck_timeout: std::time::Duration::from_millis(
-                coaching_options
-                    .coaching_precheck_timeout_ms
-                    .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_PRECHECK_TIMEOUT_MS),
-            ),
-        }),
+        Arc::new(
+            coaching_seam::coaching_glue(
+                adapter.clone(),
+                coaching_options,
+                coaching_website.clone(),
+            )
+            .context("HTTP-Client für Coaching-Karten")?,
+        ),
         chat_text_generator(dl_ai::LlmUseCase::CoachingAnfrage, false),
         1289721245281292288,
         coaching_website

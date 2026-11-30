@@ -1,0 +1,322 @@
+use super::flow_tests::flow_coaching;
+use super::*;
+use crate::coaching_rework::launch_plan::TEST_REQUEST_ID;
+use crate::coaching_rework::texts;
+
+const COACH_A: u64 = 111;
+const COACH_B: u64 = 222;
+const OPEN_PLAYER: u64 = 901;
+const HANGING_PLAYER: u64 = 902;
+const OPEN_REQUEST: i32 = 30;
+const HANGING_REQUEST: i32 = 31;
+const OLD_CARD_MESSAGE: u64 = 7001;
+
+async fn exec(db: &TestDb, sql: &str) {
+    sqlx::query(sql)
+        .execute(db.pool())
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+}
+
+async fn seed_request(db: &TestDb, id: i32, user: u64, status: &str, old_card: Option<u64>) {
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.requests(
+            request_uid, bot_request_id, discord_user_id, discord_username, rank, subrank,
+            hero, status, created_at, channel_id, message_id
+        )
+        VALUES ($1, $2, $3, $4, 'Oracle 3', '3', 'Haze', $5, NOW(), $6, $7)
+        "#,
+    )
+    .bind(format!("uid-{id}"))
+    .bind(id)
+    .bind(i64::try_from(user).expect("user fits bigint"))
+    .bind(format!("user{user}"))
+    .bind(status)
+    .bind(old_card.map(|_| i64::try_from(REQUEST_CHANNEL_ID).expect("channel fits bigint")))
+    .bind(old_card.map(|id| i64::try_from(id).expect("message fits bigint")))
+    .execute(db.pool())
+    .await
+    .expect("seed request");
+}
+
+async fn seed_legacy_world(db: &TestDb) {
+    exec(
+        db,
+        r#"INSERT INTO coaching.coaches(id, discord_user_id, display_name, status, created_at, updated_at)
+           VALUES ('web-a', 111, 'A', 'active', NOW(), NOW()),
+                  ('web-b', 222, 'B', 'active', NOW(), NOW()),
+                  ('web-o', 662995601738170389, 'Owner', 'active', NOW(), NOW())"#,
+    )
+    .await;
+    seed_request(db, TEST_REQUEST_ID, 5, "analyzed", None).await;
+    seed_request(
+        db,
+        OPEN_REQUEST,
+        OPEN_PLAYER,
+        "analyzed",
+        Some(OLD_CARD_MESSAGE),
+    )
+    .await;
+    seed_request(db, HANGING_REQUEST, HANGING_PLAYER, "matched", None).await;
+    exec(
+        db,
+        r#"INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, status, created_at)
+           VALUES ('s31', 31, 'web-a', 902, 'active', NOW())"#,
+    )
+    .await;
+}
+
+async fn table_snapshot(db: &TestDb, table: &str) -> String {
+    sqlx::query_scalar(&format!(
+        "SELECT COALESCE(string_agg(to_jsonb(t)::text, '|' ORDER BY to_jsonb(t)::text), '') FROM {table} t"
+    ))
+    .fetch_one(db.pool())
+    .await
+    .expect("snapshot")
+}
+
+async fn db_snapshot(db: &TestDb) -> Vec<String> {
+    let mut snapshot = Vec::new();
+    for table in [
+        "coaching.requests",
+        "coaching.sessions",
+        "coaching.launch_steps",
+        "coaching.coach_onboarding",
+    ] {
+        snapshot.push(table_snapshot(db, table).await);
+    }
+    snapshot
+}
+
+async fn run_all_steps(coaching: &CoachingRequests) -> Vec<LaunchStepOutcome> {
+    let mut outcomes = Vec::new();
+    for step in LAUNCH_STEPS {
+        outcomes.push(coaching.run_launch_step(step).await.expect(step));
+    }
+    outcomes
+}
+
+fn dm_texts_to(port: &MockCoachingPort, user_id: u64) -> Vec<String> {
+    port.dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .iter()
+        .filter(|(id, _, _)| *id == user_id)
+        .filter_map(|(_, _, body)| body["content"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn collected(coach: u64, open: usize) -> String {
+    texts::collected_dm(
+        &format!("Coach {coach}"),
+        &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
+        open,
+    )
+}
+
+fn welcome_existing(coach: u64) -> String {
+    texts::welcome_dm(
+        &format!("Coach {coach}"),
+        true,
+        &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
+        &format!("<#{REQUEST_CHANNEL_ID}>"),
+    )
+}
+
+async fn request_state(
+    db: &TestDb,
+    id: i32,
+) -> (
+    Option<String>,
+    bool,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    sqlx::query_as(
+        r#"
+        SELECT status, is_legacy, deadline_start_at, legacy_migrated_at
+          FROM coaching.requests
+         WHERE bot_request_id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request state")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn launch_shadow_lists_the_plan_and_changes_nothing() {
+    let (db, port, _coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    let before = db_snapshot(&db).await;
+
+    let report = launch_shadow(db.pool()).await.expect("shadow");
+
+    assert_eq!(db_snapshot(&db).await, before);
+    assert!(report.contains("#30 player 901"));
+    assert!(report.contains("#31 player 902"));
+    assert!(report.contains("#76 player 5"));
+    assert!(port.cards.lock().expect("cards lock").is_empty());
+    assert!(port.posted.lock().expect("posted lock").is_empty());
+    assert!(port
+        .dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .is_empty());
+    assert!(port.deleted.lock().expect("deleted lock").is_empty());
+    assert!(port
+        .added_roles
+        .lock()
+        .expect("added_roles lock")
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn launch_execute_twice_equals_execute_once() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    let launch_at = clock.now();
+
+    let first = run_all_steps(&coaching).await;
+    clock.advance(chrono::Duration::hours(1));
+    let second = run_all_steps(&coaching).await;
+
+    assert!(first
+        .iter()
+        .all(|outcome| matches!(outcome, LaunchStepOutcome::Done { .. })));
+    assert!(second
+        .iter()
+        .all(|outcome| *outcome == LaunchStepOutcome::AlreadyDone));
+
+    let (status, _, _, _) = request_state(&db, TEST_REQUEST_ID).await;
+    assert_eq!(status.as_deref(), Some("cancelled"));
+
+    let cards = port.cards.lock().expect("cards lock").clone();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].request_id, OPEN_REQUEST);
+    assert_eq!(cards[0].channel_id, COACHING_REQUESTS_CHANNEL_ID);
+    assert_eq!(
+        request_state(&db, OPEN_REQUEST).await,
+        (
+            Some("analyzed".to_string()),
+            true,
+            Some(launch_at),
+            Some(launch_at)
+        )
+    );
+    assert_eq!(
+        request_state(&db, HANGING_REQUEST).await,
+        (
+            Some("matched".to_string()),
+            true,
+            Some(launch_at),
+            Some(launch_at)
+        )
+    );
+
+    let legacy_text =
+        texts::legacy_thread_message(&format!("<@{COACH_A}>"), &format!("<@{HANGING_PLAYER}>"));
+    let posted = port.posted.lock().expect("posted lock").clone();
+    let legacy_posts: Vec<_> = posted
+        .iter()
+        .filter(|call| call.body["content"].as_str() == Some(legacy_text.as_str()))
+        .collect();
+    assert_eq!(legacy_posts.len(), 1);
+    assert_eq!(legacy_posts[0].mention_users, vec![COACH_A, HANGING_PLAYER]);
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+    let thread_id: Option<i64> =
+        sqlx::query_scalar("SELECT discord_thread_id FROM coaching.sessions WHERE id = 's31'")
+            .fetch_one(db.pool())
+            .await
+            .expect("session thread");
+    assert_eq!(
+        thread_id.and_then(|id| u64::try_from(id).ok()),
+        Some(legacy_posts[0].channel_id)
+    );
+
+    let restored: Vec<u64> = port
+        .added_roles
+        .lock()
+        .expect("added_roles lock")
+        .iter()
+        .filter(|(_, _, role, _)| *role == COACHING_ACTIVE_ROLE_ID)
+        .map(|(_, user, _, _)| *user)
+        .collect();
+    assert_eq!(restored, vec![OPEN_PLAYER, HANGING_PLAYER]);
+
+    assert_eq!(
+        port.deleted.lock().expect("deleted lock").clone(),
+        vec![(REQUEST_CHANNEL_ID, OLD_CARD_MESSAGE)]
+    );
+
+    for coach in [COACH_A, COACH_B] {
+        assert_eq!(
+            dm_texts_to(&port, coach),
+            vec![collected(coach, 1), welcome_existing(coach)]
+        );
+    }
+    assert!(dm_texts_to(&port, OWNER_EXCLUDE_ID).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_collected_dm_stays_open_until_the_rerun_delivers_it() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+
+    assert!(coaching.run_launch_step("collected_dm").await.is_err());
+    assert!(coaching.run_launch_step("unknown").await.is_err());
+    for step in ["close_76", "legacy_cards", "legacy_threads"] {
+        coaching.run_launch_step(step).await.expect(step);
+    }
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(COACH_B);
+
+    let failed = coaching
+        .run_launch_step("collected_dm")
+        .await
+        .expect("collected_dm");
+    assert!(matches!(
+        failed,
+        LaunchStepOutcome::Incomplete { items: 1, ref failures } if failures.len() == 1
+    ));
+    assert!(!coaching
+        .launch_step_done("collected_dm")
+        .await
+        .expect("done flag"));
+
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    assert_eq!(
+        coaching.run_launch_step("collected_dm").await,
+        Ok(LaunchStepOutcome::Done { items: 1 })
+    );
+    assert_eq!(
+        coaching.run_launch_step("collected_dm").await,
+        Ok(LaunchStepOutcome::AlreadyDone)
+    );
+
+    assert_eq!(dm_texts_to(&port, COACH_A), vec![collected(COACH_A, 1)]);
+    assert_eq!(
+        dm_texts_to(&port, COACH_B),
+        vec![collected(COACH_B, 1), collected(COACH_B, 1)]
+    );
+    let markers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM coaching.launch_steps WHERE step LIKE 'collected_dm:%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("markers");
+    assert_eq!(markers, 2);
+}

@@ -81,6 +81,36 @@ pub fn upload_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Erro
     reqwest::Client::builder().timeout(timeout).build()
 }
 
+pub fn coaching_glue(
+    adapter: Arc<dl_discord::DiscordAdapter>,
+    options: &dl_core::runtime_config::CommunityOptions,
+    website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+) -> Result<crate::modglue::CoachingReqGlue, reqwest::Error> {
+    let upload = upload_client(Duration::from_millis(
+        options
+            .coaching_upload_timeout_ms
+            .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_UPLOAD_TIMEOUT_MS),
+    ))?;
+    let recipients = RecipientPolicy::new(options.coaching_recipient_allowlist.clone());
+    if recipients.is_active() {
+        tracing::warn!("Coaching: Testempfänger-Liste aktiv, andere Empfänger werden unterdrückt");
+    }
+    Ok(crate::modglue::CoachingReqGlue {
+        uploader: CardUploader {
+            client: upload,
+            token: adapter.http.token().to_string(),
+        },
+        adapter,
+        recipients,
+        website,
+        precheck_timeout: Duration::from_millis(
+            options
+                .coaching_precheck_timeout_ms
+                .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_PRECHECK_TIMEOUT_MS),
+        ),
+    })
+}
+
 pub fn discord_code(err: &serenity::Error) -> Option<isize> {
     match err {
         serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) => {

@@ -6,6 +6,7 @@ use crate::coaching_rework::texts;
 use chrono::{DateTime, Duration, Utc};
 
 pub(crate) const WELCOME_EXISTING_STEP: &str = "welcome_existing_coaches";
+pub(crate) const LAUNCH_ANCHOR_STEP: &str = "launch";
 
 const TAKEAWAY_REMINDER_AFTER_DAYS: i64 = 3;
 const ONBOARDING_REMINDER_AFTER_DAYS: i64 = 7;
@@ -137,7 +138,14 @@ impl CoachingRequests {
             return Ok(());
         }
         self.ensure_onboarding_row(user_id, self.now()).await?;
-        self.send_welcome(user_id, false).await
+        self.send_welcome(user_id).await
+    }
+
+    pub(crate) async fn coach_name(&self, user_id: u64) -> String {
+        match self.port.member_name(self.guild_id, user_id).await {
+            Ok(Some(name)) => name,
+            _ => self.port.member_display_name(self.guild_id, user_id).await,
+        }
     }
 
     pub(crate) async fn ensure_onboarding_row(
@@ -160,29 +168,29 @@ impl CoachingRequests {
         Ok(())
     }
 
-    pub(crate) async fn send_welcome(
-        &self,
-        user_id: u64,
-        existing_coach: bool,
-    ) -> Result<(), String> {
+    pub(crate) async fn send_welcome(&self, user_id: u64) -> Result<(), String> {
         let now = self.now();
-        let marked = sqlx::query(
+        let existing_coach: Option<bool> = sqlx::query_scalar(
             r#"
             UPDATE coaching.coach_onboarding
                SET welcome_sent_at = $1, welcome_channel = 'dm'
              WHERE coach_discord_id = $2 AND welcome_sent_at IS NULL
+            RETURNING role_seen_at <= COALESCE(
+                (SELECT started_at FROM coaching.launch_steps WHERE step = $3),
+                '-infinity'::timestamptz
+            )
             "#,
         )
         .bind(now)
         .bind(user_id.to_string())
-        .execute(&self.pool)
+        .bind(LAUNCH_ANCHOR_STEP)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(db_err)?
-        .rows_affected();
-        if marked == 0 {
+        .map_err(db_err)?;
+        let Some(existing_coach) = existing_coach else {
             return Ok(());
-        }
-        let name = self.port.member_display_name(self.guild_id, user_id).await;
+        };
+        let name = self.coach_name(user_id).await;
         let body = text_body(
             texts::welcome_dm(
                 &name,
@@ -305,7 +313,7 @@ impl CoachingRequests {
         if marked == 0 {
             return Ok(());
         }
-        let name = self.port.member_display_name(self.guild_id, user_id).await;
+        let name = self.coach_name(user_id).await;
         let body = text_body(texts::onboarding_reminder(&name), None);
         let outcome = self
             .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)

@@ -12,6 +12,7 @@ use crate::db::{pg_i64_to_u64, u64_to_i64, CommunityDbResult};
 pub const TEST_REQUEST_ID: i32 = 76;
 pub const OLD_CARD_CHANNEL_ID: u64 = REQUEST_CHANNEL_ID;
 pub const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
+pub const OLD_CARD_STEP_PREFIX: &str = "old_card:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedRequest {
@@ -87,7 +88,7 @@ async fn load_open_requests(pool: &PgPool) -> CommunityDbResult<Vec<PlannedReque
           FROM coaching.requests r
          WHERE r.status = 'analyzed'
            AND r.legacy_migrated_at IS NULL
-           AND r.card_message_id IS NULL
+           AND r.deadline_start_at IS NULL
            AND r.bot_request_id IS NOT NULL
            AND r.bot_request_id <> $1
          ORDER BY r.bot_request_id
@@ -115,7 +116,7 @@ async fn load_hanging_requests(pool: &PgPool) -> CommunityDbResult<Vec<HangingRe
           LEFT JOIN coaching.coaches c ON c.id = s.coach_id
          WHERE r.status = 'matched'
            AND r.legacy_migrated_at IS NULL
-           AND r.thread_id IS NULL
+           AND r.deadline_start_at IS NULL
            AND r.bot_request_id IS NOT NULL
            AND r.bot_request_id <> $1
            AND s.status = 'active'
@@ -143,15 +144,20 @@ async fn load_hanging_requests(pool: &PgPool) -> CommunityDbResult<Vec<HangingRe
 async fn load_old_cards(pool: &PgPool) -> CommunityDbResult<Vec<OldCard>> {
     let rows = sqlx::query(
         r#"
-        SELECT bot_request_id, message_id, status
-          FROM coaching.requests
-         WHERE channel_id = $1
-           AND message_id IS NOT NULL
-           AND bot_request_id IS NOT NULL
-         ORDER BY bot_request_id
+        SELECT r.bot_request_id, r.message_id, r.status
+          FROM coaching.requests r
+         WHERE r.channel_id = $1
+           AND r.message_id IS NOT NULL
+           AND r.bot_request_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM coaching.launch_steps l
+                WHERE l.step = $2 || r.bot_request_id::text
+           )
+         ORDER BY r.bot_request_id
         "#,
     )
     .bind(u64_to_i64(OLD_CARD_CHANNEL_ID, "old_card_channel_id")?)
+    .bind(OLD_CARD_STEP_PREFIX)
     .fetch_all(pool)
     .await?;
     let mut cards = Vec::with_capacity(rows.len());
@@ -211,10 +217,32 @@ async fn load_welcome_existing_coaches(pool: &PgPool) -> CommunityDbResult<Vec<u
     coach_ids(ids)
 }
 
-fn role_restore_players(open: &[PlannedRequest], hanging: &[HangingRequest]) -> Vec<u64> {
+async fn load_migrated_players(pool: &PgPool) -> CommunityDbResult<Vec<u64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT discord_user_id
+          FROM coaching.requests
+         WHERE is_legacy
+           AND status IN ('analyzed', 'matched')
+           AND discord_user_id IS NOT NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    ids.into_iter()
+        .map(|id| pg_i64_to_u64(id, "coaching.requests.discord_user_id"))
+        .collect()
+}
+
+fn role_restore_players(
+    open: &[PlannedRequest],
+    hanging: &[HangingRequest],
+    migrated: Vec<u64>,
+) -> Vec<u64> {
     open.iter()
         .map(|request| request.discord_user_id)
         .chain(hanging.iter().map(|h| h.request.discord_user_id))
+        .chain(migrated)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -223,7 +251,11 @@ fn role_restore_players(open: &[PlannedRequest], hanging: &[HangingRequest]) -> 
 pub async fn load_launch_plan(pool: &PgPool) -> CommunityDbResult<LaunchPlan> {
     let open_requests = load_open_requests(pool).await?;
     let hanging_requests = load_hanging_requests(pool).await?;
-    let role_restore_players = role_restore_players(&open_requests, &hanging_requests);
+    let role_restore_players = role_restore_players(
+        &open_requests,
+        &hanging_requests,
+        load_migrated_players(pool).await?,
+    );
     Ok(LaunchPlan {
         test_request: load_test_request(pool).await?,
         open_requests,
@@ -389,8 +421,12 @@ mod tests {
             coach_discord_id: None,
         };
         assert_eq!(
-            role_restore_players(&[request(11, 902), request(10, 900)], &[hanging]),
-            vec![900, 902]
+            role_restore_players(
+                &[request(11, 902), request(10, 900)],
+                &[hanging],
+                vec![901, 900]
+            ),
+            vec![900, 901, 902]
         );
     }
 }
@@ -472,7 +508,7 @@ mod pg_tests {
         exec(pool, "UPDATE coaching.requests SET card_channel_id = '1576601921542688828', card_message_id = '77', deadline_start_at = NOW() WHERE bot_request_id = 12").await;
         exec(
             pool,
-            "UPDATE coaching.requests SET thread_id = '555' WHERE bot_request_id = 23",
+            "UPDATE coaching.requests SET thread_id = '555', deadline_start_at = NOW() WHERE bot_request_id = 23",
         )
         .await;
         exec(pool, "UPDATE coaching.requests SET channel_id = 1461682293105229979, message_id = 4001 WHERE bot_request_id IN (10, 30)").await;
