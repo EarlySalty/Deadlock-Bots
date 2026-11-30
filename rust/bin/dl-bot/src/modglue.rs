@@ -4607,6 +4607,10 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
 
 pub struct CoachingReqGlue {
     pub adapter: Arc<DiscordAdapter>,
+    pub uploader: crate::coaching_seam::CardUploader,
+    pub recipients: crate::coaching_seam::RecipientPolicy,
+    pub website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+    pub precheck_timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -4710,42 +4714,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) -> Result<u64, String> {
-        // Multipart statt serenity: der Body trägt attachment://-Referenzen
-        // (Banner + Logo), die nur als files[N]-Parts mitgeschickt werden.
-        let payload_text =
-            serde_json::to_string(&body).map_err(|err| format!("Coaching-Body: {err}"))?;
-        let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
-        for (id, file) in files.into_iter().enumerate() {
-            let part = reqwest::multipart::Part::bytes(file.bytes)
-                .file_name(file.filename)
-                .mime_str("image/png")
-                .map_err(|err| err.to_string())?;
-            form = form.part(format!("files[{id}]"), part);
-        }
-        let response = reqwest::Client::new()
-            .post(format!(
-                "https://discord.com/api/v10/channels/{channel_id}/messages"
-            ))
-            .header(reqwest::header::AUTHORIZATION, self.adapter.http.token())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "Coaching-Anfrage POST fehlgeschlagen: HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(300).collect::<String>()
-            ));
-        }
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|err| format!("Antwort kein JSON: {err}"))?;
-        parsed["id"]
-            .as_str()
-            .and_then(|id| id.parse::<u64>().ok())
-            .ok_or_else(|| "Antwort ohne Message-ID".to_string())
+        self.uploader.post(channel_id, &body, files).await
     }
 
     async fn edit_request_message(
@@ -4755,52 +4724,12 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) {
-        // Edit ersetzt alle Attachments: Banner + Logo müssen bei jedem
-        // PATCH neu hoch, sonst wirft Discord die attachment://-Referenzen
-        // aus den Komponenten und die Karte verliert Bilder.
-        let payload_text = match serde_json::to_string(&body) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(%err, "Coaching: Anfrage-Body nicht serialisierbar");
-                return;
-            }
-        };
-        let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
-        for (id, file) in files.into_iter().enumerate() {
-            let Ok(part) = reqwest::multipart::Part::bytes(file.bytes)
-                .file_name(file.filename)
-                .mime_str("image/png")
-            else {
-                tracing::warn!("Coaching: MIME für Anhang konnte nicht gesetzt werden");
-                return;
-            };
-            form = form.part(format!("files[{id}]"), part);
-        }
-        let response = match reqwest::Client::new()
-            .patch(format!(
-                "https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
-            ))
-            .header(reqwest::header::AUTHORIZATION, self.adapter.http.token())
-            .multipart(form)
-            .send()
+        if let Err(err) = self
+            .uploader
+            .edit(channel_id, message_id, &body, files)
             .await
         {
-            Ok(response) => response,
-            Err(err) => {
-                tracing::warn!(%err, channel_id, message_id, "Coaching: Edit-Request fehlgeschlagen");
-                return;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            tracing::warn!(
-                status = status.as_u16(),
-                body = %text.chars().take(300).collect::<String>(),
-                channel_id,
-                message_id,
-                "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden"
-            );
+            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden");
         }
     }
 
@@ -4865,6 +4794,200 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .deliver_dm(user_id, DmIntent::Proactive("coaching_survey"), &body)
             .await
             .is_ok()
+    }
+
+    async fn post_card(
+        &self,
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String> {
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        let body = crate::coaching_seam::with_card_nonce(
+            body,
+            crate::coaching_seam::card_nonce(request_id, cycle),
+        );
+        let message_id = self.uploader.post(channel_id, &body, files).await?;
+        Ok((channel_id, message_id))
+    }
+
+    async fn edit_card(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
+    ) -> Result<(), String> {
+        self.recipients.apply_mentions(&mut body, &[]);
+        self.uploader
+            .edit(channel_id, message_id, &body, files)
+            .await
+    }
+
+    async fn post_message(
+        &self,
+        channel_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String> {
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
+        Ok((channel_id, message_id))
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(), String> {
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        self.adapter
+            .http
+            .edit_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                &body,
+                Vec::new(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+        match self
+            .adapter
+            .http
+            .delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err)
+                if crate::coaching_seam::discord_code(&err)
+                    == Some(crate::coaching_seam::UNKNOWN_MESSAGE) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+        let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
+        self.adapter
+            .http
+            .create_thread(ChannelId::new(channel_id), &body, None)
+            .await
+            .map(|thread| thread.id.get())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
+        match self
+            .adapter
+            .http
+            .get_channel(ChannelId::new(thread_id))
+            .await
+        {
+            Ok(serenity::all::Channel::Guild(channel)) => Ok(channel.thread_metadata.is_some()),
+            Ok(_) => Ok(false),
+            Err(err)
+                if crate::coaching_seam::discord_code(&err)
+                    == Some(crate::coaching_seam::UNKNOWN_CHANNEL) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+        self.adapter
+            .http
+            .edit_thread(
+                ChannelId::new(thread_id),
+                &json!({ "archived": true, "locked": true }),
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+        self.adapter
+            .http
+            .edit_thread(
+                ChannelId::new(thread_id),
+                &json!({ "archived": false, "locked": false }),
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn send_dm_message(
+        &self,
+        user_id: u64,
+        intent: dl_community::coaching_requests::CoachingDmIntent,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
+        if !self.recipients.dm_allowed(user_id) {
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
+        }
+        crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, crate::coaching_seam::gate_intent(intent), &body)
+                .await,
+        )
+    }
+
+    async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String> {
+        let cached = self
+            .adapter
+            .cache()
+            .guild(GuildId::new(guild_id))
+            .and_then(|g| {
+                g.members
+                    .get(&UserId::new(user_id))
+                    .map(|m| m.display_name().to_string())
+            });
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        match self
+            .adapter
+            .http
+            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .await
+        {
+            Ok(member) => Ok(Some(member.display_name().to_string())),
+            Err(err)
+                if matches!(
+                    crate::coaching_seam::discord_code(&err),
+                    Some(crate::coaching_seam::UNKNOWN_MEMBER | crate::coaching_seam::UNKNOWN_USER)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn precheck(
+        &self,
+        bot_request_id: i32,
+    ) -> Option<dl_community::coaching_requests::PrecheckSummary> {
+        self.website
+            .as_ref()?
+            .precheck(bot_request_id, self.precheck_timeout)
+            .await
     }
 }
 

@@ -1,0 +1,318 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dl_community::coaching_requests::{
+    CoachingDmIntent, CoachingRequests, DmOutcome, RequestAttachment, COACH_ROLE_ID,
+};
+use dl_discord::dm_gate::{DmDelivery, DmError, DmIntent};
+use serde_json::{json, Map, Value};
+
+const DISCORD_API: &str = "https://discord.com/api/v10";
+const CLOSED_DM_CODES: [isize; 3] = [50007, 10013, 50033];
+pub const UNKNOWN_CHANNEL: isize = 10003;
+pub const UNKNOWN_MESSAGE: isize = 10008;
+pub const UNKNOWN_MEMBER: isize = 10007;
+pub const UNKNOWN_USER: isize = 10013;
+
+#[derive(Debug, Clone, Default)]
+pub struct RecipientPolicy {
+    allowlist: Option<BTreeSet<u64>>,
+}
+
+impl RecipientPolicy {
+    pub fn new(allowlist: Option<Vec<u64>>) -> Self {
+        Self {
+            allowlist: allowlist.map(|ids| ids.into_iter().collect()),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.allowlist.is_some()
+    }
+
+    pub fn dm_allowed(&self, user_id: u64) -> bool {
+        self.allowlist
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&user_id))
+    }
+
+    pub fn mentionable(&self, requested: &[u64]) -> Vec<u64> {
+        let mut users: Vec<u64> = requested
+            .iter()
+            .copied()
+            .filter(|user_id| self.dm_allowed(*user_id))
+            .collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    pub fn apply_mentions(&self, body: &mut Map<String, Value>, requested: &[u64]) {
+        let users: Vec<String> = self
+            .mentionable(requested)
+            .into_iter()
+            .map(|user_id| user_id.to_string())
+            .collect();
+        body.insert(
+            "allowed_mentions".into(),
+            json!({ "parse": [], "users": users, "roles": [], "replied_user": false }),
+        );
+    }
+}
+
+pub fn card_nonce(request_id: i32, cycle: i32) -> String {
+    format!("cc{request_id}:{cycle}")
+}
+
+pub fn with_card_nonce(mut body: Map<String, Value>, nonce: String) -> Map<String, Value> {
+    body.insert("nonce".into(), json!(nonce));
+    body.insert("enforce_nonce".into(), json!(true));
+    body
+}
+
+pub fn upload_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder().timeout(timeout).build()
+}
+
+pub fn discord_code(err: &serenity::Error) -> Option<isize> {
+    match err {
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) => {
+            Some(resp.error.code)
+        }
+        _ => None,
+    }
+}
+
+pub fn dm_outcome(result: Result<DmDelivery, DmError>) -> Result<DmOutcome, String> {
+    match result {
+        Ok(_) => Ok(DmOutcome::Sent),
+        Err(DmError::OptedOut) => Ok(DmOutcome::OptedOut),
+        Err(err) => match err.discord().and_then(discord_code) {
+            Some(code) if CLOSED_DM_CODES.contains(&code) => Ok(DmOutcome::Closed),
+            _ => Err(err.to_string()),
+        },
+    }
+}
+
+pub fn gate_intent(intent: CoachingDmIntent) -> DmIntent {
+    match intent {
+        CoachingDmIntent::CoachDuty => DmIntent::CoachingDuty,
+        CoachingDmIntent::Regular => DmIntent::Proactive("coaching_request"),
+    }
+}
+
+fn multipart_form(
+    body: &Map<String, Value>,
+    files: Vec<RequestAttachment>,
+) -> Result<reqwest::multipart::Form, String> {
+    let payload_text =
+        serde_json::to_string(body).map_err(|err| format!("Coaching-Body: {err}"))?;
+    let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
+    for (id, file) in files.into_iter().enumerate() {
+        let part = reqwest::multipart::Part::bytes(file.bytes)
+            .file_name(file.filename)
+            .mime_str("image/png")
+            .map_err(|err| err.to_string())?;
+        form = form.part(format!("files[{id}]"), part);
+    }
+    Ok(form)
+}
+
+pub struct CardUploader {
+    pub client: reqwest::Client,
+    pub token: String,
+}
+
+impl CardUploader {
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        body: &Map<String, Value>,
+        files: Vec<RequestAttachment>,
+    ) -> Result<String, String> {
+        let form = multipart_form(body, files)?;
+        let response = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, &self.token)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|err| err.to_string())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|err| err.to_string())?;
+        if !status.is_success() {
+            return Err(format!(
+                "Coaching-Karte HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(300).collect::<String>()
+            ));
+        }
+        Ok(text)
+    }
+
+    pub async fn post(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+        files: Vec<RequestAttachment>,
+    ) -> Result<u64, String> {
+        let text = self
+            .send(
+                reqwest::Method::POST,
+                format!("{DISCORD_API}/channels/{channel_id}/messages"),
+                body,
+                files,
+            )
+            .await?;
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|err| format!("Antwort kein JSON: {err}"))?;
+        parsed["id"]
+            .as_str()
+            .and_then(|id| id.parse::<u64>().ok())
+            .ok_or_else(|| "Antwort ohne Message-ID".to_string())
+    }
+
+    pub async fn edit(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: &Map<String, Value>,
+        files: Vec<RequestAttachment>,
+    ) -> Result<(), String> {
+        self.send(
+            reqwest::Method::PATCH,
+            format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}"),
+            body,
+            files,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+pub fn coach_role_gained(event: &dl_discord::RoleEvent, guild_id: u64) -> Option<u64> {
+    match event {
+        dl_discord::RoleEvent::Gained {
+            guild_id: event_guild,
+            user_id,
+            role_ids,
+        } if *event_guild == guild_id && role_ids.contains(&COACH_ROLE_ID) => Some(*user_id),
+        _ => None,
+    }
+}
+
+pub fn spawn_coach_role_hook(
+    coaching: Arc<CoachingRequests>,
+    dispatcher: &dl_discord::Dispatcher,
+) -> tokio::task::JoinHandle<()> {
+    let mut roles = dispatcher.subscribe_roles();
+    tokio::spawn(async move {
+        loop {
+            match roles.recv().await {
+                Ok(event) => {
+                    if let Some(user_id) = coach_role_gained(&event, coaching.guild_id) {
+                        coaching.on_coach_role_gained(user_id).await;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "Coaching: Rollen-Ereignisse verpasst");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonce_fits_discord_limit_over_whole_domain() {
+        for (request_id, cycle) in [
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (i32::MIN, i32::MAX),
+            (0, 0),
+        ] {
+            assert!(card_nonce(request_id, cycle).len() <= 25);
+        }
+        assert_eq!(card_nonce(42, 3), card_nonce(42, 3));
+        assert_ne!(card_nonce(1, 23), card_nonce(12, 3));
+        assert_ne!(card_nonce(42, 0), card_nonce(42, 1));
+    }
+
+    #[test]
+    fn card_payload_enforces_nonce() {
+        let body = with_card_nonce(Map::new(), card_nonce(7, 1));
+        assert_eq!(body["nonce"], json!("cc7:1"));
+        assert_eq!(body["enforce_nonce"], json!(true));
+    }
+
+    #[test]
+    fn policy_off_passes_everyone_and_never_pings_roles() {
+        let policy = RecipientPolicy::new(None);
+        assert!(!policy.is_active());
+        assert!(policy.dm_allowed(5));
+        let mut body = Map::new();
+        body.insert(
+            "allowed_mentions".into(),
+            json!({ "parse": ["everyone", "roles"] }),
+        );
+        policy.apply_mentions(&mut body, &[9, 5, 9]);
+        assert_eq!(
+            body["allowed_mentions"],
+            json!({ "parse": [], "users": ["5", "9"], "roles": [], "replied_user": false })
+        );
+    }
+
+    #[test]
+    fn policy_on_intersects_mentions_and_suppresses_dms() {
+        let policy = RecipientPolicy::new(Some(vec![5]));
+        assert!(policy.dm_allowed(5));
+        assert!(!policy.dm_allowed(9));
+        let mut body = Map::new();
+        policy.apply_mentions(&mut body, &[9, 5]);
+        assert_eq!(body["allowed_mentions"]["users"], json!(["5"]));
+    }
+
+    #[test]
+    fn policy_on_with_empty_list_blocks_everyone() {
+        let policy = RecipientPolicy::new(Some(Vec::new()));
+        assert!(policy.is_active());
+        assert!(!policy.dm_allowed(5));
+        let mut body = Map::new();
+        policy.apply_mentions(&mut body, &[5]);
+        assert_eq!(body["allowed_mentions"]["users"], json!([]));
+    }
+
+    #[test]
+    fn opted_out_dm_is_typed() {
+        assert_eq!(dm_outcome(Err(DmError::OptedOut)), Ok(DmOutcome::OptedOut));
+        assert!(dm_outcome(Err(DmError::GateUnavailable("x".into()))).is_err());
+    }
+
+    #[test]
+    fn coach_duty_bypasses_optout_and_regular_stays_gated() {
+        assert!(!gate_intent(CoachingDmIntent::CoachDuty).is_gated());
+        assert!(gate_intent(CoachingDmIntent::Regular).is_gated());
+    }
+
+    #[test]
+    fn only_coach_role_in_own_guild_triggers_hook() {
+        let gained = |guild_id, role_ids| dl_discord::RoleEvent::Gained {
+            guild_id,
+            user_id: 77,
+            role_ids,
+        };
+        assert_eq!(
+            coach_role_gained(&gained(1, vec![COACH_ROLE_ID]), 1),
+            Some(77)
+        );
+        assert_eq!(coach_role_gained(&gained(2, vec![COACH_ROLE_ID]), 1), None);
+        assert_eq!(coach_role_gained(&gained(1, vec![3]), 1), None);
+    }
+}

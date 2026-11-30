@@ -30,6 +30,10 @@ const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TI
 pub const SUPPORTER_REQUEST_TIMEOUT_MS_RANGE: RangeInclusive<u64> =
     SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS..=60_000;
 pub const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub const COACHING_DEFAULT_UPLOAD_TIMEOUT_MS: u64 = 60_000;
+pub const COACHING_UPLOAD_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 5_000..=120_000;
+pub const COACHING_DEFAULT_PRECHECK_TIMEOUT_MS: u64 = 3_000;
+pub const COACHING_PRECHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=10_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
@@ -288,6 +292,9 @@ section!(CommunityOptions {
     supporter_twitch_api_base: String,
     supporter_request_timeout_ms: u64,
     supporter_tiers_eur: Vec<u64>,
+    coaching_upload_timeout_ms: u64,
+    coaching_precheck_timeout_ms: u64,
+    coaching_recipient_allowlist: Vec<u64>,
 });
 
 section!(ModerationOptions {
@@ -450,6 +457,14 @@ impl RuntimeConfig {
                 .supporter_tiers_eur
                 .as_deref()
                 .is_some_and(|tiers| !supporter_tiers_valid(tiers))
+            || self
+                .community
+                .coaching_upload_timeout_ms
+                .is_some_and(|ms| !COACHING_UPLOAD_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .community
+                .coaching_precheck_timeout_ms
+                .is_some_and(|ms| !COACHING_PRECHECK_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -657,6 +672,7 @@ impl RuntimeConfig {
             &self.start.broker_roles,
             &self.dashboard.auth_guild_ids,
             &self.community.concierge_test_users,
+            &self.community.coaching_recipient_allowlist,
             &self.moderation.scan_channel_ids,
             &self.ai.brain_channels,
         ]
@@ -1140,5 +1156,27 @@ mod supporter_bound_tests {
         for line in &rejected {
             assert!(!parse(line), "{line}");
         }
+    }
+
+    #[test]
+    fn coaching_werte_haben_ober_und_untergrenzen() {
+        for (key, range) in [
+            (
+                "coaching_upload_timeout_ms",
+                COACHING_UPLOAD_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "coaching_precheck_timeout_ms",
+                COACHING_PRECHECK_TIMEOUT_MS_RANGE,
+            ),
+        ] {
+            assert!(parse(&format!("{key}={}", range.start())), "{key}");
+            assert!(parse(&format!("{key}={}", range.end())), "{key}");
+            assert!(!parse(&format!("{key}={}", range.start() - 1)), "{key}");
+            assert!(!parse(&format!("{key}={}", range.end() + 1)), "{key}");
+        }
+        assert!(parse("coaching_recipient_allowlist=[]"));
+        assert!(parse("coaching_recipient_allowlist=[292362192219668480]"));
+        assert!(!parse("coaching_recipient_allowlist=[0]"));
     }
 }

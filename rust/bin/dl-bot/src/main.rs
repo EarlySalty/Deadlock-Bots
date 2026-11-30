@@ -8,6 +8,7 @@
 
 mod aiglue;
 mod build_publisher;
+mod coaching_seam;
 mod discord_pages;
 mod journeyglue;
 mod master;
@@ -1150,10 +1151,33 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Der Website-Client wird weiter für CoachingSync (Roster/Termin-DMs)
     // geteilt. None = kein interner Token → Sync inaktiv.
     let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
+    let coaching_options = &operating.runtime.community;
+    let coaching_upload = coaching_seam::upload_client(std::time::Duration::from_millis(
+        coaching_options
+            .coaching_upload_timeout_ms
+            .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_UPLOAD_TIMEOUT_MS),
+    ))
+    .context("HTTP-Client für Coaching-Karten")?;
+    let coaching_recipients =
+        coaching_seam::RecipientPolicy::new(coaching_options.coaching_recipient_allowlist.clone());
+    if coaching_recipients.is_active() {
+        tracing::warn!("Coaching: Testempfänger-Liste aktiv, andere Empfänger werden unterdrückt");
+    }
     let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
         central_pool.clone(),
         Arc::new(modglue::CoachingReqGlue {
             adapter: adapter.clone(),
+            uploader: coaching_seam::CardUploader {
+                client: coaching_upload,
+                token: adapter.http.token().to_string(),
+            },
+            recipients: coaching_recipients,
+            website: coaching_website.clone(),
+            precheck_timeout: std::time::Duration::from_millis(
+                coaching_options
+                    .coaching_precheck_timeout_ms
+                    .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_PRECHECK_TIMEOUT_MS),
+            ),
         }),
         chat_text_generator(dl_ai::LlmUseCase::CoachingAnfrage, false),
         1289721245281292288,
@@ -1162,6 +1186,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .map(|client| client as Arc<dyn dl_community::coaching::CoachingWebsiteSyncClient>),
     );
     dl_community::coaching_requests::register(&mut router, coaching_requests.clone());
+    coaching_seam::spawn_coach_role_hook(coaching_requests.clone(), &dispatcher);
     coaching_requests.ensure_panel().await;
 
     // Team-Bewerbungen: öffentliches Components-V2-Panel, Modal-Aufnahme und

@@ -61,6 +61,7 @@ fn only_proactive_dms_are_gated() {
     assert!(!DmIntent::Security.is_gated());
     assert!(!DmIntent::Cleanup.is_gated());
     assert!(!DmIntent::Internal.is_gated());
+    assert!(!DmIntent::CoachingDuty.is_gated());
 }
 
 #[test]
@@ -121,6 +122,7 @@ mod db {
             DmIntent::Moderation,
             DmIntent::Security,
             DmIntent::Cleanup,
+            DmIntent::CoachingDuty,
         ] {
             check_dm_allowed(Some(pool), user_id, intent)
                 .await

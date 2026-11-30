@@ -25,6 +25,7 @@ pub enum DmIntent {
     Security,
     Cleanup,
     Internal,
+    CoachingDuty,
 }
 
 impl DmIntent {

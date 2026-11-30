@@ -38,6 +38,8 @@ pub const COACH_ROLE_ID: u64 = 1494372744286965941;
 pub const COACHING_ACTIVE_ROLE_ID: u64 = 1371929762913587292;
 pub const COACHING_REWARD_ROLE_ID: u64 = 1500793970714873927;
 pub const REQUEST_CHANNEL_ID: u64 = 1461682293105229979;
+pub const COACH_CHAT_CHANNEL_ID: u64 = 1500821907031724193;
+pub const COACHING_REQUESTS_CHANNEL_ID: u64 = 1576601921542688828;
 /// Kategorie der Coaching-Voice-Channels (`settings.coaching_voice_category_id`).
 pub const COACHING_VOICE_CATEGORY_ID: u64 = 1459526231686119600;
 /// Feedback-Kanal, auf den die Survey-DM verlinkt (`coaching_feedback_channel_id`).
@@ -593,6 +595,75 @@ pub fn request_banner_attachments() -> Vec<RequestAttachment> {
 }
 
 /// Lokale Datei, die zusammen mit dem Components-V2-Body hochgeladen wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoachingDmIntent {
+    CoachDuty,
+    Regular,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmOutcome {
+    Sent,
+    Closed,
+    OptedOut,
+    Suppressed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrecheckSummary {
+    pub matches: u32,
+    pub win_rate: f64,
+    pub avg_kda: String,
+    pub top_heroes: Vec<String>,
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> chrono::DateTime<chrono::Utc>;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub struct ManualClock(std::sync::Mutex<chrono::DateTime<chrono::Utc>>);
+
+#[cfg(any(test, feature = "testing"))]
+impl ManualClock {
+    pub fn new(now: chrono::DateTime<chrono::Utc>) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(now)))
+    }
+
+    pub fn set(&self, now: chrono::DateTime<chrono::Utc>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    pub fn advance(&self, by: chrono::Duration) {
+        let mut now = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *now += by;
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Clock for ManualClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub struct RequestAttachment {
     pub filename: String,
     pub bytes: Vec<u8>,
@@ -930,6 +1001,48 @@ pub trait CoachingPort: Send + Sync {
     ) -> Option<u64>;
     /// DM mit Embed senden (Survey-Aufforderung); `true` bei Erfolg.
     async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool;
+    async fn post_card(
+        &self,
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        body: Map<String, Value>,
+        files: Vec<RequestAttachment>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String>;
+    async fn edit_card(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+        files: Vec<RequestAttachment>,
+    ) -> Result<(), String>;
+    async fn post_message(
+        &self,
+        channel_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String>;
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(), String>;
+    async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
+    async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String>;
+    async fn thread_exists(&self, thread_id: u64) -> Result<bool, String>;
+    async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String>;
+    async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String>;
+    async fn send_dm_message(
+        &self,
+        user_id: u64,
+        intent: CoachingDmIntent,
+        body: Map<String, Value>,
+    ) -> Result<DmOutcome, String>;
+    async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String>;
+    async fn precheck(&self, bot_request_id: i32) -> Option<PrecheckSummary>;
 }
 
 const REQUEST_MESSAGE_LOCKS: usize = 32;
@@ -948,6 +1061,7 @@ pub struct CoachingRequests {
     /// `_mirror_to_website`). `None` = inaktiv (kein interner Token), genau
     /// wie wenn `website_client._token()` leer ist.
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
+    pub clock: Arc<dyn Clock>,
 }
 
 impl CoachingRequests {
@@ -958,14 +1072,34 @@ impl CoachingRequests {
         guild_id: u64,
         website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     ) -> Arc<Self> {
+        Self::new_with_clock(pool, port, ai, guild_id, website, Arc::new(SystemClock))
+    }
+
+    pub fn new_with_clock(
+        pool: PgPool,
+        port: Arc<dyn CoachingPort>,
+        ai: Option<Arc<dyn TextGenerator>>,
+        guild_id: u64,
+        website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             port,
             ai,
             guild_id,
             website,
+            clock,
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         })
+    }
+
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.now()
+    }
+
+    pub async fn on_coach_role_gained(&self, user_id: u64) {
+        tracing::debug!(user_id, "Coaching: Coach-Rolle vergeben");
     }
 
     /// Postet/editiert das persistente Coaching-Panel im Panel-Channel.
@@ -3758,6 +3892,47 @@ mod pg_tests {
         added_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         removed_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         display_name_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        next_id: std::sync::atomic::AtomicU64,
+        cards: Mutex<Vec<CardCall>>,
+        card_edits: Mutex<Vec<RequestMessageEdit>>,
+        posted: Mutex<Vec<PostedCall>>,
+        message_edits: Mutex<Vec<PostedCall>>,
+        deleted: Mutex<Vec<(u64, u64)>>,
+        threads_created: Mutex<Vec<(u64, String)>>,
+        existing_threads: Mutex<BTreeSet<u64>>,
+        locked_threads: Mutex<Vec<u64>>,
+        unarchived_threads: Mutex<Vec<u64>>,
+        dm_messages: Mutex<Vec<DmCall>>,
+        dm_outcomes: Mutex<std::collections::HashMap<u64, DmOutcome>>,
+        member_names: Mutex<std::collections::HashMap<u64, Option<String>>>,
+        precheck_result: Mutex<Option<PrecheckSummary>>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CardCall {
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    }
+
+    type DmCall = (u64, CoachingDmIntent, Map<String, Value>);
+
+    #[derive(Debug, Clone)]
+    struct PostedCall {
+        channel_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    }
+
+    impl MockCoachingPort {
+        fn fresh_id(&self) -> u64 {
+            20_000
+                + self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
@@ -3892,6 +4067,224 @@ mod pg_tests {
                 .push((user_id, embed));
             true
         }
+
+        async fn post_card(
+            &self,
+            channel_id: u64,
+            request_id: i32,
+            cycle: i32,
+            body: Map<String, Value>,
+            _files: Vec<RequestAttachment>,
+            mention_users: Vec<u64>,
+        ) -> Result<(u64, u64), String> {
+            let message_id = self.fresh_id();
+            self.cards.lock().expect("cards lock").push(CardCall {
+                channel_id,
+                request_id,
+                cycle,
+                body,
+                mention_users,
+            });
+            Ok((channel_id, message_id))
+        }
+
+        async fn edit_card(
+            &self,
+            channel_id: u64,
+            message_id: u64,
+            body: Map<String, Value>,
+            _files: Vec<RequestAttachment>,
+        ) -> Result<(), String> {
+            self.card_edits
+                .lock()
+                .expect("card_edits lock")
+                .push(RequestMessageEdit {
+                    channel_id,
+                    message_id,
+                    body,
+                });
+            Ok(())
+        }
+
+        async fn post_message(
+            &self,
+            channel_id: u64,
+            body: Map<String, Value>,
+            mention_users: Vec<u64>,
+        ) -> Result<(u64, u64), String> {
+            let message_id = self.fresh_id();
+            self.posted.lock().expect("posted lock").push(PostedCall {
+                channel_id,
+                body,
+                mention_users,
+            });
+            Ok((channel_id, message_id))
+        }
+
+        async fn edit_message(
+            &self,
+            channel_id: u64,
+            _message_id: u64,
+            body: Map<String, Value>,
+            mention_users: Vec<u64>,
+        ) -> Result<(), String> {
+            self.message_edits
+                .lock()
+                .expect("message_edits lock")
+                .push(PostedCall {
+                    channel_id,
+                    body,
+                    mention_users,
+                });
+            Ok(())
+        }
+
+        async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+            self.deleted
+                .lock()
+                .expect("deleted lock")
+                .push((channel_id, message_id));
+            Ok(())
+        }
+
+        async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+            let thread_id = self.fresh_id();
+            self.threads_created
+                .lock()
+                .expect("threads_created lock")
+                .push((channel_id, name.to_string()));
+            self.existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .insert(thread_id);
+            Ok(thread_id)
+        }
+
+        async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
+            Ok(self
+                .existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .contains(&thread_id))
+        }
+
+        async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+            self.locked_threads
+                .lock()
+                .expect("locked_threads lock")
+                .push(thread_id);
+            Ok(())
+        }
+
+        async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+            self.unarchived_threads
+                .lock()
+                .expect("unarchived_threads lock")
+                .push(thread_id);
+            Ok(())
+        }
+
+        async fn send_dm_message(
+            &self,
+            user_id: u64,
+            intent: CoachingDmIntent,
+            body: Map<String, Value>,
+        ) -> Result<DmOutcome, String> {
+            self.dm_messages
+                .lock()
+                .expect("dm_messages lock")
+                .push((user_id, intent, body));
+            Ok(self
+                .dm_outcomes
+                .lock()
+                .expect("dm_outcomes lock")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(DmOutcome::Sent))
+        }
+
+        async fn member_name(
+            &self,
+            _guild_id: u64,
+            user_id: u64,
+        ) -> Result<Option<String>, String> {
+            Ok(self
+                .member_names
+                .lock()
+                .expect("member_names lock")
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_else(|| Some(format!("Coach {user_id}"))))
+        }
+
+        async fn precheck(&self, _bot_request_id: i32) -> Option<PrecheckSummary> {
+            self.precheck_result
+                .lock()
+                .expect("precheck_result lock")
+                .clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_port_records_seam_calls_and_scripts_outcomes() {
+        let port = MockCoachingPort::default();
+        let (channel_id, card_id) = port
+            .post_card(
+                COACHING_REQUESTS_CHANNEL_ID,
+                7,
+                1,
+                Map::new(),
+                Vec::new(),
+                vec![5],
+            )
+            .await
+            .expect("card");
+        assert_eq!(channel_id, COACHING_REQUESTS_CHANNEL_ID);
+        {
+            let cards = port.cards.lock().expect("cards lock");
+            assert_eq!(
+                (cards[0].channel_id, cards[0].request_id, cards[0].cycle),
+                (COACHING_REQUESTS_CHANNEL_ID, 7, 1)
+            );
+            assert!(cards[0].body.is_empty());
+            assert_eq!(cards[0].mention_users, vec![5]);
+        }
+        port.post_message(COACH_CHAT_CHANNEL_ID, Map::new(), vec![9])
+            .await
+            .expect("post");
+        {
+            let posted = port.posted.lock().expect("posted lock");
+            assert_eq!(posted[0].channel_id, COACH_CHAT_CHANNEL_ID);
+            assert!(posted[0].body.is_empty());
+            assert_eq!(posted[0].mention_users, vec![9]);
+        }
+        let thread_id = port
+            .create_thread(COACHING_REQUESTS_CHANNEL_ID, "Coaching")
+            .await
+            .expect("thread");
+        assert_ne!(thread_id, card_id);
+        assert_eq!(port.thread_exists(thread_id).await, Ok(true));
+        assert_eq!(port.thread_exists(1).await, Ok(false));
+        port.dm_outcomes
+            .lock()
+            .expect("dm_outcomes lock")
+            .insert(9, DmOutcome::Closed);
+        assert_eq!(
+            port.send_dm_message(9, CoachingDmIntent::CoachDuty, Map::new())
+                .await,
+            Ok(DmOutcome::Closed)
+        );
+        assert_eq!(
+            port.send_dm_message(5, CoachingDmIntent::Regular, Map::new())
+                .await,
+            Ok(DmOutcome::Sent)
+        );
+        port.member_names
+            .lock()
+            .expect("member_names lock")
+            .insert(9, None);
+        assert_eq!(port.member_name(1, 9).await, Ok(None));
+        assert_eq!(port.precheck(7).await, None);
     }
 
     async fn test_coaching() -> (TestDb, Arc<MockCoachingPort>, Arc<CoachingRequests>) {
