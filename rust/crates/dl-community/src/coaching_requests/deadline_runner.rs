@@ -98,6 +98,7 @@ pub(super) fn handoff_buttons(request_id: i32) -> Value {
 impl CoachingRequests {
     pub async fn run_coaching_tick(&self) {
         self.run_deadline_tick().await;
+        self.run_followups().await;
     }
 
     pub async fn run_deadline_tick(&self) {

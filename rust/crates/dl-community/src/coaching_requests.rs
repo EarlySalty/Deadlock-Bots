@@ -34,6 +34,7 @@ use crate::db::{
 };
 
 mod claim;
+mod coach_followups;
 mod completion;
 mod deadline_runner;
 mod flow;
@@ -1144,7 +1145,9 @@ impl CoachingRequests {
     }
 
     pub async fn on_coach_role_gained(&self, user_id: u64) {
-        tracing::debug!(user_id, "Coaching: Coach-Rolle vergeben");
+        if let Err(err) = self.onboard_new_coach(user_id).await {
+            tracing::warn!(%err, user_id, "Coach-Onboarding fehlgeschlagen");
+        }
     }
 
     /// Postet/editiert das persistente Coaching-Panel im Panel-Channel.
@@ -6378,4 +6381,5 @@ mod pg_tests {
 
     mod deadline_tests;
     mod flow_tests;
+    mod followup_tests;
 }

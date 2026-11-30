@@ -1,0 +1,281 @@
+use super::flow_tests::flow_coaching;
+use super::*;
+use crate::coaching_rework::texts;
+use chrono::Duration;
+
+const COACH_A: u64 = 111;
+const COACH_B: u64 = 222;
+const COACH_OPTED_OUT: u64 = 333;
+const COACH_BROKEN: u64 = 444;
+const PLAYER: u64 = 900;
+
+fn dm_texts_to(port: &MockCoachingPort, user_id: u64) -> Vec<String> {
+    port.dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .iter()
+        .filter(|(id, _, _)| *id == user_id)
+        .filter_map(|(_, _, body)| body["content"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn coach_chat_mentions(port: &MockCoachingPort, user_id: u64) -> usize {
+    port.posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| call.channel_id == COACH_CHAT_CHANNEL_ID && call.mention_users == [user_id])
+        .count()
+}
+
+async fn seed_session(db: &TestDb, id: &str, coach_id: u64, link_sent_at: DateTime) {
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(id, coach_id, discord_user_id, status, takeaway_link_sent_at)
+        VALUES ($1, $2, $3, 'completed', $4)
+        "#,
+    )
+    .bind(id)
+    .bind(coach_id.to_string())
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .bind(link_sent_at)
+    .execute(db.pool())
+    .await
+    .expect("seed session");
+}
+
+type DateTime = chrono::DateTime<chrono::Utc>;
+
+async fn takeaway_reminder_at(db: &TestDb, id: &str) -> Option<DateTime> {
+    sqlx::query_scalar("SELECT takeaway_reminder_sent_at FROM coaching.sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(db.pool())
+        .await
+        .expect("takeaway_reminder_sent_at")
+}
+
+async fn mark_launch_welcomed(db: &TestDb) {
+    sqlx::query(
+        "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('welcome_existing_coaches', NOW(), NOW())",
+    )
+    .execute(db.pool())
+    .await
+    .expect("launch step");
+}
+
+async fn onboarding_row(
+    db: &TestDb,
+    coach_id: u64,
+) -> Option<(Option<DateTime>, Option<String>, Option<DateTime>)> {
+    sqlx::query_as(
+        r#"
+        SELECT welcome_sent_at, welcome_channel, reminder_sent_at
+          FROM coaching.coach_onboarding
+         WHERE coach_discord_id = $1
+        "#,
+    )
+    .bind(coach_id.to_string())
+    .fetch_optional(db.pool())
+    .await
+    .expect("onboarding row")
+}
+
+fn welcome_new(coach_id: u64) -> String {
+    texts::welcome_dm(
+        &format!("Coach {coach_id}"),
+        false,
+        &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
+        &format!("<#{REQUEST_CHANNEL_ID}>"),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn takeaway_reminder_is_sent_once_after_three_days_without_shared_note() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    let start = clock.now();
+    seed_session(&db, "s-open", COACH_A, start).await;
+    seed_session(&db, "s-noted", COACH_B, start).await;
+    seed_session(&db, "s-opted-out", COACH_OPTED_OUT, start).await;
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.session_notes(id, session_id, content, visibility)
+        VALUES ('n-1', 's-noted', 'Takeaways', 'shared_with_user')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed note");
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_OPTED_OUT, DmOutcome::OptedOut);
+
+    clock.advance(Duration::days(3) - Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    assert!(dm_texts_to(&port, COACH_A).is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-open").await, None);
+
+    clock.advance(Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(5));
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(
+        dm_texts_to(&port, COACH_A),
+        vec![texts::takeaway_reminder_dm(
+            &format!("Coach {PLAYER}"),
+            "s-open"
+        )]
+    );
+    assert_eq!(
+        takeaway_reminder_at(&db, "s-open").await,
+        Some(start + Duration::days(3))
+    );
+    assert!(dm_texts_to(&port, COACH_B).is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-noted").await, None);
+    assert_eq!(dm_texts_to(&port, COACH_OPTED_OUT).len(), 1);
+    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 1);
+    assert!(takeaway_reminder_at(&db, "s-opted-out").await.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn onboarding_does_nothing_before_the_launch_step() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A, COACH_B]);
+
+    coaching.on_coach_role_gained(COACH_A).await;
+    coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(8));
+    coaching.run_coaching_tick().await;
+
+    assert!(port
+        .dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .is_empty());
+    assert!(onboarding_row(&db, COACH_A).await.is_none());
+    assert!(onboarding_row(&db, COACH_B).await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    mark_launch_welcomed(&db).await;
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.coaches(id, discord_user_id, display_name, status, main_heroes,
+                                     wanted_heroes, rank_min, rank_max, coach_experience, time_keys)
+        VALUES ('web-b', 222, 'B', 'active', '{Ivy}', '{}', 'Seeker', 'Eternus', 'einige', '{flexibel}')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed complete profile");
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A, COACH_B]);
+    let start = clock.now();
+
+    coaching.on_coach_role_gained(COACH_A).await;
+    coaching.on_coach_role_gained(COACH_A).await;
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(dm_texts_to(&port, COACH_A), vec![welcome_new(COACH_A)]);
+    assert_eq!(dm_texts_to(&port, COACH_B), vec![welcome_new(COACH_B)]);
+    let (welcome_at, channel, reminder_at) =
+        onboarding_row(&db, COACH_A).await.expect("onboarding row");
+    assert_eq!(welcome_at, Some(start));
+    assert_eq!(channel.as_deref(), Some("dm"));
+    assert_eq!(reminder_at, None);
+
+    clock.advance(Duration::days(7) - Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 1);
+
+    clock.advance(Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(
+        dm_texts_to(&port, COACH_A),
+        vec![
+            welcome_new(COACH_A),
+            texts::onboarding_reminder(&format!("Coach {COACH_A}"))
+        ]
+    );
+    assert_eq!(dm_texts_to(&port, COACH_B), vec![welcome_new(COACH_B)]);
+    let (_, _, reminder_at) = onboarding_row(&db, COACH_A).await.expect("onboarding row");
+    assert_eq!(reminder_at, Some(start + Duration::days(7)));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    mark_launch_welcomed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .push(COACH_OPTED_OUT);
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_OPTED_OUT, DmOutcome::OptedOut);
+
+    coaching.on_coach_role_gained(COACH_OPTED_OUT).await;
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 1);
+    let (welcome_at, channel, _) = onboarding_row(&db, COACH_OPTED_OUT)
+        .await
+        .expect("onboarding row");
+    assert!(welcome_at.is_some());
+    assert_eq!(channel.as_deref(), Some("mention"));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_welcome_is_retried_by_the_reconcile() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    mark_launch_welcomed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .push(COACH_BROKEN);
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(COACH_BROKEN);
+
+    coaching.on_coach_role_gained(COACH_BROKEN).await;
+    let (welcome_at, channel, _) = onboarding_row(&db, COACH_BROKEN)
+        .await
+        .expect("onboarding row");
+    assert_eq!((welcome_at, channel), (None, None));
+
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(
+        dm_texts_to(&port, COACH_BROKEN),
+        vec![welcome_new(COACH_BROKEN), welcome_new(COACH_BROKEN)]
+    );
+    let (welcome_at, channel, _) = onboarding_row(&db, COACH_BROKEN)
+        .await
+        .expect("onboarding row");
+    assert!(welcome_at.is_some());
+    assert_eq!(channel.as_deref(), Some("dm"));
+}
