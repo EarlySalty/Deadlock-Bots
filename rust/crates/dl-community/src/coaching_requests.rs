@@ -42,6 +42,7 @@ mod launch;
 
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
+use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
 use flow::{card_components, CardLocation};
 
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
@@ -58,18 +59,6 @@ pub const COACHING_FEEDBACK_CHANNEL_ID: u64 = 1494756126644895885;
 /// Reward-Rolle gilt 5 Tage (wie Python: `5 * 24 * 60 * 60`).
 pub const REWARD_ROLE_DURATION_SECS: i64 = 5 * 24 * 60 * 60;
 pub const OWNER_EXCLUDE_ID: u64 = 662995601738170389;
-/// Discord-ID des Coaches aus `coaching.sessions`.
-///
-/// Die Spalte `coach_id` ist Text und trägt je nach Herkunft zwei Formate: der
-/// Website-Flow schreibt seine eigene Coach-ID ("krL5LJlcUuB7-mPe"), der
-/// Discord-Claim schreibt die Discord-ID als Ziffernfolge. Wer die Spalte
-/// blind als Zahl liest, verliert alle Website-Sessions — der Coach gilt dann
-/// als unbekannt, Auto-Abschluss und Buttons laufen ins Leere.
-///
-/// Erwartet die Tabellen-Aliase `s` (sessions) und `c` (coaches per
-/// `LEFT JOIN coaching.coaches c ON c.id = s.coach_id`).
-const COACH_DISCORD_ID_SQL: &str =
-    "COALESCE(c.discord_user_id, CASE WHEN s.coach_id ~ '^[0-9]+$' THEN s.coach_id::bigint END)";
 pub const CLAIM_RESERVATION_HOURS: i64 = 24;
 pub const ROLE_EXPIRY_HOURS: i64 = 168;
 const VOICE_SEPARATION_SECS: i64 = 600;

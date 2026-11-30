@@ -95,5 +95,5 @@ Side effect on roll forward: the cleared `card_*` columns make the new bot post 
 
 No change needed for safety. The old bot runs on the new schema without crashes, loops or posts to the wrong
 channel. Restoring the cards needs the manual SQL step above, which matches SPEC section 8 ("von Hand nötig").
-PROOF.md AC 33 can cite this file and the rehearsal test (`coaching_requests.rs:5900` SQL, `:6068` test). The test
-lives only in this worktree.
+PROOF.md AC 33 can cite this file. The rehearsal test (`coaching_requests.rs:5900` SQL, `:6068` test) lives only in
+the separate rehearsal worktree on top of origin/main and is not committed on feat/coaching-umbau.

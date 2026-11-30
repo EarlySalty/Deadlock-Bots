@@ -32,7 +32,7 @@ Paths: pg tests in `rust/crates/dl-community/src/coaching_requests/pg_tests/` (f
 
 Launch CLI: `dl-bot coaching-launch` (shadow, default) or `dl-bot coaching-launch --execute --step <name>`, steps in order
 close_76, legacy_cards, legacy_threads, role_back, delete_old_cards, collected_dm, welcome_existing_coaches. Exit 0 done, 2 incomplete
-(rerun), 64 bad arguments. Rollback manual steps: delete new cards in 🎓coaching-anfragen, open cards reposted in 💬coaching-chat.
+(rerun), 64 bad arguments including an unknown step name. Rollback manual steps: delete new cards in 🎓coaching-anfragen, open cards reposted in 💬coaching-chat.
 
 ## AC 33 rollback rehearsal
 

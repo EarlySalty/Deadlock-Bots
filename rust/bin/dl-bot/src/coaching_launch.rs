@@ -24,7 +24,9 @@ pub fn requested(mut args: impl Iterator<Item = String>) -> Option<LaunchCommand
     let parts: Vec<&str> = rest.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
         [] | ["--shadow"] => LaunchCommand::Shadow,
-        ["--execute", "--step", step] => LaunchCommand::Execute((*step).to_string()),
+        ["--execute", "--step", step] if LAUNCH_STEPS.contains(step) => {
+            LaunchCommand::Execute((*step).to_string())
+        }
         _ => LaunchCommand::Usage,
     })
 }
@@ -65,9 +67,6 @@ async fn execute(
     step: &str,
     options: &dl_core::runtime_config::CommunityOptions,
 ) -> anyhow::Result<ExitCode> {
-    if !LAUNCH_STEPS.contains(&step) {
-        anyhow::bail!("unknown step {step}");
-    }
     let pool = connect().await?;
     let token = crate::env("DISCORD_TOKEN").context("DISCORD_TOKEN fehlt")?;
     let adapter = dl_discord::DiscordAdapter::new(&token);
@@ -116,6 +115,10 @@ mod tests {
         );
         assert_eq!(
             parse(&[SUBCOMMAND, "--execute"]),
+            Some(LaunchCommand::Usage)
+        );
+        assert_eq!(
+            parse(&[SUBCOMMAND, "--execute", "--step", "close_77"]),
             Some(LaunchCommand::Usage)
         );
     }

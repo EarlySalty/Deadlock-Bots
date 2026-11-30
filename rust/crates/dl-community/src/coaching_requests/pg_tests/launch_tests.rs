@@ -673,3 +673,24 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
         })
     ));
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn out_of_range_numeric_coach_id_resolves_to_no_coach_instead_of_an_error() {
+    let (db, _port, coaching, _clock) = flow_coaching().await;
+    seed_request(&db, 41, 941, "matched", None).await;
+    exec(
+        &db,
+        r#"INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, status, created_at)
+           VALUES ('s41', 41, '99999999999999999999', 941, 'active', NOW())"#,
+    )
+    .await;
+
+    let session = coaching
+        .active_session(41)
+        .await
+        .expect("active session query")
+        .expect("active session");
+    assert_eq!(session.id, "s41");
+    assert_eq!(session.coach_id, None);
+}
