@@ -33,6 +33,10 @@ use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
 };
 
+mod flow;
+
+use flow::{card_components, CardLocation};
+
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
 pub const COACH_ROLE_ID: u64 = 1494372744286965941;
 pub const COACHING_ACTIVE_ROLE_ID: u64 = 1371929762913587292;
@@ -448,6 +452,9 @@ struct RequestCreatedNotification {
     availability: Option<String>,
     current_problems: Option<String>,
     preferred_coach_id: Option<String>,
+    experience_key: Option<String>,
+    time_keys: Option<Vec<String>>,
+    steam_linked: Option<bool>,
 }
 
 struct RequestCreatedUpsert {
@@ -470,9 +477,13 @@ impl RequestCreatedNotification {
             availability: optional_string(item, "availability"),
             current_problems: optional_string(item, "current_problems"),
             preferred_coach_id: optional_string(item, "preferred_coach_id"),
+            experience_key: optional_string(item, "experience_key"),
+            time_keys: optional_string_list(item, "time_keys"),
+            steam_linked: item.get("steam_linked").and_then(Value::as_bool),
         })
     }
 
+    #[cfg(test)]
     fn request_data(&self, local_request_id: i64) -> RequestData {
         RequestData {
             id: local_request_id,
@@ -505,6 +516,19 @@ fn optional_string(item: &Value, key: &str) -> Option<String> {
     };
     let trimmed = raw.trim().to_string();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn optional_string_list(item: &Value, key: &str) -> Option<Vec<String>> {
+    let values = item.get(key)?.as_array()?;
+    Some(
+        values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn required_u64(item: &Value, key: &str) -> Result<u64, String> {
@@ -865,6 +889,19 @@ pub fn open_request_components(request_id: i64, author_id: u64, coachee_id: Opti
     match coachee_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(coachee_id) => claim_components_with_website_link(request_id, author_id, coachee_id),
         None => claim_components(request_id, author_id),
+    }
+}
+
+fn location_components(
+    location: CardLocation,
+    request: &RequestData,
+    coachee_id: Option<&str>,
+) -> Value {
+    match location {
+        CardLocation::Card { .. } => card_components(request.id),
+        CardLocation::Legacy { .. } => {
+            open_request_components(request.id, request.user_id, coachee_id)
+        }
     }
 }
 
@@ -1451,16 +1488,17 @@ impl CoachingRequests {
 
     async fn refresh_open_request_message(&self, request_id: i64) {
         let _message_guard = self.lock_request_message(request_id).await;
-        let Some((request, status, assigned, reserved_until, message_id, _)) =
+        let Some((request, status, assigned, reserved_until, _, _)) =
             self.load_request(request_id).await
         else {
             return;
         };
-        let (Some(message_id), true) = (message_id, status == "analyzed") else {
+        let (Some(location), true) = (self.card_location(request_id).await, status == "analyzed")
+        else {
             return;
         };
         let unavailable = self.unavailable_coaches(request_id).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = self.now().timestamp();
         let reserved = match (assigned, reserved_until) {
             (Some(coach), Some(until)) if now < until => Some((coach, until)),
             _ => None,
@@ -1480,21 +1518,10 @@ impl CoachingRequests {
                 include_ai: !request.ai_summary.trim().is_empty(),
                 reserved,
                 unavailable: &unavailable,
-                components: open_request_components(
-                    request.id,
-                    request.user_id,
-                    coachee_id.as_deref(),
-                ),
+                components: location_components(location, &request, coachee_id.as_deref()),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
+        self.write_card(location, body).await;
     }
 
     /// AI-Analyse (Prompt wie _analyze_with_ai); "" = INVALID_REQUEST.
@@ -1785,23 +1812,20 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     pub async fn post_request_created_notification(&self, item: &Value) -> Result<(), String> {
         let data = RequestCreatedNotification::from_item(item)?;
-        if let Some(preferred_coach_id) = data.preferred_coach_id.as_deref() {
-            tracing::debug!(
-                request_id = %data.website_request_id,
-                preferred_coach_id,
-                "request_created preferred_coach_id gelesen"
-            );
-        }
         let upsert = self.upsert_request_created_notification(&data).await?;
         if upsert.already_posted {
             return Ok(());
         }
-
-        let mut request = data.request_data(upsert.local_request_id);
-        let components =
-            claim_components_with_website_link(request.id, request.user_id, &data.coachee_id);
-        self.post_request_to_channel(&mut request, String::new(), false, components)
-            .await
+        let request_id =
+            i64_to_i32(upsert.local_request_id, "request_id").map_err(|err| err.to_string())?;
+        self.start_new_request(
+            request_id,
+            data.discord_user_id,
+            data.experience_key,
+            data.time_keys,
+            data.steam_linked,
+        )
+        .await
     }
 
     /// Reservierung aufheben + Nachricht aktualisieren (wie _open_request_to_all).
@@ -1835,11 +1859,11 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         if updated == 0 {
             return;
         }
-        let Some((request, status, _, _, message_id, _)) = self.load_request(request_id).await
-        else {
+        let Some((request, status, _, _, _, _)) = self.load_request(request_id).await else {
             return;
         };
-        let (Some(message_id), true) = (message_id, status == "analyzed") else {
+        let (Some(location), true) = (self.card_location(request_id).await, status == "analyzed")
+        else {
             return;
         };
         let prefix = if reason == "expired" {
@@ -1858,21 +1882,10 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 include_ai: !request.ai_summary.trim().is_empty(),
                 reserved: None,
                 unavailable: &unavailable,
-                components: open_request_components(
-                    request.id,
-                    request.user_id,
-                    coachee_id.as_deref(),
-                ),
+                components: location_components(location, &request, coachee_id.as_deref()),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
+        self.write_card(location, body).await;
         // Website-Mirror (Python `_open_request_to_all`:742) — nur die Anfrage,
         // ohne Coach-/Session-Felder; status ist inzwischen wieder 'analyzed'
         // mit geleerter Reservierung.
@@ -1892,12 +1905,18 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         accent: u64,
     ) {
         let _message_guard = self.lock_request_message(request_id).await;
-        let Some((request, _, _, _, message_id, _)) = self.load_request(request_id).await else {
+        let Some((request, _, _, _, _, _)) = self.load_request(request_id).await else {
             return;
         };
-        let Some(message_id) = message_id else {
+        let Some(location) = self.card_location(request_id).await else {
             return;
         };
+        if let CardLocation::Card { .. } = location {
+            if let Err(err) = self.delete_card_locked(request_id).await {
+                tracing::warn!(%err, request_id, "Coaching-Karte konnte nicht entfernt werden");
+            }
+            return;
+        }
         let body = request_edit_body_v2(
             &request,
             &RequestView {
@@ -1910,14 +1929,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 components: json!([]),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
+        self.write_card(location, body).await;
     }
 
     /// Analyse-Loop (wie _analyze_pending_requests, Claim via rowcount).
@@ -3906,6 +3918,10 @@ mod pg_tests {
         dm_outcomes: Mutex<std::collections::HashMap<u64, DmOutcome>>,
         member_names: Mutex<std::collections::HashMap<u64, Option<String>>>,
         precheck_result: Mutex<Option<PrecheckSummary>>,
+        dm_errors: Mutex<BTreeSet<u64>>,
+        events: Mutex<Vec<String>>,
+        voice_channels: Mutex<std::collections::HashMap<u64, u64>>,
+        role_guilds: Mutex<Vec<u64>>,
     }
 
     #[derive(Debug, Clone)]
@@ -3958,7 +3974,11 @@ mod pg_tests {
             self.coach_ids.lock().expect("coach_ids lock").clone()
         }
 
-        async fn member_role_ids(&self, _guild_id: u64, user_id: u64) -> Vec<u64> {
+        async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+            self.role_guilds
+                .lock()
+                .expect("role_guilds lock")
+                .push(guild_id);
             self.role_ids
                 .lock()
                 .expect("role_ids lock")
@@ -4054,10 +4074,14 @@ mod pg_tests {
         async fn member_voice_channel_in_category(
             &self,
             _guild_id: u64,
-            _user_id: u64,
+            user_id: u64,
             _category_id: u64,
         ) -> Option<u64> {
-            None
+            self.voice_channels
+                .lock()
+                .expect("voice_channels lock")
+                .get(&user_id)
+                .copied()
         }
 
         async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool {
@@ -4113,6 +4137,10 @@ mod pg_tests {
             mention_users: Vec<u64>,
         ) -> Result<(u64, u64), String> {
             let message_id = self.fresh_id();
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("post:{channel_id}"));
             self.posted.lock().expect("posted lock").push(PostedCall {
                 channel_id,
                 body,
@@ -4169,6 +4197,10 @@ mod pg_tests {
         }
 
         async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("lock:{thread_id}"));
             self.locked_threads
                 .lock()
                 .expect("locked_threads lock")
@@ -4194,6 +4226,14 @@ mod pg_tests {
                 .lock()
                 .expect("dm_messages lock")
                 .push((user_id, intent, body));
+            if self
+                .dm_errors
+                .lock()
+                .expect("dm_errors lock")
+                .contains(&user_id)
+            {
+                return Err("dm kaputt".to_string());
+            }
             Ok(self
                 .dm_outcomes
                 .lock()
@@ -4313,6 +4353,9 @@ mod pg_tests {
             availability: Some("abends".to_string()),
             current_problems: Some("Laning und Map Movement".to_string()),
             preferred_coach_id: Some("coach-web-1".to_string()),
+            experience_key: None,
+            time_keys: None,
+            steam_linked: None,
         }
     }
 
@@ -6287,4 +6330,6 @@ mod pg_tests {
         .expect("request status");
         assert_eq!(status, "matched");
     }
+
+    mod flow_tests;
 }

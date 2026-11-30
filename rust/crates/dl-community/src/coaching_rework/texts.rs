@@ -62,6 +62,20 @@ Alle Infos findest du hier: {link}";
 
 pub const ALREADY_CLAIMED: &str = "Diese Anfrage ist bereits vergeben.";
 
+pub const THREAD_PANEL: &str = "{coach_mention} {spieler_mention} Hier läuft euer Coaching. Sprecht euch ab und findet einen Termin.
+
+Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Freigeben“ an einen anderen Coach weiter.";
+
+pub const THREAD_NAME: &str = "Coaching {spieler}";
+
+pub const THREAD_NAME_HERO: &str = "Coaching {spieler} ({held})";
+
+pub const CLAIM_SUCCESS: &str = "Die Anfrage gehört jetzt dir. Weiter geht es im Thread: {thread}";
+
+pub const CLAIM_SUCCESS_NO_THREAD: &str = "Die Anfrage gehört jetzt dir. Den Thread konnte ich gerade nicht anlegen, ich versuche es gleich noch einmal.";
+
+pub const RELEASED_AFTER_CLAIM: &str = "Du hast die Anfrage freigegeben. Sie ist wieder für alle Coaches offen, und du stehst bei ihr unter „Keine Zeit“.";
+
 pub const COACH_CHAT_FALLBACK: &str =
     "{coach_mention} Ich konnte dir keine DM schicken, deshalb schreibe ich dir hier: {nachricht}";
 
@@ -322,6 +336,35 @@ pub fn already_claimed() -> &'static str {
     ALREADY_CLAIMED
 }
 
+pub fn thread_panel(coach_mention: &str, spieler_mention: &str) -> String {
+    fill(
+        THREAD_PANEL,
+        &[
+            ("coach_mention", coach_mention),
+            ("spieler_mention", spieler_mention),
+        ],
+    )
+}
+
+pub fn thread_name(spieler: &str, hero: Option<&str>) -> String {
+    let name = match hero.map(str::trim).filter(|hero| !hero.is_empty()) {
+        Some(hero) => fill(THREAD_NAME_HERO, &[("spieler", spieler), ("held", hero)]),
+        None => fill(THREAD_NAME, &[("spieler", spieler)]),
+    };
+    name.chars().take(100).collect()
+}
+
+pub fn claim_success(thread_id: Option<u64>) -> String {
+    match thread_id {
+        Some(thread_id) => fill(CLAIM_SUCCESS, &[("thread", &format!("<#{thread_id}>"))]),
+        None => CLAIM_SUCCESS_NO_THREAD.to_string(),
+    }
+}
+
+pub fn released_after_claim() -> &'static str {
+    RELEASED_AFTER_CLAIM
+}
+
 pub fn coach_chat_fallback(coach_mention: &str, nachricht: &str) -> String {
     fill(
         COACH_CHAT_FALLBACK,
@@ -386,6 +429,12 @@ mod tests {
             HANDOFF_DM,
             OWNER_FALLBACK_DM,
             ALREADY_CLAIMED,
+            THREAD_PANEL,
+            THREAD_NAME,
+            THREAD_NAME_HERO,
+            CLAIM_SUCCESS,
+            CLAIM_SUCCESS_NO_THREAD,
+            RELEASED_AFTER_CLAIM,
             COACH_CHAT_FALLBACK,
             REMINDER_14,
             TAKEAWAY_LINK_DM,

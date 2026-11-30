@@ -166,13 +166,63 @@ pub async fn set_reaction(
 }
 
 pub async fn current_cycle(pool: &PgPool, bot_request_id: i32) -> CommunityDbResult<i32> {
-    let cycle: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(cycle), 0) FROM coaching.suggestion_log WHERE bot_request_id = $1",
+    let cycle: Option<i32> =
+        sqlx::query_scalar("SELECT cycle FROM coaching.requests WHERE bot_request_id = $1")
+            .bind(bot_request_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(cycle.unwrap_or(0))
+}
+
+pub async fn delete_entry(
+    pool: &PgPool,
+    bot_request_id: i32,
+    coach_discord_id: u64,
+    kind: LogKind,
+    cycle: i32,
+) -> CommunityDbResult<()> {
+    sqlx::query(
+        r#"
+        DELETE FROM coaching.suggestion_log
+         WHERE bot_request_id = $1
+           AND coach_discord_id = $2
+           AND kind = $3
+           AND cycle = $4
+        "#,
     )
     .bind(bot_request_id)
-    .fetch_one(pool)
+    .bind(coach_discord_id.to_string())
+    .bind(kind.as_str())
+    .bind(cycle)
+    .execute(pool)
     .await?;
-    Ok(cycle)
+    Ok(())
+}
+
+pub async fn mark_mention(
+    pool: &PgPool,
+    bot_request_id: i32,
+    coach_discord_id: u64,
+    kind: LogKind,
+    cycle: i32,
+) -> CommunityDbResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE coaching.suggestion_log
+           SET channel = 'mention'
+         WHERE bot_request_id = $1
+           AND coach_discord_id = $2
+           AND kind = $3
+           AND cycle = $4
+        "#,
+    )
+    .bind(bot_request_id)
+    .bind(coach_discord_id.to_string())
+    .bind(kind.as_str())
+    .bind(cycle)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn expired_windows(
@@ -182,9 +232,9 @@ pub async fn expired_windows(
     let rows = sqlx::query(&format!(
         r#"
         WITH current_cycle AS (
-            SELECT bot_request_id, MAX(cycle) AS cycle
-              FROM coaching.suggestion_log
-             GROUP BY bot_request_id
+            SELECT bot_request_id, cycle
+              FROM coaching.requests
+             WHERE bot_request_id IS NOT NULL
         ),
         chain AS (
             SELECT l.bot_request_id, l.coach_discord_id, l.kind, l.cycle, l.reaction, l.respond_by,
@@ -512,6 +562,10 @@ mod pg_tests {
         ] {
             assert!(insert_entry(pool, &row).await.expect("insert"));
         }
+        sqlx::query("UPDATE coaching.requests SET cycle = 1 WHERE bot_request_id = 2")
+            .execute(pool)
+            .await
+            .expect("advance cycle");
 
         let early = expired_windows(pool, start + Duration::hours(30)).await;
         assert!(early.expect("windows").is_empty());

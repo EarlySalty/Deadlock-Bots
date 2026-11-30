@@ -1,4 +1,5 @@
 pub mod assignment;
+pub mod cycle;
 pub mod deadlines;
 pub mod labels;
 pub mod launch_plan;
