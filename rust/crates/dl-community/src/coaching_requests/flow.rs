@@ -35,7 +35,7 @@ fn dm_buttons(request_id: i64) -> Value {
     json!([{ "type": 1, "components": buttons }])
 }
 
-fn text_body(content: String, components: Option<Value>) -> Map<String, Value> {
+pub(super) fn text_body(content: String, components: Option<Value>) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("content".into(), json!(content));
     if let Some(components) = components {

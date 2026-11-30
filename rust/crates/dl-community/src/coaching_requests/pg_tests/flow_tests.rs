@@ -1,4 +1,5 @@
 use super::*;
+use crate::coaching_rework::suggestion_log::LogKind;
 use chrono::TimeZone;
 
 const WISH_COACH: u64 = 555;
@@ -317,4 +318,456 @@ async fn erneuter_lauf_der_anlage_sendet_keine_zweite_karte_und_keine_zweite_dm(
         ]
     );
     assert_eq!(log_channels(&db, request_id).await.len(), 4);
+}
+
+fn click(custom_id: String, user_id: u64, guild_id: u64) -> BridgeInteraction {
+    BridgeInteraction {
+        custom_id,
+        user_id,
+        guild_id,
+        channel_id: 500,
+        ..BridgeInteraction::default()
+    }
+}
+
+async fn reaction_of(db: &TestDb, request_id: i32, coach: u64) -> Option<String> {
+    sqlx::query_scalar(
+        r#"
+        SELECT reaction
+          FROM coaching.suggestion_log
+         WHERE bot_request_id = $1 AND coach_discord_id = $2
+         ORDER BY cycle DESC
+         LIMIT 1
+        "#,
+    )
+    .bind(request_id)
+    .bind(coach.to_string())
+    .fetch_optional(db.pool())
+    .await
+    .expect("reaction")
+    .flatten()
+}
+
+async fn sessions_of(db: &TestDb, request_id: i32) -> Vec<(String, String, Option<String>)> {
+    sqlx::query_as::<_, (String, String, Option<String>)>(
+        r#"
+        SELECT coach_id, COALESCE(status, ''), end_reason
+          FROM coaching.sessions
+         WHERE bot_request_id = $1
+         ORDER BY created_at, coach_id
+        "#,
+    )
+    .bind(request_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("sessions")
+}
+
+fn panel_ids(call: &PostedCall) -> Vec<String> {
+    call.body["components"][0]["components"]
+        .as_array()
+        .expect("panel buttons")
+        .iter()
+        .filter_map(|button| button["custom_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn parallele_claims_im_neuen_ablauf_lassen_nur_einen_gewinnen() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "race-new").await;
+    port.display_name_barrier
+        .lock()
+        .expect("display_name_barrier lock")
+        .replace(Arc::new(tokio::sync::Barrier::new(2)));
+    let handler_a = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let handler_b = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let (reply_a, reply_b) = tokio::join!(
+        handler_a.handle(click(format!("coach_claim_{request_id}"), 200, 1)),
+        handler_b.handle(click(format!("coach_claim_{request_id}"), 201, 1))
+    );
+    let contents = [
+        reply_a.content.unwrap_or_default(),
+        reply_b.content.unwrap_or_default(),
+    ];
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|content| content.starts_with("Die Anfrage gehört jetzt dir."))
+            .count(),
+        1,
+        "{contents:?}"
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|content| content.as_str() == "Diese Anfrage ist bereits vergeben.")
+            .count(),
+        1,
+        "{contents:?}"
+    );
+    assert_eq!(sessions_of(&db, request_id).await.len(), 1);
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn claim_loescht_die_karte_und_oeffnet_thread_mit_panel() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "claim-1").await;
+    let card_message = port.cards.lock().expect("cards lock")[0].clone();
+    let posted_before = port.posted.lock().expect("posted lock").len();
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+
+    let reply = handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+
+    let threads = port
+        .threads_created
+        .lock()
+        .expect("threads_created lock")
+        .clone();
+    assert_eq!(
+        threads,
+        vec![(REQUEST_CHANNEL_ID, "Coaching Player900 (Ivy)".to_string())]
+    );
+    let thread_id: u64 = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("thread id")
+    .and_then(|raw| raw.parse().ok())
+    .expect("thread id stored");
+    assert_eq!(
+        reply.content.as_deref(),
+        Some(
+            format!("Die Anfrage gehört jetzt dir. Weiter geht es im Thread: <#{thread_id}>")
+                .as_str()
+        )
+    );
+    let deleted = port.deleted.lock().expect("deleted lock").clone();
+    assert_eq!(deleted, vec![(COACHING_REQUESTS_CHANNEL_ID, 20_000)]);
+    assert_eq!(card_message.channel_id, COACHING_REQUESTS_CHANNEL_ID);
+    let row = sqlx::query(
+        r#"
+        SELECT card_channel_id, card_message_id, claimed_at, first_claimed_at, status
+          FROM coaching.requests
+         WHERE bot_request_id = $1
+        "#,
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request row");
+    assert_eq!(row.get::<Option<String>, _>("card_channel_id"), None);
+    assert_eq!(row.get::<Option<String>, _>("card_message_id"), None);
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("claimed_at"),
+        Some(t0())
+    );
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("first_claimed_at"),
+        Some(t0())
+    );
+    assert_eq!(row.get::<String, _>("status"), "matched");
+    assert_eq!(
+        reaction_of(&db, request_id, MATCH_COACH).await.as_deref(),
+        Some("claimed")
+    );
+
+    let posted = port.posted.lock().expect("posted lock").clone();
+    assert_eq!(posted.len(), posted_before + 1);
+    let panel = &posted[posted_before];
+    assert_eq!(panel.channel_id, thread_id);
+    assert_eq!(panel.mention_users, vec![MATCH_COACH, PLAYER]);
+    assert!(panel.body["content"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("<@111> <@900> Hier läuft euer Coaching."));
+    let ids = panel_ids(panel);
+    assert_eq!(ids[0], format!("coaching_complete_{request_id}"));
+    assert_eq!(ids[1], format!("coach_release_{request_id}_{PLAYER}"));
+    assert!(ids[2].starts_with("coach_cancel_"));
+
+    let late = handler
+        .handle(click(format!("coach_claim_{request_id}"), CLOSED_COACH, 0))
+        .await;
+    assert_eq!(
+        late.content.as_deref(),
+        Some("Diese Anfrage ist bereits vergeben.")
+    );
+    assert!(port
+        .channel_texts
+        .lock()
+        .expect("channel_texts lock")
+        .is_empty());
+    assert!(port.dm_texts.lock().expect("dm_texts lock").is_empty());
+    assert_eq!(
+        coaching.ensure_thread_for_claimed(request_id).await,
+        Ok(Some(thread_id))
+    );
+    assert_eq!(
+        port.posted.lock().expect("posted lock").len(),
+        posted_before + 1
+    );
+}
+
+#[tokio::test]
+async fn freigeben_nach_claim_bringt_die_karte_zurueck_und_nutzt_den_thread_weiter() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "release-1").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    let dms_before = port.dm_messages.lock().expect("dm_messages lock").len();
+    clock.advance(chrono::Duration::hours(2));
+
+    let stranger = handler
+        .handle(click(
+            format!("coach_release_{request_id}_{PLAYER}"),
+            CLOSED_COACH,
+            1,
+        ))
+        .await;
+    assert_eq!(
+        stranger.content.as_deref(),
+        Some("❌ Nur der reservierte Coach oder ein Admin kann freigeben.")
+    );
+    let reply = handler
+        .handle(click(
+            format!("coach_release_{request_id}_{PLAYER}"),
+            MATCH_COACH,
+            1,
+        ))
+        .await;
+    assert_eq!(
+        reply.content.as_deref(),
+        Some("Du hast die Anfrage freigegeben. Sie ist wieder für alle Coaches offen, und du stehst bei ihr unter „Keine Zeit“.")
+    );
+
+    let row = sqlx::query(
+        r#"
+        SELECT status, cycle, claimed_at, first_claimed_at, deadline_start_at,
+               assigned_coach_id, card_message_id
+          FROM coaching.requests
+         WHERE bot_request_id = $1
+        "#,
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request row");
+    assert_eq!(row.get::<String, _>("status"), "analyzed");
+    assert_eq!(row.get::<i32, _>("cycle"), 1);
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("claimed_at"),
+        None
+    );
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("first_claimed_at"),
+        Some(t0())
+    );
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("deadline_start_at"),
+        Some(t0() + chrono::Duration::hours(2))
+    );
+    assert_eq!(row.get::<Option<String>, _>("assigned_coach_id"), None);
+    assert!(row.get::<Option<String>, _>("card_message_id").is_some());
+    assert_eq!(
+        sessions_of(&db, request_id).await,
+        vec![(
+            MATCH_COACH.to_string(),
+            "aborted".to_string(),
+            Some("released".to_string())
+        )]
+    );
+    let opted_out = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM coaching.request_opt_outs WHERE bot_request_id = $1 AND coach_discord_id = $2",
+    )
+    .bind(request_id)
+    .bind(i64::try_from(MATCH_COACH).expect("coach id fits"))
+    .fetch_one(db.pool())
+    .await
+    .expect("opt-out count");
+    assert_eq!(opted_out, 1);
+    assert_eq!(
+        reaction_of(&db, request_id, MATCH_COACH).await.as_deref(),
+        Some("released")
+    );
+    let cards = port.cards.lock().expect("cards lock").clone();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(
+        (cards[1].channel_id, cards[1].cycle),
+        (COACHING_REQUESTS_CHANNEL_ID, 1)
+    );
+    assert!(container_text(&cards[1].body).contains("<@111>"));
+    assert_eq!(
+        port.dm_messages.lock().expect("dm_messages lock").len(),
+        dms_before
+    );
+
+    coaching.reconcile_terminal_requests().await;
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("status");
+    assert_eq!(status, "analyzed");
+
+    let posted_before = port.posted.lock().expect("posted lock").len();
+    let second = handler
+        .handle(click(format!("coach_claim_{request_id}"), CLOSED_COACH, 1))
+        .await;
+    assert!(second
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    let threads = port
+        .threads_created
+        .lock()
+        .expect("threads_created lock")
+        .len();
+    assert_eq!(threads, 1);
+    let unarchived = port
+        .unarchived_threads
+        .lock()
+        .expect("unarchived_threads lock")
+        .clone();
+    assert_eq!(unarchived.len(), 1);
+    let posted = port.posted.lock().expect("posted lock").clone();
+    assert_eq!(posted.len(), posted_before + 1);
+    assert_eq!(posted[posted_before].channel_id, unarchived[0]);
+    assert_eq!(
+        posted[posted_before].mention_users,
+        vec![CLOSED_COACH, PLAYER]
+    );
+}
+
+#[tokio::test]
+async fn claim_und_keine_zeit_funktionieren_aus_der_dm() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "dm-1").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    port.role_guilds.lock().expect("role_guilds lock").clear();
+
+    let off = handler
+        .handle(click(format!("coach_notime_{request_id}"), WISH_COACH, 0))
+        .await;
+    assert_eq!(
+        off.content.as_deref(),
+        Some(
+            "Du stehst als keine Zeit auf der Anfrage. Andere sehen das, die Anfrage bleibt offen."
+        )
+    );
+    assert_eq!(
+        reaction_of(&db, request_id, WISH_COACH).await.as_deref(),
+        Some("no_time")
+    );
+    let card_edits = port.card_edits.lock().expect("card_edits lock").clone();
+    assert!(container_text(&card_edits[card_edits.len() - 1].body).contains("<@555>"));
+    handler
+        .handle(click(format!("coach_notime_{request_id}"), WISH_COACH, 0))
+        .await;
+    assert_eq!(reaction_of(&db, request_id, WISH_COACH).await, None);
+
+    let claim = handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 0))
+        .await;
+    assert!(claim
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    let guilds = port.role_guilds.lock().expect("role_guilds lock").clone();
+    assert!(!guilds.is_empty());
+    assert!(guilds.iter().all(|guild| *guild == 1), "{guilds:?}");
+}
+
+#[tokio::test]
+async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_annahme() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "transfer-1").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    clock.advance(chrono::Duration::days(21));
+
+    assert_eq!(
+        coaching
+            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .await,
+        Ok(true)
+    );
+    assert_eq!(
+        coaching
+            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        sessions_of(&db, request_id).await,
+        vec![
+            (
+                MATCH_COACH.to_string(),
+                "aborted".to_string(),
+                Some("released".to_string())
+            ),
+            (WISH_COACH.to_string(), "active".to_string(), None),
+        ]
+    );
+    let row = sqlx::query(
+        "SELECT claimed_at, first_claimed_at, assigned_coach_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request row");
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("first_claimed_at"),
+        Some(t0())
+    );
+    assert_eq!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("claimed_at"),
+        Some(t0() + chrono::Duration::days(21))
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("assigned_coach_id").as_deref(),
+        Some("555")
+    );
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+    let posted = port.posted.lock().expect("posted lock").clone();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[1].mention_users, vec![WISH_COACH, PLAYER]);
 }

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 
+use super::suggestion_log::LogKind;
 use crate::db::CommunityDbResult;
 
 pub use super::suggestion_log::current_cycle;
@@ -25,6 +26,36 @@ pub async fn mark_claimed(
     .bind(at)
     .bind(bot_request_id)
     .bind(coach_discord_id.to_string())
+    .bind(cycle)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated)
+}
+
+pub async fn mark_claimed_kind(
+    pool: &PgPool,
+    bot_request_id: i32,
+    coach_discord_id: u64,
+    kind: LogKind,
+    cycle: i32,
+    at: DateTime<Utc>,
+) -> CommunityDbResult<u64> {
+    let updated = sqlx::query(
+        r#"
+        UPDATE coaching.suggestion_log
+           SET reaction = 'claimed', reacted_at = $1
+         WHERE bot_request_id = $2
+           AND coach_discord_id = $3
+           AND kind = $4
+           AND cycle = $5
+           AND (reaction IS NULL OR reaction = 'no_time')
+        "#,
+    )
+    .bind(at)
+    .bind(bot_request_id)
+    .bind(coach_discord_id.to_string())
+    .bind(kind.as_str())
     .bind(cycle)
     .execute(pool)
     .await?
@@ -128,9 +159,7 @@ pub async fn reopen_after_release(
 #[cfg(all(test, feature = "testing"))]
 mod pg_tests {
     use super::*;
-    use crate::coaching_rework::suggestion_log::{
-        insert_entry, DeliveryChannel, LogKind, NewLogEntry,
-    };
+    use crate::coaching_rework::suggestion_log::{insert_entry, DeliveryChannel, NewLogEntry};
     use chrono::TimeZone;
     use dl_central_db::testing::test_pool;
 

@@ -33,6 +33,7 @@ use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
 };
 
+mod claim;
 mod flow;
 
 use flow::{card_components, CardLocation};
@@ -2780,11 +2781,7 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_notime_") {
             let request_id: i64 = rest.parse().unwrap_or(0);
-            let roles = c
-                .port
-                .member_role_ids(interaction.guild_id, interaction.user_id)
-                .await;
-            if !roles.contains(&COACH_ROLE_ID) {
+            if !c.interaction_is_coach(&interaction).await {
                 return BridgeReply::ephemeral_text("❌ Nur Coaches können eine Anfrage abgeben.");
             }
             let Some((_, status, assigned, _, _, _)) = c.load_request(request_id).await else {
@@ -2806,6 +2803,8 @@ impl InteractionHandler for CoachingHandler {
                     );
                 }
             };
+            c.set_no_time_reaction(request_id, interaction.user_id, opted_out)
+                .await;
             let mut release_failed = false;
             let released = if opted_out && assigned == Some(interaction.user_id) {
                 match c
@@ -2841,14 +2840,19 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_claim_") {
             let request_id: i64 = rest.parse().unwrap_or(0);
-            let roles = c
-                .port
-                .member_role_ids(interaction.guild_id, interaction.user_id)
-                .await;
-            if !roles.contains(&COACH_ROLE_ID) {
+            if !c.interaction_is_coach(&interaction).await {
                 return BridgeReply::ephemeral_text(
                     "❌ Nur Coaches können sich für Sessions melden!",
                 );
+            }
+            if c.uses_new_flow(request_id).await {
+                let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
+                    || c.port
+                        .member_is_admin(c.interaction_guild(&interaction), interaction.user_id)
+                        .await;
+                return c
+                    .claim_new_flow(request_id, interaction.user_id, is_owner)
+                    .await;
             }
             let Some((request, status, assigned, reserved_until, message_id, role_expires)) =
                 c.load_request(request_id).await
@@ -3147,6 +3151,15 @@ impl InteractionHandler for CoachingHandler {
             let Some((_, status, assigned, _, _, _)) = c.load_request(request_id).await else {
                 return BridgeReply::ephemeral_text("❌ Request nicht gefunden.");
             };
+            if status == "matched" && c.uses_new_flow(request_id).await {
+                let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
+                    || c.port
+                        .member_is_admin(c.interaction_guild(&interaction), interaction.user_id)
+                        .await;
+                return c
+                    .release_after_claim(request_id, interaction.user_id, is_owner)
+                    .await;
+            }
             if status == "matched" {
                 return BridgeReply::ephemeral_text(
                     "❌ Schon geclaimt – kann nicht mehr freigegeben werden.",

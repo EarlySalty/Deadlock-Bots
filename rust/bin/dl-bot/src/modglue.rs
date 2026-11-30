@@ -4662,15 +4662,30 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
-        self.adapter
-            .cache()
-            .guild(GuildId::new(guild_id))
-            .and_then(|g| {
-                g.members
-                    .get(&UserId::new(user_id))
-                    .map(|m| m.roles.iter().map(|r| r.get()).collect())
-            })
-            .unwrap_or_default()
+        let cached: Option<Vec<u64>> =
+            self.adapter
+                .cache()
+                .guild(GuildId::new(guild_id))
+                .and_then(|g| {
+                    g.members
+                        .get(&UserId::new(user_id))
+                        .map(|m| m.roles.iter().map(|r| r.get()).collect())
+                });
+        if let Some(roles) = cached {
+            return roles;
+        }
+        match self
+            .adapter
+            .http
+            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .await
+        {
+            Ok(member) => member.roles.iter().map(|r| r.get()).collect(),
+            Err(err) => {
+                tracing::debug!(%err, user_id, "Coaching: Rollen per REST nicht lesbar");
+                Vec::new()
+            }
+        }
     }
 
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String {
