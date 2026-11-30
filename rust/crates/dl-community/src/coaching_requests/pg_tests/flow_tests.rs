@@ -1293,3 +1293,67 @@ async fn empty_voice_cache_never_completes_a_running_session() {
     coaching.survey_sessions_for_member(PLAYER).await;
     assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
 }
+
+async fn thread_ids_of(db: &TestDb, request_id: i32) -> (Option<String>, Option<i64>) {
+    sqlx::query_as::<_, (Option<String>, Option<i64>)>(
+        r#"
+        SELECT r.thread_id, s.discord_thread_id
+          FROM coaching.requests r
+          JOIN coaching.sessions s ON s.bot_request_id = r.bot_request_id
+         WHERE r.bot_request_id = $1
+           AND s.status = 'active'
+        "#,
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("thread ids")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "thread-retry").await;
+    port.thread_create_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    assert_eq!(thread_ids_of(&db, request_id).await, (None, None));
+
+    coaching.run_deadline_tick().await;
+    assert_eq!(thread_ids_of(&db, request_id).await, (None, None));
+
+    port.thread_create_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.run_deadline_tick().await;
+    let (request_thread, session_thread) = thread_ids_of(&db, request_id).await;
+    let thread_id = request_thread.expect("request thread");
+    assert_eq!(
+        session_thread.map(|id| id.to_string()),
+        Some(thread_id.clone())
+    );
+    let thread_id: u64 = thread_id.parse().expect("numeric thread");
+    let panels = port
+        .posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| call.channel_id == thread_id)
+        .count();
+    assert_eq!(panels, 1);
+
+    coaching.run_deadline_tick().await;
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+}

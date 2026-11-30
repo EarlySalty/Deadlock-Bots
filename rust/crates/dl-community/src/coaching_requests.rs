@@ -4038,6 +4038,7 @@ mod pg_tests {
         role_errors: Mutex<BTreeSet<u64>>,
         coach_ids_error: std::sync::atomic::AtomicBool,
         voice_cache_missing: std::sync::atomic::AtomicBool,
+        thread_create_fails: std::sync::atomic::AtomicBool,
         regular_dm_opted_out: Mutex<BTreeSet<u64>>,
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
@@ -4347,6 +4348,12 @@ mod pg_tests {
         }
 
         async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+            if self
+                .thread_create_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("thread create failed".to_string());
+            }
             let thread_id = self.fresh_id();
             self.threads_created
                 .lock()

@@ -103,6 +103,7 @@ impl CoachingRequests {
 
     pub async fn run_deadline_tick(&self) {
         self.retry_failed_closes().await;
+        self.reconcile_claimed_threads().await;
         let snapshots = match self.load_deadline_snapshots().await {
             Ok(snapshots) => snapshots,
             Err(err) => {
@@ -543,6 +544,42 @@ impl CoachingRequests {
 
     async fn close_after_30_days(&self, request_id: i32) -> Result<(), String> {
         self.silent_close(request_id).await.map(|_| ())
+    }
+
+    async fn reconcile_claimed_threads(&self) {
+        let pending = sqlx::query_scalar::<_, i32>(&format!(
+            r#"
+            SELECT DISTINCT r.bot_request_id
+              FROM coaching.requests r
+              JOIN coaching.sessions s ON s.bot_request_id = r.bot_request_id
+              LEFT JOIN coaching.coaches c ON c.id = s.coach_id
+             WHERE r.status = 'matched'
+               AND r.deadline_start_at IS NOT NULL
+               AND s.status = 'active'
+               AND {} IS NOT NULL
+               AND (
+                    r.thread_id IS NULL
+                    OR s.discord_thread_id IS NULL
+                    OR s.discord_thread_id::text <> r.thread_id
+               )
+             ORDER BY r.bot_request_id
+            "#,
+            suggestion_log::COACH_DISCORD_ID_SQL
+        ))
+        .fetch_all(&self.pool)
+        .await;
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(%err, "Coaching-Threads ohne Panel nicht lesbar");
+                return;
+            }
+        };
+        for request_id in pending {
+            if let Err(err) = self.ensure_thread_for_claimed(request_id).await {
+                tracing::warn!(%err, request_id, "Coaching-Thread weiter nicht angelegt");
+            }
+        }
     }
 
     async fn retry_failed_closes(&self) {
