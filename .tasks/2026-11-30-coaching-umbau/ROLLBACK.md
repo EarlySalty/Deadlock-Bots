@@ -17,7 +17,8 @@ Schema compatibility: all new columns are nullable or `NOT NULL DEFAULT`, new ta
 code. The old `query!` macros use the committed `.sqlx` offline cache, so new columns do not affect compiling.
 The only `SELECT *` on coaching tables is in privacy.rs and goes through `to_jsonb`, so extra columns are harmless.
 The old privacy deletion does not know `coaching.coach_onboarding` or `coaching.suggestion_log` (the latter
-cascades with its request). That gap only matters while rolled back.
+cascades with its request). The new bot exports and deletes both by `coach_discord_id` (privacy.rs `USER_TABLES`,
+registry rows in migration `20261130150000_coaching_privacy_registry.sql`), so the gap only exists while rolled back.
 
 ## What the old bot does (origin/main, rust/crates/dl-community/src/coaching_requests.rs)
 

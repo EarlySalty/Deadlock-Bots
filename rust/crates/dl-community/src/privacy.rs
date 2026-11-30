@@ -825,6 +825,20 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "coaching_suggestion_log",
+        "coach_discord_id",
+        "coaching.suggestion_log",
+        "coach_discord_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_coach_onboarding",
+        "coach_discord_id",
+        "coaching.coach_onboarding",
+        "coach_discord_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
         "supporter_sources",
         "discord_id",
         "core.supporter_sources",
@@ -5137,6 +5151,96 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn coach_suggestion_log_and_onboarding_are_exported_and_deleted_with_the_coach() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, status,
+                created_at, updated_at
+            ) VALUES (
+                'suggestion-privacy', 78, 'suggestion-privacy-web', 99,
+                'Keep', 'Phantom', 'III', 'problem', 'analyzed', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.suggestion_log(bot_request_id, coach_discord_id, kind, sent_at, channel, reaction)
+            VALUES (78, '42', 'suggestion', now(), 'dm', 'no_time'),
+                   (78, '43', 'suggestion', now(), 'dm', NULL)
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("suggestion log");
+        sqlx::query(
+            "INSERT INTO coaching.coach_onboarding(coach_discord_id, role_seen_at) VALUES ('42', now()), ('43', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("onboarding");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_suggestion_log.coach_discord_id",
+            "coaching_coach_onboarding.coach_discord_id",
+        ] {
+            assert_eq!(
+                exported["tables"][key].as_array().map(Vec::len),
+                Some(1),
+                "{key}"
+            );
+        }
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let left: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT (SELECT COUNT(*) FROM coaching.suggestion_log WHERE coach_discord_id = '42'),
+                   (SELECT COUNT(*) FROM coaching.coach_onboarding WHERE coach_discord_id = '42')
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("left rows");
+        assert_eq!(left, (0, 0));
+        let others: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT (SELECT COUNT(*) FROM coaching.suggestion_log WHERE coach_discord_id = '43'),
+                   (SELECT COUNT(*) FROM coaching.coach_onboarding WHERE coach_discord_id = '43')
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("other rows");
+        assert_eq!(others, (1, 1));
+        let registered: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM core.privacy_field_registry
+             WHERE schema_name = 'coaching'
+               AND table_name IN ('suggestion_log', 'coach_onboarding')
+               AND column_name = 'coach_discord_id'
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("registry rows");
+        assert_eq!(registered, 2);
     }
 
     fn privacy_viewer_row(twitch_user_id: &str) -> dl_central_db::community_points::ViewerDailyRow {
