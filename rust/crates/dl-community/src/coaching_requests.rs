@@ -4028,6 +4028,7 @@ mod pg_tests {
         coach_ids_error: std::sync::atomic::AtomicBool,
         voice_cache_missing: std::sync::atomic::AtomicBool,
         thread_create_fails: std::sync::atomic::AtomicBool,
+        thread_post_fails: std::sync::atomic::AtomicBool,
         regular_dm_opted_out: Mutex<BTreeSet<u64>>,
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
@@ -4297,6 +4298,17 @@ mod pg_tests {
             body: Map<String, Value>,
             mention_users: Vec<u64>,
         ) -> Result<(u64, u64), String> {
+            if self
+                .thread_post_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .existing_threads
+                    .lock()
+                    .expect("existing_threads lock")
+                    .contains(&channel_id)
+            {
+                return Err("thread post failed".to_string());
+            }
             let message_id = self.fresh_id();
             self.events
                 .lock()

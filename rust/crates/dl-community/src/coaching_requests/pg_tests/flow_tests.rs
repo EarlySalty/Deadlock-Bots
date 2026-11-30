@@ -1357,3 +1357,51 @@ async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_panel_post_after_claim_is_retried_in_the_same_thread() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "panel-retry").await;
+    port.thread_post_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    let (request_thread, session_thread) = thread_ids_of(&db, request_id).await;
+    assert!(request_thread.is_some());
+    assert_eq!(session_thread, None);
+
+    port.thread_post_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.run_deadline_tick().await;
+    let (retried_request_thread, session_thread) = thread_ids_of(&db, request_id).await;
+    assert_eq!(retried_request_thread, request_thread);
+    assert_eq!(
+        session_thread.map(|id| id.to_string()),
+        request_thread.clone()
+    );
+    let thread_id: u64 = request_thread
+        .expect("request thread")
+        .parse()
+        .expect("numeric thread");
+    let panels = port
+        .posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| call.channel_id == thread_id)
+        .count();
+    assert_eq!(panels, 1);
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+}
