@@ -564,3 +564,112 @@ async fn role_back_stays_incomplete_while_a_role_call_fails() {
         .collect();
     assert_eq!(restored, vec![HANGING_PLAYER, OPEN_PLAYER, HANGING_PLAYER]);
 }
+
+fn launch_click(custom_id: String, user_id: u64) -> BridgeInteraction {
+    BridgeInteraction {
+        custom_id,
+        user_id,
+        guild_id: 1,
+        channel_id: 500,
+        ..BridgeInteraction::default()
+    }
+}
+
+async fn request_status(db: &TestDb, id: i32) -> String {
+    sqlx::query_scalar(
+        "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request status")
+}
+
+async fn request_thread(db: &TestDb, id: i32) -> u64 {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(id)
+    .fetch_one(db.pool())
+    .await
+    .expect("thread id")
+    .and_then(|raw| raw.parse().ok())
+    .expect("thread id stored")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_voice_end() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    exec(
+        &db,
+        "UPDATE coaching.requests SET channel_id = 1, message_id = 7002, role_expires_at = NOW() - INTERVAL '1 day' WHERE bot_request_id = 31",
+    )
+    .await;
+    set_role_members(&port, &[COACH_A, COACH_B]);
+    run_all_steps(&coaching).await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+
+    assert!(coaching.uses_new_flow(i64::from(HANGING_REQUEST)).await);
+    coaching.expire_roles().await;
+    assert!(port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .iter()
+        .all(|(_, user, _, _)| *user != HANGING_PLAYER));
+
+    handler
+        .handle(launch_click(format!("coach_claim_{OPEN_REQUEST}"), COACH_A))
+        .await;
+    assert_eq!(request_status(&db, OPEN_REQUEST).await, "matched");
+    assert!(coaching.uses_new_flow(i64::from(OPEN_REQUEST)).await);
+    handler
+        .handle(launch_click(
+            format!("coach_release_{OPEN_REQUEST}_{OPEN_PLAYER}"),
+            COACH_A,
+        ))
+        .await;
+    assert_eq!(request_status(&db, OPEN_REQUEST).await, "analyzed");
+
+    let thread_id = request_thread(&db, HANGING_REQUEST).await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+    {
+        let mut voice = port.voice_channels.lock().expect("voice_channels lock");
+        voice.insert(HANGING_PLAYER, 7_000);
+        voice.insert(COACH_A, 7_000);
+    }
+    coaching.survey_sessions_for_member(HANGING_PLAYER).await;
+    port.voice_channels
+        .lock()
+        .expect("voice_channels lock")
+        .clear();
+    coaching.survey_sessions_for_member(HANGING_PLAYER).await;
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.scan_survey_sessions().await;
+    coaching.survey_sessions_for_member(HANGING_PLAYER).await;
+
+    assert_eq!(request_status(&db, HANGING_REQUEST).await, "completed");
+    assert!(port
+        .locked_threads
+        .lock()
+        .expect("locked_threads lock")
+        .contains(&thread_id));
+    assert!(dm_texts_to(&port, COACH_A)
+        .iter()
+        .any(|text| text.contains("/coaching/coach/coachings/s31")));
+    assert!(!dm_texts_to(&port, HANGING_PLAYER).is_empty());
+
+    seed_request(&db, 40, 940, "matched", Some(7040)).await;
+    assert!(!coaching.uses_new_flow(40).await);
+    assert!(matches!(
+        coaching.card_location(40).await,
+        Some(CardLocation::Legacy {
+            message_id: 7040,
+            ..
+        })
+    ));
+}

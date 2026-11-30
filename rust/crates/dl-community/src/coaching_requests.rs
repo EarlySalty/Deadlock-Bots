@@ -404,6 +404,12 @@ pub fn new_session_id() -> String {
 /// Parameter für `mirror_to_website` (entspricht den Keyword-Args von
 /// Python `_mirror_to_website`). Nur `request_id` ist Pflicht; die Rest-Felder
 /// kommen je nach Lebenszyklus-Punkt dazu (Claim/Cancel/Survey).
+#[derive(sqlx::FromRow)]
+struct ExpiringRole {
+    bot_request_id: i32,
+    discord_user_id: i64,
+}
+
 #[derive(Default)]
 struct MirrorOpts {
     request_id: i64,
@@ -2036,23 +2042,21 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         }
     }
 
-    /// Abgelaufene Coaching-Rollen entfernen (Port `coaching_role_manager`):
-    /// aktive Rolle nach 48 h (`coaching_requests.role_expires_at`), Reward-
-    /// Rolle nach 5 Tagen (`coaching_sessions.reward_role_expires_at`).
     pub async fn expire_roles(&self) {
         let now = chrono::Utc::now();
         let guild_id = self.guild_id;
 
-        let active = sqlx::query!(
+        let active = sqlx::query_as::<_, ExpiringRole>(
             r#"
-            SELECT bot_request_id AS "bot_request_id!: i32", discord_user_id
+            SELECT bot_request_id, discord_user_id
               FROM coaching.requests
              WHERE role_removed_at IS NULL
                AND role_expires_at IS NOT NULL
                AND role_expires_at < $1
+               AND deadline_start_at IS NULL
             "#,
-            now,
         )
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();

@@ -68,10 +68,22 @@ impl CoachingRequests {
     }
 
     pub(super) async fn uses_new_flow(&self, request_id: i64) -> bool {
-        !matches!(
-            self.card_location(request_id).await,
-            Some(CardLocation::Legacy { .. })
+        let Ok(request_id) = i64_to_i32(request_id, "request_id") else {
+            return true;
+        };
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT deadline_start_at IS NOT NULL OR message_id IS NULL
+              FROM coaching.requests
+             WHERE bot_request_id = $1
+            "#,
         )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(true)
     }
 
     pub(super) async fn active_session(

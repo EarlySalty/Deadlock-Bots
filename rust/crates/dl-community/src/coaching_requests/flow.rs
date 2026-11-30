@@ -80,7 +80,8 @@ impl CoachingRequests {
         let request_id_i32 = i64_to_i32(request_id, "request_id").ok()?;
         let row = sqlx::query(
             r#"
-            SELECT card_channel_id, card_message_id, channel_id, message_id
+            SELECT card_channel_id, card_message_id, channel_id, message_id,
+                   deadline_start_at IS NOT NULL AS "new_flow"
               FROM coaching.requests
              WHERE bot_request_id = $1
             "#,
@@ -96,6 +97,9 @@ impl CoachingRequests {
                 channel_id,
                 message_id,
             });
+        }
+        if row.try_get::<bool, _>("new_flow").unwrap_or(false) {
+            return None;
         }
         let legacy_message = row
             .try_get::<Option<i64>, _>("message_id")
