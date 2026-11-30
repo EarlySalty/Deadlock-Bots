@@ -32,7 +32,19 @@ impl CoachingRequests {
         }
     }
 
-    async fn post_dashboard_and_close_thread(&self, request_id: i32, player_id: u64) {
+    pub(super) async fn clean_up_terminal(&self, request_id: i64, user_id: u64) {
+        let (Ok(request_id), Ok(user_id)) = (
+            i64_to_i32(request_id, "request_id"),
+            u64_to_i64(user_id, "discord_user_id"),
+        ) else {
+            return;
+        };
+        if let Err(err) = self.clean_up_closed(request_id, user_id).await {
+            tracing::warn!(%err, request_id, "Aufräumen nach Abschluss fehlgeschlagen, der Tick versucht es erneut");
+        }
+    }
+
+    async fn post_dashboard_to_thread(&self, request_id: i32, player_id: u64) {
         let thread_id = match self.request_thread_id(request_id).await {
             Ok(Some(thread_id)) => thread_id,
             Ok(None) => return,
@@ -52,9 +64,6 @@ impl CoachingRequests {
         {
             tracing::warn!(%err, request_id, "Dashboard-Link im Coaching-Thread fehlgeschlagen");
         }
-        if let Err(err) = self.port.lock_and_archive_thread(thread_id).await {
-            tracing::warn!(%err, request_id, thread_id, "Coaching-Thread konnte nicht geschlossen werden");
-        }
     }
 
     pub(super) async fn finish_new_flow_session(
@@ -71,7 +80,7 @@ impl CoachingRequests {
         if !self.uses_new_flow(request_id).await {
             return;
         }
-        self.post_dashboard_and_close_thread(request_id_i32, player_id)
+        self.post_dashboard_to_thread(request_id_i32, player_id)
             .await;
         let player_name = self
             .port
@@ -114,7 +123,11 @@ impl CoachingRequests {
         }
     }
 
-    async fn user_has_other_open_activity(&self, user_id: i64, request_id: i32) -> bool {
+    async fn user_has_other_open_activity(
+        &self,
+        user_id: i64,
+        request_id: i32,
+    ) -> Result<bool, String> {
         sqlx::query_scalar::<_, bool>(
             r#"
             SELECT EXISTS (
@@ -136,7 +149,7 @@ impl CoachingRequests {
         .bind(request_id)
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(true)
+        .map_err(db_err)
     }
 
     async fn close_request_row(&self, request_id: i32) -> Result<CloseState, String> {
@@ -210,7 +223,11 @@ impl CoachingRequests {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        if !role_pending || self.user_has_other_open_activity(user_id, request_id).await {
+        if !role_pending
+            || self
+                .user_has_other_open_activity(user_id, request_id)
+                .await?
+        {
             return Ok(());
         }
         let user = pg_i64_to_u64(user_id, "discord_user_id").map_err(db_err)?;
@@ -236,7 +253,11 @@ impl CoachingRequests {
         Ok(())
     }
 
-    async fn clean_up_closed(&self, request_id: i32, user_id: i64) -> Result<(), String> {
+    pub(super) async fn clean_up_closed(
+        &self,
+        request_id: i32,
+        user_id: i64,
+    ) -> Result<(), String> {
         let card = {
             let _guard = self.lock_request_message(i64::from(request_id)).await;
             self.delete_card_locked(i64::from(request_id)).await

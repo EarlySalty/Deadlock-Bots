@@ -546,13 +546,16 @@ impl CoachingRequests {
     }
 
     async fn retry_failed_closes(&self) {
-        let pending = sqlx::query_scalar::<_, i32>(
+        let pending = sqlx::query_as::<_, (i32, i64, bool)>(
             r#"
-            SELECT bot_request_id
+            SELECT bot_request_id, discord_user_id, silent_closed_at IS NOT NULL
               FROM coaching.requests
-             WHERE silent_closed_at IS NOT NULL
-               AND close_cleanup_done_at IS NULL
+             WHERE close_cleanup_done_at IS NULL
                AND bot_request_id IS NOT NULL
+               AND (
+                    silent_closed_at IS NOT NULL
+                    OR (deadline_start_at IS NOT NULL AND status IN ('completed', 'cancelled'))
+               )
              ORDER BY bot_request_id
             "#,
         )
@@ -565,9 +568,14 @@ impl CoachingRequests {
                 return;
             }
         };
-        for request_id in pending {
-            if let Err(err) = self.close_after_30_days(request_id).await {
-                tracing::warn!(%err, request_id, "Stilles Schließen weiter fehlerhaft");
+        for (request_id, user_id, silent) in pending {
+            let result = if silent {
+                self.close_after_30_days(request_id).await
+            } else {
+                self.clean_up_closed(request_id, user_id).await
+            };
+            if let Err(err) = result {
+                tracing::warn!(%err, request_id, "Aufräumen nach Abschluss weiter fehlerhaft");
             }
         }
     }

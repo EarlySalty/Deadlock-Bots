@@ -1160,3 +1160,112 @@ async fn karte_wird_auch_ueber_zwei_prozesse_nur_einmal_gepostet() {
         cards_before + 1
     );
 }
+
+async fn cleanup_markers(db: &TestDb, request_id: i32) -> (bool, bool) {
+    sqlx::query_as::<_, (bool, bool)>(
+        r#"
+        SELECT role_removed_at IS NOT NULL, close_cleanup_done_at IS NOT NULL
+          FROM coaching.requests
+         WHERE bot_request_id = $1
+        "#,
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("cleanup markers")
+}
+
+fn fail_terminal_side_effects(port: &MockCoachingPort, thread_id: u64) {
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    port.role_errors
+        .lock()
+        .expect("role_errors lock")
+        .insert(PLAYER);
+    port.failing_thread_locks
+        .lock()
+        .expect("failing_thread_locks lock")
+        .insert(thread_id);
+}
+
+fn heal_terminal_side_effects(port: &MockCoachingPort) {
+    port.role_errors.lock().expect("role_errors lock").clear();
+    port.failing_thread_locks
+        .lock()
+        .expect("failing_thread_locks lock")
+        .clear();
+}
+
+fn player_role_removed(port: &MockCoachingPort) -> bool {
+    port.removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .iter()
+        .any(|(_, user, role, _)| *user == PLAYER && *role == COACHING_ACTIVE_ROLE_ID)
+}
+
+fn thread_locked(port: &MockCoachingPort, thread_id: u64) -> bool {
+    port.locked_threads
+        .lock()
+        .expect("locked_threads lock")
+        .contains(&thread_id)
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_role_and_thread_cleanup_after_voice_completion_is_retried_by_the_tick() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "cleanup-done").await;
+    fail_terminal_side_effects(&port, thread_id);
+
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+    assert_eq!(cleanup_markers(&db, request_id).await, (false, false));
+    assert!(!thread_locked(&port, thread_id));
+
+    coaching.run_deadline_tick().await;
+    assert_eq!(cleanup_markers(&db, request_id).await, (false, false));
+
+    heal_terminal_side_effects(&port);
+    coaching.run_deadline_tick().await;
+    assert_eq!(cleanup_markers(&db, request_id).await, (true, true));
+    assert!(player_role_removed(&port));
+    assert!(thread_locked(&port, thread_id));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "cleanup-no-show").await;
+    let session_id = session_id_of(&db, request_id).await;
+    fail_terminal_side_effects(&port, thread_id);
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+
+    handler
+        .handle(click(
+            format!("coach_cancel_{session_id}_{PLAYER}"),
+            MATCH_COACH,
+            1,
+        ))
+        .await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "cancelled");
+    assert_eq!(cleanup_markers(&db, request_id).await, (false, false));
+    assert!(!thread_locked(&port, thread_id));
+
+    heal_terminal_side_effects(&port);
+    coaching.run_deadline_tick().await;
+    assert_eq!(cleanup_markers(&db, request_id).await, (true, true));
+    assert!(player_role_removed(&port));
+    assert!(thread_locked(&port, thread_id));
+}

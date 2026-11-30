@@ -2534,13 +2534,14 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
         let coach_name = self.port.member_display_name(guild, coach_id).await;
 
-        self.remove_role_logged(
-            guild,
-            session.user_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching Session beendet",
-        )
-        .await;
+        let role_removed = self
+            .remove_role_logged(
+                guild,
+                session.user_id,
+                COACHING_ACTIVE_ROLE_ID,
+                "Coaching Session beendet",
+            )
+            .await;
         self.add_role_logged(
             guild,
             session.user_id,
@@ -2583,9 +2584,12 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             Some(coach_id),
             Some(session.id.as_str()),
             Some(session.user_id),
-            true,
+            role_removed,
         )
         .await;
+        if self.uses_new_flow(rid).await {
+            self.clean_up_terminal(rid, session.user_id).await;
+        }
         true
     }
 
@@ -3410,7 +3414,9 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("cancelled".to_string()),
                 ..MirrorOpts::default()
             });
-            if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
+            if c.uses_new_flow(request_id).await {
+                c.clean_up_terminal(request_id, author_id).await;
+            } else if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
                 c.close_request_thread(request_id_i32).await;
             }
             return BridgeReply::ephemeral_text(
