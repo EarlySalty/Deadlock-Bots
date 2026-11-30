@@ -51,6 +51,10 @@ Bot area only if the Website area is told in the same commit message and this fi
   `reaction TEXT CHECK (reaction IN ('claimed','no_time','released'))` (NULL = none),
   `reacted_at TIMESTAMPTZ`, `respond_by TIMESTAMPTZ` (24 h windows for assignment/handoff),
   `UNIQUE (bot_request_id, coach_discord_id, kind, cycle)`.
+- Implemented in `20261130120000_coaching_rework.sql` (A1, 2026-11-30). Beyond the columns above: FK `suggestion_log.bot_request_id`
+  -> `requests.bot_request_id` ON DELETE/UPDATE CASCADE (same as `request_opt_outs`), indexes on `requests.deadline_start_at` (partial),
+  `suggestion_log (coach_discord_id, sent_at)` and open 24 h windows. CHECK only on `kind`, `channel`, `reaction`. Id columns are TEXT
+  as contracted; joins to `coaches.discord_user_id` and `request_opt_outs.coach_discord_id` (BIGINT) need an explicit cast.
 - `coaching.request_opt_outs` stays the store of "Keine Zeit" per request (both written on Keine Zeit).
 
 `coaching.sessions` add: `takeaway_link_sent_at TIMESTAMPTZ`, `takeaway_reminder_sent_at TIMESTAMPTZ`,
