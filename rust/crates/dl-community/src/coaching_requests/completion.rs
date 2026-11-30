@@ -19,17 +19,16 @@ impl CoachingRequests {
         Ok(raw.and_then(|value| value.trim().parse::<u64>().ok()))
     }
 
+    async fn lock_request_thread(&self, request_id: i32) -> Result<(), String> {
+        match self.request_thread_id(request_id).await? {
+            Some(thread_id) => self.port.lock_and_archive_thread(thread_id).await,
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn close_request_thread(&self, request_id: i32) {
-        let thread_id = match self.request_thread_id(request_id).await {
-            Ok(Some(thread_id)) => thread_id,
-            Ok(None) => return,
-            Err(err) => {
-                tracing::warn!(%err, request_id, "Coaching-Thread konnte nicht geladen werden");
-                return;
-            }
-        };
-        if let Err(err) = self.port.lock_and_archive_thread(thread_id).await {
-            tracing::warn!(%err, request_id, thread_id, "Coaching-Thread konnte nicht geschlossen werden");
+        if let Err(err) = self.lock_request_thread(request_id).await {
+            tracing::warn!(%err, request_id, "Coaching-Thread konnte nicht geschlossen werden");
         }
     }
 
@@ -123,7 +122,7 @@ impl CoachingRequests {
                   FROM coaching.requests
                  WHERE discord_user_id = $1
                    AND bot_request_id IS DISTINCT FROM $2
-                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
             ) OR EXISTS (
                 SELECT 1
                   FROM coaching.sessions
@@ -140,19 +139,19 @@ impl CoachingRequests {
         .unwrap_or(true)
     }
 
-    async fn close_request_row(&self, request_id: i32) -> Result<Option<i64>, String> {
+    async fn close_request_row(&self, request_id: i32) -> Result<CloseState, String> {
         let now = self.now();
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let user_id = sqlx::query_scalar::<_, i64>(
+        let closed = sqlx::query_scalar::<_, i64>(
             r#"
             UPDATE coaching.requests
-               SET status = 'closed',
+               SET status = 'cancelled',
                    silent_closed_at = $1,
                    assigned_coach_id = NULL,
                    reserved_until = NULL,
                    updated_at = $1
              WHERE bot_request_id = $2
-               AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+               AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
             RETURNING discord_user_id
             "#,
         )
@@ -161,67 +160,112 @@ impl CoachingRequests {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        if user_id.is_some() {
-            sqlx::query(
-                r#"
-                UPDATE coaching.sessions
-                   SET status = 'aborted',
-                       end_reason = 'silent_close',
-                       completed_at = $1
-                 WHERE bot_request_id = $2
-                   AND status = 'active'
-                "#,
-            )
-            .bind(now)
-            .bind(request_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
+        let Some(user_id) = closed else {
+            tx.rollback().await.map_err(db_err)?;
+            return self.earlier_close_state(request_id).await;
+        };
+        sqlx::query(
+            r#"
+            UPDATE coaching.sessions
+               SET status = 'aborted',
+                   end_reason = 'silent_close',
+                   completed_at = $1
+             WHERE bot_request_id = $2
+               AND status = 'active'
+            "#,
+        )
+        .bind(now)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(user_id)
+        Ok(CloseState::ClosedNow(user_id))
+    }
+
+    async fn earlier_close_state(&self, request_id: i32) -> Result<CloseState, String> {
+        let row = sqlx::query_as::<_, (i64, bool)>(
+            r#"
+            SELECT discord_user_id, silent_closed_at IS NOT NULL
+              FROM coaching.requests
+             WHERE bot_request_id = $1
+            "#,
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(match row {
+            Some((user_id, true)) => CloseState::ClosedBefore(user_id),
+            _ => CloseState::NotSilent,
+        })
+    }
+
+    async fn release_role_after_close(&self, user_id: i64, request_id: i32) -> Result<(), String> {
+        let role_pending = sqlx::query_scalar::<_, bool>(
+            "SELECT role_removed_at IS NULL FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if !role_pending || self.user_has_other_open_activity(user_id, request_id).await {
+            return Ok(());
+        }
+        let user = pg_i64_to_u64(user_id, "discord_user_id").map_err(db_err)?;
+        self.remove_role_if_present(
+            self.guild_id,
+            user,
+            COACHING_ACTIVE_ROLE_ID,
+            "Coaching-Anfrage still geschlossen",
+        )
+        .await;
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET role_removed_at = COALESCE(role_removed_at, $1)
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(self.now())
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn clean_up_closed(&self, request_id: i32, user_id: i64) -> Result<(), String> {
+        let card = {
+            let _guard = self.lock_request_message(i64::from(request_id)).await;
+            self.delete_card_locked(i64::from(request_id)).await
+        };
+        let role = self.release_role_after_close(user_id, request_id).await;
+        let thread = self.lock_request_thread(request_id).await;
+        card.and(role).and(thread)
     }
 
     pub async fn silent_close(&self, request_id: i32) -> Result<bool, String> {
-        let request_id_i64 = i64::from(request_id);
-        let user_id = {
-            let _guard = self.lock_request_message(request_id_i64).await;
-            let Some(user_id) = self.close_request_row(request_id).await? else {
-                return Ok(false);
-            };
-            if let Err(err) = self.delete_card_locked(request_id_i64).await {
-                tracing::warn!(%err, request_id, "Karte beim stillen Schließen nicht gelöscht");
+        match self.close_request_row(request_id).await? {
+            CloseState::ClosedNow(user_id) => {
+                self.mirror_to_website(MirrorOpts {
+                    request_id: i64::from(request_id),
+                    ..MirrorOpts::default()
+                });
+                self.clean_up_closed(request_id, user_id).await?;
+                Ok(true)
             }
-            user_id
-        };
-        if !self.user_has_other_open_activity(user_id, request_id).await {
-            if let Ok(user) = pg_i64_to_u64(user_id, "discord_user_id") {
-                self.remove_role_if_present(
-                    self.guild_id,
-                    user,
-                    COACHING_ACTIVE_ROLE_ID,
-                    "Coaching-Anfrage still geschlossen",
-                )
-                .await;
-                sqlx::query(
-                    r#"
-                    UPDATE coaching.requests
-                       SET role_removed_at = COALESCE(role_removed_at, $1)
-                     WHERE bot_request_id = $2
-                    "#,
-                )
-                .bind(self.now())
-                .bind(request_id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+            CloseState::ClosedBefore(user_id) => {
+                self.clean_up_closed(request_id, user_id).await?;
+                Ok(false)
             }
+            CloseState::NotSilent => Ok(false),
         }
-        self.close_request_thread(request_id).await;
-        self.mirror_to_website(MirrorOpts {
-            request_id: request_id_i64,
-            ..MirrorOpts::default()
-        });
-        Ok(true)
     }
+}
+
+enum CloseState {
+    ClosedNow(i64),
+    ClosedBefore(i64),
+    NotSilent,
 }

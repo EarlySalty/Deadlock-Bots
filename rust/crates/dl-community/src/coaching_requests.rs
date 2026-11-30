@@ -2159,7 +2159,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
-               AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+               AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
                    SELECT 1
@@ -2278,7 +2278,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                           FROM coaching.requests
                          WHERE discord_user_id = $1
                            AND bot_request_id IS DISTINCT FROM $2
-                           AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+                           AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
                     ) OR EXISTS (
                         SELECT 1
                           FROM coaching.sessions
@@ -2321,7 +2321,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                        role_removed_at = COALESCE(role_removed_at, $2),
                        updated_at = $3
                  WHERE bot_request_id = $4
-                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+                   AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
                 "#,
             )
             .bind(request_status)
@@ -3926,6 +3926,7 @@ mod pg_tests {
         threads_created: Mutex<Vec<(u64, String)>>,
         existing_threads: Mutex<BTreeSet<u64>>,
         locked_threads: Mutex<Vec<u64>>,
+        failing_thread_locks: Mutex<BTreeSet<u64>>,
         unarchived_threads: Mutex<Vec<u64>>,
         dm_messages: Mutex<Vec<DmCall>>,
         dm_outcomes: Mutex<std::collections::HashMap<u64, DmOutcome>>,
@@ -4210,6 +4211,14 @@ mod pg_tests {
         }
 
         async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+            if self
+                .failing_thread_locks
+                .lock()
+                .expect("failing_thread_locks lock")
+                .contains(&thread_id)
+            {
+                return Err(format!("lock failed for {thread_id}"));
+            }
             self.events
                 .lock()
                 .expect("events lock")

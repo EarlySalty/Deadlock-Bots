@@ -278,7 +278,7 @@ impl CoachingRequests {
         self.post_card_for(request_id).await?;
         let open = sqlx::query_scalar::<_, bool>(
             r#"
-            SELECT COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid', 'closed')
+            SELECT COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
               FROM coaching.requests
              WHERE bot_request_id = $1
             "#,

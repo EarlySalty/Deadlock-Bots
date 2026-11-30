@@ -1014,7 +1014,7 @@ async fn silent_close_schliesst_still_und_ist_idempotent() {
     .expect("request row");
     assert_eq!(
         row.get::<Option<String>, _>("status").as_deref(),
-        Some("closed")
+        Some("cancelled")
     );
     assert_eq!(
         row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("silent_closed_at"),
@@ -1061,7 +1061,61 @@ async fn silent_close_schliesst_still_und_ist_idempotent() {
         port.locked_threads
             .lock()
             .expect("locked_threads lock")
-            .len(),
-        1
+            .clone(),
+        vec![thread_id, thread_id]
+    );
+}
+
+#[tokio::test]
+async fn silent_close_wiederholt_fehlgeschlagenes_thread_schliessen() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "silent-retry").await;
+    port.failing_thread_locks
+        .lock()
+        .expect("failing_thread_locks lock")
+        .insert(thread_id);
+
+    assert!(coaching.silent_close(request_id).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1"
+        )
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("status"),
+        "cancelled"
+    );
+    assert!(port
+        .locked_threads
+        .lock()
+        .expect("locked_threads lock")
+        .is_empty());
+
+    port.failing_thread_locks
+        .lock()
+        .expect("failing_thread_locks lock")
+        .clear();
+    assert_eq!(coaching.silent_close(request_id).await, Ok(false));
+    assert_eq!(
+        port.locked_threads
+            .lock()
+            .expect("locked_threads lock")
+            .clone(),
+        vec![thread_id]
+    );
+
+    let other = create_new_flow_request(&coaching, "silent-other").await;
+    sqlx::query("UPDATE coaching.requests SET status = 'completed' WHERE bot_request_id = $1")
+        .bind(other)
+        .execute(db.pool())
+        .await
+        .expect("complete other");
+    let deleted_before = port.deleted.lock().expect("deleted lock").len();
+    assert_eq!(coaching.silent_close(other).await, Ok(false));
+    assert_eq!(
+        port.deleted.lock().expect("deleted lock").len(),
+        deleted_before
     );
 }
