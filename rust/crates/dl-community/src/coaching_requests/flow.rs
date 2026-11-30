@@ -29,7 +29,7 @@ pub(super) fn card_components(request_id: i64) -> Value {
     json!([{ "type": 1, "components": buttons }])
 }
 
-fn dm_buttons(request_id: i64) -> Value {
+pub(super) fn dm_buttons(request_id: i64) -> Value {
     let mut buttons = claim_action_buttons(request_id, 0);
     buttons.truncate(2);
     json!([{ "type": 1, "components": buttons }])
@@ -58,13 +58,13 @@ fn precheck_for_text(summary: PrecheckSummary) -> texts::PrecheckSummary {
     }
 }
 
-struct SuggestionFacts {
-    player: String,
-    hero: Option<String>,
+pub(super) struct SuggestionFacts {
+    pub(super) player: String,
+    pub(super) hero: Option<String>,
     rank_word: String,
-    rank: String,
-    experience_key: Option<String>,
-    time_keys: Vec<String>,
+    pub(super) rank: String,
+    pub(super) experience_key: Option<String>,
+    pub(super) time_keys: Vec<String>,
     preferred_coach_id: Option<String>,
     cycle: i32,
 }
@@ -304,7 +304,10 @@ impl CoachingRequests {
         self.send_suggestions(request_id, steam_linked).await
     }
 
-    async fn suggestion_facts(&self, request_id: i32) -> Result<SuggestionFacts, String> {
+    pub(super) async fn suggestion_facts(
+        &self,
+        request_id: i32,
+    ) -> Result<SuggestionFacts, String> {
         let row = sqlx::query(
             r#"
             SELECT discord_user_id,

@@ -1,0 +1,387 @@
+use super::flow_tests::{create_new_flow_request, flow_coaching};
+use super::*;
+use crate::coaching_rework::texts;
+use chrono::Duration;
+
+const COACH_A: u64 = 111;
+const COACH_B: u64 = 333;
+const PLAYER: u64 = 900;
+
+fn click(custom_id: String, user_id: u64) -> BridgeInteraction {
+    BridgeInteraction {
+        custom_id,
+        user_id,
+        guild_id: 1,
+        channel_id: 500,
+        ..BridgeInteraction::default()
+    }
+}
+
+fn handler(coaching: &Arc<CoachingRequests>) -> CoachingHandler {
+    CoachingHandler {
+        coaching: coaching.clone(),
+    }
+}
+
+async fn seed_two_coaches(db: &TestDb) {
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.coaches(id, discord_user_id, display_name, status)
+        VALUES ('web-a', 111, 'A', 'active'),
+               ('web-b', 333, 'B', 'active')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed coaches");
+}
+
+async fn chain_rows(db: &TestDb, request_id: i32) -> Vec<(String, String, i32)> {
+    sqlx::query_as::<_, (String, String, i32)>(
+        r#"
+        SELECT coach_discord_id, kind, cycle
+          FROM coaching.suggestion_log
+         WHERE bot_request_id = $1 AND kind IN ('assignment', 'handoff', 'owner_fallback')
+         ORDER BY sent_at, id
+        "#,
+    )
+    .bind(request_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("chain rows")
+}
+
+fn dm_count(port: &MockCoachingPort) -> usize {
+    port.dm_messages.lock().expect("dm_messages lock").len()
+}
+
+fn post_count(port: &MockCoachingPort) -> usize {
+    port.posted.lock().expect("posted lock").len()
+}
+
+fn last_dm(port: &MockCoachingPort) -> (u64, CoachingDmIntent, Map<String, Value>) {
+    port.dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .last()
+        .cloned()
+        .expect("dm sent")
+}
+
+fn button_ids(body: &Map<String, Value>) -> Vec<String> {
+    body["components"][0]["components"]
+        .as_array()
+        .map(|buttons| {
+            buttons
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn content(body: &Map<String, Value>) -> String {
+    body.get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn request_state(
+    db: &TestDb,
+    request_id: i32,
+) -> (
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    sqlx::query_as(
+        r#"
+        SELECT COALESCE(status, ''), reminder_14_sent_at, silent_closed_at
+          FROM coaching.requests
+         WHERE bot_request_id = $1
+        "#,
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request state")
+}
+
+#[tokio::test]
+async fn zuweisung_ab_tag_sieben_naechster_nach_keine_zeit_und_24h_dann_owner_dann_nichts() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "assign-1").await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+
+    clock.advance(Duration::days(7) - Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    assert!(chain_rows(&db, request_id).await.is_empty());
+    assert_eq!(dm_count(&port), 0);
+
+    clock.advance(Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    let rows = chain_rows(&db, request_id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "assignment");
+    let first: u64 = rows[0].0.parse().expect("coach id");
+    assert_eq!(dm_count(&port), 1);
+    let (recipient, intent, body) = last_dm(&port);
+    assert_eq!((recipient, intent), (first, CoachingDmIntent::CoachDuty));
+    assert!(content(&body).starts_with("Die Anfrage von"));
+    assert_eq!(
+        button_ids(&body),
+        vec![
+            format!("coach_claim_{request_id}"),
+            format!("coach_notime_{request_id}")
+        ]
+    );
+    let respond_by = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        "SELECT respond_by FROM coaching.suggestion_log WHERE bot_request_id = $1 AND kind = 'assignment'",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("respond_by");
+    assert_eq!(respond_by, Some(clock.now() + Duration::hours(24)));
+
+    handler(&coaching)
+        .handle(click(format!("coach_notime_{request_id}"), first))
+        .await;
+    coaching.run_coaching_tick().await;
+    let rows = chain_rows(&db, request_id).await;
+    assert_eq!(rows.len(), 2);
+    let second: u64 = rows[1].0.parse().expect("coach id");
+    assert_ne!(second, first);
+    assert_eq!(last_dm(&port).0, second);
+
+    clock.advance(Duration::hours(23));
+    coaching.run_coaching_tick().await;
+    assert_eq!(dm_count(&port), 2);
+    clock.advance(Duration::hours(1));
+    coaching.run_coaching_tick().await;
+    let rows = chain_rows(&db, request_id).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[2],
+        (
+            OWNER_EXCLUDE_ID.to_string(),
+            "owner_fallback".to_string(),
+            0
+        )
+    );
+    let (owner, _, owner_body) = last_dm(&port);
+    assert_eq!(owner, OWNER_EXCLUDE_ID);
+    assert!(content(&owner_body).contains("Sie liegt jetzt bei dir."));
+
+    let posts = post_count(&port);
+    for _ in 0..3 {
+        clock.advance(Duration::days(2));
+        coaching.run_coaching_tick().await;
+    }
+    assert_eq!(dm_count(&port), 3);
+    assert_eq!(post_count(&port), posts);
+    assert_eq!(chain_rows(&db, request_id).await.len(), 3);
+}
+
+#[tokio::test]
+async fn offene_anfrage_an_tag_sechzig_wird_nicht_geschlossen_und_bekommt_keine_nachricht() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "open-60").await;
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+    assert_eq!(chain_rows(&db, request_id).await.len(), 1);
+    let dms = dm_count(&port);
+    let posts = post_count(&port);
+
+    clock.advance(Duration::days(53));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    assert_eq!(dm_count(&port), dms);
+    assert_eq!(post_count(&port), posts);
+    let (status, _, closed) = request_state(&db, request_id).await;
+    assert_eq!(status, "analyzed");
+    assert_eq!(closed, None);
+}
+
+async fn claim(coaching: &Arc<CoachingRequests>, request_id: i32, coach: u64) {
+    let reply = handler(coaching)
+        .handle(click(format!("coach_claim_{request_id}"), coach))
+        .await;
+    assert!(reply
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+}
+
+fn reminders_posted(port: &MockCoachingPort) -> Vec<Vec<u64>> {
+    port.posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| content(&call.body).contains("seit 14 Tagen angenommen"))
+        .map(|call| call.mention_users.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_erster_annahme() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "claimed-1").await;
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+
+    clock.set(claimed_at + Duration::days(14) - Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    assert!(reminders_posted(&port).is_empty());
+    clock.set(claimed_at + Duration::days(14));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    assert_eq!(reminders_posted(&port), vec![vec![COACH_A, PLAYER]]);
+    assert!(request_state(&db, request_id).await.1.is_some());
+
+    let dms = dm_count(&port);
+    clock.set(claimed_at + Duration::days(21));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    assert_eq!(
+        chain_rows(&db, request_id).await,
+        vec![(COACH_B.to_string(), "handoff".to_string(), 0)]
+    );
+    assert_eq!(dm_count(&port), dms + 1);
+    let (recipient, intent, body) = last_dm(&port);
+    assert_eq!((recipient, intent), (COACH_B, CoachingDmIntent::CoachDuty));
+    assert!(content(&body).starts_with("Das Coaching von"));
+    assert_eq!(
+        button_ids(&body),
+        vec![
+            format!("coach_handoff_claim_{request_id}"),
+            format!("coach_handoff_notime_{request_id}")
+        ]
+    );
+
+    let stranger = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_A))
+        .await;
+    assert_eq!(
+        stranger.content.as_deref(),
+        Some("Diese Anfrage ist bereits vergeben.")
+    );
+    clock.advance(Duration::hours(2));
+    let taken = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_B))
+        .await;
+    assert!(taken
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    let again = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_B))
+        .await;
+    assert_eq!(
+        again.content.as_deref(),
+        Some("Diese Anfrage ist bereits vergeben.")
+    );
+    let sessions = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT coach_id, status, end_reason FROM coaching.sessions WHERE bot_request_id = $1 ORDER BY created_at",
+    )
+    .bind(request_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("sessions");
+    assert_eq!(
+        sessions,
+        vec![
+            (
+                COACH_A.to_string(),
+                "aborted".to_string(),
+                Some("released".to_string())
+            ),
+            (COACH_B.to_string(), "active".to_string(), None),
+        ]
+    );
+
+    clock.set(claimed_at + Duration::days(30) - Duration::minutes(1));
+    coaching.run_coaching_tick().await;
+    assert_eq!(request_state(&db, request_id).await.0, "matched");
+    let dms = dm_count(&port);
+    let posts = post_count(&port);
+    clock.set(claimed_at + Duration::days(30));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    let (status, _, closed) = request_state(&db, request_id).await;
+    assert_eq!(status, "cancelled");
+    assert_eq!(closed, Some(claimed_at + Duration::days(30)));
+    assert_eq!(dm_count(&port), dms);
+    assert_eq!(post_count(&port), posts);
+}
+
+#[tokio::test]
+async fn keine_zeit_bei_weitergabe_fragt_den_naechsten_und_am_ende_den_owner() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "handoff-notime").await;
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    clock.set(claimed_at + Duration::days(21));
+    coaching.run_coaching_tick().await;
+    let reply = handler(&coaching)
+        .handle(click(format!("coach_handoff_notime_{request_id}"), COACH_B))
+        .await;
+    assert_eq!(reply.content.as_deref(), Some(texts::handoff_declined()));
+    coaching.run_coaching_tick().await;
+    assert_eq!(
+        chain_rows(&db, request_id).await,
+        vec![
+            (COACH_B.to_string(), "handoff".to_string(), 0),
+            (OWNER_EXCLUDE_ID.to_string(), "handoff".to_string(), 0),
+        ]
+    );
+    assert_eq!(last_dm(&port).0, OWNER_EXCLUDE_ID);
+    let dms = dm_count(&port);
+    clock.advance(Duration::days(2));
+    coaching.run_coaching_tick().await;
+    assert_eq!(dm_count(&port), dms);
+}
+
+#[tokio::test]
+async fn freigabe_startet_die_fristen_neu() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "restart-1").await;
+    let start = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    clock.set(start + Duration::days(14));
+    coaching.run_coaching_tick().await;
+    assert_eq!(reminders_posted(&port).len(), 1);
+
+    clock.set(start + Duration::days(15));
+    handler(&coaching)
+        .handle(click(
+            format!("coach_release_{request_id}_{PLAYER}"),
+            COACH_A,
+        ))
+        .await;
+    let (status, reminder, _) = request_state(&db, request_id).await;
+    assert_eq!((status.as_str(), reminder), ("analyzed", None));
+    clock.set(start + Duration::days(16));
+    claim(&coaching, request_id, COACH_B).await;
+
+    clock.set(start + Duration::days(29));
+    coaching.run_coaching_tick().await;
+    assert_eq!(reminders_posted(&port).len(), 1);
+    clock.set(start + Duration::days(30));
+    coaching.run_coaching_tick().await;
+    assert_eq!(request_state(&db, request_id).await.0, "matched");
+    assert_eq!(reminders_posted(&port).len(), 2);
+    assert_eq!(reminders_posted(&port)[1], vec![COACH_B, PLAYER]);
+    clock.set(start + Duration::days(37));
+    coaching.run_coaching_tick().await;
+    assert_eq!(
+        chain_rows(&db, request_id).await,
+        vec![(OWNER_EXCLUDE_ID.to_string(), "handoff".to_string(), 1)]
+    );
+}

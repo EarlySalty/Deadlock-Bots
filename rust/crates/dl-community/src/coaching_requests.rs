@@ -35,6 +35,7 @@ use crate::db::{
 
 mod claim;
 mod completion;
+mod deadline_runner;
 mod flow;
 
 use flow::{card_components, CardLocation};
@@ -1102,6 +1103,8 @@ pub struct CoachingRequests {
     /// wie wenn `website_client._token()` leer ist.
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     pub clock: Arc<dyn Clock>,
+    handoff_lock: tokio::sync::Mutex<()>,
+    close_retries: std::sync::Mutex<std::collections::HashSet<i32>>,
 }
 
 impl CoachingRequests {
@@ -1131,6 +1134,8 @@ impl CoachingRequests {
             website,
             clock,
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            handoff_lock: tokio::sync::Mutex::new(()),
+            close_retries: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -2768,6 +2773,16 @@ impl InteractionHandler for CoachingHandler {
             );
         }
 
+        if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_claim_") {
+            let request_id: i64 = rest.parse().unwrap_or(0);
+            return c.claim_handoff(request_id, interaction.user_id).await;
+        }
+
+        if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_notime_") {
+            let request_id: i64 = rest.parse().unwrap_or(0);
+            return c.decline_handoff(request_id, interaction.user_id).await;
+        }
+
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_notime_") {
             let request_id: i64 = rest.parse().unwrap_or(0);
             if !c.interaction_is_coach(&interaction).await {
@@ -3401,6 +3416,15 @@ pub fn spawn(
         }
     });
 
+    let ticker = coaching.clone();
+    let tick_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        loop {
+            ticker.run_coaching_tick().await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+
     let mut voice_events = dispatcher.subscribe_voice();
     let voice_task = tokio::spawn(async move {
         loop {
@@ -3432,7 +3456,7 @@ pub fn spawn(
         }
     });
 
-    vec![poll_task, voice_task]
+    vec![poll_task, tick_task, voice_task]
 }
 
 #[cfg(test)]
@@ -6352,5 +6376,6 @@ mod pg_tests {
         assert_eq!(status, "matched");
     }
 
+    mod deadline_tests;
     mod flow_tests;
 }

@@ -4,6 +4,8 @@ use crate::coaching_rework::cycle;
 use crate::coaching_rework::suggestion_log::LogKind;
 use crate::coaching_rework::texts;
 
+const RELEASED_END_REASON: &str = "released";
+
 fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
@@ -25,10 +27,10 @@ enum TakeMode {
     Transfer,
 }
 
-struct ActiveSession {
-    id: String,
-    coach_id: Option<u64>,
-    thread_id: Option<u64>,
+pub(super) struct ActiveSession {
+    pub(super) id: String,
+    pub(super) coach_id: Option<u64>,
+    pub(super) thread_id: Option<u64>,
 }
 
 struct ThreadFacts {
@@ -65,7 +67,10 @@ impl CoachingRequests {
         )
     }
 
-    async fn active_session(&self, request_id: i32) -> Result<Option<ActiveSession>, String> {
+    pub(super) async fn active_session(
+        &self,
+        request_id: i32,
+    ) -> Result<Option<ActiveSession>, String> {
         let row = sqlx::query(&format!(
             r#"
             SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id, s.discord_thread_id
@@ -113,7 +118,7 @@ impl CoachingRequests {
                     r#"
                     UPDATE coaching.sessions
                        SET status = 'aborted',
-                           end_reason = 'released',
+                           end_reason = $3,
                            completed_at = $1
                      WHERE bot_request_id = $2
                        AND status = 'active'
@@ -121,6 +126,7 @@ impl CoachingRequests {
                 )
                 .bind(now)
                 .bind(request_id)
+                .bind(RELEASED_END_REASON)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
@@ -485,7 +491,7 @@ impl CoachingRequests {
             r#"
             UPDATE coaching.sessions
                SET status = 'aborted',
-                   end_reason = 'released',
+                   end_reason = $3,
                    completed_at = $1
              WHERE id = $2
                AND status = 'active'
@@ -493,6 +499,7 @@ impl CoachingRequests {
         )
         .bind(now)
         .bind(session_id)
+        .bind(RELEASED_END_REASON)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?

@@ -97,6 +97,13 @@ Für ein weiteres Coaching stell einfach eine neue Anfrage.";
 
 pub const ONBOARDING_REMINDER: &str = "Hey {coach_name}, dein Coach-Profil ist noch nicht vollständig. Trag Main Heroes, Wunsch-Helden, Rangbereich, Erfahrung und Zeiten ein, dann bekommst du Anfragen, die zu dir passen: https://deutsche-deadlock-community.de/coaching/coach/profil";
 
+pub const BUTTON_CLAIM: &str = "Coaching übernehmen";
+
+pub const BUTTON_NO_TIME: &str = "Keine Zeit";
+
+pub const HANDOFF_DECLINED: &str =
+    "Alles klar, du stehst bei dieser Anfrage unter „Keine Zeit“. Ich frage den nächsten Coach.";
+
 const DETAILS: &str = "Held: {held}
 Rang: {rang}
 Erfahrung: {erfahrung}
@@ -417,6 +424,10 @@ pub fn onboarding_reminder(coach_name: &str) -> String {
     fill(ONBOARDING_REMINDER, &[("coach_name", coach_name)])
 }
 
+pub fn handoff_declined() -> &'static str {
+    HANDOFF_DECLINED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +445,7 @@ mod tests {
             ASSIGNMENT_DM,
             HANDOFF_DM,
             OWNER_FALLBACK_DM,
+            HANDOFF_DECLINED,
             ALREADY_CLAIMED,
             THREAD_PANEL,
             THREAD_NAME,

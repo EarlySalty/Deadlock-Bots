@@ -142,6 +142,8 @@ pub async fn reopen_after_release(
                reserved_until = NULL,
                cycle = cycle + 1,
                claimed_at = NULL,
+               reminder_14_sent_at = NULL,
+               handoff_21_at = NULL,
                deadline_start_at = $1,
                updated_at = $1
          WHERE bot_request_id = $2
