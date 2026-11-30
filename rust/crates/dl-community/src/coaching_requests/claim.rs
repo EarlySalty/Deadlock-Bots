@@ -54,10 +54,17 @@ impl CoachingRequests {
         if interaction.guild_id != 0 && interaction.role_ids.contains(&COACH_ROLE_ID) {
             return true;
         }
-        self.port
+        match self
+            .port
             .member_role_ids(self.interaction_guild(interaction), interaction.user_id)
             .await
-            .contains(&COACH_ROLE_ID)
+        {
+            Ok(roles) => roles.contains(&COACH_ROLE_ID),
+            Err(err) => {
+                tracing::warn!(%err, user_id = interaction.user_id, "Coach-Rolle nicht lesbar");
+                false
+            }
+        }
     }
 
     pub(super) async fn uses_new_flow(&self, request_id: i64) -> bool {
@@ -140,7 +147,12 @@ impl CoachingRequests {
                    assigned_coach_id = $4,
                    reserved_until = NULL,
                    claimed_at = $1,
-                   first_claimed_at = COALESCE(first_claimed_at, $1),
+                   first_claimed_at = CASE
+                       WHEN first_claimed_at IS NULL
+                         OR (status = 'analyzed' AND first_claimed_at < deadline_start_at)
+                       THEN $1
+                       ELSE first_claimed_at
+                   END,
                    updated_at = $1
              WHERE bot_request_id = $2
                AND {status_filter}

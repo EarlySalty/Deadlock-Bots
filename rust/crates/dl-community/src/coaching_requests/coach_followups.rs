@@ -134,11 +134,37 @@ impl CoachingRequests {
     }
 
     pub(super) async fn onboard_new_coach(&self, user_id: u64) -> Result<(), String> {
-        if user_id == OWNER_EXCLUDE_ID || !self.launch_step_done(WELCOME_EXISTING_STEP).await? {
+        if user_id == OWNER_EXCLUDE_ID {
+            return Ok(());
+        }
+        let welcome_done = self.launch_step_done(WELCOME_EXISTING_STEP).await?;
+        if !welcome_done && !self.launch_step_done(LAUNCH_ANCHOR_STEP).await? {
             return Ok(());
         }
         self.ensure_onboarding_row(user_id, self.now()).await?;
+        if !welcome_done || self.held_before_launch(user_id).await? {
+            return Ok(());
+        }
         self.send_welcome(user_id).await
+    }
+
+    async fn held_before_launch(&self, user_id: u64) -> Result<bool, String> {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT o.role_seen_at <= COALESCE(
+                (SELECT started_at FROM coaching.launch_steps WHERE step = $2),
+                '-infinity'::timestamptz
+            )
+              FROM coaching.coach_onboarding o
+             WHERE o.coach_discord_id = $1
+            "#,
+        )
+        .bind(user_id.to_string())
+        .bind(LAUNCH_ANCHOR_STEP)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+        .map(|held| held.unwrap_or(false))
     }
 
     pub(crate) async fn coach_name(&self, user_id: u64) -> String {
@@ -241,7 +267,7 @@ impl CoachingRequests {
             return Ok(());
         }
         let welcomed = self.welcomed_coaches().await?;
-        for user_id in self.port.coach_member_ids(self.guild_id).await {
+        for user_id in self.port.coach_member_ids(self.guild_id).await? {
             if welcomed.contains(&user_id) {
                 continue;
             }
@@ -275,7 +301,7 @@ impl CoachingRequests {
                 .filter(|profile| profile_complete(profile))
                 .map(|profile| profile.discord_id)
                 .collect();
-        let members = self.port.coach_member_ids(self.guild_id).await;
+        let members = self.port.coach_member_ids(self.guild_id).await?;
         Ok(ids
             .iter()
             .filter_map(|id| id.trim().parse::<u64>().ok())

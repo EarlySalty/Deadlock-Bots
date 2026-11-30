@@ -186,7 +186,8 @@ impl CoachingRequests {
     async fn earlier_close_state(&self, request_id: i32) -> Result<CloseState, String> {
         let row = sqlx::query_as::<_, (i64, bool)>(
             r#"
-            SELECT discord_user_id, silent_closed_at IS NOT NULL
+            SELECT discord_user_id,
+                   silent_closed_at IS NOT NULL AND close_cleanup_done_at IS NULL
               FROM coaching.requests
              WHERE bot_request_id = $1
             "#,
@@ -219,7 +220,7 @@ impl CoachingRequests {
             COACHING_ACTIVE_ROLE_ID,
             "Coaching-Anfrage still geschlossen",
         )
-        .await;
+        .await?;
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -242,7 +243,20 @@ impl CoachingRequests {
         };
         let role = self.release_role_after_close(user_id, request_id).await;
         let thread = self.lock_request_thread(request_id).await;
-        card.and(role).and(thread)
+        card.and(role).and(thread)?;
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET close_cleanup_done_at = COALESCE(close_cleanup_done_at, $1)
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(self.now())
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn silent_close(&self, request_id: i32) -> Result<bool, String> {

@@ -241,7 +241,12 @@ fn role_restore_players(
 ) -> Vec<u64> {
     open.iter()
         .map(|request| request.discord_user_id)
-        .chain(hanging.iter().map(|h| h.request.discord_user_id))
+        .chain(
+            hanging
+                .iter()
+                .filter(|h| h.coach_discord_id.is_some())
+                .map(|h| h.request.discord_user_id),
+        )
         .chain(migrated)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -326,6 +331,23 @@ impl LaunchPlan {
                 )
             },
         );
+        let manual: Vec<&HangingRequest> = self
+            .hanging_requests
+            .iter()
+            .filter(|hanging| hanging.coach_discord_id.is_none())
+            .collect();
+        push_section(
+            &mut out,
+            "Needs manual action, hanging legacy requests whose coach is unknown (skipped)",
+            &manual,
+            |hanging| {
+                format!(
+                    "{}, session {}",
+                    describe_request(&hanging.request),
+                    hanging.session_id
+                )
+            },
+        );
         push_section(
             &mut out,
             "Players who get the active coaching role back",
@@ -382,11 +404,18 @@ mod tests {
         let plan = LaunchPlan {
             test_request: Some(request(76, 5)),
             open_requests: vec![request(10, 900)],
-            hanging_requests: vec![HangingRequest {
-                request: request(20, 901),
-                session_id: "sess-20".to_string(),
-                coach_discord_id: Some(111),
-            }],
+            hanging_requests: vec![
+                HangingRequest {
+                    request: request(20, 901),
+                    session_id: "sess-20".to_string(),
+                    coach_discord_id: Some(111),
+                },
+                HangingRequest {
+                    request: request(21, 903),
+                    session_id: "sess-21".to_string(),
+                    coach_discord_id: None,
+                },
+            ],
             role_restore_players: vec![900, 901],
             old_cards: vec![OldCard {
                 bot_request_id: 10,
@@ -402,6 +431,7 @@ mod tests {
             "new card in the request channel: 1\n- #10 player 900 (user900)",
             "#20 player 901 (user901), status analyzed, hero Haze, rank Oracle 3, created unknown, session sess-20, coach 111",
             "role back: 2\n- 900\n- 901",
+            "coach is unknown (skipped): 1\n- #21 player 903 (user903), status analyzed, hero Haze, rank Oracle 3, created unknown, session sess-21",
             "#10 message 4242 (status analyzed)",
             "collected DM: 2\n- 111\n- 222",
             "welcome DM: 1\n- 333",

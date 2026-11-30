@@ -1012,9 +1012,8 @@ pub trait CoachingPort: Send + Sync {
         message_id: u64,
         body: Map<String, Value>,
     ) -> Result<(), String>;
-    /// Coach-Kandidaten: Mitglieder der Coach-Rolle (ohne Bots/Owner).
-    async fn coach_member_ids(&self, guild_id: u64) -> Vec<u64>;
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64>;
+    async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String>;
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String;
     async fn member_is_admin(&self, guild_id: u64, user_id: u64) -> bool;
     /// Anfrage-Nachricht senden; `body` ist der fertige Components-V2-Payload,
@@ -1034,8 +1033,20 @@ pub trait CoachingPort: Send + Sync {
     );
     async fn send_channel_text(&self, channel_id: u64, content: &str);
     async fn send_dm(&self, user_id: u64, content: &str) -> bool;
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str);
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str);
+    async fn add_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String>;
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String>;
     /// Voice-Channel des Mitglieds, falls es in einem VC unter `category_id`
     /// sitzt; sonst `None` (für die Coaching-Voice-Erkennung).
     async fn member_voice_channel_in_category(
@@ -1108,7 +1119,6 @@ pub struct CoachingRequests {
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     pub clock: Arc<dyn Clock>,
     handoff_lock: tokio::sync::Mutex<()>,
-    close_retries: std::sync::Mutex<std::collections::HashSet<i32>>,
 }
 
 impl CoachingRequests {
@@ -1139,7 +1149,6 @@ impl CoachingRequests {
             clock,
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             handoff_lock: tokio::sync::Mutex::new(()),
-            close_retries: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1639,7 +1648,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         .execute(&self.pool)
         .await
         .map_err(|err| err.to_string())?;
-        self.add_role_if_missing(
+        self.add_role_logged(
             self.guild_id,
             request.user_id,
             COACHING_ACTIVE_ROLE_ID,
@@ -2051,13 +2060,17 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             let Some(user_id) = pg_i64_to_u64(row.discord_user_id, "discord_user_id").ok() else {
                 continue;
             };
-            self.remove_role_if_present(
-                guild_id,
-                user_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching-Rolle abgelaufen (48h)",
-            )
-            .await;
+            if !self
+                .remove_role_logged(
+                    guild_id,
+                    user_id,
+                    COACHING_ACTIVE_ROLE_ID,
+                    "Coaching-Rolle abgelaufen (48h)",
+                )
+                .await
+            {
+                continue;
+            }
             let _ = sqlx::query!(
                 r#"
                 UPDATE coaching.requests
@@ -2118,13 +2131,17 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             let Some(user_id) = pg_i64_to_u64(user_id_i64, "discord_user_id").ok() else {
                 continue;
             };
-            self.remove_role_if_present(
-                guild_id,
-                user_id,
-                COACHING_REWARD_ROLE_ID,
-                "Coaching Reward-Rolle abgelaufen (5 Tage)",
-            )
-            .await;
+            if !self
+                .remove_role_logged(
+                    guild_id,
+                    user_id,
+                    COACHING_REWARD_ROLE_ID,
+                    "Coaching Reward-Rolle abgelaufen (5 Tage)",
+                )
+                .await
+            {
+                continue;
+            }
             let _ = sqlx::query!(
                 r#"
                 UPDATE coaching.sessions
@@ -2307,14 +2324,14 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                     _ => true,
                 };
                 if !still_has_open_activity {
-                    self.remove_role_if_present(
-                        self.guild_id,
-                        user_id,
-                        COACHING_ACTIVE_ROLE_ID,
-                        "Coaching-Anfrage automatisch geschlossen",
-                    )
-                    .await;
-                    role_actually_removed = true;
+                    role_actually_removed = self
+                        .remove_role_logged(
+                            self.guild_id,
+                            user_id,
+                            COACHING_ACTIVE_ROLE_ID,
+                            "Coaching-Anfrage automatisch geschlossen",
+                        )
+                        .await;
                 }
             }
         }
@@ -2513,14 +2530,14 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
         let coach_name = self.port.member_display_name(guild, coach_id).await;
 
-        self.remove_role_if_present(
+        self.remove_role_logged(
             guild,
             session.user_id,
             COACHING_ACTIVE_ROLE_ID,
             "Coaching Session beendet",
         )
         .await;
-        self.add_role_if_missing(
+        self.add_role_logged(
             guild,
             session.user_id,
             COACHING_REWARD_ROLE_ID,
@@ -2568,17 +2585,30 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         true
     }
 
-    async fn member_has_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> bool {
-        self.port
+    async fn member_has_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+    ) -> Result<bool, String> {
+        Ok(self
+            .port
             .member_role_ids(guild_id, user_id)
-            .await
-            .contains(&role_id)
+            .await?
+            .contains(&role_id))
     }
 
-    async fn add_role_if_missing(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        if !self.member_has_role(guild_id, user_id, role_id).await {
-            self.port.add_role(guild_id, user_id, role_id, reason).await;
+    async fn add_role_if_missing(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        if self.member_has_role(guild_id, user_id, role_id).await? {
+            return Ok(());
         }
+        self.port.add_role(guild_id, user_id, role_id, reason).await
     }
 
     async fn remove_role_if_present(
@@ -2587,11 +2617,40 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         user_id: u64,
         role_id: u64,
         reason: &str,
-    ) {
-        if self.member_has_role(guild_id, user_id, role_id).await {
-            self.port
-                .remove_role(guild_id, user_id, role_id, reason)
-                .await;
+    ) -> Result<(), String> {
+        if !self.member_has_role(guild_id, user_id, role_id).await? {
+            return Ok(());
+        }
+        self.port
+            .remove_role(guild_id, user_id, role_id, reason)
+            .await
+    }
+
+    async fn add_role_logged(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        if let Err(err) = self
+            .add_role_if_missing(guild_id, user_id, role_id, reason)
+            .await
+        {
+            tracing::warn!(%err, user_id, role_id, "Coaching-Rolle konnte nicht vergeben werden");
+        }
+    }
+
+    async fn remove_role_logged(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> bool {
+        match self
+            .remove_role_if_present(guild_id, user_id, role_id, reason)
+            .await
+        {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, user_id, role_id, "Coaching-Rolle konnte nicht entfernt werden");
+                false
+            }
         }
     }
 }
@@ -2977,7 +3036,7 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
                 );
             }
-            c.add_role_if_missing(
+            c.add_role_logged(
                 interaction.guild_id,
                 request.user_id,
                 COACHING_ACTIVE_ROLE_ID,
@@ -3298,7 +3357,7 @@ impl InteractionHandler for CoachingHandler {
                 .execute(&c.pool)
                 .await;
             }
-            c.remove_role_if_present(
+            c.remove_role_logged(
                 interaction.guild_id,
                 author_id,
                 COACHING_ACTIVE_ROLE_ID,
@@ -3966,6 +4025,26 @@ mod pg_tests {
         events: Mutex<Vec<String>>,
         voice_channels: Mutex<std::collections::HashMap<u64, u64>>,
         role_guilds: Mutex<Vec<u64>>,
+        role_errors: Mutex<BTreeSet<u64>>,
+        coach_ids_error: std::sync::atomic::AtomicBool,
+        regular_dm_opted_out: Mutex<BTreeSet<u64>>,
+        block_next_card: std::sync::atomic::AtomicBool,
+        card_arrived: tokio::sync::Notify,
+        card_release: tokio::sync::Notify,
+    }
+
+    impl MockCoachingPort {
+        fn role_error(&self, user_id: u64) -> Result<(), String> {
+            if self
+                .role_errors
+                .lock()
+                .expect("role_errors lock")
+                .contains(&user_id)
+            {
+                return Err(format!("role call failed for {user_id}"));
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -4014,21 +4093,29 @@ mod pg_tests {
             Ok(())
         }
 
-        async fn coach_member_ids(&self, _guild_id: u64) -> Vec<u64> {
-            self.coach_ids.lock().expect("coach_ids lock").clone()
+        async fn coach_member_ids(&self, _guild_id: u64) -> Result<Vec<u64>, String> {
+            if self
+                .coach_ids_error
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("member list failed".to_string());
+            }
+            Ok(self.coach_ids.lock().expect("coach_ids lock").clone())
         }
 
-        async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+        async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
             self.role_guilds
                 .lock()
                 .expect("role_guilds lock")
                 .push(guild_id);
-            self.role_ids
+            self.role_error(user_id)?;
+            Ok(self
+                .role_ids
                 .lock()
                 .expect("role_ids lock")
                 .iter()
                 .find_map(|(id, roles)| (*id == user_id).then(|| roles.clone()))
-                .unwrap_or_default()
+                .unwrap_or_default())
         }
 
         async fn member_display_name(&self, _guild_id: u64, user_id: u64) -> String {
@@ -4099,20 +4186,36 @@ mod pg_tests {
             true
         }
 
-        async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        async fn add_role(
+            &self,
+            guild_id: u64,
+            user_id: u64,
+            role_id: u64,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.role_error(user_id)?;
             self.added_roles.lock().expect("added_roles lock").push((
                 guild_id,
                 user_id,
                 role_id,
                 reason.to_string(),
             ));
+            Ok(())
         }
 
-        async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        async fn remove_role(
+            &self,
+            guild_id: u64,
+            user_id: u64,
+            role_id: u64,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.role_error(user_id)?;
             self.removed_roles
                 .lock()
                 .expect("removed_roles lock")
                 .push((guild_id, user_id, role_id, reason.to_string()));
+            Ok(())
         }
 
         async fn member_voice_channel_in_category(
@@ -4145,6 +4248,13 @@ mod pg_tests {
             _files: Vec<RequestAttachment>,
             mention_users: Vec<u64>,
         ) -> Result<(u64, u64), String> {
+            if self
+                .block_next_card
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.card_arrived.notify_one();
+                self.card_release.notified().await;
+            }
             let message_id = self.fresh_id();
             self.cards.lock().expect("cards lock").push(CardCall {
                 channel_id,
@@ -4285,6 +4395,15 @@ mod pg_tests {
                 .contains(&user_id)
             {
                 return Err("dm kaputt".to_string());
+            }
+            if intent == CoachingDmIntent::Regular
+                && self
+                    .regular_dm_opted_out
+                    .lock()
+                    .expect("regular_dm_opted_out lock")
+                    .contains(&user_id)
+            {
+                return Ok(DmOutcome::OptedOut);
             }
             Ok(self
                 .dm_outcomes

@@ -23,7 +23,7 @@ const LAUNCH_LOCK_KEY: i64 = 0x636f_6163_6c61_756e;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchStepOutcome {
     AlreadyDone,
-    Done { items: usize },
+    Done { items: usize, manual: Vec<String> },
     Incomplete { items: usize, failures: Vec<String> },
 }
 
@@ -43,7 +43,11 @@ fn remaining(step: &str, plan: &LaunchPlan) -> usize {
     match step {
         "close_76" => usize::from(plan.test_request.is_some()),
         "legacy_cards" => plan.open_requests.len(),
-        "legacy_threads" => plan.hanging_requests.len(),
+        "legacy_threads" => plan
+            .hanging_requests
+            .iter()
+            .filter(|hanging| hanging.coach_discord_id.is_some())
+            .count(),
         "delete_old_cards" => plan.old_cards.len(),
         "collected_dm" => plan.collected_dm_coaches.len(),
         "welcome_existing_coaches" => plan.welcome_existing_coaches.len(),
@@ -61,6 +65,7 @@ pub async fn launch_shadow(pool: &PgPool) -> Result<String, String> {
 #[derive(Default)]
 struct StepRun {
     items: usize,
+    manual: Vec<String>,
     failures: Vec<String>,
 }
 
@@ -155,12 +160,15 @@ impl CoachingRequests {
         .bind(step)
         .bind(done)
         .bind(self.now())
-        .bind(json!({ "items": run.items, "failures": run.failures }))
+        .bind(json!({ "items": run.items, "manual": run.manual, "failures": run.failures }))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(if done {
-            LaunchStepOutcome::Done { items: run.items }
+            LaunchStepOutcome::Done {
+                items: run.items,
+                manual: run.manual,
+            }
         } else {
             LaunchStepOutcome::Incomplete {
                 items: run.items,
@@ -191,7 +199,18 @@ impl CoachingRequests {
             "legacy_threads" => {
                 for hanging in &plan.hanging_requests {
                     let id = hanging.request.bot_request_id;
-                    run.record(id, self.migrate_hanging_request(hanging, launch_at).await);
+                    let Some(coach) = hanging.coach_discord_id else {
+                        run.manual.push(format!(
+                            "#{id}: coach of session {} is unknown, needs manual action",
+                            hanging.session_id
+                        ));
+                        continue;
+                    };
+                    run.record(
+                        id,
+                        self.migrate_hanging_request(hanging, coach, launch_at)
+                            .await,
+                    );
                 }
             }
             "role_back" => {
@@ -221,6 +240,10 @@ impl CoachingRequests {
                 }
             }
             _ => {
+                if let Err(err) = self.seed_onboarding_rows(launch_at).await {
+                    run.failures.push(err);
+                    return run;
+                }
                 for coach in &plan.welcome_existing_coaches {
                     run.record(coach, self.welcome_existing_coach(*coach, launch_at).await);
                 }
@@ -264,13 +287,11 @@ impl CoachingRequests {
     async fn migrate_hanging_request(
         &self,
         hanging: &HangingRequest,
+        coach: u64,
         launch_at: DateTime<Utc>,
     ) -> Result<bool, String> {
         let request_id = hanging.request.bot_request_id;
         let player = hanging.request.discord_user_id;
-        let coach = hanging
-            .coach_discord_id
-            .ok_or_else(|| "coach of the session is unknown".to_string())?;
         sqlx::query(
             "UPDATE coaching.sessions SET bot_request_id = $1 WHERE id = $2 AND bot_request_id IS NULL",
         )
@@ -345,7 +366,7 @@ impl CoachingRequests {
                 COACHING_ACTIVE_ROLE_ID,
                 "Coaching-Umstellung: Altanfrage übernommen",
             )
-            .await;
+            .await?;
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -422,9 +443,7 @@ impl CoachingRequests {
             texts::collected_dm(&name, &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"), open),
             None,
         );
-        let outcome = self
-            .send_dm_with_fallback(coach, CoachingDmIntent::Regular, body)
-            .await;
+        let outcome = self.send_coach_duty_dm(coach, body).await;
         if matches!(outcome, Ok(DmOutcome::Suppressed) | Err(_)) {
             sqlx::query("DELETE FROM coaching.launch_steps WHERE step = $1 AND started_at = $2")
                 .bind(&step)
@@ -437,6 +456,19 @@ impl CoachingRequests {
             DmOutcome::Suppressed => Err("DM suppressed".to_string()),
             _ => Ok(true),
         }
+    }
+
+    async fn seed_onboarding_rows(&self, launch_at: DateTime<Utc>) -> Result<(), String> {
+        let members = self.port.coach_member_ids(self.guild_id).await?;
+        if members.is_empty() {
+            return Err("coach role member list is empty".to_string());
+        }
+        for member in members {
+            if member != OWNER_EXCLUDE_ID {
+                self.ensure_onboarding_row(member, launch_at).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn welcome_existing_coach(

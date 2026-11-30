@@ -17,6 +17,12 @@ fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+const CARD_LOCK_NAMESPACE: i64 = 0x6361_7264;
+
+fn card_lock_key(request_id: i32) -> i64 {
+    (CARD_LOCK_NAMESPACE << 32) | i64::from(request_id as u32)
+}
+
 pub(super) fn card_components(request_id: i64) -> Value {
     let mut buttons = claim_action_buttons(request_id, 0);
     buttons.truncate(2);
@@ -187,6 +193,10 @@ impl CoachingRequests {
     pub(crate) async fn post_card_for(&self, request_id: i32) -> Result<bool, String> {
         let request_key = i64::from(request_id);
         let _message_guard = self.lock_request_message(request_key).await;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        advisory_lock(&mut tx, card_lock_key(request_id))
+            .await
+            .map_err(db_err)?;
         let row = sqlx::query(
             r#"
             SELECT COALESCE(status, '') AS status,
@@ -198,7 +208,7 @@ impl CoachingRequests {
             "#,
         )
         .bind(request_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht gefunden"))?;
@@ -242,9 +252,10 @@ impl CoachingRequests {
         .bind(message_id.to_string())
         .bind(self.now())
         .bind(request_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 
@@ -289,7 +300,7 @@ impl CoachingRequests {
         .map_err(db_err)?
         .unwrap_or(false);
         if open {
-            self.add_role_if_missing(
+            self.add_role_logged(
                 self.guild_id,
                 user_id,
                 COACHING_ACTIVE_ROLE_ID,

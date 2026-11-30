@@ -385,3 +385,142 @@ async fn freigabe_startet_die_fristen_neu() {
         vec![(OWNER_EXCLUDE_ID.to_string(), "handoff".to_string(), 1)]
     );
 }
+
+async fn handoff_marker(db: &TestDb, request_id: i32) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT handoff_21_at FROM coaching.requests WHERE bot_request_id = $1")
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("handoff marker")
+}
+
+async fn cleanup_state(
+    db: &TestDb,
+    request_id: i32,
+) -> (
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    sqlx::query_as(
+        "SELECT role_removed_at, close_cleanup_done_at FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("cleanup state")
+}
+
+#[tokio::test]
+async fn erneute_annahme_nach_freigabe_setzt_den_tag_dreissig_anker_neu() {
+    let (db, _port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "reanchor-1").await;
+    let start = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    let released = start + Duration::days(15);
+    clock.set(released);
+    handler(&coaching)
+        .handle(click(
+            format!("coach_release_{request_id}_{PLAYER}"),
+            COACH_A,
+        ))
+        .await;
+    clock.set(released + Duration::days(10));
+    claim(&coaching, request_id, COACH_B).await;
+
+    clock.set(released + Duration::days(30));
+    coaching.run_coaching_tick().await;
+    let (status, _, closed) = request_state(&db, request_id).await;
+    assert_eq!((status.as_str(), closed), ("matched", None));
+
+    clock.set(released + Duration::days(40));
+    coaching.run_coaching_tick().await;
+    let (status, _, closed) = request_state(&db, request_id).await;
+    assert_eq!(status, "cancelled");
+    assert_eq!(closed, Some(released + Duration::days(40)));
+}
+
+#[tokio::test]
+async fn weitergabe_ohne_zugestelltes_angebot_bleibt_offen_bis_zur_zustellung() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "handoff-lost").await;
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .extend([COACH_B, OWNER_EXCLUDE_ID]);
+
+    clock.set(claimed_at + Duration::days(21));
+    coaching.run_coaching_tick().await;
+    assert!(chain_rows(&db, request_id).await.is_empty());
+    assert_eq!(handoff_marker(&db, request_id).await, None);
+
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    clock.advance(Duration::minutes(5));
+    coaching.run_coaching_tick().await;
+    assert_eq!(
+        chain_rows(&db, request_id).await,
+        vec![(COACH_B.to_string(), "handoff".to_string(), 0)]
+    );
+    assert!(handoff_marker(&db, request_id).await.is_some());
+    assert_eq!(last_dm(&port).0, COACH_B);
+}
+
+#[tokio::test]
+async fn aufraeumen_nach_stillem_schliessen_ueberlebt_einen_neustart() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "cleanup-1").await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    port.role_errors
+        .lock()
+        .expect("role_errors lock")
+        .insert(PLAYER);
+
+    clock.set(claimed_at + Duration::days(30));
+    coaching.run_coaching_tick().await;
+    assert_eq!(request_state(&db, request_id).await.0, "cancelled");
+    assert_eq!(cleanup_state(&db, request_id).await, (None, None));
+    assert!(port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .is_empty());
+
+    let restarted = CoachingRequests::new_with_clock(
+        db.pool().clone(),
+        port.clone(),
+        None,
+        1,
+        None,
+        clock.clone(),
+    );
+    port.role_errors.lock().expect("role_errors lock").clear();
+    clock.advance(Duration::minutes(5));
+    restarted.run_coaching_tick().await;
+    let (role_removed, cleanup_done) = cleanup_state(&db, request_id).await;
+    assert_eq!(role_removed, Some(clock.now()));
+    assert_eq!(cleanup_done, Some(clock.now()));
+    let removed: Vec<(u64, u64)> = port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .iter()
+        .map(|(_, user, role, _)| (*user, *role))
+        .collect();
+    assert_eq!(removed, vec![(PLAYER, COACHING_ACTIVE_ROLE_ID)]);
+
+    clock.advance(Duration::minutes(5));
+    restarted.run_coaching_tick().await;
+    assert_eq!(
+        port.removed_roles.lock().expect("removed_roles lock").len(),
+        1
+    );
+}

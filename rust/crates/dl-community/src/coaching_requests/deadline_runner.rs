@@ -483,6 +483,7 @@ impl CoachingRequests {
 
     async fn start_handoff(&self, request_id: i32, cycle: i32) -> Result<(), String> {
         let _guard = self.handoff_lock.lock().await;
+        let now = self.now();
         let marked = sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -493,7 +494,7 @@ impl CoachingRequests {
                AND handoff_21_at IS NULL
             "#,
         )
-        .bind(self.now())
+        .bind(now)
         .bind(request_id)
         .bind(cycle)
         .execute(&self.pool)
@@ -503,34 +504,68 @@ impl CoachingRequests {
         if marked == 0 {
             return Ok(());
         }
-        self.run_chain(request_id, cycle, Chain::Handoff).await
+        let result = self.run_chain(request_id, cycle, Chain::Handoff).await;
+        let rolled_back = self
+            .roll_back_offerless_handoff(request_id, cycle, now)
+            .await;
+        result.and(rolled_back)
+    }
+
+    async fn roll_back_offerless_handoff(
+        &self,
+        request_id: i32,
+        cycle: i32,
+        marked_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests r
+               SET handoff_21_at = NULL
+             WHERE r.bot_request_id = $1
+               AND r.cycle = $2
+               AND r.handoff_21_at = $3
+               AND NOT EXISTS (
+                   SELECT 1 FROM coaching.suggestion_log l
+                    WHERE l.bot_request_id = r.bot_request_id
+                      AND l.kind = 'handoff'
+                      AND l.cycle = r.cycle
+               )
+            "#,
+        )
+        .bind(request_id)
+        .bind(cycle)
+        .bind(marked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn close_after_30_days(&self, request_id: i32) -> Result<(), String> {
-        match self.silent_close(request_id).await {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                self.remember_close_retry(request_id);
-                Err(err)
-            }
-        }
-    }
-
-    fn remember_close_retry(&self, request_id: i32) {
-        if let Ok(mut retries) = self.close_retries.lock() {
-            retries.insert(request_id);
-        }
-    }
-
-    fn take_close_retries(&self) -> Vec<i32> {
-        match self.close_retries.lock() {
-            Ok(mut retries) => retries.drain().collect(),
-            Err(_) => Vec::new(),
-        }
+        self.silent_close(request_id).await.map(|_| ())
     }
 
     async fn retry_failed_closes(&self) {
-        for request_id in self.take_close_retries() {
+        let pending = sqlx::query_scalar::<_, i32>(
+            r#"
+            SELECT bot_request_id
+              FROM coaching.requests
+             WHERE silent_closed_at IS NOT NULL
+               AND close_cleanup_done_at IS NULL
+               AND bot_request_id IS NOT NULL
+             ORDER BY bot_request_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(%err, "Offene Aufräumarbeiten nach stillem Schließen nicht lesbar");
+                return;
+            }
+        };
+        for request_id in pending {
             if let Err(err) = self.close_after_30_days(request_id).await {
                 tracing::warn!(%err, request_id, "Stilles Schließen weiter fehlerhaft");
             }

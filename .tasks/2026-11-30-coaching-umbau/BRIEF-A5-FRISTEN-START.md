@@ -8,7 +8,7 @@ the coaching parts of `rust/bin/dl-bot/src/modglue.rs` and `main.rs` (for a subc
 Available from A3 on `CoachingRequests`: `post_card_for(request_id) -> Result<bool, String>`, `ensure_thread_for_claimed(request_id)
 -> Result<Option<u64>, String>`, `transfer_to_coach(request_id, coach_id, kind: LogKind) -> Result<bool, String>`,
 `silent_close(request_id) -> Result<bool, String>` (status `cancelled`, `silent_closed_at`, session `end_reason='silent_close'`;
-`Ok(true)` closed now, `Err` call again on the next tick, `Ok(false)` already finished, cleanup retried; the planner must not
+`Ok(true)` closed now, `Err` call again on the next tick, `Ok(false)` already finished, cleanup retried while `close_cleanup_done_at` is NULL and skipped once it is set; the tick retries every row with `silent_closed_at IS NOT NULL AND close_cleanup_done_at IS NULL`; the planner must not
 re-plan `SilentClose30` once `silent_closed_at` is set, so a retry after `Err` keys on status still open or cleanup pending), `send_coach_duty_dm(coach_id, body) -> Result<DmOutcome, String>` (coach-chat fallback), `now()` (clock). From A4:
 `deadlines::plan(&DeadlineSnapshot, now) -> Vec<Action>`, `assignment::next_assignee`, `suggestion_log::*`, `launch_plan::load_launch_plan`
 and `render_shadow`, `texts::*` (launch texts byte-exact to LAUNCH-TEXTE.md). Read their source before use.
@@ -42,6 +42,9 @@ Deliver:
    `collected_dm` (one per coach, `launch_steps` row `collected_dm:<coach_id>`, owner excluded), `welcome_existing_coaches`
    (onboarding rows with existing-coach first sentence). Mode `--shadow` (default) prints `render_shadow()` and touches nothing;
    `--execute --step <name>` runs one step; texts only from `texts.rs`. A restart mid-step must not duplicate cards, threads or DMs.
+   Exit codes of `--execute`: 0 for done or already done (manual skips such as a hanging request whose coach is unknown are
+   listed as `manual` in the output and in `launch_steps.detail` and do not block later steps), 2 for incomplete (failures listed,
+   rerun the step), 64 for usage errors.
 5. `end_reason` for the session of a coach who is replaced at day 21: use `released` (provisional, open question with the main
    orchestrator); keep it in one place.
 

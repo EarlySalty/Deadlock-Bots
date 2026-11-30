@@ -1062,7 +1062,7 @@ async fn silent_close_schliesst_still_und_ist_idempotent() {
             .lock()
             .expect("locked_threads lock")
             .clone(),
-        vec![thread_id, thread_id]
+        vec![thread_id]
     );
 }
 
@@ -1117,5 +1117,46 @@ async fn silent_close_wiederholt_fehlgeschlagenes_thread_schliessen() {
     assert_eq!(
         port.deleted.lock().expect("deleted lock").len(),
         deleted_before
+    );
+}
+
+#[tokio::test]
+async fn karte_wird_auch_ueber_zwei_prozesse_nur_einmal_gepostet() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "card-race").await;
+    sqlx::query(
+        "UPDATE coaching.requests SET card_channel_id = NULL, card_message_id = NULL WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .execute(db.pool())
+    .await
+    .expect("drop card");
+    let cards_before = port.cards.lock().expect("cards lock").len();
+    let other = CoachingRequests::new_with_clock(
+        db.pool().clone(),
+        port.clone(),
+        None,
+        1,
+        None,
+        clock.clone(),
+    );
+    port.block_next_card
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let first = tokio::spawn({
+        let coaching = coaching.clone();
+        async move { coaching.post_card_for(request_id).await }
+    });
+    port.card_arrived.notified().await;
+    let second = tokio::spawn(async move { other.post_card_for(request_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    port.card_release.notify_one();
+
+    let first = first.await.expect("first task");
+    let second = second.await.expect("second task");
+    assert_eq!((first, second), (Ok(true), Ok(false)));
+    assert_eq!(
+        port.cards.lock().expect("cards lock").len(),
+        cards_before + 1
     );
 }

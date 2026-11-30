@@ -67,6 +67,12 @@ async fn seed_legacy_world(db: &TestDb) {
     .await;
 }
 
+fn set_role_members(port: &MockCoachingPort, members: &[u64]) {
+    let mut ids = port.coach_ids.lock().expect("coach_ids lock");
+    ids.clear();
+    ids.extend_from_slice(members);
+}
+
 async fn table_snapshot(db: &TestDb, table: &str) -> String {
     sqlx::query_scalar(&format!(
         "SELECT COALESCE(string_agg(to_jsonb(t)::text, '|' ORDER BY to_jsonb(t)::text), '') FROM {table} t"
@@ -179,6 +185,7 @@ async fn launch_shadow_lists_the_plan_and_changes_nothing() {
 async fn launch_execute_twice_equals_execute_once() {
     let (db, port, coaching, clock) = flow_coaching().await;
     seed_legacy_world(&db).await;
+    set_role_members(&port, &[COACH_A, COACH_B]);
     let launch_at = clock.now();
 
     let first = run_all_steps(&coaching).await;
@@ -194,7 +201,10 @@ async fn launch_execute_twice_equals_execute_once() {
         let expected = usize::from(*step == "role_back") * 2;
         assert_eq!(
             *outcome,
-            LaunchStepOutcome::Done { items: expected },
+            LaunchStepOutcome::Done {
+                items: expected,
+                manual: Vec::new()
+            },
             "{step}"
         );
     }
@@ -317,7 +327,10 @@ async fn failed_collected_dm_stays_open_until_the_rerun_delivers_it() {
     port.dm_errors.lock().expect("dm_errors lock").clear();
     assert_eq!(
         coaching.run_launch_step("collected_dm").await,
-        Ok(LaunchStepOutcome::Done { items: 1 })
+        Ok(LaunchStepOutcome::Done {
+            items: 1,
+            manual: Vec::new()
+        })
     );
     assert_eq!(
         coaching.run_launch_step("collected_dm").await,
@@ -336,4 +349,218 @@ async fn failed_collected_dm_stays_open_until_the_rerun_delivers_it() {
     .await
     .expect("markers");
     assert_eq!(markers, 2);
+}
+
+const PRE_LAUNCH_HOLDER: u64 = 777;
+const POST_LAUNCH_GAIN: u64 = 888;
+const UNKNOWN_COACH_PLAYER: u64 = 903;
+const UNKNOWN_COACH_REQUEST: i32 = 32;
+
+async fn run_steps(coaching: &CoachingRequests, steps: &[&str]) {
+    for step in steps {
+        coaching.run_launch_step(step).await.expect(step);
+    }
+}
+
+fn coach_chat_posts_for(port: &MockCoachingPort, user_id: u64) -> usize {
+    port.posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| call.channel_id == COACH_CHAT_CHANNEL_ID && call.mention_users == [user_id])
+        .count()
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn collected_dm_reaches_a_coach_who_opted_out_of_regular_dms() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    port.regular_dm_opted_out
+        .lock()
+        .expect("regular_dm_opted_out lock")
+        .insert(COACH_A);
+    run_steps(&coaching, &["close_76", "legacy_cards", "collected_dm"]).await;
+
+    let to_a: Vec<CoachingDmIntent> = port
+        .dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .iter()
+        .filter(|(id, _, _)| *id == COACH_A)
+        .map(|(_, intent, _)| *intent)
+        .collect();
+    assert_eq!(to_a, vec![CoachingDmIntent::CoachDuty]);
+    assert_eq!(coach_chat_posts_for(&port, COACH_A), 0);
+    assert_eq!(dm_texts_to(&port, COACH_A), vec![collected(COACH_A, 1)]);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn pre_launch_role_holders_are_never_welcomed_but_later_gains_are() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    set_role_members(&port, &[COACH_A, COACH_B, PRE_LAUNCH_HOLDER]);
+    run_all_steps(&coaching).await;
+    assert!(coaching
+        .launch_step_done("welcome_existing_coaches")
+        .await
+        .expect("done flag"));
+
+    clock.advance(chrono::Duration::hours(1));
+    set_role_members(
+        &port,
+        &[COACH_A, COACH_B, PRE_LAUNCH_HOLDER, POST_LAUNCH_GAIN],
+    );
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    assert!(dm_texts_to(&port, PRE_LAUNCH_HOLDER).is_empty());
+    assert_eq!(coach_chat_posts_for(&port, PRE_LAUNCH_HOLDER), 0);
+    let seeded: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT welcome_sent_at FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+    )
+    .bind(PRE_LAUNCH_HOLDER.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("seeded onboarding row");
+    assert_eq!(seeded, None);
+    assert_eq!(
+        dm_texts_to(&port, POST_LAUNCH_GAIN),
+        vec![texts::welcome_dm(
+            &format!("Coach {POST_LAUNCH_GAIN}"),
+            false,
+            &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
+            &format!("<#{REQUEST_CHANNEL_ID}>"),
+        )]
+    );
+    for coach in [COACH_A, COACH_B] {
+        assert_eq!(
+            dm_texts_to(&port, coach),
+            vec![collected(coach, 1), welcome_existing(coach)]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn welcome_step_fails_closed_without_a_member_list() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    port.coach_ids_error
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let outcome = coaching
+        .run_launch_step("welcome_existing_coaches")
+        .await
+        .expect("welcome step");
+
+    assert!(matches!(
+        outcome,
+        LaunchStepOutcome::Incomplete { items: 0, .. }
+    ));
+    assert!(port
+        .dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .is_empty());
+}
+
+async fn seed_unknown_coach_request(db: &TestDb) {
+    seed_request(
+        db,
+        UNKNOWN_COACH_REQUEST,
+        UNKNOWN_COACH_PLAYER,
+        "matched",
+        None,
+    )
+    .await;
+    exec(
+        db,
+        r#"INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, status, created_at)
+           VALUES ('s32', 32, 'web-gone', 903, 'active', NOW())"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn hanging_request_with_unknown_coach_is_a_reported_skip_and_does_not_block_role_back() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    seed_unknown_coach_request(&db).await;
+
+    let shadow = launch_shadow(db.pool()).await.expect("shadow");
+    assert!(shadow.contains("Needs manual action"));
+    assert!(shadow.contains("#32 player 903"));
+
+    run_steps(&coaching, &["close_76", "legacy_cards"]).await;
+    let threads = coaching
+        .run_launch_step("legacy_threads")
+        .await
+        .expect("legacy_threads");
+    let LaunchStepOutcome::Done { items, manual } = threads else {
+        panic!("legacy_threads not done: {threads:?}");
+    };
+    assert_eq!(items, 1);
+    assert_eq!(manual.len(), 1);
+    assert!(manual[0].contains("#32") && manual[0].contains("needs manual action"));
+    let detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM coaching.launch_steps WHERE step = 'legacy_threads'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("detail");
+    assert_eq!(detail["manual"].as_array().map(Vec::len), Some(1));
+
+    assert!(matches!(
+        coaching.run_launch_step("role_back").await,
+        Ok(LaunchStepOutcome::Done { .. })
+    ));
+    let restored: Vec<u64> = port
+        .added_roles
+        .lock()
+        .expect("added_roles lock")
+        .iter()
+        .map(|(_, user, _, _)| *user)
+        .collect();
+    assert_eq!(restored, vec![OPEN_PLAYER, HANGING_PLAYER]);
+    let (status, is_legacy, _, _) = request_state(&db, UNKNOWN_COACH_REQUEST).await;
+    assert_eq!((status.as_deref(), is_legacy), (Some("matched"), false));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn role_back_stays_incomplete_while_a_role_call_fails() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    run_steps(&coaching, &["close_76", "legacy_cards", "legacy_threads"]).await;
+    port.role_errors
+        .lock()
+        .expect("role_errors lock")
+        .insert(OPEN_PLAYER);
+
+    let failed = coaching
+        .run_launch_step("role_back")
+        .await
+        .expect("role_back");
+    assert!(matches!(
+        failed,
+        LaunchStepOutcome::Incomplete { items: 1, ref failures } if failures.len() == 1
+    ));
+    assert!(!coaching.launch_step_done("role_back").await.expect("flag"));
+
+    port.role_errors.lock().expect("role_errors lock").clear();
+    assert!(matches!(
+        coaching.run_launch_step("role_back").await,
+        Ok(LaunchStepOutcome::Done { .. })
+    ));
+    let restored: Vec<u64> = port
+        .added_roles
+        .lock()
+        .expect("added_roles lock")
+        .iter()
+        .map(|(_, user, _, _)| *user)
+        .collect();
+    assert_eq!(restored, vec![HANGING_PLAYER, OPEN_PLAYER, HANGING_PLAYER]);
 }

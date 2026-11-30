@@ -4603,7 +4603,24 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     }
 }
 
-// ── Coaching-Anfragen-Anbindung ────────────────────────────────────────────
+fn coach_ids_of<'a>(members: impl Iterator<Item = &'a serenity::all::Member>) -> Vec<u64> {
+    use dl_community::coaching_requests::{COACH_ROLE_ID, OWNER_EXCLUDE_ID};
+    members
+        .filter(|m| {
+            !m.user.bot
+                && m.user.id.get() != OWNER_EXCLUDE_ID
+                && m.roles.iter().any(|r| r.get() == COACH_ROLE_ID)
+        })
+        .map(|m| m.user.id.get())
+        .collect()
+}
+
+fn unknown_member_as_done(err: serenity::Error) -> Result<(), String> {
+    if crate::coaching_seam::discord_code(&err) == Some(crate::coaching_seam::UNKNOWN_MEMBER) {
+        return Ok(());
+    }
+    Err(err.to_string())
+}
 
 pub struct CoachingReqGlue {
     pub adapter: Arc<DiscordAdapter>,
@@ -4642,26 +4659,25 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .map_err(|err| err.to_string())
     }
 
-    async fn coach_member_ids(&self, guild_id: u64) -> Vec<u64> {
-        use dl_community::coaching_requests::{COACH_ROLE_ID, OWNER_EXCLUDE_ID};
-        self.adapter
+    async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String> {
+        let cached: Option<Vec<u64>> = self
+            .adapter
             .cache()
             .guild(GuildId::new(guild_id))
-            .map(|g| {
-                g.members
-                    .values()
-                    .filter(|m| {
-                        !m.user.bot
-                            && m.user.id.get() != OWNER_EXCLUDE_ID
-                            && m.roles.iter().any(|r| r.get() == COACH_ROLE_ID)
-                    })
-                    .map(|m| m.user.id.get())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map(|g| coach_ids_of(g.members.values()));
+        if let Some(ids) = cached {
+            return Ok(ids);
+        }
+        let members = crate::discord_pages::fetch_all_guild_members(
+            &self.adapter.http,
+            GuildId::new(guild_id),
+            crate::discord_pages::discord_call_timeout(),
+        )
+        .await?;
+        Ok(coach_ids_of(members.iter()))
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         let cached: Option<Vec<u64>> =
             self.adapter
                 .cache()
@@ -4672,7 +4688,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                         .map(|m| m.roles.iter().map(|r| r.get()).collect())
                 });
         if let Some(roles) = cached {
-            return roles;
+            return Ok(roles);
         }
         match self
             .adapter
@@ -4680,11 +4696,8 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .get_member(GuildId::new(guild_id), UserId::new(user_id))
             .await
         {
-            Ok(member) => member.roles.iter().map(|r| r.get()).collect(),
-            Err(err) => {
-                tracing::debug!(%err, user_id, "Coaching: Rollen per REST nicht lesbar");
-                Vec::new()
-            }
+            Ok(member) => Ok(member.roles.iter().map(|r| r.get()).collect()),
+            Err(err) => unknown_member_as_done(err).map(|()| Vec::new()),
         }
     }
 
@@ -4770,8 +4783,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .is_ok()
     }
 
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        let _ = self
+    async fn add_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self
             .adapter
             .http
             .add_member_role(
@@ -4780,11 +4799,21 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 serenity::all::RoleId::new(role_id),
                 Some(reason),
             )
-            .await;
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => unknown_member_as_done(err),
+        }
     }
 
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        let _ = self
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self
             .adapter
             .http
             .remove_member_role(
@@ -4793,7 +4822,11 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 serenity::all::RoleId::new(role_id),
                 Some(reason),
             )
-            .await;
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => unknown_member_as_done(err),
+        }
     }
 
     async fn member_voice_channel_in_category(
@@ -4936,7 +4969,8 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .http
             .edit_thread(
                 ChannelId::new(thread_id),
@@ -4944,8 +4978,16 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 None,
             )
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err)
+                if crate::coaching_seam::discord_code(&err)
+                    == Some(crate::coaching_seam::UNKNOWN_CHANNEL) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
