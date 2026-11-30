@@ -33,18 +33,8 @@ impl CoachingRequests {
         }
     }
 
-    pub(super) async fn finish_new_flow_session(
-        &self,
-        session_id: &str,
-        request_id: i64,
-        coach_id: u64,
-        player_id: u64,
-        coach_name: &str,
-    ) {
-        let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return;
-        };
-        let thread_id = match self.request_thread_id(request_id_i32).await {
+    async fn post_dashboard_and_close_thread(&self, request_id: i32, player_id: u64) {
+        let thread_id = match self.request_thread_id(request_id).await {
             Ok(Some(thread_id)) => thread_id,
             Ok(None) => return,
             Err(err) => {
@@ -66,6 +56,24 @@ impl CoachingRequests {
         if let Err(err) = self.port.lock_and_archive_thread(thread_id).await {
             tracing::warn!(%err, request_id, thread_id, "Coaching-Thread konnte nicht geschlossen werden");
         }
+    }
+
+    pub(super) async fn finish_new_flow_session(
+        &self,
+        session_id: &str,
+        request_id: i64,
+        coach_id: u64,
+        player_id: u64,
+        coach_name: &str,
+    ) {
+        let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
+            return;
+        };
+        if !self.uses_new_flow(request_id).await {
+            return;
+        }
+        self.post_dashboard_and_close_thread(request_id_i32, player_id)
+            .await;
         let player_name = self
             .port
             .member_display_name(self.guild_id, player_id)
