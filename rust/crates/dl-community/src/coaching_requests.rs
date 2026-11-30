@@ -390,15 +390,15 @@ pub fn new_session_id() -> String {
     )
 }
 
-/// Parameter für `mirror_to_website` (entspricht den Keyword-Args von
-/// Python `_mirror_to_website`). Nur `request_id` ist Pflicht; die Rest-Felder
-/// kommen je nach Lebenszyklus-Punkt dazu (Claim/Cancel/Survey).
 #[derive(sqlx::FromRow)]
 struct ExpiringRole {
     bot_request_id: i32,
     discord_user_id: i64,
 }
 
+/// Parameter für `mirror_to_website` (entspricht den Keyword-Args von
+/// Python `_mirror_to_website`). Nur `request_id` ist Pflicht; die Rest-Felder
+/// kommen je nach Lebenszyklus-Punkt dazu (Claim/Cancel/Survey).
 #[derive(Default)]
 struct MirrorOpts {
     request_id: i64,
