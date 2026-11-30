@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use dl_discord::dm_gate::{attach_optout_button, DmIntent, DM_OPTOUT_CUSTOM_ID};
+use dl_discord::dm_gate::{
+    attach_optout_button, DmIntent, DM_OPTOUT_CONFIRMATION, DM_OPTOUT_CUSTOM_ID,
+};
 use serde_json::{json, Map, Value};
 
 fn workspace_root() -> PathBuf {
@@ -62,6 +64,12 @@ fn only_proactive_dms_are_gated() {
     assert!(!DmIntent::Cleanup.is_gated());
     assert!(!DmIntent::Internal.is_gated());
     assert!(!DmIntent::CoachingDuty.is_gated());
+}
+
+#[test]
+fn optout_confirmation_names_the_ungated_coaching_duty() {
+    assert!(!DmIntent::CoachingDuty.is_gated());
+    assert!(DM_OPTOUT_CONFIRMATION.contains("Wenn du Coach bist"));
 }
 
 #[test]
