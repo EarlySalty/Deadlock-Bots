@@ -104,6 +104,8 @@ impl CoachingRequests {
     pub async fn run_deadline_tick(&self) {
         self.retry_failed_closes().await;
         self.reconcile_claimed_threads().await;
+        self.reconcile_cards().await;
+        self.reconcile_active_roles().await;
         let snapshots = match self.load_deadline_snapshots().await {
             Ok(snapshots) => snapshots,
             Err(err) => {

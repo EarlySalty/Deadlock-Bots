@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use chrono_tz::Europe::Berlin;
-use dl_ai::{GenerateRequest, TextGenerator};
+use dl_ai::TextGenerator;
 use dl_central_db::kv;
 use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
@@ -39,6 +39,7 @@ mod completion;
 mod deadline_runner;
 mod flow;
 mod launch;
+mod reconcile;
 
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
@@ -69,22 +70,6 @@ pub const COACHING_WEBSITE_OPEN_BUTTON_LABEL: &str = "Auf der Website öffnen";
 const PANEL_KV_NS: &str = "coaching";
 const PANEL_KV_KEY: &str = "panel_message_id";
 const COACHING_REQUESTS_ID_LOCK: i64 = 0x4451_0008_0004_0002;
-
-pub const COACHING_ANALYSIS_SYSTEM: &str = r#"Du bist ein Deadlock Coaching Koordinator.
-
-Der Coach sieht die Rohangaben des Spielers bereits (Rang, Hero, Games, Probleme).
-Wiederhole diese NICHT – liefere direkt die Coach-Einschätzung.
-
-Gib zurück:
-1. **Key-Fokuspunkte** (3-5 Punkte): Was soll der Coach konkret trainieren? Sei spezifisch für Deadlock Gameplay (z.B. Lane-Phase, Itemreihenfolge, Positioning, Hero-Mechaniken, Map-Awareness).
-2. **Coach-Ansatz** (1-2 Sätze): Welchen Einstieg empfiehlst du für die erste Session?
-
-Keine Einleitung, kein "Der Spieler möchte..." – direkt mit den Fokuspunkten beginnen.
-
-WICHTIG: Wenn die Anfrage offensichtlich nicht ernst gemeint ist (z. B. Nonsens-Text,
-absichtlich falsche Angaben wie unmögliche Ränge, Beleidigungen, Spam oder kompletter
-Blödsinn), antworte AUSSCHLIESSLICH mit dem Wort: INVALID_REQUEST
-Keine Erklärung, kein weiterer Text."#;
 
 // ── Pure Bausteine ─────────────────────────────────────────────────────────
 
@@ -504,24 +489,6 @@ impl RequestCreatedNotification {
             time_keys: optional_string_list(item, "time_keys"),
             steam_linked: item.get("steam_linked").and_then(Value::as_bool),
         })
-    }
-
-    #[cfg(test)]
-    fn request_data(&self, local_request_id: i64) -> RequestData {
-        RequestData {
-            id: local_request_id,
-            user_id: self.discord_user_id,
-            username: self.discord_username.clone(),
-            rank: combine_rank(&self.rank, &self.subrank),
-            hero: self.hero.clone().unwrap_or_default(),
-            games_played: combine_games_hours(
-                self.games_played.as_deref().unwrap_or_default(),
-                self.hours_played.as_deref().unwrap_or_default(),
-            ),
-            scheduled_slot: self.availability.clone().unwrap_or_default(),
-            current_problems: self.current_problems.clone().unwrap_or_default(),
-            ai_summary: String::new(),
-        }
     }
 }
 
@@ -1031,14 +998,6 @@ pub trait CoachingPort: Send + Sync {
     async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String;
     async fn member_is_admin(&self, guild_id: u64, user_id: u64) -> bool;
-    /// Anfrage-Nachricht senden; `body` ist der fertige Components-V2-Payload,
-    /// `files` die Banner-/Logo-Dateien dazu (Multipart-Upload).
-    async fn send_request_message(
-        &self,
-        channel_id: u64,
-        body: Map<String, Value>,
-        files: Vec<RequestAttachment>,
-    ) -> Result<u64, String>;
     async fn edit_request_message(
         &self,
         channel_id: u64,
@@ -1561,132 +1520,6 @@ impl CoachingRequests {
         self.write_card(location, body).await;
     }
 
-    /// AI-Analyse (Prompt wie _analyze_with_ai); "" = INVALID_REQUEST.
-    async fn analyze(&self, request: &RequestData) -> String {
-        let Some(ai) = &self.ai else {
-            return format!("**Analyse:**\n{}", request.current_problems);
-        };
-        let or_na = |v: &str| {
-            if v.is_empty() {
-                "N/A".to_string()
-            } else {
-                v.to_string()
-            }
-        };
-        let prompt = format!(
-            "Analysiere diese Deadlock Coaching-Anfrage. Die Felder sind Rohtext vom User,\n\
-interpretiere Rang/Subrank und Game/Stunden-Angaben selbst.\n\n\
-- Rang: {}\n- Hero: {}\n- Games / Stunden: {}\n- Verfügbarkeit: {}\n- Probleme: {}\n\n\
-Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
-            or_na(&request.rank),
-            or_na(&request.hero),
-            or_na(&request.games_played),
-            or_na(&request.scheduled_slot),
-            or_na(&request.current_problems),
-        );
-        let answer = ai
-            .generate_text(GenerateRequest {
-                prompt,
-                system_prompt: Some(COACHING_ANALYSIS_SYSTEM.to_string()),
-                model: Some("MiniMax-M3".to_string()),
-                max_output_tokens: Some(500),
-                reasoning_effort: None,
-                temperature: 0.7,
-            })
-            .await
-            .unwrap_or_default();
-        if answer.trim() == "INVALID_REQUEST" {
-            return String::new();
-        }
-        if answer.trim().is_empty() {
-            format!("**Analyse:**\n{}", request.current_problems)
-        } else {
-            answer
-        }
-    }
-
-    async fn post_request_to_channel(
-        &self,
-        request: &mut RequestData,
-        ai_summary: String,
-        include_ai: bool,
-        components: Value,
-    ) -> Result<(), String> {
-        request.ai_summary = ai_summary.clone();
-        let status_line = "🟢 offen für alle Coaches".to_string();
-        let accent = COACHING_ACCENT_OPEN;
-        let body = request_body_v2(
-            request,
-            &RequestView {
-                headline: "🎮 Neue Coaching-Anfrage",
-                status_line,
-                accent,
-                include_ai,
-                reserved: None,
-                unavailable: &[],
-                components,
-            },
-        );
-        let message_id = self
-            .port
-            .send_request_message(REQUEST_CHANNEL_ID, body, request_banner_attachments())
-            .await?;
-        let request_id = request.id;
-        let request_id_i32 = i64_to_i32(request_id, "request_id").map_err(|err| err.to_string())?;
-        let message_id_i64 = u64_to_i64(message_id, "message_id").map_err(|err| err.to_string())?;
-        let channel_id_i64 =
-            u64_to_i64(REQUEST_CHANNEL_ID, "REQUEST_CHANNEL_ID").map_err(|err| err.to_string())?;
-        let updated_at = chrono::Utc::now();
-        let role_expires_at = updated_at + chrono::Duration::hours(ROLE_EXPIRY_HOURS);
-        sqlx::query(
-            r#"
-            UPDATE coaching.requests
-               SET message_id = $1,
-                   channel_id = $2,
-                   ai_summary = $3,
-                   status = 'analyzed',
-                   assigned_coach_id = NULL,
-                   reserved_until = NULL,
-                   role_assigned_at = COALESCE(role_assigned_at, $4),
-                   role_expires_at = COALESCE(role_expires_at, $5),
-                   updated_at = $4
-             WHERE bot_request_id = $6
-            "#,
-        )
-        .bind(message_id_i64)
-        .bind(channel_id_i64)
-        .bind(ai_summary)
-        .bind(updated_at)
-        .bind(role_expires_at)
-        .bind(request_id_i32)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| err.to_string())?;
-        self.add_role_logged(
-            self.guild_id,
-            request.user_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching-Anfrage analysiert",
-        )
-        .await;
-        self.mirror_to_website(MirrorOpts {
-            request_id: request.id,
-            ..MirrorOpts::default()
-        });
-        Ok(())
-    }
-
-    /// Anfrage posten (wie _post_request_to_channel): offen für alle Coaches.
-    async fn post_request(&self, request: &mut RequestData, ai_summary: String) {
-        let components = claim_components(request.id, request.user_id);
-        if let Err(err) = self
-            .post_request_to_channel(request, ai_summary, true, components)
-            .await
-        {
-            tracing::warn!(%err, "Coaching-Post fehlgeschlagen");
-        }
-    }
-
     async fn upsert_request_created_notification(
         &self,
         data: &RequestCreatedNotification,
@@ -1968,65 +1801,6 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             },
         );
         self.write_card(location, body).await;
-    }
-
-    /// Analyse-Loop (wie _analyze_pending_requests, Claim via rowcount).
-    pub async fn analyze_pending(&self) {
-        let rows = sqlx::query_scalar!(
-            r#"
-            SELECT bot_request_id AS "bot_request_id!: i32"
-              FROM coaching.requests
-             WHERE status = 'pending'
-               AND current_problems IS NOT NULL
-               AND current_problems != ''
-               AND (ai_summary IS NULL OR ai_summary = '')
-             ORDER BY created_at ASC
-             LIMIT 5
-            "#
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for request_id in rows {
-            let request_id_i64 = i64::from(request_id);
-            let claimed = sqlx::query!(
-                r#"
-                UPDATE coaching.requests
-                   SET status = 'analyzing',
-                       updated_at = $1
-                 WHERE bot_request_id = $2 AND status = 'pending'
-                "#,
-                chrono::Utc::now(),
-                request_id,
-            )
-            .execute(&self.pool)
-            .await
-            .map(|result| result.rows_affected())
-            .unwrap_or(0);
-            if claimed == 0 {
-                continue;
-            }
-            let Some((mut request, ..)) = self.load_request(request_id_i64).await else {
-                continue;
-            };
-            let summary = self.analyze(&request).await;
-            if summary.is_empty() {
-                let _ = sqlx::query!(
-                    r#"
-                    UPDATE coaching.requests
-                       SET status = 'invalid',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                    "#,
-                    chrono::Utc::now(),
-                    request_id,
-                )
-                .execute(&self.pool)
-                .await;
-                continue;
-            }
-            self.post_request(&mut request, summary).await;
-        }
     }
 
     /// Abgelaufene Reservierungen öffnen (60-s-Loop).
@@ -2578,15 +2352,6 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         {
             tracing::warn!(%err, session_id = %session.id, "end_reason konnte nicht gesetzt werden");
         }
-        self.finish_new_flow_session(
-            &session.id,
-            session.request_id,
-            coach_id,
-            session.user_id,
-            &coach_name,
-        )
-        .await;
-
         let rid = session.request_id;
         self.sync_request_to_session_terminal(
             rid,
@@ -2650,6 +2415,39 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .await
         {
             tracing::warn!(%err, user_id, role_id, "Coaching-Rolle konnte nicht vergeben werden");
+        }
+    }
+
+    async fn grant_legacy_session_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        session_id: &str,
+        assigned_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Err(err) = self
+            .add_role_if_missing(
+                guild_id,
+                user_id,
+                COACHING_ACTIVE_ROLE_ID,
+                "Coaching Session gestartet",
+            )
+            .await
+        {
+            tracing::warn!(%err, user_id, "Coaching-Rolle konnte nicht vergeben werden");
+            return;
+        }
+        if let Err(err) = sqlx::query(
+            "UPDATE coaching.sessions SET role_assigned_at = $1, role_expires_at = $2 WHERE id = $3",
+        )
+        .bind(assigned_at)
+        .bind(expires_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(%err, session_id, "Rollen-Zeitpunkt der Session nicht gespeichert");
         }
     }
 
@@ -3021,9 +2819,9 @@ impl InteractionHandler for CoachingHandler {
                     r#"
                     INSERT INTO coaching.sessions(
                         id, bot_request_id, coach_id, discord_user_id, discord_username,
-                        discord_channel_id, status, role_assigned_at, role_expires_at, created_at
+                        discord_channel_id, status, created_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $7)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
                     "#,
                 )
                 .bind(&session_id)
@@ -3033,7 +2831,6 @@ impl InteractionHandler for CoachingHandler {
                 .bind(request.username.clone())
                 .bind(channel_id)
                 .bind(assigned_at)
-                .bind(expires_at_dt)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
@@ -3054,11 +2851,12 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
                 );
             }
-            c.add_role_logged(
+            c.grant_legacy_session_role(
                 interaction.guild_id,
                 request.user_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching Session gestartet",
+                &session_id,
+                assigned_at,
+                expires_at_dt,
             )
             .await;
             let dm_ok = c
@@ -3982,12 +3780,6 @@ mod pg_tests {
     }
 
     #[derive(Debug, Clone)]
-    struct RequestMessageCall {
-        channel_id: u64,
-        body: Map<String, Value>,
-    }
-
-    #[derive(Debug, Clone)]
     struct RequestMessageEdit {
         channel_id: u64,
         message_id: u64,
@@ -4013,7 +3805,6 @@ mod pg_tests {
     #[derive(Default)]
     struct MockCoachingPort {
         coach_ids: Mutex<Vec<u64>>,
-        request_messages: Mutex<Vec<RequestMessageCall>>,
         request_edits: Mutex<Vec<RequestMessageEdit>>,
         request_edit_notify: tokio::sync::Notify,
         block_next_edit: std::sync::atomic::AtomicBool,
@@ -4050,6 +3841,8 @@ mod pg_tests {
         voice_cache_missing: std::sync::atomic::AtomicBool,
         thread_create_fails: std::sync::atomic::AtomicBool,
         thread_post_fails: std::sync::atomic::AtomicBool,
+        card_post_fails: std::sync::atomic::AtomicBool,
+        delete_fails: std::sync::atomic::AtomicBool,
         regular_dm_opted_out: Mutex<BTreeSet<u64>>,
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
@@ -4155,18 +3948,6 @@ mod pg_tests {
 
         async fn member_is_admin(&self, _guild_id: u64, _user_id: u64) -> bool {
             false
-        }
-
-        async fn send_request_message(
-            &self,
-            channel_id: u64,
-            body: Map<String, Value>,
-            _files: Vec<RequestAttachment>,
-        ) -> Result<u64, String> {
-            let mut messages = self.request_messages.lock().expect("request_messages lock");
-            let message_id = 9000 + u64::try_from(messages.len()).expect("message count fits u64");
-            messages.push(RequestMessageCall { channel_id, body });
-            Ok(message_id)
         }
 
         async fn edit_request_message(
@@ -4278,6 +4059,12 @@ mod pg_tests {
             mention_users: Vec<u64>,
         ) -> Result<(u64, u64), String> {
             if self
+                .card_post_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("card post failed".to_string());
+            }
+            if self
                 .block_next_card
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
@@ -4362,6 +4149,9 @@ mod pg_tests {
         }
 
         async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+            if self.delete_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("delete failed".to_string());
+            }
             self.deleted
                 .lock()
                 .expect("deleted lock")
@@ -4615,7 +4405,7 @@ mod pg_tests {
 
     #[tokio::test]
     async fn request_created_notification_lehnt_aktiven_no_show_ban_ab() {
-        let (db, port, coaching) = test_coaching().await;
+        let (db, _port, coaching) = test_coaching().await;
         let user_id = 4242;
         insert_no_show_ban(
             &db,
@@ -4642,11 +4432,6 @@ mod pg_tests {
         .await
         .expect("request count");
         assert_eq!(request_count, 0);
-        assert!(port
-            .request_messages
-            .lock()
-            .expect("request_messages lock")
-            .is_empty());
     }
 
     #[tokio::test]
@@ -4837,127 +4622,6 @@ mod pg_tests {
         .await
         .expect("bot id count");
         assert_eq!(duplicate_bot_id, 1);
-    }
-
-    #[tokio::test]
-    async fn post_request_to_channel_postet_offen_ohne_reservierung() {
-        let (db, port, coaching) = test_coaching().await;
-        let data = notification("web-post", 900);
-        let upsert = coaching
-            .upsert_request_created_notification(&data)
-            .await
-            .expect("upsert");
-        let mut request = data.request_data(upsert.local_request_id);
-
-        coaching
-            .post_request_to_channel(
-                &mut request,
-                "**Analyse:** Map Movement".to_string(),
-                true,
-                json!([{ "type": 1, "components": [] }]),
-            )
-            .await
-            .expect("post request");
-
-        let messages = port
-            .request_messages
-            .lock()
-            .expect("request_messages lock")
-            .clone();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].channel_id, REQUEST_CHANNEL_ID);
-        let body = &messages[0].body;
-        assert_eq!(body["flags"], json!(COACHING_COMPONENTS_V2_FLAG));
-        let text = container_text(body);
-        assert!(text.contains("offen für alle Coaches"), "{text}");
-        assert!(text.contains("## 🎮 Neue Coaching-Anfrage"), "{text}");
-        assert_eq!(container_accent(body), COACHING_ACCENT_OPEN);
-        assert!(
-            body["components"][0]["components"]
-                .as_array()
-                .expect("container components")
-                .iter()
-                .any(|c| c["type"] == 1),
-            "Action-Row muss im Container landen"
-        );
-
-        let row = sqlx::query!(
-            r#"
-            SELECT message_id,
-                   channel_id,
-                   COALESCE(status, '') AS "status!",
-                   assigned_coach_id,
-                   ai_summary,
-                   reserved_until
-              FROM coaching.requests
-             WHERE bot_request_id = $1
-            "#,
-            i32::try_from(upsert.local_request_id).expect("request id fits i32"),
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("posted row");
-        assert_eq!(row.message_id, Some(9000));
-        assert_eq!(
-            row.channel_id,
-            Some(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id"))
-        );
-        assert_eq!(row.status, "analyzed");
-        assert_eq!(row.assigned_coach_id, None);
-        assert_eq!(
-            row.ai_summary,
-            Some("**Analyse:** Map Movement".to_string())
-        );
-        assert!(row.reserved_until.is_none());
-    }
-
-    #[tokio::test]
-    async fn post_request_to_channel_vergibt_active_role_und_expiry() {
-        let (db, port, coaching) = test_coaching().await;
-        let data = notification("web-role", 901);
-        let upsert = coaching
-            .upsert_request_created_notification(&data)
-            .await
-            .expect("upsert");
-        let mut request = data.request_data(upsert.local_request_id);
-
-        coaching
-            .post_request_to_channel(
-                &mut request,
-                String::new(),
-                false,
-                json!([{ "type": 1, "components": [] }]),
-            )
-            .await
-            .expect("post request");
-
-        assert_eq!(
-            port.added_roles
-                .lock()
-                .expect("added_roles lock")
-                .as_slice(),
-            &[(
-                1,
-                901,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching-Anfrage analysiert".to_string()
-            )]
-        );
-
-        let row = sqlx::query!(
-            r#"
-            SELECT role_assigned_at, role_expires_at
-              FROM coaching.requests
-             WHERE bot_request_id = $1
-            "#,
-            i32::try_from(upsert.local_request_id).expect("request id fits i32"),
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("posted row");
-        let assigned_at = row.role_assigned_at.expect("role assigned at");
-        let expires_at = row.role_expires_at.expect("role expires at");
-        assert!(expires_at - assigned_at >= chrono::Duration::hours(ROLE_EXPIRY_HOURS - 1));
     }
 
     #[tokio::test]

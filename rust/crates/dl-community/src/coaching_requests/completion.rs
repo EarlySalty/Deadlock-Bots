@@ -44,86 +44,143 @@ impl CoachingRequests {
         }
     }
 
-    async fn post_dashboard_to_thread(&self, request_id: i32, player_id: u64) {
-        let thread_id = match self.request_thread_id(request_id).await {
-            Ok(Some(thread_id)) => thread_id,
-            Ok(None) => return,
-            Err(err) => {
-                tracing::warn!(%err, request_id, "Coaching-Thread konnte nicht geladen werden");
-                return;
-            }
+    async fn completed_session_effects(
+        &self,
+        request_id: i32,
+    ) -> Result<Option<CompletionEffects>, String> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT s.id, ({COACH_DISCORD_ID_SQL})::text AS coach_id, s.discord_user_id,
+                   s.dashboard_posted_at IS NOT NULL AS dashboard_done,
+                   s.takeaway_link_sent_at IS NOT NULL AS takeaway_done,
+                   s.player_dashboard_dm_at IS NOT NULL AS player_done
+              FROM coaching.sessions s
+              JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id
+              LEFT JOIN coaching.coaches c ON c.id = s.coach_id
+             WHERE s.bot_request_id = $1
+               AND s.status = 'completed'
+               AND s.end_reason = 'completed'
+               AND r.status = 'completed'
+             ORDER BY s.completed_at DESC NULLS LAST
+             LIMIT 1
+            "#
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
         };
-        let dashboard = text_body(
-            texts::player_dashboard_thread(&format!("<@{player_id}>")),
-            None,
-        );
-        if let Err(err) = self
-            .port
-            .post_message(thread_id, dashboard, vec![player_id])
-            .await
-        {
-            tracing::warn!(%err, request_id, "Dashboard-Link im Coaching-Thread fehlgeschlagen");
-        }
+        let coach_raw: Option<String> = row.try_get("coach_id").map_err(db_err)?;
+        let player_raw: Option<i64> = row.try_get("discord_user_id").map_err(db_err)?;
+        let coach_id = coach_raw.and_then(|value| value.trim().parse::<u64>().ok());
+        let player_id = player_raw.and_then(|value| u64::try_from(value).ok());
+        Ok(Some(CompletionEffects {
+            session_id: row.try_get("id").map_err(db_err)?,
+            coach_id,
+            player_id,
+            dashboard_done: row.try_get("dashboard_done").map_err(db_err)?,
+            takeaway_done: row.try_get("takeaway_done").map_err(db_err)?,
+            player_done: row.try_get("player_done").map_err(db_err)?,
+        }))
     }
 
-    pub(super) async fn finish_new_flow_session(
+    async fn mark_session(&self, session_id: &str, column: &str) -> Result<(), String> {
+        sqlx::query(&format!(
+            "UPDATE coaching.sessions SET {column} = COALESCE({column}, $1) WHERE id = $2"
+        ))
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn post_completion_dashboard(
         &self,
-        session_id: &str,
-        request_id: i64,
+        request_id: i32,
+        effects: &CompletionEffects,
+        player_id: u64,
+    ) -> Result<(), String> {
+        if let Some(thread_id) = self.request_thread_id(request_id).await? {
+            if self.port.thread_exists(thread_id).await? {
+                let dashboard = text_body(
+                    texts::player_dashboard_thread(&format!("<@{player_id}>")),
+                    None,
+                );
+                self.port
+                    .post_message(thread_id, dashboard, vec![player_id])
+                    .await?;
+            }
+        }
+        self.mark_session(&effects.session_id, "dashboard_posted_at")
+            .await
+    }
+
+    async fn send_completion_takeaway(
+        &self,
+        effects: &CompletionEffects,
         coach_id: u64,
         player_id: u64,
-        coach_name: &str,
-    ) {
-        let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return;
-        };
-        if !self.uses_new_flow(request_id).await {
-            return;
-        }
-        self.post_dashboard_to_thread(request_id_i32, player_id)
-            .await;
+    ) -> Result<(), String> {
         let player_name = self
             .port
             .member_display_name(self.guild_id, player_id)
             .await;
-        let takeaway = text_body(texts::takeaway_link_dm(&player_name, session_id), None);
-        let takeaway_sent = match self
+        let takeaway = text_body(
+            texts::takeaway_link_dm(&player_name, &effects.session_id),
+            None,
+        );
+        let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
-            .await
-        {
-            Ok(outcome) => outcome != DmOutcome::Suppressed,
-            Err(err) => {
-                tracing::warn!(%err, request_id, "Takeaway-Link an Coach fehlgeschlagen");
-                false
-            }
-        };
-        let player_dm = text_body(texts::player_dashboard_dm(coach_name), None);
-        if let Err(err) = self
-            .port
-            .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
-            .await
-        {
-            tracing::warn!(%err, request_id, "Dashboard-DM an Spieler fehlgeschlagen");
+            .await?;
+        if outcome != DmOutcome::Suppressed {
+            self.mark_session(&effects.session_id, "takeaway_link_sent_at")
+                .await?;
         }
-        if takeaway_sent {
-            if let Err(err) = sqlx::query(
-                r#"
-                UPDATE coaching.sessions
-                   SET takeaway_link_sent_at = COALESCE(takeaway_link_sent_at, $1)
-                 WHERE id = $2
-                "#,
-            )
-            .bind(self.now())
-            .bind(session_id)
-            .execute(&self.pool)
-            .await
-            {
-                tracing::warn!(%err, session_id, "takeaway_link_sent_at konnte nicht gesetzt werden");
-            }
-        }
+        Ok(())
     }
 
-    async fn user_has_other_open_activity(
+    async fn send_completion_player_dm(
+        &self,
+        effects: &CompletionEffects,
+        coach_id: u64,
+        player_id: u64,
+    ) -> Result<(), String> {
+        let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
+        let player_dm = text_body(texts::player_dashboard_dm(&coach_name), None);
+        self.port
+            .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
+            .await?;
+        self.mark_session(&effects.session_id, "player_dashboard_dm_at")
+            .await
+    }
+
+    async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
+        let Some(effects) = self.completed_session_effects(request_id).await? else {
+            return Ok(());
+        };
+        let (Some(coach_id), Some(player_id)) = (effects.coach_id, effects.player_id) else {
+            return Ok(());
+        };
+        if !effects.dashboard_done {
+            self.post_completion_dashboard(request_id, &effects, player_id)
+                .await?;
+        }
+        if !effects.takeaway_done {
+            self.send_completion_takeaway(&effects, coach_id, player_id)
+                .await?;
+        }
+        if !effects.player_done {
+            self.send_completion_player_dm(&effects, coach_id, player_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn user_has_other_open_activity(
         &self,
         user_id: i64,
         request_id: i32,
@@ -258,13 +315,14 @@ impl CoachingRequests {
         request_id: i32,
         user_id: i64,
     ) -> Result<(), String> {
+        let effects = self.deliver_completion_effects(request_id).await;
         let card = {
             let _guard = self.lock_request_message(i64::from(request_id)).await;
             self.delete_card_locked(i64::from(request_id)).await
         };
         let role = self.release_role_after_close(user_id, request_id).await;
-        let thread = self.lock_request_thread(request_id).await;
-        card.and(role).and(thread)?;
+        effects.and(card).and(role)?;
+        self.lock_request_thread(request_id).await?;
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -297,6 +355,15 @@ impl CoachingRequests {
             CloseState::NotSilent => Ok(false),
         }
     }
+}
+
+struct CompletionEffects {
+    session_id: String,
+    coach_id: Option<u64>,
+    player_id: Option<u64>,
+    dashboard_done: bool,
+    takeaway_done: bool,
+    player_done: bool,
 }
 
 enum CloseState {

@@ -4741,16 +4741,6 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .unwrap_or(false)
     }
 
-    async fn send_request_message(
-        &self,
-        channel_id: u64,
-        mut body: serde_json::Map<String, serde_json::Value>,
-        files: Vec<dl_community::coaching_requests::RequestAttachment>,
-    ) -> Result<u64, String> {
-        self.recipients.restrict_legacy(&mut body);
-        self.uploader.post(channel_id, &body, files).await
-    }
-
     async fn edit_request_message(
         &self,
         channel_id: u64,

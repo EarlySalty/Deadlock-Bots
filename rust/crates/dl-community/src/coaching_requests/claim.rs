@@ -181,10 +181,10 @@ impl CoachingRequests {
             r#"
             INSERT INTO coaching.sessions(
                 id, bot_request_id, coach_id, discord_user_id, discord_username,
-                discord_channel_id, status, role_assigned_at, created_at
+                discord_channel_id, status, created_at
             )
             SELECT $1, bot_request_id, $2, discord_user_id, discord_username,
-                   $3, 'active', $4, $4
+                   $3, 'active', $4
               FROM coaching.requests
              WHERE bot_request_id = $5
             "#,

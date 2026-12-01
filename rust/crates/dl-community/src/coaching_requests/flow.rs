@@ -278,7 +278,6 @@ impl CoachingRequests {
                SET experience_key = COALESCE($1, experience_key),
                    time_keys = COALESCE($2, time_keys),
                    deadline_start_at = COALESCE(deadline_start_at, $3),
-                   role_assigned_at = COALESCE(role_assigned_at, $3),
                    updated_at = $3
              WHERE bot_request_id = $4
             "#,
@@ -290,16 +289,14 @@ impl CoachingRequests {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        self.post_card_for(request_id).await?;
+        if let Err(err) = self.post_card_for(request_id).await {
+            tracing::warn!(%err, request_id, "Coaching-Karte nicht gepostet, der Tick versucht es erneut");
+        }
         let open = self.awaiting_claim(request_id).await?;
         if open {
-            self.add_role_logged(
-                self.guild_id,
-                user_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching-Anfrage analysiert",
-            )
-            .await;
+            if let Err(err) = self.grant_active_role(request_id, user_id).await {
+                tracing::warn!(%err, request_id, "Coaching-Rolle nicht vergeben, der Tick versucht es erneut");
+            }
         }
         self.mirror_to_website(MirrorOpts {
             request_id: i64::from(request_id),
