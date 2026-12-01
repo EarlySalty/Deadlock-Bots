@@ -320,6 +320,43 @@ async fn erneuter_lauf_der_anlage_sendet_keine_zweite_karte_und_keine_zweite_dm(
     assert_eq!(log_channels(&db, request_id).await.len(), 4);
 }
 
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn erneute_anlage_nach_annahme_sendet_keine_vorschlags_dm() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(MATCH_COACH);
+    let item = new_flow_item("redeliver-claimed");
+    assert!(coaching
+        .post_request_created_notification(&item)
+        .await
+        .is_err());
+    let request_id = request_id_for(&coaching, "redeliver-claimed").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), WISH_COACH, 1))
+        .await;
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    let dms_before = dm_recipients(&port);
+
+    coaching
+        .post_request_created_notification(&item)
+        .await
+        .expect("redelivery");
+
+    assert_eq!(dm_recipients(&port), dms_before);
+    assert!(!log_channels(&db, request_id)
+        .await
+        .iter()
+        .any(|(coach, _)| coach == "111"));
+    assert_eq!(port.cards.lock().expect("cards lock").len(), 1);
+}
+
 fn click(custom_id: String, user_id: u64, guild_id: u64) -> BridgeInteraction {
     BridgeInteraction {
         custom_id,
@@ -770,6 +807,39 @@ async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_anna
     let posted = port.posted.lock().expect("posted lock").clone();
     assert_eq!(posted.len(), 2);
     assert_eq!(posted[1].mention_users, vec![WISH_COACH, PLAYER]);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn weitergabe_bricht_keine_session_ab_die_im_voice_laeuft() {
+    let (db, _port, coaching, clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "transfer-voice").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    handler
+        .handle(click(format!("coach_claim_{request_id}"), MATCH_COACH, 1))
+        .await;
+    sqlx::query(
+        "UPDATE coaching.sessions SET voice_started_at = $1 WHERE bot_request_id = $2 AND status = 'active'",
+    )
+    .bind(clock.now())
+    .bind(request_id)
+    .execute(db.pool())
+    .await
+    .expect("start voice");
+    clock.advance(chrono::Duration::days(21));
+
+    assert_eq!(
+        coaching
+            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        sessions_of(&db, request_id).await,
+        vec![(MATCH_COACH.to_string(), "active".to_string(), None)]
+    );
 }
 
 async fn claimed_thread(

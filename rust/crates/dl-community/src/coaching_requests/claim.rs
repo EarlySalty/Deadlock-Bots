@@ -133,22 +133,10 @@ impl CoachingRequests {
         let (status_filter, is_owner) = match mode {
             TakeMode::Click { is_owner } => ("status = 'analyzed'", is_owner),
             TakeMode::Transfer => {
-                sqlx::query(
-                    r#"
-                    UPDATE coaching.sessions
-                       SET status = 'aborted',
-                           end_reason = $3,
-                           completed_at = $1
-                     WHERE bot_request_id = $2
-                       AND status = 'active'
-                    "#,
-                )
-                .bind(now)
-                .bind(request_id)
-                .bind(RELEASED_END_REASON)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                if !abort_unstarted_sessions(&mut tx, request_id, now).await? {
+                    tx.rollback().await.map_err(db_err)?;
+                    return Ok(None);
+                }
                 ("status IN ('analyzed', 'matched')", true)
             }
         };
@@ -555,4 +543,44 @@ impl CoachingRequests {
         tx.commit().await.map_err(db_err)?;
         Ok(Some(new_cycle))
     }
+}
+
+async fn abort_unstarted_sessions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request_id: i32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, String> {
+    let voice_started: Vec<bool> = sqlx::query_scalar(
+        r#"
+        SELECT voice_started_at IS NOT NULL
+          FROM coaching.sessions
+         WHERE bot_request_id = $1
+           AND status = 'active'
+         FOR UPDATE
+        "#,
+    )
+    .bind(request_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if voice_started.iter().any(|started| *started) {
+        return Ok(false);
+    }
+    sqlx::query(
+        r#"
+        UPDATE coaching.sessions
+           SET status = 'aborted',
+               end_reason = $3,
+               completed_at = $1
+         WHERE bot_request_id = $2
+           AND status = 'active'
+        "#,
+    )
+    .bind(now)
+    .bind(request_id)
+    .bind(RELEASED_END_REASON)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(true)
 }

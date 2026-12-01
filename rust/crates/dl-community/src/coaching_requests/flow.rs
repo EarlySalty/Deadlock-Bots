@@ -291,18 +291,7 @@ impl CoachingRequests {
         .await
         .map_err(db_err)?;
         self.post_card_for(request_id).await?;
-        let open = sqlx::query_scalar::<_, bool>(
-            r#"
-            SELECT COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
-              FROM coaching.requests
-             WHERE bot_request_id = $1
-            "#,
-        )
-        .bind(request_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?
-        .unwrap_or(false);
+        let open = self.awaiting_claim(request_id).await?;
         if open {
             self.add_role_logged(
                 self.guild_id,
@@ -317,6 +306,21 @@ impl CoachingRequests {
             ..MirrorOpts::default()
         });
         self.send_suggestions(request_id, steam_linked).await
+    }
+
+    async fn awaiting_claim(&self, request_id: i32) -> Result<bool, String> {
+        let awaiting = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT status = 'analyzed' AND claimed_at IS NULL
+              FROM coaching.requests
+             WHERE bot_request_id = $1
+            "#,
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(awaiting.unwrap_or(false))
     }
 
     pub(super) async fn suggestion_facts(
@@ -386,6 +390,9 @@ impl CoachingRequests {
         request_id: i32,
         steam_linked: Option<bool>,
     ) -> Result<(), String> {
+        if !self.awaiting_claim(request_id).await? {
+            return Ok(());
+        }
         let facts = self.suggestion_facts(request_id).await?;
         let preferred_coach = self
             .resolve_preferred_coach(facts.preferred_coach_id.as_deref())

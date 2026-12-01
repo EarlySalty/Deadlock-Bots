@@ -107,6 +107,26 @@ const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
 
+async fn new_flow_request_settled(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    website_request_id: &str,
+) -> Result<bool, String> {
+    let settled = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT deadline_start_at IS NOT NULL
+               AND (claimed_at IS NOT NULL
+                    OR COALESCE(status, '') NOT IN ('pending', 'analyzed'))
+          FROM coaching.requests
+         WHERE website_request_id = $1
+        "#,
+    )
+    .bind(website_request_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(settled.unwrap_or(false))
+}
+
 fn berlin_unix(date: NaiveDate, time: NaiveTime) -> Option<i64> {
     Berlin
         .from_local_datetime(&date.and_time(time))
@@ -1772,10 +1792,11 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .execute(&mut *tx)
             .await
             .map_err(|err| err.to_string())?;
+            let settled = new_flow_request_settled(&mut tx, &website_request_id).await?;
             tx.commit().await.map_err(|err| err.to_string())?;
             return Ok(RequestCreatedUpsert {
                 local_request_id: i64::from(local_request_id),
-                already_posted: existing.message_id.is_some(),
+                already_posted: existing.message_id.is_some() || settled,
             });
         }
 
