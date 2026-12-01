@@ -4615,6 +4615,10 @@ fn coach_ids_of<'a>(members: impl Iterator<Item = &'a serenity::all::Member>) ->
         .collect()
 }
 
+fn member_cache_complete(cached: usize, member_count: u64) -> bool {
+    member_count > 0 && u64::try_from(cached).is_ok_and(|cached| cached >= member_count)
+}
+
 fn unknown_member_as_done(err: serenity::Error) -> Result<(), String> {
     if crate::coaching_seam::discord_code(&err) == Some(crate::coaching_seam::UNKNOWN_MEMBER) {
         return Ok(());
@@ -4664,6 +4668,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .adapter
             .cache()
             .guild(GuildId::new(guild_id))
+            .filter(|g| member_cache_complete(g.members.len(), g.member_count))
             .map(|g| coach_ids_of(g.members.values()));
         if let Some(ids) = cached {
             return Ok(ids);
@@ -4830,10 +4835,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn voice_state_known(&self, guild_id: u64) -> bool {
-        self.adapter
-            .cache()
-            .guild(GuildId::new(guild_id))
-            .is_some_and(|guild| !guild.unavailable && !guild.channels.is_empty())
+        self.adapter.voice_cache_snapshot(guild_id).is_some()
     }
 
     async fn member_voice_channel_in_category(
@@ -5213,6 +5215,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    #[test]
+    fn coach_member_cache_counts_only_when_complete() {
+        assert!(member_cache_complete(10, 10));
+        assert!(!member_cache_complete(3, 10));
+        assert!(!member_cache_complete(0, 0));
+    }
 
     #[test]
     fn np_lane_in_chill_wird_als_new_player_gelabelt() {

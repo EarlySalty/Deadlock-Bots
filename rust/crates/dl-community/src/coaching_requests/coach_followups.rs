@@ -301,6 +301,9 @@ impl CoachingRequests {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let complete: std::collections::HashSet<u64> =
             suggestion_log::load_coach_profiles(&self.pool)
                 .await
