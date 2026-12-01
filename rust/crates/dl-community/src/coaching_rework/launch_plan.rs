@@ -48,6 +48,7 @@ pub struct LaunchPlan {
     pub old_cards: Vec<OldCard>,
     pub collected_dm_coaches: Vec<u64>,
     pub welcome_existing_coaches: Vec<u64>,
+    pub onboarding_seed_holders: Vec<u64>,
 }
 
 const REQUEST_COLUMNS: &str =
@@ -217,6 +218,23 @@ async fn load_welcome_existing_coaches(pool: &PgPool) -> CommunityDbResult<Vec<u
     coach_ids(ids)
 }
 
+async fn load_onboarding_seed_holders(pool: &PgPool) -> CommunityDbResult<Vec<u64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(&format!(
+        r#"
+        {ACTIVE_COACHES_SQL}
+           AND NOT EXISTS (
+               SELECT 1 FROM coaching.coach_onboarding o
+                WHERE o.coach_discord_id = c.discord_user_id::text
+           )
+         ORDER BY c.discord_user_id
+        "#
+    ))
+    .bind(u64_to_i64(OWNER_EXCLUDE_ID, "owner_id")?)
+    .fetch_all(pool)
+    .await?;
+    coach_ids(ids)
+}
+
 async fn load_migrated_players(pool: &PgPool) -> CommunityDbResult<Vec<u64>> {
     let ids: Vec<i64> = sqlx::query_scalar(
         r#"
@@ -269,6 +287,7 @@ pub async fn load_launch_plan(pool: &PgPool) -> CommunityDbResult<LaunchPlan> {
         old_cards: load_old_cards(pool).await?,
         collected_dm_coaches: load_collected_dm_coaches(pool).await?,
         welcome_existing_coaches: load_welcome_existing_coaches(pool).await?,
+        onboarding_seed_holders: load_onboarding_seed_holders(pool).await?,
     })
 }
 
@@ -369,13 +388,19 @@ impl LaunchPlan {
         );
         push_section(
             &mut out,
-            "Coaches for the collected DM",
+            "coach_onboarding_seed, active coaches stored silently as pre-launch holders (the step reads the live role list)",
+            &self.onboarding_seed_holders,
+            u64::to_string,
+        );
+        push_section(
+            &mut out,
+            "collected_dm, not run at launch, coaches for the collected DM",
             &self.collected_dm_coaches,
             u64::to_string,
         );
         push_section(
             &mut out,
-            "Existing coaches for the welcome DM",
+            "welcome_existing_coaches, not run at launch, existing coaches for the welcome DM",
             &self.welcome_existing_coaches,
             u64::to_string,
         );
@@ -424,6 +449,7 @@ mod tests {
             }],
             collected_dm_coaches: vec![111, 222],
             welcome_existing_coaches: vec![333],
+            onboarding_seed_holders: vec![444],
         };
         let text = plan.render_shadow();
         for needle in [
@@ -435,6 +461,9 @@ mod tests {
             "#10 message 4242 (status analyzed)",
             "collected DM: 2\n- 111\n- 222",
             "welcome DM: 1\n- 333",
+            "coach_onboarding_seed, active coaches stored silently as pre-launch holders (the step reads the live role list): 1\n- 444",
+            "collected_dm, not run at launch",
+            "welcome_existing_coaches, not run at launch",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
         }

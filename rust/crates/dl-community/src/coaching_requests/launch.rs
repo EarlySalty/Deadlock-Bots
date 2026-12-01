@@ -52,7 +52,7 @@ fn remaining(step: &str, plan: &LaunchPlan) -> usize {
             .count(),
         "delete_old_cards" => plan.old_cards.len(),
         "collected_dm" => plan.collected_dm_coaches.len(),
-        "welcome_existing_coaches" => plan.welcome_existing_coaches.len(),
+        WELCOME_EXISTING_STEP => plan.welcome_existing_coaches.len(),
         _ => 0,
     }
 }
