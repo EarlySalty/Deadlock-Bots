@@ -1,6 +1,7 @@
 use super::*;
 
 const RECONCILE_BATCH: i64 = 50;
+const COMPLETION_RETRY_GRACE_SECS: i64 = 120;
 
 fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -83,6 +84,61 @@ impl CoachingRequests {
             };
             if let Err(err) = self.grant_active_role(request_id, user_id).await {
                 tracing::warn!(%err, request_id, "Coaching-Rolle weiter nicht vergeben");
+            }
+        }
+    }
+
+    pub(super) async fn reconcile_completion_rewards(&self) {
+        let now = self.now();
+        let pending = sqlx::query_as::<_, (String, i64, Option<i64>, bool, bool)>(&format!(
+            r#"
+            SELECT s.id, s.discord_user_id, {COACH_DISCORD_ID_SQL},
+                   s.reward_role_granted_at IS NULL AND s.reward_role_removed_at IS NULL,
+                   s.survey_sent_at IS NULL
+              FROM coaching.sessions s
+              LEFT JOIN coaching.coaches c ON c.id = s.coach_id
+             WHERE s.status = 'completed'
+               AND s.end_reason = 'completed'
+               AND s.discord_user_id IS NOT NULL
+               AND s.completed_at < $1
+               AND s.reward_role_expires_at > $2
+               AND (
+                    (s.reward_role_granted_at IS NULL AND s.reward_role_removed_at IS NULL)
+                    OR s.survey_sent_at IS NULL
+               )
+             ORDER BY s.completed_at
+             LIMIT $3
+            "#
+        ))
+        .bind(now - chrono::Duration::seconds(COMPLETION_RETRY_GRACE_SECS))
+        .bind(now)
+        .bind(RECONCILE_BATCH)
+        .fetch_all(&self.pool)
+        .await;
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(%err, "Offene Feedback-Rollen und Surveys nicht lesbar");
+                return;
+            }
+        };
+        for (session_id, user_id, coach_id, role_due, survey_due) in pending {
+            let Ok(user_id) = pg_i64_to_u64(user_id, "discord_user_id") else {
+                continue;
+            };
+            if role_due {
+                if let Err(err) = self.grant_reward_role(&session_id, user_id).await {
+                    tracing::warn!(%err, session_id, "Feedback-Rolle weiter nicht vergeben");
+                }
+            }
+            if survey_due {
+                let coach_name = match coach_id.and_then(|id| u64::try_from(id).ok()) {
+                    Some(coach) => self.port.member_display_name(self.guild_id, coach).await,
+                    None => String::from("deinem Coach"),
+                };
+                if let Err(err) = self.send_survey(&session_id, user_id, &coach_name).await {
+                    tracing::warn!(%err, session_id, "Coaching-Survey-DM weiter nicht zugestellt");
+                }
             }
         }
     }

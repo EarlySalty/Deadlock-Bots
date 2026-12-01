@@ -1600,3 +1600,75 @@ async fn failed_completion_dm_keeps_the_thread_open_until_the_tick_delivers_it()
         .count();
     assert_eq!(dashboard_posts, 1);
 }
+
+fn survey_count(port: &MockCoachingPort) -> usize {
+    port.dm_embeds
+        .lock()
+        .expect("dm_embeds lock")
+        .iter()
+        .filter(|(user, _)| *user == PLAYER)
+        .count()
+}
+
+fn reward_role_granted(port: &MockCoachingPort) -> bool {
+    port.added_roles
+        .lock()
+        .expect("added_roles lock")
+        .iter()
+        .any(|(_, user, role, _)| *user == PLAYER && *role == COACHING_REWARD_ROLE_ID)
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failed_survey_dm_and_reward_role_are_retried_once_by_the_tick() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, _thread_id) = claimed_thread(&db, &coaching, "reward-retry").await;
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(PLAYER);
+    port.role_errors
+        .lock()
+        .expect("role_errors lock")
+        .insert(PLAYER);
+
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+    assert_eq!(survey_count(&port), 0);
+    assert!(!reward_role_granted(&port));
+
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    port.role_errors.lock().expect("role_errors lock").clear();
+    clock.advance(chrono::Duration::minutes(3));
+    coaching.run_deadline_tick().await;
+    coaching.run_deadline_tick().await;
+    assert_eq!(survey_count(&port), 1);
+    assert!(reward_role_granted(&port));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn reward_role_is_not_granted_after_its_expiry() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (_request_id, _thread_id) = claimed_thread(&db, &coaching, "reward-expired").await;
+    port.role_errors
+        .lock()
+        .expect("role_errors lock")
+        .insert(PLAYER);
+    set_voice(&port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(&port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.survey_sessions_for_member(PLAYER).await;
+
+    port.role_errors.lock().expect("role_errors lock").clear();
+    clock.advance(chrono::Duration::seconds(REWARD_ROLE_DURATION_SECS + 60));
+    coaching.run_deadline_tick().await;
+    assert!(!reward_role_granted(&port));
+}

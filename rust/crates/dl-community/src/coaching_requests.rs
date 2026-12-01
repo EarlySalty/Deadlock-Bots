@@ -2294,20 +2294,19 @@ impl CoachingRequests {
         let guild = self.guild_id;
         let now = self.now();
         let reward_expiry = now + chrono::Duration::seconds(REWARD_ROLE_DURATION_SECS);
-        let claimed = sqlx::query!(
+        let claimed = sqlx::query(
             r#"
             UPDATE coaching.sessions
                SET status = 'completed',
                    completed_at = $1,
-                   survey_sent_at = $1,
                    reward_role_expires_at = $2,
                    voice_last_seen_at = $1
              WHERE id = $3 AND status = 'active' AND survey_sent_at IS NULL
             "#,
-            now,
-            reward_expiry,
-            session.id,
         )
+        .bind(now)
+        .bind(reward_expiry)
+        .bind(&session.id)
         .execute(&self.pool)
         .await
         .map(|result| result.rows_affected())
@@ -2326,22 +2325,14 @@ impl CoachingRequests {
                 "Coaching Session beendet",
             )
             .await;
-        self.add_role_logged(
-            guild,
-            session.user_id,
-            COACHING_REWARD_ROLE_ID,
-            "Coaching abgeschlossen - Feedback-Berechtigung",
-        )
-        .await;
-        if !self
-            .port
-            .send_dm_embed(session.user_id, survey_embed(&coach_name, guild))
+        if let Err(err) = self.grant_reward_role(&session.id, session.user_id).await {
+            tracing::warn!(%err, user_id = session.user_id, "Feedback-Rolle nicht vergeben, der Tick versucht es erneut");
+        }
+        if let Err(err) = self
+            .send_survey(&session.id, session.user_id, &coach_name)
             .await
         {
-            tracing::warn!(
-                user_id = session.user_id,
-                "Coaching-Survey-DM konnte nicht zugestellt werden"
-            );
+            tracing::warn!(%err, user_id = session.user_id, "Coaching-Survey-DM nicht zugestellt, der Tick versucht es erneut");
         }
 
         if let Err(err) =
@@ -2366,6 +2357,53 @@ impl CoachingRequests {
             self.clean_up_terminal(rid, session.user_id).await;
         }
         true
+    }
+
+    pub(super) async fn grant_reward_role(
+        &self,
+        session_id: &str,
+        user_id: u64,
+    ) -> Result<(), String> {
+        self.add_role_if_missing(
+            self.guild_id,
+            user_id,
+            COACHING_REWARD_ROLE_ID,
+            "Coaching abgeschlossen - Feedback-Berechtigung",
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE coaching.sessions SET reward_role_granted_at = COALESCE(reward_role_granted_at, $1) WHERE id = $2",
+        )
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(super) async fn send_survey(
+        &self,
+        session_id: &str,
+        user_id: u64,
+        coach_name: &str,
+    ) -> Result<(), String> {
+        if !self
+            .port
+            .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
+            .await
+        {
+            return Err("Survey-DM nicht zugestellt".to_string());
+        }
+        sqlx::query(
+            "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
+        )
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(())
     }
 
     async fn member_has_role(
@@ -2407,15 +2445,6 @@ impl CoachingRequests {
         self.port
             .remove_role(guild_id, user_id, role_id, reason)
             .await
-    }
-
-    async fn add_role_logged(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        if let Err(err) = self
-            .add_role_if_missing(guild_id, user_id, role_id, reason)
-            .await
-        {
-            tracing::warn!(%err, user_id, role_id, "Coaching-Rolle konnte nicht vergeben werden");
-        }
     }
 
     async fn grant_legacy_session_role(
@@ -4042,6 +4071,14 @@ mod pg_tests {
         }
 
         async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool {
+            if self
+                .dm_errors
+                .lock()
+                .expect("dm_errors lock")
+                .contains(&user_id)
+            {
+                return false;
+            }
             self.dm_embeds
                 .lock()
                 .expect("dm_embeds lock")
