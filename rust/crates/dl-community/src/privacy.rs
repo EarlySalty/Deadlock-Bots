@@ -1249,6 +1249,41 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "reviewer_user_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "coaching_requests",
+        "assigned_coach_id",
+        "coaching.requests",
+        "assigned_coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_requests",
+        "preferred_coach_id",
+        "coaching.requests",
+        "preferred_coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_sessions",
+        "coach_id",
+        "coaching.sessions",
+        "coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "scrim_teams",
+        "coach_discord_id",
+        "scrim.teams",
+        "coach_discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "scrim_matches",
+        "coach_spectator_discord_id",
+        "scrim.matches",
+        "coach_spectator_discord_id",
+        ColumnType::I64,
+    ),
 ];
 
 const STEAM_SIDE_TABLES: &[TableSpec] = &[
@@ -1457,6 +1492,8 @@ const KV_CONCIERGE_FALLBACK_NS: &str = "concierge:fallback_channel";
 const KV_CONCIERGE_PATE_CLAIM_NS: &str = "concierge:pate_claim";
 const KV_CONCIERGE_STECKBRIEF_REVOKED_NS: &str = "concierge:steckbrief_revoked";
 const USER_PRIVACY_REL: &str = "core.user_privacy";
+const LAUNCH_STEPS_REL: &str = "coaching.launch_steps";
+const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
 const SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL: &str = "scrim.audit_actor_pseudonyms";
 
 const JSON_USER_COLUMNS: &[JsonUserColumnSpec] = &[
@@ -1822,6 +1859,40 @@ pub(crate) async fn delete_concierge_claims(
     Ok(deleted)
 }
 
+async fn delete_launch_step_markers(
+    tx: &mut Transaction<'_, Postgres>,
+    user_key: &str,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM coaching.launch_steps WHERE step = $1 || $2")
+        .bind(COLLECTED_DM_STEP_PREFIX)
+        .bind(user_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(rows_to_i64(result.rows_affected()))
+}
+
+async fn export_launch_step_markers(
+    pool: &PgPool,
+    user_key: &str,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT step, started_at, done_at FROM coaching.launch_steps WHERE step = $1 || $2",
+    )
+    .bind(COLLECTED_DM_STEP_PREFIX)
+    .bind(user_key)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "step": row.try_get::<String, _>("step")?,
+                "started_at": row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at")?,
+                "done_at": row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("done_at")?,
+            }))
+        })
+        .collect()
+}
+
 fn rows_to_i64(rows: u64) -> i64 {
     i64::try_from(rows).unwrap_or(i64::MAX)
 }
@@ -1865,6 +1936,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
+            LAUNCH_STEPS_REL,
         ])
     {
         if relation_exists(pool, relation).await? {
@@ -4178,6 +4250,10 @@ pub async fn delete_user_data(
         let deleted_claims = delete_concierge_claims(&mut tx, user_id).await?;
         counts.insert("kv_concierge_claims".to_string(), deleted_claims);
     }
+    if relations.contains(LAUNCH_STEPS_REL) {
+        let deleted = delete_launch_step_markers(&mut tx, &user_id.to_string()).await?;
+        counts.insert("coaching_launch_steps.step".to_string(), deleted);
+    }
 
     crate::scout_privacy::enqueue(&mut tx, user_id, "erase").await?;
     tx.commit().await?;
@@ -4461,6 +4537,12 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         .collect::<Vec<_>>();
         kv_out.insert("concierge_claims".into(), Value::Array(claims));
     }
+    if relations.contains(LAUNCH_STEPS_REL) {
+        tbl.insert(
+            "coaching_launch_steps.step".into(),
+            Value::Array(export_launch_step_markers(pool, &user_id.to_string()).await?),
+        );
+    }
 
     let user_privacy = if relations.contains(USER_PRIVACY_REL) {
         Value::Array(
@@ -4668,6 +4750,19 @@ mod privacy_contract_tests {
             "community.streamer_suggestions".to_string(),
             "twitch_user_id".to_string(),
         ));
+        for relation in [
+            "coaching.coach_rotation",
+            "coaching.coach_reviews",
+            "coaching.appointments",
+            "coaching.goals",
+            "coaching.session_notes",
+        ] {
+            out.insert((relation.to_string(), "coach_id".to_string()));
+        }
+        out.insert((
+            "coaching.coaches".to_string(),
+            "website_coach_id".to_string(),
+        ));
         out
     }
 
@@ -4679,6 +4774,7 @@ mod privacy_contract_tests {
             || column == "owner_id"
             || (column.starts_with("actor") && column.ends_with("_id"))
             || column.starts_with("target_user")
+            || (column.contains("coach") && !column.contains("coachee") && column.ends_with("_id"))
     }
 
     fn normalize_sql_ident(identifier: &str) -> String {
@@ -5241,6 +5337,76 @@ mod tests {
         .await
         .expect("registry rows");
         assert_eq!(registered, 2);
+    }
+
+    #[tokio::test]
+    async fn coach_assignment_and_launch_marker_are_erased_with_the_coach() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, status,
+                assigned_coach_id, preferred_coach_id, created_at, updated_at
+            ) VALUES (
+                'assigned-privacy', 79, 'assigned-privacy-web', 99,
+                'Keep', 'Phantom', 'III', 'problem', 'matched', '42', '42', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, status) VALUES ('s-42', 79, '42', 99, 'active')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("session");
+        sqlx::query(
+            "INSERT INTO coaching.launch_steps(step, done_at) VALUES ('collected_dm:42', now()), ('collected_dm:43', now()), ('launch', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("launch steps");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_requests.assigned_coach_id",
+            "coaching_requests.preferred_coach_id",
+            "coaching_sessions.coach_id",
+            "coaching_launch_steps.step",
+        ] {
+            assert_eq!(
+                exported["tables"][key].as_array().map(Vec::len),
+                Some(1),
+                "{key}"
+            );
+        }
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let row: (Option<String>, Option<String>, Option<String>, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT r.assigned_coach_id, r.preferred_coach_id,
+                   (SELECT coach_id FROM coaching.sessions WHERE id = 's-42'),
+                   (SELECT COUNT(*) FROM coaching.launch_steps WHERE step = 'collected_dm:42'),
+                   (SELECT COUNT(*) FROM coaching.launch_steps)
+              FROM coaching.requests r
+             WHERE r.bot_request_id = 79
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("after erase");
+        assert_eq!(row, (None, None, None, 0, 2));
     }
 
     fn privacy_viewer_row(twitch_user_id: &str) -> dl_central_db::community_points::ViewerDailyRow {
