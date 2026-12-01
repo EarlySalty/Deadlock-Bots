@@ -121,12 +121,10 @@ fn collected(coach: u64, open: usize) -> String {
     )
 }
 
-fn welcome_existing(coach: u64) -> String {
+fn welcome(coach: u64) -> String {
     texts::welcome_dm(
         &format!("Coach {coach}"),
-        true,
         &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
-        &format!("<#{REQUEST_CHANNEL_ID}>"),
     )
 }
 
@@ -289,7 +287,7 @@ async fn launch_execute_twice_equals_execute_once() {
     for coach in [COACH_A, COACH_B] {
         assert_eq!(
             dm_texts_to(&port, coach),
-            vec![collected(coach, 1), welcome_existing(coach)]
+            vec![collected(coach, 1), welcome(coach)]
         );
     }
     assert!(dm_texts_to(&port, OWNER_EXCLUDE_ID).is_empty());
@@ -427,33 +425,28 @@ async fn pre_launch_role_holders_are_never_welcomed_but_later_gains_are() {
     assert_eq!(seeded, None);
     assert_eq!(
         dm_texts_to(&port, POST_LAUNCH_GAIN),
-        vec![texts::welcome_dm(
-            &format!("Coach {POST_LAUNCH_GAIN}"),
-            false,
-            &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
-            &format!("<#{REQUEST_CHANNEL_ID}>"),
-        )]
+        vec![welcome(POST_LAUNCH_GAIN)]
     );
     for coach in [COACH_A, COACH_B] {
         assert_eq!(
             dm_texts_to(&port, coach),
-            vec![collected(coach, 1), welcome_existing(coach)]
+            vec![collected(coach, 1), welcome(coach)]
         );
     }
 }
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-async fn welcome_step_fails_closed_without_a_member_list() {
+async fn onboarding_seed_fails_closed_without_a_member_list() {
     let (db, port, coaching, _clock) = flow_coaching().await;
     seed_legacy_world(&db).await;
     port.coach_ids_error
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let outcome = coaching
-        .run_launch_step("welcome_existing_coaches")
+        .run_launch_step("coach_onboarding_seed")
         .await
-        .expect("welcome step");
+        .expect("seed step");
 
     assert!(matches!(
         outcome,
@@ -464,6 +457,68 @@ async fn welcome_step_fails_closed_without_a_member_list() {
         .lock()
         .expect("dm_messages lock")
         .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn launch_without_welcome_steps_welcomes_only_later_role_gains() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    set_role_members(&port, &[COACH_A, COACH_B, PRE_LAUNCH_HOLDER]);
+    run_steps(
+        &coaching,
+        &[
+            "close_76",
+            "legacy_cards",
+            "legacy_threads",
+            "role_back",
+            "delete_old_cards",
+            "coach_onboarding_seed",
+        ],
+    )
+    .await;
+    assert!(!coaching
+        .launch_step_done("welcome_existing_coaches")
+        .await
+        .expect("done flag"));
+    let start = clock.now() + chrono::Duration::hours(1);
+
+    clock.advance(chrono::Duration::hours(1));
+    set_role_members(
+        &port,
+        &[COACH_A, COACH_B, PRE_LAUNCH_HOLDER, POST_LAUNCH_GAIN],
+    );
+    coaching.on_coach_role_gained(POST_LAUNCH_GAIN).await;
+    coaching.run_coaching_tick().await;
+    clock.advance(chrono::Duration::days(7));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    for coach in [COACH_A, COACH_B, PRE_LAUNCH_HOLDER] {
+        let texts = dm_texts_to(&port, coach);
+        assert!(!texts.contains(&welcome(coach)), "coach {coach}: {texts:?}");
+        assert!(
+            !texts.contains(&texts::onboarding_reminder(&format!("Coach {coach}"))),
+            "coach {coach}: {texts:?}"
+        );
+    }
+    assert!(dm_texts_to(&port, PRE_LAUNCH_HOLDER).is_empty());
+    assert_eq!(coach_chat_posts_for(&port, PRE_LAUNCH_HOLDER), 0);
+    assert_eq!(
+        dm_texts_to(&port, POST_LAUNCH_GAIN),
+        vec![
+            welcome(POST_LAUNCH_GAIN),
+            texts::onboarding_reminder(&format!("Coach {POST_LAUNCH_GAIN}"))
+        ]
+    );
+    let welcomed_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT welcome_sent_at FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+    )
+    .bind(POST_LAUNCH_GAIN.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("onboarding row");
+    assert_eq!(welcomed_at, Some(start));
 }
 
 async fn seed_unknown_coach_request(db: &TestDb) {

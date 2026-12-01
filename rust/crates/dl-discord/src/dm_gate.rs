@@ -7,7 +7,7 @@ use crate::interactions::{BridgeInteraction, BridgeReply, InteractionHandler, In
 
 pub const DM_OPTOUT_CUSTOM_ID: &str = "dm_optout:global";
 pub const DM_OPTOUT_LABEL: &str = "Keine Bot-Nachrichten mehr";
-pub const DM_OPTOUT_CONFIRMATION: &str = "Alles klar, der Bot schreibt dir ab jetzt keine Nachrichten mehr von sich aus. Antworten auf deine eigenen Befehle und Klicks bekommst du weiterhin. Wenn du Coach bist, schreibt dir der Bot außerdem weiter zu Coaching-Anfragen, die dir vorgeschlagen oder zugeteilt werden.";
+pub const DM_OPTOUT_CONFIRMATION: &str = "Alles klar, der Bot schreibt dir ab jetzt keine Nachrichten mehr von sich aus. Antworten auf deine eigenen Befehle und Klicks bekommst du weiterhin.";
 pub const DM_OPTIN_CUSTOM_ID: &str = "dm_optout:undo";
 pub const DM_OPTIN_LABEL: &str = "Doch wieder Nachrichten erhalten";
 pub const DM_OPTIN_CONFIRMATION: &str = "Alles klar, der Bot darf dir wieder schreiben.";

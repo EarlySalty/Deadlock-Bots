@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 
 pub(crate) const WELCOME_EXISTING_STEP: &str = "welcome_existing_coaches";
 pub(crate) const LAUNCH_ANCHOR_STEP: &str = "launch";
+pub(crate) const ONBOARDING_SEED_STEP: &str = "coach_onboarding_seed";
 
 const TAKEAWAY_REMINDER_AFTER_DAYS: i64 = 3;
 const ONBOARDING_REMINDER_AFTER_DAYS: i64 = 7;
@@ -137,12 +138,12 @@ impl CoachingRequests {
         if user_id == OWNER_EXCLUDE_ID {
             return Ok(());
         }
-        let welcome_done = self.launch_step_done(WELCOME_EXISTING_STEP).await?;
-        if !welcome_done && !self.launch_step_done(LAUNCH_ANCHOR_STEP).await? {
+        let armed = self.launch_step_done(ONBOARDING_SEED_STEP).await?;
+        if !armed && !self.launch_step_done(LAUNCH_ANCHOR_STEP).await? {
             return Ok(());
         }
         self.ensure_onboarding_row(user_id, self.now()).await?;
-        if !welcome_done || self.held_before_launch(user_id).await? {
+        if !armed || self.held_before_launch(user_id).await? {
             return Ok(());
         }
         self.send_welcome(user_id).await
@@ -196,34 +197,25 @@ impl CoachingRequests {
 
     pub(crate) async fn send_welcome(&self, user_id: u64) -> Result<(), String> {
         let now = self.now();
-        let existing_coach: Option<bool> = sqlx::query_scalar(
+        let marked = sqlx::query(
             r#"
             UPDATE coaching.coach_onboarding
                SET welcome_sent_at = $1, welcome_channel = 'dm'
              WHERE coach_discord_id = $2 AND welcome_sent_at IS NULL
-            RETURNING role_seen_at <= COALESCE(
-                (SELECT started_at FROM coaching.launch_steps WHERE step = $3),
-                '-infinity'::timestamptz
-            )
             "#,
         )
         .bind(now)
         .bind(user_id.to_string())
-        .bind(LAUNCH_ANCHOR_STEP)
-        .fetch_optional(&self.pool)
+        .execute(&self.pool)
         .await
-        .map_err(db_err)?;
-        let Some(existing_coach) = existing_coach else {
+        .map_err(db_err)?
+        .rows_affected();
+        if marked == 0 {
             return Ok(());
-        };
+        }
         let name = self.coach_name(user_id).await;
         let body = text_body(
-            texts::welcome_dm(
-                &name,
-                existing_coach,
-                &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
-                &format!("<#{REQUEST_CHANNEL_ID}>"),
-            ),
+            texts::welcome_dm(&name, &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>")),
             None,
         );
         let outcome = self
@@ -263,7 +255,7 @@ impl CoachingRequests {
     }
 
     async fn reconcile_onboarding(&self) -> Result<(), String> {
-        if !self.launch_step_done(WELCOME_EXISTING_STEP).await? {
+        if !self.launch_step_done(ONBOARDING_SEED_STEP).await? {
             return Ok(());
         }
         let welcomed = self.welcomed_coaches().await?;
@@ -310,7 +302,7 @@ impl CoachingRequests {
     }
 
     async fn send_onboarding_reminders(&self) -> Result<(), String> {
-        if !self.launch_step_done(WELCOME_EXISTING_STEP).await? {
+        if !self.launch_step_done(ONBOARDING_SEED_STEP).await? {
             return Ok(());
         }
         for user_id in self.onboarding_reminders_due().await? {

@@ -9,22 +9,17 @@ Gerade warten dort {anzahl_offen} ältere Anfragen auf einen Coach. Schau rein u
 
 Wie alles genau läuft, steht in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe";
 
-pub const WELCOME_FIRST_NEW: &str = "Hey {coach_name}, schön, dass du als Coach dabei bist!";
+pub const WELCOME_DM: &str = "Hey {coach_name}, schön, dass du dabei bist 🙂
 
-pub const WELCOME_FIRST_EXISTING: &str =
-    "Hey {coach_name}, das Coaching hat ein Update bekommen, und dafür brauche ich kurz deine Hilfe.";
+Damit du bei uns optimal loslegen kannst, richte hier kurz dein Profil ein: https://deutsche-deadlock-community.de/coaching/coach/profil
 
-pub const WELCOME_BODY: &str = "Damit du passende Anfragen vorgeschlagen bekommst, füll bitte dein Profil aus: Main Heroes, Wunsch-Helden, Rangbereich, Erfahrung und Zeiten. Das dauert etwa zwei Minuten: https://deutsche-deadlock-community.de/coaching/coach/profil
+Neue Anfragen landen in {kanal_anfragen}, passende Anfragen kommen per DM. Gerade keine Zeit? Trag im Profil kurz ein, dass du abwesend bist, dann hast du Ruhe.
 
-So läuft es: Neue Anfragen kommen in {kanal_anfragen} und per DM. Wer zuerst „Coaching übernehmen“ drückt, bekommt die Anfrage, danach geht es in einem Thread im {kanal_chat} weiter. Bist du eine Weile weg, trag im Profil Urlaub ein, dann bekommst du in der Zeit nichts.
+Alles andere steht hier: https://deutsche-deadlock-community.de/coaching/coach/hilfe";
 
-Alles Weitere findest du in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe";
+pub const LEGACY_THREAD_MESSAGE: &str = "{coach_mention} {spieler_mention} Hey ihr zwei 👋 Coachings laufen ab jetzt in eigenen Threads, deshalb ist eure Anfrage hierher umgezogen. Hier könnt ihr euch in Ruhe absprechen und einen Termin finden.
 
-pub const LEGACY_THREAD_MESSAGE: &str = "{coach_mention} {spieler_mention} Ab heute läuft jedes Coaching in einem eigenen Thread, und eure Anfrage ist hierher umgezogen. Hier könnt ihr euch absprechen und einen Termin finden.
-
-Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Freigeben“ an einen anderen Coach weiter.";
-
-pub const COACH_FAQ_PINNED: &str = "Hier ist Platz für alle Fragen rund ums Coachen. Den Ablauf, eure Werkzeuge und was wir von Coaches erwarten, findet ihr in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe";
+Sobald ihr zusammen im Coaching-Voice wart, ist das Coaching erledigt. Und falls es bei dir als Coach doch nicht passt, drück unten auf „Freigeben“, dann bekommt ein anderer Coach die Anfrage. Kein Stress :)";
 
 pub const SUGGESTION_DM: &str = "Neue Coaching-Anfrage von {spieler}
 
@@ -245,24 +240,12 @@ pub fn collected_dm(coach_name: &str, kanal_anfragen: &str, anzahl_offen: usize)
     )
 }
 
-pub fn welcome_dm(
-    coach_name: &str,
-    existing_coach: bool,
-    kanal_anfragen: &str,
-    kanal_chat: &str,
-) -> String {
-    let first = if existing_coach {
-        WELCOME_FIRST_EXISTING
-    } else {
-        WELCOME_FIRST_NEW
-    };
-    let text = format!("{first}\n\n{WELCOME_BODY}");
+pub fn welcome_dm(coach_name: &str, kanal_anfragen: &str) -> String {
     fill(
-        &text,
+        WELCOME_DM,
         &[
             ("coach_name", coach_name),
             ("kanal_anfragen", kanal_anfragen),
-            ("kanal_chat", kanal_chat),
         ],
     )
 }
@@ -275,10 +258,6 @@ pub fn legacy_thread_message(coach_mention: &str, spieler_mention: &str) -> Stri
             ("spieler_mention", spieler_mention),
         ],
     )
-}
-
-pub fn coach_faq_pinned() -> &'static str {
-    COACH_FAQ_PINNED
 }
 
 pub fn suggestion_dm(
@@ -435,11 +414,8 @@ mod tests {
     fn all_templates() -> Vec<&'static str> {
         vec![
             COLLECTED_DM,
-            WELCOME_FIRST_NEW,
-            WELCOME_FIRST_EXISTING,
-            WELCOME_BODY,
+            WELCOME_DM,
             LEGACY_THREAD_MESSAGE,
-            COACH_FAQ_PINNED,
             SUGGESTION_DM,
             WISH_DM,
             ASSIGNMENT_DM,
@@ -483,13 +459,11 @@ mod tests {
         let collected = collected_dm("Gara", "<#1>", 4);
         assert!(collected.starts_with("Hey Gara, ab heute"));
         assert!(collected.contains("Gerade warten dort 4 ältere Anfragen"));
-        let welcome = welcome_dm("Gara", true, "<#1>", "<#2>");
-        assert!(welcome.starts_with(
-            "Hey Gara, das Coaching hat ein Update bekommen, und dafür brauche ich kurz deine Hilfe.\n\nDamit du"
-        ));
-        assert!(welcome.contains("im <#2> weiter"));
+        let welcome = welcome_dm("Gara", "<#1>");
+        assert!(welcome.starts_with("Hey Gara, schön, dass du dabei bist 🙂\n\nDamit du"));
+        assert!(welcome.contains("Neue Anfragen landen in <#1>, passende"));
         let thread = legacy_thread_message("<@1>", "<@2>");
-        assert!(thread.starts_with("<@1> <@2> Ab heute"));
+        assert!(thread.starts_with("<@1> <@2> Hey ihr zwei 👋 Coachings laufen"));
         for text in [collected, welcome, thread] {
             assert!(!text.contains('{'), "unfilled placeholder in {text}");
         }

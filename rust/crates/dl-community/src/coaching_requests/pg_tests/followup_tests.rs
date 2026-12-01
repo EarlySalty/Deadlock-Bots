@@ -54,9 +54,9 @@ async fn takeaway_reminder_at(db: &TestDb, id: &str) -> Option<DateTime> {
         .expect("takeaway_reminder_sent_at")
 }
 
-async fn mark_launch_welcomed(db: &TestDb) {
+async fn mark_onboarding_armed(db: &TestDb) {
     sqlx::query(
-        "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('welcome_existing_coaches', NOW(), NOW())",
+        "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('coach_onboarding_seed', NOW(), NOW())",
     )
     .execute(db.pool())
     .await
@@ -83,9 +83,7 @@ async fn onboarding_row(
 fn welcome_new(coach_id: u64) -> String {
     texts::welcome_dm(
         &format!("Coach {coach_id}"),
-        false,
         &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
-        &format!("<#{REQUEST_CHANNEL_ID}>"),
     )
 }
 
@@ -167,7 +165,7 @@ async fn onboarding_does_nothing_before_the_launch_step() {
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
     let (db, port, coaching, clock) = flow_coaching().await;
-    mark_launch_welcomed(&db).await;
+    mark_onboarding_armed(&db).await;
     sqlx::query(
         r#"
         INSERT INTO coaching.coaches(id, discord_user_id, display_name, status, main_heroes,
@@ -223,7 +221,7 @@ async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
     let (db, port, coaching, _clock) = flow_coaching().await;
-    mark_launch_welcomed(&db).await;
+    mark_onboarding_armed(&db).await;
     port.coach_ids
         .lock()
         .expect("coach_ids lock")
@@ -249,7 +247,7 @@ async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_welcome_is_retried_by_the_reconcile() {
     let (db, port, coaching, _clock) = flow_coaching().await;
-    mark_launch_welcomed(&db).await;
+    mark_onboarding_armed(&db).await;
     port.coach_ids
         .lock()
         .expect("coach_ids lock")

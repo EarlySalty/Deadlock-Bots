@@ -1,32 +1,38 @@
-# Launch texts (status: draft, awaiting owner approval)
+# Launch texts (status: approved by the owner 2026-12-01)
 
-Placeholders in braces. Approved wording is binding for area A; only placeholders are filled.
+Placeholders in braces. Approved wording is binding for area A; only placeholders are filled. Source of truth is
+`rust/crates/dl-community/src/coaching_rework/texts.rs`.
 
-## 1. Sammel-DM an die Coaches (einmal je Coach)
+## 1. Sammel-DM an die Coaches
 
-Hey {coach_name}, ab heute laufen Coaching-Anfragen neu: Jede Anfrage bekommt eine Karte in {kanal_anfragen}, und passende Anfragen schicke ich dir zusätzlich per DM mit „Coaching übernehmen“ und „Keine Zeit“.
+Not sent. The launch step `collected_dm` is not run; the owner messages the 9 coaches himself. The draft in `texts.rs`
+(`COLLECTED_DM`) is unapproved and only reachable through that step.
 
-Gerade warten dort {anzahl_offen} ältere Anfragen auf einen Coach. Schau rein und übernimm, was zu dir passt.
+## 2. Willkommens-DM (one text for every coach who gets the role after launch)
 
-Wie alles genau läuft, steht in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe
+Hey {coach_name}, schön, dass du dabei bist 🙂
 
-## 2. Willkommens-DM
+Damit du bei uns optimal loslegen kannst, richte hier kurz dein Profil ein: https://deutsche-deadlock-community.de/coaching/coach/profil
 
-Erster Satz für neue Coaches: Hey {coach_name}, schön, dass du als Coach dabei bist!
-Erster Satz für die 9 bestehenden Coaches: Hey {coach_name}, das Coaching hat ein Update bekommen, und dafür brauche ich kurz deine Hilfe.
+Neue Anfragen landen in {kanal_anfragen}, passende Anfragen kommen per DM. Gerade keine Zeit? Trag im Profil kurz ein, dass du abwesend bist, dann hast du Ruhe.
 
-Damit du passende Anfragen vorgeschlagen bekommst, füll bitte dein Profil aus: Main Heroes, Wunsch-Helden, Rangbereich, Erfahrung und Zeiten. Das dauert etwa zwei Minuten: https://deutsche-deadlock-community.de/coaching/coach/profil
+Alles andere steht hier: https://deutsche-deadlock-community.de/coaching/coach/hilfe
 
-So läuft es: Neue Anfragen kommen in {kanal_anfragen} und per DM. Wer zuerst „Coaching übernehmen“ drückt, bekommt die Anfrage, danach geht es in einem Thread im {kanal_chat} weiter. Bist du eine Weile weg, trag im Profil Urlaub ein, dann bekommst du in der Zeit nichts.
-
-Alles Weitere findest du in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe
+Role holders at launch are never welcomed: the launch step `welcome_existing_coaches` is not run, and the runtime onboarding
+skips everyone seeded by `coach_onboarding_seed`.
 
 ## 3. Nachricht im Thread einer hängenden Altanfrage
 
-{coach_mention} {spieler_mention} Ab heute läuft jedes Coaching in einem eigenen Thread, und eure Anfrage ist hierher umgezogen. Hier könnt ihr euch absprechen und einen Termin finden.
+{coach_mention} {spieler_mention} Hey ihr zwei 👋 Coachings laufen ab jetzt in eigenen Threads, deshalb ist eure Anfrage hierher umgezogen. Hier könnt ihr euch in Ruhe absprechen und einen Termin finden.
 
-Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Freigeben“ an einen anderen Coach weiter.
+Sobald ihr zusammen im Coaching-Voice wart, ist das Coaching erledigt. Und falls es bei dir als Coach doch nicht passt, drück unten auf „Freigeben“, dann bekommt ein anderer Coach die Anfrage. Kein Stress :)
 
-## 4. Angepinnte Nachricht im neuen Coach-FAQ-Kanal
+## 4. Coach-FAQ-Kanal
 
-Hier ist Platz für alle Fragen rund ums Coachen. Den Ablauf, eure Werkzeuge und was wir von Coaches erwarten, findet ihr in der Coach-Hilfe: https://deutsche-deadlock-community.de/coaching/coach/hilfe
+The bot posts and pins nothing. The owner posts the link himself; the main orchestrator creates 📘coach-faq with the approved
+permissions.
+
+## Opt-out confirmation
+
+Unchanged from origin/main (owner decision 2026-12-01): „Alles klar, der Bot schreibt dir ab jetzt keine Nachrichten mehr von
+sich aus. Antworten auf deine eigenen Befehle und Klicks bekommst du weiterhin.“ Coach-duty DMs still bypass the opt-out (AC 7).

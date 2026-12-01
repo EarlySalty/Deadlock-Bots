@@ -1,4 +1,4 @@
-use super::coach_followups::{LAUNCH_ANCHOR_STEP, WELCOME_EXISTING_STEP};
+use super::coach_followups::{LAUNCH_ANCHOR_STEP, ONBOARDING_SEED_STEP, WELCOME_EXISTING_STEP};
 use super::flow::text_body;
 use super::*;
 use crate::coaching_rework::launch_plan::{
@@ -8,12 +8,13 @@ use crate::coaching_rework::launch_plan::{
 use crate::coaching_rework::texts;
 use chrono::{DateTime, Utc};
 
-pub const LAUNCH_STEPS: [&str; 7] = [
+pub const LAUNCH_STEPS: [&str; 8] = [
     "close_76",
     "legacy_cards",
     "legacy_threads",
     "role_back",
     "delete_old_cards",
+    ONBOARDING_SEED_STEP,
     "collected_dm",
     WELCOME_EXISTING_STEP,
 ];
@@ -35,6 +36,7 @@ fn prerequisites(step: &str) -> &'static [&'static str] {
     match step {
         "role_back" => &["legacy_cards", "legacy_threads"],
         "delete_old_cards" | "collected_dm" => &["legacy_cards"],
+        WELCOME_EXISTING_STEP => &[ONBOARDING_SEED_STEP],
         _ => &[],
     }
 }
@@ -239,11 +241,12 @@ impl CoachingRequests {
                     run.record(coach, self.send_collected_dm(*coach, open).await);
                 }
             }
-            _ => {
+            ONBOARDING_SEED_STEP => {
                 if let Err(err) = self.seed_onboarding_rows(launch_at).await {
                     run.failures.push(err);
-                    return run;
                 }
+            }
+            _ => {
                 for coach in &plan.welcome_existing_coaches {
                     run.record(coach, self.welcome_existing_coach(*coach, launch_at).await);
                 }
