@@ -410,6 +410,7 @@ async fn pre_launch_role_holders_are_never_welcomed_but_later_gains_are() {
         &port,
         &[COACH_A, COACH_B, PRE_LAUNCH_HOLDER, POST_LAUNCH_GAIN],
     );
+    coaching.on_coach_role_gained(POST_LAUNCH_GAIN).await;
     coaching.run_coaching_tick().await;
     coaching.run_coaching_tick().await;
 

@@ -163,7 +163,7 @@ async fn onboarding_does_nothing_before_the_launch_step() {
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
+async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days_and_silent_holders_none() {
     let (db, port, coaching, clock) = flow_coaching().await;
     mark_onboarding_armed(&db).await;
     sqlx::query(
@@ -188,7 +188,7 @@ async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
     coaching.run_coaching_tick().await;
 
     assert_eq!(dm_texts_to(&port, COACH_A), vec![welcome_new(COACH_A)]);
-    assert_eq!(dm_texts_to(&port, COACH_B), vec![welcome_new(COACH_B)]);
+    assert!(dm_texts_to(&port, COACH_B).is_empty());
     let (welcome_at, channel, reminder_at) =
         onboarding_row(&db, COACH_A).await.expect("onboarding row");
     assert_eq!(welcome_at, Some(start));
@@ -212,7 +212,7 @@ async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days() {
             texts::onboarding_reminder(&format!("Coach {COACH_A}"))
         ]
     );
-    assert_eq!(dm_texts_to(&port, COACH_B), vec![welcome_new(COACH_B)]);
+    assert!(dm_texts_to(&port, COACH_B).is_empty());
     let (_, _, reminder_at) = onboarding_row(&db, COACH_A).await.expect("onboarding row");
     assert_eq!(reminder_at, Some(start + Duration::days(7)));
 }
@@ -245,8 +245,8 @@ async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-async fn failed_welcome_is_retried_by_the_reconcile() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+async fn failed_welcome_is_not_resent_by_the_tick() {
+    let (db, port, coaching, clock) = flow_coaching().await;
     mark_onboarding_armed(&db).await;
     port.coach_ids
         .lock()
@@ -265,15 +265,29 @@ async fn failed_welcome_is_retried_by_the_reconcile() {
 
     port.dm_errors.lock().expect("dm_errors lock").clear();
     coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(8));
     coaching.run_coaching_tick().await;
 
     assert_eq!(
         dm_texts_to(&port, COACH_BROKEN),
-        vec![welcome_new(COACH_BROKEN), welcome_new(COACH_BROKEN)]
+        vec![welcome_new(COACH_BROKEN)]
     );
-    let (welcome_at, channel, _) = onboarding_row(&db, COACH_BROKEN)
-        .await
-        .expect("onboarding row");
-    assert!(welcome_at.is_some());
-    assert_eq!(channel.as_deref(), Some("dm"));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn erased_pre_launch_holder_gets_no_dm_from_the_tick() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    mark_onboarding_armed(&db).await;
+    port.coach_ids.lock().expect("coach_ids lock").push(COACH_A);
+
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+
+    assert!(dm_texts_to(&port, COACH_A).is_empty());
+    assert!(onboarding_row(&db, COACH_A).await.is_some());
 }

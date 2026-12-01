@@ -241,10 +241,9 @@ impl CoachingRequests {
         outcome.map(|_| ())
     }
 
-    async fn welcomed_coaches(&self) -> Result<std::collections::HashSet<u64>, String> {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT coach_discord_id FROM coaching.coach_onboarding WHERE welcome_sent_at IS NOT NULL",
-        )
+    async fn known_coaches(&self) -> Result<std::collections::HashSet<u64>, String> {
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT coach_discord_id FROM coaching.coach_onboarding")
                 .fetch_all(&self.pool)
                 .await
                 .map_err(db_err)?;
@@ -254,18 +253,35 @@ impl CoachingRequests {
             .collect())
     }
 
+    async fn insert_handled_onboarding_row(&self, user_id: u64) -> Result<(), String> {
+        let now = self.now();
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.coach_onboarding(
+                coach_discord_id, role_seen_at, welcome_sent_at, reminder_sent_at
+            )
+            VALUES ($1, $2, $2, $2)
+            ON CONFLICT (coach_discord_id) DO NOTHING
+            "#,
+        )
+        .bind(user_id.to_string())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn reconcile_onboarding(&self) -> Result<(), String> {
         if !self.launch_step_done(ONBOARDING_SEED_STEP).await? {
             return Ok(());
         }
-        let welcomed = self.welcomed_coaches().await?;
+        let known = self.known_coaches().await?;
         for user_id in self.port.coach_member_ids(self.guild_id).await? {
-            if welcomed.contains(&user_id) {
+            if user_id == OWNER_EXCLUDE_ID || known.contains(&user_id) {
                 continue;
             }
-            if let Err(err) = self.onboard_new_coach(user_id).await {
-                tracing::warn!(%err, user_id, "Willkommens-DM fehlgeschlagen");
-            }
+            self.insert_handled_onboarding_row(user_id).await?;
         }
         Ok(())
     }
