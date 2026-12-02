@@ -1,4 +1,4 @@
-use super::flow_tests::{create_new_flow_request, flow_coaching};
+use super::flow_tests::{create_new_flow_request, launched_coaching};
 use super::*;
 use crate::coaching_rework::texts;
 use chrono::Duration;
@@ -110,7 +110,7 @@ async fn request_state(
 
 #[tokio::test]
 async fn zuweisung_ab_tag_sieben_naechster_nach_keine_zeit_und_24h_dann_owner_dann_nichts() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "assign-1").await;
     port.dm_messages.lock().expect("dm_messages lock").clear();
@@ -188,7 +188,7 @@ async fn zuweisung_ab_tag_sieben_naechster_nach_keine_zeit_und_24h_dann_owner_da
 
 #[tokio::test]
 async fn offene_anfrage_an_tag_sechzig_wird_nicht_geschlossen_und_bekommt_keine_nachricht() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     let request_id = create_new_flow_request(&coaching, "open-60").await;
     clock.advance(Duration::days(7));
     coaching.run_coaching_tick().await;
@@ -228,7 +228,7 @@ fn reminders_posted(port: &MockCoachingPort) -> Vec<Vec<u64>> {
 
 #[tokio::test]
 async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_erster_annahme() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "claimed-1").await;
     let claimed_at = clock.now();
@@ -321,7 +321,7 @@ async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_er
 
 #[tokio::test]
 async fn keine_zeit_bei_weitergabe_fragt_den_naechsten_und_am_ende_den_owner() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "handoff-notime").await;
     let claimed_at = clock.now();
@@ -349,7 +349,7 @@ async fn keine_zeit_bei_weitergabe_fragt_den_naechsten_und_am_ende_den_owner() {
 
 #[tokio::test]
 async fn freigabe_startet_die_fristen_neu() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "restart-1").await;
     let start = clock.now();
@@ -412,7 +412,7 @@ async fn cleanup_state(
 
 #[tokio::test]
 async fn erneute_annahme_nach_freigabe_setzt_den_tag_dreissig_anker_neu() {
-    let (db, _port, coaching, clock) = flow_coaching().await;
+    let (db, _port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "reanchor-1").await;
     let start = clock.now();
@@ -442,7 +442,7 @@ async fn erneute_annahme_nach_freigabe_setzt_den_tag_dreissig_anker_neu() {
 
 #[tokio::test]
 async fn weitergabe_ohne_zugestelltes_angebot_bleibt_offen_bis_zur_zustellung() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "handoff-lost").await;
     let claimed_at = clock.now();
@@ -470,7 +470,7 @@ async fn weitergabe_ohne_zugestelltes_angebot_bleibt_offen_bis_zur_zustellung() 
 
 #[tokio::test]
 async fn aufraeumen_nach_stillem_schliessen_ueberlebt_einen_neustart() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "cleanup-1").await;
     port.role_ids
@@ -536,7 +536,7 @@ async fn reminder_14_given_up(db: &TestDb) -> bool {
 
 #[tokio::test]
 async fn aufgegebene_erinnerung_tag_14_bleibt_unmarkiert_und_wird_nicht_wiederholt() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_two_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "reminder-lost").await;
     let claimed_at = clock.now();

@@ -4632,10 +4632,15 @@ pub struct CoachingReqGlue {
     pub recipients: crate::coaching_seam::RecipientPolicy,
     pub website: Option<Arc<dl_community::coaching::WebsiteClient>>,
     pub precheck_timeout: Duration,
+    pub takeaway_reminder_enabled: bool,
 }
 
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
+    fn takeaway_reminder_enabled(&self) -> bool {
+        self.takeaway_reminder_enabled
+    }
+
     async fn post_panel(
         &self,
         channel_id: u64,

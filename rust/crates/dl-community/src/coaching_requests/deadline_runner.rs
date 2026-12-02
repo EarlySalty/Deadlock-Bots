@@ -1,4 +1,5 @@
 use super::claim::thread_panel_components;
+use super::coach_followups::after_launch_sql;
 use super::effect_attempts::{
     cycle_subject, effect_open_sql, effects_waiting_sql, Attempt, CLOSE_EFFECTS, CYCLE_SUBJECT_SQL,
     EFFECT_ASSIGNMENT_CHAIN, EFFECT_CLAIMED_THREAD, EFFECT_HANDOFF_CHAIN, EFFECT_REMINDER_14,
@@ -144,7 +145,7 @@ impl CoachingRequests {
     }
 
     async fn load_deadline_snapshots(&self) -> Result<Vec<(i32, DeadlineSnapshot)>, String> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             r#"
             SELECT r.bot_request_id, r.status, r.deadline_start_at, r.claimed_at,
                    r.first_claimed_at, r.reminder_14_sent_at, r.handoff_21_at,
@@ -155,13 +156,14 @@ impl CoachingRequests {
                      ORDER BY s.created_at DESC
                      LIMIT 1) AS voice_started_at
               FROM coaching.requests r
-             WHERE r.deadline_start_at IS NOT NULL
+             WHERE {}
                AND r.bot_request_id IS NOT NULL
                AND r.silent_closed_at IS NULL
                AND r.status IN ('analyzed', 'matched')
              ORDER BY r.bot_request_id
             "#,
-        )
+            after_launch_sql("r.deadline_start_at")
+        ))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -443,13 +445,13 @@ impl CoachingRequests {
         };
         match self.send_coach_duty_dm(coach_id, body).await {
             Ok(DmOutcome::Sent) => Ok(Offer::Delivered),
-            Ok(DmOutcome::Closed | DmOutcome::OptedOut) => {
+            Ok(DmOutcome::Closed) => {
                 suggestion_log::mark_mention(&self.pool, request_id, coach_id, kind, cycle)
                     .await
                     .map_err(db_err)?;
                 Ok(Offer::Delivered)
             }
-            Ok(DmOutcome::Suppressed) => {
+            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
                 suggestion_log::delete_entry(&self.pool, request_id, coach_id, kind, cycle)
                     .await
                     .map_err(db_err)?;
@@ -615,7 +617,7 @@ impl CoachingRequests {
               JOIN coaching.sessions s ON s.bot_request_id = r.bot_request_id
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.status = 'matched'
-               AND r.deadline_start_at IS NOT NULL
+               AND {}
                AND s.status = 'active'
                AND {} IS NOT NULL
                AND (
@@ -627,6 +629,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
+            after_launch_sql("r.deadline_start_at"),
             suggestion_log::COACH_DISCORD_ID_SQL,
             effect_open_sql(EFFECT_CLAIMED_THREAD, CYCLE_SUBJECT_SQL, "$1")
         ))
@@ -667,13 +670,15 @@ impl CoachingRequests {
              WHERE close_cleanup_done_at IS NULL
                AND bot_request_id IS NOT NULL
                AND (
-                    silent_closed_at IS NOT NULL
-                    OR (deadline_start_at IS NOT NULL AND status IN ('completed', 'cancelled'))
+                    (silent_closed_at IS NOT NULL AND {})
+                    OR ({} AND status IN ('completed', 'cancelled'))
                )
                AND NOT {}
              ORDER BY bot_request_id
              LIMIT $2
             "#,
+            after_launch_sql("silent_closed_at"),
+            after_launch_sql("deadline_start_at"),
             effects_waiting_sql(&CLOSE_EFFECTS, "bot_request_id::text", "$1")
         ))
         .bind(self.now())

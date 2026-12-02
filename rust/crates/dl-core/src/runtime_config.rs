@@ -295,6 +295,7 @@ section!(CommunityOptions {
     coaching_upload_timeout_ms: u64,
     coaching_precheck_timeout_ms: u64,
     coaching_recipient_allowlist: Vec<u64>,
+    coaching_takeaway_reminder_enabled: bool,
 });
 
 section!(ModerationOptions {
@@ -1178,5 +1179,8 @@ mod supporter_bound_tests {
         assert!(parse("coaching_recipient_allowlist=[]"));
         assert!(parse("coaching_recipient_allowlist=[292362192219668480]"));
         assert!(!parse("coaching_recipient_allowlist=[0]"));
+        assert!(parse("coaching_takeaway_reminder_enabled=true"));
+        assert!(parse("coaching_takeaway_reminder_enabled=false"));
+        assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));
     }
 }

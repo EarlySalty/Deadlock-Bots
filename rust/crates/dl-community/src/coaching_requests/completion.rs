@@ -143,7 +143,7 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
             .await?;
-        if outcome == DmOutcome::Suppressed {
+        if matches!(outcome, DmOutcome::Suppressed | DmOutcome::OptedOut) {
             return Ok(Attempt::Permanent);
         }
         self.mark_session(&effects.session_id, "takeaway_link_sent_at")

@@ -1,4 +1,4 @@
-use super::flow_tests::flow_coaching;
+use super::flow_tests::{flow_coaching, launched_coaching};
 use super::*;
 use crate::coaching_rework::texts;
 use chrono::Duration;
@@ -31,8 +31,8 @@ fn coach_chat_mentions(port: &MockCoachingPort, user_id: u64) -> usize {
 async fn seed_session(db: &TestDb, id: &str, coach_id: u64, link_sent_at: DateTime) {
     sqlx::query(
         r#"
-        INSERT INTO coaching.sessions(id, coach_id, discord_user_id, status, takeaway_link_sent_at)
-        VALUES ($1, $2, $3, 'completed', $4)
+        INSERT INTO coaching.sessions(id, coach_id, discord_user_id, status, takeaway_link_sent_at, created_at)
+        VALUES ($1, $2, $3, 'completed', $4, $4)
         "#,
     )
     .bind(id)
@@ -45,6 +45,11 @@ async fn seed_session(db: &TestDb, id: &str, coach_id: u64, link_sent_at: DateTi
 }
 
 type DateTime = chrono::DateTime<chrono::Utc>;
+
+fn enable_takeaway_reminder(port: &MockCoachingPort) {
+    port.takeaway_reminder_on
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 async fn takeaway_reminder_at(db: &TestDb, id: &str) -> Option<DateTime> {
     sqlx::query_scalar("SELECT takeaway_reminder_sent_at FROM coaching.sessions WHERE id = $1")
@@ -90,7 +95,7 @@ fn welcome_new(coach_id: u64) -> String {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn takeaway_reminder_is_sent_once_after_three_days_without_shared_note() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     let start = clock.now();
     seed_session(&db, "s-open", COACH_A, start).await;
     seed_session(&db, "s-noted", COACH_B, start).await;
@@ -108,6 +113,7 @@ async fn takeaway_reminder_is_sent_once_after_three_days_without_shared_note() {
         .lock()
         .expect("dm_outcomes lock")
         .insert(COACH_OPTED_OUT, DmOutcome::OptedOut);
+    enable_takeaway_reminder(&port);
 
     clock.advance(Duration::days(3) - Duration::minutes(1));
     coaching.run_coaching_tick().await;
@@ -134,8 +140,64 @@ async fn takeaway_reminder_is_sent_once_after_three_days_without_shared_note() {
     assert!(dm_texts_to(&port, COACH_B).is_empty());
     assert_eq!(takeaway_reminder_at(&db, "s-noted").await, None);
     assert_eq!(dm_texts_to(&port, COACH_OPTED_OUT).len(), 1);
-    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 1);
-    assert!(takeaway_reminder_at(&db, "s-opted-out").await.is_some());
+    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 0);
+    assert!(port.posted.lock().expect("posted lock").is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-opted-out").await, None);
+    assert!(takeaway_reminder_given_up(&db, "s-opted-out").await);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn takeaway_reminder_stays_off_without_the_switch() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_session(&db, "s-open", COACH_A, clock.now()).await;
+
+    clock.advance(Duration::days(4));
+    coaching.run_coaching_tick().await;
+
+    assert!(dm_texts_to(&port, COACH_A).is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-open").await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn takeaway_reminder_skips_sessions_from_before_the_launch() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_session(&db, "s-legacy", COACH_A, clock.now()).await;
+    sqlx::query(
+        "UPDATE coaching.sessions SET created_at = $1::timestamptz - interval '1 day' WHERE id = 's-legacy'",
+    )
+    .bind(TEST_LAUNCH_AT)
+    .execute(db.pool())
+    .await
+    .expect("backdate session");
+    enable_takeaway_reminder(&port);
+
+    clock.advance(Duration::days(4));
+    coaching.run_coaching_tick().await;
+
+    assert!(dm_texts_to(&port, COACH_A).is_empty());
+    assert!(port.posted.lock().expect("posted lock").is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-legacy").await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn tick_without_launch_anchor_sends_nothing() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_session(&db, "s-open", COACH_A, clock.now()).await;
+    enable_takeaway_reminder(&port);
+
+    clock.advance(Duration::days(4));
+    coaching.run_coaching_tick().await;
+
+    assert!(port
+        .dm_messages
+        .lock()
+        .expect("dm_messages lock")
+        .is_empty());
+    assert!(port.posted.lock().expect("posted lock").is_empty());
+    assert_eq!(takeaway_reminder_at(&db, "s-open").await, None);
 }
 
 #[tokio::test]
@@ -164,7 +226,7 @@ async fn onboarding_does_nothing_before_the_launch_step() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days_and_silent_holders_none() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     mark_onboarding_armed(&db).await;
     sqlx::query(
         r#"
@@ -219,13 +281,13 @@ async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days_and_silent
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+async fn welcome_on_opt_out_stays_silent_and_leaves_the_welcome_open() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
     mark_onboarding_armed(&db).await;
     port.coach_ids
         .lock()
         .expect("coach_ids lock")
-        .push(COACH_OPTED_OUT);
+        .extend([COACH_OPTED_OUT]);
     port.dm_outcomes
         .lock()
         .expect("dm_outcomes lock")
@@ -235,12 +297,12 @@ async fn welcome_on_opt_out_mentions_in_coach_chat_once() {
     coaching.run_coaching_tick().await;
     coaching.run_coaching_tick().await;
 
-    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 1);
+    assert_eq!(coach_chat_mentions(&port, COACH_OPTED_OUT), 0);
+    assert!(port.posted.lock().expect("posted lock").is_empty());
     let (welcome_at, channel, _) = onboarding_row(&db, COACH_OPTED_OUT)
         .await
         .expect("onboarding row");
-    assert!(welcome_at.is_some());
-    assert_eq!(channel.as_deref(), Some("mention"));
+    assert_eq!((welcome_at, channel), (None, None));
 }
 
 #[tokio::test]
@@ -295,7 +357,7 @@ async fn erased_pre_launch_holder_gets_no_dm_from_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failing_onboarding_reminder_stops_at_the_attempt_cap() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     mark_onboarding_armed(&db).await;
     port.coach_ids
         .lock()
@@ -344,7 +406,7 @@ async fn takeaway_reminder_given_up(db: &TestDb, id: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn undelivered_takeaway_reminder_leaves_the_marker_empty_and_gives_up() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     let start = clock.now();
     seed_session(&db, "s-suppressed", COACH_A, start).await;
     seed_session(&db, "s-broken", COACH_BROKEN, start).await;
@@ -356,6 +418,7 @@ async fn undelivered_takeaway_reminder_leaves_the_marker_empty_and_gives_up() {
         .lock()
         .expect("dm_errors lock")
         .insert(COACH_BROKEN);
+    enable_takeaway_reminder(&port);
 
     clock.advance(Duration::days(3));
     for _ in 0..8 {

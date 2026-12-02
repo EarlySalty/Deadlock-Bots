@@ -19,6 +19,18 @@ fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+pub(crate) fn launch_anchor_set_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM coaching.launch_steps la WHERE la.step = '{LAUNCH_ANCHOR_STEP}' AND la.done_at IS NOT NULL)"
+    )
+}
+
+pub(crate) fn after_launch_sql(column: &str) -> String {
+    format!(
+        "{column} >= (SELECT la.started_at FROM coaching.launch_steps la WHERE la.step = '{LAUNCH_ANCHOR_STEP}' AND la.done_at IS NOT NULL)"
+    )
+}
+
 struct TakeawayDue {
     session_id: String,
     coach_id: u64,
@@ -27,8 +39,10 @@ struct TakeawayDue {
 
 impl CoachingRequests {
     pub(super) async fn run_followups(&self) {
-        if let Err(err) = self.send_takeaway_reminders().await {
-            tracing::warn!(%err, "Takeaway-Erinnerungen fehlgeschlagen");
+        if self.port.takeaway_reminder_enabled() {
+            if let Err(err) = self.send_takeaway_reminders().await {
+                tracing::warn!(%err, "Takeaway-Erinnerungen fehlgeschlagen");
+            }
         }
         if let Err(err) = self.reconcile_onboarding().await {
             tracing::warn!(%err, "Coach-Onboarding-Abgleich fehlgeschlagen");
@@ -47,6 +61,7 @@ impl CoachingRequests {
              WHERE s.takeaway_link_sent_at IS NOT NULL
                AND s.takeaway_link_sent_at <= $1
                AND s.takeaway_reminder_sent_at IS NULL
+               AND {after_launch}
                AND {open}
                AND NOT EXISTS (
                    SELECT 1 FROM coaching.session_notes n
@@ -56,6 +71,7 @@ impl CoachingRequests {
              LIMIT {RECONCILE_BATCH}
             "#,
             open = effect_open_sql(EFFECT_TAKEAWAY_REMINDER, "s.id", "$2"),
+            after_launch = after_launch_sql("s.created_at"),
         ))
         .bind(self.now() - Duration::days(TAKEAWAY_REMINDER_AFTER_DAYS))
         .bind(self.now())
@@ -124,7 +140,7 @@ impl CoachingRequests {
             .send_dm_with_fallback(due.coach_id, CoachingDmIntent::Regular, body)
             .await
         {
-            Ok(DmOutcome::Suppressed) => {
+            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
                 self.unmark_takeaway_reminder(&due.session_id, now).await?;
                 Ok(Attempt::Permanent)
             }
@@ -255,10 +271,10 @@ impl CoachingRequests {
             .await;
         let update = match outcome {
             Ok(DmOutcome::Sent) => None,
-            Ok(DmOutcome::Closed | DmOutcome::OptedOut) => Some(
+            Ok(DmOutcome::Closed) => Some(
                 "UPDATE coaching.coach_onboarding SET welcome_channel = 'mention' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
             ),
-            Ok(DmOutcome::Suppressed) | Err(_) => Some(
+            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) | Err(_) => Some(
                 "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
             ),
         };
@@ -319,12 +335,13 @@ impl CoachingRequests {
     }
 
     async fn onboarding_reminders_due(&self) -> Result<Vec<u64>, String> {
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sqlx::query_scalar(&format!(
             r#"
             SELECT coach_discord_id
               FROM coaching.coach_onboarding
              WHERE welcome_sent_at IS NOT NULL
                AND welcome_sent_at <= $1
+               AND {}
                AND reminder_sent_at IS NULL
                AND reminder_given_up_at IS NULL
                AND (reminder_last_attempt_at IS NULL
@@ -333,7 +350,8 @@ impl CoachingRequests {
              ORDER BY coach_discord_id
              LIMIT $3
             "#,
-        )
+            after_launch_sql("welcome_sent_at")
+        ))
         .bind(self.now() - Duration::days(ONBOARDING_REMINDER_AFTER_DAYS))
         .bind(self.now())
         .bind(RECONCILE_BATCH)
@@ -395,7 +413,7 @@ impl CoachingRequests {
             .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)
             .await;
         match outcome {
-            Ok(DmOutcome::Suppressed) => {
+            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
                 self.record_onboarding_reminder_failure(user_id, now, true)
                     .await
             }

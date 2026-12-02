@@ -447,7 +447,10 @@ impl CoachingRequests {
             None,
         );
         let outcome = self.send_coach_duty_dm(coach, body).await;
-        if matches!(outcome, Ok(DmOutcome::Suppressed) | Err(_)) {
+        if matches!(
+            outcome,
+            Ok(DmOutcome::Suppressed | DmOutcome::OptedOut) | Err(_)
+        ) {
             sqlx::query("DELETE FROM coaching.launch_steps WHERE step = $1 AND started_at = $2")
                 .bind(&step)
                 .bind(now)
@@ -456,7 +459,7 @@ impl CoachingRequests {
                 .map_err(db_err)?;
         }
         match outcome? {
-            DmOutcome::Suppressed => Err("DM suppressed".to_string()),
+            DmOutcome::Suppressed | DmOutcome::OptedOut => Err("DM not delivered".to_string()),
             _ => Ok(true),
         }
     }

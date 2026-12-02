@@ -45,6 +45,7 @@ mod reconcile;
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
 use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
+use coach_followups::{after_launch_sql, launch_anchor_set_sql};
 use flow::{card_components, CardLocation};
 
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
@@ -1072,6 +1073,9 @@ pub trait CoachingPort: Send + Sync {
     ) -> Result<DmOutcome, String>;
     async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String>;
     async fn precheck(&self, bot_request_id: i32) -> Option<PrecheckSummary>;
+    fn takeaway_reminder_enabled(&self) -> bool {
+        false
+    }
 }
 
 const REQUEST_MESSAGE_LOCKS: usize = 32;
@@ -1974,6 +1978,7 @@ impl CoachingRequests {
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
+               AND ({request_created_after_launch} OR {request_after_launch})
                AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
@@ -1993,7 +1998,9 @@ impl CoachingRequests {
                       s.completed_at DESC NULLS LAST,
                       s.created_at DESC NULLS LAST
              LIMIT 25
-            "#
+            "#,
+            request_after_launch = after_launch_sql("r.deadline_start_at"),
+            request_created_after_launch = after_launch_sql("r.created_at"),
         ))
         .fetch_all(&self.pool)
         .await
@@ -2172,8 +2179,6 @@ impl CoachingRequests {
 
     async fn load_survey_sessions(&self, member: Option<u64>) -> Vec<SurveySession> {
         let member_i64 = member.and_then(|value| u64_to_i64(value, "member_id").ok());
-        // Der Coach-Filter muss ueber die aufgeloeste Discord-ID laufen: sonst
-        // findet ein Voice-Event des Coaches seine eigene Website-Session nicht.
         let rows = sqlx::query(&format!(
             r#"
             SELECT DISTINCT ON (s.id)
@@ -2191,13 +2196,17 @@ impl CoachingRequests {
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
+               AND {anchor_set}
+               AND (s.voice_started_at IS NULL OR {voice_after_launch})
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
                     OR {COACH_DISCORD_ID_SQL} = $1
                )
              ORDER BY s.id
-            "#
+            "#,
+            anchor_set = launch_anchor_set_sql(),
+            voice_after_launch = after_launch_sql("s.voice_started_at"),
         ))
         .bind(member_i64)
         .fetch_all(&self.pool)
@@ -3904,6 +3913,7 @@ mod pg_tests {
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
         card_release: tokio::sync::Notify,
+        takeaway_reminder_on: std::sync::atomic::AtomicBool,
     }
 
     impl MockCoachingPort {
@@ -3949,6 +3959,11 @@ mod pg_tests {
 
     #[async_trait::async_trait]
     impl CoachingPort for MockCoachingPort {
+        fn takeaway_reminder_enabled(&self) -> bool {
+            self.takeaway_reminder_on
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         async fn post_panel(
             &self,
             _channel_id: u64,
@@ -4829,6 +4844,7 @@ mod pg_tests {
     #[tokio::test]
     async fn voice_listener_findet_session_ueber_website_coach_id() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let coaching = CoachingRequests::new(
             db.pool().clone(),
             Arc::new(MockCoachingPort::default()),
@@ -5189,6 +5205,7 @@ mod pg_tests {
     #[tokio::test]
     async fn scan_schliesst_offene_anfrage_wenn_session_schon_fertig_ist() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
         let coaching = CoachingRequests::new(
@@ -5285,6 +5302,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_und_meldet_status_ohne_aufloesbaren_coach() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer traegt die Aktiv-Rolle noch, wie waehrend einer laufenden
         // Session — der Reconcile-Pfad muss sie wirklich abnehmen, nicht nur
@@ -5396,6 +5414,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_nicht_bei_weiterer_offener_anfrage() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer 902 hat zwei Anfragen: die alte (6) ist fertig und haengt in
         // der Tabelle, die neue (7) laeuft noch. Die globale Aktiv-Rolle darf
@@ -5500,6 +5519,7 @@ mod pg_tests {
         // faellt aus dem EXISTS heraus — der Guard saehe die offene Session
         // nie und die Rolle wuerde faelschlich entfernt.
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         port.role_ids
             .lock()
@@ -6285,6 +6305,18 @@ mod pg_tests {
         .await
         .expect("request status");
         assert_eq!(status, "matched");
+    }
+
+    pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";
+
+    pub(super) async fn seed_launch_anchor(pool: &PgPool) {
+        sqlx::query(
+            "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1::timestamptz, $1::timestamptz)",
+        )
+        .bind(TEST_LAUNCH_AT)
+        .execute(pool)
+        .await
+        .expect("launch anchor");
     }
 
     mod deadline_tests;
