@@ -593,6 +593,7 @@ pub struct ProviderReceiptQuery {
 pub enum ProviderEffectState {
     Accepted,
     Unknown,
+    Denied,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -613,7 +614,9 @@ impl ProviderReceipt {
                     .response_sha256
                     .as_ref()
                     .is_some_and(|s| lower_hex(s, 64)),
-                ProviderEffectState::Unknown => self.response_sha256.is_none(),
+                ProviderEffectState::Unknown | ProviderEffectState::Denied => {
+                    self.response_sha256.is_none()
+                }
             }
     }
 }

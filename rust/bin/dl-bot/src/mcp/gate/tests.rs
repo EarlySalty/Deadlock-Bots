@@ -909,25 +909,33 @@ async fn provider_egress_exact_dto_and_durable_effect() {
             "payload" => bad.request.payload_sha256 = "e".repeat(64),
             _ => unreachable!(),
         }
-        let status = provider_post(&fixture, &bad).await.status();
-        // A generation mismatch is a rejected durable claim (unknown, never accepted).
+        let response = provider_post(&fixture, &bad).await;
+        assert_eq!(response.status(), 200, "{key}");
+        let state = response.json::<ProviderReceipt>().await.unwrap().state;
         if key == "generation" {
-            assert_eq!(status, 200);
+            assert_eq!(state, ProviderEffectState::Unknown);
         } else {
-            assert_eq!(status, 403, "{key}");
+            assert_eq!(state, ProviderEffectState::Denied, "{key}");
         }
     }
     let mut changed = req.clone();
     changed.metrics[0].value = 18;
     changed.request.payload_sha256 = hex::encode(Sha256::digest(changed.payload().unwrap()));
-    assert_eq!(provider_post(&fixture, &changed).await.status(), 403);
+    let denied: ProviderReceipt = provider_post(&fixture, &changed)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied.state, ProviderEffectState::Denied);
+    assert_eq!(denied.response_sha256, None);
     for resource in ["fixture.small", "fixture.secret", "fixture.private"] {
-        assert_eq!(
+        let denied: ProviderReceipt =
             provider_post(&fixture, &provider_request("provider-denied", resource))
                 .await
-                .status(),
-            403
-        );
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(denied.state, ProviderEffectState::Denied, "{resource}");
     }
     let mut injected = serde_json::to_value(&req).unwrap();
     injected["metrics"][0]["raw_comment"] = json!("DENIED_METADATA_CANARY");

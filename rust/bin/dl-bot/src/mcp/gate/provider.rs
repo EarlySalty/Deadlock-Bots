@@ -8,8 +8,8 @@ use axum::{
 };
 use dl_access_gate::{
     resource::{
-        canonical_name, lower_hex, ProviderDispatch, ProviderReceipt, ProviderReceiptQuery,
-        RuntimeDecision, AUTHORITY_VERSION, MAX_PERMIT_MS, PROVIDER_SERVICE,
+        canonical_name, lower_hex, ProviderDispatch, ProviderEffectState, ProviderReceipt,
+        ProviderReceiptQuery, RuntimeDecision, AUTHORITY_VERSION, MAX_PERMIT_MS, PROVIDER_SERVICE,
     },
     ActionClass, AuthorizeRequest, Origin,
 };
@@ -97,24 +97,38 @@ fn now_ms() -> Option<u64> {
     .ok()
 }
 
+async fn refused(
+    fence: &super::fence::FencePublisher,
+    query: ProviderReceiptQuery,
+) -> Option<ProviderReceipt> {
+    fence
+        .provider_unclaimed(&query)
+        .await
+        .then_some(ProviderReceipt {
+            request_id: query.request_id,
+            request_sha256: query.request_sha256,
+            state: ProviderEffectState::Denied,
+            response_sha256: None,
+        })
+}
+
 async fn dispatch_once(gate: &GateState, dispatch: ProviderDispatch) -> Option<ProviderReceipt> {
     if !dispatch.valid() {
         return None;
     }
     let fence = gate.resource_fence.as_ref()?;
     let (policy, digest) = fence.sync().await?;
-    let endpoint = policy
-        .strict_import
-        .as_ref()?
-        .provider_endpoint(&dispatch)?;
-    let endpoint_hash = hex::encode(Sha256::digest(endpoint.as_str()));
-    let payload = dispatch.payload().ok()?;
     let wire = serde_json::to_string(&dispatch.request).ok()?;
     let hash = hex::encode(Sha256::digest(wire.as_bytes()));
     let query = ProviderReceiptQuery {
         request_id: dispatch.request.request_id.clone(),
         request_sha256: hash.clone(),
     };
+    let Some(endpoint) = policy.strict_import.as_ref()?.provider_endpoint(&dispatch) else {
+        return refused(fence, query).await;
+    };
+    let endpoint_hash = hex::encode(Sha256::digest(endpoint.as_str()));
+    let payload = dispatch.payload().ok()?;
     // Construct the single permitted transport before claiming. No proxies,
     // redirects, automatic retries, request-supplied URL or fallback.
     let client = reqwest::Client::builder()

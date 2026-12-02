@@ -383,6 +383,22 @@ impl FencePublisher {
             .unwrap_or(false)
     }
 
+    pub(super) async fn provider_unclaimed(
+        &self,
+        query: &dl_access_gate::resource::ProviderReceiptQuery,
+    ) -> bool {
+        matches!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT state FROM brain_authority.provider_receipt($1,$2)",
+            )
+            .bind(&query.request_id)
+            .bind(&query.request_sha256)
+            .fetch_optional(&self.pool)
+            .await,
+            Ok(None)
+        )
+    }
+
     pub(super) async fn provider_receipt(
         &self,
         query: &dl_access_gate::resource::ProviderReceiptQuery,
