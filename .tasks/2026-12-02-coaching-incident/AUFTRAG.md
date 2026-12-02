@@ -11,7 +11,7 @@ Mechanism: `takeaway_reminders_due` (rust/.../coach_followups.rs) had no launch-
 3. OptedOut is permanent: no channel fallback, no ping. Every `send_dm_with_fallback` caller checked.
 4. A new backfill migration only if still needed. Never edit applied migrations.
 5. Every periodic loop with outward effect selects only rows created after the launch anchor.
-6. MESSAGES.md: every message the bot can send in the coaching area (DM, channel post, thread post, edit) with exact German wording, trigger, recipient and gate. The takeaway reminder is marked as the item the owner rejected live. Nothing outside the list is sendable.
+6. MESSAGES.md: every message the bot can send in the coaching area (DM, channel post, thread post, edit) with exact German wording, trigger, recipient and gate. The takeaway reminder is marked as the item the owner rejected live. Nothing outside the list is sendable. Format set by the owner on 2026-12-02: one compact table with the columns Nachricht, Auslöser, Empfänger and no prose; the per-row gate (launch step, launch anchor, config switch) is written into Auslöser, the recipient allowlist applies to every row, and the full gate mapping lives in PROOF.md under "Gates im Code".
 7. Read-only dry run of every periodic loop's due query against prod, counts in PROOF.md.
 
 ## Acceptance
