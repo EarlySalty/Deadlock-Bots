@@ -122,3 +122,11 @@ Card link in Discord: `https://discord.com/channels/1289721245281292288/<card_ch
 Thread link: `https://discord.com/channels/1289721245281292288/<thread_id>`.
 "Keine Zeit" names: `coaching.request_opt_outs` joined to coaches. Overview numbers: `coaching.suggestion_log`,
 `coaching.requests` (`claimed_at`, `is_legacy`), `coaching.sessions`, `coaching.session_notes`.
+
+## DM and opt-out
+
+Decided product rule, owner, 2026-12-02, verbatim: "Ja das ist egal das ist Staff die haben da kein opt out recht in dem Moment."
+Coach-duty DMs (`DmIntent::CoachingDuty`) are staff duty. The DM opt-out does not apply to them and no notice is sent.
+The opt-out confirmation text stays as on origin/main. `dm_gate.rs:10` stays unchanged on purpose; CoachingDuty is ungated
+by design. Documented for coaches on the Coach-Hilfe page (Website main 658f9ea, `dl-coaching/src/content/coachHilfe.ts:35`,
+https://deutsche-deadlock-community.de/coaching/coach/hilfe).

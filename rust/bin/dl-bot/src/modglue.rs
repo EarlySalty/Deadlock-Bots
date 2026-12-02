@@ -4840,16 +4840,21 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         (parent.get() == category_id).then(|| channel_id.get())
     }
 
-    async fn send_dm_embed(&self, user_id: u64, embed: serde_json::Value) -> bool {
+    async fn send_dm_embed(
+        &self,
+        user_id: u64,
+        embed: serde_json::Value,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
         if !self.recipients.dm_allowed(user_id) {
-            return false;
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
         }
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        self.adapter
-            .deliver_dm(user_id, DmIntent::Proactive("coaching_survey"), &body)
-            .await
-            .is_ok()
+        crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, DmIntent::Proactive("coaching_survey"), &body)
+                .await,
+        )
     }
 
     async fn post_card(

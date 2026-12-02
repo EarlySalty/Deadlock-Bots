@@ -1,4 +1,8 @@
 use super::claim::thread_panel_components;
+use super::effect_attempts::{
+    cycle_subject, effect_open_sql, effects_waiting_sql, Attempt, CLOSE_EFFECTS, CYCLE_SUBJECT_SQL,
+    EFFECT_ASSIGNMENT_CHAIN, EFFECT_CLAIMED_THREAD, EFFECT_HANDOFF_CHAIN, EFFECT_REMINDER_14,
+};
 use super::flow::{dm_buttons, text_body};
 use super::*;
 use crate::coaching_rework::assignment::{next_assignee, Candidate, Next};
@@ -8,8 +12,17 @@ use crate::coaching_rework::suggestion_log::{self, LogKind};
 use crate::coaching_rework::{cycle, texts};
 use chrono::{DateTime, Utc};
 
+const RECONCILE_LIMIT: i64 = 50;
+
 fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+fn chain_attempt(end: ChainEnd) -> Result<Attempt, String> {
+    match end {
+        ChainEnd::Failed => Err("kein Angebot der Kette zugestellt".to_string()),
+        ChainEnd::Delivered | ChainEnd::Exhausted => Ok(Attempt::Done),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +74,13 @@ impl Chain {
 enum Offer {
     Delivered,
     Stale,
-    Skipped,
+    Failed,
+}
+
+enum ChainEnd {
+    Delivered,
+    Exhausted,
+    Failed,
 }
 
 struct ChainTail {
@@ -217,21 +236,44 @@ impl CoachingRequests {
         action: Action,
     ) -> Result<(), String> {
         match action {
-            Action::StartAssignment => {
-                self.run_chain(request_id, snapshot.cycle, Chain::Assignment)
-                    .await
-            }
+            Action::StartAssignment => self.start_assignment(request_id, snapshot.cycle).await,
             Action::AdvanceChain { .. } => match Chain::for_phase(snapshot.phase) {
-                Some(chain) => self.run_chain(request_id, snapshot.cycle, chain).await,
+                Some(chain) => self
+                    .run_chain(request_id, snapshot.cycle, chain)
+                    .await
+                    .map(|_| ()),
                 None => Ok(()),
             },
             Action::Reminder14 => self.send_reminder_14(request_id, snapshot.cycle).await,
-            Action::StartHandoff21 => self.start_handoff(request_id, snapshot.cycle).await,
+            Action::StartHandoff21 => {
+                self.attempt_effect(
+                    EFFECT_HANDOFF_CHAIN,
+                    &cycle_subject(request_id, snapshot.cycle),
+                    self.start_handoff(request_id, snapshot.cycle),
+                )
+                .await
+            }
             Action::SilentClose30 => self.close_after_30_days(request_id).await,
         }
     }
 
-    async fn run_chain(&self, request_id: i32, cycle: i32, chain: Chain) -> Result<(), String> {
+    async fn start_assignment(&self, request_id: i32, cycle: i32) -> Result<(), String> {
+        let run =
+            async { chain_attempt(self.run_chain(request_id, cycle, Chain::Assignment).await?) };
+        self.attempt_effect(
+            EFFECT_ASSIGNMENT_CHAIN,
+            &cycle_subject(request_id, cycle),
+            run,
+        )
+        .await
+    }
+
+    async fn run_chain(
+        &self,
+        request_id: i32,
+        cycle: i32,
+        chain: Chain,
+    ) -> Result<ChainEnd, String> {
         let current_coach = match chain {
             Chain::Assignment => None,
             Chain::Handoff => self
@@ -240,6 +282,7 @@ impl CoachingRequests {
                 .and_then(|session| session.coach_id),
         };
         let mut skipped: Vec<u64> = Vec::new();
+        let mut failed = false;
         loop {
             let next = self
                 .pick_next(request_id, cycle, chain, current_coach, &skipped)
@@ -247,11 +290,15 @@ impl CoachingRequests {
             let (coach_id, kind) = match next {
                 Next::Coach(coach_id) => (coach_id, chain.coach_kind()),
                 Next::Owner => (OWNER_EXCLUDE_ID, chain.owner_kind()),
-                Next::Done => return Ok(()),
+                Next::Done if failed => return Ok(ChainEnd::Failed),
+                Next::Done => return Ok(ChainEnd::Exhausted),
             };
             match self.offer(request_id, cycle, chain, coach_id, kind).await? {
-                Offer::Delivered | Offer::Stale => return Ok(()),
-                Offer::Skipped => skipped.push(coach_id),
+                Offer::Delivered | Offer::Stale => return Ok(ChainEnd::Delivered),
+                Offer::Failed => {
+                    failed = true;
+                    skipped.push(coach_id);
+                }
             }
         }
     }
@@ -406,14 +453,14 @@ impl CoachingRequests {
                 suggestion_log::delete_entry(&self.pool, request_id, coach_id, kind, cycle)
                     .await
                     .map_err(db_err)?;
-                Ok(Offer::Skipped)
+                Ok(Offer::Failed)
             }
             Err(err) => {
                 tracing::warn!(%err, request_id, coach_id, "Coaching-Zuweisung nicht zugestellt");
                 suggestion_log::delete_entry(&self.pool, request_id, coach_id, kind, cycle)
                     .await
                     .map_err(db_err)?;
-                Ok(Offer::Skipped)
+                Ok(Offer::Failed)
             }
         }
     }
@@ -440,7 +487,17 @@ impl CoachingRequests {
         let Some(player_raw) = marked else {
             return Ok(());
         };
-        let posted = self.post_reminder_14(request_id, player_raw).await;
+        let posted = self
+            .attempt_effect(
+                EFFECT_REMINDER_14,
+                &cycle_subject(request_id, cycle),
+                async {
+                    self.post_reminder_14(request_id, player_raw)
+                        .await
+                        .map(|()| Attempt::Done)
+                },
+            )
+            .await;
         if posted.is_err() {
             sqlx::query(
                 r#"
@@ -485,7 +542,7 @@ impl CoachingRequests {
             .map(|_| ())
     }
 
-    async fn start_handoff(&self, request_id: i32, cycle: i32) -> Result<(), String> {
+    async fn start_handoff(&self, request_id: i32, cycle: i32) -> Result<Attempt, String> {
         let _guard = self.handoff_lock.lock().await;
         let now = self.now();
         let marked = sqlx::query(
@@ -506,13 +563,15 @@ impl CoachingRequests {
         .map_err(db_err)?
         .rows_affected();
         if marked == 0 {
-            return Ok(());
+            return Ok(Attempt::Done);
         }
         let result = self.run_chain(request_id, cycle, Chain::Handoff).await;
         let rolled_back = self
             .roll_back_offerless_handoff(request_id, cycle, now)
             .await;
-        result.and(rolled_back)
+        let end = result?;
+        rolled_back?;
+        chain_attempt(end)
     }
 
     async fn roll_back_offerless_handoff(
@@ -550,9 +609,9 @@ impl CoachingRequests {
     }
 
     async fn reconcile_claimed_threads(&self) {
-        let pending = sqlx::query_scalar::<_, i32>(&format!(
+        let pending = sqlx::query_as::<_, (i32, i32)>(&format!(
             r#"
-            SELECT DISTINCT r.bot_request_id
+            SELECT DISTINCT r.bot_request_id, r.cycle
               FROM coaching.requests r
               JOIN coaching.sessions s ON s.bot_request_id = r.bot_request_id
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
@@ -565,10 +624,15 @@ impl CoachingRequests {
                     OR s.discord_thread_id IS NULL
                     OR s.discord_thread_id::text <> r.thread_id
                )
+               AND {}
              ORDER BY r.bot_request_id
+             LIMIT $2
             "#,
-            suggestion_log::COACH_DISCORD_ID_SQL
+            suggestion_log::COACH_DISCORD_ID_SQL,
+            effect_open_sql(EFFECT_CLAIMED_THREAD, CYCLE_SUBJECT_SQL, "$1")
         ))
+        .bind(self.now())
+        .bind(RECONCILE_LIMIT)
         .fetch_all(&self.pool)
         .await;
         let pending = match pending {
@@ -578,15 +642,26 @@ impl CoachingRequests {
                 return;
             }
         };
-        for request_id in pending {
-            if let Err(err) = self.ensure_thread_for_claimed(request_id).await {
+        for (request_id, cycle) in pending {
+            let created = self
+                .attempt_effect(
+                    EFFECT_CLAIMED_THREAD,
+                    &cycle_subject(request_id, cycle),
+                    async {
+                        self.ensure_thread_for_claimed(request_id)
+                            .await
+                            .map(|_| Attempt::Done)
+                    },
+                )
+                .await;
+            if let Err(err) = created {
                 tracing::warn!(%err, request_id, "Coaching-Thread weiter nicht angelegt");
             }
         }
     }
 
     async fn retry_failed_closes(&self) {
-        let pending = sqlx::query_as::<_, (i32, i64, bool)>(
+        let pending = sqlx::query_as::<_, (i32, i64, bool)>(&format!(
             r#"
             SELECT bot_request_id, discord_user_id, silent_closed_at IS NOT NULL
               FROM coaching.requests
@@ -596,9 +671,14 @@ impl CoachingRequests {
                     silent_closed_at IS NOT NULL
                     OR (deadline_start_at IS NOT NULL AND status IN ('completed', 'cancelled'))
                )
+               AND NOT {}
              ORDER BY bot_request_id
+             LIMIT $2
             "#,
-        )
+            effects_waiting_sql(&CLOSE_EFFECTS, "bot_request_id::text", "$1")
+        ))
+        .bind(self.now())
+        .bind(RECONCILE_LIMIT)
         .fetch_all(&self.pool)
         .await;
         let pending = match pending {

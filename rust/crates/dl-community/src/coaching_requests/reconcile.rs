@@ -1,3 +1,7 @@
+use super::effect_attempts::{
+    cycle_subject, effect_open_sql, Attempt, CYCLE_SUBJECT_SQL, EFFECT_ACTIVE_ROLE,
+    EFFECT_CARD_DELETE, EFFECT_CARD_POST, EFFECT_REWARD_ROLE, EFFECT_SURVEY_DM,
+};
 use super::*;
 
 const RECONCILE_BATCH: i64 = 50;
@@ -13,6 +17,19 @@ impl CoachingRequests {
         request_id: i32,
         user_id: u64,
     ) -> Result<(), String> {
+        self.attempt_effect(
+            EFFECT_ACTIVE_ROLE,
+            &request_id.to_string(),
+            self.grant_active_role_once(request_id, user_id),
+        )
+        .await
+    }
+
+    async fn grant_active_role_once(
+        &self,
+        request_id: i32,
+        user_id: u64,
+    ) -> Result<Attempt, String> {
         self.add_role_if_missing(
             self.guild_id,
             user_id,
@@ -35,14 +52,14 @@ impl CoachingRequests {
         .map_err(db_err)?
         .rows_affected();
         if marked > 0 {
-            return Ok(());
+            return Ok(Attempt::Done);
         }
         let user_key = u64_to_i64(user_id, "discord_user_id").map_err(db_err)?;
         if self
             .user_has_other_open_activity(user_key, request_id)
             .await?
         {
-            return Ok(());
+            return Ok(Attempt::Done);
         }
         self.remove_role_if_present(
             self.guild_id,
@@ -50,24 +67,28 @@ impl CoachingRequests {
             COACHING_ACTIVE_ROLE_ID,
             "Coaching-Anfrage bereits geschlossen",
         )
-        .await
+        .await?;
+        Ok(Attempt::Done)
     }
 
     pub(super) async fn reconcile_active_roles(&self) {
-        let pending = sqlx::query_as::<_, (i32, i64)>(
+        let pending = sqlx::query_as::<_, (i32, i64)>(&format!(
             r#"
-            SELECT bot_request_id, discord_user_id
-              FROM coaching.requests
-             WHERE deadline_start_at IS NOT NULL
-               AND NOT COALESCE(is_legacy, false)
-               AND role_assigned_at IS NULL
-               AND status IN ('analyzed', 'matched')
-               AND discord_user_id IS NOT NULL
-               AND bot_request_id IS NOT NULL
-             ORDER BY bot_request_id
-             LIMIT $1
+            SELECT r.bot_request_id, r.discord_user_id
+              FROM coaching.requests r
+             WHERE r.deadline_start_at IS NOT NULL
+               AND NOT COALESCE(r.is_legacy, false)
+               AND r.role_assigned_at IS NULL
+               AND r.status IN ('analyzed', 'matched')
+               AND r.discord_user_id IS NOT NULL
+               AND r.bot_request_id IS NOT NULL
+               AND {}
+             ORDER BY r.bot_request_id
+             LIMIT $2
             "#,
-        )
+            effect_open_sql(EFFECT_ACTIVE_ROLE, "r.bot_request_id::text", "$1")
+        ))
+        .bind(self.now())
         .bind(RECONCILE_BATCH)
         .fetch_all(&self.pool)
         .await;
@@ -90,11 +111,19 @@ impl CoachingRequests {
 
     pub(super) async fn reconcile_completion_rewards(&self) {
         let now = self.now();
+        let role_due = format!(
+            "(s.reward_role_granted_at IS NULL AND s.reward_role_removed_at IS NULL AND {})",
+            effect_open_sql(EFFECT_REWARD_ROLE, "s.id", "$2")
+        );
+        let survey_due = format!(
+            "(s.survey_sent_at IS NULL AND {})",
+            effect_open_sql(EFFECT_SURVEY_DM, "s.id", "$2")
+        );
         let pending = sqlx::query_as::<_, (String, i64, Option<i64>, bool, bool)>(&format!(
             r#"
             SELECT s.id, s.discord_user_id, {COACH_DISCORD_ID_SQL},
-                   s.reward_role_granted_at IS NULL AND s.reward_role_removed_at IS NULL,
-                   s.survey_sent_at IS NULL
+                   {role_due},
+                   {survey_due}
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE s.status = 'completed'
@@ -102,10 +131,7 @@ impl CoachingRequests {
                AND s.discord_user_id IS NOT NULL
                AND s.completed_at < $1
                AND s.reward_role_expires_at > $2
-               AND (
-                    (s.reward_role_granted_at IS NULL AND s.reward_role_removed_at IS NULL)
-                    OR s.survey_sent_at IS NULL
-               )
+               AND ({role_due} OR {survey_due})
              ORDER BY s.completed_at
              LIMIT $3
             "#
@@ -144,20 +170,24 @@ impl CoachingRequests {
     }
 
     pub(super) async fn reconcile_cards(&self) {
-        let pending = sqlx::query_as::<_, (i32, bool)>(
+        let pending = sqlx::query_as::<_, (i32, i32, bool)>(&format!(
             r#"
-            SELECT bot_request_id, status = 'matched'
-              FROM coaching.requests
-             WHERE deadline_start_at IS NOT NULL
-               AND bot_request_id IS NOT NULL
+            SELECT r.bot_request_id, r.cycle, r.status = 'matched'
+              FROM coaching.requests r
+             WHERE r.deadline_start_at IS NOT NULL
+               AND r.bot_request_id IS NOT NULL
                AND (
-                    (status IN ('pending', 'analyzed') AND claimed_at IS NULL AND card_message_id IS NULL)
-                    OR (status = 'matched' AND card_message_id IS NOT NULL)
+                    (r.status IN ('pending', 'analyzed') AND r.claimed_at IS NULL
+                     AND r.card_message_id IS NULL AND {})
+                    OR (r.status = 'matched' AND r.card_message_id IS NOT NULL AND {})
                )
-             ORDER BY bot_request_id
-             LIMIT $1
+             ORDER BY r.bot_request_id
+             LIMIT $2
             "#,
-        )
+            effect_open_sql(EFFECT_CARD_POST, CYCLE_SUBJECT_SQL, "$1"),
+            effect_open_sql(EFFECT_CARD_DELETE, CYCLE_SUBJECT_SQL, "$1"),
+        ))
+        .bind(self.now())
         .bind(RECONCILE_BATCH)
         .fetch_all(&self.pool)
         .await;
@@ -168,12 +198,21 @@ impl CoachingRequests {
                 return;
             }
         };
-        for (request_id, claimed) in pending {
+        for (request_id, cycle, claimed) in pending {
+            let subject = cycle_subject(request_id, cycle);
             let result = if claimed {
-                let _guard = self.lock_request_message(i64::from(request_id)).await;
-                self.delete_card_locked(i64::from(request_id)).await
+                self.attempt_effect(EFFECT_CARD_DELETE, &subject, async {
+                    let _guard = self.lock_request_message(i64::from(request_id)).await;
+                    self.delete_card_locked(i64::from(request_id))
+                        .await
+                        .map(|()| Attempt::Done)
+                })
+                .await
             } else {
-                self.post_card_for(request_id).await.map(|_| ())
+                self.attempt_effect(EFFECT_CARD_POST, &subject, async {
+                    self.post_card_for(request_id).await.map(|_| Attempt::Done)
+                })
+                .await
             };
             if let Err(err) = result {
                 tracing::warn!(%err, request_id, "Coaching-Karte weiter nicht abgeglichen");

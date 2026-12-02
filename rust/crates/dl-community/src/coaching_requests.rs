@@ -37,6 +37,7 @@ mod claim;
 mod coach_followups;
 mod completion;
 mod deadline_runner;
+mod effect_attempts;
 mod flow;
 mod launch;
 mod reconcile;
@@ -1028,8 +1029,7 @@ pub trait CoachingPort: Send + Sync {
         user_id: u64,
         category_id: u64,
     ) -> Option<u64>;
-    /// DM mit Embed senden (Survey-Aufforderung); `true` bei Erfolg.
-    async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool;
+    async fn send_dm_embed(&self, user_id: u64, embed: Value) -> Result<DmOutcome, String>;
     async fn post_card(
         &self,
         channel_id: u64,
@@ -2364,6 +2364,19 @@ impl CoachingRequests {
         session_id: &str,
         user_id: u64,
     ) -> Result<(), String> {
+        self.attempt_effect(
+            effect_attempts::EFFECT_REWARD_ROLE,
+            session_id,
+            self.grant_reward_role_once(session_id, user_id),
+        )
+        .await
+    }
+
+    async fn grant_reward_role_once(
+        &self,
+        session_id: &str,
+        user_id: u64,
+    ) -> Result<effect_attempts::Attempt, String> {
         self.add_role_if_missing(
             self.guild_id,
             user_id,
@@ -2379,7 +2392,7 @@ impl CoachingRequests {
         .execute(&self.pool)
         .await
         .map_err(|err| err.to_string())?;
-        Ok(())
+        Ok(effect_attempts::Attempt::Done)
     }
 
     pub(super) async fn send_survey(
@@ -2388,12 +2401,26 @@ impl CoachingRequests {
         user_id: u64,
         coach_name: &str,
     ) -> Result<(), String> {
-        if !self
+        self.attempt_effect(
+            effect_attempts::EFFECT_SURVEY_DM,
+            session_id,
+            self.send_survey_once(session_id, user_id, coach_name),
+        )
+        .await
+    }
+
+    async fn send_survey_once(
+        &self,
+        session_id: &str,
+        user_id: u64,
+        coach_name: &str,
+    ) -> Result<effect_attempts::Attempt, String> {
+        let outcome = self
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
-            .await
-        {
-            return Err("Survey-DM nicht zugestellt".to_string());
+            .await?;
+        if outcome != DmOutcome::Sent {
+            return Ok(effect_attempts::Attempt::Permanent);
         }
         sqlx::query(
             "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
@@ -2403,7 +2430,7 @@ impl CoachingRequests {
         .execute(&self.pool)
         .await
         .map_err(|err| err.to_string())?;
-        Ok(())
+        Ok(effect_attempts::Attempt::Done)
     }
 
     async fn member_has_role(
@@ -3843,6 +3870,7 @@ mod pg_tests {
         channel_texts: Mutex<Vec<(u64, String)>>,
         dm_texts: Mutex<Vec<(u64, String)>>,
         dm_embeds: Mutex<Vec<(u64, Value)>>,
+        dm_embed_attempts: std::sync::atomic::AtomicUsize,
         added_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         removed_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         display_name_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -4070,20 +4098,31 @@ mod pg_tests {
                 .copied()
         }
 
-        async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool {
+        async fn send_dm_embed(&self, user_id: u64, embed: Value) -> Result<DmOutcome, String> {
+            self.dm_embed_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
                 .dm_errors
                 .lock()
                 .expect("dm_errors lock")
                 .contains(&user_id)
             {
-                return false;
+                return Err("dm kaputt".to_string());
+            }
+            if let Some(outcome) = self
+                .dm_outcomes
+                .lock()
+                .expect("dm_outcomes lock")
+                .get(&user_id)
+                .copied()
+            {
+                return Ok(outcome);
             }
             self.dm_embeds
                 .lock()
                 .expect("dm_embeds lock")
                 .push((user_id, embed));
-            true
+            Ok(DmOutcome::Sent)
         }
 
         async fn post_card(

@@ -1,3 +1,7 @@
+use super::effect_attempts::{
+    Attempt, EFFECT_CLOSE_CARD, EFFECT_CLOSE_ROLE, EFFECT_CLOSE_THREAD, EFFECT_DASHBOARD_POST,
+    EFFECT_PLAYER_DM, EFFECT_TAKEAWAY_DM,
+};
 use super::flow::text_body;
 use super::*;
 use crate::coaching_rework::texts;
@@ -165,19 +169,47 @@ impl CoachingRequests {
         let (Some(coach_id), Some(player_id)) = (effects.coach_id, effects.player_id) else {
             return Ok(());
         };
-        if !effects.dashboard_done {
-            self.post_completion_dashboard(request_id, &effects, player_id)
-                .await?;
-        }
-        if !effects.takeaway_done {
-            self.send_completion_takeaway(&effects, coach_id, player_id)
-                .await?;
-        }
-        if !effects.player_done {
-            self.send_completion_player_dm(&effects, coach_id, player_id)
-                .await?;
-        }
-        Ok(())
+        let dashboard = if effects.dashboard_done {
+            Ok(())
+        } else {
+            self.close_effect(
+                EFFECT_DASHBOARD_POST,
+                request_id,
+                self.post_completion_dashboard(request_id, &effects, player_id),
+            )
+            .await
+        };
+        let takeaway = if effects.takeaway_done {
+            Ok(())
+        } else {
+            self.close_effect(
+                EFFECT_TAKEAWAY_DM,
+                request_id,
+                self.send_completion_takeaway(&effects, coach_id, player_id),
+            )
+            .await
+        };
+        let player = if effects.player_done {
+            Ok(())
+        } else {
+            self.close_effect(
+                EFFECT_PLAYER_DM,
+                request_id,
+                self.send_completion_player_dm(&effects, coach_id, player_id),
+            )
+            .await
+        };
+        dashboard.and(takeaway).and(player)
+    }
+
+    async fn close_effect<F>(&self, effect: &str, request_id: i32, run: F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<(), String>>,
+    {
+        self.attempt_effect(effect, &request_id.to_string(), async {
+            run.await.map(|()| Attempt::Done)
+        })
+        .await
     }
 
     pub(super) async fn user_has_other_open_activity(
@@ -316,13 +348,26 @@ impl CoachingRequests {
         user_id: i64,
     ) -> Result<(), String> {
         let effects = self.deliver_completion_effects(request_id).await;
-        let card = {
-            let _guard = self.lock_request_message(i64::from(request_id)).await;
-            self.delete_card_locked(i64::from(request_id)).await
-        };
-        let role = self.release_role_after_close(user_id, request_id).await;
+        let card = self
+            .close_effect(EFFECT_CLOSE_CARD, request_id, async {
+                let _guard = self.lock_request_message(i64::from(request_id)).await;
+                self.delete_card_locked(i64::from(request_id)).await
+            })
+            .await;
+        let role = self
+            .close_effect(
+                EFFECT_CLOSE_ROLE,
+                request_id,
+                self.release_role_after_close(user_id, request_id),
+            )
+            .await;
         effects.and(card).and(role)?;
-        self.lock_request_thread(request_id).await?;
+        self.close_effect(
+            EFFECT_CLOSE_THREAD,
+            request_id,
+            self.lock_request_thread(request_id),
+        )
+        .await?;
         sqlx::query(
             r#"
             UPDATE coaching.requests

@@ -1133,7 +1133,7 @@ async fn silent_close_schliesst_still_und_ist_idempotent() {
 
 #[tokio::test]
 async fn silent_close_wiederholt_fehlgeschlagenes_thread_schliessen() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = flow_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "silent-retry").await;
     port.failing_thread_locks
@@ -1162,6 +1162,7 @@ async fn silent_close_wiederholt_fehlgeschlagenes_thread_schliessen() {
         .lock()
         .expect("failing_thread_locks lock")
         .clear();
+    clock.advance(chrono::Duration::minutes(1));
     assert_eq!(coaching.silent_close(request_id).await, Ok(false));
     assert_eq!(
         port.locked_threads
@@ -1299,6 +1300,7 @@ async fn failed_role_and_thread_cleanup_after_voice_completion_is_retried_by_the
     assert_eq!(cleanup_markers(&db, request_id).await, (false, false));
 
     heal_terminal_side_effects(&port);
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     assert_eq!(cleanup_markers(&db, request_id).await, (true, true));
     assert!(player_role_removed(&port));
@@ -1308,7 +1310,7 @@ async fn failed_role_and_thread_cleanup_after_voice_completion_is_retried_by_the
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = flow_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "cleanup-no-show").await;
     let session_id = session_id_of(&db, request_id).await;
@@ -1329,6 +1331,7 @@ async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
     assert!(!thread_locked(&port, thread_id));
 
     heal_terminal_side_effects(&port);
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     assert_eq!(cleanup_markers(&db, request_id).await, (true, true));
     assert!(player_role_removed(&port));
@@ -1378,7 +1381,7 @@ async fn thread_ids_of(db: &TestDb, request_id: i32) -> (Option<String>, Option<
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = flow_coaching().await;
     seed_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "thread-retry").await;
     port.thread_create_fails
@@ -1396,6 +1399,7 @@ async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
 
     port.thread_create_fails
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     let (request_thread, session_thread) = thread_ids_of(&db, request_id).await;
     let thread_id = request_thread.expect("request thread");
@@ -1492,7 +1496,7 @@ fn player_role_granted(port: &MockCoachingPort) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_role_grant_on_new_request_is_retried_by_the_tick() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = flow_coaching().await;
     port.role_errors
         .lock()
         .expect("role_errors lock")
@@ -1504,6 +1508,7 @@ async fn failed_role_grant_on_new_request_is_retried_by_the_tick() {
     assert!(!request_marker(&db, request_id, "role_assigned_at").await);
 
     port.role_errors.lock().expect("role_errors lock").clear();
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     assert!(request_marker(&db, request_id, "role_assigned_at").await);
     assert!(player_role_granted(&port));
@@ -1531,7 +1536,7 @@ async fn failed_card_post_on_new_request_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_card_delete_after_claim_is_retried_by_the_tick() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = flow_coaching().await;
     seed_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "delete-retry").await;
     port.delete_fails
@@ -1549,6 +1554,7 @@ async fn failed_card_delete_after_claim_is_retried_by_the_tick() {
 
     port.delete_fails
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     assert!(!request_marker(&db, request_id, "card_message_id").await);
     assert_eq!(port.deleted.lock().expect("deleted lock").len(), 1);
@@ -1580,6 +1586,7 @@ async fn failed_completion_dm_keeps_the_thread_open_until_the_tick_delivers_it()
     assert_eq!(dm_contents_for(&port, MATCH_COACH).len(), 1);
     port.dm_errors.lock().expect("dm_errors lock").clear();
     port.dm_messages.lock().expect("dm_messages lock").clear();
+    clock.advance(chrono::Duration::minutes(1));
     coaching.run_deadline_tick().await;
     assert!(thread_locked(&port, thread_id));
     coaching.run_deadline_tick().await;
@@ -1671,4 +1678,106 @@ async fn reward_role_is_not_granted_after_its_expiry() {
     clock.advance(chrono::Duration::seconds(REWARD_ROLE_DURATION_SECS + 60));
     coaching.run_deadline_tick().await;
     assert!(!reward_role_granted(&port));
+}
+
+fn survey_attempts(port: &MockCoachingPort) -> usize {
+    port.dm_embed_attempts
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+async fn complete_voice_session(
+    port: &MockCoachingPort,
+    coaching: &CoachingRequests,
+    clock: &ManualClock,
+) {
+    set_voice(port, Some(7_000));
+    coaching.survey_sessions_for_member(PLAYER).await;
+    set_voice(port, None);
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.survey_sessions_for_member(PLAYER).await;
+}
+
+async fn survey_given_up(db: &TestDb) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND gave_up_at IS NOT NULL)",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("effect attempts")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn closed_survey_dm_gives_up_after_the_first_attempt() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-closed").await;
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(PLAYER, DmOutcome::Closed);
+    complete_voice_session(&port, &coaching, &clock).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+    assert_eq!(survey_attempts(&port), 1);
+    assert!(survey_given_up(&db).await);
+
+    for _ in 0..30 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+    assert_eq!(survey_attempts(&port), 1);
+    assert_eq!(survey_count(&port), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failing_survey_dm_stops_at_the_attempt_cap() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (_request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-cap").await;
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(PLAYER);
+    complete_voice_session(&port, &coaching, &clock).await;
+
+    for _ in 0..30 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+    assert_eq!(survey_attempts(&port), 5);
+    assert!(survey_given_up(&db).await);
+    assert_eq!(survey_count(&port), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn transient_survey_dm_failure_is_retried_with_backoff_until_it_succeeds() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (_request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-backoff").await;
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(PLAYER);
+    complete_voice_session(&port, &coaching, &clock).await;
+    assert_eq!(survey_attempts(&port), 1);
+
+    clock.advance(chrono::Duration::minutes(3));
+    coaching.run_deadline_tick().await;
+    assert_eq!(survey_attempts(&port), 2);
+    coaching.run_deadline_tick().await;
+    assert_eq!(survey_attempts(&port), 2);
+
+    port.dm_errors.lock().expect("dm_errors lock").clear();
+    clock.advance(chrono::Duration::minutes(2));
+    coaching.run_deadline_tick().await;
+    assert_eq!(survey_attempts(&port), 3);
+    assert_eq!(survey_count(&port), 1);
+    assert!(!survey_given_up(&db).await);
+    for _ in 0..5 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+    assert_eq!(survey_count(&port), 1);
 }

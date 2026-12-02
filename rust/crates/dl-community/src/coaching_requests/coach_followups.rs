@@ -1,3 +1,4 @@
+use super::effect_attempts::{effect_open_sql, Attempt, EFFECT_TAKEAWAY_REMINDER};
 use super::flow::text_body;
 use super::*;
 use crate::coaching_rework::matching::profile_complete;
@@ -11,6 +12,7 @@ pub(crate) const ONBOARDING_SEED_STEP: &str = "coach_onboarding_seed";
 
 const TAKEAWAY_REMINDER_AFTER_DAYS: i64 = 3;
 const ONBOARDING_REMINDER_AFTER_DAYS: i64 = 7;
+const RECONCILE_BATCH: i64 = 50;
 
 fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -44,12 +46,15 @@ impl CoachingRequests {
              WHERE s.takeaway_link_sent_at IS NOT NULL
                AND s.takeaway_link_sent_at <= $1
                AND s.takeaway_reminder_sent_at IS NULL
+               AND {open}
                AND NOT EXISTS (
                    SELECT 1 FROM coaching.session_notes n
                     WHERE n.session_id = s.id AND n.visibility = 'shared_with_user'
                )
              ORDER BY s.takeaway_link_sent_at, s.id
-            "#
+             LIMIT {RECONCILE_BATCH}
+            "#,
+            open = effect_open_sql(EFFECT_TAKEAWAY_REMINDER, "s.id", "$1"),
         ))
         .bind(self.now() - Duration::days(TAKEAWAY_REMINDER_AFTER_DAYS))
         .fetch_all(&self.pool)
@@ -82,6 +87,15 @@ impl CoachingRequests {
     }
 
     async fn send_takeaway_reminder(&self, due: &TakeawayDue) -> Result<(), String> {
+        self.attempt_effect(
+            EFFECT_TAKEAWAY_REMINDER,
+            &due.session_id,
+            self.send_takeaway_reminder_once(due),
+        )
+        .await
+    }
+
+    async fn send_takeaway_reminder_once(&self, due: &TakeawayDue) -> Result<Attempt, String> {
         let now = self.now();
         let marked = sqlx::query(
             r#"
@@ -97,31 +111,44 @@ impl CoachingRequests {
         .map_err(db_err)?
         .rows_affected();
         if marked == 0 {
-            return Ok(());
+            return Ok(Attempt::Done);
         }
         let player = self
             .port
             .member_display_name(self.guild_id, due.player_id)
             .await;
         let body = text_body(texts::takeaway_reminder_dm(&player, &due.session_id), None);
-        let outcome = self
+        match self
             .send_dm_with_fallback(due.coach_id, CoachingDmIntent::Regular, body)
-            .await;
-        if matches!(outcome, Ok(DmOutcome::Suppressed) | Err(_)) {
-            sqlx::query(
-                r#"
-                UPDATE coaching.sessions
-                   SET takeaway_reminder_sent_at = NULL
-                 WHERE id = $1 AND takeaway_reminder_sent_at = $2
-                "#,
-            )
-            .bind(&due.session_id)
-            .bind(now)
-            .execute(&self.pool)
             .await
-            .map_err(db_err)?;
+        {
+            Ok(DmOutcome::Suppressed) => Ok(Attempt::Permanent),
+            Ok(_) => Ok(Attempt::Done),
+            Err(err) => {
+                self.unmark_takeaway_reminder(&due.session_id, now).await?;
+                Err(err)
+            }
         }
-        outcome.map(|_| ())
+    }
+
+    async fn unmark_takeaway_reminder(
+        &self,
+        session_id: &str,
+        marked_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            r#"
+            UPDATE coaching.sessions
+               SET takeaway_reminder_sent_at = NULL
+             WHERE id = $1 AND takeaway_reminder_sent_at = $2
+            "#,
+        )
+        .bind(session_id)
+        .bind(marked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub(crate) async fn launch_step_done(&self, step: &str) -> Result<bool, String> {
@@ -355,7 +382,7 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)
             .await;
-        if matches!(outcome, Ok(DmOutcome::Suppressed) | Err(_)) {
+        if outcome.is_err() {
             sqlx::query(
                 r#"
                 UPDATE coaching.coach_onboarding
