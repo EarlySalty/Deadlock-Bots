@@ -330,3 +330,43 @@ async fn failing_onboarding_reminder_stops_at_the_attempt_cap() {
     .expect("onboarding row");
     assert_eq!((count, given_up, sent), (5, true, false));
 }
+
+async fn takeaway_reminder_given_up(db: &TestDb, id: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM coaching.effect_attempts WHERE effect = 'takeaway_reminder' AND subject = $1 AND gave_up_at IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(db.pool())
+    .await
+    .expect("effect attempts")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn undelivered_takeaway_reminder_leaves_the_marker_empty_and_gives_up() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    let start = clock.now();
+    seed_session(&db, "s-suppressed", COACH_A, start).await;
+    seed_session(&db, "s-broken", COACH_BROKEN, start).await;
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_A, DmOutcome::Suppressed);
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(COACH_BROKEN);
+
+    clock.advance(Duration::days(3));
+    for _ in 0..8 {
+        coaching.run_coaching_tick().await;
+        clock.advance(Duration::hours(1));
+    }
+
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 1);
+    assert_eq!(takeaway_reminder_at(&db, "s-suppressed").await, None);
+    assert!(takeaway_reminder_given_up(&db, "s-suppressed").await);
+    assert_eq!(dm_texts_to(&port, COACH_BROKEN).len(), 5);
+    assert_eq!(takeaway_reminder_at(&db, "s-broken").await, None);
+    assert!(takeaway_reminder_given_up(&db, "s-broken").await);
+}

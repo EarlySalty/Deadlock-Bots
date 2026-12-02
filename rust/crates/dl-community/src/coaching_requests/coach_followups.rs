@@ -55,9 +55,10 @@ impl CoachingRequests {
              ORDER BY s.takeaway_link_sent_at, s.id
              LIMIT {RECONCILE_BATCH}
             "#,
-            open = effect_open_sql(EFFECT_TAKEAWAY_REMINDER, "s.id", "$1"),
+            open = effect_open_sql(EFFECT_TAKEAWAY_REMINDER, "s.id", "$2"),
         ))
         .bind(self.now() - Duration::days(TAKEAWAY_REMINDER_AFTER_DAYS))
+        .bind(self.now())
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -123,7 +124,10 @@ impl CoachingRequests {
             .send_dm_with_fallback(due.coach_id, CoachingDmIntent::Regular, body)
             .await
         {
-            Ok(DmOutcome::Suppressed) => Ok(Attempt::Permanent),
+            Ok(DmOutcome::Suppressed) => {
+                self.unmark_takeaway_reminder(&due.session_id, now).await?;
+                Ok(Attempt::Permanent)
+            }
             Ok(_) => Ok(Attempt::Done),
             Err(err) => {
                 self.unmark_takeaway_reminder(&due.session_id, now).await?;

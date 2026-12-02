@@ -107,20 +107,23 @@ impl CoachingRequests {
         request_id: i32,
         effects: &CompletionEffects,
         player_id: u64,
-    ) -> Result<(), String> {
-        if let Some(thread_id) = self.request_thread_id(request_id).await? {
-            if self.port.thread_exists(thread_id).await? {
-                let dashboard = text_body(
-                    texts::player_dashboard_thread(&format!("<@{player_id}>")),
-                    None,
-                );
-                self.port
-                    .post_message(thread_id, dashboard, vec![player_id])
-                    .await?;
-            }
+    ) -> Result<Attempt, String> {
+        let Some(thread_id) = self.request_thread_id(request_id).await? else {
+            return Ok(Attempt::Permanent);
+        };
+        if !self.port.thread_exists(thread_id).await? {
+            return Ok(Attempt::Permanent);
         }
+        let dashboard = text_body(
+            texts::player_dashboard_thread(&format!("<@{player_id}>")),
+            None,
+        );
+        self.port
+            .post_message(thread_id, dashboard, vec![player_id])
+            .await?;
         self.mark_session(&effects.session_id, "dashboard_posted_at")
-            .await
+            .await?;
+        Ok(Attempt::Done)
     }
 
     async fn send_completion_takeaway(
@@ -128,7 +131,7 @@ impl CoachingRequests {
         effects: &CompletionEffects,
         coach_id: u64,
         player_id: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Attempt, String> {
         let player_name = self
             .port
             .member_display_name(self.guild_id, player_id)
@@ -140,11 +143,12 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
             .await?;
-        if outcome != DmOutcome::Suppressed {
-            self.mark_session(&effects.session_id, "takeaway_link_sent_at")
-                .await?;
+        if outcome == DmOutcome::Suppressed {
+            return Ok(Attempt::Permanent);
         }
-        Ok(())
+        self.mark_session(&effects.session_id, "takeaway_link_sent_at")
+            .await?;
+        Ok(Attempt::Done)
     }
 
     async fn send_completion_player_dm(
@@ -152,14 +156,19 @@ impl CoachingRequests {
         effects: &CompletionEffects,
         coach_id: u64,
         player_id: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Attempt, String> {
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
         let player_dm = text_body(texts::player_dashboard_dm(&coach_name), None);
-        self.port
+        let outcome = self
+            .port
             .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
             .await?;
+        if outcome != DmOutcome::Sent {
+            return Ok(Attempt::Permanent);
+        }
         self.mark_session(&effects.session_id, "player_dashboard_dm_at")
-            .await
+            .await?;
+        Ok(Attempt::Done)
     }
 
     async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
@@ -172,7 +181,7 @@ impl CoachingRequests {
         let dashboard = if effects.dashboard_done {
             Ok(())
         } else {
-            self.close_effect(
+            self.close_attempt(
                 EFFECT_DASHBOARD_POST,
                 request_id,
                 self.post_completion_dashboard(request_id, &effects, player_id),
@@ -182,7 +191,7 @@ impl CoachingRequests {
         let takeaway = if effects.takeaway_done {
             Ok(())
         } else {
-            self.close_effect(
+            self.close_attempt(
                 EFFECT_TAKEAWAY_DM,
                 request_id,
                 self.send_completion_takeaway(&effects, coach_id, player_id),
@@ -192,7 +201,7 @@ impl CoachingRequests {
         let player = if effects.player_done {
             Ok(())
         } else {
-            self.close_effect(
+            self.close_attempt(
                 EFFECT_PLAYER_DM,
                 request_id,
                 self.send_completion_player_dm(&effects, coach_id, player_id),
@@ -210,6 +219,14 @@ impl CoachingRequests {
             run.await.map(|()| Attempt::Done)
         })
         .await
+    }
+
+    async fn close_attempt<F>(&self, effect: &str, request_id: i32, run: F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<Attempt, String>>,
+    {
+        self.attempt_effect(effect, &request_id.to_string(), run)
+            .await
     }
 
     pub(super) async fn user_has_other_open_activity(

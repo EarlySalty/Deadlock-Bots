@@ -1781,3 +1781,65 @@ async fn transient_survey_dm_failure_is_retried_with_backoff_until_it_succeeds()
     }
     assert_eq!(survey_count(&port), 1);
 }
+
+async fn effect_given_up(db: &TestDb, effect: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM coaching.effect_attempts WHERE effect = $1 AND gave_up_at IS NOT NULL)",
+    )
+    .bind(effect)
+    .fetch_one(db.pool())
+    .await
+    .expect("effect attempts")
+}
+
+async fn completion_markers(db: &TestDb, session_id: &str) -> (bool, bool, bool) {
+    sqlx::query_as(
+        r#"
+        SELECT dashboard_posted_at IS NOT NULL,
+               takeaway_link_sent_at IS NOT NULL,
+               player_dashboard_dm_at IS NOT NULL
+          FROM coaching.sessions
+         WHERE id = $1
+        "#,
+    )
+    .bind(session_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("completion markers")
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn undelivered_completion_effects_leave_their_markers_empty_and_give_up() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "completion-undelivered").await;
+    let session_id = session_id_of(&db, request_id).await;
+    port.dm_outcomes.lock().expect("dm_outcomes lock").extend([
+        (MATCH_COACH, DmOutcome::Suppressed),
+        (PLAYER, DmOutcome::Closed),
+    ]);
+    port.existing_threads
+        .lock()
+        .expect("existing_threads lock")
+        .remove(&thread_id);
+    complete_voice_session(&port, &coaching, &clock).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+
+    for _ in 0..3 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+    assert_eq!(
+        completion_markers(&db, &session_id).await,
+        (false, false, false)
+    );
+    assert!(effect_given_up(&db, "dashboard_post").await);
+    assert!(effect_given_up(&db, "takeaway_dm").await);
+    assert!(effect_given_up(&db, "player_dm").await);
+    let takeaway_dms = dm_contents_for(&port, MATCH_COACH)
+        .iter()
+        .filter(|(_, text)| text.contains("/coaching/coach/coachings/"))
+        .count();
+    assert_eq!(takeaway_dms, 1);
+}

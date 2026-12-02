@@ -466,6 +466,15 @@ impl CoachingRequests {
     }
 
     async fn send_reminder_14(&self, request_id: i32, cycle: i32) -> Result<(), String> {
+        self.attempt_effect(
+            EFFECT_REMINDER_14,
+            &cycle_subject(request_id, cycle),
+            self.send_reminder_14_once(request_id, cycle),
+        )
+        .await
+    }
+
+    async fn send_reminder_14_once(&self, request_id: i32, cycle: i32) -> Result<Attempt, String> {
         let now = self.now();
         let marked = sqlx::query_scalar::<_, i64>(
             r#"
@@ -485,20 +494,9 @@ impl CoachingRequests {
         .await
         .map_err(db_err)?;
         let Some(player_raw) = marked else {
-            return Ok(());
+            return Ok(Attempt::Done);
         };
-        let posted = self
-            .attempt_effect(
-                EFFECT_REMINDER_14,
-                &cycle_subject(request_id, cycle),
-                async {
-                    self.post_reminder_14(request_id, player_raw)
-                        .await
-                        .map(|()| Attempt::Done)
-                },
-            )
-            .await;
-        if posted.is_err() {
+        if let Err(err) = self.post_reminder_14(request_id, player_raw).await {
             sqlx::query(
                 r#"
                 UPDATE coaching.requests
@@ -511,8 +509,9 @@ impl CoachingRequests {
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            return Err(err);
         }
-        posted
+        Ok(Attempt::Done)
     }
 
     async fn post_reminder_14(&self, request_id: i32, player_raw: i64) -> Result<(), String> {

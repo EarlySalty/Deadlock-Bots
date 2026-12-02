@@ -524,3 +524,37 @@ async fn aufraeumen_nach_stillem_schliessen_ueberlebt_einen_neustart() {
         1
     );
 }
+
+async fn reminder_14_given_up(db: &TestDb) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM coaching.effect_attempts WHERE effect = 'reminder_14' AND gave_up_at IS NOT NULL)",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("effect attempts")
+}
+
+#[tokio::test]
+async fn aufgegebene_erinnerung_tag_14_bleibt_unmarkiert_und_wird_nicht_wiederholt() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "reminder-lost").await;
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    port.thread_post_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    clock.set(claimed_at + Duration::days(14));
+    for _ in 0..8 {
+        coaching.run_coaching_tick().await;
+        clock.advance(Duration::hours(1));
+    }
+    assert_eq!(request_state(&db, request_id).await.1, None);
+    assert!(reminder_14_given_up(&db).await);
+
+    port.thread_post_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.run_coaching_tick().await;
+    assert!(reminders_posted(&port).is_empty());
+    assert_eq!(request_state(&db, request_id).await.1, None);
+}
