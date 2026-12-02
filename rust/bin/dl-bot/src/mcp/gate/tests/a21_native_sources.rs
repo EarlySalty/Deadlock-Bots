@@ -74,6 +74,28 @@ async fn provider_request_of(owner:&sqlx::PgPool,run:i64)->String {
     sqlx::query_scalar("SELECT i.request_id FROM brain_feeder_native.provider_intents i JOIN brain_feeder_native.source_receipts s ON s.attempt_id=i.source_attempt WHERE s.run_id=$1")
         .bind(run).fetch_one(owner).await.unwrap()
 }
+async fn assert_denied_record(owner:&sqlx::PgPool,run:i64)->String {
+    let request_id=provider_request_of(owner,run).await;
+    let reasons:Vec<(i32,String)>=sqlx::query_as("SELECT e.attempt,e.reason FROM brain_feeder_native.model_errors e JOIN brain_feeder_native.plan_runs p ON p.id=e.plan_id WHERE p.run_id=$1 ORDER BY e.attempt")
+        .bind(run).fetch_all(owner).await.unwrap();
+    assert_eq!(reasons,vec![(1,"egress_denied".to_string()),(2,"egress_denied".to_string())]);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM brain_feeder_native.provider_observations WHERE request_id=$1").bind(&request_id).fetch_one(owner).await.unwrap(),0);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM brain_authority.provider_attempt WHERE request_id=$1").bind(&request_id).fetch_one(owner).await.unwrap(),0);
+    request_id
+}
+fn withdraw_primary(f:&Fixture) {
+    let path=f.dir.path().join("access-gate.toml");
+    let previous=std::fs::read_to_string(&path).unwrap();
+    let route=format!("{{binding={PRIMARY},endpoint=\"");
+    let start=previous.find(&route).unwrap();
+    let end=start+route.len()+previous[start+route.len()..].find("\"},").unwrap()+3;
+    let mut next=previous.clone();
+    next.replace_range(start..end,"");
+    let next=next.replace(&format!("runtime_bindings = [{PRIMARY},"),"runtime_bindings = [");
+    assert!(!next.contains("provider/primary"));
+    assert!(!next.contains("recipient=\"local-primary\""));
+    std::fs::write(path,next).unwrap();
+}
 #[tokio::test]
 async fn a21_seven_actual_source_aggregates_and_provider_planner() {
     use std::sync::atomic::Ordering;
@@ -205,12 +227,7 @@ async fn a21_seven_actual_source_aggregates_and_provider_planner() {
         assert_eq!(f.sent.lock().unwrap().len(),3,"{class:?}");
         let canonical:Value=sqlx::query_scalar("SELECT canonical_snapshot FROM brain_feeder_native.digest_runs WHERE id=$1").bind(denied_run.id).fetch_one(owner).await.unwrap();
         assert_eq!(canonical["sources"]["bot.ai_decision_ledger"]["aggregate"]["value"],value);
-        let request_id=provider_request_of(owner,denied_run.id).await;
-        let reasons:Vec<(i32,String)>=sqlx::query_as("SELECT e.attempt,e.reason FROM brain_feeder_native.model_errors e JOIN brain_feeder_native.plan_runs p ON p.id=e.plan_id WHERE p.run_id=$1 ORDER BY e.attempt")
-            .bind(denied_run.id).fetch_all(owner).await.unwrap();
-        assert_eq!(reasons,vec![(1,"egress_denied".to_string()),(2,"egress_denied".to_string())]);
-        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM brain_feeder_native.provider_observations WHERE request_id=$1").bind(&request_id).fetch_one(owner).await.unwrap(),0);
-        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM brain_authority.provider_attempt WHERE request_id=$1").bind(&request_id).fetch_one(owner).await.unwrap(),0);
+        let request_id=assert_denied_record(owner,denied_run.id).await;
         worker.close().await;
         worker=connect().await.unwrap();
         assert_eq!(recover(&worker,"http://127.0.0.1:1",PROVIDER_TEST_TOKEN,&request_id).await.unwrap(),ProviderEffectState::Denied);
@@ -228,6 +245,30 @@ async fn a21_seven_actual_source_aggregates_and_provider_planner() {
     assert_eq!((same.id,state),(denied_run,Some(ProviderEffectState::Denied)));
     assert_eq!(provider_request_of(owner,same.id).await,request_id);
     assert_eq!(f.sent.lock().unwrap().len(),3);
+
+    let granted=plan(21,42,"public-granted");
+    seed_ledger(owner,21,42).await;
+    revise(&f,&previous.0,&granted,previous.1,previous.2,21,42);
+    classify(&f,&granted,Some("public"),21,42);
+    let (granted_run,state)=run_source_cycle_with_provider(&worker,0,604800,&origin,NATIVE_TEST_TOKEN,granted.clone(),Some(PROVIDER_TEST_TOKEN)).await.unwrap();
+    assert_eq!(state,Some(ProviderEffectState::Accepted));
+    let sent=f.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(),4);
+    assert_eq!(sent[3],json!({"route":"/provider/primary","body":[{"metric":"review_count","value":21}]}));
+    withdraw_primary(&f);
+    let mut replay=granted.clone();replay.request_id="public-granted-replay".into();
+    let (same,state)=run_source_cycle_with_provider(&worker,0,604800,&origin,NATIVE_TEST_TOKEN,replay,Some(PROVIDER_TEST_TOKEN)).await.unwrap();
+    assert_eq!((same.id,state),(granted_run.id,Some(ProviderEffectState::Accepted)));
+    assert_eq!(f.sent.lock().unwrap().len(),4);
+    let withdrawn=plan(22,44,"public-withdrawn");
+    seed_ledger(owner,22,44).await;
+    revise(&f,&granted,&withdrawn,21,42,22,44);
+    let (withdrawn_run,state)=run_source_cycle_with_provider(&worker,0,604800,&origin,NATIVE_TEST_TOKEN,withdrawn,Some(PROVIDER_TEST_TOKEN)).await.unwrap();
+    assert_eq!(state,Some(ProviderEffectState::Denied));
+    let canonical:Value=sqlx::query_scalar("SELECT canonical_snapshot FROM brain_feeder_native.digest_runs WHERE id=$1").bind(withdrawn_run.id).fetch_one(owner).await.unwrap();
+    assert_eq!(canonical["sources"]["bot.ai_decision_ledger"]["aggregate"]["value"],22);
+    assert_denied_record(owner,withdrawn_run.id).await;
+    assert_eq!(f.sent.lock().unwrap().len(),4);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM brain_feeder_native.plan_items").fetch_one(owner).await.unwrap(),0);
     worker.close().await;
 }
