@@ -273,6 +273,17 @@ impl TurnierClient {
     }
 }
 
+pub fn internal_api_target(lookup: impl Fn(&str) -> Option<String>) -> (String, String) {
+    let base_url = lookup("TURNIER_INTERNAL_API_BASE_URL")
+        .unwrap_or_else(|| "http://127.0.0.1:8900".to_string());
+    let token = lookup("TURNIER_INTERNAL_API_TOKEN")
+        .or_else(|| lookup("MASTER_BROKER_TOKEN"))
+        .or_else(|| lookup("MAIN_BOT_INTERNAL_TOKEN"))
+        .or_else(|| lookup("TWITCH_INTERNAL_API_TOKEN"))
+        .unwrap_or_default();
+    (base_url, token)
+}
+
 pub struct TurnierProposalService {
     client: TurnierClient,
     adapter: Arc<DiscordAdapter>,
@@ -288,13 +299,7 @@ impl TurnierProposalService {
         model: String,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Self {
-        let base_url = lookup("TURNIER_INTERNAL_API_BASE_URL")
-            .unwrap_or_else(|| "http://127.0.0.1:8900".to_string());
-        let token = lookup("TURNIER_INTERNAL_API_TOKEN")
-            .or_else(|| lookup("MASTER_BROKER_TOKEN"))
-            .or_else(|| lookup("MAIN_BOT_INTERNAL_TOKEN"))
-            .or_else(|| lookup("TWITCH_INTERNAL_API_TOKEN"))
-            .unwrap_or_default();
+        let (base_url, token) = internal_api_target(lookup);
         Self {
             client: TurnierClient::new(base_url, token),
             adapter,

@@ -16,6 +16,7 @@ mod master;
 mod mcp;
 mod modglue;
 mod onboardglue;
+mod pugglue;
 mod retired_buttons;
 mod runtime_assets;
 mod scrim_adapter;
@@ -679,6 +680,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         operating_value,
     ));
     turnierglue::register(&mut router, turnier_proposals.clone());
+    match pugglue::PugService::from_env(operating_value) {
+        Ok(pug) => {
+            pug.register(&mut router);
+            pug.spawn_sync(adapter.clone());
+        }
+        Err(error) => tracing::error!(%error, "PUG-Bedienung nicht gestartet"),
+    }
     let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
     dl_bridges::steam::register_with_db(&mut router, steam_client.clone(), central_pool.clone());
     router.on_command(
