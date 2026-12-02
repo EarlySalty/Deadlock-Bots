@@ -19,6 +19,12 @@ fn operator(id:&str,stage:ra::Stage,resource:&ra::ResourceBinding,generation:u64
     req.payload_sha256=hex::encode(Sha256::digest(pg::operator_runtime_payload(&req,revision).unwrap().as_bytes()));
     req
 }
+fn retirement(op:ra::RuntimeOperation,id:&str,resource:&ra::ResourceBinding,generation:u64,request:&ra::ResourceRequest)->ra::RuntimeRequest {
+    let mut r=ra::RuntimeRequest{schema_version:ra::AUTHORITY_VERSION,request_id:id.into(),session_id:"a21-operator-runtime".into(),binding:ra::RuntimeBinding{operation:op,stage:ra::Stage::Effect,service:op.service().unwrap().into(),purpose:"projection-retirement".into(),recipient:"projection-store".into(),provider:"local-only".into(),destination:"isolated-storage".into(),model:None},resources:vec![ra::RuntimeResource{resource:resource.clone(),generation}],release_id:request.release_id.clone(),manifest_sha256:request.manifest_sha256.clone(),payload_sha256:String::new(),human_actor_sha256:None};
+    let payload=serde_json::to_string(&json!({"operation":op,"release_id":r.release_id,"resource_id":resource.resource_id,"revision":1,"content_sha256":resource.revision_sha256,"manifest_sha256":r.manifest_sha256,"generation":generation,"session_id":r.session_id,"request_id":r.request_id})).unwrap();
+    r.payload_sha256=hex::encode(Sha256::digest(payload.as_bytes()));
+    r
+}
 async fn chain(origin:&str,id:&str,resource:&ra::ResourceBinding,generation:u64,request:&ra::ResourceRequest)->[RuntimePermit;3] {
     use ra::Stage as S;
     [grant(origin,OPERATOR_TEST_TOKEN,operator(id,S::Prefilter,resource,generation,request,1)).await,
@@ -73,19 +79,25 @@ pub(super) async fn exercise(f:&Fixture,request:&ra::ResourceRequest,manifest:&M
     assert_eq!(read(&reader,ok.each_ref()).await.unwrap_err(),class_error);
 
     let pending=chain(&origin,"operator-revoked",&private,0,request).await;
-    let invalidation={
-        let op=O::Invalidate;
-        let mut r=ra::RuntimeRequest{schema_version:ra::AUTHORITY_VERSION,request_id:"invalidate-operator".into(),session_id:"a21-operator-runtime".into(),binding:ra::RuntimeBinding{operation:op,stage:S::Effect,service:op.service().unwrap().into(),purpose:"projection-retirement".into(),recipient:"projection-store".into(),provider:"local-only".into(),destination:"isolated-storage".into(),model:None},resources:vec![ra::RuntimeResource{resource:private.clone(),generation:0}],release_id:request.release_id.clone(),manifest_sha256:request.manifest_sha256.clone(),payload_sha256:String::new(),human_actor_sha256:None};
-        let payload=serde_json::to_string(&json!({"operation":op,"release_id":r.release_id,"resource_id":private.resource_id,"revision":1,"content_sha256":private.revision_sha256,"manifest_sha256":r.manifest_sha256,"generation":0,"session_id":r.session_id,"request_id":r.request_id})).unwrap();
-        r.payload_sha256=hex::encode(Sha256::digest(payload.as_bytes()));
-        r
-    };
-    let invalid=grant(&origin,LIFECYCLE_TEST_TOKEN,invalidation).await;
+    let invalid=grant(&origin,LIFECYCLE_TEST_TOKEN,retirement(O::Invalidate,"invalidate-operator",&private,0,request)).await;
     pg::retire_authorized(&retirer,&invalid,1).await.unwrap();
     assert_eq!(read(&reader,pending.each_ref()).await.unwrap_err(),class_error);
-    assert_eq!(status(OPERATOR_TEST_TOKEN,operator("after-revoke",S::Prefilter,&private,0,request,1)).await,403);
+    assert_eq!(status(OPERATOR_TEST_TOKEN,operator("after-invalidate-stale",S::Prefilter,&private,0,request,1)).await,403);
+    let current=generation(owner,&private.resource_id).await;
+    assert_eq!(current,1);
+    let refreshed=chain(&origin,"operator-after-invalidate",&private,current,request).await;
+    assert!(read(&reader,refreshed.each_ref()).await.unwrap().body.contains(canary));
+    let withdrawn=chain(&origin,"operator-withdrawn",&private,current,request).await;
+    let withdraw=grant(&origin,LIFECYCLE_TEST_TOKEN,retirement(O::Withdraw,"withdraw-operator",&private,current,request)).await;
+    pg::retire_authorized(&retirer,&withdraw,1).await.unwrap();
+    assert_eq!(read(&reader,withdrawn.each_ref()).await.unwrap_err(),class_error);
+    let after=generation(owner,&private.resource_id).await;
+    assert_eq!(after,2);
+    assert_eq!(status(OPERATOR_TEST_TOKEN,operator("after-withdraw",S::Prefilter,&private,after,request,1)).await,403);
+    let left:i64=sqlx::query_scalar("SELECT count(*) FROM brain_knowledge.protected_documents WHERE resource_id=$1").bind(&private.resource_id).fetch_one(owner).await.unwrap();
+    assert_eq!(left,0);
     let consumed:i64=sqlx::query_scalar("SELECT count(*) FROM brain_authority.permit WHERE runtime_consumed_xid IS NOT NULL AND runtime_wire::jsonb->'binding'->>'operation'='operator'").fetch_one(owner).await.unwrap();
-    assert_eq!(consumed,3);
+    assert_eq!(consumed,6);
     assert!(f.sent.lock().unwrap().is_empty());
     reader.close().await;retirer.close().await;
 }
