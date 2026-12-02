@@ -2324,6 +2324,7 @@ async fn a21_physical_backup_restore_epoch_and_receipt() {
 }
 
 mod a21_public_runtime;
+mod a21_operator_runtime;
 mod a21_projected_consumer;
 #[tokio::test]
 async fn a21_actual_writer_projected_read_materialize_deliver() {
@@ -2471,10 +2472,10 @@ async fn a21_full_manifest_mode(
             .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"synthetic-projection-dm\"]");
     }
     if public_runtime {
-        policy_text=policy_text.replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]","allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"service\",id=\"company-brain-publisher\"},{kind=\"service\",id=\"company-brain-public-route\"},{kind=\"service\",id=\"company-brain-lifecycle\"}]")
-        .replace("operations = [\"import\"]","operations = [\"import\"]\nruntime_bindings = [{operation=\"public_publish\",stage=\"effect\",service=\"company-brain-publisher\",purpose=\"public-knowledge-publication\",recipient=\"public-route-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"public_route\",stage=\"prefilter\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"public_route\",stage=\"deliver\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"invalidate\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"}]")
-        .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"public-knowledge-publication\",\"public-knowledge-route\",\"projection-retirement\"]")
-        .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"local-http\"]");
+        policy_text=policy_text.replace("allow = [{kind = \"service\", id = \"company-brain-ingest\"}]","allow = [{kind = \"service\", id = \"company-brain-ingest\"},{kind=\"service\",id=\"company-brain-publisher\"},{kind=\"service\",id=\"company-brain-public-route\"},{kind=\"service\",id=\"company-brain-lifecycle\"},{kind=\"service\",id=\"company-brain-operator\"}]")
+        .replace("operations = [\"import\"]","operations = [\"import\"]\nruntime_bindings = [{operation=\"public_publish\",stage=\"effect\",service=\"company-brain-publisher\",purpose=\"public-knowledge-publication\",recipient=\"public-route-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"public_route\",stage=\"prefilter\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"public_route\",stage=\"deliver\",service=\"company-brain-public-route\",purpose=\"public-knowledge-route\",recipient=\"http-public\",provider=\"local-only\",destination=\"local-http\"},{operation=\"invalidate\",stage=\"effect\",service=\"company-brain-lifecycle\",purpose=\"projection-retirement\",recipient=\"projection-store\",provider=\"local-only\",destination=\"isolated-storage\"},{operation=\"operator\",stage=\"prefilter\",service=\"company-brain-operator\",purpose=\"internal-knowledge-operator\",recipient=\"local-operator\",provider=\"local-only\",destination=\"local-unix\"},{operation=\"operator\",stage=\"materialize\",service=\"company-brain-operator\",purpose=\"internal-knowledge-operator\",recipient=\"local-operator\",provider=\"local-only\",destination=\"local-unix\"},{operation=\"operator\",stage=\"deliver\",service=\"company-brain-operator\",purpose=\"internal-knowledge-operator\",recipient=\"local-operator\",provider=\"local-only\",destination=\"local-unix\"}]")
+        .replace("purposes = [\"company-brain-ingest\"]","purposes = [\"company-brain-ingest\",\"public-knowledge-publication\",\"public-knowledge-route\",\"projection-retirement\",\"internal-knowledge-operator\"]")
+        .replace("destinations = [\"isolated-storage\"]","destinations = [\"isolated-storage\",\"local-http\",\"local-unix\"]");
         policy_text=policy_text.replace("profile_id = \"fixture.public\"","runtime_public = true\nprofile_id = \"fixture.public\"");
     }
     assert!(policy_text.len() < 2 * 1024 * 1024);
@@ -2618,6 +2619,7 @@ async fn a21_full_manifest_mode(
     }
     if public_runtime {
         a21_public_runtime::exercise(&f,&request,&manifest,&reader).await;
+        a21_operator_runtime::exercise(&f,&request,&manifest).await;
         return;
     }
     if projected_read {
