@@ -13,6 +13,7 @@ pub(crate) const ONBOARDING_SEED_STEP: &str = "coach_onboarding_seed";
 const TAKEAWAY_REMINDER_AFTER_DAYS: i64 = 3;
 const ONBOARDING_REMINDER_AFTER_DAYS: i64 = 7;
 const RECONCILE_BATCH: i64 = 50;
+const MAX_ONBOARDING_REMINDER_ATTEMPTS: i32 = 5;
 
 fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -321,10 +322,17 @@ impl CoachingRequests {
              WHERE welcome_sent_at IS NOT NULL
                AND welcome_sent_at <= $1
                AND reminder_sent_at IS NULL
+               AND reminder_given_up_at IS NULL
+               AND (reminder_last_attempt_at IS NULL
+                    OR reminder_last_attempt_at
+                       + make_interval(secs => 60 * power(2, GREATEST(reminder_attempts - 1, 0))) <= $2)
              ORDER BY coach_discord_id
+             LIMIT $3
             "#,
         )
         .bind(self.now() - Duration::days(ONBOARDING_REMINDER_AFTER_DAYS))
+        .bind(self.now())
+        .bind(RECONCILE_BATCH)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -382,20 +390,46 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)
             .await;
-        if outcome.is_err() {
-            sqlx::query(
-                r#"
-                UPDATE coaching.coach_onboarding
-                   SET reminder_sent_at = NULL
-                 WHERE coach_discord_id = $1 AND reminder_sent_at = $2
-                "#,
-            )
-            .bind(user_id.to_string())
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        match outcome {
+            Ok(DmOutcome::Suppressed) => {
+                self.record_onboarding_reminder_failure(user_id, now, true)
+                    .await
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.record_onboarding_reminder_failure(user_id, now, false)
+                    .await?;
+                Err(err)
+            }
         }
-        outcome.map(|_| ())
+    }
+
+    async fn record_onboarding_reminder_failure(
+        &self,
+        user_id: u64,
+        marked_at: DateTime<Utc>,
+        permanent: bool,
+    ) -> Result<(), String> {
+        sqlx::query(
+            r#"
+            UPDATE coaching.coach_onboarding
+               SET reminder_sent_at = NULL,
+                   reminder_attempts = reminder_attempts + 1,
+                   reminder_last_attempt_at = $2,
+                   reminder_given_up_at = CASE
+                       WHEN $3 OR reminder_attempts + 1 >= $4 THEN $2
+                       ELSE NULL
+                   END
+             WHERE coach_discord_id = $1 AND reminder_sent_at = $2
+            "#,
+        )
+        .bind(user_id.to_string())
+        .bind(marked_at)
+        .bind(permanent)
+        .bind(MAX_ONBOARDING_REMINDER_ATTEMPTS)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 }

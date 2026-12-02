@@ -291,3 +291,42 @@ async fn erased_pre_launch_holder_gets_no_dm_from_the_tick() {
     assert!(dm_texts_to(&port, COACH_A).is_empty());
     assert!(onboarding_row(&db, COACH_A).await.is_some());
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn failing_onboarding_reminder_stops_at_the_attempt_cap() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    mark_onboarding_armed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A]);
+    coaching.on_coach_role_gained(COACH_A).await;
+    assert_eq!(dm_texts_to(&port, COACH_A), vec![welcome_new(COACH_A)]);
+    port.dm_errors
+        .lock()
+        .expect("dm_errors lock")
+        .insert(COACH_A);
+
+    clock.advance(Duration::days(7));
+    for _ in 0..30 {
+        coaching.run_coaching_tick().await;
+        clock.advance(Duration::hours(1));
+    }
+
+    let reminder = texts::onboarding_reminder(&format!("Coach {COACH_A}"));
+    let attempts = dm_texts_to(&port, COACH_A)
+        .iter()
+        .filter(|text| **text == reminder)
+        .count();
+    assert_eq!(attempts, 5);
+    let (count, given_up, sent): (i32, bool, bool) = sqlx::query_as(
+        "SELECT reminder_attempts, reminder_given_up_at IS NOT NULL, reminder_sent_at IS NOT NULL \
+         FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+    )
+    .bind(COACH_A.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("onboarding row");
+    assert_eq!((count, given_up, sent), (5, true, false));
+}
