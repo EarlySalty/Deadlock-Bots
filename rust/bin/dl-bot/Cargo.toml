@@ -13,6 +13,7 @@ songbird.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 dl-core.workspace = true
