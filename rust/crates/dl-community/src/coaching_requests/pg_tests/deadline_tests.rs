@@ -648,7 +648,7 @@ async fn legacy_due_markers(db: &TestDb) -> (i64, i64, i64) {
             (SELECT COUNT(*) FROM coaching.sessions
               WHERE id = 'legacy-reward' AND reward_role_removed_at IS NOT NULL),
             (SELECT COUNT(*) FROM coaching.sessions
-              WHERE id = 'legacy-active' AND survey_sent_at IS NOT NULL)
+              WHERE id = 'legacy-active' AND (status <> 'active' OR survey_sent_at IS NOT NULL))
         "#,
     )
     .fetch_one(db.pool())

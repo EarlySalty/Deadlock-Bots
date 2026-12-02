@@ -11,7 +11,7 @@
 | „Das Coaching von {spieler} ist seit 21 Tagen angenommen, aber es gab noch kein gemeinsames Voice. Deshalb gebe ich es an dich weiter. …“ + Buttons | 21 Tage nach Annahme ohne gemeinsames Voice | nächster Coach (DM) |
 | „Die Anfrage von {spieler} hat bisher kein Coach übernommen, alle wurden schon gefragt. Sie liegt jetzt bei dir. …“ | alle Coaches der Kette haben abgelehnt oder nicht geantwortet | Owner (DM) |
 | „{coach_mention} Ich konnte dir keine DM schicken, deshalb schreibe ich dir hier: {nachricht}“ | DM an einen Coach geschlossen (nicht bei Opt-out, nicht bei gesperrtem Empfänger) | Coach, Ping in 🏴‍☠️coach-chat |
-| Karte „🎮 Neue Coaching-Anfrage“ mit Spielerangaben + Button „Coaching übernehmen“ | neue Anfrage | Kanal Coaching-Anfragen, ohne Ping |
+| Karte „🎮 Neue Coaching-Anfrage“ mit Spielerangaben (ohne Analyse: „Keine Analyse verfügbar.“) + Buttons „Coaching übernehmen“, „Keine Zeit“, „Auf der Website öffnen“ | neue Anfrage | Kanal Coaching-Anfragen, ohne Ping |
 | Karte bearbeitet zu „✅ Coaching abgeschlossen“ bzw. „🚫 Coaching abgebrochen“; Karte gelöscht nach Annahme | Abschluss, Abbruch, Annahme | Kanal Coaching-Anfragen, ohne Ping |
 | „{coach_mention} {spieler_mention} Hier läuft euer Coaching. Sprecht euch ab und findet einen Termin. …“ + Buttons „Coaching abgeschlossen“, „Freigeben“, „Abbrechen (User meldet sich nicht)“ | Anfrage angenommen, Thread „Coaching {spieler} ({held})“ angelegt | Coach und Spieler, Ping im Thread |
 | „{coach_mention} {spieler_mention} Hey ihr zwei 👋 Coachings laufen ab jetzt in eigenen Threads, deshalb ist eure Anfrage hierher umgezogen. …“ | Launch-Schritt `legacy_threads`, nur manuell | Coach und Spieler, Ping im Thread |

@@ -54,13 +54,14 @@ Weitere Prod-Fakten (gleicher Befehl): `coaching.requests` gesamt 145, `deadline
 - Aufrufer der Politik in `modglue.rs`: `dm_allowed` in `CoachingGlue::send_dm` `:2832`, `send_dm` `:4791`, `send_dm_embed` `:4869`, `send_dm_message` `:5042`; `posts_allowed` in `post_panel` `:4655`, `edit_panel` `:4665`, `edit_request_message` `:4764`, `send_channel_text` `:4779`, `post_card` `:4890`, `edit_card` `:4907`, `post_message` `:4920`, `edit_message` `:4933`, `create_thread` `:4972`; `restrict_legacy` `:4768`, `:4786`. `CoachingGlue` bekommt die Politik in `main.rs:1759`. Nicht gesperrt: Rollen, Löschen, Sperren und Archivieren von Threads (keine Nachricht).
 - Deploy-Plan: `/etc/deadlock-svc` bot.toml bekommt `coaching_recipient_allowlist = [662995601738170389]`. Die Live-Datei wurde nicht angefasst.
 - OptedOut ist endgültig: Coach-Chat-Ersatz nur bei `Closed` `flow.rs:513`. Aufrufer von `send_dm_with_fallback`: `coach_followups.rs:144`, `:274`, `:421`, `flow.rs:534`, `completion.rs:144`; jeder behandelt OptedOut ohne Ping. Die Begrüßung merkt sich OptedOut als `welcome_channel = 'opted_out'` `coach_followups.rs:282`, die Onboarding-Erinnerung überspringt solche Coaches `:352` (Test `welcome_on_opt_out_stays_silent_and_is_marked_permanently`).
+- Nicht in MESSAGES.md, weil nie an Discord gesendet: der Sperrtext „Du bist aktuell für Coaching-Anfragen gesperrt …“ `coaching_requests.rs:1560` ist ein `Err` von `upsert_request_created_notification`, den `process_notifications` nur loggt (`coaching.rs:427`). `lock_and_archive_thread` und `unarchive_thread` `modglue.rs:5003` ändern nur den Thread-Zustand; Threads entstehen nur über das gesperrte `create_thread`. Rollen-Audit-Gründe („Coaching Session gestartet“ usw.) erscheinen nur im Server-Audit-Log.
 - Aufrufer der Schleifen: `run_coaching_tick` `deadline_runner.rs:119` ruft `retry_failed_closes`, `reconcile_claimed_threads`, `reconcile_cards`, `reconcile_active_roles`, `reconcile_completion_rewards`, `load_deadline_snapshots`, `run_followups`. `load_survey_sessions` wird von `scan_survey_sessions` und `survey_sessions_for_member` aufgerufen.
 
 ## Randwerte neuer Schlüssel
 
 | Schlüssel | Werte | Leser | Wirkung |
 |---|---|---|---|
-| `coaching_takeaway_reminder_enabled` (`runtime_config.rs:298`, Katalog `settings_catalog.tsv` geschützt) | fehlt / false / true / Nicht-Bool | `coaching_seam.rs:105` → `modglue.rs:4646` → `coach_followups.rs:46` | fehlt = aus, false = aus, true = an, Nicht-Bool = Konfig-Fehler beim Laden (Test `runtime_config.rs:1184`) |
+| `coaching_takeaway_reminder_enabled` (`runtime_config.rs:298`, Katalog `settings_catalog.tsv` geschützt) | fehlt / false / true / Nicht-Bool | `coaching_seam.rs:105` → `modglue.rs:4648` → `coach_followups.rs:46` | fehlt = aus, false = aus, true = an, Nicht-Bool = Konfig-Fehler beim Laden (Test `runtime_config.rs:1184`) |
 | `coaching_recipient_allowlist` | fehlt / `[]` / `[ids]` / doppelte IDs | `coaching_seam.rs:25` für beide Glue-Typen | fehlt und `[]` = nichts senden, IDs = DMs und Erwähnungen nur an diese, Posts erlaubt, doppelte zählen einmal. Gesperrter Post einer Schleife mit Effektversuchen zählt als Fehlschlag (`effect_attempts.rs`, `MAX_EFFECT_ATTEMPTS` 5, Backoff ab 60 s) und wird nach 5 Versuchen aufgegeben, ohne späteres Nachholen. Gesperrter Post aus einem Klick endet als Fehlerantwort an den Klickenden. Gesperrte DM = Permanent, sofort aufgegeben. Alter Website-Pfad: quittiert ohne Zustellung |
 | Launch-Anker `launch_steps.step='launch'` | fehlt / `done_at` NULL / gesetzt | `coach_followups.rs:22`, `:28`, `:32` | fehlt oder nicht fertig = keine Zeile in irgendeiner Schleife |
 | `sessions.created_at` | NULL / vor A / ab A | `coach_followups.rs:78`, `coaching_requests.rs:2189` | NULL und vor A = keine Erinnerung, keine Umfrage aus diesem Zweig (Prod: 0 NULL) |
@@ -75,11 +76,12 @@ Nicht nötig: Anker-Gates, Schalter und Allowlist sperren alle Altzeilen (Tabell
 
 - Alt-Sessions, deren Voice vor dem Launch startete und deren Anfrage nicht migriert wird, bekommen keine Umfrage mehr. Prod: 0 solche Sessions (alle 8 aktiven haben `voice_started_at IS NULL`).
 - Format von MESSAGES.md folgt der späteren Vorgabe des Orchestrators (drei Spalten, keine Gate-Spalte); die Gates stehen hier.
+- Entscheidung offen: Mit der geplanten Allowlist `[662995601738170389]` werden Website-Termin-DMs (angelegt, Erinnerung, abgesagt) an alle anderen Spieler quittiert und endgültig verworfen. Alternative wäre Halten (unquittiert), mit Nachholschwall beim Öffnen der Allowlist. Prod heute: 0 offene Benachrichtigungen.
 
 ## Tests
 
 - `test-db-run deadlock_test -- cargo-slot test -p dl-community --features testing --lib -- --include-ignored`: 709 passed, 0 failed.
-- `ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker` legt zusätzlich Altzeilen an (abgelaufene Aktiv-Rolle, abgelaufene Feedback-Rolle, aktive Session mit altem Voice) und prüft, dass sie ohne und nach dem Anker unberührt bleiben. Gegenprobe: `expire_roles` ohne Anker-Gate lässt den Test rot werden (`left: (1, 0, 0)`), mit Gate grün.
+- `ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker` legt zusätzlich Altzeilen an (abgelaufene Aktiv-Rolle, abgelaufene Feedback-Rolle, aktive Session mit altem Voice) und prüft, dass sie ohne und nach dem Anker unberührt bleiben. Gegenproben, je ein Gate entfernt: Aktiv-Rollen-Gate `left: (1, 0, 0)`, Feedback-Rollen-Gate `left: (0, 1, 0)`, Survey-Gate 2 DMs und 1 Rollenvergabe mehr; jede Gegenprobe rot, mit allen Gates grün.
 - `SQLX_OFFLINE=true cargo-slot check -p dl-community -p dl-bot`: grün nach dem Löschen der zwei veralteten `.sqlx`-Einträge (`expire_reservations`, alte Feedback-Rollen-Abfrage).
 - `cargo-slot test -p dl-core`: 79 passed, 0 failed, 2 ignored (darin `admin_settings::tests::every_config_leaf_is_explicitly_classified`).
 - `cargo-slot test -p dl-bot coaching_seam`: 10 passed.
