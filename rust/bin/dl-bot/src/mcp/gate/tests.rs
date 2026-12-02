@@ -76,6 +76,7 @@ struct Fixture {
     messages: Arc<StdMutex<HashMap<String, Value>>>,
     sent: Arc<StdMutex<Vec<Value>>>,
     lose_send_ack: Arc<std::sync::atomic::AtomicBool>,
+    provider_reply: Arc<StdMutex<Option<Value>>>,
     dir: tempfile::TempDir,
     db: dl_central_db::testing::TestDb,
 }
@@ -188,11 +189,14 @@ async fn fixture_inner(
     let mock_sent = sent.clone();
     let lose_send_ack = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mock_lose = lose_send_ack.clone();
+    let provider_reply = Arc::new(StdMutex::new(None::<Value>));
+    let mock_reply = provider_reply.clone();
     let mock = Router::new().fallback(move |request: axum::extract::Request| {
         let members = mock_members.clone();
         let messages = mock_messages.clone();
         let sent = mock_sent.clone();
         let lose = mock_lose.clone();
+        let reply = mock_reply.clone();
         async move {
             let path = request.uri().path().to_owned();
             if path.starts_with("/provider/") && request.method() == axum::http::Method::POST {
@@ -206,7 +210,11 @@ async fn fixture_inner(
                 if lose.load(std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
-                return axum::Json(json!({"payload_sha256":hex::encode(Sha256::digest(&bytes)), "receipt_id":"a".repeat(32)})).into_response();
+                let mut ack = json!({"payload_sha256":hex::encode(Sha256::digest(&bytes)), "receipt_id":"a".repeat(32)});
+                if let Some(extra) = reply.lock().unwrap().clone() {
+                    ack.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                }
+                return axum::Json(ack).into_response();
             }
             if path == "/channels/202/messages" && request.method() == axum::http::Method::POST {
                 let bytes = axum::body::to_bytes(request.into_body(), 4096)
@@ -353,6 +361,7 @@ async fn fixture_inner(
         messages,
         sent,
         lose_send_ack,
+        provider_reply,
         dir,
         db,
     }
