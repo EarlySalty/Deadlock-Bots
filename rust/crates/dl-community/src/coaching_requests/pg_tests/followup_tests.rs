@@ -281,7 +281,7 @@ async fn new_coach_gets_one_welcome_and_one_reminder_after_seven_days_and_silent
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-async fn welcome_on_opt_out_stays_silent_and_leaves_the_welcome_open() {
+async fn welcome_on_opt_out_stays_silent_and_is_marked_permanently() {
     let (db, port, coaching, _clock) = launched_coaching().await;
     mark_onboarding_armed(&db).await;
     port.coach_ids
@@ -302,7 +302,8 @@ async fn welcome_on_opt_out_stays_silent_and_leaves_the_welcome_open() {
     let (welcome_at, channel, _) = onboarding_row(&db, COACH_OPTED_OUT)
         .await
         .expect("onboarding row");
-    assert_eq!((welcome_at, channel), (None, None));
+    assert!(welcome_at.is_some());
+    assert_eq!(channel.as_deref(), Some("opted_out"));
 }
 
 #[tokio::test]

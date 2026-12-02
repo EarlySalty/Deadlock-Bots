@@ -16,3 +16,6 @@ Mechanism: `takeaway_reminders_due` (rust/.../coach_followups.rs) had no launch-
 
 ## Acceptance
 Gate ALLOW on fix/coaching-incident-20261202 against origin/main; MESSAGES.md and PROOF.md complete with commands and counts; every due count for pre-launch rows is 0.
+
+## Orchestrator change
+Order 6 format: MESSAGES.md is one compact table with exactly the columns `Nachricht | Auslöser | Empfänger`, no gate column and no prose; long texts may be shortened with …; the takeaway reminder is marked „aus, nur nach Freigabe“. Gates and file:line evidence live in PROOF.md.

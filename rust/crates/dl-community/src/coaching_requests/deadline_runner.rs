@@ -1,5 +1,5 @@
 use super::claim::thread_panel_components;
-use super::coach_followups::after_launch_sql;
+use super::coach_followups::new_flow_sql;
 use super::effect_attempts::{
     cycle_subject, effect_open_sql, effects_waiting_sql, Attempt, CLOSE_EFFECTS, CYCLE_SUBJECT_SQL,
     EFFECT_ASSIGNMENT_CHAIN, EFFECT_CLAIMED_THREAD, EFFECT_HANDOFF_CHAIN, EFFECT_REMINDER_14,
@@ -162,7 +162,7 @@ impl CoachingRequests {
                AND r.status IN ('analyzed', 'matched')
              ORDER BY r.bot_request_id
             "#,
-            after_launch_sql("r.deadline_start_at")
+            new_flow_sql("r.deadline_start_at")
         ))
         .fetch_all(&self.pool)
         .await
@@ -629,7 +629,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
-            after_launch_sql("r.deadline_start_at"),
+            new_flow_sql("r.deadline_start_at"),
             suggestion_log::COACH_DISCORD_ID_SQL,
             effect_open_sql(EFFECT_CLAIMED_THREAD, CYCLE_SUBJECT_SQL, "$1")
         ))
@@ -670,15 +670,15 @@ impl CoachingRequests {
              WHERE close_cleanup_done_at IS NULL
                AND bot_request_id IS NOT NULL
                AND (
-                    (silent_closed_at IS NOT NULL AND {})
+                    {}
                     OR ({} AND status IN ('completed', 'cancelled'))
                )
                AND NOT {}
              ORDER BY bot_request_id
              LIMIT $2
             "#,
-            after_launch_sql("silent_closed_at"),
-            after_launch_sql("deadline_start_at"),
+            new_flow_sql("silent_closed_at"),
+            new_flow_sql("deadline_start_at"),
             effects_waiting_sql(&CLOSE_EFFECTS, "bot_request_id::text", "$1")
         ))
         .bind(self.now())

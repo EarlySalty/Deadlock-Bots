@@ -25,6 +25,10 @@ pub(crate) fn launch_anchor_set_sql() -> String {
     )
 }
 
+pub(crate) fn new_flow_sql(column: &str) -> String {
+    format!("({column} IS NOT NULL AND {})", launch_anchor_set_sql())
+}
+
 pub(crate) fn after_launch_sql(column: &str) -> String {
     format!(
         "{column} >= (SELECT la.started_at FROM coaching.launch_steps la WHERE la.step = '{LAUNCH_ANCHOR_STEP}' AND la.done_at IS NOT NULL)"
@@ -274,7 +278,10 @@ impl CoachingRequests {
             Ok(DmOutcome::Closed) => Some(
                 "UPDATE coaching.coach_onboarding SET welcome_channel = 'mention' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
             ),
-            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) | Err(_) => Some(
+            Ok(DmOutcome::OptedOut) => Some(
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+            ),
+            Ok(DmOutcome::Suppressed) | Err(_) => Some(
                 "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
             ),
         };
@@ -342,6 +349,7 @@ impl CoachingRequests {
              WHERE welcome_sent_at IS NOT NULL
                AND welcome_sent_at <= $1
                AND {}
+               AND welcome_channel IS DISTINCT FROM 'opted_out'
                AND reminder_sent_at IS NULL
                AND reminder_given_up_at IS NULL
                AND (reminder_last_attempt_at IS NULL

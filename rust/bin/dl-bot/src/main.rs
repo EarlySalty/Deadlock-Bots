@@ -1756,6 +1756,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     port: Arc::new(modglue::CoachingGlue {
                         adapter: adapter.clone(),
                         guild_id: 1289721245281292288,
+                        recipients: coaching_seam::RecipientPolicy::new(
+                            coaching_options.coaching_recipient_allowlist.clone(),
+                        ),
                     }),
                     request_sink: Some(coaching_requests.clone()),
                 });

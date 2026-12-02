@@ -1,4 +1,4 @@
-use super::coach_followups::after_launch_sql;
+use super::coach_followups::{after_launch_sql, new_flow_sql};
 use super::effect_attempts::{
     cycle_subject, effect_open_sql, Attempt, CYCLE_SUBJECT_SQL, EFFECT_ACTIVE_ROLE,
     EFFECT_CARD_DELETE, EFFECT_CARD_POST, EFFECT_REWARD_ROLE, EFFECT_SURVEY_DM,
@@ -87,7 +87,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
-            after_launch_sql("r.deadline_start_at"),
+            new_flow_sql("r.deadline_start_at"),
             effect_open_sql(EFFECT_ACTIVE_ROLE, "r.bot_request_id::text", "$1")
         ))
         .bind(self.now())
@@ -188,7 +188,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
-            after_launch_sql("r.deadline_start_at"),
+            new_flow_sql("r.deadline_start_at"),
             effect_open_sql(EFFECT_CARD_POST, CYCLE_SUBJECT_SQL, "$1"),
             effect_open_sql(EFFECT_CARD_DELETE, CYCLE_SUBJECT_SQL, "$1"),
         ))

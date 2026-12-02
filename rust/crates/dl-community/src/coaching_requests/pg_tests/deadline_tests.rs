@@ -1,4 +1,4 @@
-use super::flow_tests::{create_new_flow_request, launched_coaching};
+use super::flow_tests::{create_new_flow_request, flow_coaching, launched_coaching};
 use super::*;
 use crate::coaching_rework::texts;
 use chrono::Duration;
@@ -557,4 +557,46 @@ async fn aufgegebene_erinnerung_tag_14_bleibt_unmarkiert_und_wird_nicht_wiederho
     coaching.run_coaching_tick().await;
     assert!(reminders_posted(&port).is_empty());
     assert_eq!(request_state(&db, request_id).await.1, None);
+}
+
+fn outward_effects(port: &MockCoachingPort) -> [usize; 7] {
+    [
+        port.dm_messages.lock().expect("dm_messages lock").len(),
+        port.posted.lock().expect("posted lock").len(),
+        port.message_edits.lock().expect("message_edits lock").len(),
+        port.cards.lock().expect("cards lock").len(),
+        port.card_edits.lock().expect("card_edits lock").len(),
+        port.added_roles.lock().expect("added_roles lock").len(),
+        port.removed_roles.lock().expect("removed_roles lock").len(),
+    ]
+}
+
+#[tokio::test]
+async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "pre-anchor").await;
+    let claimed_at = clock.now();
+    claim(&coaching, request_id, COACH_A).await;
+    let before = outward_effects(&port);
+
+    for day in [14, 21, 30] {
+        clock.set(claimed_at + Duration::days(day));
+        coaching.run_coaching_tick().await;
+        coaching.scan_survey_sessions().await;
+        coaching.expire_roles().await;
+    }
+    assert_eq!(outward_effects(&port), before);
+    assert_eq!(request_state(&db, request_id).await.0, "matched");
+
+    sqlx::query(
+        "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1, $1)",
+    )
+    .bind(clock.now())
+    .execute(db.pool())
+    .await
+    .expect("late launch anchor");
+    clock.set(claimed_at + Duration::days(14));
+    coaching.run_coaching_tick().await;
+    assert_eq!(reminders_posted(&port), vec![vec![COACH_A, PLAYER]]);
 }

@@ -45,7 +45,7 @@ mod reconcile;
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
 use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
-use coach_followups::{after_launch_sql, launch_anchor_set_sql};
+use coach_followups::{after_launch_sql, new_flow_sql};
 use flow::{card_components, CardLocation};
 
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
@@ -1807,33 +1807,11 @@ impl CoachingRequests {
         self.write_card(location, body).await;
     }
 
-    /// Abgelaufene Reservierungen öffnen (60-s-Loop).
-    pub async fn expire_reservations(&self) {
-        let expired = sqlx::query_scalar!(
-            r#"
-            SELECT bot_request_id AS "bot_request_id!: i32"
-              FROM coaching.requests
-             WHERE status = 'analyzed'
-               AND assigned_coach_id IS NOT NULL
-               AND reserved_until IS NOT NULL
-               AND reserved_until < $1
-            "#,
-            chrono::Utc::now(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for request_id in expired {
-            self.open_request_to_all(i64::from(request_id), "expired")
-                .await;
-        }
-    }
-
     pub async fn expire_roles(&self) {
         let now = chrono::Utc::now();
         let guild_id = self.guild_id;
 
-        let active = sqlx::query_as::<_, ExpiringRole>(
+        let active = sqlx::query_as::<_, ExpiringRole>(&format!(
             r#"
             SELECT bot_request_id, discord_user_id
               FROM coaching.requests
@@ -1841,8 +1819,10 @@ impl CoachingRequests {
                AND role_expires_at IS NOT NULL
                AND role_expires_at < $1
                AND deadline_start_at IS NULL
+               AND {}
             "#,
-        )
+            after_launch_sql("created_at")
+        ))
         .bind(now)
         .fetch_all(&self.pool)
         .await
@@ -1902,21 +1882,23 @@ impl CoachingRequests {
             }
         }
 
-        let reward = sqlx::query!(
+        let reward = sqlx::query_as::<_, (String, Option<i64>)>(&format!(
             r#"
             SELECT id, discord_user_id
               FROM coaching.sessions
              WHERE reward_role_removed_at IS NULL
                AND reward_role_expires_at IS NOT NULL
                AND reward_role_expires_at < $1
+               AND {}
             "#,
-            now,
-        )
+            after_launch_sql("completed_at")
+        ))
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
-        for row in reward {
-            let Some(user_id_i64) = row.discord_user_id else {
+        for (session_id, discord_user_id) in reward {
+            let Some(user_id_i64) = discord_user_id else {
                 continue;
             };
             let Some(user_id) = pg_i64_to_u64(user_id_i64, "discord_user_id").ok() else {
@@ -1940,7 +1922,7 @@ impl CoachingRequests {
                  WHERE id = $2
                 "#,
                 now,
-                row.id,
+                session_id,
             )
             .execute(&self.pool)
             .await;
@@ -1999,7 +1981,7 @@ impl CoachingRequests {
                       s.created_at DESC NULLS LAST
              LIMIT 25
             "#,
-            request_after_launch = after_launch_sql("r.deadline_start_at"),
+            request_after_launch = new_flow_sql("r.deadline_start_at"),
             request_created_after_launch = after_launch_sql("r.created_at"),
         ))
         .fetch_all(&self.pool)
@@ -2196,8 +2178,7 @@ impl CoachingRequests {
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
-               AND {anchor_set}
-               AND (s.voice_started_at IS NULL OR {voice_after_launch})
+               AND ({session_after_launch} OR {request_new_flow})
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
@@ -2205,8 +2186,8 @@ impl CoachingRequests {
                )
              ORDER BY s.id
             "#,
-            anchor_set = launch_anchor_set_sql(),
-            voice_after_launch = after_launch_sql("s.voice_started_at"),
+            session_after_launch = after_launch_sql("s.created_at"),
+            request_new_flow = new_flow_sql("r.deadline_start_at"),
         ))
         .bind(member_i64)
         .fetch_all(&self.pool)

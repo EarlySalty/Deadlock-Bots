@@ -14,6 +14,7 @@ pub const UNKNOWN_CHANNEL: isize = 10003;
 pub const UNKNOWN_MESSAGE: isize = 10008;
 pub const UNKNOWN_MEMBER: isize = 10007;
 pub const UNKNOWN_USER: isize = 10013;
+pub const POSTS_BLOCKED: &str = "Coaching-Posts gesperrt: keine Empfänger-Allowlist";
 
 #[derive(Debug, Clone, Default)]
 pub struct RecipientPolicy {
@@ -29,7 +30,8 @@ impl RecipientPolicy {
 
     pub fn describe(&self) -> String {
         if self.allowlist.is_empty() {
-            "blockiert, keine Coaching-DM und kein Ping an irgendwen".to_string()
+            "blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen"
+                .to_string()
         } else {
             format!("Allowlist mit {} IDs", self.allowlist.len())
         }
@@ -37,6 +39,14 @@ impl RecipientPolicy {
 
     pub fn dm_allowed(&self, user_id: u64) -> bool {
         self.allowlist.contains(&user_id)
+    }
+
+    pub fn posts_allowed(&self) -> Result<(), String> {
+        if self.allowlist.is_empty() {
+            Err(POSTS_BLOCKED.to_string())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn mentionable(&self, requested: &[u64]) -> Vec<u64> {
@@ -332,6 +342,19 @@ mod tests {
         let mut body = Map::new();
         policy.apply_mentions(&mut body, &[5]);
         assert_eq!(body["allowed_mentions"]["users"], json!([]));
+    }
+
+    #[test]
+    fn posts_need_a_non_empty_allowlist() {
+        assert_eq!(
+            RecipientPolicy::new(None).posts_allowed(),
+            Err(POSTS_BLOCKED.to_string())
+        );
+        assert_eq!(
+            RecipientPolicy::new(Some(Vec::new())).posts_allowed(),
+            Err(POSTS_BLOCKED.to_string())
+        );
+        assert_eq!(RecipientPolicy::new(Some(vec![5])).posts_allowed(), Ok(()));
     }
 
     #[test]

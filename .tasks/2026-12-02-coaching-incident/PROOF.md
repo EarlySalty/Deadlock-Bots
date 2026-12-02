@@ -2,54 +2,84 @@
 
 ## Ursache (vier Schichten)
 
-1. Mechanismus: `takeaway_reminders_due` wählte jede Session mit `takeaway_link_sent_at <= now() - 3 Tage` ohne geteilte Notiz, auch Alt-Sessions von vor dem Launch. Nach dem Deploy von c7877fc4 waren das in Prod 50 Sessions (`takeaway_reminder_sent_at IS NOT NULL` = 50). Nachgestellt in Prod per Zählung: ohne Gate wären heute 44 weitere Sessions fällig (Tabelle unten). Der Test `takeaway_reminder_skips_sessions_from_before_the_launch` hält den Fall fest.
-2. Warum möglich: periodische Schleifen hatten keine gemeinsame Launch-Grenze; die Empfänger-Allowlist war fail-open (fehlend = alle); OptedOut fiel auf den Coach-Chat-Ping zurück.
-3. Warum unbemerkt: Tests legten nur Sessions nach dem Launch an, es gab keinen Test „Altbestand bleibt still“ und keine Due-Zählung gegen Prod vor dem Deploy.
-4. Wo sonst: alle Schleifen mit Außenwirkung (Tabelle unten), dazu `send_dm_with_fallback`, Begrüßung, Onboarding-Erinnerung, Vorschlags-DM, Launch-DM, Takeaway-Link.
+1. Mechanismus: `takeaway_reminders_due` wählte jede Session mit `takeaway_link_sent_at <= now() - 3 Tage` ohne geteilte Notiz, auch Alt-Sessions von vor dem Launch. Nach dem Deploy von c7877fc4 waren das in Prod 50 Sessions (`takeaway_reminder_sent_at IS NOT NULL` = 50). Ohne Gate wären heute 44 weitere fällig (Zählung unten). Der Test `takeaway_reminder_skips_sessions_from_before_the_launch` hält den Fall fest.
+2. Warum möglich: periodische Schleifen hatten keine gemeinsame Launch-Grenze; die Empfänger-Allowlist war fail-open (fehlend = alle) und galt nur für DMs, nicht für Posts und nicht für den alten Website-Benachrichtigungspfad; OptedOut fiel auf den Coach-Chat-Ping zurück.
+3. Warum unbemerkt: Tests legten nur Zeilen nach dem Launch an, es gab keinen Test „ohne Anker bleibt alles still“ und keine Due-Zählung gegen Prod vor dem Deploy.
+4. Zwillinge: alle Schleifen mit Außenwirkung (Tabelle unten), dazu `send_dm_with_fallback`, Begrüßung, Onboarding-Erinnerung, Vorschlags-DM, Launch-DM, Takeaway-Link, `expire_roles`, der alte Website-Benachrichtigungspfad `CoachingGlue::send_dm` und alle Post-, Edit- und Thread-Methoden von `CoachingReqGlue`.
+
+## Gates im Code
+
+- `launch_anchor_set_sql` `coach_followups.rs:22`: es gibt eine fertige Zeile `coaching.launch_steps` mit `step = 'launch'`.
+- `after_launch_sql(col)` `coach_followups.rs:32`: `col >= A`; ohne Anker ist `A` NULL, also keine Zeile.
+- `new_flow_sql(col)` `coach_followups.rs:28`: `col IS NOT NULL AND Anker gesetzt`. Für Anfragen im neuen Ablauf (`deadline_start_at` wird nur von der neuen Annahme `flow.rs` und der manuellen Launch-Migration gesetzt). Eine zwischen Deploy und Launch angelegte Anfrage startet so mit dem Anker, statt für immer liegen zu bleiben (Test `ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker`, Anker nach der Anfrage gesetzt).
+- Empfänger: `RecipientPolicy` `coaching_seam.rs:24`. `dm_allowed` `:40` und `posts_allowed` `:44` sperren bei fehlender oder leerer Allowlist alles.
 
 ## Prod-Zählungen (read-only, nur count)
 
-Befehl je Zeile: `sudo -n -u postgres psql -d deadlock -Atc "<SQL>"`, Skript mit allen SQL-Texten: `/tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/48239bb2-9aac-470c-835c-49396929244f/scratchpad/inc/counts.sh`. Anker `A` = `(SELECT la.started_at FROM coaching.launch_steps la WHERE la.step = 'launch' AND la.done_at IS NOT NULL)`. Gemessen am 2026-12-02.
+Befehl je Zeile: `sudo -n -u postgres psql -d deadlock -Atc "SELECT count(*) ..."`. Gemessen am 2026-12-02. Abkürzungen:
 
-| Schleife | Gate (Datei:Zeile) | ohne Gate | mit Gate |
-|---|---|---|---|
-| Anker gesetzt | `coaching.launch_steps step='launch'` | | 0 |
-| Takeaway-Erinnerung | Schalter `coach_followups.rs:42`, `s.created_at >= A` `coach_followups.rs:74` | 44 | 0 |
-| Onboarding-Erinnerung | `welcome_sent_at >= A` `coach_followups.rs:353` | 0 | 0 |
-| Fristen (Zuweisung, Erinnerung 14, Übergabe 21, stilles Schließen) | `r.deadline_start_at >= A` `deadline_runner.rs:165` | 15 | 0 |
-| Thread für angenommene Anfrage | `r.deadline_start_at >= A` `deadline_runner.rs:632` | 8 | 0 |
-| Schließ-Aufräumen | `silent_closed_at >= A` bzw. `deadline_start_at >= A` `deadline_runner.rs:680-681` | 107 | 0 |
-| Coaching-Aktiv-Rolle | `r.deadline_start_at >= A` `reconcile.rs:90` | 0 | 0 |
-| Abschluss-Belohnung und Umfrage | `s.completed_at >= A` `reconcile.rs:141` | 0 | 0 |
-| Karten | `r.deadline_start_at >= A` `reconcile.rs:191` | 7 | 0 |
-| Abgeschlossene Anfragen nachziehen | `r.created_at >= A OR r.deadline_start_at >= A` `coaching_requests.rs:2002-2003` | 107 | 0 |
-| Umfrage aus Voice-Abfrage | Anker existiert und `voice_started_at IS NULL OR >= A` `coaching_requests.rs:2208-2209` | 8 | 0 |
+- `A` = `(SELECT la.started_at FROM coaching.launch_steps la WHERE la.step = 'launch' AND la.done_at IS NOT NULL)`
+- `E` = `EXISTS (SELECT 1 FROM coaching.launch_steps la WHERE la.step = 'launch' AND la.done_at IS NOT NULL)`
+- `N(col)` = `(col IS NOT NULL AND E)`
+- Spalte „Anker jetzt“: gleiche Abfrage mit `A = now()` und `E = true`, also der Zustand direkt nach dem manuellen Launch-Schritt.
 
-Die Zählungen „ohne Gate“ sind die Basisbedingung ohne Effekt-Ledger-Spalten, also eine Obergrenze. Alle Zählungen mit Gate sind 0. Ohne Anker liefert `after_launch_sql` (`coach_followups.rs:28`) einen Vergleich mit NULL, also keine Zeile.
+| Schleife | Gate (Datei:Zeile) | Basis-SQL (`WHERE`) | ohne Gate | mit Gate | Anker jetzt |
+|---|---|---|---|---|---|
+| Anker gesetzt | | `coaching.launch_steps WHERE step = 'launch' AND done_at IS NOT NULL` | | 0 | |
+| Takeaway-Erinnerung | Schalter `coach_followups.rs:46`, `s.created_at >= A` `:78` | `coaching.sessions s`: `takeaway_link_sent_at IS NOT NULL AND takeaway_link_sent_at <= now() - interval '3 days' AND takeaway_reminder_sent_at IS NULL AND NOT EXISTS (geteilte Notiz)` | 44 | 0 | 0 |
+| Onboarding-Erinnerung | `welcome_sent_at >= A` `coach_followups.rs:361`, `welcome_channel IS DISTINCT FROM 'opted_out'` `:352` | `coaching.coach_onboarding`: `welcome_sent_at IS NOT NULL AND welcome_sent_at <= now() - interval '7 days' AND reminder_sent_at IS NULL AND reminder_given_up_at IS NULL` | 0 | 0 | 0 |
+| Fristen (Zuweisung, Erinnerung 14, Übergabe 21, stilles Schließen) | `N(r.deadline_start_at)` `deadline_runner.rs:165` | `coaching.requests r`: `bot_request_id IS NOT NULL AND silent_closed_at IS NULL AND status IN ('analyzed','matched')` | 15 | 0 | 0 |
+| Thread für angenommene Anfrage | `N(r.deadline_start_at)` `deadline_runner.rs:632` | `requests r JOIN sessions s`: `s.status = 'active' AND (r.thread_id IS NULL OR s.discord_thread_id IS NULL OR s.discord_thread_id::text <> r.thread_id)` | 8 | 0 | 0 |
+| Schließ-Aufräumen | `N(silent_closed_at) OR (N(deadline_start_at) AND status IN ('completed','cancelled'))` `deadline_runner.rs:680-681` | `coaching.requests`: `close_cleanup_done_at IS NULL AND bot_request_id IS NOT NULL AND (silent_closed_at IS NOT NULL OR status IN ('completed','cancelled'))` | 107 | 0 | 0 |
+| Coaching-Aktiv-Rolle | `N(r.deadline_start_at)` `reconcile.rs:90` | `coaching.requests r`: `NOT COALESCE(is_legacy,false) AND role_assigned_at IS NULL AND status IN ('analyzed','matched') AND discord_user_id IS NOT NULL AND bot_request_id IS NOT NULL` | 0 | 0 | 0 |
+| Abschluss-Belohnung | `s.completed_at >= A` `reconcile.rs:141` | `coaching.sessions s`: `status = 'completed' AND end_reason = 'completed' AND discord_user_id IS NOT NULL AND reward_role_expires_at > now()` | 0 | 0 | 0 |
+| Karten | `N(r.deadline_start_at)` `reconcile.rs:191` | `coaching.requests r`: `bot_request_id IS NOT NULL AND ((status IN ('pending','analyzed') AND claimed_at IS NULL AND card_message_id IS NULL) OR (status = 'matched' AND card_message_id IS NOT NULL))` | 7 | 0 | 0 |
+| Abgeschlossene Anfragen nachziehen | `N(r.deadline_start_at) OR r.created_at >= A` `coaching_requests.rs:1984-1985` | `coaching.requests r`: `status IN ('completed','cancelled') AND bot_request_id IS NOT NULL` | 107 | 0 | 0 |
+| Umfrage aus Voice-Abfrage | `s.created_at >= A OR N(r.deadline_start_at)` `coaching_requests.rs:2189-2190` | `sessions s LEFT JOIN requests r`: `s.status = 'active' AND s.survey_sent_at IS NULL` | 8 | 0 | 0 |
+| `expire_roles` Spielerrolle und Text „⏰ Die 48h …“ (ohne Aufrufer) | `created_at >= A` `coaching_requests.rs:1824` | `coaching.requests`: `role_removed_at IS NULL AND role_expires_at IS NOT NULL AND role_expires_at < now() AND deadline_start_at IS NULL` | 18 | 0 | 0 |
+| `expire_roles` Feedback-Rolle (ohne Aufrufer) | `completed_at >= A` `coaching_requests.rs:1894` | `coaching.sessions`: `reward_role_removed_at IS NULL AND reward_role_expires_at IS NOT NULL AND reward_role_expires_at < now()` | 40 | 0 | 0 |
 
-Weitere Prod-Fakten (gleicher Befehl): `coaching.requests` gesamt 145, `deadline_start_at IS NOT NULL` 0, `legacy_migrated_at IS NOT NULL` 0, `silent_closed_at IS NOT NULL` 0; `coaching.sessions` gesamt 120, aktiv 8, `takeaway_link_sent_at IS NOT NULL` 101, `takeaway_reminder_sent_at IS NOT NULL` 50, `created_at IS NULL` 0.
+Die Spalte „ohne Gate“ ist die Basisbedingung ohne Effekt-Ledger-Spalten, also eine Obergrenze. Alle Zählungen mit Gate und mit „Anker jetzt“ sind 0. „Anker jetzt“ ist für Takeaway, Onboarding, Belohnung, `expire_roles` und den `created_at`-Zweig per Konstruktion 0 (keine Zeile ist jünger als `now()`); für die Anfrage-Schleifen ist es 0, weil in Prod keine Anfrage `deadline_start_at` hat. Erst die manuelle Launch-Migration setzt es für ausgewählte Anfragen.
+
+`expire_reservations` hatte keinen Aufrufer und wurde gelöscht. `expire_roles` hat ebenfalls keinen Produktionsaufrufer, ist aber jetzt gegated.
+
+Alter Website-Benachrichtigungspfad (`CoachingSync.process_notifications` `coaching.rs:405`, Quelle Website `/api/coaching/platform/notifications/due`), gleicher Befehl gegen `coaching.appointments` und `coaching.requests`: Termin angelegt offen 0, Erinnerung fällig 0, Termin abgesagt offen 0, `request_created` offen 0. `CoachingGlue::send_dm` `modglue.rs:2832` gibt bei gesperrtem Empfänger jetzt `Err` zurück, die Benachrichtigung bleibt unquittiert und wird nicht verworfen.
+
+Weitere Prod-Fakten (gleicher Befehl): `coaching.requests` gesamt 145, `deadline_start_at IS NOT NULL` 0, `legacy_migrated_at IS NOT NULL` 0, `silent_closed_at IS NOT NULL` 0; `coaching.sessions` gesamt 120, aktiv 8 (alle 8 mit `voice_started_at IS NULL`), `takeaway_link_sent_at IS NOT NULL` 101, `takeaway_reminder_sent_at IS NOT NULL` 50, `created_at IS NULL` 0.
 
 ## Empfängerpolitik und Opt-out
 
-- `RecipientPolicy::new` `coaching_seam.rs:24`: fehlend und `[]` ergeben dieselbe leere Menge, `dm_allowed` `coaching_seam.rs:38` ist dann immer false, `restrict_legacy` `coaching_seam.rs:65` entfernt Erwähnungen immer.
-- Startlog `coaching_seam.rs:97`: „Coaching-Empfängerpolitik: blockiert, keine Coaching-DM und kein Ping an irgendwen; Takeaway-Erinnerung aus“ bzw. „Allowlist mit {n} IDs“.
-- Deploy-Plan: `/etc/deadlock-svc` bekommt `coaching_recipient_allowlist = [662995601738170389]`. Die Live-Datei wurde nicht angefasst.
-- Coach-Chat-Ersatz nur bei `Closed` `flow.rs:513`. OptedOut wird wie Suppressed behandelt: `flow.rs:467`, `deadline_runner.rs:454`, `coach_followups.rs:143`, `:277`, `:416`, `launch.rs:452`, `:462`, `completion.rs:146`. Kein Zustellmarker, kein Ping.
+- `RecipientPolicy::new` `coaching_seam.rs:24`: fehlend und `[]` ergeben dieselbe leere Menge. Dann ist `dm_allowed` immer false, `posts_allowed` immer `Err`, `restrict_legacy` `:75` entfernt Erwähnungen immer.
+- Startlog `coaching_seam.rs:106`: „Coaching-Empfängerpolitik: blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen; Takeaway-Erinnerung aus“ bzw. „Allowlist mit {n} IDs“.
+- Aufrufer der Politik in `modglue.rs`: `dm_allowed` in `CoachingGlue::send_dm` `:2832`, `send_dm` `:4791`, `send_dm_embed` `:4869`, `send_dm_message` `:5042`; `posts_allowed` in `post_panel` `:4655`, `edit_panel` `:4665`, `edit_request_message` `:4764`, `send_channel_text` `:4779`, `post_card` `:4890`, `edit_card` `:4907`, `post_message` `:4920`, `edit_message` `:4933`, `create_thread` `:4972`; `restrict_legacy` `:4768`, `:4786`. `CoachingGlue` bekommt die Politik in `main.rs:1759`. Nicht gesperrt: Rollen, Löschen, Sperren und Archivieren von Threads (keine Nachricht).
+- Deploy-Plan: `/etc/deadlock-svc` bot.toml bekommt `coaching_recipient_allowlist = [662995601738170389]`. Die Live-Datei wurde nicht angefasst.
+- OptedOut ist endgültig: Coach-Chat-Ersatz nur bei `Closed` `flow.rs:513`. Aufrufer von `send_dm_with_fallback`: `coach_followups.rs:144`, `:274`, `:421`, `flow.rs:534`, `completion.rs:144`; jeder behandelt OptedOut ohne Ping. Die Begrüßung merkt sich OptedOut als `welcome_channel = 'opted_out'` `coach_followups.rs:282`, die Onboarding-Erinnerung überspringt solche Coaches `:352` (Test `welcome_on_opt_out_stays_silent_and_is_marked_permanently`).
+- Aufrufer der Schleifen: `run_coaching_tick` `deadline_runner.rs:119` ruft `retry_failed_closes`, `reconcile_claimed_threads`, `reconcile_cards`, `reconcile_active_roles`, `reconcile_completion_rewards`, `load_deadline_snapshots`, `run_followups`. `load_survey_sessions` wird von `scan_survey_sessions` und `survey_sessions_for_member` aufgerufen.
 
 ## Randwerte neuer Schlüssel
 
 | Schlüssel | Werte | Leser | Wirkung |
 |---|---|---|---|
-| `coaching_takeaway_reminder_enabled` (`runtime_config.rs:298`) | fehlt / false / true / Nicht-Bool | `coaching_seam.rs:95` → `modglue.rs:4640` → `coach_followups.rs:42` | fehlt = aus, false = aus, true = an, Nicht-Bool = Konfig-Fehler beim Laden (Test `runtime_config.rs:1184`) |
-| `coaching_recipient_allowlist` | fehlt / `[]` / `[ids]` / doppelte IDs | `coaching_seam.rs:24` | fehlt und `[]` = blockiert, IDs = nur diese, doppelte zählen einmal |
-| Launch-Anker `launch_steps.step='launch'` | fehlt / `done_at` NULL / gesetzt | `coach_followups.rs:22`, `:28` | fehlt oder nicht fertig = keine Zeile in irgendeiner Schleife |
-| `sessions.created_at` | NULL / vor A / ab A | `coach_followups.rs:74` | NULL und vor A = keine Erinnerung (Prod: 0 NULL) |
+| `coaching_takeaway_reminder_enabled` (`runtime_config.rs:298`, Katalog `settings_catalog.tsv` geschützt) | fehlt / false / true / Nicht-Bool | `coaching_seam.rs:105` → `modglue.rs:4646` → `coach_followups.rs:46` | fehlt = aus, false = aus, true = an, Nicht-Bool = Konfig-Fehler beim Laden (Test `runtime_config.rs:1184`) |
+| `coaching_recipient_allowlist` | fehlt / `[]` / `[ids]` / doppelte IDs | `coaching_seam.rs:24` für beide Glue-Typen | fehlt und `[]` = nichts senden, IDs = DMs und Erwähnungen nur an diese, Posts erlaubt, doppelte zählen einmal |
+| Launch-Anker `launch_steps.step='launch'` | fehlt / `done_at` NULL / gesetzt | `coach_followups.rs:22`, `:28`, `:32` | fehlt oder nicht fertig = keine Zeile in irgendeiner Schleife |
+| `sessions.created_at` | NULL / vor A / ab A | `coach_followups.rs:78`, `coaching_requests.rs:2189` | NULL und vor A = keine Erinnerung, keine Umfrage aus diesem Zweig (Prod: 0 NULL) |
+| `requests.deadline_start_at` | NULL / gesetzt vor A / gesetzt ab A | `new_flow_sql` | NULL = keine Schleife; gesetzt = ab Anker in den Schleifen, auch wenn vor dem Anker gesetzt |
+| `coach_onboarding.welcome_channel` | NULL / `dm` / `mention` / `opted_out` | `coach_followups.rs:352` | `opted_out` = keine Erinnerung, keine erneute Begrüßung |
 
 ## Keine Backfill-Migration
 
-Nicht nötig: Anker-Gate und Schalter schließen alle Altzeilen aus (Tabelle oben, alle 0), ohne Daten zu ändern. Angewandte Migrationen bleiben unverändert.
+Nicht nötig: Anker-Gates, Schalter und Allowlist sperren alle Altzeilen (Tabelle oben, alle 0), ohne Daten zu ändern. Angewandte Migrationen bleiben unverändert.
+
+## Offene Punkte
+
+- Alt-Sessions, deren Voice vor dem Launch startete und deren Anfrage nicht migriert wird, bekommen keine Umfrage mehr. Prod: 0 solche Sessions (alle 8 aktiven haben `voice_started_at IS NULL`).
+- Format von MESSAGES.md folgt der späteren Vorgabe des Orchestrators (drei Spalten, keine Gate-Spalte); die Gates stehen hier.
 
 ## Tests
 
-- `test-db-run deadlock_test -- cargo-slot test -p dl-community --features testing --lib coaching -- --include-ignored`: 146 passed, 0 failed.
-- `cargo-slot test -p dl-bot coaching_seam`: 9 passed. `cargo-slot test -p dl-core runtime_config`: 7 passed, 1 ignored.
+- `test-db-run deadlock_test -- cargo-slot test -p dl-community --features testing --lib -- --include-ignored`: 709 passed, 0 failed.
+- `cargo-slot test -p dl-core`: 79 passed, 0 failed, 2 ignored (darin `admin_settings::tests::every_config_leaf_is_explicitly_classified`).
+- `cargo-slot test -p dl-bot coaching_seam`: 10 passed.
+- `cargo-slot test -p dl-bot` ohne Test-DB: 354 passed, 114 failed, 9 ignored. Baseline vor dieser Runde: 353 passed, 114 failed. Alle 114 sind Umgebungsfehler (`CENTRAL_TEST_DSN muss gesetzt sein` bzw. `peer_database.rs:20`), keiner in Coaching.
+- `cargo-slot clippy -p dl-community -p dl-bot -p dl-core --all-targets`: keine Warnung in geänderten Dateien.
