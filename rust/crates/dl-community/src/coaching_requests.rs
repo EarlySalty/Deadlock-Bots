@@ -1960,7 +1960,7 @@ impl CoachingRequests {
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
-               AND ({request_created_after_launch} OR {request_after_launch})
+               AND ({request_created_after_launch} OR {request_after_launch} OR {session_completed_after_launch})
                AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
@@ -1983,6 +1983,7 @@ impl CoachingRequests {
             "#,
             request_after_launch = new_flow_sql("r.deadline_start_at"),
             request_created_after_launch = after_launch_sql("r.created_at"),
+            session_completed_after_launch = after_launch_sql("s.completed_at"),
         ))
         .fetch_all(&self.pool)
         .await
@@ -2166,7 +2167,9 @@ impl CoachingRequests {
             SELECT DISTINCT ON (s.id)
                    s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
                    s.discord_user_id, s.voice_started_at, s.voice_last_seen_at,
-                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id
+                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id,
+                   COALESCE({session_after_launch} OR {request_new_flow} OR {voice_after_launch}, false)
+                       AS completion_allowed
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
               LEFT JOIN coaching.requests r
@@ -2178,7 +2181,7 @@ impl CoachingRequests {
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
-               AND ({session_after_launch} OR {request_new_flow})
+               AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked})
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
@@ -2188,6 +2191,9 @@ impl CoachingRequests {
             "#,
             session_after_launch = after_launch_sql("s.created_at"),
             request_new_flow = new_flow_sql("r.deadline_start_at"),
+            voice_tracked = new_flow_sql("s.voice_started_at"),
+            voice_after_launch =
+                after_launch_sql("COALESCE(s.voice_last_seen_at, s.voice_started_at)"),
         ))
         .bind(member_i64)
         .fetch_all(&self.pool)
@@ -2216,6 +2222,7 @@ impl CoachingRequests {
                         .ok()?
                         .map(unix_from_utc),
                     request_id: i64::from(row.try_get::<Option<i32>, _>("bot_request_id").ok()??),
+                    completion_allowed: row.try_get::<bool, _>("completion_allowed").ok()?,
                 })
             })
             .collect()
@@ -2265,7 +2272,7 @@ impl CoachingRequests {
             return;
         }
 
-        if session.voice_started_at.is_none() {
+        if session.voice_started_at.is_none() || !session.completion_allowed {
             return;
         }
         if user_vc.is_none() && coach_vc.is_none() && !self.port.voice_state_known(guild).await {
@@ -2532,6 +2539,7 @@ struct SurveySession {
     voice_started_at: Option<i64>,
     voice_last_seen_at: Option<i64>,
     request_id: i64,
+    completion_allowed: bool,
 }
 
 /// Survey-Embed wie Python `send_survey_dm` (grün, Link in den Feedback-Kanal).
@@ -3022,6 +3030,7 @@ impl InteractionHandler for CoachingHandler {
                     voice_started_at,
                     voice_last_seen_at: None,
                     request_id,
+                    completion_allowed: true,
                 })
             }) else {
                 if let Some((_, status, _, _, _, _)) = c.load_request(request_id).await {
@@ -4770,6 +4779,7 @@ mod pg_tests {
                 voice_started_at: Some(now.timestamp() - 900),
                 voice_last_seen_at: Some(now.timestamp() - 660),
                 request_id: 1,
+                completion_allowed: true,
             })
             .await;
 
@@ -5676,6 +5686,7 @@ mod pg_tests {
             voice_started_at: Some(now.timestamp() - 600),
             voice_last_seen_at: None,
             request_id: 9,
+            completion_allowed: true,
         };
         let completed = coaching.complete_session(session, 12345).await;
         assert!(completed, "complete_session sollte greifen");

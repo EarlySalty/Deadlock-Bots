@@ -575,7 +575,7 @@ fn outward_effects(port: &MockCoachingPort) -> [usize; 7] {
 async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker() {
     let (db, port, coaching, clock) = flow_coaching().await;
     seed_two_coaches(&db).await;
-    seed_legacy_due_rows(&db).await;
+    seed_legacy_due_rows(&db, clock.now()).await;
     let request_id = create_new_flow_request(&coaching, "pre-anchor").await;
     let claimed_at = clock.now();
     claim(&coaching, request_id, COACH_A).await;
@@ -608,7 +608,7 @@ async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem
     assert_eq!(legacy_due_markers(&db).await, (0, 0, 0));
 }
 
-async fn seed_legacy_due_rows(db: &TestDb) {
+async fn seed_legacy_due_rows(db: &TestDb, now: chrono::DateTime<chrono::Utc>) {
     sqlx::query(
         r#"
         INSERT INTO coaching.requests(
@@ -616,9 +616,10 @@ async fn seed_legacy_due_rows(db: &TestDb) {
             hero, status, created_at, role_expires_at
         )
         VALUES ('uid-legacy-9001', 9001, 9100, 'legacy', 'Oracle 3', '3', 'Haze', 'matched',
-                NOW() - INTERVAL '60 days', NOW() - INTERVAL '1 hour')
+                $1::timestamptz - INTERVAL '60 days', $1::timestamptz - INTERVAL '1 hour')
         "#,
     )
+    .bind(now)
     .execute(db.pool())
     .await
     .expect("seed legacy request");
@@ -628,12 +629,13 @@ async fn seed_legacy_due_rows(db: &TestDb) {
             id, bot_request_id, coach_id, discord_user_id, status, created_at,
             completed_at, reward_role_expires_at, voice_started_at, voice_last_seen_at
         )
-        VALUES ('legacy-reward', NULL, 'web-a', 9101, 'completed', NOW() - INTERVAL '60 days',
-                NOW() - INTERVAL '50 days', NOW() - INTERVAL '1 hour', NULL, NULL),
-               ('legacy-active', 9001, 'web-a', 9100, 'active', NOW() - INTERVAL '60 days',
-                NULL, NULL, NOW() - INTERVAL '59 days', NOW() - INTERVAL '59 days')
+        VALUES ('legacy-reward', NULL, 'web-a', 9101, 'completed', $1::timestamptz - INTERVAL '60 days',
+                $1::timestamptz - INTERVAL '50 days', $1::timestamptz - INTERVAL '1 hour', NULL, NULL),
+               ('legacy-active', 9001, 'web-a', 9100, 'active', $1::timestamptz - INTERVAL '60 days',
+                NULL, NULL, $1::timestamptz - INTERVAL '59 days', $1::timestamptz - INTERVAL '59 days')
         "#,
     )
+    .bind(now)
     .execute(db.pool())
     .await
     .expect("seed legacy sessions");
@@ -654,4 +656,130 @@ async fn legacy_due_markers(db: &TestDb) -> (i64, i64, i64) {
     .fetch_one(db.pool())
     .await
     .expect("legacy markers")
+}
+
+async fn seed_voice_tracked_legacy_session(db: &TestDb, voice_at: chrono::DateTime<chrono::Utc>) {
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.requests(
+            request_uid, bot_request_id, discord_user_id, discord_username, rank, subrank,
+            hero, status, created_at
+        )
+        VALUES ('uid-legacy-9002', 9002, 9200, 'legacy-voice', 'Oracle 3', '3', 'Haze',
+                'matched', $1::timestamptz - INTERVAL '60 days')
+        "#,
+    )
+    .bind(voice_at)
+    .execute(db.pool())
+    .await
+    .expect("seed voice request");
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, bot_request_id, coach_id, discord_user_id, status, created_at,
+            voice_started_at, voice_last_seen_at
+        )
+        VALUES ('legacy-voice', 9002, 'web-a', 9200, 'active', $1::timestamptz - INTERVAL '60 days',
+                $1, $1)
+        "#,
+    )
+    .bind(voice_at)
+    .execute(db.pool())
+    .await
+    .expect("seed voice session");
+}
+
+async fn session_status(db: &TestDb, id: &str) -> (String, bool) {
+    sqlx::query_as::<_, (String, bool)>(
+        "SELECT status, survey_sent_at IS NOT NULL FROM coaching.sessions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(db.pool())
+    .await
+    .expect("session status")
+}
+
+fn survey_embeds_for(port: &MockCoachingPort, user: u64) -> usize {
+    port.dm_embeds
+        .lock()
+        .expect("dm_embeds lock")
+        .iter()
+        .filter(|(recipient, _)| *recipient == user)
+        .count()
+}
+
+#[tokio::test]
+async fn alte_session_mit_voice_vor_dem_anker_schliesst_erst_nach_gemeinsamem_voice_ab_dem_anker() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_two_coaches(&db).await;
+    seed_legacy_due_rows(&db, clock.now()).await;
+    let anchor = clock.now();
+    seed_voice_tracked_legacy_session(&db, anchor - Duration::hours(1)).await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((9200, vec![COACHING_ACTIVE_ROLE_ID]));
+    let before_anchor = outward_effects(&port);
+
+    coaching.scan_survey_sessions().await;
+    assert_eq!(outward_effects(&port), before_anchor);
+    assert_eq!(survey_embeds_for(&port, 9200), 0);
+
+    sqlx::query(
+        "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1, $1)",
+    )
+    .bind(anchor)
+    .execute(db.pool())
+    .await
+    .expect("launch anchor");
+    clock.set(anchor + Duration::hours(1));
+    coaching.scan_survey_sessions().await;
+    assert_eq!(outward_effects(&port), before_anchor);
+    assert_eq!(
+        session_status(&db, "legacy-voice").await,
+        ("active".into(), false)
+    );
+    assert_eq!(
+        session_status(&db, "legacy-active").await,
+        ("active".into(), false)
+    );
+
+    {
+        let mut voice = port.voice_channels.lock().expect("voice_channels lock");
+        voice.insert(9200, 7_000);
+        voice.insert(COACH_A, 7_000);
+    }
+    coaching.scan_survey_sessions().await;
+    assert_eq!(outward_effects(&port), before_anchor);
+    port.voice_channels
+        .lock()
+        .expect("voice_channels lock")
+        .clear();
+    clock.advance(Duration::minutes(11));
+    coaching.scan_survey_sessions().await;
+
+    assert_eq!(
+        session_status(&db, "legacy-voice").await,
+        ("completed".into(), true)
+    );
+    assert_eq!(survey_embeds_for(&port, 9200), 1);
+    assert_eq!(request_state(&db, 9002).await.0, "completed");
+    let removed = port
+        .removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .clone();
+    assert!(removed
+        .iter()
+        .any(|(_, user, role, _)| *user == 9200 && *role == COACHING_ACTIVE_ROLE_ID));
+    let added = port.added_roles.lock().expect("added_roles lock").clone();
+    assert!(added
+        .iter()
+        .any(|(_, user, role, _)| *user == 9200 && *role == COACHING_REWARD_ROLE_ID));
+    assert_eq!(
+        session_status(&db, "legacy-active").await,
+        ("active".into(), false)
+    );
+    assert_eq!(survey_embeds_for(&port, 9100), 0);
+    assert_eq!(legacy_due_markers(&db).await, (0, 0, 0));
 }
