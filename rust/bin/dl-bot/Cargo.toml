@@ -46,9 +46,9 @@ workspace = true
 
 [dev-dependencies]
 # Agent21 isolated cross-repository fixture. Not a production dependency.
-a21-brain-job = { package = "a21-ingest-fixture", path = "../../../../company-brain-21-final-integration-20261126/rust/test-support/authority-ingest-fixture" }
-a21-brain-policy = { package = "brain-policy", path = "../../../../company-brain-21-final-integration-20261126/rust/crates/brain-policy" }
-a21-brain-contracts = { package = "brain-contracts", path = "../../../../company-brain-21-final-integration-20261126/rust/crates/brain-contracts" }
+a21-brain-job = { package = "a21-ingest-fixture", path = "../../../../brain-abschluss-a04/rust/test-support/authority-ingest-fixture" }
+a21-brain-policy = { package = "brain-policy", path = "../../../../brain-abschluss-a04/rust/crates/brain-policy" }
+a21-brain-contracts = { package = "brain-contracts", path = "../../../../brain-abschluss-a04/rust/crates/brain-contracts" }
 fs2 = "0.4.3"
 dl-central-db = { workspace = true, features = ["testing"] }
 dl-dashboard.workspace = true

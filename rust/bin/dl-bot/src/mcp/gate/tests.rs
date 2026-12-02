@@ -1,6 +1,8 @@
 use super::*;
 #[path = "tests/a21_native_sources.rs"]
 mod a21_native_sources;
+#[path = "tests/a21_review_publisher.rs"]
+mod a21_review_publisher;
 use crate::mcp::access::{HISTORY, SEND, SEND_DEPENDENT, VIEW};
 use axum::{response::IntoResponse, Router};
 use dl_access_gate::{GateClient, GateError, Origin};
