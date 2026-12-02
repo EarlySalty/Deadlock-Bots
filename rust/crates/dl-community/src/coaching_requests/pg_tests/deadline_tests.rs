@@ -575,6 +575,7 @@ fn outward_effects(port: &MockCoachingPort) -> [usize; 7] {
 async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker() {
     let (db, port, coaching, clock) = flow_coaching().await;
     seed_two_coaches(&db).await;
+    seed_legacy_due_rows(&db).await;
     let request_id = create_new_flow_request(&coaching, "pre-anchor").await;
     let claimed_at = clock.now();
     claim(&coaching, request_id, COACH_A).await;
@@ -588,6 +589,7 @@ async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem
     }
     assert_eq!(outward_effects(&port), before);
     assert_eq!(request_state(&db, request_id).await.0, "matched");
+    assert_eq!(legacy_due_markers(&db).await, (0, 0, 0));
 
     sqlx::query(
         "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1, $1)",
@@ -598,5 +600,58 @@ async fn ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem
     .expect("late launch anchor");
     clock.set(claimed_at + Duration::days(14));
     coaching.run_coaching_tick().await;
+    coaching.scan_survey_sessions().await;
+    coaching.expire_roles().await;
     assert_eq!(reminders_posted(&port), vec![vec![COACH_A, PLAYER]]);
+    let after = outward_effects(&port);
+    assert_eq!((after[5], after[6]), (before[5], before[6]));
+    assert_eq!(legacy_due_markers(&db).await, (0, 0, 0));
+}
+
+async fn seed_legacy_due_rows(db: &TestDb) {
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.requests(
+            request_uid, bot_request_id, discord_user_id, discord_username, rank, subrank,
+            hero, status, created_at, role_expires_at
+        )
+        VALUES ('uid-legacy-9001', 9001, 9100, 'legacy', 'Oracle 3', '3', 'Haze', 'matched',
+                NOW() - INTERVAL '60 days', NOW() - INTERVAL '1 hour')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed legacy request");
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, bot_request_id, coach_id, discord_user_id, status, created_at,
+            completed_at, reward_role_expires_at, voice_started_at, voice_last_seen_at
+        )
+        VALUES ('legacy-reward', NULL, 'web-a', 9101, 'completed', NOW() - INTERVAL '60 days',
+                NOW() - INTERVAL '50 days', NOW() - INTERVAL '1 hour', NULL, NULL),
+               ('legacy-active', 9001, 'web-a', 9100, 'active', NOW() - INTERVAL '60 days',
+                NULL, NULL, NOW() - INTERVAL '59 days', NOW() - INTERVAL '59 days')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed legacy sessions");
+}
+
+async fn legacy_due_markers(db: &TestDb) -> (i64, i64, i64) {
+    sqlx::query_as::<_, (i64, i64, i64)>(
+        r#"
+        SELECT
+            (SELECT COUNT(*) FROM coaching.requests
+              WHERE bot_request_id = 9001 AND role_removed_at IS NOT NULL),
+            (SELECT COUNT(*) FROM coaching.sessions
+              WHERE id = 'legacy-reward' AND reward_role_removed_at IS NOT NULL),
+            (SELECT COUNT(*) FROM coaching.sessions
+              WHERE id = 'legacy-active' AND survey_sent_at IS NOT NULL)
+        "#,
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("legacy markers")
 }

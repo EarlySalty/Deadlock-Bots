@@ -2830,9 +2830,11 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
 
     async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
         if !self.recipients.dm_allowed(user_id) {
-            return Err(
-                "Coaching-Empfänger nicht freigegeben, Benachrichtigung bleibt offen".into(),
+            tracing::warn!(
+                user_id,
+                "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
             );
+            return Ok(false);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));

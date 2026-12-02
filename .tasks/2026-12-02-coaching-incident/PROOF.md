@@ -12,7 +12,7 @@
 - `launch_anchor_set_sql` `coach_followups.rs:22`: es gibt eine fertige Zeile `coaching.launch_steps` mit `step = 'launch'`.
 - `after_launch_sql(col)` `coach_followups.rs:32`: `col >= A`; ohne Anker ist `A` NULL, also keine Zeile.
 - `new_flow_sql(col)` `coach_followups.rs:28`: `col IS NOT NULL AND Anker gesetzt`. Für Anfragen im neuen Ablauf (`deadline_start_at` wird nur von der neuen Annahme `flow.rs` und der manuellen Launch-Migration gesetzt). Eine zwischen Deploy und Launch angelegte Anfrage startet so mit dem Anker, statt für immer liegen zu bleiben (Test `ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker`, Anker nach der Anfrage gesetzt).
-- Empfänger: `RecipientPolicy` `coaching_seam.rs:24`. `dm_allowed` `:40` und `posts_allowed` `:44` sperren bei fehlender oder leerer Allowlist alles.
+- Empfänger: `RecipientPolicy` `coaching_seam.rs:25`. `dm_allowed` `:40` und `posts_allowed` `:44` sperren bei fehlender oder leerer Allowlist alles.
 
 ## Prod-Zählungen (read-only, nur count)
 
@@ -43,14 +43,14 @@ Die Spalte „ohne Gate“ ist die Basisbedingung ohne Effekt-Ledger-Spalten, al
 
 `expire_reservations` hatte keinen Aufrufer und wurde gelöscht. `expire_roles` hat ebenfalls keinen Produktionsaufrufer, ist aber jetzt gegated.
 
-Alter Website-Benachrichtigungspfad (`CoachingSync.process_notifications` `coaching.rs:405`, Quelle Website `/api/coaching/platform/notifications/due`), gleicher Befehl gegen `coaching.appointments` und `coaching.requests`: Termin angelegt offen 0, Erinnerung fällig 0, Termin abgesagt offen 0, `request_created` offen 0. `CoachingGlue::send_dm` `modglue.rs:2832` gibt bei gesperrtem Empfänger jetzt `Err` zurück, die Benachrichtigung bleibt unquittiert und wird nicht verworfen.
+Alter Website-Benachrichtigungspfad (`CoachingSync.process_notifications` `coaching.rs:405`, Quelle Website `/api/coaching/platform/notifications/due`), gleicher Befehl gegen `coaching.appointments` und `coaching.requests`: Termin angelegt offen 0, Erinnerung fällig 0, Termin abgesagt offen 0, `request_created` offen 0. `CoachingGlue::send_dm` `modglue.rs:2831` gibt bei gesperrtem Empfänger `Ok(false)` zurück: die Benachrichtigung wird quittiert und verworfen, ohne Zustellung. So entsteht beim späteren Öffnen der Allowlist kein Nachholschwall alter Benachrichtigungen, gleiche Semantik wie Suppressed im neuen Fluss.
 
 Weitere Prod-Fakten (gleicher Befehl): `coaching.requests` gesamt 145, `deadline_start_at IS NOT NULL` 0, `legacy_migrated_at IS NOT NULL` 0, `silent_closed_at IS NOT NULL` 0; `coaching.sessions` gesamt 120, aktiv 8 (alle 8 mit `voice_started_at IS NULL`), `takeaway_link_sent_at IS NOT NULL` 101, `takeaway_reminder_sent_at IS NOT NULL` 50, `created_at IS NULL` 0.
 
 ## Empfängerpolitik und Opt-out
 
-- `RecipientPolicy::new` `coaching_seam.rs:24`: fehlend und `[]` ergeben dieselbe leere Menge. Dann ist `dm_allowed` immer false, `posts_allowed` immer `Err`, `restrict_legacy` `:75` entfernt Erwähnungen immer.
-- Startlog `coaching_seam.rs:106`: „Coaching-Empfängerpolitik: blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen; Takeaway-Erinnerung aus“ bzw. „Allowlist mit {n} IDs“.
+- `RecipientPolicy::new` `coaching_seam.rs:25`: fehlend und `[]` ergeben dieselbe leere Menge. Dann ist `dm_allowed` immer false, `posts_allowed` immer `Err`, `restrict_legacy` `:75` entfernt Erwähnungen immer.
+- Startlog `coaching_seam.rs:107`: „Coaching-Empfängerpolitik: blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen; Takeaway-Erinnerung aus“ bzw. „Allowlist mit {n} IDs“.
 - Aufrufer der Politik in `modglue.rs`: `dm_allowed` in `CoachingGlue::send_dm` `:2832`, `send_dm` `:4791`, `send_dm_embed` `:4869`, `send_dm_message` `:5042`; `posts_allowed` in `post_panel` `:4655`, `edit_panel` `:4665`, `edit_request_message` `:4764`, `send_channel_text` `:4779`, `post_card` `:4890`, `edit_card` `:4907`, `post_message` `:4920`, `edit_message` `:4933`, `create_thread` `:4972`; `restrict_legacy` `:4768`, `:4786`. `CoachingGlue` bekommt die Politik in `main.rs:1759`. Nicht gesperrt: Rollen, Löschen, Sperren und Archivieren von Threads (keine Nachricht).
 - Deploy-Plan: `/etc/deadlock-svc` bot.toml bekommt `coaching_recipient_allowlist = [662995601738170389]`. Die Live-Datei wurde nicht angefasst.
 - OptedOut ist endgültig: Coach-Chat-Ersatz nur bei `Closed` `flow.rs:513`. Aufrufer von `send_dm_with_fallback`: `coach_followups.rs:144`, `:274`, `:421`, `flow.rs:534`, `completion.rs:144`; jeder behandelt OptedOut ohne Ping. Die Begrüßung merkt sich OptedOut als `welcome_channel = 'opted_out'` `coach_followups.rs:282`, die Onboarding-Erinnerung überspringt solche Coaches `:352` (Test `welcome_on_opt_out_stays_silent_and_is_marked_permanently`).
@@ -61,11 +61,11 @@ Weitere Prod-Fakten (gleicher Befehl): `coaching.requests` gesamt 145, `deadline
 | Schlüssel | Werte | Leser | Wirkung |
 |---|---|---|---|
 | `coaching_takeaway_reminder_enabled` (`runtime_config.rs:298`, Katalog `settings_catalog.tsv` geschützt) | fehlt / false / true / Nicht-Bool | `coaching_seam.rs:105` → `modglue.rs:4646` → `coach_followups.rs:46` | fehlt = aus, false = aus, true = an, Nicht-Bool = Konfig-Fehler beim Laden (Test `runtime_config.rs:1184`) |
-| `coaching_recipient_allowlist` | fehlt / `[]` / `[ids]` / doppelte IDs | `coaching_seam.rs:24` für beide Glue-Typen | fehlt und `[]` = nichts senden, IDs = DMs und Erwähnungen nur an diese, Posts erlaubt, doppelte zählen einmal |
+| `coaching_recipient_allowlist` | fehlt / `[]` / `[ids]` / doppelte IDs | `coaching_seam.rs:25` für beide Glue-Typen | fehlt und `[]` = nichts senden, IDs = DMs und Erwähnungen nur an diese, Posts erlaubt, doppelte zählen einmal. Gesperrter Post einer Schleife mit Effektversuchen zählt als Fehlschlag (`effect_attempts.rs`, `MAX_EFFECT_ATTEMPTS` 5, Backoff ab 60 s) und wird nach 5 Versuchen aufgegeben, ohne späteres Nachholen. Gesperrter Post aus einem Klick endet als Fehlerantwort an den Klickenden. Gesperrte DM = Permanent, sofort aufgegeben. Alter Website-Pfad: quittiert ohne Zustellung |
 | Launch-Anker `launch_steps.step='launch'` | fehlt / `done_at` NULL / gesetzt | `coach_followups.rs:22`, `:28`, `:32` | fehlt oder nicht fertig = keine Zeile in irgendeiner Schleife |
 | `sessions.created_at` | NULL / vor A / ab A | `coach_followups.rs:78`, `coaching_requests.rs:2189` | NULL und vor A = keine Erinnerung, keine Umfrage aus diesem Zweig (Prod: 0 NULL) |
 | `requests.deadline_start_at` | NULL / gesetzt vor A / gesetzt ab A | `new_flow_sql` | NULL = keine Schleife; gesetzt = ab Anker in den Schleifen, auch wenn vor dem Anker gesetzt |
-| `coach_onboarding.welcome_channel` | NULL / `dm` / `mention` / `opted_out` | `coach_followups.rs:352` | `opted_out` = keine Erinnerung, keine erneute Begrüßung |
+| `coach_onboarding.welcome_channel` | NULL / `dm` / `mention` / `opted_out` | `coach_followups.rs:352` | `opted_out` = keine Erinnerung, keine erneute Begrüßung. Spalte `TEXT` ohne CHECK (`20261130120000_coaching_rework.sql:15`), kein weiterer Leser im Bot oder im Website-Repo |
 
 ## Keine Backfill-Migration
 
@@ -79,6 +79,8 @@ Nicht nötig: Anker-Gates, Schalter und Allowlist sperren alle Altzeilen (Tabell
 ## Tests
 
 - `test-db-run deadlock_test -- cargo-slot test -p dl-community --features testing --lib -- --include-ignored`: 709 passed, 0 failed.
+- `ohne_launch_anker_bleiben_alle_schleifen_stumm_und_starten_erst_mit_dem_anker` legt zusätzlich Altzeilen an (abgelaufene Aktiv-Rolle, abgelaufene Feedback-Rolle, aktive Session mit altem Voice) und prüft, dass sie ohne und nach dem Anker unberührt bleiben. Gegenprobe: `expire_roles` ohne Anker-Gate lässt den Test rot werden (`left: (1, 0, 0)`), mit Gate grün.
+- `SQLX_OFFLINE=true cargo-slot check -p dl-community -p dl-bot`: grün nach dem Löschen der zwei veralteten `.sqlx`-Einträge (`expire_reservations`, alte Feedback-Rollen-Abfrage).
 - `cargo-slot test -p dl-core`: 79 passed, 0 failed, 2 ignored (darin `admin_settings::tests::every_config_leaf_is_explicitly_classified`).
 - `cargo-slot test -p dl-bot coaching_seam`: 10 passed.
 - `cargo-slot test -p dl-bot` ohne Test-DB: 354 passed, 114 failed, 9 ignored. Baseline vor dieser Runde: 353 passed, 114 failed. Alle 114 sind Umgebungsfehler (`CENTRAL_TEST_DSN muss gesetzt sein` bzw. `peer_database.rs:20`), keiner in Coaching.
