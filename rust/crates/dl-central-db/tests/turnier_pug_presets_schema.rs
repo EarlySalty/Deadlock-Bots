@@ -203,8 +203,14 @@ async fn fresh_schema_seeds_four_quick_presets_and_new_tables() {
         tournament_formation(pool, new_tournament).await,
         ("orga".to_string(), "tournament".to_string(), 120, false)
     );
+    sqlx::query("INSERT INTO turnier.solo_balance_runs (tournament_id, team_count, team_size) VALUES ($1, 2, 1)")
+        .bind(new_tournament)
+        .execute(pool)
+        .await
+        .expect("one-player teams may record a balance run");
 
     for invalid in [
+        "UPDATE turnier.solo_balance_runs SET team_size = 0",
         "UPDATE turnier.tournaments SET team_formation = 'chaos'",
         "UPDATE turnier.tournaments SET match_format = 'bo7'",
         "UPDATE turnier.tournaments SET captain_pick_seconds = 10",

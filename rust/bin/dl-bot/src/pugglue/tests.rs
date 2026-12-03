@@ -873,6 +873,96 @@ fn team_announcement_pings_members_only_on_first_post() {
     assert!(text.contains("not\\-a\\-snowflake") || text.contains("Unbekannt"));
 }
 
+fn large_teams(count: u64, name_padding: &str) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            let members: Vec<String> = (0..6)
+                .map(|seat| (910_000_000_000_000_000 + 6 * index + seat).to_string())
+                .collect();
+            json!({
+                "team_id": 100 + index,
+                "name": format!("Team {index} {name_padding}"),
+                "members": members,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn large_team_announcements_pack_whole_teams_and_ping_only_visible_members() {
+    let padded_name = "*_".repeat(26);
+    for (count, name_padding, has_url) in [
+        (12, "", true),
+        (16, padded_name.as_str(), true),
+        (18, "", false),
+    ] {
+        let teams = large_teams(count, name_padding);
+        let web_url = if has_url {
+            "https://deutsche-deadlock-community.de/turnier/501"
+        } else {
+            "https://invalid.example/turnier/501"
+        };
+        let state = tournament(json!({
+            "phase": "teams_ready", "teams": teams, "web_url": web_url,
+        }));
+        let rendered = render::teams(&state).expect("team announcement");
+        let components = &rendered.body["components"];
+        assert!(render::text_len(components) <= 4_000);
+        assert!(component_count(components) <= 40);
+        let announcement = all_text(components);
+        let mut displayed = 0;
+        for team in &state.teams {
+            let visible = team
+                .members
+                .iter()
+                .filter(|id| announcement.contains(&format!("<@{id}>")))
+                .count();
+            assert!(visible == 0 || visible == 6, "{announcement}");
+            displayed += usize::from(visible == 6);
+            for id in &team.members {
+                assert_eq!(
+                    rendered.ping_users.contains(id),
+                    announcement.contains(&format!("<@{id}>")),
+                );
+            }
+        }
+        assert!(rendered.ping_users.len() <= 100);
+        if count == 12 {
+            assert_eq!(displayed, 12);
+            assert_eq!(rendered.ping_users.len(), 72);
+        } else {
+            assert!(displayed < count as usize);
+            assert!(announcement.contains(&format!(
+                "Weitere Teams in dieser Aufstellung: {}.",
+                count as usize - displayed
+            )));
+            assert_eq!(
+                announcement.contains("Die vollständige Aufstellung steht auf der Turnierseite."),
+                has_url
+            );
+        }
+    }
+}
+
+#[test]
+fn crowded_pick_board_keeps_every_player_reachable() {
+    let mut fixture = pick_value(100);
+    fixture["captain_pick"]["teams"]
+        .as_array_mut()
+        .expect("captain teams")
+        .extend(large_teams(20, &"*".repeat(55)));
+    let state = tournament(fixture);
+    let rendered = render::captain_pick(&state).expect("captain pick");
+    let components = &rendered.body["components"];
+    assert!(render::text_len(components) <= 4_000);
+    assert!(component_count(components) <= 40);
+    assert!(all_text(components).contains("Weitere Teams in dieser Aufstellung:"));
+    let mut ids = Vec::new();
+    custom_ids(components, &mut ids);
+    assert!(ids.contains(&"pug:pickmenu:501:3".to_string()));
+    assert_every_player_reachable(&state);
+}
+
 #[test]
 fn render_contains_no_lobby_secrets_even_when_api_sends_extra_fields() {
     let t = tournament(json!({
@@ -1069,6 +1159,62 @@ async fn http_client_sends_token_snowflake_strings_and_parses_error_envelope() {
         calls[4].2["channel_id"],
         json!(MIRROR_CHANNEL_ID.to_string())
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn malformed_pug_replies_have_safe_diagnostic_categories() {
+    use axum::{http::StatusCode, routing::get, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test listener");
+    let address = listener.local_addr().expect("address");
+    let app = Router::new().route(
+        "/internal/turnier/v1/pug/presets",
+        get(|headers: axum::http::HeaderMap| async move {
+            match headers
+                .get("x-internal-token")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some("bad-success") => (
+                    StatusCode::OK,
+                    r#"{"presets":[{"id":"private-fixture","name":null}]}"#,
+                ),
+                Some("empty-error") => (StatusCode::BAD_REQUEST, ""),
+                Some("short-error") => (StatusCode::NOT_FOUND, r#"{}"#),
+                _ => (
+                    StatusCode::CONFLICT,
+                    r#"{"error":"closed","message":"Das PUG ist schon geschlossen."}"#,
+                ),
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("test API");
+    });
+    for (token, category) in [
+        ("bad-success", "malformed_success"),
+        ("empty-error", "malformed_rejection"),
+        ("short-error", "malformed_rejection"),
+        ("ordinary", "business_rejection"),
+    ] {
+        let client = PugClient::new(
+            format!("http://{address}"),
+            token.to_string(),
+            Duration::from_secs(10),
+        )
+        .expect("client");
+        let error = client.presets().await.expect_err("rejected response");
+        assert_eq!(error.category(), category);
+        assert!(error.to_string().contains(category));
+        assert!(!error.to_string().contains("private-fixture"));
+        let expected = if token == "ordinary" {
+            "Das PUG ist schon geschlossen."
+        } else {
+            crate::turnierglue::INTERNAL_API_ERROR
+        };
+        assert_eq!(error.user_message(), expected);
+    }
     server.abort();
 }
 

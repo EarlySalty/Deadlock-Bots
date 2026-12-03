@@ -1,5 +1,9 @@
 SET LOCAL lock_timeout = '5s';
 
+ALTER TABLE turnier.solo_balance_runs
+    DROP CONSTRAINT IF EXISTS solo_balance_runs_team_size_check,
+    ADD CONSTRAINT solo_balance_runs_team_size_check CHECK (team_size >= 1);
+
 ALTER TABLE turnier.tournaments
     ADD COLUMN IF NOT EXISTS team_formation TEXT NULL,
     ADD COLUMN IF NOT EXISTS match_format TEXT NOT NULL DEFAULT 'tournament',

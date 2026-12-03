@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -12,6 +14,7 @@ const MAX_SELECT_OPTIONS: usize = 25;
 const MAX_PICK_SELECTS: usize = 4;
 const MAX_LISTED_PLAYERS: usize = 30;
 const MAX_TEXT: usize = 1_500;
+const MAX_PING_USERS: usize = 100;
 const MAX_OPTION_LABEL: usize = 40;
 const MAX_OPTION_DESCRIPTION: usize = 30;
 const MAX_PICK_LISTED: usize = 10;
@@ -168,12 +171,7 @@ pub fn truncate(text: &str, max: usize) -> String {
 }
 
 pub fn mention(discord_id: &str) -> Option<String> {
-    discord_id
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .map(|id| format!("<@{id}>"))
+    mention_id(discord_id).map(|id| format!("<@{id}>"))
 }
 
 fn person(discord_id: &str, fallback: Option<&str>) -> String {
@@ -218,6 +216,83 @@ fn clip_lines(content: &str, max: usize) -> String {
 
 fn text(content: String) -> Value {
     json!({ "type": 10, "content": clip_lines(&content, MAX_TEXT) })
+}
+
+fn packed_lines(
+    entries: &[String],
+    limit: usize,
+    budget: usize,
+    joiner: &str,
+    omitted: impl Fn(usize) -> String,
+) -> (Vec<Value>, usize) {
+    let overflow_reserve = omitted(entries.len()).chars().count();
+    let fits = entries.len() <= limit
+        && entries
+            .iter()
+            .all(|entry| entry.chars().count() <= MAX_TEXT)
+        && entries
+            .iter()
+            .map(|entry| entry.chars().count() + joiner.len())
+            .sum::<usize>()
+            <= budget;
+    let limit_text = if fits {
+        budget
+    } else {
+        budget.saturating_sub(overflow_reserve)
+    };
+    let mut components = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0;
+    let mut used = 0;
+    let mut shown = 0;
+    for entry in entries.iter().take(limit) {
+        let len = entry.chars().count();
+        if len > MAX_TEXT {
+            break;
+        }
+        let split = !current.is_empty() && current_len + joiner.len() + len > MAX_TEXT;
+        let spacing = if current.is_empty() || split {
+            0
+        } else {
+            joiner.len()
+        };
+        if used + spacing + len > limit_text {
+            break;
+        }
+        if split {
+            components.push(text(std::mem::take(&mut current)));
+            current_len = 0;
+        }
+        if spacing > 0 {
+            current.push_str(joiner);
+        }
+        current.push_str(entry);
+        current_len += spacing + len;
+        used += spacing + len;
+        shown += 1;
+    }
+    if !current.is_empty() {
+        components.push(text(current));
+    }
+    if shown < entries.len() && overflow_reserve <= budget {
+        components.push(text(omitted(entries.len() - shown)));
+    }
+    (components, shown)
+}
+
+fn remaining_text(components: &[Value]) -> usize {
+    MAX_MESSAGE_TEXT.saturating_sub(components.iter().map(text_len).sum())
+}
+
+fn roster_overflow(remaining: usize, has_link: bool, pings: bool) -> String {
+    let mut note = format!("Weitere Teams in dieser Aufstellung: {remaining}.");
+    if pings {
+        note.push_str(" Erwähnt werden die Spieler der angezeigten Teams.");
+    }
+    if has_link {
+        note.push_str(" Die vollständige Aufstellung steht auf der Turnierseite.");
+    }
+    note
 }
 
 fn separator() -> Value {
@@ -345,13 +420,9 @@ fn count_line(tournament: &Tournament) -> String {
     parts.join(" · ")
 }
 
-fn player_list(players: &[Player]) -> Option<String> {
-    if players.is_empty() {
-        return None;
-    }
-    let mut lines: Vec<String> = players
+fn player_lines(players: &[Player]) -> Vec<String> {
+    players
         .iter()
-        .take(MAX_LISTED_PLAYERS)
         .map(|player| {
             let check = if player.checked_in { "✅ " } else { "" };
             let rank = player
@@ -365,14 +436,7 @@ fn player_list(players: &[Player]) -> Option<String> {
                 person(&player.discord_id, player.display_name.as_deref())
             )
         })
-        .collect();
-    if players.len() > MAX_LISTED_PLAYERS {
-        lines.push(format!(
-            "… und {} weitere",
-            players.len() - MAX_LISTED_PLAYERS
-        ));
-    }
-    Some(lines.join("\n"))
+        .collect()
 }
 
 pub fn signup(tournament: &Tournament) -> Rendered {
@@ -397,10 +461,6 @@ pub fn signup(tournament: &Tournament) -> Rendered {
         header.push("Teams melden sich auf der Website an.".to_string());
     }
     let mut components = vec![text(header.join("\n"))];
-    if let Some(list) = player_list(&tournament.players) {
-        components.push(separator());
-        components.push(text(list));
-    }
     let actions = if tournament.terminal {
         Default::default()
     } else {
@@ -443,6 +503,18 @@ pub fn signup(tournament: &Tournament) -> Rendered {
         components.push(row(buttons));
     }
     components.push(text(marker(Slot::Signup, tournament.id)));
+    if !tournament.players.is_empty() {
+        let players = player_lines(&tournament.players);
+        let (mut list, _) = packed_lines(
+            &players,
+            MAX_LISTED_PLAYERS,
+            remaining_text(&components),
+            "\n",
+            |remaining| format!("… und {remaining} weitere"),
+        );
+        list.insert(0, separator());
+        components.splice(1..1, list);
+    }
     Rendered::new(components, !tournament.terminal)
 }
 
@@ -452,7 +524,7 @@ fn display_name<'a>(pool: &'a [Player], discord_id: &str) -> Option<&'a str> {
         .and_then(|player| player.display_name.as_deref())
 }
 
-fn pick_teams_text(pick: &CaptainPick) -> String {
+fn pick_team_blocks(pick: &CaptainPick) -> Vec<String> {
     pick.teams
         .iter()
         .map(|team| {
@@ -486,8 +558,7 @@ fn pick_teams_text(pick: &CaptainPick) -> String {
             };
             format!("**{name}**{turn}\n{members}")
         })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .collect()
 }
 
 fn pick_option(player: &Player) -> Option<Value> {
@@ -609,7 +680,12 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
     }
     let mut components = vec![text(lines.join("\n")), separator()];
     let mut buttons = Vec::new();
-    components.push(text(pick_teams_text(pick)));
+    let team_blocks = pick_team_blocks(pick);
+    let team_budget = team_blocks
+        .iter()
+        .map(|entry| entry.chars().count() + 2)
+        .sum::<usize>()
+        .min(MAX_TEXT);
     if active && !pick.pool.is_empty() {
         let pool: Vec<String> = pick
             .pool
@@ -637,8 +713,10 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
         }
         components.push(separator());
         components.push(text(pool_text));
-        let used = text_len(&Value::Array(components.clone()));
-        let options = budgeted_options(pick, MAX_MESSAGE_TEXT.saturating_sub(used + TAIL_RESERVE));
+        let options = budgeted_options(
+            pick,
+            remaining_text(&components).saturating_sub(TAIL_RESERVE + team_budget),
+        );
         let hidden = pick_options(pick).len().saturating_sub(options.len());
         components.extend(pick_selects(tournament, pick, &options));
         if hidden > 0 {
@@ -652,13 +730,23 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
             ));
         }
     }
-    if let Some(url) = tournament.web_url.as_deref().and_then(public_url) {
+    let web_url = tournament.web_url.as_deref().and_then(public_url);
+    let has_link = web_url.is_some();
+    if let Some(url) = web_url {
         buttons.push(link_button(url, "Zur Turnierseite"));
     }
     if !buttons.is_empty() {
         components.push(row(buttons));
     }
     components.push(text(marker(Slot::CaptainPick, tournament.id)));
+    let (roster, _) = packed_lines(
+        &team_blocks,
+        team_blocks.len(),
+        remaining_text(&components),
+        "\n\n",
+        |remaining| roster_overflow(remaining, has_link, false),
+    );
+    components.splice(2..2, roster);
     Some(Rendered::new(components, active))
 }
 
@@ -684,6 +772,10 @@ fn team_block(team: &Team, players: &[Player], pick: Option<&CaptainPick>) -> St
         members.join(", ")
     };
     format!("**{name}**\n{members}")
+}
+
+fn mention_id(member: &str) -> Option<u64> {
+    member.trim().parse::<u64>().ok().filter(|id| *id > 0)
 }
 
 pub fn inactive_teams(tournament: &Tournament) -> Rendered {
@@ -743,27 +835,43 @@ pub fn teams(tournament: &Tournament) -> Option<Rendered> {
         .iter()
         .map(|team| team_block(team, &tournament.players, tournament.captain_pick.as_ref()))
         .collect();
-    let mut components = vec![
-        text(lines.join("\n")),
-        separator(),
-        text(blocks.join("\n\n")),
-    ];
-    if let Some(url) = tournament.web_url.as_deref().and_then(public_url) {
+    let mut components = vec![text(lines.join("\n")), separator()];
+    let web_url = tournament.web_url.as_deref().and_then(public_url);
+    let has_link = web_url.is_some();
+    if let Some(url) = web_url {
         components.push(row(vec![link_button(url, "Zur Turnierseite")]));
     }
     components.push(text(marker(Slot::Teams, tournament.id)));
+    let mut mentioned = HashSet::new();
+    let max_teams = tournament
+        .teams
+        .iter()
+        .take_while(|team| {
+            mentioned.extend(team.members.iter().filter_map(|member| mention_id(member)));
+            mentioned.len() <= MAX_PING_USERS
+        })
+        .count();
+    let (roster, shown) = packed_lines(
+        &blocks,
+        max_teams,
+        remaining_text(&components),
+        "\n\n",
+        |remaining| roster_overflow(remaining, has_link, true),
+    );
+    components.splice(2..2, roster);
     let mut rendered = Rendered::new(
         components,
         matches!(tournament.phase.as_str(), "teams_ready" | "playing"),
     );
+    let mut shown_members = HashSet::new();
     rendered.ping_users = tournament
         .teams
         .iter()
+        .take(shown)
         .flat_map(|team| team.members.iter())
-        .filter_map(|member| member.trim().parse::<u64>().ok())
-        .filter(|id| *id > 0)
+        .filter_map(|member| mention_id(member))
+        .filter(|id| shown_members.insert(*id))
         .map(|id| id.to_string())
-        .take(100)
         .collect();
     Some(rendered)
 }

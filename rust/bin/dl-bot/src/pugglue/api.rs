@@ -235,23 +235,33 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn transport(detail: String) -> Self {
+    fn transport(detail: &str) -> Self {
         Self {
             status: None,
             code: "transport".to_string(),
-            message: detail,
+            message: detail.to_string(),
             web_url: None,
         }
     }
 
-    pub fn user_message(&self) -> String {
-        let base = match self.status {
-            _ if self.is_unauthorized() => FALLBACK_MESSAGE.to_string(),
+    pub fn category(&self) -> &'static str {
+        match self.status {
+            _ if self.is_unauthorized() => "unauthorized",
+            None => "transport",
+            Some(status) if status >= 500 => "server",
+            Some(status) if (200..300).contains(&status) => "malformed_success",
             Some(status) if (400..500).contains(&status) && !self.message.trim().is_empty() => {
-                self.message.clone()
+                "business_rejection"
             }
-            _ => FALLBACK_MESSAGE.to_string(),
-        };
+            _ => "malformed_rejection",
+        }
+    }
+
+    pub fn user_message(&self) -> String {
+        if self.category() != "business_rejection" {
+            return FALLBACK_MESSAGE.to_string();
+        }
+        let base = self.message.clone();
         match self.web_url.as_deref().and_then(super::render::public_url) {
             Some(url) if !base.contains(&url) => format!("{base}\n{url}"),
             _ => base,
@@ -272,10 +282,14 @@ impl ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.status {
-            Some(status) => write!(f, "Turnier-API {status} {}: {}", self.code, self.message),
-            None => write!(f, "Turnier-API nicht erreichbar: {}", self.message),
+        write!(f, "Turnier-API: {}", self.category())?;
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
         }
+        if matches!(self.category(), "transport" | "malformed_success") {
+            write!(f, " ({})", self.message)?;
+        }
+        Ok(())
     }
 }
 
@@ -405,20 +419,24 @@ impl PugClient {
         request: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
         if !self.has_token() {
-            return Err(ApiError::transport(
-                "TURNIER_INTERNAL_API_TOKEN fehlt".to_string(),
-            ));
+            return Err(ApiError::transport("missing_token"));
         }
         let response = request
             .header(INTERNAL_TOKEN_HEADER, &self.token)
             .send()
             .await
-            .map_err(|error| ApiError::transport(error.without_url().to_string()))?;
+            .map_err(|error| {
+                ApiError::transport(if error.is_timeout() {
+                    "deadline_exceeded"
+                } else {
+                    "send_failed"
+                })
+            })?;
         let status = response.status();
         let body = response
             .text()
             .await
-            .map_err(|error| ApiError::transport(error.without_url().to_string()))?;
+            .map_err(|_| ApiError::transport("response_body_unavailable"))?;
         if !status.is_success() {
             let parsed: Option<ErrorBody> = serde_json::from_str(&body).ok();
             let (code, message, web_url) = parsed
@@ -434,7 +452,7 @@ impl PugClient {
         serde_json::from_str(&body).map_err(|error| ApiError {
             status: Some(status.as_u16()),
             code: "invalid_response".to_string(),
-            message: format!("Antwort nicht lesbar: {error}"),
+            message: format!("{:?}", error.classify()),
             web_url: None,
         })
     }

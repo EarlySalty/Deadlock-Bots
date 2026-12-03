@@ -54,7 +54,7 @@ impl PugHandler {
     async fn preset_menu(&self) -> BridgeReply {
         match self.client.presets().await {
             Ok(presets) => preset_menu_reply(&presets),
-            Err(error) => failure(&error),
+            Err(error) => failure("presets", &error),
         }
     }
 
@@ -95,7 +95,7 @@ impl PugHandler {
                     ))
                 }
             }
-            Err(error) => failure(&error),
+            Err(error) => failure("request", &error),
         }
     }
 
@@ -132,7 +132,7 @@ impl PugHandler {
                 if error.code == "already_decided" || error.code == "closed" {
                     self.wake.notify_one();
                 }
-                failure(&error)
+                failure("decision", &error)
             }
         }
     }
@@ -152,7 +152,7 @@ impl PugHandler {
         self.wake.notify_one();
         match result {
             Ok(_) => BridgeReply::ephemeral_text(done),
-            Err(error) => failure(&error),
+            Err(error) => failure("player_action", &error),
         }
     }
 
@@ -180,7 +180,7 @@ impl PugHandler {
                     in_place,
                 )
             }
-            Err(error) => return failure(&error),
+            Err(error) => return failure("pick_page", &error),
         };
         match pick_page(&tournament, interaction.user_id, turn_index, page) {
             Ok(page) => browse_reply(page.content, page.components, in_place),
@@ -217,7 +217,7 @@ impl PugHandler {
                 "{} Die Auswahl im Kanal wird gerade aktualisiert.",
                 error.user_message()
             )),
-            Err(error) => failure(&error),
+            Err(error) => failure("pick", &error),
         }
     }
 }
@@ -251,9 +251,9 @@ fn action_done_text(action: &str) -> Option<&'static str> {
     }
 }
 
-fn failure(error: &ApiError) -> BridgeReply {
-    if error.status.is_none_or(|status| status >= 500) || error.is_unauthorized() {
-        tracing::warn!(%error, "PUG-Aktion an der Turnier-API gescheitert");
+fn failure(operation: &str, error: &ApiError) -> BridgeReply {
+    if error.category() != "business_rejection" {
+        tracing::warn!(operation, %error, "PUG-Aktion an der Turnier-API gescheitert");
     }
     let mut reply = BridgeReply::ephemeral_text(error.user_message());
     reply.allowed_mentions = Some(json!({ "parse": [] }));
@@ -270,8 +270,14 @@ pub fn preset_menu_reply(presets: &[Preset]) -> BridgeReply {
         .iter()
         .take(25)
         .map(|preset| {
+            let name = preset.name.trim();
+            let label = if name.is_empty() {
+                format!("Vorlage {}", preset.id)
+            } else {
+                truncate(name, 100)
+            };
             let mut option = json!({
-                "label": truncate(preset.name.trim(), 100),
+                "label": label,
                 "value": preset.id.to_string(),
             });
             let mut details = Vec::new();
