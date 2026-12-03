@@ -30,11 +30,23 @@ impl RecipientPolicy {
         }
     }
 
-    pub fn for_launch(allowlist: Option<Vec<u64>>, future_only: bool) -> Self {
-        let open = future_only && allowlist.is_none();
-        let mut policy = Self::new(allowlist);
-        policy.future_only = open;
-        policy
+    pub fn for_launch(
+        allowlist: Option<dl_core::runtime_config::CoachingRecipientAllowlist>,
+        future_only: bool,
+    ) -> Self {
+        use dl_core::runtime_config::{CoachingRecipientAllowlist, CoachingRecipientMode};
+        match allowlist {
+            Some(CoachingRecipientAllowlist::Ids(ids)) => Self::new(Some(ids)),
+            Some(CoachingRecipientAllowlist::Mode(CoachingRecipientMode::FutureOnly))
+                if future_only =>
+            {
+                Self {
+                    allowlist: BTreeSet::new(),
+                    future_only: true,
+                }
+            }
+            _ => Self::new(None),
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -365,13 +377,23 @@ mod tests {
         let closed = RecipientPolicy::for_launch(None, false);
         assert!(!closed.dm_allowed(5));
         assert!(closed.posts_allowed().is_err());
-        let launched = RecipientPolicy::for_launch(None, true);
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist as Recipients, CoachingRecipientMode,
+        };
+        let missing = RecipientPolicy::for_launch(None, true);
+        assert!(!missing.dm_allowed(5));
+        assert!(missing.posts_allowed().is_err());
+        let mode = Some(Recipients::Mode(CoachingRecipientMode::FutureOnly));
+        let before = RecipientPolicy::for_launch(mode.clone(), false);
+        assert!(!before.dm_allowed(5));
+        assert!(before.posts_allowed().is_err());
+        let launched = RecipientPolicy::for_launch(mode, true);
         assert!(launched.dm_allowed(5));
         assert!(launched.posts_allowed().is_ok());
-        let limited = RecipientPolicy::for_launch(Some(vec![5]), true);
+        let limited = RecipientPolicy::for_launch(Some(Recipients::Ids(vec![5])), true);
         assert!(limited.dm_allowed(5));
         assert!(!limited.dm_allowed(6));
-        let blocked = RecipientPolicy::for_launch(Some(vec![]), true);
+        let blocked = RecipientPolicy::for_launch(Some(Recipients::Ids(vec![])), true);
         assert!(!blocked.dm_allowed(5));
         assert!(blocked.posts_allowed().is_err());
     }

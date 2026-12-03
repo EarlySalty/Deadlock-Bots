@@ -1,5 +1,7 @@
 # Nachweis Coaching-Incident 2026-12-02
 
+**Ergänzung 2026-12-03:** Diese historischen Incident-Zählungen und die unten beschriebene ursprüngliche Allowlist gelten für den Legacy-Launch. Der neue `future_only`-Modus erlaubt keine Legacy-Launch-Schritte, keine Coach-Onboarding-/Takeaway-Erinnerungen und keine Website-Termin-DMs. Fehlender Empfängerschlüssel oder `[]` sperrt weiterhin alles; nur der ausdrücklich konfigurierte String `coaching_recipient_allowlist = "future_only"` öffnet den Transport bei gültigem DB-Startanker. DMs aus Anfragen brauchen eine ab dem Anker erstellte Anfrage, Abschluss-DMs zusätzlich eine ab dem Anker erstellte Session. Alte aktive Sessions werden nach gemeinsamem Voice ab Anker weiterhin automatisch abgeschlossen, jedoch ohne Abschluss-DMs. Alte Claim-Klicks geben bei unterdrückter DM einen klaren Abstimmungshinweis. Siehe `.tasks/2026-12-03-coaching-future-only/TASK.md` für den aktuellen Rollout-Vertrag; die historischen Zeilenreferenzen unten beziehen sich auf Incident-Commit `9a87d9cb`.
+
 ## Ursache (vier Schichten)
 
 1. Mechanismus: `takeaway_reminders_due` wählte jede Session mit `takeaway_link_sent_at <= now() - 3 Tage` ohne geteilte Notiz, auch Alt-Sessions von vor dem Launch. Nach dem Deploy von c7877fc4 waren das in Prod 50 Sessions (`takeaway_reminder_sent_at IS NOT NULL` = 50). Ohne Gate wären heute 44 weitere fällig (Zählung unten). Der Test `takeaway_reminder_skips_sessions_from_before_the_launch` hält den Fall fest.

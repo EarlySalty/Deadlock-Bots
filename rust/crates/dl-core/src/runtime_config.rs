@@ -251,6 +251,19 @@ section!(WebOptions {
     tierlist_refresh: bool => "DL_TIERLIST_REFRESH",
 });
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoachingRecipientMode {
+    FutureOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CoachingRecipientAllowlist {
+    Ids(Vec<u64>),
+    Mode(CoachingRecipientMode),
+}
+
 section!(CommunityOptions {
     steam_voice_nudge: bool => "DL_STEAM_VOICE_NUDGE_ENABLED",
     lfg_forum_cutover: bool => "DL_LFG_FORUM_CUTOVER",
@@ -294,7 +307,7 @@ section!(CommunityOptions {
     supporter_tiers_eur: Vec<u64>,
     coaching_upload_timeout_ms: u64,
     coaching_precheck_timeout_ms: u64,
-    coaching_recipient_allowlist: Vec<u64>,
+    coaching_recipient_allowlist: CoachingRecipientAllowlist,
     coaching_takeaway_reminder_enabled: bool,
 });
 
@@ -673,7 +686,6 @@ impl RuntimeConfig {
             &self.start.broker_roles,
             &self.dashboard.auth_guild_ids,
             &self.community.concierge_test_users,
-            &self.community.coaching_recipient_allowlist,
             &self.moderation.scan_channel_ids,
             &self.ai.brain_channels,
         ]
@@ -681,6 +693,13 @@ impl RuntimeConfig {
         .flatten()
         {
             if list.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
+                return Err(invalid());
+            }
+        }
+        if let Some(CoachingRecipientAllowlist::Ids(ids)) =
+            &self.community.coaching_recipient_allowlist
+        {
+            if ids.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
                 return Err(invalid());
             }
         }
@@ -1179,6 +1198,11 @@ mod supporter_bound_tests {
         assert!(parse("coaching_recipient_allowlist=[]"));
         assert!(parse("coaching_recipient_allowlist=[292362192219668480]"));
         assert!(!parse("coaching_recipient_allowlist=[0]"));
+        assert!(parse("coaching_recipient_allowlist=\"future_only\""));
+        assert!(!parse("coaching_recipient_allowlist=\"all\""));
+        assert!(!parse("coaching_recipient_allowlist=\"\""));
+        assert!(!parse("coaching_recipient_allowlist=true"));
+        assert!(!parse("coaching_recipient_allowlist=[\"future_only\"]"));
         assert!(parse("coaching_takeaway_reminder_enabled=true"));
         assert!(parse("coaching_takeaway_reminder_enabled=false"));
         assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));

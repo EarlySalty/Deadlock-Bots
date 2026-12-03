@@ -2186,9 +2186,8 @@ impl CoachingRequests {
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
-               AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked})
+               AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked} OR ({future_only}))
                AND (NOT $2 OR ({future_only}))
-               AND (NOT ({future_only}) OR ({session_after_launch} AND {request_created_after_launch}))
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
@@ -2197,7 +2196,6 @@ impl CoachingRequests {
              ORDER BY s.id
             "#,
             session_after_launch = after_launch_sql("s.created_at"),
-            request_created_after_launch = after_launch_sql("r.created_at"),
             future_only = future_only::future_only_sql(),
             request_new_flow = new_flow_sql("r.deadline_start_at"),
             voice_tracked = new_flow_sql("s.voice_started_at"),
@@ -2940,7 +2938,7 @@ impl InteractionHandler for CoachingHandler {
                     )
                     .await
             } else {
-                true
+                false
             };
             c.port
                 .send_channel_text(
@@ -2987,7 +2985,9 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("active".to_string()),
                 ..MirrorOpts::default()
             });
-            let dm_note = if dm_ok {
+            let dm_note = if !dm_permitted {
+                " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
+            } else if dm_ok {
                 ""
             } else {
                 " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
@@ -3929,6 +3929,7 @@ mod pg_tests {
         card_arrived: tokio::sync::Notify,
         card_release: tokio::sync::Notify,
         takeaway_reminder_on: std::sync::atomic::AtomicBool,
+        future_only_required: std::sync::atomic::AtomicBool,
     }
 
     impl MockCoachingPort {
@@ -3976,6 +3977,11 @@ mod pg_tests {
     impl CoachingPort for MockCoachingPort {
         fn takeaway_reminder_enabled(&self) -> bool {
             self.takeaway_reminder_on
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn future_only_delivery_required(&self) -> bool {
+            self.future_only_required
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
 

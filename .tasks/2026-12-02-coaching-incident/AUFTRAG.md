@@ -19,3 +19,6 @@ Gate ALLOW on fix/coaching-incident-20261202 against origin/main; MESSAGES.md an
 
 ## Orchestrator change
 Order 6 format: MESSAGES.md is one compact table with exactly the columns `Nachricht | Auslöser | Empfänger`, no gate column and no prose; long texts may be shortened with …; the takeaway reminder is marked „aus, nur nach Freigabe“. Gates and file:line evidence live in PROOF.md.
+
+## Follow-up 2026-12-03
+The owner changed the launch contract to future-only. Missing/empty recipient configuration still blocks everything. The exact explicit value `coaching_recipient_allowlist = "future_only"` with a valid DB anchor permits recipients of new events; it is not inferred from absence. Legacy launch steps, onboarding, takeaways reminders and appointment DMs remain disabled in that mode. Legacy active sessions may complete silently after shared voice, and a legacy claim explicitly tells the coach no automatic DM was sent. See the new task for test and rollout evidence.

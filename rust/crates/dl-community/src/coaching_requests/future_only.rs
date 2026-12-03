@@ -77,7 +77,11 @@ impl CoachingRequests {
         sqlx::query_scalar(&format!(
             "SELECT CASE WHEN NOT ({mode}) AND NOT $2 THEN TRUE ELSE ({mode}) AND EXISTS (
                 SELECT 1 FROM coaching.sessions s
-                JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id
+                JOIN coaching.requests r ON (
+                    r.bot_request_id = s.bot_request_id
+                    OR (s.bot_request_id IS NULL AND s.website_request_id IS NOT NULL
+                        AND s.website_request_id = r.website_request_id)
+                )
                  WHERE s.id = $1 AND {session_after_launch} AND {request_after_launch}
             ) END",
             mode = future_only_sql(),

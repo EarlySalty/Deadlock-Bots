@@ -71,11 +71,10 @@ impl CoachingRequests {
         let Ok(request_id) = i64_to_i32(request_id, "request_id") else {
             return true;
         };
-        if !self
-            .request_delivery_allowed(i64::from(request_id))
-            .await
-            .unwrap_or(false)
-        {
+        if matches!(
+            self.request_delivery_allowed(i64::from(request_id)).await,
+            Ok(false)
+        ) {
             return false;
         }
         sqlx::query_scalar::<_, bool>(
