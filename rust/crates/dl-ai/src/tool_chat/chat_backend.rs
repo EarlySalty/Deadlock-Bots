@@ -113,7 +113,7 @@ mod tests {
         let mock = MockChatProvider::new(Vec::new());
         let backend = ChatProviderBackend::new(mock.clone(), true);
         let request = ToolChatRequest {
-            system: String::new(),
+            system: String::new().into(),
             messages: vec![Message {
                 role: Role::User,
                 content: vec![
@@ -123,6 +123,7 @@ mod tests {
                             media_type: "image/png".into(),
                             data: "iVBORw0KGgo=".into(),
                         },
+                        cache_control: None,
                     },
                     ContentBlock::Text {
                         text: "q".into(),
@@ -132,7 +133,6 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens: None,
-            system_cache: None,
             output_schema: None,
         };
         let error = backend
@@ -180,7 +180,6 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: None,
-            system_cache: None,
             output_schema: None,
         };
         let response = backend

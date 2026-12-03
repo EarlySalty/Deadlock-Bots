@@ -66,13 +66,8 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
         "max_tokens": target.max_tokens,
         "messages": request.messages,
     });
-    if !request.system.is_empty() {
-        body["system"] = match request.system_cache {
-            Some(cache) => {
-                json!([{"type": "text", "text": request.system, "cache_control": cache}])
-            }
-            None => json!(request.system),
-        };
+    if let Some(system) = request.system.wire() {
+        body["system"] = system;
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools);
@@ -96,10 +91,19 @@ pub fn parse_response(body: &Value) -> Result<ToolChatResponse, BackendError> {
     {
         match block["type"].as_str() {
             Some("thinking" | "redacted_thinking") => {}
-            Some("text" | "tool_use") => content.push(
-                serde_json::from_value::<ContentBlock>(block.clone())
-                    .map_err(|_| invalid("content_block"))?,
-            ),
+            Some("text") => content.push(ContentBlock::Text {
+                text: text_field(block, "text").ok_or_else(|| invalid("content_block"))?,
+                cache_control: None,
+            }),
+            Some("tool_use") => content.push(ContentBlock::ToolUse {
+                id: text_field(block, "id").ok_or_else(|| invalid("content_block"))?,
+                name: text_field(block, "name").ok_or_else(|| invalid("content_block"))?,
+                input: block
+                    .get("input")
+                    .cloned()
+                    .ok_or_else(|| invalid("content_block"))?,
+                cache_control: None,
+            }),
             _ => return Err(invalid("unknown_block")),
         }
     }
@@ -117,6 +121,10 @@ pub fn parse_response(body: &Value) -> Result<ToolChatResponse, BackendError> {
         usage,
         request_id: body["id"].as_str().map(str::to_owned),
     })
+}
+
+fn text_field(block: &Value, field: &str) -> Option<String> {
+    block[field].as_str().map(str::to_owned)
 }
 
 fn status_error(status: reqwest::StatusCode, body: &[u8]) -> BackendError {
@@ -179,6 +187,9 @@ impl ToolBackend for AnthropicHttpBackend {
         request: &ToolChatRequest,
         target: &CallTarget,
     ) -> Result<ToolChatResponse, BackendError> {
+        request
+            .check_cache_markers()
+            .map_err(|reason| BackendError::new(FailureKind::InvalidRequest, reason))?;
         let response = self
             .request(request, target)
             .send()
@@ -210,12 +221,16 @@ mod tests {
     fn messages_response_maps_blocks_stop_reason_and_usage() {
         let parsed = parse_response(&json!({
             "id": "msg_1", "model": "m", "stop_reason": "tool_use",
-            "content": [{"type": "thinking", "thinking": "x", "signature": "s"}, {"type": "tool_use", "id": "t1", "name": "n", "input": {}}],
+            "content": [
+                {"type": "thinking", "thinking": "x", "signature": "s"},
+                {"type": "text", "text": "a", "citations": null},
+                {"type": "tool_use", "id": "t1", "name": "n", "input": {}, "caller": {"type": "direct"}}
+            ],
             "usage": {"input_tokens": 3, "output_tokens": 4}
         }))
         .expect("parsed");
         assert_eq!(parsed.stop_reason, StopReason::ToolUse);
-        assert_eq!(parsed.content.len(), 1);
+        assert_eq!(parsed.content.len(), 2);
         assert_eq!(parsed.usage.map(|u| u.output_tokens), Some(4));
     }
 
@@ -267,7 +282,6 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
-            system_cache: None,
             output_schema,
         }
     }
@@ -296,11 +310,10 @@ mod tests {
         )
         .expect("backend");
         let request = ToolChatRequest {
-            system: String::new(),
+            system: "".into(),
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
-            system_cache: None,
             output_schema: None,
         };
         let target = CallTarget {

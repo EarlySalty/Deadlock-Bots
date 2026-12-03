@@ -38,7 +38,7 @@ pub fn prompt(request: &ToolChatRequest) -> Result<EmulatedPrompt, BackendError>
     let user = transcript(&request.messages, &mut images)?;
     Ok(EmulatedPrompt {
         system: system_prompt(
-            &request.system,
+            &request.system.text(),
             &request.tools,
             request.output_schema.is_some(),
         )?,
@@ -92,7 +92,7 @@ fn transcript(messages: &[Message], images: &mut Vec<ImageSource>) -> Result<Str
             .partition(|block| matches!(block, ContentBlock::Image { .. }));
         if let [ContentBlock::Text { text, .. }] = rest.as_slice() {
             images.extend(attached.into_iter().filter_map(|block| match block {
-                ContentBlock::Image { source } => Some(source.clone()),
+                ContentBlock::Image { source, .. } => Some(source.clone()),
                 _ => None,
             }));
             return Ok(text.clone());
@@ -120,14 +120,16 @@ fn render_block(
     images: &mut Vec<ImageSource>,
 ) -> Result<(), BackendError> {
     match block {
-        ContentBlock::Image { source } => {
+        ContentBlock::Image { source, .. } => {
             images.push(source.clone());
             let _ = writeln!(out, "<image index=\"{}\"/>", images.len());
         }
         ContentBlock::Text { text, .. } => {
             let _ = writeln!(out, "{text}");
         }
-        ContentBlock::ToolUse { id, name, input } => {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => {
             let input = serde_json::to_string(input)
                 .map_err(|_| BackendError::new(FailureKind::InvalidRequest, "tool_input"))?;
             let _ = writeln!(
@@ -141,11 +143,13 @@ fn render_block(
             tool_use_id,
             content,
             is_error,
+            ..
         } => {
             let _ = writeln!(
                 out,
-                "<tool_result id=\"{}\" error=\"{is_error}\">{content}</tool_result>",
-                attribute(tool_use_id)
+                "<tool_result id=\"{}\" error=\"{is_error}\">{}</tool_result>",
+                attribute(tool_use_id),
+                content.text()
             );
         }
     }
@@ -250,6 +254,7 @@ pub fn decision(
             id: tool_use_id(),
             name: name.to_owned(),
             input,
+            cache_control: None,
         });
     }
     Ok((content, StopReason::ToolUse))
@@ -267,7 +272,9 @@ fn tool_use_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_chat::types::{CacheControl, CacheKind};
+    use crate::tool_chat::types::{
+        CacheControl, ResultBlock, SystemBlock, SystemPrompt, ToolResultContent,
+    };
 
     fn tool() -> ToolSpec {
         ToolSpec {
@@ -340,7 +347,6 @@ mod tests {
             }],
             tools: vec![tool()],
             max_tokens: None,
-            system_cache: None,
             output_schema: Some(output_schema.clone()),
         };
         let rendered = prompt(&request).expect("valid structured output");
@@ -413,54 +419,80 @@ mod tests {
 
     #[test]
     fn cache_markers_leave_the_emulated_prompt_unchanged() {
-        let marker = Some(CacheControl {
-            kind: CacheKind::Ephemeral,
-        });
-        let plain = ToolChatRequest {
-            system: "sys".into(),
-            system_cache: None,
-            messages: vec![
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "earlier".into(),
+        fn conversation(marker: Option<CacheControl>) -> ToolChatRequest {
+            let text = |text: &str| ContentBlock::Text {
+                text: text.into(),
+                cache_control: marker,
+            };
+            ToolChatRequest {
+                system: SystemPrompt::Blocks(vec![
+                    SystemBlock::Text {
+                        text: "sys".into(),
+                        cache_control: marker,
+                    },
+                    SystemBlock::Text {
+                        text: "ctx".into(),
                         cache_control: None,
-                    }],
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::Text {
-                        text: "answer".into(),
-                        cache_control: None,
-                    }],
-                },
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "question".into(),
-                        cache_control: None,
-                    }],
-                },
-            ],
-            tools: vec![tool()],
-            max_tokens: None,
-            output_schema: None,
-        };
-        let mut marked = plain.clone();
-        marked.system_cache = marker;
-        marked.tools[0].cache_control = marker;
-        marked.messages[1].content = vec![ContentBlock::Text {
-            text: "answer".into(),
-            cache_control: marker,
-        }];
-        let (plain, marked) = (
-            prompt(&plain).expect("prompt"),
-            prompt(&marked).expect("prompt"),
-        );
+                    },
+                ]),
+                messages: vec![
+                    Message {
+                        role: Role::User,
+                        content: vec![text("earlier")],
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: "toolu_1".into(),
+                            name: "hero_lookup".into(),
+                            input: json!({"hero": "Haze"}),
+                            cache_control: marker,
+                        }],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_use_id: "toolu_1".into(),
+                            content: ToolResultContent::Blocks(vec![
+                                ResultBlock::Text {
+                                    text: "Haze".into(),
+                                    cache_control: marker,
+                                },
+                                ResultBlock::Text {
+                                    text: "assassin".into(),
+                                    cache_control: None,
+                                },
+                            ]),
+                            is_error: false,
+                            cache_control: marker,
+                        }],
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![text("answer")],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![text("question")],
+                    },
+                ],
+                tools: vec![ToolSpec {
+                    cache_control: marker,
+                    ..tool()
+                }],
+                max_tokens: None,
+                output_schema: None,
+            }
+        }
+        let plain = prompt(&conversation(None)).expect("prompt");
+        let marked = prompt(&conversation(Some(CacheControl::ephemeral()))).expect("prompt");
         assert_eq!(marked.system, plain.system);
         assert_eq!(marked.user, plain.user);
         assert_eq!(marked.schema, plain.schema);
+        assert!(plain.system.starts_with("sys\n\nctx\n\n"));
+        assert!(plain.user.contains(">Haze\nassassin</tool_result>"));
         assert!(!marked.system.contains("cache_control"));
+        assert!(!marked.user.contains("cache_control"));
     }
 
     #[test]
@@ -476,7 +508,6 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens: None,
-            system_cache: None,
             output_schema: None,
         };
         let rendered = prompt(&single).expect("prompt");
@@ -490,6 +521,7 @@ mod tests {
                 id: "toolu_1".into(),
                 name: "hero_lookup".into(),
                 input: json!({"hero": "Haze"}),
+                cache_control: None,
             }],
         });
         round.messages.push(Message {
@@ -498,6 +530,7 @@ mod tests {
                 tool_use_id: "toolu_1".into(),
                 content: "Haze is an assassin".into(),
                 is_error: false,
+                cache_control: None,
             }],
         });
         let rendered = prompt(&round).expect("prompt");

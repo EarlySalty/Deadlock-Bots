@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dl_ai::tool_chat::{
-    CacheControl, FailureKind, Message, RouteError, Routed, SlotRouter, StopReason,
+    FailureKind, Message, RouteError, Routed, SlotRouter, StopReason, SystemPrompt,
     ToolChatRequest, ToolSpec,
 };
 use serde::Deserialize;
@@ -35,23 +35,8 @@ struct WireRequest {
     slot: Option<String>,
     #[serde(default)]
     output_schema: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SystemPrompt {
-    Text(String),
-    Blocks(Vec<SystemBlock>),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum SystemBlock {
-    Text {
-        text: String,
-        #[serde(default)]
-        cache_control: Option<CacheControl>,
-    },
+    #[serde(default)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -59,25 +44,6 @@ enum SystemBlock {
 enum ToolChoice {
     Auto,
     None,
-}
-
-impl SystemPrompt {
-    fn into_parts(self) -> (String, Option<CacheControl>) {
-        match self {
-            Self::Text(text) => (text, None),
-            Self::Blocks(blocks) => {
-                let cache = blocks
-                    .iter()
-                    .find_map(|SystemBlock::Text { cache_control, .. }| *cache_control);
-                let text = blocks
-                    .into_iter()
-                    .map(|SystemBlock::Text { text, .. }| text)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                (text, cache)
-            }
-        }
-    }
 }
 
 pub fn app(router: Arc<SlotRouter>, max_request_bytes: usize) -> Router {
@@ -127,18 +93,18 @@ fn into_request(wire: WireRequest) -> Result<ToolChatRequest, &'static str> {
         Some(ToolChoice::None) => Vec::new(),
         Some(ToolChoice::Auto) | None => wire.tools,
     };
-    let (system, system_cache) = wire
-        .system
-        .map(SystemPrompt::into_parts)
-        .unwrap_or_default();
-    Ok(ToolChatRequest {
-        system,
-        system_cache,
+    if wire.cache_control.is_some() {
+        return Err("top-level cache_control is not supported; mark the content blocks instead");
+    }
+    let request = ToolChatRequest {
+        system: wire.system.unwrap_or_default(),
         messages: wire.messages,
         tools,
         max_tokens: wire.max_tokens,
         output_schema: wire.output_schema,
-    })
+    };
+    request.check_cache_markers()?;
+    Ok(request)
 }
 
 fn failure_response(failure: RouteError) -> Response {
@@ -302,6 +268,7 @@ mod tests {
                         id: "toolu_1".into(),
                         name: "lookup".into(),
                         input: json!({"q": "x"}),
+                        cache_control: None,
                     }],
                     StopReason::ToolUse,
                 )
@@ -458,65 +425,97 @@ mod tests {
         assert_eq!(second["stop_reason"], "end_turn");
         assert_eq!(second["content"], json!([{"type": "text", "text": "done"}]));
         let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
-        assert_eq!(seen[0].system, "sys");
+        assert_eq!(seen[0].system.text(), "sys");
         assert_eq!(seen[0].max_tokens, Some(50));
         assert_eq!(seen[0].tools.len(), 1);
         assert_eq!(seen[0].output_schema, None);
+    }
+
+    fn anthropic_wire(request: &ToolChatRequest) -> Value {
+        dl_ai::tool_chat::wire_request(
+            request,
+            &CallTarget {
+                model: "m".into(),
+                max_tokens: 5,
+            },
+        )
+    }
+
+    async fn rejection(app: &Router, body: Value) -> (StatusCode, Value) {
+        let (status, _, reply) = post(app, Some("brain_answer"), body).await;
+        (status, reply["error"]["message"].clone())
     }
 
     #[tokio::test]
     async fn prompt_cache_markers_reach_the_anthropic_wire_and_cache_usage_comes_back() {
         let (app, backend) = test_app();
         let marker = json!({"type": "ephemeral"});
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        let image = json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="});
         let (status, _, reply) = post(
             &app,
             Some("brain_answer"),
             json!({"max_tokens": 50,
-                "system": [{"type": "text", "text": "sys", "cache_control": marker}],
+                "system": [
+                    {"type": "text", "text": "persona", "cache_control": hour},
+                    {"type": "text", "text": "per request"}
+                ],
                 "tools": [
                     {"name": "first", "input_schema": {"type": "object"}},
-                    {"name": "lookup", "input_schema": {"type": "object"}, "cache_control": marker}
+                    {"name": "lookup", "input_schema": {"type": "object"}, "cache_control": hour}
                 ],
                 "messages": [
-                    {"role": "user", "content": "earlier"},
+                    {"role": "user", "content": [{"type": "image", "source": image, "cache_control": marker}, {"type": "text", "text": "q"}]},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "row", "cache_control": marker},
+                        {"type": "text", "text": "tail"}
+                    ]}]},
+                    {"role": "user", "content": "next"}
+                ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(reply["usage"]["cache_read_input_tokens"], 900);
+        let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
+        let wire = anthropic_wire(&seen[0]);
+        assert_eq!(
+            wire["system"],
+            json!([
+                {"type": "text", "text": "persona", "cache_control": hour},
+                {"type": "text", "text": "per request"}
+            ])
+        );
+        assert_eq!(wire["tools"][1]["cache_control"], hour);
+        assert_eq!(wire["messages"][0]["content"][0]["cache_control"], marker);
+        assert_eq!(
+            wire["messages"][2]["content"][0]["content"],
+            json!([{"type": "text", "text": "row", "cache_control": marker}, {"type": "text", "text": "tail"}])
+        );
+        assert_eq!(wire.to_string().matches("cache_control").count(), 4);
+
+        let (status, _, _) = post(
+            &app,
+            Some("brain_answer"),
+            json!({"max_tokens": 50,
+                "messages": [
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}, "cache_control": marker}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "row", "cache_control": marker}]},
                     {"role": "assistant", "content": [{"type": "text", "text": "answer", "cache_control": marker}]},
-                    {"role": "user", "content": "q"}
+                    {"role": "user", "content": "next"}
                 ]}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply["usage"]["cache_creation_input_tokens"], 40);
-        assert_eq!(reply["usage"]["cache_read_input_tokens"], 900);
         let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
-        let wire = dl_ai::tool_chat::wire_request(
-            &seen[0],
-            &CallTarget {
-                model: "m".into(),
-                max_tokens: 5,
-            },
-        );
-        assert_eq!(
-            wire["system"],
-            json!([{"type": "text", "text": "sys", "cache_control": marker}])
-        );
-        assert_eq!(wire["tools"][1]["cache_control"], marker);
-        assert_eq!(
-            wire["messages"][1]["content"],
-            json!([{"type": "text", "text": "answer", "cache_control": marker}])
-        );
-        assert_eq!(wire.to_string().matches("cache_control").count(), 3);
-        for forged in [
-            json!({"type": "ephemeral", "ttl": "1h"}),
-            json!({"type": "persistent"}),
-        ] {
-            let (status, _, _) = post(
-                &app,
-                Some("brain_answer"),
-                json!({"max_tokens": 5, "system": [{"type": "text", "text": "sys", "cache_control": forged}], "messages": [{"role": "user", "content": "q"}]}),
-            )
-            .await;
-            assert!(status.is_client_error(), "{forged}");
-        }
+        let wire = anthropic_wire(seen.last().expect("request"));
+        assert_eq!(wire["messages"][1]["content"][0]["cache_control"], marker);
+        assert_eq!(wire["messages"][2]["content"][0]["cache_control"], marker);
+        assert_eq!(wire["messages"][2]["content"][0]["content"], "row");
+        assert_eq!(wire["messages"][3]["content"][0]["cache_control"], marker);
+
         let (status, _, _) = post(
             &app,
             Some("brain_answer"),
@@ -525,15 +524,96 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
-        let plain = dl_ai::tool_chat::wire_request(
-            seen.last().expect("request"),
-            &CallTarget {
-                model: "m".into(),
-                max_tokens: 5,
-            },
-        );
+        let plain = anthropic_wire(seen.last().expect("request"));
         assert_eq!(plain["system"], "sys");
         assert!(!plain.to_string().contains("cache_control"));
+    }
+
+    #[tokio::test]
+    async fn requests_anthropic_would_reject_for_their_cache_markers_fail_at_the_gateway() {
+        let (app, backend) = test_app();
+        let marker = json!({"type": "ephemeral"});
+        let text = |cache: &Value| json!({"type": "text", "text": "t", "cache_control": cache});
+        let user = |blocks: Vec<Value>| json!([{"role": "user", "content": blocks}]);
+        let cases = [
+            (
+                json!({"max_tokens": 5, "messages": user(vec![text(&marker); 5])}),
+                "at most 4 cache_control breakpoints are allowed per request",
+            ),
+            (
+                json!({"max_tokens": 5, "messages": user(vec![text(&json!({"type": "ephemeral", "ttl": "2h"}))])}),
+                "cache_control ttl must be \"5m\" or \"1h\"",
+            ),
+            (
+                json!({"max_tokens": 5, "system": [text(&json!({"type": "persistent"}))], "messages": user(vec![text(&json!(null))])}),
+                "cache_control type must be \"ephemeral\"",
+            ),
+            (
+                json!({"max_tokens": 5, "system": [text(&marker)], "messages": user(vec![text(&json!({"type": "ephemeral", "ttl": "1h"}))])}),
+                "a cache_control with ttl \"1h\" must not follow a 5m breakpoint (tools, system, messages order)",
+            ),
+            (
+                json!({"max_tokens": 5, "messages": user(vec![json!({"type": "text", "text": "", "cache_control": marker})])}),
+                "cache_control cannot be set on an empty text block",
+            ),
+            (
+                json!({"max_tokens": 5, "cache_control": marker, "messages": user(vec![text(&json!(null))])}),
+                "top-level cache_control is not supported; mark the content blocks instead",
+            ),
+        ];
+        for (body, expected) in cases {
+            let (status, message) = rejection(&app, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(message, expected, "{body}");
+        }
+        for unknown in [
+            json!({"type": "text", "text": "t", "cache": marker}),
+            json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "t", "cache": marker}]}),
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}, "cache": marker}),
+        ] {
+            let (status, _) = rejection(
+                &app,
+                json!({"max_tokens": 5, "messages": user(vec![unknown.clone()])}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
+        }
+        let (status, _) = rejection(
+            &app,
+            json!({"max_tokens": 5, "system": [{"type": "text", "text": "s", "cache": marker}], "messages": user(vec![text(&json!(null))])}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(backend.seen.lock().map(|s| s.is_empty()).unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn the_brain_request_shape_is_served_with_its_three_markers() {
+        let (app, backend) = test_app();
+        let marker = json!({"type": "ephemeral"});
+        let (status, _, _) = post(
+            &app,
+            Some("brain_answer"),
+            json!({"max_tokens": 50,
+                "system": [{"type": "text", "text": "grounded rules", "cache_control": marker}],
+                "tools": [
+                    {"name": "find_entity", "description": "d", "input_schema": {"type": "object"}},
+                    {"name": "lookup", "description": "d", "input_schema": {"type": "object"}, "cache_control": marker}
+                ],
+                "messages": [
+                    {"role": "user", "content": "earlier question"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "earlier answer", "cache_control": marker}]},
+                    {"role": "user", "content": "evidence and question"}
+                ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
+        let wire = anthropic_wire(&seen[0]);
+        assert_eq!(wire.to_string().matches("cache_control").count(), 3);
+        assert_eq!(wire["system"][0]["cache_control"], marker);
+        assert_eq!(wire["tools"][1]["cache_control"], marker);
+        assert_eq!(wire["messages"][1]["content"][0]["cache_control"], marker);
     }
 
     #[tokio::test]

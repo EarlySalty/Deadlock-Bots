@@ -473,7 +473,7 @@ mod tests {
 
     fn request(max_tokens: Option<u32>) -> ToolChatRequest {
         ToolChatRequest {
-            system: String::new(),
+            system: String::new().into(),
             messages: vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -483,7 +483,6 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens,
-            system_cache: None,
             output_schema: None,
         }
     }

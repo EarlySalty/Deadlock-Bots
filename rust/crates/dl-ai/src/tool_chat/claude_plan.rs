@@ -628,7 +628,6 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens: None,
-            system_cache: None,
             output_schema: None,
         };
         let response = backend
