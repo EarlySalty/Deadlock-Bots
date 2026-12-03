@@ -11,7 +11,7 @@ SET team_formation = CASE WHEN invite_mode = 'solo_only' THEN 'orga' ELSE 'playe
 WHERE team_formation IS NULL;
 
 ALTER TABLE turnier.tournaments
-    ALTER COLUMN team_formation SET DEFAULT 'orga',
+    ALTER COLUMN team_formation DROP DEFAULT,
     ALTER COLUMN team_formation SET NOT NULL;
 
 ALTER TABLE turnier.tournaments DROP CONSTRAINT IF EXISTS tournaments_team_formation_check;
@@ -59,8 +59,25 @@ SET team_formation = CASE WHEN invite_mode = 'solo_only' THEN 'orga' ELSE 'playe
 WHERE team_formation IS NULL;
 
 ALTER TABLE turnier.tournament_presets
-    ALTER COLUMN team_formation SET DEFAULT 'orga',
+    ALTER COLUMN team_formation DROP DEFAULT,
     ALTER COLUMN team_formation SET NOT NULL;
+
+CREATE OR REPLACE FUNCTION turnier.fill_legacy_team_formation()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF NEW.team_formation IS NULL THEN
+        NEW.team_formation = CASE WHEN NEW.invite_mode = 'solo_only' THEN 'orga' ELSE 'players' END;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER tournaments_fill_legacy_team_formation
+    BEFORE INSERT ON turnier.tournaments
+    FOR EACH ROW EXECUTE FUNCTION turnier.fill_legacy_team_formation();
+CREATE OR REPLACE TRIGGER tournament_presets_fill_legacy_team_formation
+    BEFORE INSERT ON turnier.tournament_presets
+    FOR EACH ROW EXECUTE FUNCTION turnier.fill_legacy_team_formation();
 
 CREATE UNIQUE INDEX IF NOT EXISTS tournament_presets_preset_key_key
     ON turnier.tournament_presets (preset_key) WHERE preset_key IS NOT NULL;

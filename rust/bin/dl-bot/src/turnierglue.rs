@@ -20,6 +20,8 @@ const COMMUNITY_MOD_ROLE_ID: u64 = 1_401_891_955_931_222_110;
 const GOLD: u64 = 0xC8A86B;
 const COMPONENTS_V2: u64 = 32_768;
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
+pub(crate) const INTERNAL_API_ERROR: &str =
+    "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const PREFIX: &str = "turnier-proposal:";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -254,22 +256,26 @@ impl TurnierClient {
 
     async fn request(&self, request: reqwest::RequestBuilder) -> Result<ProposalEnvelope, String> {
         if self.token.trim().is_empty() {
-            return Err("TURNIER_INTERNAL_API_TOKEN fehlt".to_string());
+            tracing::warn!("Interne Turnier-API ohne Zugriffstoken");
+            return Err(INTERNAL_API_ERROR.to_string());
         }
         let response = request
             .header(INTERNAL_TOKEN_HEADER, &self.token)
             .send()
             .await
-            .map_err(|error| format!("Turnier-API nicht erreichbar: {error}"))?;
+            .map_err(|error| {
+                tracing::warn!(error = %error.without_url(), "Interne Turnier-API nicht erreichbar");
+                INTERNAL_API_ERROR.to_string()
+            })?;
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("Turnier-API-Antwort unlesbar: {error}"))?;
         if !status.is_success() {
-            return Err(format!("Turnier-API {status}: {}", short(&body, 300)));
+            tracing::warn!(%status, "Interne Turnier-API hat die Anfrage abgelehnt");
+            return Err(INTERNAL_API_ERROR.to_string());
         }
-        serde_json::from_str(&body).map_err(|error| format!("Turnier-API-JSON ungültig: {error}"))
+        response.json().await.map_err(|error| {
+            tracing::warn!(error = %error.without_url(), "Antwort der internen Turnier-API unlesbar");
+            INTERNAL_API_ERROR.to_string()
+        })
     }
 }
 
@@ -1116,6 +1122,35 @@ fn short(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proposal_api_failure_hides_the_response_body_and_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local test listener");
+        let address = listener.local_addr().expect("local test address");
+        let app = axum::Router::new().route(
+            "/internal/turnier/v1/proposals/42",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "internal fixture detail",
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("test server");
+        });
+        let base = format!("http://{address}");
+        for token in ["", "invalid"] {
+            let client = TurnierClient::new(base.clone(), token.to_string());
+            assert_eq!(
+                client.get(42).await.err().as_deref(),
+                Some(INTERNAL_API_ERROR)
+            );
+        }
+        server.abort();
+    }
 
     fn config() -> Value {
         json!({
