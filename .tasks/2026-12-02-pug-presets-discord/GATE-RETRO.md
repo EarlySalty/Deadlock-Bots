@@ -21,3 +21,21 @@
 ## Second opinion
 
 Fable confirmed the two blockers and the single-message limit. Pack whole teams, list the omitted count, and link to the complete roster when the URL is valid. The announcement will ping only the players it shows. A second public message requires a separate anchor contract. The companion routes confirm both error envelopes, the creation flag and the mirror filter. The live preset table is empty and its identity sequence has no conflicting ID. The final pass also gives blank preset names a usable select label.
+
+## Root cause record, round fixes 2026-12-03
+
+### PUG user columns missing from privacy export and erasure
+
+- Mechanism: `turnier.captain_pick_pool.discord_id/picked_by` and `turnier.pug_requests.requested_by/requested_name/decided_by` were created without entries in `dl-community/src/privacy.rs`, so a member's export missed them and erasure kept them.
+- Why possible: the privacy contract scanner `is_user_id_like_column` only matched `user_id` and `discord_id` style names. Actor columns ending in `_by` passed unchecked. `decided_by` was also forced non-null by the decision CHECK, so it could not be nulled.
+- Why unnoticed: the scanner test was green because it could not see the class.
+- Fix: the scanner now treats every `*_by` column as a user reference. The PUG tables are registered (requests and pool rows of the member are deleted, `decided_by` and `picked_by` are nulled). The unapplied migration relaxes the CHECK so `decided_by` may be null after a decision. `pug_anfragen_und_pick_pool_werden_exportiert_und_geloescht` proves export and erasure.
+- Twins: 15 older `_by` columns surfaced by the wider scanner are listed in `legacy_actor_column_backlog()` and tracked in claude-config `orchestrierung/OFFENE-URSACHEN.md`: bot.customgames_tournament_teams.created_by, bot.tournament_periods.created_by, clips.clip_templates_global.created_by, coaching.coach_applications.reviewed_by, coaching.suggestion_log.respond_by, core.user_mod_tags.set_by, tierlist.meta_tier_history.changed_by, turnier.draft_actions.taken_by, turnier.draft_sessions.started_by, turnier.match_casters.assigned_by, turnier.match_result_reports.reported_by, turnier.match_result_reports.resolved_by, turnier.tournament_casters.assigned_by, turnier.tournament_presets.created_by, turnier.tournaments.created_by. A test fails once any of them is registered, so the list cannot go stale.
+
+### Retired team card stayed active
+
+- Mechanism: `pugglue/sync.rs` `retire` skipped `Slot::Teams` on purpose to keep the public team post, but never edited it, so a deleted or archived tournament left an active roster card.
+- Why possible: keeping the post and closing it were treated as one decision.
+- Why unnoticed: the retire test asserted only that request and lobby messages were deleted.
+- Fix: `close_teams` edits the card to `retired_teams` (no components) and then drops the anchor. Test `gone_entities_delete_messages_and_anchors_and_close_team_posts`.
+- Twins: every other slot in `retire` deletes its message; the request card and captain pick card were checked and are deleted. The guest pick filter in `render.rs` and `handler.rs` was the same id-shape class as the Turniere guest fix.
