@@ -1182,6 +1182,8 @@ async fn malformed_pug_replies_have_safe_diagnostic_categories() {
                 ),
                 Some("empty-error") => (StatusCode::BAD_REQUEST, ""),
                 Some("short-error") => (StatusCode::NOT_FOUND, r#"{}"#),
+                Some("message-only") => (StatusCode::CONFLICT, r#"{"message":"private-fixture"}"#),
+                Some("code-only") => (StatusCode::CONFLICT, r#"{"error":"stale_turn"}"#),
                 _ => (
                     StatusCode::CONFLICT,
                     r#"{"error":"closed","message":"Das PUG ist schon geschlossen."}"#,
@@ -1196,6 +1198,8 @@ async fn malformed_pug_replies_have_safe_diagnostic_categories() {
         ("bad-success", "malformed_success"),
         ("empty-error", "malformed_rejection"),
         ("short-error", "malformed_rejection"),
+        ("message-only", "malformed_rejection"),
+        ("code-only", "malformed_rejection"),
         ("ordinary", "business_rejection"),
     ] {
         let client = PugClient::new(
@@ -1214,6 +1218,7 @@ async fn malformed_pug_replies_have_safe_diagnostic_categories() {
             crate::turnierglue::INTERNAL_API_ERROR
         };
         assert_eq!(error.user_message(), expected);
+        assert_eq!(error.is_turn_conflict(), token == "ordinary");
     }
     server.abort();
 }
