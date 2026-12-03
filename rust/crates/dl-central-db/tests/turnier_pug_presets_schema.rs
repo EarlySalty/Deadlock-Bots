@@ -6,6 +6,8 @@ use sqlx::PgPool;
 const MIGRATION: &str = include_str!("../migrations/20261202170000_turnier_pug_presets.sql");
 
 const PRE_STATE: &str = r#"
+DROP TRIGGER tournaments_fill_legacy_team_formation ON turnier.tournaments;
+DROP TRIGGER tournament_presets_fill_legacy_team_formation ON turnier.tournament_presets;
 DROP TABLE turnier.discord_message_anchors;
 DROP TABLE turnier.captain_pick_pool;
 DROP TABLE turnier.captain_pick_sessions;
@@ -323,17 +325,21 @@ async fn upgrade_backfills_legacy_rows_and_is_rerunnable() {
     assert_eq!(tournament_formation(pool, solo).await.0, "orga");
     assert_eq!(tournament_formation(pool, teams).await.0, "players");
 
-    for invite_mode in ["solo_only", "always"] {
+    for (invite_mode, expected) in [
+        ("solo_only", "orga"),
+        ("always", "players"),
+        ("window", "players"),
+    ] {
         let tournament = insert_legacy_tournament(pool, "Altschreiber", invite_mode).await;
         let preset = insert_legacy_preset(pool, "Altschreiber", invite_mode).await;
         assert_eq!(
             tournament_formation(pool, tournament).await.0,
-            "orga",
+            expected,
             "{invite_mode}"
         );
         assert_eq!(
             preset_row(pool, preset).await,
-            ("routine".to_string(), "orga".to_string(), false),
+            ("routine".to_string(), expected.to_string(), false),
             "{invite_mode}"
         );
     }
@@ -346,7 +352,7 @@ fn migration_matches_reviewed_contract() {
     for needle in [
         "SET LOCAL lock_timeout = '5s';",
         "ADD COLUMN IF NOT EXISTS discord_mirror BOOLEAN NOT NULL DEFAULT false",
-        "ALTER COLUMN team_formation SET DEFAULT 'orga',",
+        "CREATE OR REPLACE FUNCTION turnier.fill_legacy_team_formation()",
         "CHECK (team_formation IN ('auto', 'captain_pick', 'players', 'orga'))",
         "ON CONFLICT (preset_key) WHERE preset_key IS NOT NULL DO NOTHING",
         "CREATE UNIQUE INDEX IF NOT EXISTS pug_requests_open_per_member_time",

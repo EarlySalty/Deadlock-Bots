@@ -3,10 +3,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::turnierglue::INTERNAL_API_ERROR as FALLBACK_MESSAGE;
+
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 const BASE_PATH: &str = "/internal/turnier/v1/pug";
-const FALLBACK_MESSAGE: &str =
-    "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Preset {
