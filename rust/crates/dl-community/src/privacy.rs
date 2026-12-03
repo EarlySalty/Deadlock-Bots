@@ -1140,6 +1140,20 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "turnier_pug_requests",
+        "requested_by",
+        "turnier.pug_requests",
+        "requested_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "turnier_captain_pick_pool",
+        "discord_id",
+        "turnier.captain_pick_pool",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "turnier_tournament_signups",
         "discord_id",
         "turnier.tournament_signups",
@@ -1221,6 +1235,20 @@ const USER_TABLES: &[TableSpec] = &[
 ];
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
+    TableSpec::new(
+        "turnier_pug_requests",
+        "decided_by",
+        "turnier.pug_requests",
+        "decided_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "turnier_captain_pick_pool",
+        "picked_by",
+        "turnier.captain_pick_pool",
+        "picked_by",
+        ColumnType::I64,
+    ),
     TableSpec::new(
         "clip_submissions",
         "submitted_by_twitch_user_id",
@@ -4769,6 +4797,7 @@ mod privacy_contract_tests {
     fn is_user_id_like_column(column: &str) -> bool {
         column == "user_id"
             || column.ends_with("_user_id")
+            || column.ends_with("_by")
             || column == "discord_id"
             || column == "member_id"
             || column == "owner_id"
@@ -5077,14 +5106,54 @@ mod privacy_contract_tests {
         }));
     }
 
+    fn legacy_actor_column_backlog() -> BTreeSet<(String, String)> {
+        [
+            ("bot.customgames_tournament_teams", "created_by"),
+            ("bot.tournament_periods", "created_by"),
+            ("clips.clip_templates_global", "created_by"),
+            ("coaching.coach_applications", "reviewed_by"),
+            ("coaching.suggestion_log", "respond_by"),
+            ("core.user_mod_tags", "set_by"),
+            ("tierlist.meta_tier_history", "changed_by"),
+            ("turnier.draft_actions", "taken_by"),
+            ("turnier.draft_sessions", "started_by"),
+            ("turnier.match_casters", "assigned_by"),
+            ("turnier.match_result_reports", "reported_by"),
+            ("turnier.match_result_reports", "resolved_by"),
+            ("turnier.tournament_casters", "assigned_by"),
+            ("turnier.tournament_presets", "created_by"),
+            ("turnier.tournaments", "created_by"),
+        ]
+        .into_iter()
+        .map(|(relation, column)| (relation.to_string(), column.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn legacy_actor_column_backlog_enthaelt_nur_ungeregelte_spalten() {
+        let schema_tables = migration_user_id_columns();
+        let privacy_tables = privacy_user_table_columns();
+        let allowlist = privacy_contract_allowlist();
+        let stale = legacy_actor_column_backlog()
+            .into_iter()
+            .filter(|entry| {
+                !schema_tables.contains(entry)
+                    || privacy_tables.contains(entry)
+                    || allowlist.contains(entry)
+            })
+            .collect::<Vec<_>>();
+        assert!(stale.is_empty(), "Backlog-Einträge veraltet: {stale:?}");
+    }
+
     #[test]
     fn alle_migration_user_id_spalten_sind_im_privacy_vertrag() {
         let schema_tables = migration_user_id_columns();
         let privacy_tables = privacy_user_table_columns();
         let allowlist = privacy_contract_allowlist();
+        let backlog = legacy_actor_column_backlog();
         let missing = schema_tables
             .difference(&privacy_tables)
-            .filter(|entry| !allowlist.contains(*entry))
+            .filter(|entry| !allowlist.contains(*entry) && !backlog.contains(*entry))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -5184,6 +5253,134 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn pug_anfragen_und_pick_pool_werden_exportiert_und_geloescht() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        let tournament: i64 = sqlx::query_scalar(
+            "INSERT INTO turnier.tournaments
+                (name, status, team_size, bracket_format, created_by, created_at, updated_at,
+                 invite_mode, tournament_mode, series_format, exclude_from_leaderboard,
+                 tournament_game_mode, auto_lobby_enabled, is_test, match_objective,
+                 no_show_grace_minutes, source)
+             VALUES ('PUG', 'checkin', 2, 'single_elimination', 1, now(), now(),
+                     'solo_only', 'bracket_only', 1, false, 'standard', true, false, 'auto', 10, 'manual')
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("tournament");
+        let preset: i64 = sqlx::query_scalar(
+            "SELECT id FROM turnier.tournament_presets WHERE preset_key IS NOT NULL ORDER BY id LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("preset");
+        sqlx::query(
+            "INSERT INTO turnier.pug_requests (preset_id, requested_by, requested_name, start_at)
+             VALUES ($1, 42, 'Privacy', now() + interval '1 day')",
+        )
+        .bind(preset)
+        .execute(pool)
+        .await
+        .expect("own request");
+        sqlx::query(
+            "INSERT INTO turnier.pug_requests
+                (preset_id, requested_by, requested_name, start_at, state, decided_by, decided_at)
+             VALUES ($1, 99, 'Keep', now() + interval '1 day', 'declined', 42, now())",
+        )
+        .bind(preset)
+        .execute(pool)
+        .await
+        .expect("decided request");
+        let team: i64 = sqlx::query_scalar(
+            "INSERT INTO turnier.teams
+                (tournament_id, name, name_key, captain_discord_id, created_at, recruitment_status)
+             VALUES ($1, 'Team', 'team', 42, now(), 'closed')
+             RETURNING id",
+        )
+        .bind(tournament)
+        .fetch_one(pool)
+        .await
+        .expect("team");
+        let signups: Vec<(i64, i64)> = sqlx::query_as(
+            "INSERT INTO turnier.tournament_signups (tournament_id, discord_id, signed_up_at)
+             VALUES ($1, 42, now()), ($1, 99, now())
+             RETURNING discord_id, id",
+        )
+        .bind(tournament)
+        .fetch_all(pool)
+        .await
+        .expect("signups");
+        sqlx::query(
+            "INSERT INTO turnier.captain_pick_sessions
+                (tournament_id, team_order, total_turns, pick_seconds, turn_deadline)
+             VALUES ($1, ARRAY[$2, $2]::BIGINT[], 2, 120, now() + interval '2 minutes')",
+        )
+        .bind(tournament)
+        .bind(team)
+        .execute(pool)
+        .await
+        .expect("session");
+        for (discord_id, signup_id) in signups {
+            let picked = discord_id == 99;
+            sqlx::query(
+                "INSERT INTO turnier.captain_pick_pool
+                    (tournament_id, discord_id, signup_id, score, signup_order,
+                     picked_turn, picked_team_id, pick_source, picked_by, picked_at)
+                 VALUES ($1, $2, $3, 1.0, 0,
+                         CASE WHEN $4 THEN 0 END, CASE WHEN $4 THEN $5 END,
+                         CASE WHEN $4 THEN 'captain' END, CASE WHEN $4 THEN 42 END,
+                         CASE WHEN $4 THEN now() END)",
+            )
+            .bind(tournament)
+            .bind(discord_id)
+            .bind(signup_id)
+            .bind(picked)
+            .bind(team)
+            .execute(pool)
+            .await
+            .expect("pool row");
+        }
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for (key, expected) in [
+            ("turnier_pug_requests.requested_by", 1),
+            ("turnier_pug_requests.decided_by", 1),
+            ("turnier_captain_pick_pool.discord_id", 1),
+            ("turnier_captain_pick_pool.picked_by", 1),
+        ] {
+            let rows = exported["tables"][key].as_array().expect(key);
+            assert_eq!(rows.len(), expected, "{key}");
+        }
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let own_requests: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM turnier.pug_requests WHERE requested_by = 42")
+                .fetch_one(pool)
+                .await
+                .expect("own requests");
+        assert_eq!(own_requests, 0);
+        let decided: Vec<(i64, Option<i64>, String)> =
+            sqlx::query_as("SELECT requested_by, decided_by, state FROM turnier.pug_requests")
+                .fetch_all(pool)
+                .await
+                .expect("remaining requests");
+        assert_eq!(decided, vec![(99, None, "declined".to_string())]);
+        let pool_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT discord_id, picked_by FROM turnier.captain_pick_pool WHERE tournament_id = $1",
+        )
+        .bind(tournament)
+        .fetch_all(pool)
+        .await
+        .expect("pool rows");
+        assert_eq!(pool_rows, vec![(99, None)]);
     }
 
     #[tokio::test]

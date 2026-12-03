@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use super::api::{ApiError, Preset, PugClient};
-use super::render::{escape, mention, pick_page, truncate};
+use super::render::{escape, mention, pick_page, player_ref, truncate};
 
 pub const PREFIX: &str = "pug:";
 pub const COMMAND: &str = "pug anfragen";
@@ -195,7 +195,7 @@ impl PugHandler {
         let Some(player) = interaction
             .values
             .first()
-            .filter(|value| mention(value).is_some())
+            .filter(|value| player_ref(value).is_some())
             .cloned()
         else {
             return BridgeReply::ephemeral_text("Bitte wähle einen Spieler aus.");
@@ -209,10 +209,11 @@ impl PugHandler {
         let result = self.client.act(tournament_id, &body).await;
         self.wake.notify_one();
         match result {
-            Ok(_) => BridgeReply::ephemeral_text(format!(
-                "Gewählt: {}",
-                mention(&player).unwrap_or_default()
-            )),
+            Ok(_) => BridgeReply::ephemeral_text(
+                mention(&player)
+                    .map(|member| format!("Gewählt: {member}"))
+                    .unwrap_or_else(|| "Gewählt.".to_string()),
+            ),
             Err(error) if error.is_turn_conflict() => BridgeReply::ephemeral_text(format!(
                 "{} Die Auswahl im Kanal wird gerade aktualisiert.",
                 error.user_message()

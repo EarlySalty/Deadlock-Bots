@@ -561,8 +561,12 @@ fn pick_team_blocks(pick: &CaptainPick) -> Vec<String> {
         .collect()
 }
 
+pub fn player_ref(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok().filter(|id| *id != 0)
+}
+
 fn pick_option(player: &Player) -> Option<Value> {
-    mention(&player.discord_id)?;
+    player_ref(&player.discord_id)?;
     let label = player
         .display_name
         .as_deref()
@@ -789,6 +793,16 @@ pub fn inactive_teams(tournament: &Tournament) -> Rendered {
         vec![
             text(format!("## Teams für {name}\n{reason}")),
             text(marker(Slot::Teams, tournament.id)),
+        ],
+        false,
+    )
+}
+
+pub fn retired_teams(tournament_id: i64) -> Rendered {
+    Rendered::new(
+        vec![
+            text("## Teams\nDieses Turnier ist nicht mehr verfügbar. Die Teamaufstellung gilt nicht mehr.".to_string()),
+            text(marker(Slot::Teams, tournament_id)),
         ],
         false,
     )
