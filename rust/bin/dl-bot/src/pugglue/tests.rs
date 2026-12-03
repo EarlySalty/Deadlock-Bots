@@ -833,6 +833,25 @@ fn pick_menu_offers_guest_players_from_the_pool() {
 }
 
 #[test]
+fn captain_pick_card_names_guest_members_and_guest_captains() {
+    let mut value = pick_value(2);
+    value["players"] = json!([
+        { "discord_id": "-9876", "display_name": "Gast Anna" },
+        { "discord_id": "-5555", "display_name": "Gast Ben" }
+    ]);
+    value["captain_pick"]["teams"] = json!([
+        { "team_id": 1, "name": "Team Anna", "captain_id": "11", "members": ["11", "-9876"], "rank_sum": 61.0 },
+        { "team_id": 2, "name": "Team Ben", "captain_id": "-5555", "members": ["-5555"], "rank_sum": 33.0 }
+    ]);
+    let rendered = render::captain_pick(&tournament(value)).expect("pick render");
+    let text = all_text(&rendered.body["components"]);
+    assert!(text.contains("<@11> (Captain), Gast Anna"), "{text}");
+    assert!(text.contains("Gast Ben (Captain)"), "{text}");
+    assert!(text.contains("Gast Ben ist dran."), "{text}");
+    assert!(!text.contains("Unbekannt"), "{text}");
+}
+
+#[test]
 fn pick_menu_rejects_stale_turns_other_captains_and_closed_picks() {
     let state = pick_state(30);
     assert!(render::pick_page(&state, 33, 2, 0)
@@ -893,7 +912,7 @@ fn team_announcement_pings_members_only_on_first_post() {
     assert_eq!(rendered.body["allowed_mentions"], json!({ "parse": [] }));
     let text = all_text(&rendered.body["components"]);
     assert!(text.contains("Team \\<\\@&123\\>"));
-    assert!(text.contains("not\\-a\\-snowflake") || text.contains("Unbekannt"));
+    assert!(text.contains("Unbekannt"));
 }
 
 fn large_teams(count: u64, name_padding: &str) -> Vec<Value> {
