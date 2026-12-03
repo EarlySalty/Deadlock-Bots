@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use super::api::{ApiError, Preset, PugClient};
-use super::render::{escape, mention, truncate};
+use super::render::{escape, mention, pick_page, truncate};
 
 pub const PREFIX: &str = "pug:";
 pub const COMMAND: &str = "pug anfragen";
@@ -39,6 +39,12 @@ impl InteractionHandler for PugHandler {
             }
             ["pug", "t", action, id] => self.act(&interaction, action, id).await,
             ["pug", "pick", id, turn, _chunk] => self.pick(&interaction, id, turn).await,
+            ["pug", "pickmenu", id, turn] => {
+                self.pick_menu(&interaction, id, turn, "0", false).await
+            }
+            ["pug", "pickpage", id, turn, page] => {
+                self.pick_menu(&interaction, id, turn, page, true).await
+            }
             _ => BridgeReply::ephemeral_text("Diese Schaltfläche ist veraltet."),
         }
     }
@@ -150,6 +156,38 @@ impl PugHandler {
         }
     }
 
+    async fn pick_menu(
+        &self,
+        interaction: &BridgeInteraction,
+        id: &str,
+        turn: &str,
+        page: &str,
+        in_place: bool,
+    ) -> BridgeReply {
+        let (Ok(tournament_id), Ok(turn_index), Ok(page)) = (
+            id.parse::<i64>(),
+            turn.parse::<i64>(),
+            page.parse::<usize>(),
+        ) else {
+            return BridgeReply::ephemeral_text("Diese Auswahl ist veraltet.");
+        };
+        let tournament = match self.client.tournament(tournament_id).await {
+            Ok(Some(tournament)) => tournament,
+            Ok(None) => {
+                return browse_reply(
+                    "Dieses Turnier ist nicht mehr im Captain-Pick.".to_string(),
+                    json!([]),
+                    in_place,
+                )
+            }
+            Err(error) => return failure(&error),
+        };
+        match pick_page(&tournament, interaction.user_id, turn_index, page) {
+            Ok(page) => browse_reply(page.content, page.components, in_place),
+            Err(message) => browse_reply(message, json!([]), in_place),
+        }
+    }
+
     async fn pick(&self, interaction: &BridgeInteraction, id: &str, turn: &str) -> BridgeReply {
         let (Ok(tournament_id), Ok(turn_index)) = (id.parse::<i64>(), turn.parse::<i64>()) else {
             return BridgeReply::ephemeral_text("Diese Auswahl ist veraltet.");
@@ -184,6 +222,17 @@ impl PugHandler {
     }
 }
 
+fn browse_reply(content: String, components: Value, in_place: bool) -> BridgeReply {
+    BridgeReply {
+        content: Some(content),
+        components: Some(components),
+        ephemeral: !in_place,
+        update_message: in_place,
+        allowed_mentions: Some(json!({ "parse": [] })),
+        ..BridgeReply::default()
+    }
+}
+
 fn actor_name(interaction: &BridgeInteraction) -> String {
     [&interaction.author_display_name, &interaction.author_name]
         .into_iter()
@@ -203,7 +252,7 @@ fn action_done_text(action: &str) -> Option<&'static str> {
 }
 
 fn failure(error: &ApiError) -> BridgeReply {
-    if error.status.is_none_or(|status| status >= 500) || error.code == "unauthorized" {
+    if error.status.is_none_or(|status| status >= 500) || error.is_unauthorized() {
         tracing::warn!(%error, "PUG-Aktion an der Turnier-API gescheitert");
     }
     let mut reply = BridgeReply::ephemeral_text(error.user_message());

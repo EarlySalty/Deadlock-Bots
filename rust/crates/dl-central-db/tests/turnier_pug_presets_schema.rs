@@ -199,7 +199,7 @@ async fn fresh_schema_seeds_four_quick_presets_and_new_tables() {
     let new_tournament = insert_legacy_tournament(pool, "Neu", "solo_only").await;
     assert_eq!(
         tournament_formation(pool, new_tournament).await,
-        ("auto".to_string(), "tournament".to_string(), 120, false)
+        ("orga".to_string(), "tournament".to_string(), 120, false)
     );
 
     for invalid in [
@@ -323,6 +323,21 @@ async fn upgrade_backfills_legacy_rows_and_is_rerunnable() {
     assert_eq!(tournament_formation(pool, solo).await.0, "orga");
     assert_eq!(tournament_formation(pool, teams).await.0, "players");
 
+    for invite_mode in ["solo_only", "always"] {
+        let tournament = insert_legacy_tournament(pool, "Altschreiber", invite_mode).await;
+        let preset = insert_legacy_preset(pool, "Altschreiber", invite_mode).await;
+        assert_eq!(
+            tournament_formation(pool, tournament).await.0,
+            "orga",
+            "{invite_mode}"
+        );
+        assert_eq!(
+            preset_row(pool, preset).await,
+            ("routine".to_string(), "orga".to_string(), false),
+            "{invite_mode}"
+        );
+    }
+
     drop(db);
 }
 
@@ -331,6 +346,7 @@ fn migration_matches_reviewed_contract() {
     for needle in [
         "SET LOCAL lock_timeout = '5s';",
         "ADD COLUMN IF NOT EXISTS discord_mirror BOOLEAN NOT NULL DEFAULT false",
+        "ALTER COLUMN team_formation SET DEFAULT 'orga',",
         "CHECK (team_formation IN ('auto', 'captain_pick', 'players', 'orga'))",
         "ON CONFLICT (preset_key) WHERE preset_key IS NOT NULL DO NOTHING",
         "CREATE UNIQUE INDEX IF NOT EXISTS pug_requests_open_per_member_time",
@@ -340,4 +356,5 @@ fn migration_matches_reviewed_contract() {
         assert!(MIGRATION.contains(needle), "missing {needle}");
     }
     assert!(!MIGRATION.contains("'core'"));
+    assert!(!MIGRATION.contains("SET DEFAULT 'auto'"));
 }
