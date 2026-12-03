@@ -47,7 +47,8 @@ pub struct ProviderConfig {
     pub max_output_bytes: Option<usize>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
-    pub workspace_id_env: Option<String>,
+    #[serde(default, rename = "workspace_id_env")]
+    pub ignored_workspace_id_env: Option<serde::de::IgnoredAny>,
     pub request_timeout_ms: Option<u64>,
 }
 
@@ -337,6 +338,15 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
             let broken = format!("{SAMPLE}{}", provider.replace(field, ""));
             assert!(GatewayConfig::parse(&broken).is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn legacy_workspace_id_env_is_accepted_and_ignored() {
+        let provider = "\n[providers.anthropic_api]\nkind = \"anthropic_api\"\nconcurrency = 4\nqueue_timeout_ms = 1000\napi_key_env = \"ANTHROPIC_API_KEY\"\nworkspace_id_env = \"ANTHROPIC_WORKSPACE_ID\"\nrequest_timeout_ms = 60000\n";
+        let config = GatewayConfig::parse(&format!("{SAMPLE}{provider}")).expect("legacy config");
+        assert!(config.providers["anthropic_api"]
+            .ignored_workspace_id_env
+            .is_some());
     }
 
     #[test]

@@ -1,5 +1,8 @@
 # Gateway anthropic-workspace-id header
 
+## Superseded 2026-12-03
+- Owner decision: Anthropic access uses the API key alone. Branch fix/anthropic-key-only removes the header, the backend field and the ANTHROPIC_WORKSPACE_ID lookup. A legacy `workspace_id_env` line is still accepted and ignored with a startup warning, so old configs keep starting. Nothing below is open any more.
+
 ## State
 - Branch fix/2026-11-03-gateway-workspace-header, commit 8474a872, on origin as branch. Not on main.
 - Done: workspace_id_env in ProviderConfig, header sent when set (sensitive), startup fails naming the env var when empty, unit test present/absent, template config and live candidate /home/nathanael/.config/deadlock-bots/dl-ai-gateway.toml.api-first-20261103 updated.
