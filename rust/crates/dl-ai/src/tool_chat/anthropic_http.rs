@@ -67,7 +67,12 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
         "messages": request.messages,
     });
     if !request.system.is_empty() {
-        body["system"] = json!(request.system);
+        body["system"] = match request.system_cache {
+            Some(cache) => {
+                json!([{"type": "text", "text": request.system, "cache_control": cache}])
+            }
+            None => json!(request.system),
+        };
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools);
@@ -262,6 +267,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
+            system_cache: None,
             output_schema,
         }
     }
@@ -294,6 +300,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
+            system_cache: None,
             output_schema: None,
         };
         let target = CallTarget {

@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dl_ai::tool_chat::{
-    FailureKind, Message, RouteError, Routed, SlotRouter, StopReason, ToolChatRequest, ToolSpec,
+    CacheControl, FailureKind, Message, RouteError, Routed, SlotRouter, StopReason,
+    ToolChatRequest, ToolSpec,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,7 +47,11 @@ enum SystemPrompt {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SystemBlock {
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(default)]
+        cache_control: Option<CacheControl>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -57,14 +62,20 @@ enum ToolChoice {
 }
 
 impl SystemPrompt {
-    fn into_text(self) -> String {
+    fn into_parts(self) -> (String, Option<CacheControl>) {
         match self {
-            Self::Text(text) => text,
-            Self::Blocks(blocks) => blocks
-                .into_iter()
-                .map(|SystemBlock::Text { text }| text)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
+            Self::Text(text) => (text, None),
+            Self::Blocks(blocks) => {
+                let cache = blocks
+                    .iter()
+                    .find_map(|SystemBlock::Text { cache_control, .. }| *cache_control);
+                let text = blocks
+                    .into_iter()
+                    .map(|SystemBlock::Text { text, .. }| text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (text, cache)
+            }
         }
     }
 }
@@ -116,8 +127,13 @@ fn into_request(wire: WireRequest) -> Result<ToolChatRequest, &'static str> {
         Some(ToolChoice::None) => Vec::new(),
         Some(ToolChoice::Auto) | None => wire.tools,
     };
+    let (system, system_cache) = wire
+        .system
+        .map(SystemPrompt::into_parts)
+        .unwrap_or_default();
     Ok(ToolChatRequest {
-        system: wire.system.map(SystemPrompt::into_text).unwrap_or_default(),
+        system,
+        system_cache,
         messages: wire.messages,
         tools,
         max_tokens: wire.max_tokens,
@@ -276,6 +292,7 @@ mod tests {
                 (
                     vec![ContentBlock::Text {
                         text: "done".into(),
+                        cache_control: None,
                     }],
                     StopReason::EndTurn,
                 )
@@ -296,7 +313,8 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: 4,
                     output_tokens: 1,
-                    ..Usage::default()
+                    cache_creation_input_tokens: 40,
+                    cache_read_input_tokens: 900,
                 }),
                 request_id: None,
             })
@@ -444,6 +462,78 @@ mod tests {
         assert_eq!(seen[0].max_tokens, Some(50));
         assert_eq!(seen[0].tools.len(), 1);
         assert_eq!(seen[0].output_schema, None);
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_markers_reach_the_anthropic_wire_and_cache_usage_comes_back() {
+        let (app, backend) = test_app();
+        let marker = json!({"type": "ephemeral"});
+        let (status, _, reply) = post(
+            &app,
+            Some("brain_answer"),
+            json!({"max_tokens": 50,
+                "system": [{"type": "text", "text": "sys", "cache_control": marker}],
+                "tools": [
+                    {"name": "first", "input_schema": {"type": "object"}},
+                    {"name": "lookup", "input_schema": {"type": "object"}, "cache_control": marker}
+                ],
+                "messages": [
+                    {"role": "user", "content": "earlier"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "answer", "cache_control": marker}]},
+                    {"role": "user", "content": "q"}
+                ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(reply["usage"]["cache_read_input_tokens"], 900);
+        let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
+        let wire = dl_ai::tool_chat::wire_request(
+            &seen[0],
+            &CallTarget {
+                model: "m".into(),
+                max_tokens: 5,
+            },
+        );
+        assert_eq!(
+            wire["system"],
+            json!([{"type": "text", "text": "sys", "cache_control": marker}])
+        );
+        assert_eq!(wire["tools"][1]["cache_control"], marker);
+        assert_eq!(
+            wire["messages"][1]["content"],
+            json!([{"type": "text", "text": "answer", "cache_control": marker}])
+        );
+        assert_eq!(wire.to_string().matches("cache_control").count(), 3);
+        for forged in [
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            json!({"type": "persistent"}),
+        ] {
+            let (status, _, _) = post(
+                &app,
+                Some("brain_answer"),
+                json!({"max_tokens": 5, "system": [{"type": "text", "text": "sys", "cache_control": forged}], "messages": [{"role": "user", "content": "q"}]}),
+            )
+            .await;
+            assert!(status.is_client_error(), "{forged}");
+        }
+        let (status, _, _) = post(
+            &app,
+            Some("brain_answer"),
+            json!({"max_tokens": 5, "system": "sys", "messages": [{"role": "user", "content": "q"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
+        let plain = dl_ai::tool_chat::wire_request(
+            seen.last().expect("request"),
+            &CallTarget {
+                model: "m".into(),
+                max_tokens: 5,
+            },
+        );
+        assert_eq!(plain["system"], "sys");
+        assert!(!plain.to_string().contains("cache_control"));
     }
 
     #[tokio::test]

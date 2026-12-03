@@ -23,8 +23,8 @@ pub use router::{
     UsageLedger,
 };
 pub use types::{
-    ContentBlock, ImageSource, ImageSourceKind, Message, Role, StopReason, ToolChatRequest,
-    ToolChatResponse, ToolSpec, Usage,
+    CacheControl, CacheKind, ContentBlock, ImageSource, ImageSourceKind, Message, Role, StopReason,
+    ToolChatRequest, ToolChatResponse, ToolSpec, Usage,
 };
 
 use crate::{ChatProvider, OpenAiChatProvider, RetryConfig};

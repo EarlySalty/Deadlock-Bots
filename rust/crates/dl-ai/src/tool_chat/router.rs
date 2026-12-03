@@ -457,7 +457,10 @@ mod tests {
     fn answer(text: &str) -> ToolChatResponse {
         ToolChatResponse {
             model: "served".into(),
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text {
+                text: text.into(),
+                cache_control: None,
+            }],
             stop_reason: StopReason::EndTurn,
             usage: Some(Usage {
                 input_tokens: 1,
@@ -473,10 +476,14 @@ mod tests {
             system: String::new(),
             messages: vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: "q".into() }],
+                content: vec![ContentBlock::Text {
+                    text: "q".into(),
+                    cache_control: None,
+                }],
             }],
             tools: Vec::new(),
             max_tokens,
+            system_cache: None,
             output_schema: None,
         }
     }

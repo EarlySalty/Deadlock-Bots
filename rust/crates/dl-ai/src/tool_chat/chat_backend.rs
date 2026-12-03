@@ -124,11 +124,15 @@ mod tests {
                             data: "iVBORw0KGgo=".into(),
                         },
                     },
-                    ContentBlock::Text { text: "q".into() },
+                    ContentBlock::Text {
+                        text: "q".into(),
+                        cache_control: None,
+                    },
                 ],
             }],
             tools: Vec::new(),
             max_tokens: None,
+            system_cache: None,
             output_schema: None,
         };
         let error = backend
@@ -164,14 +168,19 @@ mod tests {
             system: "sys".into(),
             messages: vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: "q".into() }],
+                content: vec![ContentBlock::Text {
+                    text: "q".into(),
+                    cache_control: None,
+                }],
             }],
             tools: vec![ToolSpec {
                 name: "patch".into(),
                 description: String::new(),
+                cache_control: None,
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: None,
+            system_cache: None,
             output_schema: None,
         };
         let response = backend

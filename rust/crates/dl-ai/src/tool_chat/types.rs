@@ -13,6 +13,8 @@ pub enum Role {
 pub enum ContentBlock {
     Text {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     ToolUse {
         id: String,
@@ -29,6 +31,19 @@ pub enum ContentBlock {
     Image {
         source: ImageSource,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheKind {
+    Ephemeral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheControl {
+    #[serde(rename = "type")]
+    pub kind: CacheKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,11 +84,14 @@ pub struct ToolSpec {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolChatRequest {
     pub system: String,
+    pub system_cache: Option<CacheControl>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
@@ -126,7 +144,10 @@ fn message_content<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ContentBlock>, D::Error> {
     Ok(match MessageContent::deserialize(deserializer)? {
-        MessageContent::Text(text) => vec![ContentBlock::Text { text }],
+        MessageContent::Text(text) => vec![ContentBlock::Text {
+            text,
+            cache_control: None,
+        }],
         MessageContent::Blocks(blocks) => blocks,
     })
 }
