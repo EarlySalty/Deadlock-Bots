@@ -353,17 +353,34 @@ impl Syncer {
     }
 
     async fn retire(&self, key: Key, placed: &Placed) -> Result<Change, String> {
-        let mut change = Change::None;
-        if key.0 != Slot::Teams {
+        let change = if key.0 == Slot::Teams {
+            self.close_teams(key, placed).await?
+        } else {
             match self.port.delete(placed.channel_id, placed.message_id).await {
-                Ok(()) => change = Change::Deleted,
-                Err(PortError::NotFound) => {}
+                Ok(()) => Change::Deleted,
+                Err(PortError::NotFound) => Change::None,
                 Err(PortError::Other(error)) => return Err(format!("Löschen: {error}")),
             }
-        }
+        };
         self.delete_anchor(key, placed).await?;
         self.unanchored.lock().await.remove(&key);
         Ok(change)
+    }
+
+    async fn close_teams(&self, key: Key, placed: &Placed) -> Result<Change, String> {
+        let rendered = render::retired_teams(key.1);
+        if placed.hash == rendered.hash {
+            return Ok(Change::None);
+        }
+        match self
+            .port
+            .edit(placed.channel_id, placed.message_id, &rendered.body)
+            .await
+        {
+            Ok(()) => Ok(Change::Edited),
+            Err(PortError::NotFound) => Ok(Change::None),
+            Err(PortError::Other(error)) => Err(format!("Bearbeiten: {error}")),
+        }
     }
 
     async fn delete_anchor(&self, key: Key, placed: &Placed) -> Result<(), String> {

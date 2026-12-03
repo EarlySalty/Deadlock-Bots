@@ -169,8 +169,7 @@ CREATE TABLE IF NOT EXISTS turnier.pug_requests (
     CONSTRAINT pug_requests_state_check CHECK (state IN ('pending', 'approved', 'declined')),
     CONSTRAINT pug_requests_decision_consistency CHECK (
         (state = 'pending' AND decided_by IS NULL AND decided_at IS NULL AND tournament_id IS NULL)
-        OR (state = 'declined' AND decided_by IS NOT NULL AND decided_at IS NOT NULL)
-        OR (state = 'approved' AND decided_by IS NOT NULL AND decided_at IS NOT NULL)
+        OR (state IN ('declined', 'approved') AND decided_at IS NOT NULL)
     ),
     CONSTRAINT pug_requests_name_length CHECK (requested_name IS NULL OR char_length(requested_name) <= 100),
     CONSTRAINT pug_requests_reason_length CHECK (decline_reason IS NULL OR char_length(decline_reason) <= 500)

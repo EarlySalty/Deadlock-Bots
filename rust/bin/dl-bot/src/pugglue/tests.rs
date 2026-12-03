@@ -518,7 +518,7 @@ async fn failing_entity_backs_off_while_healthy_entities_keep_syncing() {
 }
 
 #[tokio::test]
-async fn gone_entities_delete_messages_and_anchors_but_keep_team_posts() {
+async fn gone_entities_delete_messages_and_anchors_and_close_team_posts() {
     let fake = Fake::default();
     let anchor = |slot: &str, message: &str| {
         json!({
@@ -534,8 +534,17 @@ async fn gone_entities_delete_messages_and_anchors_but_keep_team_posts() {
     });
     let report = syncer(&fake).tick().await.expect("tick");
     assert_eq!(report.deleted, 1);
+    assert_eq!(report.edited, 1);
     fake.with(|s| {
         assert_eq!(s.deletes, vec![11]);
+        assert_eq!(s.edits.len(), 1);
+        assert_eq!(s.edits[0].0, 12);
+        let text = all_text(&s.edits[0].1["components"]);
+        assert!(text.contains("Dieses Turnier ist nicht mehr verfügbar."));
+        assert!(text.contains(&render::marker(Slot::Teams, 480)));
+        let mut ids = Vec::new();
+        custom_ids(&s.edits[0].1["components"], &mut ids);
+        assert!(ids.is_empty());
         assert_eq!(s.anchors.len(), 2);
         assert!(s.anchors.iter().all(|a| a.delete));
     });
@@ -807,6 +816,20 @@ fn pick_menu_pages_reach_every_player_of_a_large_pool() {
     assert_eq!(ids[0], "pug:pick:501:3:p4");
     let small = render::pick_page(&pick_state(3), 33, 3, 0).expect("single page");
     assert_eq!(small.components.as_array().expect("rows").len(), 1);
+}
+
+#[test]
+fn pick_menu_offers_guest_players_from_the_pool() {
+    let mut value = pick_value(2);
+    let pool = value["captain_pick"]["pool"].as_array_mut().expect("pool");
+    pool.insert(
+        0,
+        json!({ "discord_id": "-9876", "display_name": "Gast", "rank_label": null }),
+    );
+    let page = render::pick_page(&tournament(value), 33, 3, 0).expect("page");
+    assert!(page_values(&page).contains(&"-9876".to_string()));
+    assert_eq!(render::player_ref("-9876"), Some(-9876));
+    assert_eq!(render::player_ref("0"), None);
 }
 
 #[test]
