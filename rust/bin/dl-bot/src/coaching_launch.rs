@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use dl_community::coaching_requests::{
-    launch_shadow, CoachingRequests, LaunchStepOutcome, LAUNCH_STEPS,
+    activate_future_only, launch_shadow, CoachingRequests, LaunchStepOutcome, FUTURE_ONLY_STEP,
+    LAUNCH_STEPS,
 };
 
 const SUBCOMMAND: &str = "coaching-launch";
@@ -12,6 +13,7 @@ const GUILD_ID: u64 = 1289721245281292288;
 #[derive(Debug, PartialEq, Eq)]
 pub enum LaunchCommand {
     Shadow,
+    FutureOnly,
     Execute(String),
     Usage,
 }
@@ -24,6 +26,7 @@ pub fn requested(mut args: impl Iterator<Item = String>) -> Option<LaunchCommand
     let parts: Vec<&str> = rest.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
         [] | ["--shadow"] => LaunchCommand::Shadow,
+        ["--execute", "--step", FUTURE_ONLY_STEP] => LaunchCommand::FutureOnly,
         ["--execute", "--step", step] if LAUNCH_STEPS.contains(step) => {
             LaunchCommand::Execute((*step).to_string())
         }
@@ -38,7 +41,7 @@ pub async fn run(
     match command {
         LaunchCommand::Usage => {
             eprintln!(
-                "usage: dl-bot {SUBCOMMAND} [--shadow] | --execute --step <{}>",
+                "usage: dl-bot {SUBCOMMAND} [--shadow] | --execute --step <{FUTURE_ONLY_STEP}|{}>",
                 LAUNCH_STEPS.join("|")
             );
             Ok(ExitCode::from(64))
@@ -48,6 +51,21 @@ pub async fn run(
             println!(
                 "{}",
                 launch_shadow(&pool).await.map_err(anyhow::Error::msg)?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        LaunchCommand::FutureOnly => {
+            let pool = connect().await?;
+            let activated = activate_future_only(&pool)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!(
+                "future_only: {}",
+                if activated {
+                    "activated"
+                } else {
+                    "already active"
+                }
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -72,7 +90,7 @@ async fn execute(
     let adapter = dl_discord::DiscordAdapter::new(&token);
     adapter.link_dm_gate(pool.clone());
     let website = dl_community::coaching::WebsiteClient::from_env(dl_core::runtime_config::lookup);
-    let glue = crate::coaching_seam::coaching_glue(adapter, options, website.clone())
+    let glue = crate::coaching_seam::coaching_glue(adapter, options, website.clone(), false)
         .context("HTTP-Client für Coaching-Karten")?;
     let coaching = CoachingRequests::new(
         pool,
@@ -105,6 +123,10 @@ mod tests {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&["--other"]), None);
         assert_eq!(parse(&[SUBCOMMAND]), Some(LaunchCommand::Shadow));
+        assert_eq!(
+            parse(&[SUBCOMMAND, "--execute", "--step", "future_only"]),
+            Some(LaunchCommand::FutureOnly)
+        );
         assert_eq!(
             parse(&[SUBCOMMAND, "--shadow"]),
             Some(LaunchCommand::Shadow)

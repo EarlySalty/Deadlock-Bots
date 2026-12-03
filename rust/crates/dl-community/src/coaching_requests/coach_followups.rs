@@ -26,7 +26,12 @@ pub(crate) fn launch_anchor_set_sql() -> String {
 }
 
 pub(crate) fn new_flow_sql(column: &str) -> String {
-    format!("({column} IS NOT NULL AND {})", launch_anchor_set_sql())
+    format!(
+        "({column} IS NOT NULL AND {} AND (NOT ({}) OR {}))",
+        launch_anchor_set_sql(),
+        super::future_only::future_only_sql(),
+        after_launch_sql(column)
+    )
 }
 
 pub(crate) fn after_launch_sql(column: &str) -> String {
@@ -43,6 +48,17 @@ struct TakeawayDue {
 
 impl CoachingRequests {
     pub(super) async fn run_followups(&self) {
+        if self.port.future_only_delivery_required() {
+            return;
+        }
+        match future_only_active(&self.pool).await {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => {
+                tracing::warn!(%err, "Coaching-Followups gesperrt: Launch-Modus nicht lesbar");
+                return;
+            }
+        }
         if self.port.takeaway_reminder_enabled() {
             if let Err(err) = self.send_takeaway_reminders().await {
                 tracing::warn!(%err, "Takeaway-Erinnerungen fehlgeschlagen");
@@ -187,7 +203,10 @@ impl CoachingRequests {
     }
 
     pub(super) async fn onboard_new_coach(&self, user_id: u64) -> Result<(), String> {
-        if user_id == OWNER_EXCLUDE_ID {
+        if user_id == OWNER_EXCLUDE_ID
+            || self.port.future_only_delivery_required()
+            || future_only_active(&self.pool).await?
+        {
             return Ok(());
         }
         let armed = self.launch_step_done(ONBOARDING_SEED_STEP).await?;

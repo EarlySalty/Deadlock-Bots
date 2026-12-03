@@ -349,6 +349,46 @@ async fn failed_collected_dm_stays_open_until_the_rerun_delivers_it() {
     assert_eq!(markers, 2);
 }
 
+#[tokio::test]
+async fn future_only_activation_blocks_legacy_launch_and_survey() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    assert!(activate_future_only(db.pool()).await.expect("activate"));
+    assert!(!activate_future_only(db.pool()).await.expect("idempotent"));
+    for step in LAUNCH_STEPS {
+        assert!(coaching.run_launch_step(step).await.is_err(), "{step}");
+    }
+    assert!(!coaching
+        .request_delivery_allowed(i64::from(OPEN_REQUEST))
+        .await
+        .expect("old request"));
+    assert!(!coaching
+        .session_delivery_allowed("s31")
+        .await
+        .expect("old session"));
+    exec(
+        &db,
+        "UPDATE coaching.sessions SET created_at=now()+interval '1 minute' WHERE id='s31'",
+    )
+    .await;
+    assert!(!coaching
+        .session_delivery_allowed("s31")
+        .await
+        .expect("new session on old request"));
+    coaching
+        .send_survey("s31", HANGING_PLAYER, "Coach")
+        .await
+        .expect("suppressed survey");
+    coaching
+        .onboard_new_coach(COACH_A)
+        .await
+        .expect("suppressed onboarding");
+    assert!(port.dm_messages.lock().expect("DMs").is_empty());
+    assert!(port.dm_embeds.lock().expect("survey DMs").is_empty());
+    assert!(port.cards.lock().expect("cards").is_empty());
+    assert!(port.posted.lock().expect("posts").is_empty());
+}
+
 const PRE_LAUNCH_HOLDER: u64 = 777;
 const POST_LAUNCH_GAIN: u64 = 888;
 const UNKNOWN_COACH_PLAYER: u64 = 903;

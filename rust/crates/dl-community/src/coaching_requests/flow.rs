@@ -271,6 +271,10 @@ impl CoachingRequests {
         time_keys: Option<Vec<String>>,
         steam_linked: Option<bool>,
     ) -> Result<(), String> {
+        if !self.request_delivery_allowed(i64::from(request_id)).await? {
+            tracing::info!(request_id, "Coaching-Altanfrage ohne Nachrichten belassen");
+            return Ok(());
+        }
         let now = self.now();
         sqlx::query(
             r#"

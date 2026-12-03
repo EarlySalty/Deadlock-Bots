@@ -19,7 +19,7 @@ pub const LAUNCH_STEPS: [&str; 8] = [
     WELCOME_EXISTING_STEP,
 ];
 
-const LAUNCH_LOCK_KEY: i64 = 0x636f_6163_6c61_756e;
+pub(super) const LAUNCH_LOCK_KEY: i64 = 0x636f_6163_6c61_756e;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchStepOutcome {
@@ -98,6 +98,9 @@ impl CoachingRequests {
         advisory_lock(&mut guard, LAUNCH_LOCK_KEY)
             .await
             .map_err(db_err)?;
+        if future_only_active(&self.pool).await? {
+            return Err("Legacy launch steps are disabled in future-only mode".into());
+        }
         if self.launch_step_done(step).await? {
             guard.rollback().await.map_err(db_err)?;
             return Ok(LaunchStepOutcome::AlreadyDone);

@@ -135,6 +135,50 @@ fn dm_recipients(port: &MockCoachingPort) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn future_only_skips_old_intake_and_delivers_new_request() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    sqlx::query(
+        "INSERT INTO coaching.requests(request_uid, bot_request_id, website_request_id,
+         discord_user_id, discord_username, rank, subrank, status, created_at)
+         VALUES ('old-future-only', 700, 'old-future-only', 900, 'Old', 'Oracle 3', '3', 'pending',
+                 now() - interval '1 day')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("legacy request");
+    assert!(activate_future_only(db.pool()).await.expect("activate"));
+    let anchor: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT started_at FROM coaching.launch_steps WHERE step='launch'")
+            .fetch_one(db.pool())
+            .await
+            .expect("anchor");
+    clock.set(anchor + chrono::Duration::seconds(1));
+
+    coaching
+        .post_request_created_notification(&new_flow_item("old-future-only"))
+        .await
+        .expect("old request acknowledged silently");
+    assert!(port.cards.lock().expect("cards").is_empty());
+    assert!(dm_recipients(&port).is_empty());
+    let old_started: bool = sqlx::query_scalar(
+        "SELECT deadline_start_at IS NOT NULL FROM coaching.requests WHERE bot_request_id=700",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("legacy marker");
+    assert!(!old_started);
+
+    let new_id = create_new_flow_request(&coaching, "new-future-only").await;
+    assert!(coaching
+        .request_delivery_allowed(i64::from(new_id))
+        .await
+        .expect("new request"));
+    assert_eq!(port.cards.lock().expect("cards").len(), 1);
+    assert!(!dm_recipients(&port).is_empty());
+}
+
+#[tokio::test]
 async fn neue_anfrage_postet_genau_eine_karte_im_anfragen_kanal() {
     let (db, port, coaching, _clock) = flow_coaching().await;
     let request_id = create_new_flow_request(&coaching, "card-1").await;

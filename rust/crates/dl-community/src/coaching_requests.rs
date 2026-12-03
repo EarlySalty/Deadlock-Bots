@@ -39,9 +39,11 @@ mod completion;
 mod deadline_runner;
 mod effect_attempts;
 mod flow;
+mod future_only;
 mod launch;
 mod reconcile;
 
+pub use future_only::{activate_future_only, future_only_active, FUTURE_ONLY_STEP};
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
 use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
@@ -1074,6 +1076,9 @@ pub trait CoachingPort: Send + Sync {
     async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String>;
     async fn precheck(&self, bot_request_id: i32) -> Option<PrecheckSummary>;
     fn takeaway_reminder_enabled(&self) -> bool {
+        false
+    }
+    fn future_only_delivery_required(&self) -> bool {
         false
     }
 }
@@ -2182,6 +2187,8 @@ impl CoachingRequests {
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
                AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked})
+               AND (NOT $2 OR ({future_only}))
+               AND (NOT ({future_only}) OR ({session_after_launch} AND {request_created_after_launch}))
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
@@ -2190,12 +2197,15 @@ impl CoachingRequests {
              ORDER BY s.id
             "#,
             session_after_launch = after_launch_sql("s.created_at"),
+            request_created_after_launch = after_launch_sql("r.created_at"),
+            future_only = future_only::future_only_sql(),
             request_new_flow = new_flow_sql("r.deadline_start_at"),
             voice_tracked = new_flow_sql("s.voice_started_at"),
             voice_after_launch =
                 after_launch_sql("COALESCE(s.voice_last_seen_at, s.voice_started_at)"),
         ))
         .bind(member_i64)
+        .bind(self.port.future_only_delivery_required())
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -2412,6 +2422,9 @@ impl CoachingRequests {
         user_id: u64,
         coach_name: &str,
     ) -> Result<effect_attempts::Attempt, String> {
+        if !self.session_delivery_allowed(session_id).await? {
+            return Ok(effect_attempts::Attempt::Permanent);
+        }
         let outcome = self
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
@@ -2913,15 +2926,22 @@ impl InteractionHandler for CoachingHandler {
                 expires_at_dt,
             )
             .await;
-            let dm_ok = c
-                .port
-                .send_dm(
-                    request.user_id,
-                    &format!(
-                        "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
-                    ),
-                )
-                .await;
+            let dm_permitted = c
+                .request_delivery_allowed(request_id)
+                .await
+                .unwrap_or(false);
+            let dm_ok = if dm_permitted {
+                c.port
+                    .send_dm(
+                        request.user_id,
+                        &format!(
+                            "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
+                        ),
+                    )
+                    .await
+            } else {
+                true
+            };
             c.port
                 .send_channel_text(
                     interaction.channel_id,
@@ -3243,16 +3263,21 @@ impl InteractionHandler for CoachingHandler {
                 .with_timezone(&chrono::Local)
                 .format("%d.%m.%Y %H:%M")
                 .to_string();
-            c.port
-                .send_dm(
-                    author_id,
-                    &format!(
-                        "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                         Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
-                         Sperre endet am: {expiry_text}"
-                    ),
-                )
-                .await;
+            if c.session_delivery_allowed(&session_id)
+                .await
+                .unwrap_or(false)
+            {
+                c.port
+                    .send_dm(
+                        author_id,
+                        &format!(
+                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                             Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
+                             Sperre endet am: {expiry_text}"
+                        ),
+                    )
+                    .await;
+            }
             c.port
                 .send_channel_text(
                     interaction.channel_id,

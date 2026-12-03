@@ -427,6 +427,9 @@ impl CoachingRequests {
         coach_id: u64,
         kind: LogKind,
     ) -> Result<Offer, String> {
+        if !self.request_delivery_allowed(i64::from(request_id)).await? {
+            return Ok(Offer::Stale);
+        }
         let respond_by = deadlines::respond_by(self.now());
         if !self
             .insert_chain_entry(request_id, cycle, chain, coach_id, kind, respond_by)

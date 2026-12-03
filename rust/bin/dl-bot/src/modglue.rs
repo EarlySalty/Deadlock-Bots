@@ -4641,12 +4641,17 @@ pub struct CoachingReqGlue {
     pub website: Option<Arc<dl_community::coaching::WebsiteClient>>,
     pub precheck_timeout: Duration,
     pub takeaway_reminder_enabled: bool,
+    pub future_only_delivery_required: bool,
 }
 
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     fn takeaway_reminder_enabled(&self) -> bool {
         self.takeaway_reminder_enabled
+    }
+
+    fn future_only_delivery_required(&self) -> bool {
+        self.future_only_delivery_required
     }
 
     async fn post_panel(

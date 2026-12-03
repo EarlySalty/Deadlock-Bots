@@ -19,16 +19,28 @@ pub const POSTS_BLOCKED: &str = "Coaching-Posts gesperrt: keine Empfänger-Allow
 #[derive(Debug, Clone, Default)]
 pub struct RecipientPolicy {
     allowlist: BTreeSet<u64>,
+    future_only: bool,
 }
 
 impl RecipientPolicy {
     pub fn new(allowlist: Option<Vec<u64>>) -> Self {
         Self {
             allowlist: allowlist.unwrap_or_default().into_iter().collect(),
+            future_only: false,
         }
     }
 
+    pub fn for_launch(allowlist: Option<Vec<u64>>, future_only: bool) -> Self {
+        let open = future_only && allowlist.is_none();
+        let mut policy = Self::new(allowlist);
+        policy.future_only = open;
+        policy
+    }
+
     pub fn describe(&self) -> String {
+        if self.future_only {
+            return "nur Coaching-Vorgänge ab dem freigegebenen Launch-Anker".to_string();
+        }
         if self.allowlist.is_empty() {
             "blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen"
                 .to_string()
@@ -38,11 +50,11 @@ impl RecipientPolicy {
     }
 
     pub fn dm_allowed(&self, user_id: u64) -> bool {
-        self.allowlist.contains(&user_id)
+        self.future_only || self.allowlist.contains(&user_id)
     }
 
     pub fn posts_allowed(&self) -> Result<(), String> {
-        if self.allowlist.is_empty() {
+        if !self.future_only && self.allowlist.is_empty() {
             Err(POSTS_BLOCKED.to_string())
         } else {
             Ok(())
@@ -95,14 +107,17 @@ pub fn coaching_glue(
     adapter: Arc<dl_discord::DiscordAdapter>,
     options: &dl_core::runtime_config::CommunityOptions,
     website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+    future_only: bool,
 ) -> Result<crate::modglue::CoachingReqGlue, reqwest::Error> {
     let upload = upload_client(Duration::from_millis(
         options
             .coaching_upload_timeout_ms
             .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_UPLOAD_TIMEOUT_MS),
     ))?;
-    let recipients = RecipientPolicy::new(options.coaching_recipient_allowlist.clone());
-    let takeaway_reminder_enabled = options.coaching_takeaway_reminder_enabled.unwrap_or(false);
+    let recipients =
+        RecipientPolicy::for_launch(options.coaching_recipient_allowlist.clone(), future_only);
+    let takeaway_reminder_enabled =
+        !future_only && options.coaching_takeaway_reminder_enabled.unwrap_or(false);
     tracing::warn!(
         "Coaching-Empfängerpolitik: {}; Takeaway-Erinnerung {}",
         recipients.describe(),
@@ -126,6 +141,7 @@ pub fn coaching_glue(
                 .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_PRECHECK_TIMEOUT_MS),
         ),
         takeaway_reminder_enabled,
+        future_only_delivery_required: future_only,
     })
 }
 
@@ -342,6 +358,22 @@ mod tests {
         let mut body = Map::new();
         policy.apply_mentions(&mut body, &[5]);
         assert_eq!(body["allowed_mentions"]["users"], json!([]));
+    }
+
+    #[test]
+    fn future_only_requires_an_explicit_launch_and_respects_test_allowlists() {
+        let closed = RecipientPolicy::for_launch(None, false);
+        assert!(!closed.dm_allowed(5));
+        assert!(closed.posts_allowed().is_err());
+        let launched = RecipientPolicy::for_launch(None, true);
+        assert!(launched.dm_allowed(5));
+        assert!(launched.posts_allowed().is_ok());
+        let limited = RecipientPolicy::for_launch(Some(vec![5]), true);
+        assert!(limited.dm_allowed(5));
+        assert!(!limited.dm_allowed(6));
+        let blocked = RecipientPolicy::for_launch(Some(vec![]), true);
+        assert!(!blocked.dm_allowed(5));
+        assert!(blocked.posts_allowed().is_err());
     }
 
     #[test]
