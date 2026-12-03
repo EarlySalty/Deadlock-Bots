@@ -54,6 +54,7 @@ pub const BRAIN_IMAGE_MAX_DOWNLOAD_BYTES_RANGE: RangeInclusive<u64> = 1..=i64::M
 pub const BRAIN_IMAGE_MAX_EDGE_RANGE: RangeInclusive<u64> = 384..=12_000;
 pub const PRESENCE_STATUS_MAX_CHARS: usize = 128;
 pub const TWITCH_TIMEOUT_SECONDS_RANGE: RangeInclusive<f64> = 0.5..=3600.0;
+const PUG_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=120;
 pub const UNIT_INTERVAL_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 pub const MATCHER_THRESHOLD_RANGE: RangeInclusive<i64> = 0..=100;
 pub const MATCHER_MAX_AI_PER_SCAN_RANGE: RangeInclusive<u64> = 0..=1000;
@@ -204,6 +205,7 @@ section!(BridgeOptions {
     twitch_timeout_seconds: f64 => "TWITCH_INTERNAL_API_TIMEOUT_SEC",
     twitch_allow_non_loopback: bool => "TWITCH_INTERNAL_API_ALLOW_NON_LOOPBACK",
     turnier_api_url: String => "TURNIER_INTERNAL_API_BASE_URL",
+    pug_api_timeout_seconds: u64 => "TURNIER_PUG_API_TIMEOUT_SECONDS",
     website_api_url: String => "WEBSITE_API_BASE",
     matcher_enabled: bool => "STREAMER_LINK_ENABLED",
     matcher_guild_id: u64 => "STREAMER_GUILD_ID",
@@ -623,8 +625,12 @@ impl RuntimeConfig {
             !value.is_finite() || !TWITCH_TIMEOUT_SECONDS_RANGE.contains(&value)
         }) || self
             .bridges
-            .matcher_fuzzy_floor
-            .is_some_and(|value| !value.is_finite() || !UNIT_INTERVAL_RANGE.contains(&value))
+            .pug_api_timeout_seconds
+            .is_some_and(|value| !PUG_API_TIMEOUT_SECONDS_RANGE.contains(&value))
+            || self
+                .bridges
+                .matcher_fuzzy_floor
+                .is_some_and(|value| !value.is_finite() || !UNIT_INTERVAL_RANGE.contains(&value))
             || self
                 .bridges
                 .matcher_max_ai_per_scan
@@ -1044,6 +1050,40 @@ mod discord_brain_secret_tests {
             Some("fixture-general")
         );
         assert!(super::secret_value("RUST_LOG").is_none());
+    }
+}
+
+#[cfg(test)]
+mod pug_api_timeout_tests {
+    use crate::bot_config::BotConfig;
+
+    #[test]
+    fn pug_timeout_is_optional_and_bounded() {
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        assert_eq!(
+            config.runtime_value("TURNIER_PUG_API_TIMEOUT_SECONDS"),
+            None
+        );
+
+        for value in ["1", "120"] {
+            let config = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\npug_api_timeout_seconds={value}"
+            ))
+            .expect("valid PUG API timeout");
+            assert_eq!(
+                config
+                    .runtime_value("TURNIER_PUG_API_TIMEOUT_SECONDS")
+                    .as_deref(),
+                Some(value)
+            );
+        }
+
+        for value in ["0", "121", "-1", "1.5", "''", "null"] {
+            let result = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\npug_api_timeout_seconds={value}"
+            ));
+            assert!(result.is_err(), "unexpectedly accepted {value}");
+        }
     }
 }
 
