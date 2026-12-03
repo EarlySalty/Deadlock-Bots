@@ -24,6 +24,11 @@ pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const PREFIX: &str = "turnier-proposal:";
 
+#[derive(Deserialize)]
+struct ProposalRejection {
+    detail: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ProposalEnvelope {
     proposal: Proposal,
@@ -270,6 +275,14 @@ impl TurnierClient {
         let status = response.status();
         if !status.is_success() {
             tracing::warn!(%status, "Interne Turnier-API hat die Anfrage abgelehnt");
+            if status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED {
+                if let Ok(rejection) = response.json::<ProposalRejection>().await {
+                    let detail = rejection.detail.trim();
+                    if !detail.is_empty() {
+                        return Err(short(detail, 300));
+                    }
+                }
+            }
             return Err(INTERNAL_API_ERROR.to_string());
         }
         response.json().await.map_err(|error| {
@@ -329,8 +342,7 @@ impl TurnierProposalService {
             return Ok(message_id);
         }
 
-        let current: Value = serde_json::from_str(&proposal.proposal.config_json)
-            .map_err(|error| format!("Gespeicherter Turnierplan ungültig: {error}"))?;
+        let current: Value = parse_saved_plan(&proposal.proposal.config_json)?;
         let (proposal, config) = if current
             .get("_ai_planned")
             .and_then(Value::as_bool)
@@ -364,7 +376,14 @@ impl TurnierProposalService {
             }
         };
         let body = proposal_send_body(&proposal, &config)?;
-        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
+        let message_id = self
+            .adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, channel_id, "Vorschlagskarte konnte nicht gesendet werden");
+                "Die Vorschlagskarte konnte nicht gesendet werden.".to_string()
+            })?;
         if let Err(error) = self
             .client
             .rendered(
@@ -395,13 +414,13 @@ impl TurnierProposalService {
                     cleanup_error = %cleanup_error,
                     "Nicht persistierte Vorschlagskarte konnte nicht entfernt werden"
                 );
-                return Err(format!(
-                    "Vorschlagsplan gespeichert, Karten-Verknüpfung fehlgeschlagen ({error}); Cleanup fehlgeschlagen ({cleanup_error})"
-                ));
+            } else {
+                tracing::warn!(%error, proposal_id, "Vorschlagskarte konnte nicht verknüpft werden");
             }
-            return Err(format!(
-                "Vorschlagsplan gespeichert, Karten-Verknüpfung fehlgeschlagen: {error}"
-            ));
+            return Err(
+                "Die Vorschlagskarte konnte nicht mit dem Turnierplan verknüpft werden."
+                    .to_string(),
+            );
         }
         Ok(message_id)
     }
@@ -411,8 +430,7 @@ impl TurnierProposalService {
         envelope: &ProposalEnvelope,
         requested_change: Option<&str>,
     ) -> Result<Value, String> {
-        let current: Value = serde_json::from_str(&envelope.proposal.config_json)
-            .map_err(|error| format!("Gespeicherter Turnierplan ungültig: {error}"))?;
+        let current: Value = parse_saved_plan(&envelope.proposal.config_json)?;
         validate_plan(&current)?;
         let Some(generator) = &self.generator else {
             tracing::warn!(
@@ -570,12 +588,14 @@ impl TurnierProposalService {
         let message_id = message_id
             .parse::<u64>()
             .map_err(|_| "Vorschlagsnachricht ist ungültig".to_string())?;
-        let config: Value = serde_json::from_str(&envelope.proposal.config_json)
-            .map_err(|error| format!("Gespeicherter Turnierplan ungültig: {error}"))?;
+        let config: Value = parse_saved_plan(&envelope.proposal.config_json)?;
         self.adapter
             .edit_raw_public(channel_id, message_id, &proposal_body(envelope, &config)?)
             .await
-            .map_err(|error| format!("Vorschlagskarte nicht aktualisierbar: {error}"))
+            .map_err(|error| {
+                tracing::warn!(%error, message_id, "Vorschlagskarte konnte nicht aktualisiert werden");
+                "Die Vorschlagskarte konnte nicht aktualisiert werden.".to_string()
+            })
     }
 }
 
@@ -1051,6 +1071,13 @@ fn proposal_components(envelope: &ProposalEnvelope, config: &Value) -> Result<Ve
     })])
 }
 
+fn parse_saved_plan(raw: &str) -> Result<Value, String> {
+    serde_json::from_str(raw).map_err(|error| {
+        tracing::warn!(%error, "Gespeicherter Turnierplan unlesbar");
+        "Der gespeicherte Turnierplan ist ungültig.".to_string()
+    })
+}
+
 fn parse_plan(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
     let json_text = if trimmed.starts_with("```") {
@@ -1063,8 +1090,10 @@ fn parse_plan(raw: &str) -> Result<Value, String> {
     } else {
         trimmed
     };
-    let value: Value = serde_json::from_str(json_text)
-        .map_err(|error| format!("KI-Plan ist kein JSON-Objekt: {error}"))?;
+    let value: Value = serde_json::from_str(json_text).map_err(|error| {
+        tracing::warn!(%error, "Antwort der Turnierplanung unlesbar");
+        "Die KI hat keinen gültigen Turnierplan geliefert.".to_string()
+    })?;
     validate_plan(&value)?;
     Ok(value)
 }
@@ -1124,20 +1153,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn proposal_api_failure_hides_the_response_body_and_url() {
+    async fn proposal_api_failure_preserves_business_details_without_raw_errors() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("local test listener");
         let address = listener.local_addr().expect("local test address");
-        let app = axum::Router::new().route(
-            "/internal/turnier/v1/proposals/42",
-            axum::routing::get(|| async {
-                (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "internal fixture detail",
-                )
-            }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/internal/turnier/v1/proposals/42",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({"detail": "internal fixture detail"})),
+                    )
+                }),
+            )
+            .route(
+                "/internal/turnier/v1/proposals/43",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(json!({"detail": "Vorschlag ist nicht mehr abstimmbar"})),
+                    )
+                }),
+            )
+            .route(
+                "/internal/turnier/v1/proposals/44",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::FORBIDDEN, "internal fixture detail")
+                }),
+            );
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("test server");
         });
@@ -1149,7 +1194,24 @@ mod tests {
                 Some(INTERNAL_API_ERROR)
             );
         }
+        let client = TurnierClient::new(base, "test-token".to_string());
+        assert_eq!(
+            client.get(43).await.err().as_deref(),
+            Some("Vorschlag ist nicht mehr abstimmbar")
+        );
+        assert_eq!(
+            client.get(44).await.err().as_deref(),
+            Some(INTERNAL_API_ERROR)
+        );
         server.abort();
+    }
+
+    #[test]
+    fn malformed_saved_plan_keeps_parser_diagnostics_out_of_the_reply() {
+        assert_eq!(
+            parse_saved_plan("{invalid").err().as_deref(),
+            Some("Der gespeicherte Turnierplan ist ungültig.")
+        );
     }
 
     fn config() -> Value {

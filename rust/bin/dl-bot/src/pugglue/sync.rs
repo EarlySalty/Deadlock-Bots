@@ -134,16 +134,39 @@ impl Syncer {
             let outcome = self.reconcile(key, &rendered, anchors.get(&key)).await;
             self.settle(key, outcome, now, &mut report).await;
         }
-        for (key, placed) in &anchors {
-            if gone.contains(&(key.0.entity_kind(), key.1)) {
-                seen.insert(*key);
-                if self.deferred(*key, now).await {
-                    report.deferred += 1;
-                    continue;
-                }
-                let outcome = self.retire(*key, placed).await;
-                self.settle(*key, outcome, now, &mut report).await;
+        let tournaments: HashMap<_, _> = snapshot
+            .tournaments
+            .iter()
+            .map(|tournament| (tournament.id, tournament))
+            .collect();
+        let mut placed_slots = anchors.clone();
+        placed_slots.extend(self.unanchored.lock().await.clone());
+        for (key, placed) in &placed_slots {
+            if seen.contains(key) {
+                continue;
             }
+            let removed = gone.contains(&(key.0.entity_kind(), key.1));
+            let tournament = if removed || key.0 == Slot::Request {
+                None
+            } else {
+                tournaments.get(&key.1)
+            };
+            if !removed && tournament.is_none() {
+                continue;
+            }
+            seen.insert(*key);
+            if self.deferred(*key, now).await {
+                report.deferred += 1;
+                continue;
+            }
+            let outcome = match (key.0, tournament) {
+                (Slot::Teams, Some(tournament)) => {
+                    let rendered = render::inactive_teams(tournament);
+                    self.reconcile(*key, &rendered, anchors.get(key)).await
+                }
+                _ => self.retire(*key, placed).await,
+            };
+            self.settle(*key, outcome, now, &mut report).await;
         }
         self.failing
             .lock()
