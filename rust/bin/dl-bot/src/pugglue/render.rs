@@ -524,7 +524,13 @@ fn display_name<'a>(pool: &'a [Player], discord_id: &str) -> Option<&'a str> {
         .and_then(|player| player.display_name.as_deref())
 }
 
-fn pick_team_blocks(pick: &CaptainPick) -> Vec<String> {
+fn member_label(member: &str, players: &[Player], pick: Option<&CaptainPick>) -> String {
+    let fallback = display_name(players, member)
+        .or_else(|| pick.and_then(|pick| display_name(&pick.pool, member)));
+    person(member, fallback)
+}
+
+fn pick_team_blocks(pick: &CaptainPick, players: &[Player]) -> Vec<String> {
     pick.teams
         .iter()
         .map(|team| {
@@ -543,7 +549,7 @@ fn pick_team_blocks(pick: &CaptainPick) -> Vec<String> {
                 .iter()
                 .map(|member| {
                     let captain = team.captain_id.as_deref() == Some(member.as_str());
-                    let who = person(member, None);
+                    let who = member_label(member, players, Some(pick));
                     if captain {
                         format!("{who} (Captain)")
                     } else {
@@ -668,7 +674,7 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
             .find(|team| Some(team.team_id) == pick.team_on_turn);
         let who = on_turn
             .and_then(|team| team.captain_id.as_deref())
-            .map(|captain| person(captain, None))
+            .map(|captain| member_label(captain, &tournament.players, Some(pick)))
             .unwrap_or_else(|| "Der nächste Captain".to_string());
         lines.push(format!(
             "Pick {shown_turn} von {}: {who} ist dran.",
@@ -684,7 +690,7 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
     }
     let mut components = vec![text(lines.join("\n")), separator()];
     let mut buttons = Vec::new();
-    let team_blocks = pick_team_blocks(pick);
+    let team_blocks = pick_team_blocks(pick, &tournament.players);
     let team_budget = team_blocks
         .iter()
         .map(|entry| entry.chars().count() + 2)
@@ -760,15 +766,10 @@ fn team_block(team: &Team, players: &[Player], pick: Option<&CaptainPick>) -> St
         .as_deref()
         .map(|name| escape(&truncate(name, 60)))
         .unwrap_or_else(|| format!("Team {}", team.team_id));
-    let pool_names: Vec<Player> = pick.map(|pick| pick.pool.clone()).unwrap_or_default();
     let members: Vec<String> = team
         .members
         .iter()
-        .map(|member| {
-            let fallback =
-                display_name(players, member).or_else(|| display_name(&pool_names, member));
-            person(member, fallback)
-        })
+        .map(|member| member_label(member, players, pick))
         .collect();
     let members = if members.is_empty() {
         "noch niemand".to_string()

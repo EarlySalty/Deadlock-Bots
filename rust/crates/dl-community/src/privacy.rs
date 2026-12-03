@@ -4791,6 +4791,10 @@ mod privacy_contract_tests {
             "coaching.coaches".to_string(),
             "website_coach_id".to_string(),
         ));
+        out.insert((
+            "coaching.suggestion_log".to_string(),
+            "respond_by".to_string(),
+        ));
         out
     }
 
@@ -5112,7 +5116,6 @@ mod privacy_contract_tests {
             ("bot.tournament_periods", "created_by"),
             ("clips.clip_templates_global", "created_by"),
             ("coaching.coach_applications", "reviewed_by"),
-            ("coaching.suggestion_log", "respond_by"),
             ("core.user_mod_tags", "set_by"),
             ("tierlist.meta_tier_history", "changed_by"),
             ("turnier.draft_actions", "taken_by"),
