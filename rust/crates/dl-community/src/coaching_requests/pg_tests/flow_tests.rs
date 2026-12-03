@@ -43,6 +43,17 @@ pub(super) async fn flow_coaching() -> (
     (db, port, coaching, clock)
 }
 
+pub(super) async fn launched_coaching() -> (
+    TestDb,
+    Arc<MockCoachingPort>,
+    Arc<CoachingRequests>,
+    Arc<ManualClock>,
+) {
+    let launched = flow_coaching().await;
+    seed_launch_anchor(launched.0.pool()).await;
+    launched
+}
+
 async fn seed_coaches(db: &TestDb) {
     sqlx::query(
         r#"
@@ -121,6 +132,50 @@ fn dm_recipients(port: &MockCoachingPort) -> Vec<u64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+#[tokio::test]
+async fn future_only_skips_old_intake_and_delivers_new_request() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    sqlx::query(
+        "INSERT INTO coaching.requests(request_uid, bot_request_id, website_request_id,
+         discord_user_id, discord_username, rank, subrank, status, created_at)
+         VALUES ('old-future-only', 700, 'old-future-only', 900, 'Old', 'Oracle 3', '3', 'pending',
+                 now() - interval '1 day')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("legacy request");
+    assert!(activate_future_only(db.pool()).await.expect("activate"));
+    let anchor: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT started_at FROM coaching.launch_steps WHERE step='launch'")
+            .fetch_one(db.pool())
+            .await
+            .expect("anchor");
+    clock.set(anchor + chrono::Duration::seconds(1));
+
+    coaching
+        .post_request_created_notification(&new_flow_item("old-future-only"))
+        .await
+        .expect("old request acknowledged silently");
+    assert!(port.cards.lock().expect("cards").is_empty());
+    assert!(dm_recipients(&port).is_empty());
+    let old_started: bool = sqlx::query_scalar(
+        "SELECT deadline_start_at IS NOT NULL FROM coaching.requests WHERE bot_request_id=700",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("legacy marker");
+    assert!(!old_started);
+
+    let new_id = create_new_flow_request(&coaching, "new-future-only").await;
+    assert!(coaching
+        .request_delivery_allowed(i64::from(new_id))
+        .await
+        .expect("new request"));
+    assert_eq!(port.cards.lock().expect("cards").len(), 1);
+    assert!(!dm_recipients(&port).is_empty());
 }
 
 #[tokio::test]
@@ -900,7 +955,7 @@ fn dm_contents_for(port: &MockCoachingPort, user: u64) -> Vec<(CoachingDmIntent,
 
 #[tokio::test]
 async fn voice_abschluss_erst_nach_zehn_minuten_trennung_mit_thread_link_vor_dem_schliessen() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "voice-10").await;
     let session_id = session_id_of(&db, request_id).await;
@@ -991,7 +1046,7 @@ async fn voice_abschluss_erst_nach_zehn_minuten_trennung_mit_thread_link_vor_dem
 
 #[tokio::test]
 async fn takeaway_link_geht_bei_geschlossener_dm_in_den_coach_chat() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, _thread_id) = claimed_thread(&db, &coaching, "voice-closed").await;
     port.dm_outcomes
@@ -1282,7 +1337,7 @@ fn thread_locked(port: &MockCoachingPort, thread_id: u64) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_role_and_thread_cleanup_after_voice_completion_is_retried_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "cleanup-done").await;
     fail_terminal_side_effects(&port, thread_id);
@@ -1310,7 +1365,7 @@ async fn failed_role_and_thread_cleanup_after_voice_completion_is_retried_by_the
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "cleanup-no-show").await;
     let session_id = session_id_of(&db, request_id).await;
@@ -1341,7 +1396,7 @@ async fn failed_role_and_thread_cleanup_after_no_show_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn empty_voice_cache_never_completes_a_running_session() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "voice-cache").await;
 
@@ -1381,7 +1436,7 @@ async fn thread_ids_of(db: &TestDb, request_id: i32) -> (Option<String>, Option<
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "thread-retry").await;
     port.thread_create_fails
@@ -1430,7 +1485,7 @@ async fn failed_thread_creation_after_claim_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_panel_post_after_claim_is_retried_in_the_same_thread() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, _clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "panel-retry").await;
     port.thread_post_fails
@@ -1496,7 +1551,7 @@ fn player_role_granted(port: &MockCoachingPort) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_role_grant_on_new_request_is_retried_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     port.role_errors
         .lock()
         .expect("role_errors lock")
@@ -1517,7 +1572,7 @@ async fn failed_role_grant_on_new_request_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_card_post_on_new_request_is_retried_by_the_tick() {
-    let (db, port, coaching, _clock) = flow_coaching().await;
+    let (db, port, coaching, _clock) = launched_coaching().await;
     port.card_post_fails
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let request_id = create_new_flow_request(&coaching, "card-retry").await;
@@ -1536,7 +1591,7 @@ async fn failed_card_post_on_new_request_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_card_delete_after_claim_is_retried_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let request_id = create_new_flow_request(&coaching, "delete-retry").await;
     port.delete_fails
@@ -1563,7 +1618,7 @@ async fn failed_card_delete_after_claim_is_retried_by_the_tick() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_completion_dm_keeps_the_thread_open_until_the_tick_delivers_it() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "completion-retry").await;
     port.dm_messages.lock().expect("dm_messages lock").clear();
@@ -1628,7 +1683,7 @@ fn reward_role_granted(port: &MockCoachingPort) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_survey_dm_and_reward_role_are_retried_once_by_the_tick() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, _thread_id) = claimed_thread(&db, &coaching, "reward-retry").await;
     port.dm_errors
@@ -1709,7 +1764,7 @@ async fn survey_given_up(db: &TestDb) -> bool {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn closed_survey_dm_gives_up_after_the_first_attempt() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-closed").await;
     port.dm_outcomes
@@ -1732,7 +1787,7 @@ async fn closed_survey_dm_gives_up_after_the_first_attempt() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failing_survey_dm_stops_at_the_attempt_cap() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (_request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-cap").await;
     port.dm_errors
@@ -1753,7 +1808,7 @@ async fn failing_survey_dm_stops_at_the_attempt_cap() {
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn transient_survey_dm_failure_is_retried_with_backoff_until_it_succeeds() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (_request_id, _thread_id) = claimed_thread(&db, &coaching, "survey-backoff").await;
     port.dm_errors
@@ -1811,7 +1866,7 @@ async fn completion_markers(db: &TestDb, session_id: &str) -> (bool, bool, bool)
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn undelivered_completion_effects_leave_their_markers_empty_and_give_up() {
-    let (db, port, coaching, clock) = flow_coaching().await;
+    let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;
     let (request_id, thread_id) = claimed_thread(&db, &coaching, "completion-undelivered").await;
     let session_id = session_id_of(&db, request_id).await;

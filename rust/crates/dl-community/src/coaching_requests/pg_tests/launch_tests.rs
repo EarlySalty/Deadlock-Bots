@@ -349,6 +349,110 @@ async fn failed_collected_dm_stays_open_until_the_rerun_delivers_it() {
     assert_eq!(markers, 2);
 }
 
+#[tokio::test]
+async fn future_only_activation_blocks_legacy_launch_and_survey() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    assert!(activate_future_only(db.pool()).await.expect("activate"));
+    assert!(!activate_future_only(db.pool()).await.expect("idempotent"));
+    for step in LAUNCH_STEPS {
+        assert!(coaching.run_launch_step(step).await.is_err(), "{step}");
+    }
+    assert!(!coaching
+        .request_delivery_allowed(i64::from(OPEN_REQUEST))
+        .await
+        .expect("old request"));
+    assert!(!coaching
+        .session_delivery_allowed("s31")
+        .await
+        .expect("old session"));
+    exec(
+        &db,
+        "UPDATE coaching.sessions SET created_at=now()+interval '1 minute' WHERE id='s31'",
+    )
+    .await;
+    assert!(!coaching
+        .session_delivery_allowed("s31")
+        .await
+        .expect("new session on old request"));
+    coaching
+        .send_survey("s31", HANGING_PLAYER, "Coach")
+        .await
+        .expect("suppressed survey");
+    coaching
+        .onboard_new_coach(COACH_A)
+        .await
+        .expect("suppressed onboarding");
+    assert!(port.dm_messages.lock().expect("DMs").is_empty());
+    assert!(port.dm_embeds.lock().expect("survey DMs").is_empty());
+    assert!(port.cards.lock().expect("cards").is_empty());
+    assert!(port.posted.lock().expect("posts").is_empty());
+}
+
+#[tokio::test]
+async fn future_only_completes_legacy_voice_session_without_dm() {
+    let (db, port, coaching, clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    port.future_only_required
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!coaching
+        .session_delivery_allowed("s31")
+        .await
+        .expect("missing marker"));
+    assert!(!coaching
+        .request_delivery_allowed(i64::from(OPEN_REQUEST))
+        .await
+        .expect("missing marker"));
+    coaching.scan_survey_sessions().await;
+    assert!(port.dm_embeds.lock().expect("DMs").is_empty());
+
+    assert!(activate_future_only(db.pool()).await.expect("activate"));
+    let anchor: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT started_at FROM coaching.launch_steps WHERE step='launch'")
+            .fetch_one(db.pool())
+            .await
+            .expect("anchor");
+    clock.set(anchor + chrono::Duration::minutes(1));
+    exec(
+        &db,
+        "UPDATE coaching.sessions SET created_at=now()+interval '1 second' WHERE id='s31'",
+    )
+    .await;
+    port.role_ids
+        .lock()
+        .expect("roles")
+        .push((HANGING_PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    {
+        let mut voice = port.voice_channels.lock().expect("voice");
+        voice.insert(HANGING_PLAYER, 7000);
+        voice.insert(COACH_A, 7000);
+    }
+    coaching.scan_survey_sessions().await;
+    port.voice_channels.lock().expect("voice").clear();
+    clock.advance(chrono::Duration::minutes(11));
+    coaching.scan_survey_sessions().await;
+    let status: String = sqlx::query_scalar("SELECT status FROM coaching.sessions WHERE id='s31'")
+        .fetch_one(db.pool())
+        .await
+        .expect("status");
+    assert_eq!(status, "completed");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM coaching.requests WHERE bot_request_id=31")
+            .fetch_one(db.pool())
+            .await
+            .expect("request status");
+    assert_eq!(status, "completed");
+    assert!(port.dm_embeds.lock().expect("survey DMs").is_empty());
+    assert!(port.dm_texts.lock().expect("legacy DMs").is_empty());
+    assert!(port.dm_messages.lock().expect("DMs").is_empty());
+    assert!(port
+        .removed_roles
+        .lock()
+        .expect("roles")
+        .iter()
+        .any(|(_, id, role, _)| *id == HANGING_PLAYER && *role == COACHING_ACTIVE_ROLE_ID));
+}
+
 const PRE_LAUNCH_HOLDER: u64 = 777;
 const POST_LAUNCH_GAIN: u64 = 888;
 const UNKNOWN_COACH_PLAYER: u64 = 903;

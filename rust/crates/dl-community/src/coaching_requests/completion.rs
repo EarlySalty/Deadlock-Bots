@@ -76,12 +76,16 @@ impl CoachingRequests {
         let Some(row) = row else {
             return Ok(None);
         };
+        let session_id: String = row.try_get("id").map_err(db_err)?;
+        if !self.session_delivery_allowed(&session_id).await? {
+            return Ok(None);
+        }
         let coach_raw: Option<String> = row.try_get("coach_id").map_err(db_err)?;
         let player_raw: Option<i64> = row.try_get("discord_user_id").map_err(db_err)?;
         let coach_id = coach_raw.and_then(|value| value.trim().parse::<u64>().ok());
         let player_id = player_raw.and_then(|value| u64::try_from(value).ok());
         Ok(Some(CompletionEffects {
-            session_id: row.try_get("id").map_err(db_err)?,
+            session_id,
             coach_id,
             player_id,
             dashboard_done: row.try_get("dashboard_done").map_err(db_err)?,
@@ -143,7 +147,7 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
             .await?;
-        if outcome == DmOutcome::Suppressed {
+        if matches!(outcome, DmOutcome::Suppressed | DmOutcome::OptedOut) {
             return Ok(Attempt::Permanent);
         }
         self.mark_session(&effects.session_id, "takeaway_link_sent_at")

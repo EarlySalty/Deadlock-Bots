@@ -1156,6 +1156,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // geteilt. None = kein interner Token → Sync inaktiv.
     let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
     let coaching_options = &operating.runtime.community;
+    let coaching_future_only = dl_community::coaching_requests::future_only_active(&central_pool)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
         central_pool.clone(),
         Arc::new(
@@ -1163,6 +1166,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 adapter.clone(),
                 coaching_options,
                 coaching_website.clone(),
+                coaching_future_only,
             )
             .context("HTTP-Client für Coaching-Karten")?,
         ),
@@ -1756,6 +1760,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     port: Arc::new(modglue::CoachingGlue {
                         adapter: adapter.clone(),
                         guild_id: 1289721245281292288,
+                        recipients: coaching_seam::RecipientPolicy::for_launch(
+                            if coaching_future_only {
+                                None
+                            } else {
+                                coaching_options.coaching_recipient_allowlist.clone()
+                            },
+                            false,
+                        ),
                     }),
                     request_sink: Some(coaching_requests.clone()),
                 });

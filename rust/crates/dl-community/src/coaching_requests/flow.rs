@@ -271,6 +271,10 @@ impl CoachingRequests {
         time_keys: Option<Vec<String>>,
         steam_linked: Option<bool>,
     ) -> Result<(), String> {
+        if !self.request_delivery_allowed(i64::from(request_id)).await? {
+            tracing::info!(request_id, "Coaching-Altanfrage ohne Nachrichten belassen");
+            return Ok(());
+        }
         let now = self.now();
         sqlx::query(
             r#"
@@ -454,7 +458,7 @@ impl CoachingRequests {
             let outcome = self.send_coach_duty_dm(recipient.discord_id, body).await;
             let cleanup = match outcome {
                 Ok(DmOutcome::Sent) => Ok(()),
-                Ok(DmOutcome::Closed | DmOutcome::OptedOut) => {
+                Ok(DmOutcome::Closed) => {
                     suggestion_log::mark_mention(
                         &self.pool,
                         request_id,
@@ -464,7 +468,7 @@ impl CoachingRequests {
                     )
                     .await
                 }
-                Ok(DmOutcome::Suppressed) => {
+                Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
                     suggestion_log::delete_entry(
                         &self.pool,
                         request_id,
@@ -510,7 +514,7 @@ impl CoachingRequests {
             .port
             .send_dm_message(user_id, intent, body.clone())
             .await?;
-        if matches!(outcome, DmOutcome::Closed | DmOutcome::OptedOut) {
+        if outcome == DmOutcome::Closed {
             let content = body
                 .get("content")
                 .and_then(Value::as_str)

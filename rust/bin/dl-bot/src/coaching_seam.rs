@@ -14,27 +14,63 @@ pub const UNKNOWN_CHANNEL: isize = 10003;
 pub const UNKNOWN_MESSAGE: isize = 10008;
 pub const UNKNOWN_MEMBER: isize = 10007;
 pub const UNKNOWN_USER: isize = 10013;
+pub const POSTS_BLOCKED: &str = "Coaching-Posts gesperrt: keine Empfänger-Allowlist";
 
 #[derive(Debug, Clone, Default)]
 pub struct RecipientPolicy {
-    allowlist: Option<BTreeSet<u64>>,
+    allowlist: BTreeSet<u64>,
+    future_only: bool,
 }
 
 impl RecipientPolicy {
     pub fn new(allowlist: Option<Vec<u64>>) -> Self {
         Self {
-            allowlist: allowlist.map(|ids| ids.into_iter().collect()),
+            allowlist: allowlist.unwrap_or_default().into_iter().collect(),
+            future_only: false,
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.allowlist.is_some()
+    pub fn for_launch(
+        allowlist: Option<dl_core::runtime_config::CoachingRecipientAllowlist>,
+        future_only: bool,
+    ) -> Self {
+        use dl_core::runtime_config::{CoachingRecipientAllowlist, CoachingRecipientMode};
+        match allowlist {
+            Some(CoachingRecipientAllowlist::Ids(ids)) => Self::new(Some(ids)),
+            Some(CoachingRecipientAllowlist::Mode(CoachingRecipientMode::FutureOnly))
+                if future_only =>
+            {
+                Self {
+                    allowlist: BTreeSet::new(),
+                    future_only: true,
+                }
+            }
+            _ => Self::new(None),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        if self.future_only {
+            return "nur Coaching-Vorgänge ab dem freigegebenen Launch-Anker".to_string();
+        }
+        if self.allowlist.is_empty() {
+            "blockiert, keine Coaching-DM, kein Coaching-Post und kein Ping an irgendwen"
+                .to_string()
+        } else {
+            format!("Allowlist mit {} IDs", self.allowlist.len())
+        }
     }
 
     pub fn dm_allowed(&self, user_id: u64) -> bool {
-        self.allowlist
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(&user_id))
+        self.future_only || self.allowlist.contains(&user_id)
+    }
+
+    pub fn posts_allowed(&self) -> Result<(), String> {
+        if !self.future_only && self.allowlist.is_empty() {
+            Err(POSTS_BLOCKED.to_string())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn mentionable(&self, requested: &[u64]) -> Vec<u64> {
@@ -61,9 +97,7 @@ impl RecipientPolicy {
     }
 
     pub fn restrict_legacy(&self, body: &mut Map<String, Value>) {
-        if self.is_active() {
-            self.apply_mentions(body, &[]);
-        }
+        self.apply_mentions(body, &[]);
     }
 }
 
@@ -85,16 +119,26 @@ pub fn coaching_glue(
     adapter: Arc<dl_discord::DiscordAdapter>,
     options: &dl_core::runtime_config::CommunityOptions,
     website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+    future_only: bool,
 ) -> Result<crate::modglue::CoachingReqGlue, reqwest::Error> {
     let upload = upload_client(Duration::from_millis(
         options
             .coaching_upload_timeout_ms
             .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_UPLOAD_TIMEOUT_MS),
     ))?;
-    let recipients = RecipientPolicy::new(options.coaching_recipient_allowlist.clone());
-    if recipients.is_active() {
-        tracing::warn!("Coaching: Testempfänger-Liste aktiv, andere Empfänger werden unterdrückt");
-    }
+    let recipients =
+        RecipientPolicy::for_launch(options.coaching_recipient_allowlist.clone(), future_only);
+    let takeaway_reminder_enabled =
+        !future_only && options.coaching_takeaway_reminder_enabled.unwrap_or(false);
+    tracing::warn!(
+        "Coaching-Empfängerpolitik: {}; Takeaway-Erinnerung {}",
+        recipients.describe(),
+        if takeaway_reminder_enabled {
+            "an"
+        } else {
+            "aus"
+        }
+    );
     Ok(crate::modglue::CoachingReqGlue {
         uploader: CardUploader {
             client: upload,
@@ -108,6 +152,8 @@ pub fn coaching_glue(
                 .coaching_precheck_timeout_ms
                 .unwrap_or(dl_core::runtime_config::COACHING_DEFAULT_PRECHECK_TIMEOUT_MS),
         ),
+        takeaway_reminder_enabled,
+        future_only_delivery_required: future_only,
     })
 }
 
@@ -289,10 +335,10 @@ mod tests {
     }
 
     #[test]
-    fn policy_off_passes_everyone_and_never_pings_roles() {
+    fn missing_allowlist_blocks_everyone_and_never_pings() {
         let policy = RecipientPolicy::new(None);
-        assert!(!policy.is_active());
-        assert!(policy.dm_allowed(5));
+        assert!(!policy.dm_allowed(5));
+        assert!(policy.describe().starts_with("blockiert"));
         let mut body = Map::new();
         body.insert(
             "allowed_mentions".into(),
@@ -301,42 +347,81 @@ mod tests {
         policy.apply_mentions(&mut body, &[9, 5, 9]);
         assert_eq!(
             body["allowed_mentions"],
-            json!({ "parse": [], "users": ["5", "9"], "roles": [], "replied_user": false })
+            json!({ "parse": [], "users": [], "roles": [], "replied_user": false })
         );
     }
 
     #[test]
-    fn policy_on_intersects_mentions_and_suppresses_dms() {
-        let policy = RecipientPolicy::new(Some(vec![5]));
+    fn allowlist_intersects_mentions_and_suppresses_dms() {
+        let policy = RecipientPolicy::new(Some(vec![5, 5]));
         assert!(policy.dm_allowed(5));
         assert!(!policy.dm_allowed(9));
+        assert_eq!(policy.describe(), "Allowlist mit 1 IDs");
         let mut body = Map::new();
         policy.apply_mentions(&mut body, &[9, 5]);
         assert_eq!(body["allowed_mentions"]["users"], json!(["5"]));
     }
 
     #[test]
-    fn policy_on_with_empty_list_blocks_everyone() {
+    fn empty_allowlist_blocks_everyone() {
         let policy = RecipientPolicy::new(Some(Vec::new()));
-        assert!(policy.is_active());
         assert!(!policy.dm_allowed(5));
+        assert!(policy.describe().starts_with("blockiert"));
         let mut body = Map::new();
         policy.apply_mentions(&mut body, &[5]);
         assert_eq!(body["allowed_mentions"]["users"], json!([]));
     }
 
     #[test]
-    fn legacy_sends_keep_mentions_when_off_and_lose_them_when_on() {
-        let original = json!({ "parse": ["users"] });
-        let mut body = Map::new();
-        body.insert("allowed_mentions".into(), original.clone());
-        RecipientPolicy::new(None).restrict_legacy(&mut body);
-        assert_eq!(body["allowed_mentions"], original);
-        RecipientPolicy::new(Some(vec![5])).restrict_legacy(&mut body);
+    fn future_only_requires_an_explicit_launch_and_respects_test_allowlists() {
+        let closed = RecipientPolicy::for_launch(None, false);
+        assert!(!closed.dm_allowed(5));
+        assert!(closed.posts_allowed().is_err());
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist as Recipients, CoachingRecipientMode,
+        };
+        let missing = RecipientPolicy::for_launch(None, true);
+        assert!(!missing.dm_allowed(5));
+        assert!(missing.posts_allowed().is_err());
+        let mode = Some(Recipients::Mode(CoachingRecipientMode::FutureOnly));
+        let before = RecipientPolicy::for_launch(mode.clone(), false);
+        assert!(!before.dm_allowed(5));
+        assert!(before.posts_allowed().is_err());
+        let launched = RecipientPolicy::for_launch(mode, true);
+        assert!(launched.dm_allowed(5));
+        assert!(launched.posts_allowed().is_ok());
+        let limited = RecipientPolicy::for_launch(Some(Recipients::Ids(vec![5])), true);
+        assert!(limited.dm_allowed(5));
+        assert!(!limited.dm_allowed(6));
+        let blocked = RecipientPolicy::for_launch(Some(Recipients::Ids(vec![])), true);
+        assert!(!blocked.dm_allowed(5));
+        assert!(blocked.posts_allowed().is_err());
+    }
+
+    #[test]
+    fn posts_need_a_non_empty_allowlist() {
         assert_eq!(
-            body["allowed_mentions"],
-            json!({ "parse": [], "users": [], "roles": [], "replied_user": false })
+            RecipientPolicy::new(None).posts_allowed(),
+            Err(POSTS_BLOCKED.to_string())
         );
+        assert_eq!(
+            RecipientPolicy::new(Some(Vec::new())).posts_allowed(),
+            Err(POSTS_BLOCKED.to_string())
+        );
+        assert_eq!(RecipientPolicy::new(Some(vec![5])).posts_allowed(), Ok(()));
+    }
+
+    #[test]
+    fn legacy_sends_always_lose_parsed_mentions() {
+        for allowlist in [None, Some(Vec::new()), Some(vec![5])] {
+            let mut body = Map::new();
+            body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
+            RecipientPolicy::new(allowlist).restrict_legacy(&mut body);
+            assert_eq!(
+                body["allowed_mentions"],
+                json!({ "parse": [], "users": [], "roles": [], "replied_user": false })
+            );
+        }
     }
 
     #[test]

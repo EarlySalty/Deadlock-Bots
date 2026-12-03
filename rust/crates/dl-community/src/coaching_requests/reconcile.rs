@@ -1,3 +1,4 @@
+use super::coach_followups::{after_launch_sql, new_flow_sql};
 use super::effect_attempts::{
     cycle_subject, effect_open_sql, Attempt, CYCLE_SUBJECT_SQL, EFFECT_ACTIVE_ROLE,
     EFFECT_CARD_DELETE, EFFECT_CARD_POST, EFFECT_REWARD_ROLE, EFFECT_SURVEY_DM,
@@ -76,7 +77,7 @@ impl CoachingRequests {
             r#"
             SELECT r.bot_request_id, r.discord_user_id
               FROM coaching.requests r
-             WHERE r.deadline_start_at IS NOT NULL
+             WHERE {}
                AND NOT COALESCE(r.is_legacy, false)
                AND r.role_assigned_at IS NULL
                AND r.status IN ('analyzed', 'matched')
@@ -86,6 +87,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
+            new_flow_sql("r.deadline_start_at"),
             effect_open_sql(EFFECT_ACTIVE_ROLE, "r.bot_request_id::text", "$1")
         ))
         .bind(self.now())
@@ -131,10 +133,12 @@ impl CoachingRequests {
                AND s.discord_user_id IS NOT NULL
                AND s.completed_at < $1
                AND s.reward_role_expires_at > $2
+               AND {after_launch}
                AND ({role_due} OR {survey_due})
              ORDER BY s.completed_at
              LIMIT $3
-            "#
+            "#,
+            after_launch = after_launch_sql("s.completed_at"),
         ))
         .bind(now - chrono::Duration::seconds(COMPLETION_RETRY_GRACE_SECS))
         .bind(now)
@@ -174,7 +178,7 @@ impl CoachingRequests {
             r#"
             SELECT r.bot_request_id, r.cycle, r.status = 'matched'
               FROM coaching.requests r
-             WHERE r.deadline_start_at IS NOT NULL
+             WHERE {}
                AND r.bot_request_id IS NOT NULL
                AND (
                     (r.status IN ('pending', 'analyzed') AND r.claimed_at IS NULL
@@ -184,6 +188,7 @@ impl CoachingRequests {
              ORDER BY r.bot_request_id
              LIMIT $2
             "#,
+            new_flow_sql("r.deadline_start_at"),
             effect_open_sql(EFFECT_CARD_POST, CYCLE_SUBJECT_SQL, "$1"),
             effect_open_sql(EFFECT_CARD_DELETE, CYCLE_SUBJECT_SQL, "$1"),
         ))

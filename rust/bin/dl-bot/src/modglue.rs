@@ -2755,6 +2755,7 @@ impl dl_moderation::behavior_detector::BehaviorDetectorPort for BehaviorDetector
 pub struct CoachingGlue {
     pub adapter: Arc<DiscordAdapter>,
     pub guild_id: u64,
+    pub recipients: crate::coaching_seam::RecipientPolicy,
 }
 
 fn coach_member_tuple(member: &serenity::all::Member) -> (u64, String, String, String) {
@@ -2828,6 +2829,13 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
     }
 
     async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+        if !self.recipients.dm_allowed(user_id) {
+            tracing::warn!(
+                user_id,
+                "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
+            );
+            return Ok(false);
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         match self
@@ -4632,15 +4640,26 @@ pub struct CoachingReqGlue {
     pub recipients: crate::coaching_seam::RecipientPolicy,
     pub website: Option<Arc<dl_community::coaching::WebsiteClient>>,
     pub precheck_timeout: Duration,
+    pub takeaway_reminder_enabled: bool,
+    pub future_only_delivery_required: bool,
 }
 
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
+    fn takeaway_reminder_enabled(&self) -> bool {
+        self.takeaway_reminder_enabled
+    }
+
+    fn future_only_delivery_required(&self) -> bool {
+        self.future_only_delivery_required
+    }
+
     async fn post_panel(
         &self,
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
+        self.recipients.posts_allowed()?;
         self.adapter.send_raw_public(channel_id, &body).await
     }
 
@@ -4650,6 +4669,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.adapter
             .http
             .edit_message(
@@ -4748,6 +4768,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) {
+        if let Err(err) = self.recipients.posts_allowed() {
+            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht nicht aktualisiert");
+            return;
+        }
         self.recipients.restrict_legacy(&mut body);
         if let Err(err) = self
             .uploader
@@ -4759,6 +4783,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn send_channel_text(&self, channel_id: u64, content: &str) {
+        if let Err(err) = self.recipients.posts_allowed() {
+            tracing::warn!(%err, channel_id, "Coaching: Kanaltext nicht gesendet");
+            return;
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
@@ -4866,6 +4894,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
         mention_users: Vec<u64>,
     ) -> Result<(u64, u64), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
         let body = crate::coaching_seam::with_card_nonce(
             body,
@@ -4882,6 +4911,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &[]);
         self.uploader
             .edit(channel_id, message_id, &body, files)
@@ -4894,6 +4924,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         mut body: serde_json::Map<String, serde_json::Value>,
         mention_users: Vec<u64>,
     ) -> Result<(u64, u64), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
         let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
         Ok((channel_id, message_id))
@@ -4906,6 +4937,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         mut body: serde_json::Map<String, serde_json::Value>,
         mention_users: Vec<u64>,
     ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
         self.adapter
             .http
@@ -4944,6 +4976,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+        self.recipients.posts_allowed()?;
         let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
         self.adapter
             .http

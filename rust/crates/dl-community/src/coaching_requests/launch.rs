@@ -19,7 +19,7 @@ pub const LAUNCH_STEPS: [&str; 8] = [
     WELCOME_EXISTING_STEP,
 ];
 
-const LAUNCH_LOCK_KEY: i64 = 0x636f_6163_6c61_756e;
+pub(super) const LAUNCH_LOCK_KEY: i64 = 0x636f_6163_6c61_756e;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchStepOutcome {
@@ -98,6 +98,9 @@ impl CoachingRequests {
         advisory_lock(&mut guard, LAUNCH_LOCK_KEY)
             .await
             .map_err(db_err)?;
+        if future_only_active(&self.pool).await? {
+            return Err("Legacy launch steps are disabled in future-only mode".into());
+        }
         if self.launch_step_done(step).await? {
             guard.rollback().await.map_err(db_err)?;
             return Ok(LaunchStepOutcome::AlreadyDone);
@@ -447,7 +450,10 @@ impl CoachingRequests {
             None,
         );
         let outcome = self.send_coach_duty_dm(coach, body).await;
-        if matches!(outcome, Ok(DmOutcome::Suppressed) | Err(_)) {
+        if matches!(
+            outcome,
+            Ok(DmOutcome::Suppressed | DmOutcome::OptedOut) | Err(_)
+        ) {
             sqlx::query("DELETE FROM coaching.launch_steps WHERE step = $1 AND started_at = $2")
                 .bind(&step)
                 .bind(now)
@@ -456,7 +462,7 @@ impl CoachingRequests {
                 .map_err(db_err)?;
         }
         match outcome? {
-            DmOutcome::Suppressed => Err("DM suppressed".to_string()),
+            DmOutcome::Suppressed | DmOutcome::OptedOut => Err("DM not delivered".to_string()),
             _ => Ok(true),
         }
     }

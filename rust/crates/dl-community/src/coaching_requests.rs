@@ -39,12 +39,15 @@ mod completion;
 mod deadline_runner;
 mod effect_attempts;
 mod flow;
+mod future_only;
 mod launch;
 mod reconcile;
 
+pub use future_only::{activate_future_only, future_only_active, FUTURE_ONLY_STEP};
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
 
 use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
+use coach_followups::{after_launch_sql, new_flow_sql};
 use flow::{card_components, CardLocation};
 
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
@@ -1072,6 +1075,12 @@ pub trait CoachingPort: Send + Sync {
     ) -> Result<DmOutcome, String>;
     async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String>;
     async fn precheck(&self, bot_request_id: i32) -> Option<PrecheckSummary>;
+    fn takeaway_reminder_enabled(&self) -> bool {
+        false
+    }
+    fn future_only_delivery_required(&self) -> bool {
+        false
+    }
 }
 
 const REQUEST_MESSAGE_LOCKS: usize = 32;
@@ -1803,33 +1812,11 @@ impl CoachingRequests {
         self.write_card(location, body).await;
     }
 
-    /// Abgelaufene Reservierungen öffnen (60-s-Loop).
-    pub async fn expire_reservations(&self) {
-        let expired = sqlx::query_scalar!(
-            r#"
-            SELECT bot_request_id AS "bot_request_id!: i32"
-              FROM coaching.requests
-             WHERE status = 'analyzed'
-               AND assigned_coach_id IS NOT NULL
-               AND reserved_until IS NOT NULL
-               AND reserved_until < $1
-            "#,
-            chrono::Utc::now(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for request_id in expired {
-            self.open_request_to_all(i64::from(request_id), "expired")
-                .await;
-        }
-    }
-
     pub async fn expire_roles(&self) {
         let now = chrono::Utc::now();
         let guild_id = self.guild_id;
 
-        let active = sqlx::query_as::<_, ExpiringRole>(
+        let active = sqlx::query_as::<_, ExpiringRole>(&format!(
             r#"
             SELECT bot_request_id, discord_user_id
               FROM coaching.requests
@@ -1837,8 +1824,10 @@ impl CoachingRequests {
                AND role_expires_at IS NOT NULL
                AND role_expires_at < $1
                AND deadline_start_at IS NULL
+               AND {}
             "#,
-        )
+            after_launch_sql("created_at")
+        ))
         .bind(now)
         .fetch_all(&self.pool)
         .await
@@ -1898,21 +1887,23 @@ impl CoachingRequests {
             }
         }
 
-        let reward = sqlx::query!(
+        let reward = sqlx::query_as::<_, (String, Option<i64>)>(&format!(
             r#"
             SELECT id, discord_user_id
               FROM coaching.sessions
              WHERE reward_role_removed_at IS NULL
                AND reward_role_expires_at IS NOT NULL
                AND reward_role_expires_at < $1
+               AND {}
             "#,
-            now,
-        )
+            after_launch_sql("completed_at")
+        ))
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
-        for row in reward {
-            let Some(user_id_i64) = row.discord_user_id else {
+        for (session_id, discord_user_id) in reward {
+            let Some(user_id_i64) = discord_user_id else {
                 continue;
             };
             let Some(user_id) = pg_i64_to_u64(user_id_i64, "discord_user_id").ok() else {
@@ -1936,7 +1927,7 @@ impl CoachingRequests {
                  WHERE id = $2
                 "#,
                 now,
-                row.id,
+                session_id,
             )
             .execute(&self.pool)
             .await;
@@ -1974,6 +1965,7 @@ impl CoachingRequests {
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
+               AND ({request_created_after_launch} OR {request_after_launch} OR {session_completed_after_launch})
                AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
@@ -1993,7 +1985,10 @@ impl CoachingRequests {
                       s.completed_at DESC NULLS LAST,
                       s.created_at DESC NULLS LAST
              LIMIT 25
-            "#
+            "#,
+            request_after_launch = new_flow_sql("r.deadline_start_at"),
+            request_created_after_launch = after_launch_sql("r.created_at"),
+            session_completed_after_launch = after_launch_sql("s.completed_at"),
         ))
         .fetch_all(&self.pool)
         .await
@@ -2172,14 +2167,14 @@ impl CoachingRequests {
 
     async fn load_survey_sessions(&self, member: Option<u64>) -> Vec<SurveySession> {
         let member_i64 = member.and_then(|value| u64_to_i64(value, "member_id").ok());
-        // Der Coach-Filter muss ueber die aufgeloeste Discord-ID laufen: sonst
-        // findet ein Voice-Event des Coaches seine eigene Website-Session nicht.
         let rows = sqlx::query(&format!(
             r#"
             SELECT DISTINCT ON (s.id)
                    s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
                    s.discord_user_id, s.voice_started_at, s.voice_last_seen_at,
-                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id
+                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id,
+                   COALESCE({session_after_launch} OR {request_new_flow} OR {voice_after_launch}, false)
+                       AS completion_allowed
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
               LEFT JOIN coaching.requests r
@@ -2191,15 +2186,24 @@ impl CoachingRequests {
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
+               AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked} OR ({future_only}))
+               AND (NOT $2 OR ({future_only}))
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
                     OR {COACH_DISCORD_ID_SQL} = $1
                )
              ORDER BY s.id
-            "#
+            "#,
+            session_after_launch = after_launch_sql("s.created_at"),
+            future_only = future_only::future_only_sql(),
+            request_new_flow = new_flow_sql("r.deadline_start_at"),
+            voice_tracked = new_flow_sql("s.voice_started_at"),
+            voice_after_launch =
+                after_launch_sql("COALESCE(s.voice_last_seen_at, s.voice_started_at)"),
         ))
         .bind(member_i64)
+        .bind(self.port.future_only_delivery_required())
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -2226,6 +2230,7 @@ impl CoachingRequests {
                         .ok()?
                         .map(unix_from_utc),
                     request_id: i64::from(row.try_get::<Option<i32>, _>("bot_request_id").ok()??),
+                    completion_allowed: row.try_get::<bool, _>("completion_allowed").ok()?,
                 })
             })
             .collect()
@@ -2275,7 +2280,7 @@ impl CoachingRequests {
             return;
         }
 
-        if session.voice_started_at.is_none() {
+        if session.voice_started_at.is_none() || !session.completion_allowed {
             return;
         }
         if user_vc.is_none() && coach_vc.is_none() && !self.port.voice_state_known(guild).await {
@@ -2415,6 +2420,9 @@ impl CoachingRequests {
         user_id: u64,
         coach_name: &str,
     ) -> Result<effect_attempts::Attempt, String> {
+        if !self.session_delivery_allowed(session_id).await? {
+            return Ok(effect_attempts::Attempt::Permanent);
+        }
         let outcome = self
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
@@ -2542,6 +2550,7 @@ struct SurveySession {
     voice_started_at: Option<i64>,
     voice_last_seen_at: Option<i64>,
     request_id: i64,
+    completion_allowed: bool,
 }
 
 /// Survey-Embed wie Python `send_survey_dm` (grün, Link in den Feedback-Kanal).
@@ -2915,15 +2924,22 @@ impl InteractionHandler for CoachingHandler {
                 expires_at_dt,
             )
             .await;
-            let dm_ok = c
-                .port
-                .send_dm(
-                    request.user_id,
-                    &format!(
-                        "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
-                    ),
-                )
-                .await;
+            let dm_permitted = c
+                .request_delivery_allowed(request_id)
+                .await
+                .unwrap_or(false);
+            let dm_ok = if dm_permitted {
+                c.port
+                    .send_dm(
+                        request.user_id,
+                        &format!(
+                            "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
+                        ),
+                    )
+                    .await
+            } else {
+                false
+            };
             c.port
                 .send_channel_text(
                     interaction.channel_id,
@@ -2969,7 +2985,9 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("active".to_string()),
                 ..MirrorOpts::default()
             });
-            let dm_note = if dm_ok {
+            let dm_note = if !dm_permitted {
+                " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
+            } else if dm_ok {
                 ""
             } else {
                 " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
@@ -3032,6 +3050,7 @@ impl InteractionHandler for CoachingHandler {
                     voice_started_at,
                     voice_last_seen_at: None,
                     request_id,
+                    completion_allowed: true,
                 })
             }) else {
                 if let Some((_, status, _, _, _, _)) = c.load_request(request_id).await {
@@ -3244,16 +3263,21 @@ impl InteractionHandler for CoachingHandler {
                 .with_timezone(&chrono::Local)
                 .format("%d.%m.%Y %H:%M")
                 .to_string();
-            c.port
-                .send_dm(
-                    author_id,
-                    &format!(
-                        "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                         Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
-                         Sperre endet am: {expiry_text}"
-                    ),
-                )
-                .await;
+            if c.session_delivery_allowed(&session_id)
+                .await
+                .unwrap_or(false)
+            {
+                c.port
+                    .send_dm(
+                        author_id,
+                        &format!(
+                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                             Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
+                             Sperre endet am: {expiry_text}"
+                        ),
+                    )
+                    .await;
+            }
             c.port
                 .send_channel_text(
                     interaction.channel_id,
@@ -3904,6 +3928,8 @@ mod pg_tests {
         block_next_card: std::sync::atomic::AtomicBool,
         card_arrived: tokio::sync::Notify,
         card_release: tokio::sync::Notify,
+        takeaway_reminder_on: std::sync::atomic::AtomicBool,
+        future_only_required: std::sync::atomic::AtomicBool,
     }
 
     impl MockCoachingPort {
@@ -3949,6 +3975,16 @@ mod pg_tests {
 
     #[async_trait::async_trait]
     impl CoachingPort for MockCoachingPort {
+        fn takeaway_reminder_enabled(&self) -> bool {
+            self.takeaway_reminder_on
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn future_only_delivery_required(&self) -> bool {
+            self.future_only_required
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         async fn post_panel(
             &self,
             _channel_id: u64,
@@ -4774,6 +4810,7 @@ mod pg_tests {
                 voice_started_at: Some(now.timestamp() - 900),
                 voice_last_seen_at: Some(now.timestamp() - 660),
                 request_id: 1,
+                completion_allowed: true,
             })
             .await;
 
@@ -4829,6 +4866,7 @@ mod pg_tests {
     #[tokio::test]
     async fn voice_listener_findet_session_ueber_website_coach_id() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let coaching = CoachingRequests::new(
             db.pool().clone(),
             Arc::new(MockCoachingPort::default()),
@@ -5189,6 +5227,7 @@ mod pg_tests {
     #[tokio::test]
     async fn scan_schliesst_offene_anfrage_wenn_session_schon_fertig_ist() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
         let coaching = CoachingRequests::new(
@@ -5285,6 +5324,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_und_meldet_status_ohne_aufloesbaren_coach() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer traegt die Aktiv-Rolle noch, wie waehrend einer laufenden
         // Session — der Reconcile-Pfad muss sie wirklich abnehmen, nicht nur
@@ -5396,6 +5436,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_nicht_bei_weiterer_offener_anfrage() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer 902 hat zwei Anfragen: die alte (6) ist fertig und haengt in
         // der Tabelle, die neue (7) laeuft noch. Die globale Aktiv-Rolle darf
@@ -5500,6 +5541,7 @@ mod pg_tests {
         // faellt aus dem EXISTS heraus — der Guard saehe die offene Session
         // nie und die Rolle wuerde faelschlich entfernt.
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         port.role_ids
             .lock()
@@ -5675,6 +5717,7 @@ mod pg_tests {
             voice_started_at: Some(now.timestamp() - 600),
             voice_last_seen_at: None,
             request_id: 9,
+            completion_allowed: true,
         };
         let completed = coaching.complete_session(session, 12345).await;
         assert!(completed, "complete_session sollte greifen");
@@ -6285,6 +6328,18 @@ mod pg_tests {
         .await
         .expect("request status");
         assert_eq!(status, "matched");
+    }
+
+    pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";
+
+    pub(super) async fn seed_launch_anchor(pool: &PgPool) {
+        sqlx::query(
+            "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1::timestamptz, $1::timestamptz)",
+        )
+        .bind(TEST_LAUNCH_AT)
+        .execute(pool)
+        .await
+        .expect("launch anchor");
     }
 
     mod deadline_tests;

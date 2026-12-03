@@ -71,6 +71,12 @@ impl CoachingRequests {
         let Ok(request_id) = i64_to_i32(request_id, "request_id") else {
             return true;
         };
+        if matches!(
+            self.request_delivery_allowed(i64::from(request_id)).await,
+            Ok(false)
+        ) {
+            return false;
+        }
         sqlx::query_scalar::<_, bool>(
             r#"
             SELECT deadline_start_at IS NOT NULL OR message_id IS NULL
