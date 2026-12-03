@@ -686,6 +686,22 @@ fn team_block(team: &Team, players: &[Player], pick: Option<&CaptainPick>) -> St
     format!("**{name}**\n{members}")
 }
 
+pub fn inactive_teams(tournament: &Tournament) -> Rendered {
+    let name = escape(&truncate(&tournament.name, 80));
+    let reason = if tournament.phase == "cancelled" {
+        "Das Turnier wurde abgesagt."
+    } else {
+        "Die bisherige Teamaufstellung gilt nicht mehr."
+    };
+    Rendered::new(
+        vec![
+            text(format!("## Teams für {name}\n{reason}")),
+            text(marker(Slot::Teams, tournament.id)),
+        ],
+        false,
+    )
+}
+
 pub fn teams(tournament: &Tournament) -> Option<Rendered> {
     if tournament.teams.is_empty()
         || !matches!(

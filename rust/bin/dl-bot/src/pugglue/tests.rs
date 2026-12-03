@@ -541,6 +541,56 @@ async fn gone_entities_delete_messages_and_anchors_but_keep_team_posts() {
     });
 }
 
+#[tokio::test]
+async fn withdrawn_slots_are_updated_without_touching_unlisted_tournaments() {
+    let fake = Fake::default();
+    let anchor = |id: i64, slot: &str, message: &str, hash: &str| {
+        json!({
+            "entity_kind": "tournament", "entity_id": id, "slot": slot,
+            "channel_id": MIRROR_CHANNEL_ID.to_string(), "message_id": message,
+            "render_hash": hash
+        })
+    };
+    let cancelled = tournament_value(json!({
+        "phase": "cancelled", "status": "cancelled", "terminal": true,
+        "captain_pick": null, "teams": [],
+        "actions": { "signup": false, "withdraw": false, "checkin": false, "pick": false }
+    }));
+    let view: Tournament = serde_json::from_value(cancelled.clone()).expect("cancelled pug");
+    let signup = render::signup(&view);
+    let inactive = render::inactive_teams(&view);
+    fake.with(|s| {
+        s.snapshots.push_back(snapshot(json!({
+            "tournaments": [cancelled],
+            "anchors": [
+                anchor(501, "signup", "10", &signup.hash),
+                anchor(501, "captain_pick", "11", "active"),
+                anchor(501, "teams", "12", "active"),
+                anchor(502, "captain_pick", "13", "active")
+            ]
+        })));
+        s.snapshots.push_back(snapshot(json!({
+            "tournaments": [cancelled],
+            "anchors": [
+                anchor(501, "signup", "10", &signup.hash),
+                anchor(501, "teams", "12", &inactive.hash),
+                anchor(502, "captain_pick", "13", "active")
+            ]
+        })));
+    });
+    let sync = syncer(&fake);
+    let first = sync.tick().await.expect("first sync");
+    assert_eq!((first.edited, first.deleted, first.sent), (1, 1, 0));
+    let next = sync.tick().await.expect("repeat sync");
+    assert_eq!((next.edited, next.deleted, next.sent), (0, 0, 0));
+    fake.with(|s| {
+        assert_eq!(s.deletes, [11]);
+        assert_eq!(s.edits[0].0, 12);
+        assert!(all_text(&s.edits[0].1["components"]).contains("Das Turnier wurde abgesagt."));
+        assert!(s.anchors.iter().all(|anchor| anchor.entity_id == 501));
+    });
+}
+
 #[test]
 fn signup_with_zero_counts_and_missing_fields_renders_only_allowed_actions() {
     let sparse: Tournament = serde_json::from_value(json!({
