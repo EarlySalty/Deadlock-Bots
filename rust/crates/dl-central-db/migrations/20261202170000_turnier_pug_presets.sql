@@ -11,7 +11,7 @@ SET team_formation = CASE WHEN invite_mode = 'solo_only' THEN 'orga' ELSE 'playe
 WHERE team_formation IS NULL;
 
 ALTER TABLE turnier.tournaments
-    ALTER COLUMN team_formation SET DEFAULT 'auto',
+    ALTER COLUMN team_formation SET DEFAULT 'orga',
     ALTER COLUMN team_formation SET NOT NULL;
 
 ALTER TABLE turnier.tournaments DROP CONSTRAINT IF EXISTS tournaments_team_formation_check;
@@ -59,7 +59,7 @@ SET team_formation = CASE WHEN invite_mode = 'solo_only' THEN 'orga' ELSE 'playe
 WHERE team_formation IS NULL;
 
 ALTER TABLE turnier.tournament_presets
-    ALTER COLUMN team_formation SET DEFAULT 'auto',
+    ALTER COLUMN team_formation SET DEFAULT 'orga',
     ALTER COLUMN team_formation SET NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS tournament_presets_preset_key_key

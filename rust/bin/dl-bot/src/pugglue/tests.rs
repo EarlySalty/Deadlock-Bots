@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -9,11 +10,15 @@ use chrono::{TimeZone, Utc};
 use serde_json::{json, Map, Value};
 
 use super::api::{AnchorWrite, ApiError, PugClient, SyncSnapshot, Tournament};
-use super::handler::{parse_start, preset_menu_reply};
+use super::handler::{parse_start, preset_menu_reply, PugHandler};
 use super::render::{self, Slot, MIRROR_CHANNEL_ID};
 use super::sync::{AnchorStore, DiscordPort, PortError, Syncer};
 
 fn tournament(value: Value) -> Tournament {
+    serde_json::from_value(tournament_value(value)).expect("tournament fixture")
+}
+
+fn tournament_value(value: Value) -> Value {
     let mut base = json!({
         "id": 501,
         "name": "Ranked PUG",
@@ -42,7 +47,7 @@ fn tournament(value: Value) -> Tournament {
             target.insert(key.clone(), item.clone());
         }
     }
-    serde_json::from_value(base).expect("tournament fixture")
+    base
 }
 
 fn snapshot(value: Value) -> SyncSnapshot {
@@ -95,6 +100,8 @@ struct FakeState {
     deletes: Vec<u64>,
     edit_not_found: bool,
     send_error: bool,
+    send_fail_marker: Option<String>,
+    send_attempts: usize,
     marker_hit: Option<u64>,
     marker_queries: Vec<String>,
     next_id: u64,
@@ -142,7 +149,11 @@ impl AnchorStore for Fake {
 impl DiscordPort for Fake {
     async fn send(&self, channel_id: u64, body: &Map<String, Value>) -> Result<u64, PortError> {
         self.with(|state| {
-            if state.send_error {
+            state.send_attempts += 1;
+            let marked = state.send_fail_marker.as_deref().is_some_and(|marker| {
+                render::contains_marker(&Value::Object(body.clone()), marker)
+            });
+            if state.send_error || marked {
                 return Err(PortError::Other("timeout".into()));
             }
             state.next_id += 1;
@@ -307,10 +318,20 @@ async fn anchor_write_failure_does_not_post_twice() {
         }
     });
     let sync = syncer(&fake);
-    assert_eq!(sync.tick().await.expect("tick").failures, 1);
-    assert_eq!(sync.tick().await.expect("tick").failures, 1);
+    let start = Instant::now();
+    assert_eq!(sync.tick_at(start).await.expect("tick").failures, 1);
+    assert_eq!(
+        sync.tick_at(start + Duration::from_secs(10))
+            .await
+            .expect("tick")
+            .failures,
+        1
+    );
     fake.with(|s| s.fail_anchor = false);
-    let report = sync.tick().await.expect("tick");
+    let report = sync
+        .tick_at(start + Duration::from_secs(60))
+        .await
+        .expect("tick");
     assert_eq!(report.failures, 0);
     fake.with(|s| {
         assert_eq!(s.sends.len(), 1);
@@ -331,12 +352,16 @@ async fn uncertain_send_is_resolved_by_marker_before_reposting() {
             .push_back(snapshot(json!({ "requests": [pending_request()] })));
     });
     let sync = syncer(&fake);
-    assert_eq!(sync.tick().await.expect("tick").failures, 1);
+    let start = Instant::now();
+    assert_eq!(sync.tick_at(start).await.expect("tick").failures, 1);
     fake.with(|s| {
         s.send_error = false;
         s.marker_hit = Some(4_242);
     });
-    let report = sync.tick().await.expect("tick");
+    let report = sync
+        .tick_at(start + Duration::from_secs(10))
+        .await
+        .expect("tick");
     assert_eq!(report.edited, 1);
     fake.with(|s| {
         assert!(s.sends.is_empty());
@@ -354,13 +379,142 @@ async fn decided_or_terminal_entities_without_anchor_are_not_posted() {
     finished["terminal"] = json!(true);
     finished["phase"] = json!("finished");
     fake.with(|s| {
-        s.snapshots.push_back(snapshot(
-            json!({ "requests": [decided], "tournaments": [finished] }),
-        ))
+        for _ in 0..3 {
+            s.snapshots.push_back(snapshot(
+                json!({ "requests": [decided.clone()], "tournaments": [finished.clone()] }),
+            ));
+        }
     });
-    let report = syncer(&fake).tick().await.expect("tick");
+    let sync = syncer(&fake);
+    for _ in 0..3 {
+        let report = sync.tick().await.expect("tick");
+        assert_eq!(report.sent + report.edited + report.failures, 0);
+    }
+    fake.with(|s| {
+        assert_eq!(
+            s.marker_queries,
+            vec![
+                "-# PUG-Anfrage Nr. 77".to_string(),
+                "-# Turnier Nr. 501 · Anmeldung".to_string()
+            ]
+        );
+        assert_eq!(s.send_attempts, 0);
+        assert!(s.edits.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn restart_after_lost_anchor_recovers_decided_card_by_marker() {
+    let fake = Fake::default();
+    let mut declined = pending_request();
+    declined["state"] = json!("declined");
+    declined["decided_by"] = json!("999");
+    fake.with(|s| {
+        s.fail_anchor = true;
+        s.snapshots
+            .push_back(snapshot(json!({ "requests": [pending_request()] })));
+        s.snapshots
+            .push_back(snapshot(json!({ "requests": [declined] })));
+    });
+    assert_eq!(syncer(&fake).tick().await.expect("tick").failures, 1);
+    fake.with(|s| {
+        s.fail_anchor = false;
+        s.marker_hit = Some(9_001);
+    });
+    let restarted = syncer(&fake);
+    let report = restarted.tick().await.expect("tick");
+    assert_eq!(report.edited, 1);
     assert_eq!(report.sent, 0);
-    fake.with(|s| assert!(s.marker_queries.is_empty()));
+    fake.with(|s| {
+        assert_eq!(s.sends.len(), 1);
+        assert_eq!(s.marker_queries.len(), 2);
+        assert_eq!(s.edits[0].0, 9_001);
+        let text = all_text(&s.edits[0].1["components"]);
+        assert!(text.contains("Abgelehnt von <@999>"));
+        let mut ids = Vec::new();
+        custom_ids(&s.edits[0].1["components"], &mut ids);
+        assert!(ids.is_empty());
+        assert_eq!(s.anchors.len(), 1);
+        assert_eq!(s.anchors[0].message_id, "9001");
+        assert!(!s.anchors[0].delete);
+    });
+}
+
+#[tokio::test]
+async fn deleted_inactive_card_drops_anchor_and_stays_quiet() {
+    let fake = Fake::default();
+    let mut approved = pending_request();
+    approved["state"] = json!("approved");
+    let anchor = json!({
+        "entity_kind": "request", "entity_id": 77, "slot": "request",
+        "channel_id": MIRROR_CHANNEL_ID.to_string(), "message_id": "555", "render_hash": "old"
+    });
+    fake.with(|s| {
+        s.edit_not_found = true;
+        s.snapshots.push_back(snapshot(
+            json!({ "requests": [approved.clone()], "anchors": [anchor] }),
+        ));
+        s.snapshots
+            .push_back(snapshot(json!({ "requests": [approved.clone()] })));
+        s.snapshots
+            .push_back(snapshot(json!({ "requests": [approved] })));
+    });
+    let sync = syncer(&fake);
+    for _ in 0..3 {
+        let report = sync.tick().await.expect("tick");
+        assert_eq!(report.sent + report.failures, 0);
+    }
+    fake.with(|s| {
+        assert_eq!(s.send_attempts, 0);
+        assert!(s.marker_queries.is_empty());
+        assert_eq!(s.anchors.len(), 1);
+        assert!(s.anchors[0].delete);
+        assert_eq!(s.anchors[0].message_id, "555");
+    });
+}
+
+#[tokio::test]
+async fn failing_entity_backs_off_while_healthy_entities_keep_syncing() {
+    let fake = Fake::default();
+    let signup = |hash: &str| {
+        json!({
+            "entity_kind": "tournament", "entity_id": 501, "slot": "signup",
+            "channel_id": MIRROR_CHANNEL_ID.to_string(), "message_id": "700", "render_hash": hash
+        })
+    };
+    let mut drafting = raw_tournament();
+    drafting["phase"] = json!("captain_pick");
+    fake.with(|s| {
+        s.send_fail_marker = Some("-# PUG-Anfrage Nr. 77".to_string());
+        for round in 0..6 {
+            s.snapshots.push_back(snapshot(json!({
+                "requests": [pending_request()],
+                "tournaments": [drafting.clone()],
+                "anchors": [signup(&format!("old{round}"))]
+            })));
+        }
+    });
+    let sync = syncer(&fake);
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let first = sync.tick_at(at(0)).await.expect("tick");
+    assert!(first.fast);
+    assert_eq!((first.failures, first.edited), (1, 1));
+    let woken = sync.tick_at(at(1)).await.expect("tick");
+    assert_eq!((woken.failures, woken.deferred, woken.edited), (0, 1, 1));
+    let retry = sync.tick_at(at(6)).await.expect("tick");
+    assert_eq!((retry.failures, retry.edited), (1, 1));
+    let woken = sync.tick_at(at(12)).await.expect("tick");
+    assert_eq!((woken.failures, woken.deferred), (0, 1));
+    fake.with(|s| {
+        assert_eq!(s.send_attempts, 2);
+        assert_eq!(s.edits.len(), 4);
+        s.send_fail_marker = None;
+    });
+    let healed = sync.tick_at(at(17)).await.expect("tick");
+    assert_eq!((healed.failures, healed.sent), (0, 1));
+    let after = sync.tick_at(at(18)).await.expect("tick");
+    assert_eq!((after.deferred, after.failures), (0, 0));
 }
 
 #[tokio::test]
@@ -447,6 +601,10 @@ fn foreign_and_admin_urls_are_never_rendered() {
 }
 
 fn pick_state(pool: usize) -> Tournament {
+    tournament(pick_value(pool))
+}
+
+fn pick_value(pool: usize) -> Value {
     let pool: Vec<Value> = (0..pool)
         .map(|i| {
             json!({
@@ -456,7 +614,7 @@ fn pick_state(pool: usize) -> Tournament {
             })
         })
         .collect();
-    tournament(json!({
+    json!({
         "phase": "captain_pick",
         "actions": { "signup": false, "withdraw": false, "checkin": false, "pick": true },
         "captain_pick": {
@@ -469,7 +627,7 @@ fn pick_state(pool: usize) -> Tournament {
             "pool": pool,
             "picks": []
         }
-    }))
+    })
 }
 
 #[test]
@@ -483,7 +641,8 @@ fn captain_pick_chunks_large_pools_within_discord_limits() {
             "pug:pick:501:3:0",
             "pug:pick:501:3:1",
             "pug:pick:501:3:2",
-            "pug:pick:501:3:3"
+            "pug:pick:501:3:3",
+            "pug:pickmenu:501:3"
         ]
     );
     for select in rendered.body["components"][0]["components"]
@@ -498,7 +657,7 @@ fn captain_pick_chunks_large_pools_within_discord_limits() {
     }
     assert!(component_count(&rendered.body["components"]) <= 40);
     let text = all_text(&rendered.body["components"]);
-    assert!(text.contains("10 weitere Spieler kannst du nur auf der Website wählen."));
+    assert!(text.contains("10 weitere Spieler findest du über „Alle Spieler anzeigen“."));
     assert!(text.contains("Pick 4 von 10: <@33> ist dran."));
     let total = render::text_len(&rendered.body["components"]);
     assert!(total <= 4_000, "{total}");
@@ -522,11 +681,98 @@ fn captain_pick_with_long_names_stays_under_the_message_text_limit() {
     let rendered = render::captain_pick(&state).expect("pick render");
     let total = render::text_len(&rendered.body["components"]);
     assert!(total <= 4_000, "{total}");
+    assert!(component_count(&rendered.body["components"]) <= 40);
     let mut ids = Vec::new();
     custom_ids(&rendered.body["components"], &mut ids);
-    assert!(!ids.is_empty());
+    assert!(ids.contains(&"pug:pickmenu:501:3".to_string()));
     let text = all_text(&rendered.body["components"]);
-    assert!(text.contains("weitere Spieler kannst du nur auf der Website wählen."));
+    assert!(text.contains("weitere Spieler findest du über „Alle Spieler anzeigen“."));
+    assert_every_player_reachable(&state);
+}
+
+fn page_values(page: &render::PickPage) -> Vec<String> {
+    page.components[0]["components"][0]["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter_map(|option| option["value"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn assert_every_player_reachable(state: &Tournament) {
+    let pick = state.captain_pick.as_ref().expect("pick");
+    let mut reached = Vec::new();
+    let mut page = 0;
+    loop {
+        let shown = render::pick_page(state, 33, pick.turn_index, page).expect("page");
+        let values = page_values(&shown);
+        assert!(!values.is_empty() && values.len() <= 25);
+        for option in shown.components[0]["components"][0]["options"]
+            .as_array()
+            .expect("options")
+        {
+            assert!(option["label"].as_str().expect("label").chars().count() <= 100);
+            assert!(
+                option["description"]
+                    .as_str()
+                    .map_or(0, |text| text.chars().count())
+                    <= 100
+            );
+        }
+        reached.extend(values);
+        let mut ids = Vec::new();
+        custom_ids(&shown.components, &mut ids);
+        assert!(ids.iter().all(|id| id.len() <= 100));
+        let next = shown
+            .components
+            .get(1)
+            .map(|nav| nav["components"][1].clone());
+        match next {
+            Some(next) if next["disabled"] != json!(true) => {
+                assert_eq!(
+                    next["custom_id"],
+                    json!(format!("pug:pickpage:501:{}:{}", pick.turn_index, page + 1))
+                );
+                page += 1;
+            }
+            _ => break,
+        }
+    }
+    let expected: Vec<String> = pick.pool.iter().map(|p| p.discord_id.clone()).collect();
+    assert_eq!(reached, expected);
+}
+
+#[test]
+fn pick_menu_pages_reach_every_player_of_a_large_pool() {
+    let state = pick_state(110);
+    assert_every_player_reachable(&state);
+    let last = render::pick_page(&state, 33, 3, 99).expect("clamped");
+    assert_eq!(
+        last.content,
+        "Seite 5 von 5: Wähle einen Spieler für dein Team."
+    );
+    assert_eq!(page_values(&last).len(), 10);
+    let mut ids = Vec::new();
+    custom_ids(&last.components, &mut ids);
+    assert_eq!(ids[0], "pug:pick:501:3:p4");
+    let small = render::pick_page(&pick_state(3), 33, 3, 0).expect("single page");
+    assert_eq!(small.components.as_array().expect("rows").len(), 1);
+}
+
+#[test]
+fn pick_menu_rejects_stale_turns_other_captains_and_closed_picks() {
+    let state = pick_state(30);
+    assert!(render::pick_page(&state, 33, 2, 0)
+        .expect_err("stale")
+        .contains("veraltet"));
+    assert!(render::pick_page(&state, 11, 3, 0).is_err());
+    assert!(render::pick_page(&state, 999, 3, 0).is_err());
+    let mut closed = pick_state(30);
+    closed.actions.pick = false;
+    assert!(render::pick_page(&closed, 33, 3, 0).is_err());
+    let mut finished = pick_state(30);
+    finished.terminal = true;
+    assert!(render::pick_page(&finished, 33, 3, 0).is_err());
 }
 
 #[test]
@@ -772,6 +1018,70 @@ async fn http_client_sends_token_snowflake_strings_and_parses_error_envelope() {
 }
 
 #[tokio::test]
+async fn unauthorized_api_answers_members_with_the_generic_fallback() {
+    let app = Router::new().route(
+        "/internal/turnier/v1/pug/{*rest}",
+        get(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized", "message": "Interne Authentifizierung fehlt" })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = PugClient::new(format!("http://{address}"), "wrong".into()).expect("client");
+    for error in [
+        client.presets().await.expect_err("presets"),
+        client.tournament(501).await.expect_err("tournament"),
+    ] {
+        assert_eq!(error.status, Some(401));
+        assert!(error.is_unauthorized());
+        let text = error.user_message();
+        assert!(text.starts_with("Die Turnierverwaltung antwortet"));
+        assert!(!text.contains("Authentifizierung"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn tournament_fetch_uses_the_single_tournament_sync_filter() {
+    let app = Router::new().route(
+        "/internal/turnier/v1/pug/sync",
+        get(
+            |axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                let id = query.get("tournament_id").cloned().unwrap_or_default();
+                let tournaments = if id == "501" {
+                    vec![serde_json::to_value(raw_tournament()).expect("raw")]
+                } else {
+                    Vec::new()
+                };
+                Json(json!({ "tournaments": tournaments }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = PugClient::new(format!("http://{address}"), "token".into()).expect("client");
+    let found = client.tournament(501).await.expect("fetch");
+    assert_eq!(found.map(|t| t.id), Some(501));
+    assert_eq!(client.tournament(502).await.expect("fetch"), None);
+    server.abort();
+}
+
+#[tokio::test]
 async fn missing_token_never_calls_the_api() {
     let client = PugClient::new("http://127.0.0.1:9".into(), " ".into()).expect("client");
     assert!(!client.has_token());
@@ -780,4 +1090,104 @@ async fn missing_token_never_calls_the_api() {
     assert!(error
         .user_message()
         .starts_with("Die Turnierverwaltung antwortet"));
+}
+
+fn component_click(custom_id: &str, user_id: u64) -> dl_discord::BridgeInteraction {
+    dl_discord::BridgeInteraction {
+        custom_id: custom_id.to_string(),
+        user_id,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn pick_menu_buttons_browse_the_live_tournament_without_acting() {
+    let posts = Arc::new(StdMutex::new(0_usize));
+    let app = Router::new()
+        .route(
+            "/internal/turnier/v1/pug/sync",
+            get(|| async { Json(json!({ "tournaments": [tournament_value(pick_value(60))] })) }),
+        )
+        .route(
+            "/internal/turnier/v1/pug/tournaments/{id}/actions",
+            post(|State(posts): State<Arc<StdMutex<usize>>>| async move {
+                if let Ok(mut count) = posts.lock() {
+                    *count += 1;
+                }
+                Json(json!({}))
+            }),
+        )
+        .with_state(posts.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let handler = PugHandler {
+        client: PugClient::new(format!("http://{address}"), "token".into()).expect("client"),
+        wake: wake.clone(),
+    };
+    use dl_discord::InteractionHandler;
+
+    let opened = handler
+        .handle(component_click("pug:pickmenu:501:3", 33))
+        .await;
+    assert!(opened.ephemeral && !opened.update_message);
+    assert_eq!(
+        opened.content.as_deref(),
+        Some("Seite 1 von 3: Wähle einen Spieler für dein Team.")
+    );
+    let mut ids = Vec::new();
+    custom_ids(opened.components.as_ref().expect("rows"), &mut ids);
+    assert_eq!(
+        ids,
+        vec![
+            "pug:pick:501:3:p0",
+            "pug:pickpage:501:3:0",
+            "pug:pickpage:501:3:1"
+        ]
+    );
+
+    let next = handler
+        .handle(component_click("pug:pickpage:501:3:2", 33))
+        .await;
+    assert!(!next.ephemeral && next.update_message);
+    assert_eq!(
+        next.content.as_deref(),
+        Some("Seite 3 von 3: Wähle einen Spieler für dein Team.")
+    );
+
+    let stale = handler
+        .handle(component_click("pug:pickpage:501:2:1", 33))
+        .await;
+    assert!(stale.update_message);
+    assert!(stale
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .contains("veraltet"));
+    assert_eq!(stale.components, Some(json!([])));
+
+    let other = handler
+        .handle(component_click("pug:pickmenu:501:3", 11))
+        .await;
+    assert_eq!(
+        other.content.as_deref(),
+        Some("Gerade ist ein anderer Captain am Zug.")
+    );
+
+    let missing = handler
+        .handle(component_click("pug:pickmenu:502:3", 33))
+        .await;
+    assert!(missing
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .contains("nicht mehr"));
+
+    assert_eq!(posts.lock().map(|count| *count).unwrap_or(1), 0);
+    server.abort();
 }

@@ -18,6 +18,7 @@ const MAX_PICK_LISTED: usize = 10;
 const MAX_MESSAGE_TEXT: usize = 4_000;
 const PLACEHOLDER_RESERVE: usize = 30;
 const TAIL_RESERVE: usize = 200;
+const BROWSE_LABEL: &str = "Alle Spieler anzeigen";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Slot {
@@ -510,10 +511,14 @@ fn pick_option(player: &Player) -> Option<Value> {
     Some(option)
 }
 
+fn pick_options(pick: &CaptainPick) -> Vec<Value> {
+    pick.pool.iter().filter_map(pick_option).collect()
+}
+
 fn budgeted_options(pick: &CaptainPick, budget: usize) -> Vec<Value> {
     let mut used = 0;
     let mut options = Vec::new();
-    for option in pick.pool.iter().filter_map(pick_option) {
+    for option in pick_options(pick) {
         if options.len() == MAX_SELECT_OPTIONS * MAX_PICK_SELECTS {
             break;
         }
@@ -603,6 +608,7 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
         lines.push("Der Captain-Pick ist abgeschlossen.".to_string());
     }
     let mut components = vec![text(lines.join("\n")), separator()];
+    let mut buttons = Vec::new();
     components.push(text(pick_teams_text(pick)));
     if active && !pick.pool.is_empty() {
         let pool: Vec<String> = pick
@@ -633,16 +639,24 @@ pub fn captain_pick(tournament: &Tournament) -> Option<Rendered> {
         components.push(text(pool_text));
         let used = text_len(&Value::Array(components.clone()));
         let options = budgeted_options(pick, MAX_MESSAGE_TEXT.saturating_sub(used + TAIL_RESERVE));
-        let hidden = pick.pool.len().saturating_sub(options.len());
+        let hidden = pick_options(pick).len().saturating_sub(options.len());
         components.extend(pick_selects(tournament, pick, &options));
         if hidden > 0 {
             components.push(text(format!(
-                "{hidden} weitere Spieler kannst du nur auf der Website wählen."
+                "{hidden} weitere Spieler findest du über „{BROWSE_LABEL}“."
             )));
+            buttons.push(button(
+                format!("pug:pickmenu:{}:{}", tournament.id, pick.turn_index),
+                BROWSE_LABEL,
+                2,
+            ));
         }
     }
     if let Some(url) = tournament.web_url.as_deref().and_then(public_url) {
-        components.push(row(vec![link_button(url, "Zur Turnierseite")]));
+        buttons.push(link_button(url, "Zur Turnierseite"));
+    }
+    if !buttons.is_empty() {
+        components.push(row(buttons));
     }
     components.push(text(marker(Slot::CaptainPick, tournament.id)));
     Some(Rendered::new(components, active))
@@ -748,4 +762,84 @@ pub fn contains_marker(message: &Value, marker: &str) -> bool {
             .any(|(_, value)| contains_marker(value, marker)),
         _ => false,
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickPage {
+    pub content: String,
+    pub components: Value,
+}
+
+pub fn pick_page(
+    tournament: &Tournament,
+    actor_id: u64,
+    turn_index: i64,
+    page: usize,
+) -> Result<PickPage, String> {
+    let pick = tournament
+        .captain_pick
+        .as_ref()
+        .filter(|_| tournament.actions.pick && !tournament.terminal)
+        .ok_or_else(|| "Der Captain-Pick ist schon abgeschlossen.".to_string())?;
+    if pick.turn_index != turn_index {
+        return Err(
+            "Diese Auswahl ist veraltet. Die Auswahl im Kanal wird gerade aktualisiert."
+                .to_string(),
+        );
+    }
+    let captain = pick
+        .teams
+        .iter()
+        .find(|team| Some(team.team_id) == pick.team_on_turn)
+        .and_then(|team| team.captain_id.as_deref())
+        .map(str::trim);
+    if captain != Some(actor_id.to_string().as_str()) {
+        return Err("Gerade ist ein anderer Captain am Zug.".to_string());
+    }
+    let options = pick_options(pick);
+    let pages = options.len().div_ceil(MAX_SELECT_OPTIONS);
+    if pages == 0 {
+        return Err("Es ist kein Spieler mehr frei.".to_string());
+    }
+    let page = page.min(pages - 1);
+    let first = page * MAX_SELECT_OPTIONS;
+    let shown = &options[first..options.len().min(first + MAX_SELECT_OPTIONS)];
+    let mut rows = vec![row(vec![json!({
+        "type": 3,
+        "custom_id": format!("pug:pick:{}:{}:p{page}", tournament.id, pick.turn_index),
+        "placeholder": format!(
+            "Spieler wählen ({} bis {} von {})",
+            first + 1,
+            first + shown.len(),
+            options.len()
+        ),
+        "min_values": 1,
+        "max_values": 1,
+        "options": shown,
+    })])];
+    if pages > 1 {
+        let nav = |target: usize, label: &str, disabled: bool| {
+            let mut nav = button(
+                format!(
+                    "pug:pickpage:{}:{}:{target}",
+                    tournament.id, pick.turn_index
+                ),
+                label,
+                2,
+            );
+            nav["disabled"] = json!(disabled);
+            nav
+        };
+        rows.push(row(vec![
+            nav(page.saturating_sub(1), "Zurück", page == 0),
+            nav((page + 1).min(pages - 1), "Weiter", page + 1 == pages),
+        ]));
+    }
+    Ok(PickPage {
+        content: format!(
+            "Seite {} von {pages}: Wähle einen Spieler für dein Team.",
+            page + 1
+        ),
+        components: Value::Array(rows),
+    })
 }

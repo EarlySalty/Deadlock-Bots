@@ -247,6 +247,7 @@ impl ApiError {
 
     pub fn user_message(&self) -> String {
         let base = match self.status {
+            _ if self.is_unauthorized() => FALLBACK_MESSAGE.to_string(),
             Some(status) if (400..500).contains(&status) && !self.message.trim().is_empty() => {
                 self.message.clone()
             }
@@ -256,6 +257,10 @@ impl ApiError {
             Some(url) if !base.contains(&url) => format!("{base}\n{url}"),
             _ => base,
         }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.status == Some(401) || self.code == "unauthorized"
     }
 
     pub fn is_turn_conflict(&self) -> bool {
@@ -326,6 +331,19 @@ impl PugClient {
 
     pub async fn sync(&self) -> Result<SyncSnapshot, ApiError> {
         self.send(self.http.get(self.url("/sync"))).await
+    }
+
+    pub async fn tournament(&self, tournament_id: i64) -> Result<Option<Tournament>, ApiError> {
+        let snapshot: SyncSnapshot = self
+            .send(
+                self.http
+                    .get(self.url(&format!("/sync?tournament_id={tournament_id}"))),
+            )
+            .await?;
+        Ok(snapshot
+            .tournaments
+            .into_iter()
+            .find(|tournament| tournament.id == tournament_id))
     }
 
     pub async fn create_request(

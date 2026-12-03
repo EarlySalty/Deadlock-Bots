@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, Notify};
@@ -72,13 +72,23 @@ pub struct TickReport {
     pub edited: usize,
     pub deleted: usize,
     pub failures: usize,
+    pub deferred: usize,
     pub fast: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Failure {
+    attempts: u32,
+    retry_at: Instant,
+    error: String,
 }
 
 pub struct Syncer {
     store: Arc<dyn AnchorStore>,
     port: Arc<dyn DiscordPort>,
     unanchored: Mutex<HashMap<Key, Placed>>,
+    absent: Mutex<HashSet<Key>>,
+    failing: Mutex<HashMap<Key, Failure>>,
 }
 
 impl Syncer {
@@ -87,10 +97,16 @@ impl Syncer {
             store,
             port,
             unanchored: Mutex::new(HashMap::new()),
+            absent: Mutex::new(HashSet::new()),
+            failing: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn tick(&self) -> Result<TickReport, ApiError> {
+        self.tick_at(Instant::now()).await
+    }
+
+    pub(super) async fn tick_at(&self, now: Instant) -> Result<TickReport, ApiError> {
         let snapshot = self.store.snapshot().await?;
         let mut report = TickReport {
             fast: snapshot
@@ -105,20 +121,98 @@ impl Syncer {
             .iter()
             .map(|g| (g.entity_kind.as_str(), g.entity_id))
             .collect();
+        let mut seen = HashSet::new();
         for (key, rendered) in desired(&snapshot) {
             if gone.contains(&(key.0.entity_kind(), key.1)) {
                 continue;
             }
+            seen.insert(key);
+            if self.deferred(key, now).await {
+                report.deferred += 1;
+                continue;
+            }
             let outcome = self.reconcile(key, &rendered, anchors.get(&key)).await;
-            tally(&mut report, outcome);
+            self.settle(key, outcome, now, &mut report).await;
         }
         for (key, placed) in &anchors {
             if gone.contains(&(key.0.entity_kind(), key.1)) {
+                seen.insert(*key);
+                if self.deferred(*key, now).await {
+                    report.deferred += 1;
+                    continue;
+                }
                 let outcome = self.retire(*key, placed).await;
-                tally(&mut report, outcome);
+                self.settle(*key, outcome, now, &mut report).await;
             }
         }
+        self.failing
+            .lock()
+            .await
+            .retain(|key, _| seen.contains(key));
+        self.absent.lock().await.retain(|key| seen.contains(key));
         Ok(report)
+    }
+
+    async fn deferred(&self, key: Key, now: Instant) -> bool {
+        self.failing
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|failure| now < failure.retry_at)
+    }
+
+    async fn settle(
+        &self,
+        key: Key,
+        outcome: Result<Change, String>,
+        now: Instant,
+        report: &mut TickReport,
+    ) {
+        let mut failing = self.failing.lock().await;
+        match outcome {
+            Ok(change) => {
+                if let Some(failure) = failing.remove(&key) {
+                    tracing::info!(
+                        slot = key.0.as_str(),
+                        entity_id = key.1,
+                        attempts = failure.attempts,
+                        "PUG-Spiegel: Eintrag wieder synchron"
+                    );
+                }
+                count(report, change);
+            }
+            Err(error) => {
+                report.failures += 1;
+                let failure = failing.entry(key).or_insert_with(|| Failure {
+                    attempts: 0,
+                    retry_at: now,
+                    error: String::new(),
+                });
+                failure.attempts = failure.attempts.saturating_add(1);
+                let delay = retry_delay(failure.attempts);
+                failure.retry_at = now + delay;
+                if failure.error == error {
+                    tracing::debug!(
+                        slot = key.0.as_str(),
+                        entity_id = key.1,
+                        attempts = failure.attempts,
+                        retry_in_secs = delay.as_secs(),
+                        %error,
+                        "PUG-Spiegel: Eintrag weiter fehlerhaft"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot = key.0.as_str(),
+                        entity_id = key.1,
+                        attempts = failure.attempts,
+                        retry_in_secs = delay.as_secs(),
+                        %error,
+                        "PUG-Spiegel in Discord nicht aktualisiert"
+                    );
+                    failure.error = error;
+                }
+            }
+        }
     }
 
     async fn reconcile(
@@ -139,7 +233,10 @@ impl Syncer {
         };
         let current = match current {
             Some(placed) => placed,
-            None if !rendered.may_create => return Ok(Change::None),
+            None if !rendered.may_create => match self.locate_stale(key).await? {
+                Some(found) => found,
+                None => return Ok(Change::None),
+            },
             None => match self.locate(key).await? {
                 Some(found) => found,
                 None => return self.post(key, rendered, None).await,
@@ -165,9 +262,32 @@ impl Syncer {
                 self.anchor(key, &next).await?;
                 Ok(Change::Edited)
             }
+            Err(PortError::NotFound) if !rendered.may_create => {
+                self.forget(key, &current, anchored.is_some()).await
+            }
             Err(PortError::NotFound) => self.post(key, rendered, Some(current.message_id)).await,
             Err(PortError::Other(error)) => Err(format!("Bearbeiten: {error}")),
         }
+    }
+
+    async fn locate_stale(&self, key: Key) -> Result<Option<Placed>, String> {
+        if self.absent.lock().await.contains(&key) {
+            return Ok(None);
+        }
+        let found = self.locate(key).await?;
+        if found.is_none() {
+            self.absent.lock().await.insert(key);
+        }
+        Ok(found)
+    }
+
+    async fn forget(&self, key: Key, placed: &Placed, anchored: bool) -> Result<Change, String> {
+        if anchored {
+            self.delete_anchor(key, placed).await?;
+        }
+        self.unanchored.lock().await.remove(&key);
+        self.absent.lock().await.insert(key);
+        Ok(Change::None)
     }
 
     async fn locate(&self, key: Key) -> Result<Option<Placed>, String> {
@@ -218,6 +338,12 @@ impl Syncer {
                 Err(PortError::Other(error)) => return Err(format!("Löschen: {error}")),
             }
         }
+        self.delete_anchor(key, placed).await?;
+        self.unanchored.lock().await.remove(&key);
+        Ok(change)
+    }
+
+    async fn delete_anchor(&self, key: Key, placed: &Placed) -> Result<(), String> {
         self.store
             .write_anchor(&AnchorWrite {
                 entity_kind: key.0.entity_kind().to_string(),
@@ -233,9 +359,7 @@ impl Syncer {
                 delete: true,
             })
             .await
-            .map_err(|error| format!("Anker löschen: {error}"))?;
-        self.unanchored.lock().await.remove(&key);
-        Ok(change)
+            .map_err(|error| format!("Anker löschen: {error}"))
     }
 
     async fn remember(&self, key: Key, placed: &Placed) {
@@ -268,17 +392,18 @@ enum Change {
     Deleted,
 }
 
-fn tally(report: &mut TickReport, outcome: Result<Change, String>) {
-    match outcome {
-        Ok(Change::Sent) => report.sent += 1,
-        Ok(Change::Edited) => report.edited += 1,
-        Ok(Change::Deleted) => report.deleted += 1,
-        Ok(Change::None) => {}
-        Err(error) => {
-            report.failures += 1;
-            tracing::warn!(%error, "PUG-Spiegel in Discord nicht aktualisiert");
-        }
+fn count(report: &mut TickReport, change: Change) {
+    match change {
+        Change::Sent => report.sent += 1,
+        Change::Edited => report.edited += 1,
+        Change::Deleted => report.deleted += 1,
+        Change::None => {}
     }
+}
+
+fn retry_delay(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1).min(8);
+    FAST_POLL.saturating_mul(1 << doublings).min(MAX_BACKOFF)
 }
 
 fn anchor_map(snapshot: &SyncSnapshot) -> BTreeMap<Key, Placed> {
