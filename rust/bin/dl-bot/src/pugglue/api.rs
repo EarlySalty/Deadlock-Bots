@@ -5,7 +5,6 @@ use serde_json::Value;
 
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 const BASE_PATH: &str = "/internal/turnier/v1/pug";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const FALLBACK_MESSAGE: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 
@@ -304,9 +303,9 @@ pub struct PugClient {
 }
 
 impl PugClient {
-    pub fn new(base_url: String, token: String) -> Result<Self, String> {
+    pub fn new(base_url: String, token: String, timeout: Duration) -> Result<Self, String> {
         let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
+            .timeout(timeout)
             .build()
             .map_err(|error| format!("HTTP-Client für die PUG-API: {error}"))?;
         Ok(Self {

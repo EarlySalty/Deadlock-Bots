@@ -954,7 +954,12 @@ async fn local_api() -> (PugClient, Seen, tokio::task::JoinHandle<()>) {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let client = PugClient::new(format!("http://{address}/"), "test-token".into()).expect("client");
+    let client = PugClient::new(
+        format!("http://{address}/"),
+        "test-token".into(),
+        Duration::from_secs(10),
+    )
+    .expect("client");
     (client, seen, server)
 }
 
@@ -1035,7 +1040,12 @@ async fn unauthorized_api_answers_members_with_the_generic_fallback() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let client = PugClient::new(format!("http://{address}"), "wrong".into()).expect("client");
+    let client = PugClient::new(
+        format!("http://{address}"),
+        "wrong".into(),
+        Duration::from_secs(10),
+    )
+    .expect("client");
     for error in [
         client.presets().await.expect_err("presets"),
         client.tournament(501).await.expect_err("tournament"),
@@ -1074,7 +1084,12 @@ async fn tournament_fetch_uses_the_single_tournament_sync_filter() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let client = PugClient::new(format!("http://{address}"), "token".into()).expect("client");
+    let client = PugClient::new(
+        format!("http://{address}"),
+        "token".into(),
+        Duration::from_secs(10),
+    )
+    .expect("client");
     let found = client.tournament(501).await.expect("fetch");
     assert_eq!(found.map(|t| t.id), Some(501));
     assert_eq!(client.tournament(502).await.expect("fetch"), None);
@@ -1083,7 +1098,12 @@ async fn tournament_fetch_uses_the_single_tournament_sync_filter() {
 
 #[tokio::test]
 async fn missing_token_never_calls_the_api() {
-    let client = PugClient::new("http://127.0.0.1:9".into(), " ".into()).expect("client");
+    let client = PugClient::new(
+        "http://127.0.0.1:9".into(),
+        " ".into(),
+        Duration::from_secs(10),
+    )
+    .expect("client");
     assert!(!client.has_token());
     let error = client.presets().await.expect_err("no token");
     assert_eq!(error.status, None);
@@ -1127,7 +1147,12 @@ async fn pick_menu_buttons_browse_the_live_tournament_without_acting() {
     });
     let wake = Arc::new(tokio::sync::Notify::new());
     let handler = PugHandler {
-        client: PugClient::new(format!("http://{address}"), "token".into()).expect("client"),
+        client: PugClient::new(
+            format!("http://{address}"),
+            "token".into(),
+            Duration::from_secs(10),
+        )
+        .expect("client"),
         wake: wake.clone(),
     };
     use dl_discord::InteractionHandler;

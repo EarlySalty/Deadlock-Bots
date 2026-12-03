@@ -6,6 +6,7 @@ mod sync;
 mod tests;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dl_discord::{CommandSpec, DiscordAdapter, InteractionRouter};
 use serde_json::{json, Map, Value};
@@ -17,6 +18,7 @@ use api::PugClient;
 use handler::{PugHandler, COMMAND, PREFIX};
 use sync::{DiscordPort, PortError, Syncer};
 
+const DEFAULT_PUG_API_TIMEOUT_SECONDS: u64 = 10;
 const UNKNOWN_MESSAGE: isize = 10_008;
 const MARKER_SCAN_LIMIT: &str = "50";
 
@@ -27,9 +29,12 @@ pub struct PugService {
 
 impl PugService {
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let seconds = lookup("TURNIER_PUG_API_TIMEOUT_SECONDS")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_PUG_API_TIMEOUT_SECONDS);
         let (base_url, token) = crate::turnierglue::internal_api_target(lookup);
         Ok(Self {
-            client: PugClient::new(base_url, token)?,
+            client: PugClient::new(base_url, token, Duration::from_secs(seconds))?,
             wake: Arc::new(Notify::new()),
         })
     }
