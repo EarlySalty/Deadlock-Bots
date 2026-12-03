@@ -195,6 +195,7 @@ async fn messages(
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut response = match outcome {
         Ok(routed) => {
+            let usage = routed.response.usage.unwrap_or_default();
             tracing::info!(
                 gateway_observation = %observation_id,
                 slot = %slot,
@@ -202,6 +203,11 @@ async fn messages(
                 attempts = routed.attempts,
                 tools = request.tools.len(),
                 latency_ms,
+                usage_reported = routed.response.usage.is_some(),
+                input_tokens = usage.input_tokens,
+                output_tokens = usage.output_tokens,
+                cache_creation_input_tokens = usage.cache_creation_input_tokens,
+                cache_read_input_tokens = usage.cache_read_input_tokens,
                 "AI_GATEWAY_SERVED"
             );
             success_response(&slot, routed, &observation_id)
