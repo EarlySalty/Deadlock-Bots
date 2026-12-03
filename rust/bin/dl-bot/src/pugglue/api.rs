@@ -250,7 +250,11 @@ impl ApiError {
             None => "transport",
             Some(status) if status >= 500 => "server",
             Some(status) if (200..300).contains(&status) => "malformed_success",
-            Some(status) if (400..500).contains(&status) && !self.message.trim().is_empty() => {
+            Some(status)
+                if (400..500).contains(&status)
+                    && !self.code.trim().is_empty()
+                    && !self.message.trim().is_empty() =>
+            {
                 "business_rejection"
             }
             _ => "malformed_rejection",
@@ -273,10 +277,11 @@ impl ApiError {
     }
 
     pub fn is_turn_conflict(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "stale_turn" | "not_your_turn" | "player_unavailable" | "closed"
-        )
+        self.category() == "business_rejection"
+            && matches!(
+                self.code.as_str(),
+                "stale_turn" | "not_your_turn" | "player_unavailable" | "closed"
+            )
     }
 }
 
