@@ -1,0 +1,48 @@
+# Manual lobbies for scrims and tournaments (2026-12-04)
+
+Goal (user, 2026-12-04): Deadlock Steam lobbies are created by a person clicking, never automatically. Lobby and result count for the teams in scrims and tournaments. The click works from the website and from a button in the Discord message.
+
+Ban-risk rule: no GC lobby request (create/join/leave) against real Steam in tests or live proof. Proof via throwaway DB, fake GC rows and mocks. Live proof stops before any `steam.steam_tasks` insert.
+
+## Inventory (live DB + origin/main, 2026-12-04)
+
+| Surface | Before | Gap |
+|---|---|---|
+| Tournament, website | `POST /api/admin/tournaments/{tid}/matches/{mid}/create-lobby` (+ group variant), `ModUser` (mods+admins), LobbyLock, duplicate guard, late-lobby adoption, convars in create payload, PENDING cancel on timeout | none |
+| Tournament, auto | `auto_lobby.rs` created Steam lobbies on phase change, next round, mini-group end, league tick and admin button when `auto_lobby_enabled` | violates "by hand" |
+| Tournament, Discord | no pre-lobby message, no button; lobby embed only after creation | missing |
+| Tournament, team credit | bracket winner, standings and leaderboard read `winner_id`, independent of lobby source | none |
+| Scrim, website (dashboard) | `POST /api/scrims/matches/{id}/start` returns 409 since e47ca09c; only human-entered lobby code (`lobby_open`) | missing manual create |
+| Scrim, driver | `start_scrim_match`: create with `convars: {}`, invite, spectator, separate apply-convars, ready, start; 45 s timeout from enqueue, no PENDING expiry, no leave on failure | causes from scrim-lobby-backoff FINDINGS |
+| Scrim, Discord | no per-match message or button | missing |
+| Scrim, team credit | `handle_result` only sets `scrim.matches.winner_team_id`; team history (`lagebild.rs`) reads `scrim.selected_match_results`, which needs a `match_result_refs` row plus `match_result_selections`; nothing in legacy mode writes them | results not credited |
+| Scrim-Draft (Turniere) | sets lobby_status `angefordert` itself when both teams are ready | automatic path, see decisions |
+| steam-core create handler | party leaks on join-code timeout or convar failure (no leave) | twin cause |
+
+Live data: tournament 17 (auto on) is finished; `scrim.matches` 2 rows from June (lobby_state NULL); `draft_sessions` 24 rows all `keine`; only 2 `GC_CREATE_CUSTOM_LOBBY` tasks ever (both FAILED 2026-11-29).
+
+## Plan
+
+Turniere
+- Automatic triggers post one Components V2 card "Lobby erstellen" per ready match to the tournament lobby channel (audit action `lobby_ready_card`, stable broker idempotency key). No Steam task from any automatic trigger.
+- `POST /internal/turnier/v1/matches/lobby` (internal token + mod role check, same rule as the website `ModUser`). Existing code is returned instead of a second lobby; otherwise the same `steam_ops::create_lobby` path as the website.
+
+Bots
+- dl-bot `turnier-lobby:create:` handler calls that route; ephemeral German reply.
+- Scrims: dashboard start becomes manual "Lobby erstellen" (`start_requested` from draft/NULL/start_failed only); driver runs create (convars in payload) + invite + spectator, then `lobby_open` so the existing code post runs. No automatic ready/start. PENDING create cancelled on timeout; leave on any post-create failure.
+- Scrim Discord card with a button in both team channels, same request path as the dashboard.
+- Result credit: successful fetch writes result ref + selection so team history counts it.
+
+Steam-Bot
+- steam-core create handler leaves the party on join-code timeout or convar failure (mock-proven).
+
+## Acceptance
+- No automatic code path inserts `GC_CREATE_CUSTOM_LOBBY` (tests assert zero tasks).
+- Website and Discord click reach the same service and permission rule; a second click returns the existing lobby.
+- Scrim result appears in `scrim.selected_match_results` after a fetch.
+
+## Decisions
+- `auto_lobby_enabled` keeps its column and default (true) but now means "post the Discord lobby card". Admin texts renamed ("Lobby-Knopf in Discord posten", "Lobby-Karten in Discord posten"). Turning it off hides the Discord card; the website button stays.
+- Retry backoff (`RetryMode`, `auto_decision`, 5/15 min delays) removed: no automatic retries exist any more. A failed attempt shows a "failed" notice; the next try is a human click with no cooldown. The LobbyLock and the duplicate/late-lobby guards still stop double creation.
+- Discord permission: `RoleSets::is_mod` (admins included), the same rule as the website `ModUser`. Captains are not allowed for tournaments, matching the website.
+- Scrim-Draft: completing a draft no longer sets `angefordert`. A claimed captain clicks "Lobby erstellen" on the draft page (`POST /api/draft/lobbies/{code}/lobby/retry`, now also from `keine` when the draft is completed and both teams claimed and ready). A second click while `angefordert` is a no-op.

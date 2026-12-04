@@ -24,6 +24,7 @@ mod scrimglue;
 mod serversync;
 mod supporter;
 mod turnierglue;
+mod turnierlobby;
 mod twitch_invite_sync;
 mod twitch_invites;
 mod vanity;
@@ -680,6 +681,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         operating_value,
     ));
     turnierglue::register(&mut router, turnier_proposals.clone());
+    turnierlobby::register(
+        &mut router,
+        Arc::new(turnierlobby::TurnierLobbyHandler::from_env(operating_value)),
+    );
     match pugglue::PugService::from_env(operating_value) {
         Ok(pug) => {
             pug.register(&mut router);
