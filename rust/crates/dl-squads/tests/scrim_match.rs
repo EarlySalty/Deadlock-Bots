@@ -2,12 +2,10 @@ use serde_json::{json, Value};
 use sqlx::Row;
 
 use dl_squads::scrim_match::{
-    build_apply_convars_payload, build_create_custom_lobby_payload, build_invite_player_payload,
-    build_leave_payload, build_match_result_payload, build_ready_payload,
-    build_set_spectator_payload, build_start_match_payload,
+    build_create_custom_lobby_payload, build_invite_player_payload, build_leave_payload,
+    build_match_result_payload, build_set_spectator_payload,
     fetch_scrim_match_result_by_steam_match_id, GC_CREATE_CUSTOM_LOBBY, GC_GET_MATCH_RESULT,
-    GC_LOBBY_APPLY_CONVARS, GC_LOBBY_INVITE_PLAYER, GC_LOBBY_LEAVE, GC_LOBBY_READY,
-    GC_LOBBY_SET_SPECTATOR, GC_LOBBY_START_MATCH,
+    GC_LOBBY_INVITE_PLAYER, GC_LOBBY_LEAVE, GC_LOBBY_SET_SPECTATOR,
 };
 
 #[test]
@@ -15,9 +13,6 @@ fn gc_task_payloads_match_steam_handler_contracts() {
     assert_eq!(GC_CREATE_CUSTOM_LOBBY, "GC_CREATE_CUSTOM_LOBBY");
     assert_eq!(GC_LOBBY_INVITE_PLAYER, "GC_LOBBY_INVITE_PLAYER");
     assert_eq!(GC_LOBBY_SET_SPECTATOR, "GC_LOBBY_SET_SPECTATOR");
-    assert_eq!(GC_LOBBY_APPLY_CONVARS, "GC_LOBBY_APPLY_CONVARS");
-    assert_eq!(GC_LOBBY_READY, "GC_LOBBY_READY");
-    assert_eq!(GC_LOBBY_START_MATCH, "GC_LOBBY_START_MATCH");
     assert_eq!(GC_LOBBY_LEAVE, "GC_LOBBY_LEAVE");
     assert_eq!(GC_GET_MATCH_RESULT, "GC_GET_MATCH_RESULT");
 
@@ -29,7 +24,10 @@ fn gc_task_payloads_match_steam_handler_contracts() {
     assert_eq!(create["game_mode"], json!(1));
     assert_eq!(create["region_mode"], json!(1));
     assert_eq!(create["is_private"], json!(true));
-    assert_eq!(create["convars"], json!({}));
+    assert_eq!(
+        create["convars"],
+        json!({ "citadel_allow_duplicate_heroes": 0 })
+    );
 
     let invite = build_invite_player_payload("4242", 76_561_197_960_265_729);
     assert_eq!(sorted_keys(&invite), ["party_id", "steam_id"]);
@@ -40,21 +38,11 @@ fn gc_task_payloads_match_steam_handler_contracts() {
 
     for payload in [
         build_set_spectator_payload("4242"),
-        build_ready_payload("4242"),
-        build_start_match_payload("4242"),
         build_leave_payload("4242"),
     ] {
         assert_eq!(sorted_keys(&payload), ["party_id"]);
         assert_eq!(payload["party_id"], json!("4242"));
     }
-
-    let convars = build_apply_convars_payload("4242");
-    assert_eq!(sorted_keys(&convars), ["convars", "party_id"]);
-    assert_eq!(convars["party_id"], json!("4242"));
-    assert_eq!(
-        convars["convars"],
-        json!({ "citadel_allow_duplicate_heroes": 0 })
-    );
 
     let result = build_match_result_payload(Some(987_654_321), Some("4242"));
     assert_eq!(sorted_keys(&result), ["match_id", "party_id"]);
@@ -266,4 +254,162 @@ fn sorted_keys(value: &Value) -> Vec<&str> {
         .unwrap_or_default();
     keys.sort_unstable();
     keys
+}
+
+async fn seed_lobby_match(pool: &sqlx::PgPool, lobby_state: &str) -> Result<(), sqlx::Error> {
+    for (id, name) in [(1, "A"), (2, "B")] {
+        sqlx::query("INSERT INTO scrim.teams(id, name, created_at) VALUES($1, $2, now())")
+            .bind(id)
+            .bind(name)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO scrim.matches(id, team_a_id, team_b_id, status, lobby_state, created_at, updated_at)
+        VALUES(20, 1, 2, 'scheduled', $1, now(), now())
+        "#,
+    )
+    .bind(lobby_state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+struct FakeGc(tokio::task::JoinHandle<()>);
+
+impl Drop for FakeGc {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn fake_gc(pool: &sqlx::PgPool, failing_type: Option<&'static str>) -> FakeGc {
+    let pool = pool.clone();
+    FakeGc(tokio::spawn(async move {
+        loop {
+            let _ = sqlx::query(
+                "UPDATE steam.steam_tasks SET status = 'DONE', result = $1::jsonb, \
+                 updated_at = now(), finished_at = now() \
+                 WHERE status = 'PENDING' AND type = 'GC_CREATE_CUSTOM_LOBBY'",
+            )
+            .bind(json!({ "success": true, "party_id": "4711", "join_code": "abc12" }))
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(
+                "UPDATE steam.steam_tasks SET status = 'FAILED', error = 'mock failure', \
+                 updated_at = now(), finished_at = now() \
+                 WHERE status = 'PENDING' AND type = $1",
+            )
+            .bind(failing_type.unwrap_or(""))
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(
+                "UPDATE steam.steam_tasks SET status = 'DONE', result = '{}'::jsonb, \
+                 updated_at = now(), finished_at = now() \
+                 WHERE status = 'PENDING' AND type <> 'GC_CREATE_CUSTOM_LOBBY'",
+            )
+            .execute(&pool)
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }))
+}
+
+async fn task_count(pool: &sqlx::PgPool, task_type: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM steam.steam_tasks WHERE type = $1")
+        .bind(task_type)
+        .fetch_one(pool)
+        .await
+}
+
+#[tokio::test]
+async fn lobby_anfrage_ist_idempotent_und_schickt_nichts_an_steam(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use dl_squads::scrim_match::{request_scrim_lobby_gated, ScrimLobbyRequest};
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    seed_lobby_match(pool, "card_posted").await?;
+
+    let first = request_scrim_lobby_gated(pool, 20, "test", "click").await?;
+    assert_eq!(first, ScrimLobbyRequest::Requested);
+    let second = request_scrim_lobby_gated(pool, 20, "test", "click").await?;
+    assert_eq!(second, ScrimLobbyRequest::InProgress);
+
+    sqlx::query(
+        "UPDATE scrim.matches SET lobby_state = 'lobby_posted', party_id = '4711', join_code = 'abc12' WHERE id = 20",
+    )
+    .execute(pool)
+    .await?;
+    let third = request_scrim_lobby_gated(pool, 20, "test", "click").await?;
+    assert_eq!(
+        third,
+        ScrimLobbyRequest::Open {
+            join_code: "ABC12".to_string()
+        }
+    );
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM steam.steam_tasks")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(total, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn erstellte_lobby_steht_offen_mit_code_und_convars() -> Result<(), Box<dyn std::error::Error>>
+{
+    use dl_squads::scrim_match::create_scrim_lobby;
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    seed_lobby_match(pool, "starting").await?;
+    let _gc = fake_gc(pool, None);
+
+    let outcome = create_scrim_lobby(pool, 20).await?;
+    assert_eq!(outcome.party_id, "4711");
+    let row =
+        sqlx::query("SELECT lobby_state, party_id, join_code FROM scrim.matches WHERE id = 20")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(row.get::<String, _>("lobby_state"), "lobby_open");
+    assert_eq!(
+        row.get::<Option<String>, _>("party_id").as_deref(),
+        Some("4711")
+    );
+    assert!(row.get::<Option<String>, _>("join_code").is_some());
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload::jsonb FROM steam.steam_tasks WHERE type = 'GC_CREATE_CUSTOM_LOBBY'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        payload["convars"],
+        json!({ "citadel_allow_duplicate_heroes": 0 })
+    );
+    assert_eq!(task_count(pool, GC_LOBBY_LEAVE).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fehler_nach_erstellung_verlaesst_lobby_und_gibt_match_frei(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use dl_squads::scrim_match::create_scrim_lobby;
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    seed_lobby_match(pool, "starting").await?;
+    let _gc = fake_gc(pool, Some(GC_LOBBY_SET_SPECTATOR));
+
+    assert!(create_scrim_lobby(pool, 20).await.is_err());
+    assert_eq!(task_count(pool, GC_LOBBY_LEAVE).await?, 1);
+    let leave_payload: Value = sqlx::query_scalar(
+        "SELECT payload::jsonb FROM steam.steam_tasks WHERE type = 'GC_LOBBY_LEAVE'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(leave_payload["party_id"], json!("4711"));
+    let row = sqlx::query("SELECT party_id, join_code FROM scrim.matches WHERE id = 20")
+        .fetch_one(pool)
+        .await?;
+    assert!(row.get::<Option<String>, _>("party_id").is_none());
+    assert!(row.get::<Option<String>, _>("join_code").is_none());
+    Ok(())
 }

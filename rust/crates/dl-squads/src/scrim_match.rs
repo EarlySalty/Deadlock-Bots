@@ -3,32 +3,51 @@ use std::num::TryFromIntError;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use tokio::time::Instant;
+
+use dl_central_db::scrim_runtime::{
+    require_local_scrim_write_in_transaction, ScrimRuntimeGateError,
+};
 
 pub const GC_CREATE_CUSTOM_LOBBY: &str = "GC_CREATE_CUSTOM_LOBBY";
 pub const GC_LOBBY_INVITE_PLAYER: &str = "GC_LOBBY_INVITE_PLAYER";
 pub const GC_LOBBY_SET_SPECTATOR: &str = "GC_LOBBY_SET_SPECTATOR";
-pub const GC_LOBBY_APPLY_CONVARS: &str = "GC_LOBBY_APPLY_CONVARS";
-pub const GC_LOBBY_READY: &str = "GC_LOBBY_READY";
-pub const GC_LOBBY_START_MATCH: &str = "GC_LOBBY_START_MATCH";
 pub const GC_LOBBY_LEAVE: &str = "GC_LOBBY_LEAVE";
 pub const GC_GET_MATCH_RESULT: &str = "GC_GET_MATCH_RESULT";
 
+pub const STATE_LOBBY_REQUESTED: &str = "start_requested";
+pub const STATE_CARD_REQUESTED: &str = "card_requested";
 const STATE_LOBBY_CREATED: &str = "lobby_created";
 const STATE_INVITED: &str = "invited";
 const STATE_SPECTATOR: &str = "spectator";
-const STATE_CONVARS_APPLIED: &str = "convars_applied";
-const STATE_READY: &str = "ready";
-const STATE_IN_PROGRESS: &str = "in_progress";
+const STATE_LOBBY_OPEN: &str = "lobby_open";
 const STATE_FINISHED: &str = "finished";
+const REQUESTABLE_STATES: &[&str] = &[
+    "",
+    "draft",
+    "card_posted",
+    "card_post_failed",
+    "start_failed",
+];
+const CREATING_STATES: &[&str] = &[
+    STATE_LOBBY_REQUESTED,
+    "starting",
+    STATE_LOBBY_CREATED,
+    STATE_INVITED,
+    STATE_SPECTATOR,
+];
+const OPEN_STATES: &[&str] = &[
+    STATE_LOBBY_OPEN,
+    "lobby_posting",
+    "lobby_posted",
+    "lobby_post_failed",
+];
 
 const CREATE_LOBBY_TIMEOUT: Duration = Duration::from_secs(45);
 const INVITE_TIMEOUT: Duration = Duration::from_secs(30);
+const LATE_CREATE_GRACE: Duration = Duration::from_secs(60);
 const SET_SPECTATOR_TIMEOUT: Duration = Duration::from_secs(20);
-const APPLY_CONVARS_TIMEOUT: Duration = Duration::from_secs(30);
-const READY_TIMEOUT: Duration = Duration::from_secs(20);
-const START_MATCH_TIMEOUT: Duration = Duration::from_secs(45);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(45);
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -61,14 +80,16 @@ pub enum ScrimMatchErr {
     InvalidWinningTeam { winning_team: i64 },
     #[error("GC_GET_MATCH_RESULT braucht steam_match_id oder party_id")]
     MissingResultLookup,
+    #[error(transparent)]
+    RuntimeGate(#[from] ScrimRuntimeGateError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartScrimMatchOutcome {
+pub struct ScrimLobbyOutcome {
     pub party_id: String,
     pub join_code: String,
-    pub steam_match_id: Option<i64>,
     pub invited_participants: Vec<(i64, i64)>,
+    pub failed_invites: Vec<i64>,
     pub unlinked_participants: Vec<i64>,
     pub coach_spectator_steam_id64: Option<i64>,
 }
@@ -132,97 +153,346 @@ pub async fn resolve_team_steam_ids(
     Ok((linked, unlinked))
 }
 
-pub async fn start_scrim_match(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrimLobbyRequest {
+    Requested,
+    InProgress,
+    Open { join_code: String },
+    Unavailable { lobby_state: String },
+}
+
+pub fn scrim_lobby_request_decision(
+    lobby_state: &str,
+    party_id: Option<&str>,
+    join_code: Option<&str>,
+    has_teams: bool,
+) -> ScrimLobbyRequest {
+    let party_id = party_id.map(str::trim).filter(|value| !value.is_empty());
+    let join_code = join_code.map(str::trim).filter(|value| !value.is_empty());
+    if CREATING_STATES.contains(&lobby_state) {
+        return ScrimLobbyRequest::InProgress;
+    }
+    if let Some(code) = join_code.filter(|_| OPEN_STATES.contains(&lobby_state)) {
+        return ScrimLobbyRequest::Open {
+            join_code: code.to_ascii_uppercase(),
+        };
+    }
+    if has_teams
+        && party_id.is_none()
+        && join_code.is_none()
+        && REQUESTABLE_STATES.contains(&lobby_state)
+    {
+        return ScrimLobbyRequest::Requested;
+    }
+    ScrimLobbyRequest::Unavailable {
+        lobby_state: lobby_state.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrimLobbyCardRequest {
+    Requested,
+    Unavailable { lobby_state: String },
+}
+
+pub async fn request_scrim_lobby_gated(
     pool: &PgPool,
     match_id: i64,
-) -> Result<StartScrimMatchOutcome, ScrimMatchErr> {
+    path: &str,
+    action: &str,
+) -> Result<ScrimLobbyRequest, ScrimMatchErr> {
+    let mut tx = pool.begin().await?;
+    require_local_scrim_write_in_transaction(&mut tx, path, action).await?;
+    let decision = request_scrim_lobby(&mut tx, match_id).await?;
+    tx.commit().await?;
+    Ok(decision)
+}
+
+pub async fn request_scrim_lobby_card_gated(
+    pool: &PgPool,
+    match_id: i64,
+    path: &str,
+    action: &str,
+) -> Result<ScrimLobbyCardRequest, ScrimMatchErr> {
+    let match_id_i32 = to_i32_id("match_id", match_id)?;
+    let mut tx = pool.begin().await?;
+    require_local_scrim_write_in_transaction(&mut tx, path, action).await?;
+    let lobby_state = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT COALESCE(lobby_state, '')
+          FROM scrim.matches
+         WHERE id = $1
+           FOR UPDATE
+        "#,
+    )
+    .bind(match_id_i32)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ScrimMatchErr::MissingMatch(match_id))?;
+    let requested = sqlx::query(
+        r#"
+        UPDATE scrim.matches
+           SET lobby_state = $2,
+               updated_at = now()
+         WHERE id = $1
+           AND COALESCE(lobby_state, '') = ANY($3)
+           AND NULLIF(btrim(COALESCE(party_id, '')), '') IS NULL
+           AND NULLIF(btrim(COALESCE(join_code, '')), '') IS NULL
+           AND team_a_id IS NOT NULL
+           AND team_b_id IS NOT NULL
+        "#,
+    )
+    .bind(match_id_i32)
+    .bind(STATE_CARD_REQUESTED)
+    .bind(REQUESTABLE_STATES)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    tx.commit().await?;
+    if requested {
+        Ok(ScrimLobbyCardRequest::Requested)
+    } else {
+        Ok(ScrimLobbyCardRequest::Unavailable { lobby_state })
+    }
+}
+
+async fn request_scrim_lobby(
+    tx: &mut Transaction<'_, Postgres>,
+    match_id: i64,
+) -> Result<ScrimLobbyRequest, ScrimMatchErr> {
+    let match_id_i32 = to_i32_id("match_id", match_id)?;
+    let row = sqlx::query(
+        r#"
+        SELECT COALESCE(lobby_state, '') AS lobby_state,
+               party_id,
+               join_code,
+               (team_a_id IS NOT NULL AND team_b_id IS NOT NULL) AS has_teams
+          FROM scrim.matches
+         WHERE id = $1
+           FOR UPDATE
+        "#,
+    )
+    .bind(match_id_i32)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ScrimMatchErr::MissingMatch(match_id))?;
+    let decision = scrim_lobby_request_decision(
+        row.get::<String, _>("lobby_state").as_str(),
+        row.get::<Option<String>, _>("party_id").as_deref(),
+        row.get::<Option<String>, _>("join_code").as_deref(),
+        row.get("has_teams"),
+    );
+    if decision == ScrimLobbyRequest::Requested {
+        sqlx::query("UPDATE scrim.matches SET lobby_state = $2, updated_at = now() WHERE id = $1")
+            .bind(match_id_i32)
+            .bind(STATE_LOBBY_REQUESTED)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(decision)
+}
+
+pub async fn create_scrim_lobby(
+    pool: &PgPool,
+    match_id: i64,
+) -> Result<ScrimLobbyOutcome, ScrimMatchErr> {
     let scrim_match = load_scrim_match(pool, match_id).await?;
     let team_a_id = required_team_id(&scrim_match, match_id, "team_a_id")?;
     let team_b_id = required_team_id(&scrim_match, match_id, "team_b_id")?;
-    let (team_a_linked, mut unlinked_participants) =
-        resolve_team_steam_ids(pool, team_a_id).await?;
+    let (mut linked, mut unlinked_participants) = resolve_team_steam_ids(pool, team_a_id).await?;
     let (team_b_linked, team_b_unlinked) = resolve_team_steam_ids(pool, team_b_id).await?;
+    linked.extend(team_b_linked);
     unlinked_participants.extend(team_b_unlinked);
 
-    let create_result = run_steam_task(
-        pool,
-        GC_CREATE_CUSTOM_LOBBY,
-        build_create_custom_lobby_payload(),
-        CREATE_LOBBY_TIMEOUT,
-    )
-    .await?;
+    let create_result = run_create_lobby_task(pool, match_id).await?;
     let party_id = required_string(create_result.get("party_id"), "party_id")?;
-    let join_code = resolve_join_code(&create_result)?;
-    update_lobby_created(pool, match_id, &party_id, &join_code).await?;
+    let prepared = match resolve_join_code(&create_result) {
+        Ok(join_code) => {
+            prepare_scrim_lobby(pool, match_id, &scrim_match, &party_id, &join_code, &linked)
+                .await
+                .map(|prepared| (join_code, prepared))
+        }
+        Err(err) => Err(err),
+    };
+    match prepared {
+        Ok((join_code, prepared)) => Ok(ScrimLobbyOutcome {
+            party_id,
+            join_code,
+            invited_participants: prepared.invited_participants,
+            failed_invites: prepared.failed_invites,
+            unlinked_participants,
+            coach_spectator_steam_id64: prepared.coach_spectator_steam_id64,
+        }),
+        Err(err) => {
+            abandon_scrim_lobby(pool, match_id, &party_id).await;
+            Err(err)
+        }
+    }
+}
+
+struct PreparedLobby {
+    invited_participants: Vec<(i64, i64)>,
+    failed_invites: Vec<i64>,
+    coach_spectator_steam_id64: Option<i64>,
+}
+
+async fn prepare_scrim_lobby(
+    pool: &PgPool,
+    match_id: i64,
+    scrim_match: &ScrimMatchRow,
+    party_id: &str,
+    join_code: &str,
+    linked: &[(i64, i64)],
+) -> Result<PreparedLobby, ScrimMatchErr> {
+    update_lobby_created(pool, match_id, party_id, join_code).await?;
 
     let mut invited_participants = Vec::new();
+    let mut failed_invites = Vec::new();
     let mut invited_steam_ids = HashSet::new();
-    for (participant_id, steam_id64) in team_a_linked.iter().chain(team_b_linked.iter()).copied() {
+    for (participant_id, steam_id64) in linked.iter().copied() {
         if invited_steam_ids.insert(steam_id64) {
-            invite_steam_id64(pool, &party_id, steam_id64).await?;
+            if let Err(err) = invite_steam_id64(pool, party_id, steam_id64).await {
+                tracing::warn!(%err, match_id, participant_id, "Scrim-Einladung fehlgeschlagen");
+                failed_invites.push(participant_id);
+                continue;
+            }
         }
         invited_participants.push((participant_id, steam_id64));
     }
     update_lobby_state(pool, match_id, STATE_INVITED).await?;
 
-    let coach_spectator_steam_id64 =
-        if let Some(discord_id) = scrim_match.coach_spectator_discord_id {
-            let steam_id64 = resolve_discord_steam_id64(pool, discord_id).await?;
-            if let Some(steam_id64) = steam_id64 {
-                if invited_steam_ids.insert(steam_id64) {
-                    invite_steam_id64(pool, &party_id, steam_id64).await?;
-                }
+    let coach_spectator_steam_id64 = match scrim_match.coach_spectator_discord_id {
+        Some(discord_id) => resolve_discord_steam_id64(pool, discord_id).await?,
+        None => None,
+    };
+    if let Some(steam_id64) = coach_spectator_steam_id64 {
+        if invited_steam_ids.insert(steam_id64) {
+            if let Err(err) = invite_steam_id64(pool, party_id, steam_id64).await {
+                tracing::warn!(%err, match_id, "Scrim-Coach-Einladung fehlgeschlagen");
             }
-            steam_id64
-        } else {
-            None
-        };
+        }
+    }
 
     run_steam_task(
         pool,
         GC_LOBBY_SET_SPECTATOR,
-        build_set_spectator_payload(&party_id),
+        build_set_spectator_payload(party_id),
         SET_SPECTATOR_TIMEOUT,
     )
     .await?;
-    update_lobby_state(pool, match_id, STATE_SPECTATOR).await?;
-
-    run_steam_task(
-        pool,
-        GC_LOBBY_APPLY_CONVARS,
-        build_apply_convars_payload(&party_id),
-        APPLY_CONVARS_TIMEOUT,
-    )
-    .await?;
-    update_lobby_state(pool, match_id, STATE_CONVARS_APPLIED).await?;
-
-    run_steam_task(
-        pool,
-        GC_LOBBY_READY,
-        build_ready_payload(&party_id),
-        READY_TIMEOUT,
-    )
-    .await?;
-    update_lobby_state(pool, match_id, STATE_READY).await?;
-
-    let start_result = run_steam_task(
-        pool,
-        GC_LOBBY_START_MATCH,
-        build_start_match_payload(&party_id),
-        START_MATCH_TIMEOUT,
-    )
-    .await?;
-    let steam_match_id = first_match_id(&start_result)?;
-    update_match_started(pool, match_id, steam_match_id).await?;
-
-    Ok(StartScrimMatchOutcome {
-        party_id,
-        join_code,
-        steam_match_id,
+    update_lobby_state(pool, match_id, STATE_LOBBY_OPEN).await?;
+    Ok(PreparedLobby {
         invited_participants,
-        unlinked_participants,
+        failed_invites,
         coach_spectator_steam_id64,
     })
+}
+
+async fn run_create_lobby_task(pool: &PgPool, match_id: i64) -> Result<Value, ScrimMatchErr> {
+    let task_id = enqueue_steam_task(
+        pool,
+        GC_CREATE_CUSTOM_LOBBY,
+        build_create_custom_lobby_payload(),
+    )
+    .await?;
+    match poll_steam_task(pool, task_id, CREATE_LOBBY_TIMEOUT).await {
+        Err(timeout @ ScrimMatchErr::SteamTaskTimeout { .. }) => {
+            if !cancel_pending_task(pool, task_id).await? {
+                leave_late_lobby(pool, match_id, task_id).await;
+            }
+            Err(timeout)
+        }
+        other => other,
+    }
+}
+
+async fn cancel_pending_task(pool: &PgPool, task_id: i64) -> Result<bool, ScrimMatchErr> {
+    let cancelled = sqlx::query(
+        r#"
+        UPDATE steam.steam_tasks
+           SET status = 'FAILED',
+               error = 'Task timed out before claim',
+               updated_at = now(),
+               finished_at = now()
+         WHERE id = $1
+           AND status = 'PENDING'
+        "#,
+    )
+    .bind(task_id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(cancelled)
+}
+
+async fn leave_late_lobby(pool: &PgPool, match_id: i64, task_id: i64) {
+    let party_id = match poll_steam_task(pool, task_id, LATE_CREATE_GRACE).await {
+        Ok(result) => required_string(result.get("party_id"), "party_id").ok(),
+        Err(err) => {
+            tracing::warn!(%err, match_id, task_id, "Verspätete Scrim-Lobby nicht bestätigt");
+            None
+        }
+    };
+    if let Some(party_id) = party_id {
+        if !leave_party(pool, &party_id).await {
+            tracing::error!(
+                match_id,
+                task_id,
+                "Verspätete Scrim-Lobby konnte nicht verlassen werden"
+            );
+        }
+    }
+}
+
+async fn abandon_scrim_lobby(pool: &PgPool, match_id: i64, party_id: &str) {
+    if !leave_party(pool, party_id).await {
+        tracing::error!(
+            match_id,
+            "Scrim-Lobby nach Fehler nicht verlassen; party_id bleibt gesperrt"
+        );
+        return;
+    }
+    if let Err(err) = clear_lobby(pool, match_id, party_id).await {
+        tracing::error!(%err, match_id, "Scrim-Lobby verlassen, Freigabe fehlgeschlagen");
+    }
+}
+
+async fn leave_party(pool: &PgPool, party_id: &str) -> bool {
+    match run_steam_task(
+        pool,
+        GC_LOBBY_LEAVE,
+        build_leave_payload(party_id),
+        LEAVE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(%err, "Scrim-Lobby-Leave fehlgeschlagen");
+            false
+        }
+    }
+}
+
+async fn clear_lobby(pool: &PgPool, match_id: i64, party_id: &str) -> Result<(), ScrimMatchErr> {
+    let match_id = to_i32_id("match_id", match_id)?;
+    sqlx::query(
+        r#"
+        UPDATE scrim.matches
+           SET party_id = NULL,
+               join_code = NULL,
+               updated_at = now()
+         WHERE id = $1
+           AND party_id = $2
+        "#,
+    )
+    .bind(match_id)
+    .bind(party_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn fetch_scrim_match_result(
@@ -292,7 +562,7 @@ pub fn build_create_custom_lobby_payload() -> Value {
     json!({
         "game_mode": 1,
         "region_mode": 1,
-        "convars": {},
+        "convars": default_scrim_convars(),
         "is_private": true,
     })
 }
@@ -312,23 +582,8 @@ pub fn build_set_spectator_payload(party_id: &str) -> Value {
     build_party_id_payload(party_id)
 }
 
-pub fn build_ready_payload(party_id: &str) -> Value {
-    build_party_id_payload(party_id)
-}
-
-pub fn build_start_match_payload(party_id: &str) -> Value {
-    build_party_id_payload(party_id)
-}
-
 pub fn build_leave_payload(party_id: &str) -> Value {
     build_party_id_payload(party_id)
-}
-
-pub fn build_apply_convars_payload(party_id: &str) -> Value {
-    json!({
-        "party_id": party_id,
-        "convars": default_scrim_convars(),
-    })
 }
 
 pub fn build_match_result_payload(steam_match_id: Option<i64>, party_id: Option<&str>) -> Value {
@@ -533,29 +788,6 @@ async fn update_lobby_state(
     )
     .bind(match_id)
     .bind(lobby_state)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn update_match_started(
-    pool: &PgPool,
-    match_id: i64,
-    steam_match_id: Option<i64>,
-) -> Result<(), ScrimMatchErr> {
-    let match_id = to_i32_id("match_id", match_id)?;
-    sqlx::query(
-        r#"
-        UPDATE scrim.matches
-           SET steam_match_id = COALESCE($2, steam_match_id),
-               lobby_state = $3,
-               updated_at = now()
-         WHERE id = $1
-        "#,
-    )
-    .bind(match_id)
-    .bind(steam_match_id)
-    .bind(STATE_IN_PROGRESS)
     .execute(pool)
     .await?;
     Ok(())

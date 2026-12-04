@@ -46,3 +46,15 @@ Steam-Bot
 - Retry backoff (`RetryMode`, `auto_decision`, 5/15 min delays) removed: no automatic retries exist any more. A failed attempt shows a "failed" notice; the next try is a human click with no cooldown. The LobbyLock and the duplicate/late-lobby guards still stop double creation.
 - Discord permission: `RoleSets::is_mod` (admins included), the same rule as the website `ModUser`. Captains are not allowed for tournaments, matching the website.
 - Scrim-Draft: completing a draft no longer sets `angefordert`. A claimed captain clicks "Lobby erstellen" on the draft page (`POST /api/draft/lobbies/{code}/lobby/retry`, now also from `keine` when the draft is completed and both teams claimed and ready). A second click while `angefordert` is a no-op.
+
+## Scrim implementation (Bots)
+
+- One service: `dl_squads::scrim_match::request_scrim_lobby_gated` (runtime gate + `SELECT ... FOR UPDATE`). Dashboard `POST /api/scrims/matches/{id}/start` and the Discord button `scrimlobby:v1:create:{id}` both call it. It only moves `lobby_state` to `start_requested`; it never writes `steam.steam_tasks`. Answers: `requested`, `in_progress`, `open` (existing code), 409 otherwise.
+- Discord card: dashboard button "Lobby-Knopf in Discord posten" (`POST /api/scrims/matches/{id}/lobby-card`) sets `card_requested`; the bot tick posts the card with the "Lobby erstellen" button into both team channels (`card_posted` / `card_post_failed`). The card is never posted automatically.
+- Discord permission: `dl_dashboard::decide_access` with the bot's role list and `is_administrator: false` (fail closed), same rule as the dashboard login (owner, moderator role, dashboard access roles). `dl-dashboard` is now a regular dl-bot dependency for this.
+- Driver: `create_scrim_lobby` = create (convars `citadel_allow_duplicate_heroes=0` in the create payload) + invites + spectator, then `lobby_open`; the existing code sync posts the code and removes the button. No ready/start. Create timeout cancels a still-PENDING task; a late or failed lobby is left (`GC_LOBBY_LEAVE`) and `party_id`/`join_code` are cleared.
+- Team credit: a fetched result writes a bot `scrim.match_result_refs` row and a `scrim.match_result_selections` row (`bot_fetched_result`, `ON CONFLICT DO NOTHING`, a human choice wins), so `scrim.selected_match_results` and the team history count it.
+
+## Open
+- A crash during `starting` leaves the match in `starting`; there is no reset yet. Tracked in claude-config `orchestrierung/OFFENE-URSACHEN.md`.
+- No manual "leave lobby" button for scrims: the bot leaves after the result fetch. Ending the lobby in the Deadlock client (lobby owner leaves) also works.

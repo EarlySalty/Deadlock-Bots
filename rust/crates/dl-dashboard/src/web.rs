@@ -569,6 +569,10 @@ fn scrim_router(app: DashboardApp) -> Router<DashboardApp> {
             post(crate::scrims::scrims_start_match),
         )
         .route(
+            "/api/scrims/matches/{match_id}/lobby-card",
+            post(crate::scrims::scrims_post_lobby_card),
+        )
+        .route(
             "/api/scrims/matches/{match_id}/lobby-code",
             post(crate::scrims::scrims_set_lobby_code),
         )

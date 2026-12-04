@@ -39,6 +39,7 @@ tracing.workspace = true
 hex.workspace = true
 sha2.workspace = true
 toml.workspace = true
+dl-dashboard.workspace = true
 
 [lints]
 workspace = true
@@ -46,7 +47,6 @@ workspace = true
 [dev-dependencies]
 fs2 = "0.4.3"
 dl-central-db = { workspace = true, features = ["testing"] }
-dl-dashboard.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
