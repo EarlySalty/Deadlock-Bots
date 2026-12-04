@@ -4,7 +4,9 @@ Goal: bring each open PR to main or close it with a reason, then deploy dl-bot.
 
 ## #475 rustls (Dependabot)
 
-Superseded by branch `deps/rustls-20261204`: `cargo update -p rustls@0.23.40` gives rustls 0.23.48 and rustls-webpki 0.103.17, newer than the PR's 0.23.46. Closes alerts 108 to 111. The rustls 0.22.4 / rustls-webpki 0.102.8 line from other dependencies stays and is out of scope.
+Superseded by branch `deps/rustls-20261204`: `cargo update -p rustls@0.23.40` gives rustls 0.23.48 and rustls-webpki 0.103.17, newer than the PR's 0.23.46. Closed alert 108. Alerts 109 to 111 (fixed in rustls 0.23.46) stay open: serenity 0.12.5 pins tokio-tungstenite 0.21 and with it rustls 0.22.4, which has no patched release; the same applies to rustls-webpki 0.102.8 (alerts 70 to 73). Closing them needs a serenity upgrade, out of scope here.
+
+Deployed as release 73c513d1 (dl-bot, dl-ai-gateway, dl-infisical-env rebuilt): deadlock-bot-rust.service runs releases/73c513d1.../dl-bot, Gateway READY at 12:14:58, no error journal lines.
 
 ## #451 Brain build publishing
 
