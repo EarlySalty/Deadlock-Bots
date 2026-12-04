@@ -5,7 +5,7 @@
 //! Verhalten wie das Python-Original: Antworten, die länger als 2 Sekunden
 //! brauchen, werden per Defer + Followup geliefert.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -783,43 +783,137 @@ pub fn command_key(definition: &Value) -> Option<CommandKey> {
     Some((name, kind))
 }
 
-pub fn missing_command_definitions(
-    definitions: Vec<Value>,
-    registered: &HashSet<CommandKey>,
-) -> Vec<Value> {
-    definitions
-        .into_iter()
-        .filter(|definition| command_key(definition).is_some_and(|key| !registered.contains(&key)))
-        .collect()
+fn normalized_permissions(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::String(raw)) => Value::String(raw.clone()),
+        Some(Value::Number(raw)) => Value::String(raw.to_string()),
+        _ => Value::Null,
+    }
+}
+
+fn normalized_choices(option: &Value) -> Value {
+    let choices = option
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .map(|choice| json!([choice.get("name"), choice.get("value")]))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(choices)
+}
+
+fn normalized_options(definition: &Value) -> Value {
+    let options = definition
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .map(|option| {
+                    json!({
+                        "type": option.get("type").and_then(Value::as_u64),
+                        "name": option.get("name").and_then(Value::as_str),
+                        "description": option.get("description").and_then(Value::as_str).unwrap_or_default(),
+                        "required": option.get("required").and_then(Value::as_bool).unwrap_or(false),
+                        "autocomplete": option.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
+                        "choices": normalized_choices(option),
+                        "options": normalized_options(option),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(options)
+}
+
+pub fn command_signature(definition: &Value) -> Value {
+    json!({
+        "description": definition.get("description").and_then(Value::as_str).unwrap_or_default(),
+        "default_member_permissions": normalized_permissions(definition.get("default_member_permissions")),
+        "options": normalized_options(definition),
+    })
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CommandPlan {
+    pub missing: Vec<Value>,
+    pub drifted: Vec<String>,
+}
+
+pub fn plan_missing_commands(definitions: Vec<Value>, registered: &[Value]) -> CommandPlan {
+    let registered: HashMap<CommandKey, &Value> = registered
+        .iter()
+        .filter_map(|command| command_key(command).map(|key| (key, command)))
+        .collect();
+    let mut plan = CommandPlan::default();
+    for definition in definitions {
+        let Some(key) = command_key(&definition) else {
+            continue;
+        };
+        match registered.get(&key) {
+            None => plan.missing.push(definition),
+            Some(current) if command_signature(current) != command_signature(&definition) => {
+                plan.drifted.push(key.0)
+            }
+            Some(_) => {}
+        }
+    }
+    plan
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MissingCommandRegistration {
     pub created: Vec<String>,
     pub failed: Vec<(String, String)>,
+    pub drifted: Vec<String>,
 }
 
-pub async fn register_missing_guild_commands(
+async fn registered_commands(
+    http: &Http,
+    guild_id: Option<u64>,
+) -> Result<Vec<Value>, Box<serenity::Error>> {
+    let commands = match guild_id {
+        Some(guild_id) => http.get_guild_commands(guild_id.into()).await?,
+        None => http.get_global_commands().await?,
+    };
+    Ok(commands
+        .into_iter()
+        .filter_map(|command| serde_json::to_value(command).ok())
+        .collect())
+}
+
+async fn create_command(
+    http: &Http,
+    guild_id: Option<u64>,
+    definition: &Value,
+) -> Result<(), Box<serenity::Error>> {
+    let created = match guild_id {
+        Some(guild_id) => http.create_guild_command(guild_id.into(), definition).await,
+        None => http.create_global_command(definition).await,
+    };
+    created.map(|_| ()).map_err(Box::new)
+}
+
+pub async fn register_missing_commands(
     http: &Http,
     router: &InteractionRouter,
-    guild_id: u64,
+    guild_id: Option<u64>,
 ) -> Result<MissingCommandRegistration, Box<serenity::Error>> {
-    let registered: HashSet<CommandKey> = http
-        .get_guild_commands(guild_id.into())
-        .await?
-        .into_iter()
-        .map(|command| (command.name, u64::from(u8::from(command.kind))))
-        .collect();
-    let mut outcome = MissingCommandRegistration::default();
-    for definition in missing_command_definitions(router.command_definitions(), &registered) {
+    let registered = registered_commands(http, guild_id).await?;
+    let plan = plan_missing_commands(router.command_definitions(), &registered);
+    let mut outcome = MissingCommandRegistration {
+        drifted: plan.drifted,
+        ..MissingCommandRegistration::default()
+    };
+    for definition in plan.missing {
         let name = command_key(&definition)
             .map(|(name, _)| name)
             .unwrap_or_default();
-        match http
-            .create_guild_command(guild_id.into(), &definition)
-            .await
-        {
-            Ok(_) => outcome.created.push(name),
+        match create_command(http, guild_id, &definition).await {
+            Ok(()) => outcome.created.push(name),
             Err(err) => outcome.failed.push((name, err.to_string())),
         }
     }
@@ -832,22 +926,33 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn missing_command_definitions_keeps_only_unregistered_name_and_type() {
+    fn plan_missing_commands_splits_missing_and_drifted_by_name_and_type() {
         let definitions = vec![
             json!({"name": "pug", "description": "neu"}),
-            json!({"name": "rank", "description": "geaendert"}),
+            json!({"name": "rank", "description": "Rang", "options": [{"type": 3, "name": "spieler", "description": "Wer"}]}),
+            json!({"name": "stats", "description": "Statistik", "default_member_permissions": 8}),
             json!({"name": "Profil", "type": 2}),
             json!({"description": "ohne Namen"}),
         ];
-        let registered: HashSet<CommandKey> = [("rank".to_string(), 1), ("Profil".to_string(), 1)]
-            .into_iter()
-            .collect();
-        let missing = missing_command_definitions(definitions, &registered);
-        let keys: Vec<_> = missing.iter().filter_map(command_key).collect();
+        let registered = vec![
+            json!({"name": "rank", "type": 1, "description": "Rang", "options": []}),
+            json!({"name": "stats", "type": 1, "description": "Statistik", "default_member_permissions": "8", "options": []}),
+            json!({"name": "Profil", "type": 1, "description": ""}),
+        ];
+        let plan = plan_missing_commands(definitions, &registered);
+        let keys: Vec<_> = plan.missing.iter().filter_map(command_key).collect();
         assert_eq!(
             keys,
             vec![("pug".to_string(), 1), ("Profil".to_string(), 2)]
         );
+        assert_eq!(plan.drifted, vec!["rank".to_string()]);
+    }
+
+    #[test]
+    fn command_signature_ignores_discord_defaults() {
+        let local = json!({"name": "rank", "description": "Rang", "options": [{"type": 3, "name": "spieler", "description": "Wer"}]});
+        let remote = json!({"id": "1", "name": "rank", "type": 1, "description": "Rang", "default_member_permissions": null, "options": [{"type": 3, "name": "spieler", "description": "Wer", "required": false, "autocomplete": false}]});
+        assert_eq!(command_signature(&local), command_signature(&remote));
     }
 
     #[test]
