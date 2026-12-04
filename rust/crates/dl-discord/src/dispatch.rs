@@ -791,6 +791,18 @@ fn normalized_permissions(value: Option<&Value>) -> Value {
     }
 }
 
+fn normalized_description(definition: &Value) -> String {
+    definition
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| *c != '\n' && *c != '\r')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn normalized_choices(option: &Value) -> Value {
     let choices = option
         .get("choices")
@@ -816,7 +828,7 @@ fn normalized_options(definition: &Value) -> Value {
                     json!({
                         "type": option.get("type").and_then(Value::as_u64),
                         "name": option.get("name").and_then(Value::as_str),
-                        "description": option.get("description").and_then(Value::as_str).unwrap_or_default(),
+                        "description": normalized_description(option),
                         "required": option.get("required").and_then(Value::as_bool).unwrap_or(false),
                         "autocomplete": option.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
                         "choices": normalized_choices(option),
@@ -831,7 +843,7 @@ fn normalized_options(definition: &Value) -> Value {
 
 pub fn command_signature(definition: &Value) -> Value {
     json!({
-        "description": definition.get("description").and_then(Value::as_str).unwrap_or_default(),
+        "description": normalized_description(definition),
         "default_member_permissions": normalized_permissions(definition.get("default_member_permissions")),
         "options": normalized_options(definition),
     })
@@ -952,6 +964,13 @@ mod tests {
     fn command_signature_ignores_discord_defaults() {
         let local = json!({"name": "rank", "description": "Rang", "options": [{"type": 3, "name": "spieler", "description": "Wer"}]});
         let remote = json!({"id": "1", "name": "rank", "type": 1, "description": "Rang", "default_member_permissions": null, "options": [{"type": 3, "name": "spieler", "description": "Wer", "required": false, "autocomplete": false}]});
+        assert_eq!(command_signature(&local), command_signature(&remote));
+    }
+
+    #[test]
+    fn command_signature_matches_discord_stripped_newlines() {
+        let local = json!({"name": "changelog", "description": "Post", "options": [{"type": 1, "name": "post", "description": "Post", "options": [{"type": 3, "name": "content", "description": "Inhalt (z. B. '- A\n- B')"}]}]});
+        let remote = json!({"name": "changelog", "type": 1, "description": "Post", "options": [{"type": 1, "name": "post", "description": "Post", "options": [{"type": 3, "name": "content", "description": "Inhalt (z. B. '- A- B')"}]}]});
         assert_eq!(command_signature(&local), command_signature(&remote));
     }
 
