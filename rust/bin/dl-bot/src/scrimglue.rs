@@ -823,6 +823,15 @@ async fn claim_next_match(
                          WHERE result_ref.match_id = m.id
                            AND result_ref.fetch_status IN ($9, $10, $11)
                            AND result_ref.updated_at <= now() - interval '15 minutes'
+                           AND NOT EXISTS (
+                               SELECT 1
+                                 FROM scrim.match_result_selections selection
+                                 JOIN scrim.match_result_refs selected_ref
+                                   ON selected_ref.id = selection.result_ref_id
+                                WHERE selection.match_id = result_ref.match_id
+                                  AND (selected_ref.entered_at, selected_ref.id)
+                                      > (result_ref.entered_at, result_ref.id)
+                           )
                     )
                 ))
              ORDER BY CASE WHEN m.lobby_state IN ($1, $2, $3, $12) THEN 0 ELSE 1 END,
@@ -2455,10 +2464,44 @@ async fn handle_start(ctx: &TickContext<'_>, claim: &ClaimedMatch) -> anyhow::Re
     Ok(())
 }
 
+async fn log_superseded_result_refs(pool: &PgPool, match_id: i64) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        r#"
+        SELECT r.id::bigint AS ref_id,
+               selection.result_ref_id::bigint AS selected_ref_id
+          FROM scrim.match_result_refs r
+          JOIN scrim.match_result_selections selection
+            ON selection.match_id = r.match_id
+          JOIN scrim.match_result_refs selected_ref
+            ON selected_ref.id = selection.result_ref_id
+         WHERE r.match_id = $1
+           AND r.fetch_status IN ($2, $3, $4)
+           AND (selected_ref.entered_at, selected_ref.id) > (r.entered_at, r.id)
+        "#,
+    )
+    .bind(i32::try_from(match_id)?)
+    .bind(MATCH_RESULT_REF_STATUS_PENDING)
+    .bind(MATCH_RESULT_REF_STATUS_FAILED)
+    .bind(MATCH_RESULT_REF_STATUS_FETCHING)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("Überholte Scrim-Match-IDs nicht lesbar: {match_id}"))?;
+    for row in rows {
+        tracing::info!(
+            match_id,
+            ref_id = row.get::<i64, _>("ref_id"),
+            selected_ref_id = row.get::<i64, _>("selected_ref_id"),
+            "Scrim-Match-ID übersprungen, eine später eingetragene ist schon gewählt"
+        );
+    }
+    Ok(())
+}
+
 async fn claim_next_pending_match_result_ref(
     pool: &PgPool,
     match_id: i64,
 ) -> anyhow::Result<Option<ClaimedMatchResultRef>> {
+    log_superseded_result_refs(pool, match_id).await?;
     let row = sqlx::query(
         r#"
         WITH candidate AS (
@@ -2468,6 +2511,15 @@ async fn claim_next_pending_match_result_ref(
                AND (
                     fetch_status IN ($2, $3)
                     OR (fetch_status = $4 AND updated_at <= now() - interval '15 minutes')
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM scrim.match_result_selections selection
+                     JOIN scrim.match_result_refs selected_ref
+                       ON selected_ref.id = selection.result_ref_id
+                    WHERE selection.match_id = scrim.match_result_refs.match_id
+                      AND (selected_ref.entered_at, selected_ref.id)
+                          > (scrim.match_result_refs.entered_at, scrim.match_result_refs.id)
                )
               ORDER BY CASE
                            WHEN fetch_status = $2 THEN 0
@@ -2540,6 +2592,7 @@ enum ResultCredit {
     Reselected,
     AlreadySelected,
     HumanSelectionKept,
+    NewerSelectionKept { ref_id: i64, selected_ref_id: i64 },
     NotCreditable,
     NoMatchId,
 }
@@ -2560,7 +2613,7 @@ async fn credit_scrim_result(
     let row = sqlx::query(
         r#"
         WITH previous AS (
-            SELECT result_ref_id
+            SELECT result_ref_id, selection_reason
               FROM scrim.match_result_selections
              WHERE match_id = $2
         ),
@@ -2585,10 +2638,20 @@ async fn credit_scrim_result(
                    selected_at = EXCLUDED.selected_at
              WHERE scrim.match_result_selections.selection_reason = $5
                AND scrim.match_result_selections.result_ref_id IS DISTINCT FROM EXCLUDED.result_ref_id
+               AND EXISTS (
+                   SELECT 1
+                     FROM scrim.match_result_refs new_ref
+                     JOIN scrim.match_result_refs selected_ref
+                       ON selected_ref.id = scrim.match_result_selections.result_ref_id
+                    WHERE new_ref.id = EXCLUDED.result_ref_id
+                      AND (new_ref.entered_at, new_ref.id)
+                          > (selected_ref.entered_at, selected_ref.id)
+               )
             RETURNING result_ref_id
         )
         SELECT (SELECT count(*) FROM written) AS written,
                (SELECT result_ref_id FROM previous) AS previous_ref_id,
+               (SELECT selection_reason FROM previous) AS previous_reason,
                EXISTS (
                    SELECT 1
                      FROM scrim.match_result_refs r
@@ -2617,6 +2680,15 @@ async fn credit_scrim_result(
         (true, Some(_)) => ResultCredit::Reselected,
         (false, _) if !row.get::<bool, _>("creditable") => ResultCredit::NotCreditable,
         (false, Some(previous)) if previous == ref_id => ResultCredit::AlreadySelected,
+        (false, Some(previous))
+            if row.get::<Option<String>, _>("previous_reason").as_deref()
+                == Some(SCRIM_RESULT_SELECTION_REASON) =>
+        {
+            ResultCredit::NewerSelectionKept {
+                ref_id,
+                selected_ref_id: previous,
+            }
+        }
         (false, _) => ResultCredit::HumanSelectionKept,
     })
 }
@@ -2624,6 +2696,18 @@ async fn credit_scrim_result(
 fn log_result_credit(match_id: i64, credit: ResultCredit) {
     let reason = match credit {
         ResultCredit::Selected | ResultCredit::Reselected | ResultCredit::AlreadySelected => {
+            return;
+        }
+        ResultCredit::NewerSelectionKept {
+            ref_id,
+            selected_ref_id,
+        } => {
+            tracing::info!(
+                match_id,
+                ref_id,
+                selected_ref_id,
+                "Geholtes Scrim-Ergebnis übersprungen, eine später eingetragene Match-ID ist gewählt"
+            );
             return;
         }
         ResultCredit::HumanSelectionKept => "menschliche Ergebniswahl bleibt bestehen",
@@ -5821,6 +5905,58 @@ mod tests {
             ResultCredit::Reselected
         );
         assert_eq!(selected_ref(pool, 33).await?, 82);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frueher_eingetragene_match_id_ersetzt_keine_spaetere_wahl() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 35, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 90, 35, 701).await?;
+        insert_match_result_ref(pool, 85, 35, 702).await?;
+        sqlx::query(
+            "UPDATE scrim.match_result_refs SET entered_at = now() - interval '1 hour' WHERE id = 90",
+        )
+        .execute(pool)
+        .await?;
+        save_match_result_ref_failure(pool, 90, "gc timeout").await?;
+        let newer = ScrimMatchResultOutcome {
+            steam_match_id: Some(702),
+            winner_team_id: Some(2),
+            result_json: json!({ "match_id": 702, "winning_team": 1 }),
+        };
+        save_match_result_ref_success(pool, 85, &newer).await?;
+        assert_eq!(
+            credit_scrim_result(pool, 35, Some(85), &newer).await?,
+            ResultCredit::Selected
+        );
+        sqlx::query(
+            "UPDATE scrim.match_result_refs SET updated_at = now() - interval '16 minutes' WHERE id = 90",
+        )
+        .execute(pool)
+        .await?;
+        assert!(claim_next_pending_match_result_ref(pool, 35)
+            .await?
+            .is_none());
+        assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+
+        let older = ScrimMatchResultOutcome {
+            steam_match_id: Some(701),
+            winner_team_id: Some(1),
+            result_json: json!({ "match_id": 701, "winning_team": 0 }),
+        };
+        save_match_result_ref_success(pool, 90, &older).await?;
+        assert_eq!(
+            credit_scrim_result(pool, 35, Some(90), &older).await?,
+            ResultCredit::NewerSelectionKept {
+                ref_id: 90,
+                selected_ref_id: 85,
+            }
+        );
+        assert_eq!(selected_ref(pool, 35).await?, 85);
         Ok(())
     }
 
