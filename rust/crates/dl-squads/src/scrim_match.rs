@@ -46,7 +46,6 @@ const OPEN_STATES: &[&str] = &[
 
 const CREATE_LOBBY_TIMEOUT: Duration = Duration::from_secs(45);
 const INVITE_TIMEOUT: Duration = Duration::from_secs(30);
-const LATE_CREATE_GRACE: Duration = Duration::from_secs(60);
 const SET_SPECTATOR_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(45);
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -428,7 +427,7 @@ async fn cancel_pending_task(pool: &PgPool, task_id: i64) -> Result<bool, ScrimM
 }
 
 async fn leave_late_lobby(pool: &PgPool, match_id: i64, task_id: i64) {
-    let party_id = match poll_steam_task(pool, task_id, LATE_CREATE_GRACE).await {
+    let party_id = match poll_steam_task(pool, task_id, CREATE_LOBBY_TIMEOUT).await {
         Ok(result) => required_string(result.get("party_id"), "party_id").ok(),
         Err(err) => {
             tracing::warn!(%err, match_id, task_id, "Verspätete Scrim-Lobby nicht bestätigt");

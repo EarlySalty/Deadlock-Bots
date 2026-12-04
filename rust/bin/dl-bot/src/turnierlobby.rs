@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dl_core::runtime_config::TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE;
 use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler, InteractionRouter};
 use serde::Deserialize;
 use serde_json::json;
@@ -10,7 +11,8 @@ use crate::turnierglue::{internal_api_target, INTERNAL_API_ERROR};
 const PREFIX: &str = "turnier-lobby:create:";
 const ROUTE: &str = "/internal/turnier/v1/matches/lobby";
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 300;
+const REQUEST_TIMEOUT_KEY: &str = "TURNIER_LOBBY_API_TIMEOUT_SECONDS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LobbyTarget {
@@ -35,15 +37,18 @@ pub struct TurnierLobbyHandler {
     http: reqwest::Client,
     base_url: String,
     token: String,
+    request_timeout: Duration,
 }
 
 impl TurnierLobbyHandler {
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let request_timeout = request_timeout(lookup(REQUEST_TIMEOUT_KEY));
         let (base_url, token) = internal_api_target(lookup);
         Self {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            request_timeout,
         }
     }
 
@@ -63,7 +68,7 @@ impl TurnierLobbyHandler {
             .http
             .post(format!("{}{ROUTE}", self.base_url))
             .header(INTERNAL_TOKEN_HEADER, &self.token)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(self.request_timeout)
             .json(&body)
             .send()
             .await;
@@ -118,6 +123,14 @@ pub fn register(router: &mut InteractionRouter, handler: Arc<TurnierLobbyHandler
     router.on_prefix(PREFIX, handler);
 }
 
+fn request_timeout(configured: Option<String>) -> Duration {
+    let seconds = configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE.contains(seconds))
+        .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
+    Duration::from_secs(seconds)
+}
+
 fn parse_custom_id(value: &str) -> Option<LobbyTarget> {
     let mut parts = value.strip_prefix(PREFIX)?.split(':');
     let match_kind = match parts.next()? {
@@ -158,6 +171,23 @@ fn success_text(answer: &LobbyAnswer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_timeout_uses_only_bounded_configured_seconds() {
+        let default = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS);
+        assert_eq!(request_timeout(None), default);
+        for bad in ["", " ", "0", "601", "-5", "1.5", "abc"] {
+            assert_eq!(request_timeout(Some(bad.to_string())), default, "{bad}");
+        }
+        assert_eq!(
+            request_timeout(Some(" 1 ".to_string())),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            request_timeout(Some("600".to_string())),
+            Duration::from_secs(600)
+        );
+    }
 
     #[test]
     fn custom_id_names_kind_tournament_and_match() {
