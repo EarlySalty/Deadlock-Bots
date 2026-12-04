@@ -1590,8 +1590,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         tempvoice.clone(),
         scrim_voice_config,
         scrim_runtime_gate,
-        scrim_lagebild_enabled,
-        scrim_lagebild_ai,
+        scrimglue::ScrimLagebildSettings {
+            enabled: scrim_lagebild_enabled,
+            ai: scrim_lagebild_ai,
+        },
+        scrimglue::scrim_lobby_timeouts(operating_value),
     );
 
     // Gateway: user-gated — Python hält die Session bis zum Cutover

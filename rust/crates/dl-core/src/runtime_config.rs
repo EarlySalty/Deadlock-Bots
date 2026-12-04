@@ -56,6 +56,8 @@ pub const PRESENCE_STATUS_MAX_CHARS: usize = 128;
 pub const TWITCH_TIMEOUT_SECONDS_RANGE: RangeInclusive<f64> = 0.5..=3600.0;
 const PUG_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=120;
 pub const TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
+pub const SCRIM_LOBBY_WAIT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
+pub const SCRIM_CARD_POST_STALE_SECONDS_RANGE: RangeInclusive<u64> = 30..=3600;
 pub const UNIT_INTERVAL_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 pub const MATCHER_THRESHOLD_RANGE: RangeInclusive<i64> = 0..=100;
 pub const MATCHER_MAX_AI_PER_SCAN_RANGE: RangeInclusive<u64> = 0..=1000;
@@ -280,6 +282,13 @@ section!(CommunityOptions {
     scrim_visible_vcs: bool => "DL_SCRIM_VISIBLE_VCS_ENABLED",
     scrim_category_id: u64 => "DL_SCRIM_VISIBLE_VCS_CATEGORY_ID",
     scrim_lagebild: bool => "DL_SCRIM_LAGEBILD_ENABLED",
+    scrim_lobby_create_timeout_seconds: u64 => "DL_SCRIM_LOBBY_CREATE_TIMEOUT_SECONDS",
+    scrim_lobby_late_create_grace_seconds: u64 => "DL_SCRIM_LOBBY_LATE_CREATE_GRACE_SECONDS",
+    scrim_lobby_invite_timeout_seconds: u64 => "DL_SCRIM_LOBBY_INVITE_TIMEOUT_SECONDS",
+    scrim_lobby_spectator_timeout_seconds: u64 => "DL_SCRIM_LOBBY_SPECTATOR_TIMEOUT_SECONDS",
+    scrim_lobby_leave_timeout_seconds: u64 => "DL_SCRIM_LOBBY_LEAVE_TIMEOUT_SECONDS",
+    scrim_result_timeout_seconds: u64 => "DL_SCRIM_RESULT_TIMEOUT_SECONDS",
+    scrim_card_post_stale_seconds: u64 => "DL_SCRIM_CARD_POST_STALE_SECONDS",
     player_finder: bool => "PLAYER_FINDER_ENABLED",
     lfg_freetext: bool => "DL_LFG_FREITEXT_ENABLED",
     lfg_freetext_channel_id: u64 => "DL_LFG_FREITEXT_CHANNEL_ID",
@@ -633,6 +642,21 @@ impl RuntimeConfig {
                 .bridges
                 .turnier_lobby_api_timeout_seconds
                 .is_some_and(|value| !TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE.contains(&value))
+            || [
+                self.community.scrim_lobby_create_timeout_seconds,
+                self.community.scrim_lobby_late_create_grace_seconds,
+                self.community.scrim_lobby_invite_timeout_seconds,
+                self.community.scrim_lobby_spectator_timeout_seconds,
+                self.community.scrim_lobby_leave_timeout_seconds,
+                self.community.scrim_result_timeout_seconds,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| !SCRIM_LOBBY_WAIT_SECONDS_RANGE.contains(&value))
+            || self
+                .community
+                .scrim_card_post_stale_seconds
+                .is_some_and(|value| !SCRIM_CARD_POST_STALE_SECONDS_RANGE.contains(&value))
             || self
                 .bridges
                 .matcher_fuzzy_floor
@@ -1123,6 +1147,76 @@ mod turnier_lobby_api_timeout_tests {
                 "schema_version=1\n[runtime.bridges]\nturnier_lobby_api_timeout_seconds={value}"
             ));
             assert!(result.is_err(), "unexpectedly accepted {value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scrim_lobby_timeout_tests {
+    use crate::bot_config::{BotConfig, BotConfigError};
+
+    const WAIT_KEYS: [(&str, &str); 6] = [
+        (
+            "scrim_lobby_create_timeout_seconds",
+            "DL_SCRIM_LOBBY_CREATE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_late_create_grace_seconds",
+            "DL_SCRIM_LOBBY_LATE_CREATE_GRACE_SECONDS",
+        ),
+        (
+            "scrim_lobby_invite_timeout_seconds",
+            "DL_SCRIM_LOBBY_INVITE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_spectator_timeout_seconds",
+            "DL_SCRIM_LOBBY_SPECTATOR_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_leave_timeout_seconds",
+            "DL_SCRIM_LOBBY_LEAVE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_result_timeout_seconds",
+            "DL_SCRIM_RESULT_TIMEOUT_SECONDS",
+        ),
+    ];
+
+    fn parse(field: &str, value: &str) -> Result<BotConfig, BotConfigError> {
+        BotConfig::parse(&format!(
+            "schema_version=1\n[runtime.community]\n{field}={value}"
+        ))
+    }
+
+    #[test]
+    fn scrim_lobby_waits_are_optional_and_bounded() {
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        for (_, key) in WAIT_KEYS {
+            assert_eq!(config.runtime_value(key), None);
+        }
+        for (field, key) in WAIT_KEYS {
+            for value in ["1", "600"] {
+                let config = parse(field, value).expect("valid scrim wait");
+                assert_eq!(config.runtime_value(key).as_deref(), Some(value));
+            }
+            for value in ["0", "601", "-1", "1.5", "''", "null"] {
+                assert!(parse(field, value).is_err(), "{field} accepted {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrim_card_post_stale_bound_is_optional_and_bounded() {
+        let field = "scrim_card_post_stale_seconds";
+        let key = "DL_SCRIM_CARD_POST_STALE_SECONDS";
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        assert_eq!(config.runtime_value(key), None);
+        for value in ["30", "3600"] {
+            let config = parse(field, value).expect("valid card post bound");
+            assert_eq!(config.runtime_value(key).as_deref(), Some(value));
+        }
+        for value in ["29", "3601", "-1", "1.5", "''", "null"] {
+            assert!(parse(field, value).is_err(), "{field} accepted {value}");
         }
     }
 }

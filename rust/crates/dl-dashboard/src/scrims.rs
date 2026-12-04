@@ -3815,6 +3815,8 @@ fn is_bot_owned_lobby_state(state: &str) -> bool {
             | "card_posting"
             | "lobby_open"
             | "starting"
+            | "lobby_created"
+            | "invited"
             | "lobby_posting"
             | "result_requested"
             | "start_failed"

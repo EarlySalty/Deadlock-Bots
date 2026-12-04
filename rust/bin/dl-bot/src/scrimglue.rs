@@ -5,10 +5,13 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use dl_central_db::scrim_runtime::{SCRIM_TRANSITION_LOCK_A, SCRIM_TRANSITION_LOCK_B};
+use dl_core::runtime_config::{
+    SCRIM_CARD_POST_STALE_SECONDS_RANGE, SCRIM_LOBBY_WAIT_SECONDS_RANGE,
+};
 use dl_squads::scrim_match::{
     create_scrim_lobby, fetch_scrim_match_result, fetch_scrim_match_result_by_steam_match_id,
-    request_scrim_lobby_gated, ScrimLobbyOutcome, ScrimLobbyRequest, ScrimMatchErr,
-    ScrimMatchResultOutcome,
+    recover_stale_scrim_lobbies, request_scrim_lobby_gated, ScrimLobbyOutcome, ScrimLobbyRequest,
+    ScrimLobbyStart, ScrimLobbyTimeouts, ScrimMatchErr, ScrimMatchResultOutcome,
 };
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -31,7 +34,6 @@ const STATE_LOBBY_POSTED: &str = "lobby_posted";
 const STATE_LOBBY_POST_FAILED: &str = "lobby_post_failed";
 const STATE_START_REQUESTED: &str = "start_requested";
 const STATE_STARTING: &str = "starting";
-const STATE_START_FAILED: &str = "start_failed";
 const STATE_RESULT_REQUESTED: &str = "result_requested";
 const STATE_RESULT_FETCHING: &str = "result_fetching";
 const STATE_RESULT_FAILED: &str = "result_failed";
@@ -506,10 +508,61 @@ impl dl_discord::InteractionHandler for MatchRequestResponseHandler {
     }
 }
 
+pub fn scrim_lobby_timeouts(lookup: impl Fn(&str) -> Option<String>) -> ScrimLobbyTimeouts {
+    let defaults = ScrimLobbyTimeouts::default();
+    let wait = |key: &str, default: u64| {
+        bounded_seconds(lookup(key), &SCRIM_LOBBY_WAIT_SECONDS_RANGE, default)
+    };
+    ScrimLobbyTimeouts {
+        create_seconds: wait(
+            "DL_SCRIM_LOBBY_CREATE_TIMEOUT_SECONDS",
+            defaults.create_seconds,
+        ),
+        late_create_grace_seconds: wait(
+            "DL_SCRIM_LOBBY_LATE_CREATE_GRACE_SECONDS",
+            defaults.late_create_grace_seconds,
+        ),
+        invite_seconds: wait(
+            "DL_SCRIM_LOBBY_INVITE_TIMEOUT_SECONDS",
+            defaults.invite_seconds,
+        ),
+        spectator_seconds: wait(
+            "DL_SCRIM_LOBBY_SPECTATOR_TIMEOUT_SECONDS",
+            defaults.spectator_seconds,
+        ),
+        leave_seconds: wait(
+            "DL_SCRIM_LOBBY_LEAVE_TIMEOUT_SECONDS",
+            defaults.leave_seconds,
+        ),
+        result_seconds: wait("DL_SCRIM_RESULT_TIMEOUT_SECONDS", defaults.result_seconds),
+        card_post_stale_seconds: bounded_seconds(
+            lookup("DL_SCRIM_CARD_POST_STALE_SECONDS"),
+            &SCRIM_CARD_POST_STALE_SECONDS_RANGE,
+            defaults.card_post_stale_seconds,
+        ),
+    }
+}
+
+fn bounded_seconds(
+    configured: Option<String>,
+    range: &std::ops::RangeInclusive<u64>,
+    default: u64,
+) -> u64 {
+    configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| range.contains(seconds))
+        .unwrap_or(default)
+}
+
 #[derive(Clone, Copy)]
 enum LagebildMode<'a> {
     Off,
     On(Option<&'a dyn dl_ai::ChatProvider>),
+}
+
+pub struct ScrimLagebildSettings {
+    pub enabled: bool,
+    pub ai: Option<Arc<dyn dl_ai::ChatProvider>>,
 }
 
 pub fn spawn(
@@ -518,8 +571,8 @@ pub fn spawn(
     tempvoice: Arc<dl_voice::tempvoice::TempVoiceEngine>,
     voice_config: ScrimVoiceConfig,
     runtime_gate: ScrimRuntimeGate,
-    lagebild_enabled: bool,
-    lagebild_ai: Option<Arc<dyn dl_ai::ChatProvider>>,
+    lagebild: ScrimLagebildSettings,
+    timeouts: ScrimLobbyTimeouts,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = time::interval(POLL_INTERVAL);
@@ -531,9 +584,10 @@ pub fn spawn(
                 adapter.as_ref(),
                 tempvoice.as_ref(),
                 voice_config,
+                &timeouts,
                 &runtime_gate,
-                if lagebild_enabled {
-                    LagebildMode::On(lagebild_ai.as_deref())
+                if lagebild.enabled {
+                    LagebildMode::On(lagebild.ai.as_deref())
                 } else {
                     LagebildMode::Off
                 },
@@ -546,11 +600,24 @@ pub fn spawn(
     })
 }
 
+enum FollowUpWork {
+    Reminder(ClaimedMatchRequestReminder),
+    Status(ClaimedMatchStatus),
+    Batch(ClaimedMatchRequestBatch),
+    Match(ClaimedMatch),
+}
+
+struct TickWork {
+    first_match: Option<ClaimedMatch>,
+    follow_up: Option<FollowUpWork>,
+}
+
 async fn process_one_pending(
     pool: &PgPool,
     adapter: &dl_discord::DiscordAdapter,
     tempvoice: &dl_voice::tempvoice::TempVoiceEngine,
     voice_config: ScrimVoiceConfig,
+    timeouts: &ScrimLobbyTimeouts,
     _runtime_gate: &ScrimRuntimeGate,
     lagebild: LagebildMode<'_>,
 ) -> anyhow::Result<()> {
@@ -559,25 +626,96 @@ async fn process_one_pending(
         Some(tx) => tx,
         None => return Ok(()),
     };
-    cleanup_terminal_scrim_voice_channels(pool, tempvoice).await?;
-    if let Some(claim) = claim_next_pending_match(pool).await? {
-        handle_claimed_match(pool, adapter, tempvoice, voice_config, lagebild, &claim).await?;
-    }
-    if let Some(reminder) = claim_next_pending_match_request_reminder(pool).await? {
-        handle_match_request_reminder(pool, adapter, reminder).await?;
-    } else if let Some(status) = claim_next_pending_match_status(pool).await? {
-        handle_match_status(pool, adapter, status).await?;
-    } else if let Some(batch) = claim_next_pending_match_request_batch(pool).await? {
-        handle_match_request_batch(pool, adapter, batch).await?;
-    } else if let Some(claim) = claim_next_pending_match_or_result_retry(pool).await? {
-        handle_claimed_match(pool, adapter, tempvoice, voice_config, lagebild, &claim).await?;
-    }
-
-    if let LagebildMode::On(lagebild_ai) = lagebild {
-        generate_weekly_lagebilder(pool, adapter, lagebild_ai).await;
-    }
+    recover_stale_scrim_lobbies(pool, timeouts).await?;
+    let work = claim_tick_work(pool).await?;
     tick_guard.commit().await?;
+
+    let ctx = TickContext {
+        pool,
+        adapter,
+        tempvoice,
+        voice_config,
+        timeouts,
+        lagebild,
+    };
+    run_tick_work(&ctx, work).await;
     Ok(())
+}
+
+struct TickContext<'a> {
+    pool: &'a PgPool,
+    adapter: &'a dl_discord::DiscordAdapter,
+    tempvoice: &'a dl_voice::tempvoice::TempVoiceEngine,
+    voice_config: ScrimVoiceConfig,
+    timeouts: &'a ScrimLobbyTimeouts,
+    lagebild: LagebildMode<'a>,
+}
+
+async fn claim_tick_work(pool: &PgPool) -> anyhow::Result<TickWork> {
+    let first_match = claim_next_pending_match(pool).await?;
+    let follow_up = match claim_follow_up_work(pool).await {
+        Ok(follow_up) => follow_up,
+        Err(err) => {
+            tracing::warn!(%err, "Scrim-Folgearbeit konnte nicht beansprucht werden");
+            None
+        }
+    };
+    Ok(TickWork {
+        first_match,
+        follow_up,
+    })
+}
+
+async fn claim_follow_up_work(pool: &PgPool) -> anyhow::Result<Option<FollowUpWork>> {
+    if let Some(reminder) = claim_next_pending_match_request_reminder(pool).await? {
+        return Ok(Some(FollowUpWork::Reminder(reminder)));
+    }
+    if let Some(status) = claim_next_pending_match_status(pool).await? {
+        return Ok(Some(FollowUpWork::Status(status)));
+    }
+    if let Some(batch) = claim_next_pending_match_request_batch(pool).await? {
+        return Ok(Some(FollowUpWork::Batch(batch)));
+    }
+    Ok(claim_next_pending_match_or_result_retry(pool)
+        .await?
+        .map(FollowUpWork::Match))
+}
+
+async fn run_tick_work(ctx: &TickContext<'_>, work: TickWork) {
+    if let Err(err) = cleanup_terminal_scrim_voice_channels(ctx.pool, ctx.tempvoice).await {
+        tracing::warn!(%err, "Scrim-Voice-Aufräumen fehlgeschlagen");
+    }
+    if let Some(claim) = work.first_match {
+        run_claimed_match(ctx, &claim).await;
+    }
+    let follow_up = match work.follow_up {
+        Some(FollowUpWork::Reminder(reminder)) => {
+            handle_match_request_reminder(ctx.pool, ctx.adapter, reminder).await
+        }
+        Some(FollowUpWork::Status(status)) => {
+            handle_match_status(ctx.pool, ctx.adapter, status).await
+        }
+        Some(FollowUpWork::Batch(batch)) => {
+            handle_match_request_batch(ctx.pool, ctx.adapter, batch).await
+        }
+        Some(FollowUpWork::Match(claim)) => {
+            run_claimed_match(ctx, &claim).await;
+            Ok(())
+        }
+        None => Ok(()),
+    };
+    if let Err(err) = follow_up {
+        tracing::warn!(%err, "Scrim-Folgearbeit fehlgeschlagen");
+    }
+    if let LagebildMode::On(lagebild_ai) = ctx.lagebild {
+        generate_weekly_lagebilder(ctx.pool, ctx.adapter, lagebild_ai).await;
+    }
+}
+
+async fn run_claimed_match(ctx: &TickContext<'_>, claim: &ClaimedMatch) {
+    if let Err(err) = handle_claimed_match(ctx, claim).await {
+        tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Schritt fehlgeschlagen");
+    }
 }
 
 async fn generate_weekly_lagebilder(
@@ -721,8 +859,6 @@ async fn claim_next_match(
     .bind(include_result_retries)
     .bind(MATCH_RESULT_REF_STATUS_FAILED)
     .bind(MATCH_RESULT_REF_STATUS_FETCHING)
-    // ponytail: pending erst nach dem gleichen 15-Minuten-Backoff, damit der Normalpfad
-    // über result_requested unverändert bleibt und nur hängende Refs geheilt werden.
     .bind(MATCH_RESULT_REF_STATUS_PENDING)
     .bind(STATE_CARD_REQUESTED)
     .bind(STATE_CARD_POSTING)
@@ -743,22 +879,22 @@ async fn claim_next_match(
     }))
 }
 
-async fn handle_claimed_match(
-    pool: &PgPool,
-    adapter: &dl_discord::DiscordAdapter,
-    tempvoice: &dl_voice::tempvoice::TempVoiceEngine,
-    voice_config: ScrimVoiceConfig,
-    lagebild: LagebildMode<'_>,
-    claim: &ClaimedMatch,
-) -> anyhow::Result<()> {
+async fn handle_claimed_match(ctx: &TickContext<'_>, claim: &ClaimedMatch) -> anyhow::Result<()> {
+    let (pool, adapter) = (ctx.pool, ctx.adapter);
     match claim.action {
         ScrimDriverAction::PostLobbyCard => handle_lobby_card(pool, adapter, claim).await,
         ScrimDriverAction::PostLobbyCode => handle_lobby_code(pool, adapter, claim).await,
-        ScrimDriverAction::Start => {
-            handle_start(pool, adapter, tempvoice, voice_config, claim).await
-        }
+        ScrimDriverAction::Start => handle_start(ctx, claim).await,
         ScrimDriverAction::FetchResult => {
-            handle_result(pool, adapter, tempvoice, claim, lagebild).await
+            handle_result(
+                pool,
+                adapter,
+                ctx.tempvoice,
+                claim,
+                ctx.lagebild,
+                ctx.timeouts,
+            )
+            .await
         }
     }
 }
@@ -769,7 +905,13 @@ async fn handle_lobby_card(
     claim: &ClaimedMatch,
 ) -> anyhow::Result<()> {
     if claim.team_channels.is_empty() {
-        set_lobby_state(pool, claim.match_id, STATE_CARD_POST_FAILED).await?;
+        set_lobby_state(
+            pool,
+            claim.match_id,
+            STATE_CARD_POSTING,
+            STATE_CARD_POST_FAILED,
+        )
+        .await?;
         post_log(
             adapter,
             missing_target_message(claim.match_id, "lobby_card", line!()),
@@ -787,7 +929,11 @@ async fn handle_lobby_card(
     } else {
         STATE_CARD_POST_FAILED
     };
-    save_lobby_code_message_ids(pool, claim.match_id, &stored, state).await?;
+    if !save_lobby_code_message_ids(pool, claim.match_id, &stored, STATE_CARD_POSTING, state)
+        .await?
+    {
+        return Ok(());
+    }
     if !errors.is_empty() {
         post_log(
             adapter,
@@ -823,7 +969,13 @@ async fn handle_lobby_code(
     claim: &ClaimedMatch,
 ) -> anyhow::Result<()> {
     let Some(code) = load_lobby_code(pool, claim.match_id).await? else {
-        set_lobby_state(pool, claim.match_id, STATE_LOBBY_POST_FAILED).await?;
+        set_lobby_state(
+            pool,
+            claim.match_id,
+            STATE_LOBBY_POSTING,
+            STATE_LOBBY_POST_FAILED,
+        )
+        .await?;
         post_log(
             adapter,
             lobby_code_failure_message(claim.match_id, "Lobbycode fehlt", line!()),
@@ -833,7 +985,13 @@ async fn handle_lobby_code(
         return Ok(());
     };
     if claim.team_channels.is_empty() {
-        set_lobby_state(pool, claim.match_id, STATE_LOBBY_POST_FAILED).await?;
+        set_lobby_state(
+            pool,
+            claim.match_id,
+            STATE_LOBBY_POSTING,
+            STATE_LOBBY_POST_FAILED,
+        )
+        .await?;
         post_log(
             adapter,
             missing_target_message(claim.match_id, "lobby_code", line!()),
@@ -851,7 +1009,17 @@ async fn handle_lobby_code(
             } else {
                 STATE_LOBBY_POST_FAILED
             };
-            save_lobby_code_message_ids(pool, claim.match_id, &result.message_ids, state).await?;
+            if !save_lobby_code_message_ids(
+                pool,
+                claim.match_id,
+                &result.message_ids,
+                STATE_LOBBY_POSTING,
+                state,
+            )
+            .await?
+            {
+                return Ok(());
+            }
             if result.errors.is_empty() {
                 post_log(
                     adapter,
@@ -874,7 +1042,13 @@ async fn handle_lobby_code(
             }
         }
         Err(err) => {
-            set_lobby_state(pool, claim.match_id, STATE_LOBBY_POST_FAILED).await?;
+            set_lobby_state(
+                pool,
+                claim.match_id,
+                STATE_LOBBY_POSTING,
+                STATE_LOBBY_POST_FAILED,
+            )
+            .await?;
             post_log(
                 adapter,
                 lobby_code_failure_message(claim.match_id, &err, line!()),
@@ -2241,17 +2415,17 @@ async fn save_match_request_reminder_failure(
     Ok(())
 }
 
-async fn handle_start(
-    pool: &PgPool,
-    adapter: &dl_discord::DiscordAdapter,
-    tempvoice: &dl_voice::tempvoice::TempVoiceEngine,
-    voice_config: ScrimVoiceConfig,
-    claim: &ClaimedMatch,
-) -> anyhow::Result<()> {
-    match create_scrim_lobby(pool, claim.match_id).await {
-        Ok(outcome) => {
-            if let Err(err) =
-                provision_scrim_voice_channels(pool, tempvoice, voice_config, claim.match_id).await
+async fn handle_start(ctx: &TickContext<'_>, claim: &ClaimedMatch) -> anyhow::Result<()> {
+    let (pool, adapter) = (ctx.pool, ctx.adapter);
+    match create_scrim_lobby(pool, claim.match_id, ctx.timeouts).await {
+        Ok(ScrimLobbyStart::Created(outcome)) => {
+            if let Err(err) = provision_scrim_voice_channels(
+                pool,
+                ctx.tempvoice,
+                ctx.voice_config,
+                claim.match_id,
+            )
+            .await
             {
                 tracing::error!(%err, match_id = claim.match_id, action = "error", "Scrim-Voice-Erstellung fehlgeschlagen");
             }
@@ -2262,9 +2436,14 @@ async fn handle_start(
             )
             .await;
         }
+        Ok(ScrimLobbyStart::Superseded) => {
+            tracing::warn!(
+                match_id = claim.match_id,
+                "Scrim-Lobby verworfen, Match wurde zwischenzeitlich von Hand geändert"
+            );
+        }
         Err(err) => {
             tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Start fehlgeschlagen");
-            set_lobby_state(pool, claim.match_id, STATE_START_FAILED).await?;
             post_log(
                 adapter,
                 start_failure_message(claim.match_id, line!()),
@@ -2355,35 +2534,72 @@ async fn save_match_result_ref_success(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultCredit {
+    Selected,
+    Reselected,
+    AlreadySelected,
+    HumanSelectionKept,
+    NotCreditable,
+    NoMatchId,
+}
+
 async fn credit_scrim_result(
     pool: &PgPool,
     match_id: i64,
     claimed_ref_id: Option<i64>,
     outcome: &ScrimMatchResultOutcome,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ResultCredit> {
     let ref_id = match claimed_ref_id {
         Some(ref_id) => Some(ref_id),
         None => record_bot_result_ref(pool, match_id, outcome).await?,
     };
     let Some(ref_id) = ref_id else {
-        return Ok(false);
+        return Ok(ResultCredit::NoMatchId);
     };
-    let inserted = sqlx::query(
+    let row = sqlx::query(
         r#"
-        INSERT INTO scrim.match_result_selections(
-            match_id, result_ref_id, selected_by_user_id, selected_by_display_name,
-            selection_reason, selected_at
+        WITH previous AS (
+            SELECT result_ref_id
+              FROM scrim.match_result_selections
+             WHERE match_id = $2
+        ),
+        written AS (
+            INSERT INTO scrim.match_result_selections(
+                match_id, result_ref_id, selected_by_user_id, selected_by_display_name,
+                selection_reason, selected_at
+            )
+            SELECT r.match_id, r.id, $3, $4, $5, clock_timestamp()
+              FROM scrim.match_result_refs r
+             WHERE r.id = $1
+               AND r.match_id = $2
+               AND r.fetch_status = 'fetched'
+               AND r.validation_status = 'valid'
+               AND r.winner_team_id IS NOT NULL
+               AND r.voided_at IS NULL
+               AND r.superseded_by_ref_id IS NULL
+            ON CONFLICT (match_id) DO UPDATE
+               SET result_ref_id = EXCLUDED.result_ref_id,
+                   selected_by_user_id = EXCLUDED.selected_by_user_id,
+                   selected_by_display_name = EXCLUDED.selected_by_display_name,
+                   selected_at = EXCLUDED.selected_at
+             WHERE scrim.match_result_selections.selection_reason = $5
+               AND scrim.match_result_selections.result_ref_id IS DISTINCT FROM EXCLUDED.result_ref_id
+            RETURNING result_ref_id
         )
-        SELECT r.match_id, r.id, $3, $4, $5, now()
-          FROM scrim.match_result_refs r
-         WHERE r.id = $1
-           AND r.match_id = $2
-           AND r.fetch_status = 'fetched'
-           AND r.validation_status = 'valid'
-           AND r.winner_team_id IS NOT NULL
-           AND r.voided_at IS NULL
-           AND r.superseded_by_ref_id IS NULL
-        ON CONFLICT DO NOTHING
+        SELECT (SELECT count(*) FROM written) AS written,
+               (SELECT result_ref_id FROM previous) AS previous_ref_id,
+               EXISTS (
+                   SELECT 1
+                     FROM scrim.match_result_refs r
+                    WHERE r.id = $1
+                      AND r.match_id = $2
+                      AND r.fetch_status = 'fetched'
+                      AND r.validation_status = 'valid'
+                      AND r.winner_team_id IS NOT NULL
+                      AND r.voided_at IS NULL
+                      AND r.superseded_by_ref_id IS NULL
+               ) AS creditable
         "#,
     )
     .bind(ref_id)
@@ -2391,12 +2607,34 @@ async fn credit_scrim_result(
     .bind(dl_dashboard::config::DEFAULT_AUDIT_BOT_USER_ID.to_string())
     .bind(SCRIM_BOT_DISPLAY_NAME)
     .bind(SCRIM_RESULT_SELECTION_REASON)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .with_context(|| format!("Scrim-Ergebnis-Wertung fehlgeschlagen: {match_id}"))?
-    .rows_affected()
-        == 1;
-    Ok(inserted)
+    .with_context(|| format!("Scrim-Ergebnis-Wertung fehlgeschlagen: {match_id}"))?;
+    let written = row.get::<i64, _>("written") > 0;
+    let previous_ref_id = row.get::<Option<i64>, _>("previous_ref_id");
+    Ok(match (written, previous_ref_id) {
+        (true, None) => ResultCredit::Selected,
+        (true, Some(_)) => ResultCredit::Reselected,
+        (false, _) if !row.get::<bool, _>("creditable") => ResultCredit::NotCreditable,
+        (false, Some(previous)) if previous == ref_id => ResultCredit::AlreadySelected,
+        (false, _) => ResultCredit::HumanSelectionKept,
+    })
+}
+
+fn log_result_credit(match_id: i64, credit: ResultCredit) {
+    let reason = match credit {
+        ResultCredit::Selected | ResultCredit::Reselected | ResultCredit::AlreadySelected => {
+            return;
+        }
+        ResultCredit::HumanSelectionKept => "menschliche Ergebniswahl bleibt bestehen",
+        ResultCredit::NotCreditable => "Ergebnis ohne eindeutigen Sieger oder ungültig",
+        ResultCredit::NoMatchId => "Ergebnis ohne Match-ID",
+    };
+    tracing::warn!(
+        match_id,
+        reason,
+        "Geholtes Scrim-Ergebnis zählt nicht für die Teams"
+    );
 }
 
 async fn record_bot_result_ref(
@@ -2533,13 +2771,19 @@ async fn handle_result(
     tempvoice: &dl_voice::tempvoice::TempVoiceEngine,
     claim: &ClaimedMatch,
     lagebild: LagebildMode<'_>,
+    timeouts: &ScrimLobbyTimeouts,
 ) -> anyhow::Result<()> {
     let claimed_ref = claim_next_pending_match_result_ref(pool, claim.match_id).await?;
     let result = if let Some(result_ref) = claimed_ref.as_ref() {
-        fetch_scrim_match_result_by_steam_match_id(pool, claim.match_id, result_ref.steam_match_id)
-            .await
+        fetch_scrim_match_result_by_steam_match_id(
+            pool,
+            claim.match_id,
+            result_ref.steam_match_id,
+            timeouts,
+        )
+        .await
     } else {
-        fetch_scrim_match_result(pool, claim.match_id).await
+        fetch_scrim_match_result(pool, claim.match_id, timeouts).await
     };
 
     match result {
@@ -2547,7 +2791,7 @@ async fn handle_result(
             if let Some(result_ref) = claimed_ref.as_ref() {
                 save_match_result_ref_success(pool, result_ref.ref_id, &outcome).await?;
             }
-            if let Err(err) = credit_scrim_result(
+            match credit_scrim_result(
                 pool,
                 claim.match_id,
                 claimed_ref.as_ref().map(|result_ref| result_ref.ref_id),
@@ -2555,17 +2799,16 @@ async fn handle_result(
             )
             .await
             {
-                tracing::error!(%err, match_id = claim.match_id, action = "error", "Scrim-Ergebnis zählt nicht für die Teams");
-                post_log(
-                    adapter,
-                    result_failure_message(
+                Ok(credit) => log_result_credit(claim.match_id, credit),
+                Err(err) => {
+                    tracing::error!(%err, match_id = claim.match_id, action = "error", "Scrim-Ergebnis zählt nicht für die Teams");
+                    post_log(
+                        adapter,
+                        result_credit_failure_message(claim.match_id, &err.to_string()),
                         claim.match_id,
-                        &format!("Wertung nicht gespeichert: {err}"),
-                        line!(),
-                    ),
-                    claim.match_id,
-                )
-                .await;
+                    )
+                    .await;
+                }
             }
             if let Err(err) = cleanup_scrim_voice_channels_for_match(
                 pool,
@@ -2752,21 +2995,41 @@ async fn set_result_state_after_attempt(
     Ok(queue_state)
 }
 
-async fn set_lobby_state(pool: &PgPool, match_id: i64, lobby_state: &str) -> anyhow::Result<()> {
-    sqlx::query(
+async fn set_lobby_state(
+    pool: &PgPool,
+    match_id: i64,
+    expected_state: &str,
+    lobby_state: &str,
+) -> anyhow::Result<bool> {
+    let updated = sqlx::query(
         r#"
         UPDATE scrim.matches
-           SET lobby_state = $2,
+           SET lobby_state = $3,
                updated_at = now()
          WHERE id = $1
+           AND lobby_state = $2
         "#,
     )
     .bind(i32::try_from(match_id)?)
+    .bind(expected_state)
     .bind(lobby_state)
     .execute(pool)
     .await
-    .with_context(|| format!("Scrim-Match-State-Update fehlgeschlagen: {match_id}"))?;
-    Ok(())
+    .with_context(|| format!("Scrim-Match-State-Update fehlgeschlagen: {match_id}"))?
+    .rows_affected()
+        == 1;
+    warn_if_superseded(match_id, expected_state, updated);
+    Ok(updated)
+}
+
+fn warn_if_superseded(match_id: i64, expected_state: &str, updated: bool) {
+    if !updated {
+        tracing::warn!(
+            match_id,
+            expected_state,
+            "Scrim-Match wurde zwischenzeitlich geändert, Bot-Zustand nicht geschrieben"
+        );
+    }
 }
 
 async fn load_lobby_code(pool: &PgPool, match_id: i64) -> anyhow::Result<Option<String>> {
@@ -2862,28 +3125,34 @@ async fn save_lobby_code_message_ids(
     pool: &PgPool,
     match_id: i64,
     message_ids: &BTreeMap<u64, u64>,
+    expected_state: &str,
     lobby_state: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut value = Map::new();
     for (channel_id, message_id) in message_ids {
         value.insert(channel_id.to_string(), json!(message_id));
     }
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         UPDATE scrim.matches
            SET lobby_code_message_ids = $2::jsonb,
                lobby_state = $3,
                updated_at = now()
          WHERE id = $1
+           AND lobby_state = $4
         "#,
     )
     .bind(i32::try_from(match_id)?)
     .bind(Value::Object(value))
     .bind(lobby_state)
+    .bind(expected_state)
     .execute(pool)
     .await
-    .with_context(|| format!("Scrim-Lobbycode-Message-Speicherung fehlgeschlagen: {match_id}"))?;
-    Ok(())
+    .with_context(|| format!("Scrim-Lobbycode-Message-Speicherung fehlgeschlagen: {match_id}"))?
+    .rows_affected()
+        == 1;
+    warn_if_superseded(match_id, expected_state, updated);
+    Ok(updated)
 }
 
 #[derive(Debug)]
@@ -5088,6 +5357,13 @@ fn result_failure_message(match_id: i64, error: &str, _source_line: u32) -> Stri
     )
 }
 
+fn result_credit_failure_message(match_id: i64, error: &str) -> String {
+    format!(
+        "Scrim-Ergebnis wurde abgerufen, konnte aber nicht für die Teams gewertet werden (Match {match_id}). Fehler: {}. Bitte die Wertung von Hand prüfen.",
+        short_error(error)
+    )
+}
+
 fn short_error(error: &str) -> String {
     let mut out = error.trim().chars().take(220).collect::<String>();
     if error.trim().chars().count() > 220 {
@@ -5445,8 +5721,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn geholtes_ergebnis_zaehlt_fuer_teams_ohne_menschliche_wahl_zu_ueberschreiben(
-    ) -> TestResult {
+    async fn geholtes_ergebnis_zaehlt_fuer_teams_und_bleibt_beim_wiederholen_gleich() -> TestResult
+    {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool();
         insert_team(pool, 1, Some(100)).await?;
@@ -5460,16 +5736,28 @@ mod tests {
             result_json: json!({ "match_id": 555, "winning_team": 0 }),
         };
         save_match_result_ref_success(pool, 80, &outcome).await?;
-        assert!(credit_scrim_result(pool, 31, Some(80), &outcome).await?);
-        assert!(!credit_scrim_result(pool, 31, Some(80), &outcome).await?);
+        assert_eq!(
+            credit_scrim_result(pool, 31, Some(80), &outcome).await?,
+            ResultCredit::Selected
+        );
+        assert_eq!(
+            credit_scrim_result(pool, 31, Some(80), &outcome).await?,
+            ResultCredit::AlreadySelected
+        );
 
         let party_outcome = ScrimMatchResultOutcome {
             steam_match_id: Some(556),
             winner_team_id: Some(2),
             result_json: json!({ "match_id": 556, "winning_team": 1 }),
         };
-        assert!(credit_scrim_result(pool, 32, None, &party_outcome).await?);
-        assert!(!credit_scrim_result(pool, 32, None, &party_outcome).await?);
+        assert_eq!(
+            credit_scrim_result(pool, 32, None, &party_outcome).await?,
+            ResultCredit::Selected
+        );
+        assert_eq!(
+            credit_scrim_result(pool, 32, None, &party_outcome).await?,
+            ResultCredit::AlreadySelected
+        );
 
         let rows = sqlx::query(
             "SELECT match_id, winner_team_id FROM scrim.selected_match_results WHERE match_id IN (31, 32) ORDER BY match_id",
@@ -5491,6 +5779,84 @@ mod tests {
                 .fetch_one(pool)
                 .await?;
         assert_eq!(refs, 1);
+        Ok(())
+    }
+
+    async fn selected_ref(pool: &PgPool, match_id: i32) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT result_ref_id FROM scrim.match_result_selections WHERE match_id = $1",
+        )
+        .bind(match_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn spaeteres_bot_ergebnis_ersetzt_nur_eine_bot_wahl() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 33, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 81, 33, 601).await?;
+        insert_match_result_ref(pool, 82, 33, 602).await?;
+        let first = ScrimMatchResultOutcome {
+            steam_match_id: Some(601),
+            winner_team_id: Some(1),
+            result_json: json!({ "match_id": 601, "winning_team": 0 }),
+        };
+        let later = ScrimMatchResultOutcome {
+            steam_match_id: Some(602),
+            winner_team_id: Some(2),
+            result_json: json!({ "match_id": 602, "winning_team": 1 }),
+        };
+        save_match_result_ref_success(pool, 81, &first).await?;
+        save_match_result_ref_success(pool, 82, &later).await?;
+        assert_eq!(
+            credit_scrim_result(pool, 33, Some(81), &first).await?,
+            ResultCredit::Selected
+        );
+        assert_eq!(
+            credit_scrim_result(pool, 33, Some(82), &later).await?,
+            ResultCredit::Reselected
+        );
+        assert_eq!(selected_ref(pool, 33).await?, 82);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bot_ergebnis_ueberschreibt_keine_menschliche_wahl() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 34, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 83, 34, 603).await?;
+        insert_match_result_ref(pool, 84, 34, 604).await?;
+        let human = ScrimMatchResultOutcome {
+            steam_match_id: Some(603),
+            winner_team_id: Some(1),
+            result_json: json!({ "match_id": 603, "winning_team": 0 }),
+        };
+        let bot = ScrimMatchResultOutcome {
+            steam_match_id: Some(604),
+            winner_team_id: Some(2),
+            result_json: json!({ "match_id": 604, "winning_team": 1 }),
+        };
+        save_match_result_ref_success(pool, 83, &human).await?;
+        save_match_result_ref_success(pool, 84, &bot).await?;
+        sqlx::query(
+            "INSERT INTO scrim.match_result_selections(match_id, result_ref_id, selected_by_user_id, \
+             selected_by_display_name, selection_reason, selected_at) \
+             VALUES(34, 83, '42', 'Orga', 'manual_choice', now())",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            credit_scrim_result(pool, 34, Some(84), &bot).await?,
+            ResultCredit::HumanSelectionKept
+        );
+        assert_eq!(selected_ref(pool, 34).await?, 83);
         Ok(())
     }
 

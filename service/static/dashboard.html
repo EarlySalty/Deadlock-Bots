@@ -3727,8 +3727,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         lobby_posting: 'Lobbycode wird gepostet',
         lobby_posted: 'Lobbycode gepostet',
         lobby_post_failed: 'Lobbycode fehlgeschlagen',
-        start_requested: 'Start angefordert',
+        start_requested: 'Lobby angefordert',
         starting: 'Start läuft',
+        lobby_created: 'Lobby wird erstellt',
+        invited: 'Spieler werden eingeladen',
         start_failed: 'Start fehlgeschlagen',
         in_progress: 'Läuft',
         result_requested: 'Ergebnis angefordert',
@@ -4285,8 +4287,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             return;
         }
         const lobbyRequestStates = new Set(['', 'draft', 'card_posted', 'card_post_failed', 'start_failed']);
-        const botStates = new Set(['card_requested', 'card_posting', 'start_requested', 'lobby_open', 'lobby_posting', 'starting', 'start_failed', 'in_progress', 'result_requested', 'result_fetching']);
-        const resultBusyStates = new Set(['start_requested', 'lobby_open', 'lobby_posting', 'starting', 'start_failed', 'result_requested', 'result_fetching']);
+        const botStates = new Set(['card_requested', 'card_posting', 'start_requested', 'lobby_open', 'lobby_posting', 'starting', 'lobby_created', 'invited', 'start_failed', 'in_progress', 'result_requested', 'result_fetching']);
+        const resultBusyStates = new Set(['card_requested', 'card_posting', 'start_requested', 'lobby_open', 'lobby_posting', 'starting', 'lobby_created', 'invited', 'start_failed', 'result_requested', 'result_fetching']);
         rows.forEach((match) => {
             const tr = document.createElement('tr');
             const refs = scrimResultRefs(match);
