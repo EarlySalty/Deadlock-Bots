@@ -451,6 +451,118 @@ async fn fehler_nach_erstellung_verlaesst_lobby_und_gibt_match_frei(
 }
 
 #[tokio::test]
+async fn nicht_eingereihter_leave_wird_vom_recovery_tick_nachgeholt(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use dl_squads::scrim_match::{
+        create_scrim_lobby, recover_stale_scrim_lobbies, request_scrim_lobby_gated,
+        ScrimLobbyRequest,
+    };
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    let timeouts = ScrimLobbyTimeouts::default();
+    seed_lobby_match(pool, "starting").await?;
+    sqlx::query(
+        r#"
+        CREATE FUNCTION pg_temp_reject_leave() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'leave enqueue rejected';
+        END
+        $$
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_leave BEFORE INSERT ON steam.steam_tasks \
+         FOR EACH ROW WHEN (NEW.type = 'GC_LOBBY_LEAVE') EXECUTE FUNCTION pg_temp_reject_leave()",
+    )
+    .execute(pool)
+    .await?;
+    let gc = fake_gc(pool, Some(GC_LOBBY_SET_SPECTATOR));
+
+    assert!(create_scrim_lobby(pool, 20, &timeouts).await.is_err());
+    let row =
+        sqlx::query("SELECT lobby_state, party_id, join_code FROM scrim.matches WHERE id = 20")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(row.get::<String, _>("lobby_state"), "start_failed");
+    assert_eq!(
+        row.get::<Option<String>, _>("party_id").as_deref(),
+        Some("4711")
+    );
+    assert_eq!(task_count(pool, GC_LOBBY_LEAVE).await?, 0);
+    assert!(matches!(
+        request_scrim_lobby_gated(pool, 20, "test", "click").await?,
+        ScrimLobbyRequest::Unavailable { .. }
+    ));
+
+    let blocked = recover_stale_scrim_lobbies(pool, &timeouts).await?;
+    assert!(blocked.parties_released.is_empty());
+    drop(gc);
+
+    sqlx::query("DROP TRIGGER reject_leave ON steam.steam_tasks")
+        .execute(pool)
+        .await?;
+    let recovered = recover_stale_scrim_lobbies(pool, &timeouts).await?;
+    assert_eq!(recovered.parties_released, vec![20]);
+    let leave: (String, Value) = sqlx::query_as(
+        "SELECT status, payload::jsonb FROM steam.steam_tasks WHERE type = 'GC_LOBBY_LEAVE'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(leave.0, "PENDING");
+    assert_eq!(leave.1["party_id"], json!("4711"));
+    let row =
+        sqlx::query("SELECT lobby_state, party_id, join_code FROM scrim.matches WHERE id = 20")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(row.get::<String, _>("lobby_state"), "start_failed");
+    assert!(row.get::<Option<String>, _>("party_id").is_none());
+    assert!(row.get::<Option<String>, _>("join_code").is_none());
+
+    let again = recover_stale_scrim_lobbies(pool, &timeouts).await?;
+    assert!(again.parties_released.is_empty());
+    assert_eq!(task_count(pool, GC_LOBBY_LEAVE).await?, 1);
+    assert_eq!(
+        request_scrim_lobby_gated(pool, 20, "test", "click").await?,
+        ScrimLobbyRequest::Requested
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn laufender_leave_wird_nicht_doppelt_eingereiht() -> Result<(), Box<dyn std::error::Error>> {
+    use dl_squads::scrim_match::recover_stale_scrim_lobbies;
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    seed_lobby_match(pool, "start_failed").await?;
+    sqlx::query("UPDATE scrim.matches SET party_id = ' 4711 ', join_code = '' WHERE id = 20")
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO steam.steam_tasks(type, payload, status) VALUES('GC_LOBBY_LEAVE', $1, 'RUNNING')")
+        .bind(build_leave_payload("4711"))
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO scrim.matches(id, team_a_id, team_b_id, status, lobby_state, join_code, created_at, updated_at) \
+         VALUES(21, 1, 2, 'scheduled', 'start_failed', 'STALE', now(), now())",
+    )
+    .execute(pool)
+    .await?;
+
+    let recovered = recover_stale_scrim_lobbies(pool, &ScrimLobbyTimeouts::default()).await?;
+    assert_eq!(recovered.parties_released, vec![20, 21]);
+    assert_eq!(task_count(pool, GC_LOBBY_LEAVE).await?, 1);
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scrim.matches WHERE party_id IS NOT NULL OR join_code IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(held, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn manuell_geoeffnete_lobby_wird_vom_bot_nicht_ueberschrieben(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use dl_squads::scrim_match::create_scrim_lobby;

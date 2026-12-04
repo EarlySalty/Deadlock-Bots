@@ -25,6 +25,8 @@ const STATE_INVITED: &str = "invited";
 const STATE_LOBBY_OPEN: &str = "lobby_open";
 const STATE_CARD_POSTING: &str = "card_posting";
 const STATE_CARD_POST_FAILED: &str = "card_post_failed";
+const STATE_LOBBY_POSTING: &str = "lobby_posting";
+const STATE_LOBBY_POST_FAILED: &str = "lobby_post_failed";
 const STATE_FINISHED: &str = "finished";
 const REQUESTABLE_STATES: &[&str] = &[
     "",
@@ -42,9 +44,9 @@ const CREATING_STATES: &[&str] = &[
 const IN_FLIGHT_STATES: &[&str] = &[STATE_STARTING, STATE_LOBBY_CREATED, STATE_INVITED];
 const OPEN_STATES: &[&str] = &[
     STATE_LOBBY_OPEN,
-    "lobby_posting",
+    STATE_LOBBY_POSTING,
     "lobby_posted",
-    "lobby_post_failed",
+    STATE_LOBBY_POST_FAILED,
 ];
 
 pub const DEFAULT_CREATE_LOBBY_TIMEOUT_SECONDS: u64 = 45;
@@ -650,6 +652,8 @@ async fn leave_party(pool: &PgPool, party_id: &str, timeouts: &ScrimLobbyTimeout
 pub struct RecoveredScrimLobbies {
     pub start_failed: Vec<i64>,
     pub card_post_failed: Vec<i64>,
+    pub lobby_post_failed: Vec<i64>,
+    pub parties_released: Vec<i64>,
 }
 
 pub async fn recover_stale_scrim_lobbies(
@@ -660,8 +664,6 @@ pub async fn recover_stale_scrim_lobbies(
         r#"
         UPDATE scrim.matches m
            SET lobby_state = $3,
-               party_id = NULL,
-               join_code = NULL,
                updated_at = now()
           FROM (
               SELECT id, party_id
@@ -694,7 +696,31 @@ pub async fn recover_stale_scrim_lobbies(
         );
         recovered.start_failed.push(match_id);
     }
-    recovered.card_post_failed = sqlx::query_scalar::<_, i64>(
+    recovered.card_post_failed = fail_stale_posting(
+        pool,
+        STATE_CARD_POSTING,
+        STATE_CARD_POST_FAILED,
+        timeouts.card_post_stale_seconds,
+    )
+    .await?;
+    recovered.lobby_post_failed = fail_stale_posting(
+        pool,
+        STATE_LOBBY_POSTING,
+        STATE_LOBBY_POST_FAILED,
+        timeouts.card_post_stale_seconds,
+    )
+    .await?;
+    recovered.parties_released = release_failed_lobby_parties(pool).await?;
+    Ok(recovered)
+}
+
+async fn fail_stale_posting(
+    pool: &PgPool,
+    posting_state: &str,
+    failed_state: &str,
+    stale_seconds: u64,
+) -> Result<Vec<i64>, ScrimMatchErr> {
+    let failed = sqlx::query_scalar::<_, i64>(
         r#"
         UPDATE scrim.matches
            SET lobby_state = $3,
@@ -704,18 +730,118 @@ pub async fn recover_stale_scrim_lobbies(
         RETURNING id::bigint
         "#,
     )
-    .bind(STATE_CARD_POSTING)
-    .bind(seconds_i64(timeouts.card_post_stale_seconds))
-    .bind(STATE_CARD_POST_FAILED)
+    .bind(posting_state)
+    .bind(seconds_i64(stale_seconds))
+    .bind(failed_state)
     .fetch_all(pool)
     .await?;
-    for match_id in &recovered.card_post_failed {
+    for match_id in &failed {
         tracing::warn!(
             match_id,
-            "Hängender Scrim-Lobby-Knopf auf card_post_failed gesetzt"
+            posting_state,
+            failed_state,
+            "Hängender Scrim-Discord-Post als fehlgeschlagen markiert"
         );
     }
-    Ok(recovered)
+    Ok(failed)
+}
+
+async fn release_failed_lobby_parties(pool: &PgPool) -> Result<Vec<i64>, ScrimMatchErr> {
+    let held = sqlx::query(
+        r#"
+        SELECT id::bigint AS match_id,
+               party_id,
+               join_code
+          FROM scrim.matches
+         WHERE lobby_state = $1
+           AND (
+                NULLIF(btrim(COALESCE(party_id, '')), '') IS NOT NULL
+                OR NULLIF(btrim(COALESCE(join_code, '')), '') IS NOT NULL
+           )
+         ORDER BY id
+        "#,
+    )
+    .bind(STATE_START_FAILED)
+    .fetch_all(pool)
+    .await?;
+    let mut released = Vec::with_capacity(held.len());
+    for row in held {
+        let match_id: i64 = row.get("match_id");
+        let stored_party: Option<String> = row.get("party_id");
+        let stored_code: Option<String> = row.get("join_code");
+        if release_failed_lobby_party(pool, match_id, stored_party, stored_code).await? {
+            released.extend([match_id]);
+        }
+    }
+    Ok(released)
+}
+
+async fn release_failed_lobby_party(
+    pool: &PgPool,
+    match_id: i64,
+    stored_party: Option<String>,
+    stored_code: Option<String>,
+) -> Result<bool, ScrimMatchErr> {
+    let party = stored_party
+        .as_deref()
+        .map(str::trim)
+        .filter(|party_id| !party_id.is_empty());
+    if let Some(party_id) = party {
+        if let Err(err) = enqueue_leave_once(pool, party_id).await {
+            tracing::warn!(
+                %err,
+                match_id,
+                party_id,
+                "Scrim-Lobby-Leave für start_failed nicht eingereiht, nächster Tick versucht es erneut"
+            );
+            return Ok(false);
+        }
+    }
+    let cleared = clear_failed_party(
+        pool,
+        match_id,
+        stored_party.as_deref(),
+        stored_code.as_deref(),
+    )
+    .await?;
+    if cleared {
+        tracing::info!(
+            match_id,
+            party_id = party.unwrap_or_default(),
+            "Scrim-Lobby nach start_failed verlassen, Match wieder anforderbar"
+        );
+    }
+    Ok(cleared)
+}
+
+async fn clear_failed_party(
+    pool: &PgPool,
+    match_id: i64,
+    party_id: Option<&str>,
+    join_code: Option<&str>,
+) -> Result<bool, ScrimMatchErr> {
+    let match_id = to_i32_id("match_id", match_id)?;
+    let cleared = sqlx::query(
+        r#"
+        UPDATE scrim.matches
+           SET party_id = NULL,
+               join_code = NULL,
+               updated_at = now()
+         WHERE id = $1
+           AND lobby_state = $2
+           AND party_id IS NOT DISTINCT FROM $3
+           AND join_code IS NOT DISTINCT FROM $4
+        "#,
+    )
+    .bind(match_id)
+    .bind(STATE_START_FAILED)
+    .bind(party_id)
+    .bind(join_code)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(cleared)
 }
 
 async fn release_stale_lobby_tasks(
@@ -780,6 +906,7 @@ async fn enqueue_leave_once(pool: &PgPool, party_id: &str) -> Result<(), ScrimMa
                SELECT 1
                  FROM steam.steam_tasks
                 WHERE type = $1
+                  AND status IN ('PENDING', 'RUNNING')
                   AND payload::jsonb ->> 'party_id' = $3
          )
         "#,
