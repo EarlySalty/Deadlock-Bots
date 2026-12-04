@@ -44,9 +44,19 @@ No analyzer has run since 2026-09-28 (CodeQL default setup `not-configured`, no 
 
 ## Why these sat open
 
-- `.github/dependabot.yml` only covers `github-actions`, so no Dependabot version PRs exist for cargo or npm.
-- The eslint runner and dl-knowledge candle path are not built by any job, so nothing forced their pins forward.
-- The code-scanning workflows were removed without dismissing or re-homing their alerts.
+- Dependabot security updates are enabled (`automated-security-fixes: enabled`) and do open PRs for fixable cargo alerts (rustls 0.23.46, PR 475; quinn-proto, PR 426). They cannot move exact pins (`eslint` `10.0.0`, candle `=0.9.1`) or upstream-blocked chains, so those alerts got no PR. `.github/dependabot.yml` only configures version updates for github-actions; that is not the gap for security fixes.
+- The eslint runner and the dl-knowledge `dense-candle` path are not built by any job, so nothing forced their pins forward.
+- No CI or scanner has run since 2026-09-28; the code-scanning workflows were removed without dismissing or re-homing their alerts, and Dependabot alerts were not triaged.
+- Remaining exact pins in the workspace (`fastembed` `=5.2.0`, `tokenizers` `=0.21.4`) are deliberate embedding-contract pins with no open alert.
+
+## Scope
+
+- In: the 21 Dependabot alerts, root-cause dependency bumps, evidence for unfixable ones, code-scanning triage notes.
+- Out: serenity migration or fork, re-enabling CI/CodeQL, dismissing alerts, legacy Python code, pre-existing fmt and clippy drift.
+
+## Lockfile side effects
+
+`cargo update -p candle-core -p candle-nn -p candle-transformers` also re-resolved shared edges: regex-automata 0.4.14 -> 0.4.19, regex-syntax 0.8.11 -> 0.8.12, hyper-util/quinn/quinn-udp onto the already locked socket2 0.6.4 (was 0.5.10), tempfile onto getrandom 0.4.2 and windows-sys 0.61.2. All are semver-compatible within the declared ranges; dl-bot and dl-web are rebuilt and checked live after the merge.
 
 ## Verification
 
