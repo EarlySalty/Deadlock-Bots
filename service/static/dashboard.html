@@ -1484,6 +1484,7 @@ tbody tr:hover { background: #ffffff03; }
 .scrim-match-controls { min-width: 110px; }
 .scrim-match-controls .scrim-actions { width: 260px; display: grid; grid-template-columns: 100px 1fr; margin-top: 12px; gap: 8px; }
 .scrim-lobby-code,.scrim-match-id-input { width: 100% !important; }
+.scrim-match-controls .scrim-actions .scrim-lobby-request { grid-column: 1 / -1; }
 .scrim-matches-card .scrim-message { color: #c5bda8; font-size: 12px; max-width: 880px; }
 .scrim-runtime-control { margin-top: 24px; background: #111216; border-color: #34353b; }
 .scrim-runtime-values { margin-top: 20px; }
@@ -4332,14 +4333,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const canRequestLobby = lobbyRequestStates.has(state) && !match.join_code;
             const createLobbyBtn = document.createElement('button');
             createLobbyBtn.type = 'button';
-            createLobbyBtn.className = 'load';
+            createLobbyBtn.className = 'load scrim-lobby-request';
             createLobbyBtn.textContent = 'Lobby erstellen';
             createLobbyBtn.title = 'Erstellt die Steam-Lobby über den Bot und postet den Code in die Teamkanäle.';
             createLobbyBtn.disabled = !canRequestLobby;
             createLobbyBtn.addEventListener('click', () => createScrimLobby(match.id, createLobbyBtn));
             const lobbyCardBtn = document.createElement('button');
             lobbyCardBtn.type = 'button';
-            lobbyCardBtn.className = 'namespace';
+            lobbyCardBtn.className = 'namespace scrim-lobby-request';
             lobbyCardBtn.textContent = 'Lobby-Knopf in Discord posten';
             lobbyCardBtn.title = 'Postet in beide Teamkanäle eine Nachricht mit dem Knopf „Lobby erstellen“.';
             lobbyCardBtn.disabled = !canRequestLobby;
