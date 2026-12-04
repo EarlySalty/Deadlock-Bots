@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use dl_community::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
 use dl_discord::dm_gate::{attach_optout_button, optout_action_row, DmError, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
@@ -247,25 +248,46 @@ pub struct BrainHandler {
     pub emoji_index: Arc<BrainEmojiIndex>,
     pub guide_pending: tokio::sync::Mutex<Option<(u64, u64)>>,
     pub conversations: Mutex<BrainConversations>,
-    pub message_owners: std::sync::OnceLock<Vec<Arc<dyn BrainMessageOwner>>>,
+    pub reply_owners: Arc<BrainReplyOwners>,
 }
 
-#[async_trait::async_trait]
-pub trait BrainMessageOwner: Send + Sync {
-    async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool;
+pub struct MentionOwner {
+    handler: Weak<BrainHandler>,
+    replies: Arc<dyn BrainDirectReplyPort>,
 }
 
-#[async_trait::async_trait]
-impl BrainMessageOwner for dl_community::concierge::Concierge {
-    async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool {
-        self.owns_message(event).await
+impl MentionOwner {
+    pub fn new(handler: &Arc<BrainHandler>) -> Arc<Self> {
+        Self::with_replies(handler, handler.adapter.clone())
+    }
+
+    fn with_replies(
+        handler: &Arc<BrainHandler>,
+        replies: Arc<dyn BrainDirectReplyPort>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handler: Arc::downgrade(handler),
+            replies,
+        })
     }
 }
 
 #[async_trait::async_trait]
-impl BrainMessageOwner for dl_community::faq::FaqChat {
+impl BrainMessageOwner for MentionOwner {
+    fn replier(&self) -> BrainReplier {
+        BrainReplier::Mention
+    }
+
     async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool {
-        self.owns_message(event).await
+        let Some(handler) = self.handler.upgrade() else {
+            return false;
+        };
+        let Some(bot_id) = handler.adapter.bot_user_id_cell().get().copied() else {
+            return false;
+        };
+        handler
+            .will_answer(event, bot_id, self.replies.as_ref())
+            .await
     }
 }
 
@@ -275,8 +297,14 @@ pub struct BrainConversations {
     pending: HashMap<(u64, u64, u64), Weak<()>>,
 }
 
+struct BrainTurn {
+    reply_id: u64,
+    question: String,
+    answer: String,
+}
+
 struct BrainConversation {
-    turns: Vec<(u64, String)>,
+    turns: Vec<BrainTurn>,
     last_reply: Instant,
     implicit_closed_at: Option<u64>,
 }
@@ -305,7 +333,11 @@ impl BrainConversations {
         Some(pending)
     }
 
-    fn history(&mut self, event: &dl_discord::MessageEvent, now: Instant) -> Option<Vec<String>> {
+    fn history(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        now: Instant,
+    ) -> Option<Vec<(String, String)>> {
         self.prune(now);
         let guild_id = event.guild_id?;
         let conversation = self
@@ -325,7 +357,7 @@ impl BrainConversations {
             conversation
                 .turns
                 .iter()
-                .position(|(message_id, _)| *message_id == reply)?
+                .position(|turn| turn.reply_id == reply)?
                 + 1
         } else {
             conversation.turns.len()
@@ -333,7 +365,7 @@ impl BrainConversations {
         Some(
             conversation.turns[..end]
                 .iter()
-                .map(|(_, question)| question.clone())
+                .map(|turn| (turn.question.clone(), turn.answer.clone()))
                 .collect(),
         )
     }
@@ -351,7 +383,7 @@ impl BrainConversations {
             event
                 .reply_channel_id
                 .is_none_or(|channel| channel == event.channel_id)
-                && conversation.turns.iter().any(|(id, _)| *id == reply)
+                && conversation.turns.iter().any(|turn| turn.reply_id == reply)
         });
         let is_reply =
             event.is_reply || event.reply_message_id.is_some() || event.reply_channel_id.is_some();
@@ -374,6 +406,7 @@ impl BrainConversations {
         event: &dl_discord::MessageEvent,
         message_id: u64,
         question: &str,
+        answer: &str,
         now: Instant,
     ) {
         self.prune(now);
@@ -399,14 +432,20 @@ impl BrainConversations {
             } else {
                 conversation.turns.clear();
             }
-            conversation.turns.push((message_id, question.to_owned()));
+            conversation.turns.push(BrainTurn {
+                reply_id: message_id,
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+            });
             let mut characters: usize = conversation
                 .turns
                 .iter()
-                .map(|(_, question)| question.chars().count())
+                .map(|turn| turn.question.chars().count())
                 .sum();
-            while conversation.turns.len() > 4 || characters > 4000 {
-                characters -= conversation.turns.remove(0).1.chars().count();
+            while conversation.turns.len() > dl_brain::dialog::MAX_DISCORD_USER_QUESTIONS
+                || characters > dl_brain::dialog::MAX_DISCORD_QUESTION_CHARS
+            {
+                characters -= conversation.turns.remove(0).question.chars().count();
             }
             conversation.last_reply = now;
             self.entries.insert(key, conversation);
@@ -976,6 +1015,26 @@ impl BrainHandler {
             .question(event, Instant::now())
     }
 
+    async fn will_answer(
+        &self,
+        event: &dl_discord::MessageEvent,
+        bot_id: u64,
+        replies: &dyn BrainDirectReplyPort,
+    ) -> bool {
+        if event.author_id == bot_id {
+            return false;
+        }
+        let proactive =
+            guide_channel(event) && guide_question(event, bot_id) && replies.is_human(event).await;
+        proactive || self.answers_unprompted_path(event, bot_id).await
+    }
+
+    async fn answers_unprompted_path(&self, event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
+        self.conversation_question(event, bot_id).await.is_some()
+            || (self.channel_allowed(event.channel_id)
+                && parse_brain_question(&event.content).is_some())
+    }
+
     fn channel_allowed(&self, channel_id: u64) -> bool {
         self.all_guild_channels
             || self
@@ -1159,7 +1218,11 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        if self.claimed_by_other_owner(event).await {
+        if self
+            .reply_owners
+            .owned_by_other(BrainReplier::Mention, event)
+            .await
+        {
             tracing::debug!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1207,18 +1270,6 @@ impl BrainHandler {
         };
         self.handle_brain_question(event, &context, &question, replies)
             .await;
-    }
-
-    async fn claimed_by_other_owner(&self, event: &dl_discord::MessageEvent) -> bool {
-        let Some(owners) = self.message_owners.get() else {
-            return false;
-        };
-        for owner in owners {
-            if owner.claims_message(event).await {
-                return true;
-            }
-        }
-        false
     }
 
     async fn handle_direct_message_event(
@@ -1331,7 +1382,7 @@ impl BrainHandler {
         }
         let outcome = match reservation {
             dl_brain::DiscordReservation::Accepted => {
-                let mut history = if proactive {
+                let history = if proactive {
                     Vec::new()
                 } else {
                     self.conversations
@@ -1340,14 +1391,13 @@ impl BrainHandler {
                         .history(event, Instant::now())
                         .unwrap_or_default()
                 };
-                history.retain(|question| !question.is_empty());
-                let history = dl_brain::bounded_user_questions(&history, question);
+                let dialog = dl_brain::UserDialog::bounded(&history, question);
                 dl_brain::answer_discord_query_with_history(
                     question,
                     self.config.max_question_len,
                     self.answerer.as_ref(),
                     &context,
-                    &history,
+                    &dialog,
                 )
                 .await
             }
@@ -1414,6 +1464,7 @@ impl BrainHandler {
                         event,
                         message_id,
                         &question,
+                        &text,
                         Instant::now(),
                     );
                 }
@@ -1752,10 +1803,7 @@ fn spawn_brain_command_with_replies(
                         let Some(proactive) = prepared else {
                             continue;
                         };
-                        if !proactive
-                            && handler.conversation_question(&event, bot_id).await.is_none()
-                            && !(handler.channel_allowed(event.channel_id) && parse_brain_question(&event.content).is_some())
-                        {
+                        if !proactive && !handler.answers_unprompted_path(&event, bot_id).await {
                             continue;
                         }
                         while let Some(result) = answers.try_join_next() {
@@ -5511,7 +5559,7 @@ mod tests {
             emoji_index: Arc::new(BrainEmojiIndex::default()),
             guide_pending: Default::default(),
             conversations: Default::default(),
-            message_owners: Default::default(),
+            reply_owners: BrainReplyOwners::new(),
         }
     }
 
@@ -5592,6 +5640,7 @@ mod tests {
     struct RecordingDiscordAnswerer {
         calls: Mutex<Vec<(String, u64)>>,
         histories: Mutex<Vec<Vec<String>>>,
+        dialog_answers: Mutex<Vec<Vec<String>>>,
         read_access: Mutex<Vec<bool>>,
         legacy_calls: AtomicUsize,
         outcome: Option<dl_brain::BrainOutcome>,
@@ -5603,9 +5652,16 @@ mod tests {
             &self,
             question: &str,
             context: &dl_brain::DiscordQueryContext,
-            history: &[String],
+            dialog: &dl_brain::UserDialog,
         ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
-            self.histories.lock().await.push(history.to_vec());
+            self.histories
+                .lock()
+                .await
+                .push(dialog.questions().to_vec());
+            self.dialog_answers
+                .lock()
+                .await
+                .push(dialog.answers().to_vec());
             self.answer_for_discord_with_context(question, context)
                 .await
         }
@@ -5737,6 +5793,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BrainMessageOwner for ClaimingOwner {
+        fn replier(&self) -> BrainReplier {
+            BrainReplier::Concierge
+        }
+
         async fn claims_message(&self, _event: &dl_discord::MessageEvent) -> bool {
             true
         }
@@ -5746,7 +5806,7 @@ mod tests {
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
         let (handler, answerer) = direct_test_handler();
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
-        assert!(handler.message_owners.set(owners).is_ok());
+        assert!(handler.reply_owners.install(owners).is_ok());
         let replies = RecordingBrainReplies {
             private: true,
             ..Default::default()
@@ -5763,6 +5823,109 @@ mod tests {
         assert!(replies.reactions.lock().await.is_empty());
         assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 0);
         assert!(answerer.calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invite_lounge_beansprucht_nur_ihren_kanal() {
+        let (handler, answerer) = direct_test_handler();
+        let guild_id = crate::onboardglue::MAIN_GUILD_ID;
+        let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(
+            dl_community::invite_lounge::InviteLoungeOwner::new(guild_id),
+        )];
+        assert!(handler.reply_owners.install(owners).is_ok());
+        let replies = RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        };
+        let mut lounge = test_message_event(Some(guild_id), "<@42> Wie lange dauert ein Invite?");
+        lounge.channel_id = dl_community::invite_lounge::CHECK_IN_CHANNEL_ID;
+        handler
+            .handle_message_event_with_replies(&lounge, 42, &replies)
+            .await;
+        assert!(answerer.calls.lock().await.is_empty());
+        assert!(replies.sent.lock().await.is_empty());
+        let mut elsewhere = lounge.clone();
+        elsewhere.channel_id = 1;
+        elsewhere.message_id += 1;
+        handler
+            .handle_message_event_with_replies(&elsewhere, 42, &replies)
+            .await;
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+    }
+
+    #[derive(Default)]
+    struct VoiceHintBrain {
+        conversations: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_brain::AiAnswerer for VoiceHintBrain {
+        async fn converse(
+            &self,
+            _request: &dl_brain::DiscordConversationRequest,
+        ) -> Result<dl_brain::ConversationReply, dl_brain::BrainError> {
+            self.conversations.fetch_add(1, Ordering::Relaxed);
+            Ok(dl_brain::ConversationReply::answered(
+                "Die Sprachkanäle findest du im Router.",
+            ))
+        }
+
+        async fn answer(
+            &self,
+            _question: &str,
+        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
+            Err(dl_brain::BrainError::Backend("nicht im Test".into()))
+        }
+    }
+
+    #[derive(Default)]
+    struct VoiceHintReplies {
+        sent: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_community::voice_change_hint::VoiceHintReplyPort for VoiceHintReplies {
+        async fn reply_text(&self, _: u64, _: u64, _: &str) -> Result<u64, String> {
+            Ok(self.sent.fetch_add(1, Ordering::Relaxed) as u64 + 1)
+        }
+    }
+
+    #[tokio::test]
+    async fn erwaehnung_im_kanal_eines_anderen_brain_wegs_bekommt_genau_eine_antwort() {
+        let (handler, answerer) = direct_test_handler();
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        });
+        let voice_brain = Arc::new(VoiceHintBrain::default());
+        let voice_replies = Arc::new(VoiceHintReplies::default());
+        let voice = dl_community::voice_change_hint::VoiceChangeHintResponder::new(
+            true,
+            voice_brain.clone(),
+            voice_replies.clone(),
+            handler.reply_owners.clone(),
+        );
+        let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![
+            voice.owner(),
+            MentionOwner::with_replies(&handler, replies.clone()),
+        ];
+        assert!(handler.reply_owners.install(owners).is_ok());
+        let event = test_message_event(Some(1), "<@42> wo sind die voice channels hin?");
+        assert!(dl_community::voice_change_hint::passes_voice_change_prefilter(&event.content));
+
+        tokio::join!(
+            voice.handle_message(&event),
+            handler.handle_message_event_with_replies(&event, 42, replies.as_ref()),
+        );
+
+        let mention_replies = replies.sent.lock().await.len();
+        let voice_hints = voice_replies.sent.load(Ordering::Relaxed);
+        assert_eq!(mention_replies + voice_hints, 1);
+        assert_eq!(mention_replies, 1);
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+        assert_eq!(voice_brain.conversations.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -6122,6 +6285,7 @@ mod tests {
                     &event,
                     999,
                     &event.content,
+                    "Antwort",
                     Instant::now(),
                 );
                 if reply {
@@ -6285,6 +6449,13 @@ mod tests {
                     vec!["Welche Lanes gibt es?".to_owned()]
                 ]
             );
+            assert_eq!(
+                *answerer.dialog_answers.lock().await,
+                vec![
+                    Vec::<String>::new(),
+                    vec!["Antwort: Welche Lanes gibt es?".to_owned()]
+                ]
+            );
             let sent = replies.sent.lock().await;
             assert_eq!(sent.len(), 2);
             assert_eq!(sent[1].2["message_reference"]["message_id"], "4");
@@ -6297,7 +6468,7 @@ mod tests {
                     .turns
                     .last()
                     .expect("Letzter Gesprächszug")
-                    .0,
+                    .reply_id,
                 1002
             );
         }
@@ -6476,14 +6647,23 @@ mod tests {
         let mut event = test_message_event(Some(1), "");
         for index in 0..6 {
             event.content = format!("Frage {index} {}", "ä".repeat(900));
-            conversations.record(&event, 1000 + index, &event.content, now);
+            conversations.record(
+                &event,
+                1000 + index,
+                &event.content,
+                &format!("Antwort {index}"),
+                now,
+            );
         }
         let history = conversations.history(&event, now).expect("Eigener Verlauf");
         assert_eq!(history.len(), 4);
+        assert!(history
+            .iter()
+            .all(|(question, answer)| question.split(' ').nth(1) == answer.split(' ').nth(1)));
         assert!(
             history
                 .iter()
-                .map(|question| question.chars().count())
+                .map(|(question, _)| question.chars().count())
                 .sum::<usize>()
                 <= 4000
         );
@@ -6494,12 +6674,12 @@ mod tests {
             .expect("Eigene frühere Botantwort");
         assert_eq!(branch, history[..2]);
         event.content = "Neuer Gesprächszweig".into();
-        conversations.record(&event, 1010, &event.content, now);
+        conversations.record(&event, 1010, &event.content, "Antwort", now);
         event.is_reply = false;
         event.reply_message_id = None;
         assert_eq!(
             conversations.history(&event, now).expect("Eigener Zweig"),
-            [branch, vec![event.content.clone()]].concat()
+            [branch, vec![(event.content.clone(), "Antwort".to_owned())]].concat()
         );
         event.author_id = 99;
         assert!(conversations.history(&event, now).is_none());
@@ -6517,12 +6697,18 @@ mod tests {
         let now = Instant::now();
         let event = test_message_event(Some(1), "Und wie geht das?");
         let mut conversations = BrainConversations::default();
-        conversations.record(&event, 1001, &event.content, now);
+        conversations.record(&event, 1001, &event.content, "Antwort", now);
         assert_eq!(
             conversations.question(&event, now + Duration::from_secs(599)),
             Some("Und wie geht das?".into())
         );
-        conversations.record(&event, 1002, &event.content, now + Duration::from_secs(599));
+        conversations.record(
+            &event,
+            1002,
+            &event.content,
+            "Antwort",
+            now + Duration::from_secs(599),
+        );
         assert!(conversations
             .question(&event, now + Duration::from_secs(600))
             .is_some());
@@ -6534,7 +6720,7 @@ mod tests {
             .is_some());
         assert_eq!(
             conversations.history(&reply, now + Duration::from_secs(600)),
-            Some(vec!["Und wie geht das?".to_owned()])
+            Some(vec![("Und wie geht das?".to_owned(), "Antwort".to_owned())])
         );
         reply.reply_message_id = Some(1002);
         assert!(conversations
@@ -6559,6 +6745,7 @@ mod tests {
                 &event,
                 1001,
                 &event.content,
+                "Antwort",
                 Instant::now() - BRAIN_CONVERSATION_TTL,
             );
             if reply {
@@ -6603,7 +6790,7 @@ mod tests {
                 .conversations
                 .lock()
                 .await
-                .record(&event, 999, &event.content, last);
+                .record(&event, 999, &event.content, "Antwort", last);
             let replies = RecordingBrainReplies {
                 fail,
                 deny,
@@ -6622,7 +6809,7 @@ mod tests {
                     .turns
                     .last()
                     .expect("Vorhandener Gesprächszug")
-                    .0,
+                    .reply_id,
                 999
             );
         }
@@ -6637,11 +6824,13 @@ mod tests {
             .await;
         assert!(handler.conversations.lock().await.entries.is_empty());
         let event = test_message_event(Some(1), "!brain Folgefrage");
-        handler
-            .conversations
-            .lock()
-            .await
-            .record(&event, 1001, &event.content, Instant::now());
+        handler.conversations.lock().await.record(
+            &event,
+            1001,
+            &event.content,
+            "Antwort",
+            Instant::now(),
+        );
         assert!(handler.conversation_question(&event, 42).await.is_none());
         let (handler, _) = direct_test_handler();
         handler
@@ -6674,11 +6863,13 @@ mod tests {
                 let replies = RecordingBrainReplies::default();
                 let mut event = test_message_event(Some(1), "Wie geht das ohne Belege?");
                 let last = Instant::now() - Duration::from_secs(120);
-                handler
-                    .conversations
-                    .lock()
-                    .await
-                    .record(&event, 999, &event.content, last);
+                handler.conversations.lock().await.record(
+                    &event,
+                    999,
+                    &event.content,
+                    "Antwort",
+                    last,
+                );
                 if reply {
                     event.is_reply = true;
                     event.reply_message_id = Some(999);
@@ -6713,7 +6904,11 @@ mod tests {
                 let conversation = &conversations.entries[&(1, 1, 3)];
                 assert_eq!(conversation.last_reply, last);
                 assert_eq!(
-                    conversation.turns.last().expect("Letzter Gesprächszug").0,
+                    conversation
+                        .turns
+                        .last()
+                        .expect("Letzter Gesprächszug")
+                        .reply_id,
                     999
                 );
             }
@@ -6739,11 +6934,13 @@ mod tests {
             let event = guide_test_event(content);
             assert!(!guide_question(&event, 42));
             // Selbst ein vorhandener Eintrag darf den Lounge-Weg nicht überlagern.
-            handler
-                .conversations
-                .lock()
-                .await
-                .record(&event, 1001, &event.content, Instant::now());
+            handler.conversations.lock().await.record(
+                &event,
+                1001,
+                &event.content,
+                "Antwort",
+                Instant::now(),
+            );
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
                 .await;
@@ -6758,11 +6955,13 @@ mod tests {
         let (handler, answerer) = direct_test_handler();
         handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
         let event = test_message_event(Some(1), "Und für neue Spieler?");
-        handler
-            .conversations
-            .lock()
-            .await
-            .record(&event, 1001, &event.content, Instant::now());
+        handler.conversations.lock().await.record(
+            &event,
+            1001,
+            &event.content,
+            "Antwort",
+            Instant::now(),
+        );
         let handler = Arc::new(handler);
         let replies = Arc::new(RecordingBrainReplies::default());
         let dispatcher = dl_discord::Dispatcher::new();

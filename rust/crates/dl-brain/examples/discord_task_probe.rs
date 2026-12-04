@@ -36,9 +36,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::json!({"capability": capability, "question": question, "answer": answer})
         );
         let followup = "Wie mache ich das?";
-        let history = vec![format!("{question} SYNTHETIC_PRIVATE_CANARY_äöüß")];
+        let history = vec![(
+            format!("{question} SYNTHETIC_PRIVATE_CANARY_äöüß"),
+            answer.clone(),
+        )];
+        let dialog = dl_brain::UserDialog::bounded(&history, followup);
         let outcome = brain
-            .answer_discord_task_with_history(followup, 42, &task, &history)
+            .answer_discord_task_with_history(followup, 42, &task, &dialog)
             .await?;
         let BrainOutcome::Answer(answer) = outcome else {
             return Err("Keine Antwort auf die synthetische Folgefrage".into());

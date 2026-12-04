@@ -829,7 +829,12 @@ impl FaqChat {
         };
         match self
             .brain
-            .answer_discord_task_with_history(question, user_id, &task, &[])
+            .answer_discord_task_with_history(
+                question,
+                user_id,
+                &task,
+                &dl_brain::UserDialog::default(),
+            )
             .await
         {
             Ok(dl_brain::BrainOutcome::Answer(text)) => KnowledgeLookup::Answer(KnowledgeAnswer {
@@ -2127,6 +2132,7 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
 pub fn spawn(
     faq: Arc<FaqChat>,
     dispatcher: &dl_discord::Dispatcher,
+    owners: Arc<crate::brain_reply_owner::BrainReplyOwners>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut messages = dispatcher.subscribe_messages();
     let message_task = {
@@ -2140,20 +2146,22 @@ pub fn spawn(
             loop {
                 match messages.recv().await {
                     Ok(event) => {
-                        // Bot-Nachrichten filtert bereits das Gateway
-                        let handled = faq
-                            .handle_chat_message_with_images(
-                                event.guild_id.unwrap_or_default(),
-                                event.channel_id,
-                                event.author_id,
-                                &event.author_display_name,
-                                &event.content,
-                                &dl_brain::AttachedImages::new(
+                        let handled = owners
+                            .may_reply(crate::brain_reply_owner::BrainReplier::Faq, &event)
+                            .await
+                            && faq
+                                .handle_chat_message_with_images(
+                                    event.guild_id.unwrap_or_default(),
                                     event.channel_id,
-                                    event.image_attachment_urls.clone(),
-                                ),
-                            )
-                            .await;
+                                    event.author_id,
+                                    &event.author_display_name,
+                                    &event.content,
+                                    &dl_brain::AttachedImages::new(
+                                        event.channel_id,
+                                        event.image_attachment_urls.clone(),
+                                    ),
+                                )
+                                .await;
                         if !handled {
                             faq.handle_ticket_message(
                                 event.guild_id.unwrap_or_default(),

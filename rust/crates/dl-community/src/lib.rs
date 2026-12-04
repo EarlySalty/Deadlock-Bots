@@ -5,6 +5,7 @@
 //! - FAQ, Clips, Leave-Survey, Bug-Reporter folgen.
 
 mod answer_support;
+pub mod brain_reply_owner;
 pub mod clip_contest;
 pub mod clips;
 pub mod coaching;

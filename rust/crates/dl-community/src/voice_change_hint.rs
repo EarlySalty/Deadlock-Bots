@@ -5,7 +5,10 @@ use std::{
 };
 
 use dl_brain::{AiAnswerer, ConversationReply, DiscordConversation, DiscordConversationRequest};
+use dl_discord::MessageEvent;
 use serde_json::{json, Map, Value};
+
+use crate::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 
 const ANNOUNCEMENTS_CHANNEL_ID: u64 = 1_371_952_264_620_806_214;
 const LOG_CHANNEL_ID: u64 = 1_374_364_800_817_303_632;
@@ -88,7 +91,31 @@ pub struct VoiceChangeHintResponder {
     brain: Arc<dyn AiAnswerer>,
     port: Arc<dyn VoiceHintReplyPort>,
     sent_by_user: Mutex<HashMap<u64, Instant>>,
-    excluded_channel: Option<u64>,
+    owners: Arc<BrainReplyOwners>,
+}
+
+pub struct VoiceHintOwner {
+    enabled: bool,
+}
+
+impl VoiceHintOwner {
+    fn owns(&self, event: &MessageEvent) -> bool {
+        self.enabled
+            && event.guild_id.is_some()
+            && !is_ignored_channel(event.channel_id)
+            && passes_voice_change_prefilter(&event.content)
+    }
+}
+
+#[async_trait::async_trait]
+impl BrainMessageOwner for VoiceHintOwner {
+    fn replier(&self) -> BrainReplier {
+        BrainReplier::VoiceHint
+    }
+
+    async fn claims_message(&self, event: &MessageEvent) -> bool {
+        self.owns(event)
+    }
 }
 
 impl VoiceChangeHintResponder {
@@ -96,6 +123,7 @@ impl VoiceChangeHintResponder {
         enabled: bool,
         brain: Arc<dyn AiAnswerer>,
         port: Arc<dyn VoiceHintReplyPort>,
+        owners: Arc<BrainReplyOwners>,
     ) -> Self {
         if !enabled {
             tracing::info!("Voice-Change-Hint deaktiviert (DL_VOICE_HINT_ENABLED)");
@@ -106,22 +134,21 @@ impl VoiceChangeHintResponder {
             brain,
             port,
             sent_by_user: Mutex::new(HashMap::new()),
-            excluded_channel: None,
+            owners,
         }
     }
 
-    pub fn excluding_channel(mut self, channel_id: Option<u64>) -> Self {
-        self.excluded_channel = channel_id;
-        self
+    pub fn owner(&self) -> Arc<dyn BrainMessageOwner> {
+        Arc::new(VoiceHintOwner {
+            enabled: self.enabled,
+        })
     }
 
-    pub async fn handle_message(&self, event: &dl_discord::MessageEvent) {
-        if !self.enabled
-            || self.excluded_channel == Some(event.channel_id)
-            || event.guild_id.is_none()
-            || is_ignored_channel(event.channel_id)
-            || !passes_voice_change_prefilter(&event.content)
-        {
+    pub async fn handle_message(&self, event: &MessageEvent) {
+        let owner = VoiceHintOwner {
+            enabled: self.enabled,
+        };
+        if !owner.owns(event) || !self.owners.may_reply(BrainReplier::VoiceHint, event).await {
             return;
         }
         if self.user_in_cooldown(event.author_id, Instant::now()) {
@@ -314,7 +341,7 @@ mod tests {
     async fn dedup_blockiert_zweiten_treffer_desselben_users() {
         let brain = ScriptedBrain::always("Brain-Hinweis");
         let port = Arc::new(RecordingPort::default());
-        let responder = VoiceChangeHintResponder::new(true, brain.clone(), port.clone());
+        let responder = hint(brain.clone(), port.clone(), Vec::new());
 
         responder
             .handle_message(&event(10, 42, "wo sind die voice channels hin?"))
@@ -328,13 +355,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invite_lounge_bleibt_der_lounge_ueberlassen() {
+        let brain = ScriptedBrain::always("Brain-Hinweis");
+        let port = Arc::new(RecordingPort::default());
+        let responder = hint(
+            brain.clone(),
+            port.clone(),
+            vec![Arc::new(crate::invite_lounge::InviteLoungeOwner::new(
+                1_289_721_245_281_292_288,
+            ))],
+        );
+        let mut lounge = event(10, 42, "wo sind die voice channels hin?");
+        lounge.channel_id = crate::invite_lounge::CHECK_IN_CHANNEL_ID;
+
+        responder.handle_message(&lounge).await;
+
+        assert_eq!(port.count(), 0);
+        assert_eq!(brain.call_count(), 0);
+    }
+
+    #[tokio::test]
     async fn sendefehler_entfernt_user_wieder_aus_dedup() {
         let brain = ScriptedBrain::always("Brain-Hinweis");
         let port = Arc::new(RecordingPort {
             sent: Mutex::new(Vec::new()),
             fail_replies: true,
         });
-        let responder = VoiceChangeHintResponder::new(true, brain.clone(), port.clone());
+        let responder = hint(brain.clone(), port.clone(), Vec::new());
 
         responder
             .handle_message(&event(10, 42, "wo sind die voice channels hin?"))
@@ -354,7 +401,7 @@ mod tests {
             ScriptedBrain::failing(),
         ] {
             let port = Arc::new(RecordingPort::default());
-            let responder = VoiceChangeHintResponder::new(true, brain.clone(), port.clone());
+            let responder = hint(brain.clone(), port.clone(), Vec::new());
             responder
                 .handle_message(&event(10, 42, "wo sind die voice channels hin?"))
                 .await;
@@ -364,6 +411,18 @@ mod tests {
             assert_eq!(port.count(), 0);
             assert_eq!(brain.call_count(), 2);
         }
+    }
+
+    fn hint(
+        brain: Arc<ScriptedBrain>,
+        port: Arc<RecordingPort>,
+        mut owners: Vec<Arc<dyn BrainMessageOwner>>,
+    ) -> VoiceChangeHintResponder {
+        let registry = BrainReplyOwners::new();
+        let responder = VoiceChangeHintResponder::new(true, brain, port, registry.clone());
+        owners.push(responder.owner());
+        assert!(registry.install(owners).is_ok());
+        responder
     }
 
     fn event(message_id: u64, author_id: u64, content: &str) -> dl_discord::MessageEvent {

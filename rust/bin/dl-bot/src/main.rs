@@ -1116,6 +1116,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
     });
 
+    let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1145,7 +1146,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
                 guide_pending: Default::default(),
                 conversations: Default::default(),
-                message_owners: Default::default(),
+                reply_owners: brain_reply_owners.clone(),
             }))
         }
     };
@@ -1221,15 +1222,51 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         concierge_config.clone(),
         community_brain.clone(),
     );
-    // Concierge-Knopf "Twitch verknüpfen": derselbe persönliche Link wie im
-    // Verify-Panel (Dashboard, /internal/v1/discord/twitch-link/initiate).
     concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
     dl_community::concierge::register(&mut router, concierge.clone());
-    if let Some(handler) = &brain_handler {
-        let owners: Vec<Arc<dyn modglue::BrainMessageOwner>> = vec![concierge.clone(), faq.clone()];
-        if handler.message_owners.set(owners).is_err() {
-            tracing::warn!("Brain-Nachrichtenzuständigkeit war bereits gesetzt");
-        }
+    let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .map(|channel_id| {
+            Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
+                channel_id,
+                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
+                community_brain.clone(),
+                adapter.clone(),
+                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
+                brain_reply_owners.clone(),
+            ))
+        });
+    let voice_hint_responder = Arc::new(
+        dl_community::voice_change_hint::VoiceChangeHintResponder::new(
+            dl_community::voice_change_hint::enabled_from_lookup(operating_value),
+            community_brain.clone(),
+            adapter.clone(),
+            brain_reply_owners.clone(),
+        ),
+    );
+    {
+        let mut owners: Vec<Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>> = vec![
+            Arc::new(dl_community::invite_lounge::InviteLoungeOwner::new(
+                onboardglue::MAIN_GUILD_ID,
+            )),
+            faq.clone(),
+            concierge.clone(),
+            voice_hint_responder.owner(),
+        ];
+        owners.extend(brain_handler.as_ref().map(|handler| {
+            modglue::MentionOwner::new(handler)
+                as Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>
+        }));
+        owners.extend(
+            passive_help_responder
+                .as_ref()
+                .map(|responder| responder.owner()),
+        );
+        brain_reply_owners
+            .install(owners)
+            .map_err(anyhow::Error::msg)
+            .context("Brain-Antwortzuständigkeit festlegen")?;
     }
     if concierge.enabled() {
         concierge
@@ -1835,7 +1872,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             &dispatcher,
             onboardglue::MAIN_GUILD_ID,
         );
-        let _concierge_tasks = dl_community::concierge::spawn(concierge.clone(), &dispatcher);
+        let _concierge_tasks = dl_community::concierge::spawn(
+            concierge.clone(),
+            &dispatcher,
+            brain_reply_owners.clone(),
+        );
         let _journey_tag_events = journeyglue::spawn_tag_events(
             central_pool.clone(),
             tag_service.clone(),
@@ -1878,28 +1919,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             streamer_suggestions.clone(),
             twitch_client.clone(),
         );
-        dl_community::faq::spawn(faq.clone(), &dispatcher);
-        let brain_help_channel_id = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|id| *id > 0);
-        let brain_help_active_channel = if let Some(channel_id) = brain_help_channel_id {
-            let responder = Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
-                channel_id,
-                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
-                community_brain.clone(),
-                adapter.clone(),
-                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
-            ));
+        dl_community::faq::spawn(faq.clone(), &dispatcher, brain_reply_owners.clone());
+        if let Some(responder) = passive_help_responder.clone() {
             let _passive_help = dl_community::passive_help::spawn(responder, &dispatcher);
-            tracing::info!(
-                channel_id,
-                "Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert"
-            );
-            Some(channel_id)
+            tracing::info!("Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert");
         } else {
             tracing::info!("Automatische Brain-Hilfe inaktiv: Zielkanal fehlt");
-            None
-        };
+        }
         let _invite_lounge_watcher = dl_community::invite_lounge::spawn(
             central_pool.clone(),
             adapter.clone(),
@@ -1907,22 +1933,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             community_brain.clone(),
             onboardglue::MAIN_GUILD_ID,
             &dispatcher,
-        );
-        let voice_hint_enabled =
-            dl_community::voice_change_hint::enabled_from_lookup(operating_value);
-        let voice_hint_responder = Arc::new(
-            dl_community::voice_change_hint::VoiceChangeHintResponder::new(
-                voice_hint_enabled,
-                community_brain.clone(),
-                adapter.clone(),
-            )
-            .excluding_channel(brain_help_active_channel),
+            brain_reply_owners.clone(),
         );
         let _voice_change_hint_responder =
-            dl_community::voice_change_hint::spawn(voice_hint_responder, &dispatcher);
-        // Freitext-DMs beantwortet der Concierge. Der frühere KI-DM-Assistent
-        // startete nur, wenn der Concierge nicht für alle offen war, und ist
-        // seit DL_CONCIERGE_ENABLED=1 mit leerer Allowlist toter Code gewesen.
+            dl_community::voice_change_hint::spawn(voice_hint_responder.clone(), &dispatcher);
         // Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt
         // website-driven (#17/#18), aber abgeschlossene Sessions muessen wie in
         // Python Reward-Rolle + Feedback-DM bekommen.

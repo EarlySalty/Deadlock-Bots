@@ -11,9 +11,10 @@ use brain_client::{
 use brain_contracts::bot_tasks::{
     BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, TaskFailure, MAX_CHAT_LINES,
     MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
-    MAX_READABLE_CHANNELS,
+    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
+use brain_contracts::invite::{InviteChatLine, InviteTurn, InviteTurnAction, InviteTurnDecision};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -98,6 +99,7 @@ impl BrainApiAnswerer {
             patch: None,
             mode: None,
             images: Vec::new(),
+            dialog: Vec::new(),
         })
     }
 
@@ -106,7 +108,7 @@ impl BrainApiAnswerer {
         question: &str,
         user_id: u64,
         task: &crate::DiscordAnswerTask,
-        user_questions: &[String],
+        dialog: &crate::UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == 0 {
             return Err(classified_backend_error("anfrage"));
@@ -118,11 +120,17 @@ impl BrainApiAnswerer {
                 .await
                 .map_err(|_| backend_error())?;
             let query = self.query(question)?;
-            let response = if user_questions.is_empty() {
+            let response = if dialog.is_empty() {
                 self.client.answer_discord_task(&query, user_id, task).await
             } else {
                 self.client
-                    .answer_discord_task_with_history(&query, user_id, task, user_questions)
+                    .answer_discord_task_with_dialog(
+                        &query,
+                        user_id,
+                        task,
+                        dialog.questions(),
+                        dialog.answers(),
+                    )
                     .await
             }
             .map_err(client_error)?;
@@ -143,7 +151,7 @@ impl BrainApiAnswerer {
         asker: Option<(u64, &AttachedImages)>,
         allow_discord_reads: bool,
         answer_context: Option<AnswerContext>,
-        user_questions: &[String],
+        (user_questions, user_answers): (&[String], &[String]),
         max_units: usize,
     ) -> Result<BrainOutcome, BrainError> {
         let user_id = asker.map(|(user_id, _)| user_id);
@@ -177,10 +185,11 @@ impl BrainApiAnswerer {
             let response = match user_id {
                 Some(user_id) if !user_questions.is_empty() => {
                     self.client
-                        .answer_for_discord_with_history_and_read_access(
+                        .answer_for_discord_with_dialog_and_read_access(
                             &query,
                             user_id,
                             user_questions,
+                            user_answers,
                             allow_discord_reads,
                         )
                         .await
@@ -245,6 +254,24 @@ fn bounded_chat(entries: &[ChatEntry]) -> Vec<ChatLine> {
     lines
 }
 
+pub fn bounded_turn(turn: &InviteTurn) -> InviteTurn {
+    let line = |line: &InviteChatLine| {
+        let text: String = line.text.chars().take(MAX_CHAT_LINE_CHARS).collect();
+        (!text.trim().is_empty()).then_some(InviteChatLine {
+            speaker: line.speaker,
+            text,
+        })
+    };
+    let mut recent: Vec<InviteChatLine> = turn.recent.iter().filter_map(line).collect();
+    recent.drain(..recent.len().saturating_sub(MAX_CHAT_LINES));
+    InviteTurn {
+        message: turn.message.chars().take(MAX_TASK_TEXT_CHARS).collect(),
+        reply_to: turn.reply_to.as_ref().and_then(line),
+        recent,
+        member: turn.member.clone(),
+    }
+}
+
 fn follows_up(task: &DiscordConversation) -> bool {
     match task {
         DiscordConversation::Concierge { history, .. }
@@ -258,9 +285,8 @@ fn conversation_text(task: &DiscordConversation) -> &str {
         DiscordConversation::Concierge { question, .. }
         | DiscordConversation::Faq { question, .. } => question,
         DiscordConversation::PassiveHelp { message, .. }
-        | DiscordConversation::VoiceHint { message }
-        | DiscordConversation::InviteLounge { message }
-        | DiscordConversation::InviteCheckIn { message } => message,
+        | DiscordConversation::VoiceHint { message } => message,
+        DiscordConversation::InviteTurn { turn } => &turn.message,
         DiscordConversation::InviteNotice { .. } => "",
     }
 }
@@ -273,9 +299,8 @@ fn conversation_task(
         && matches!(
             task,
             DiscordConversation::VoiceHint { .. }
-                | DiscordConversation::InviteLounge { .. }
                 | DiscordConversation::InviteNotice { .. }
-                | DiscordConversation::InviteCheckIn { .. }
+                | DiscordConversation::InviteTurn { .. }
         )
     {
         return Err(classified_backend_error("anfrage"));
@@ -312,14 +337,11 @@ fn conversation_task(
         DiscordConversation::VoiceHint { message } => ConversationTask::DiscordVoiceHint {
             message: message.clone(),
         },
-        DiscordConversation::InviteLounge { message } => ConversationTask::DiscordInviteLounge {
-            message: message.clone(),
-        },
         DiscordConversation::InviteNotice { notice } => ConversationTask::DiscordInviteNotice {
             notice: notice.clone(),
         },
-        DiscordConversation::InviteCheckIn { message } => ConversationTask::DiscordInviteCheckIn {
-            reply: message.clone(),
+        DiscordConversation::InviteTurn { turn } => ConversationTask::DiscordInviteTurn {
+            turn: bounded_turn(turn),
         },
     })
 }
@@ -342,9 +364,9 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
             message_id,
         }),
         BotTaskResult::Conversation {
-            reply: BotReply::Judged { outcome },
+            reply: BotReply::Decided { decision },
             ..
-        } => Ok(ConversationReply::Judged { outcome }),
+        } => Ok(decided_reply(decision)),
         BotTaskResult::Conversation { .. } => Ok(ConversationReply::Silent),
         BotTaskResult::Failed {
             failure: TaskFailure::DeliveryRejected,
@@ -353,6 +375,21 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
         BotTaskResult::Failed { failure, .. } => Err(classified_backend_error(failure.as_str())),
         _ => Err(classified_backend_error("vertrag")),
     }
+}
+
+pub fn decided_reply(decision: InviteTurnDecision) -> ConversationReply {
+    if !decision.valid() {
+        tracing::warn!(
+            klasse = "vertrag",
+            action = decision.action.as_str(),
+            "Brain-Entscheidung verletzt den Vertrag und wird verworfen"
+        );
+        return ConversationReply::Silent;
+    }
+    if decision.action == InviteTurnAction::Silent {
+        return ConversationReply::Silent;
+    }
+    ConversationReply::Decided { decision }
 }
 
 fn backend_error() -> BrainError {
@@ -642,8 +679,13 @@ impl AiAnswerer for BrainApiAnswerer {
         user_id: u64,
         task: &crate::DiscordAnswerTask,
     ) -> Result<BrainOutcome, BrainError> {
-        self.answer_discord_task_with_history(question, user_id, task, &[])
-            .await
+        self.answer_discord_task_with_history(
+            question,
+            user_id,
+            task,
+            &crate::UserDialog::default(),
+        )
+        .await
     }
 
     async fn answer_discord_task_with_history(
@@ -651,29 +693,27 @@ impl AiAnswerer for BrainApiAnswerer {
         question: &str,
         user_id: u64,
         task: &crate::DiscordAnswerTask,
-        user_questions: &[String],
+        dialog: &crate::UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
         if !task.valid() {
             return Err(classified_backend_error("anfrage"));
         }
         if task.capability == crate::DiscordAnswerCapability::Ticket {
-            return self
-                .answer_ticket(question, user_id, task, user_questions)
-                .await;
+            return self.answer_ticket(question, user_id, task, dialog).await;
         }
         self.answer_query(
             question,
             Some((user_id, &AttachedImages::default())),
             false,
             None,
-            user_questions,
+            (dialog.questions(), dialog.answers()),
             1800,
         )
         .await
     }
 
     async fn answer(&self, question: &str) -> Result<BrainOutcome, BrainError> {
-        self.answer_query(question, None, true, None, &[], 3800)
+        self.answer_query(question, None, true, None, (&[], &[]), 3800)
             .await
     }
 
@@ -695,7 +735,7 @@ impl AiAnswerer for BrainApiAnswerer {
         question: &str,
         context: &DiscordQueryContext,
     ) -> Result<BrainOutcome, BrainError> {
-        self.answer_for_discord_with_history(question, context, &[])
+        self.answer_for_discord_with_history(question, context, &crate::UserDialog::default())
             .await
     }
 
@@ -703,14 +743,14 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         question: &str,
         context: &DiscordQueryContext,
-        user_questions: &[String],
+        dialog: &crate::UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
         self.answer_query(
             question,
             Some((context.user_id, &context.images)),
             context.allow_discord_reads,
             context.answer_context.clone().map(AnswerContext::Discord),
-            user_questions,
+            (dialog.questions(), dialog.answers()),
             3800,
         )
         .await
@@ -727,7 +767,7 @@ impl AiAnswerer for BrainApiAnswerer {
             Some((user_id, &AttachedImages::default())),
             allow_discord_reads,
             None,
-            &[],
+            (&[], &[]),
             3800,
         )
         .await
@@ -745,6 +785,8 @@ mod tests {
         thread,
     };
     use tracing::instrument::WithSubscriber;
+
+    const PRIOR_ANSWER: &str = "Frühere Brain-Antwort zum Paten";
 
     async fn fixture_answer(
         status: &str,
@@ -823,6 +865,7 @@ mod tests {
                                 capability,
                                 question,
                                 user_questions,
+                                user_answers,
                             } = &envelope.task
                             else {
                                 panic!("keine Discord-Antwortaufgabe");
@@ -835,6 +878,7 @@ mod tests {
                                 assert_eq!(question, "Wie mache ich das?");
                                 assert_eq!(user_questions, &recorded_history);
                             }
+                            assert_eq!(user_answers, &vec![PRIOR_ANSWER; recorded_history.len()]);
                             answer["request_id"] = json!(envelope.request_id);
                             let result = if status == "task_failed" {
                                 json!({
@@ -892,6 +936,10 @@ mod tests {
                                 let envelope: serde_json::Value =
                                     serde_json::from_slice(body).expect("Lokaler Kontextvertrag");
                                 assert_eq!(envelope["user_questions"], json!(recorded_history));
+                                assert_eq!(
+                                    envelope["user_answers"],
+                                    json!(vec![PRIOR_ANSWER; recorded_history.len()])
+                                );
                                 let query: Query =
                                     serde_json::from_value(envelope["query"].clone())
                                         .expect("Getrennte aktuelle Frage");
@@ -922,6 +970,10 @@ mod tests {
             BTreeSet::from(["bot.public".into()]),
         )
         .expect("Testconsumer");
+        let earlier: Vec<(String, String)> = user_questions
+            .iter()
+            .map(|question| (question.clone(), PRIOR_ANSWER.to_owned()))
+            .collect();
         let result = match task {
             Some(capability) => {
                 let task = crate::DiscordAnswerTask {
@@ -938,7 +990,7 @@ mod tests {
                             "Wie mache ich das?",
                             3,
                             &task,
-                            user_questions,
+                            &crate::UserDialog::bounded(&earlier, "Wie mache ich das?"),
                         )
                         .await
                 }
@@ -958,7 +1010,7 @@ mod tests {
                             }),
                             images: crate::AttachedImages::default(),
                         },
-                        user_questions,
+                        &crate::UserDialog::bounded(&earlier, "Wie mache ich das?"),
                     )
                     .await
             }
@@ -1020,6 +1072,62 @@ mod tests {
     }
 
     #[test]
+    fn invite_turn_is_bounded_before_it_leaves_the_bot() {
+        let line = |text: &str| InviteChatLine {
+            speaker: crate::InviteSpeaker::Other,
+            text: text.into(),
+        };
+        let mut recent = vec![line("  ")];
+        recent.extend(
+            (0..MAX_CHAT_LINES + 3)
+                .map(|index| line(&format!("{index}{}", "z".repeat(MAX_CHAT_LINE_CHARS)))),
+        );
+        let turn = InviteTurn {
+            message: "x".repeat(MAX_TASK_TEXT_CHARS + 5),
+            reply_to: Some(line(&"y".repeat(MAX_CHAT_LINE_CHARS + 5))),
+            recent,
+            member: crate::InviteMemberState {
+                phase: crate::InviteRequestPhase::None,
+                has_friend_code: false,
+                code_in_message: false,
+                already_invited: false,
+                last_update: None,
+            },
+        };
+        let bounded = bounded_turn(&turn);
+        assert!(bounded.valid());
+        assert_eq!(bounded.message.chars().count(), MAX_TASK_TEXT_CHARS);
+        assert_eq!(bounded.recent.len(), MAX_CHAT_LINES);
+        assert!(bounded.recent[0].text.starts_with('3'));
+        assert!(bounded
+            .recent
+            .iter()
+            .all(|line| line.text.chars().count() == MAX_CHAT_LINE_CHARS));
+        assert_eq!(
+            bounded
+                .reply_to
+                .as_ref()
+                .map(|line| line.text.chars().count()),
+            Some(MAX_CHAT_LINE_CHARS)
+        );
+        assert_eq!(bounded_turn(&bounded), bounded);
+        let request = BotTaskRequest {
+            contract_version: BOT_TASK_VERSION.to_owned(),
+            request_id: "bounds-2".to_owned(),
+            identity: BotIdentity::Discord {
+                guild_id: None,
+                channel_id: 1,
+                user_id: 2,
+            },
+            task: BotTask::Conversation(
+                conversation_task(&DiscordConversation::InviteTurn { turn }, Vec::new())
+                    .expect("Aufgabe"),
+            ),
+        };
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test]
     fn only_answered_conversation_results_reach_discord() {
         let capability = brain_client::BotCapability::DiscordFaq;
         let result = |reply| BotTaskResult::Conversation {
@@ -1032,14 +1140,39 @@ mod tests {
             project_conversation(result(BotReply::answered("Antwort"))).ok(),
             Some(ConversationReply::answered("Antwort"))
         );
+        let decision = crate::InviteTurnDecision {
+            intent: crate::InviteIntent::WantsInvite,
+            action: crate::InviteTurnAction::Invite,
+            text: None,
+        };
         assert_eq!(
-            project_conversation(result(BotReply::Judged {
-                outcome: brain_contracts::invite::InviteCheckInOutcome::NotArrived,
+            project_conversation(result(BotReply::Decided {
+                decision: decision.clone(),
             }))
             .ok(),
-            Some(ConversationReply::Judged {
-                outcome: brain_contracts::invite::InviteCheckInOutcome::NotArrived,
-            })
+            Some(ConversationReply::Decided { decision })
+        );
+        assert_eq!(
+            project_conversation(result(BotReply::Decided {
+                decision: crate::InviteTurnDecision {
+                    intent: crate::InviteIntent::Unrelated,
+                    action: crate::InviteTurnAction::Silent,
+                    text: None,
+                },
+            }))
+            .ok(),
+            Some(ConversationReply::Silent)
+        );
+        assert_eq!(
+            project_conversation(result(BotReply::Decided {
+                decision: crate::InviteTurnDecision {
+                    intent: crate::InviteIntent::WantsInvite,
+                    action: crate::InviteTurnAction::AskFriendCode,
+                    text: None,
+                },
+            }))
+            .ok(),
+            Some(ConversationReply::Silent)
         );
         assert_eq!(
             project_conversation(result(BotReply::Delivered {
@@ -1095,6 +1228,7 @@ mod tests {
         for capability in [
             Some(crate::DiscordAnswerCapability::Faq),
             Some(crate::DiscordAnswerCapability::Concierge),
+            Some(crate::DiscordAnswerCapability::Ticket),
             None,
         ] {
             for (status, expected) in [
