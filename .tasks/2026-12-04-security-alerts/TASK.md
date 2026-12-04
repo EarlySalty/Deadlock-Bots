@@ -13,7 +13,7 @@ Acceptance: every alert either has a lockfile entry outside its vulnerable range
 
 | Group | Alerts | Root | Change |
 | --- | --- | --- | --- |
-| npm eslint-security runner | #99 #102 #103 #104 #105 #106 #107 #115 #116 #117 #118 | `.github/eslint-security` pinned eslint 10.0.0 | eslint 10.16.0, eslint-plugin-security 4.2.1, eslint-plugin-no-secrets 2.3.3; cross-spawn 7.1.2 inside eslint's range; `npm audit`: 0 vulnerabilities |
+| npm eslint-security runner | #99 #102 #103 #104 #105 #106 #107 #115 #116 #117 #118 | `.github/eslint-security` pinned eslint 10.0.0 | eslint ^10.16.0, eslint-plugin-security ^4.2.1, eslint-plugin-no-secrets ^2.3.3 (caret ranges); cross-spawn 7.1.2 inside eslint's range; `npm audit`: 0 vulnerabilities |
 | zip | #112 #114 | `bin/dl-knowledge` optional `dense-candle` pinned candle 0.9.1 (zip 1.1.4) | candle-core/nn/transformers 0.11.1, zip 9.4.1; embedder contract string `candle-0.11.1` so old candle indexes are not mistaken for new ones |
 
 eslint-plugin-security 3.0.1 crashed on eslint 10 (`context.getSourceCode is not a function`), so the runner was already broken before this change; 4.2.1 runs clean.
@@ -47,7 +47,7 @@ No analyzer has run since 2026-09-28 (CodeQL default setup `not-configured`, no 
 - Dependabot security updates are enabled (`automated-security-fixes: enabled`) and do open PRs for fixable cargo alerts (rustls 0.23.46, PR 475; quinn-proto, PR 426). They cannot move exact pins (`eslint` `10.0.0`, candle `=0.9.1`) or upstream-blocked chains, so those alerts got no PR. `.github/dependabot.yml` only configures version updates for github-actions; that is not the gap for security fixes.
 - The eslint runner and the dl-knowledge `dense-candle` path are not built by any job, so nothing forced their pins forward.
 - No CI or scanner has run since 2026-09-28; the code-scanning workflows were removed without dismissing or re-homing their alerts, and Dependabot alerts were not triaged.
-- Remaining exact pins in the workspace (`fastembed` `=5.2.0`, `tokenizers` `=0.21.4`) are deliberate embedding-contract pins with no open alert.
+- The runner now declares caret ranges (`^10.16.0`, `^4.2.1`, `^2.3.3`), so a security update can move it within the major without a manual edit. The remaining exact pins in dl-knowledge (`candle-*` `=0.11.1`, `fastembed` `=5.2.0`, `tokenizers` `=0.21.4`) are embedding contracts: the version string is hashed into the embedder fingerprint (`ModelFiles::load(root, "candle-0.11.1", ...)`, `"fastembed-5.2.0"`), so a silent bump would mix vectors from different builds. They must stay exact and are bumped by hand together with that string, as done here.
 
 ## Scope
 
