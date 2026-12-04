@@ -1993,6 +1993,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             }
         } else {
             tracing::info!("Startup app-command sync disabled via DL_BOT_COMMAND_SYNC.");
+            command_sync.register_missing().await;
         }
         let mut client = dl_discord::gateway::build_client(
             &discord_token,

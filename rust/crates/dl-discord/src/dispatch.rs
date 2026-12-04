@@ -5,6 +5,7 @@
 //! Verhalten wie das Python-Original: Antworten, die länger als 2 Sekunden
 //! brauchen, werden per Defer + Followup geliefert.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -774,10 +775,80 @@ pub async fn sync_commands(
     Ok(count)
 }
 
+pub type CommandKey = (String, u64);
+
+pub fn command_key(definition: &Value) -> Option<CommandKey> {
+    let name = definition.get("name")?.as_str()?.to_string();
+    let kind = definition.get("type").and_then(Value::as_u64).unwrap_or(1);
+    Some((name, kind))
+}
+
+pub fn missing_command_definitions(
+    definitions: Vec<Value>,
+    registered: &HashSet<CommandKey>,
+) -> Vec<Value> {
+    definitions
+        .into_iter()
+        .filter(|definition| command_key(definition).is_some_and(|key| !registered.contains(&key)))
+        .collect()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MissingCommandRegistration {
+    pub created: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+pub async fn register_missing_guild_commands(
+    http: &Http,
+    router: &InteractionRouter,
+    guild_id: u64,
+) -> Result<MissingCommandRegistration, Box<serenity::Error>> {
+    let registered: HashSet<CommandKey> = http
+        .get_guild_commands(guild_id.into())
+        .await?
+        .into_iter()
+        .map(|command| (command.name, u64::from(u8::from(command.kind))))
+        .collect();
+    let mut outcome = MissingCommandRegistration::default();
+    for definition in missing_command_definitions(router.command_definitions(), &registered) {
+        let name = command_key(&definition)
+            .map(|(name, _)| name)
+            .unwrap_or_default();
+        match http
+            .create_guild_command(guild_id.into(), &definition)
+            .await
+        {
+            Ok(_) => outcome.created.push(name),
+            Err(err) => outcome.failed.push((name, err.to_string())),
+        }
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn missing_command_definitions_keeps_only_unregistered_name_and_type() {
+        let definitions = vec![
+            json!({"name": "pug", "description": "neu"}),
+            json!({"name": "rank", "description": "geaendert"}),
+            json!({"name": "Profil", "type": 2}),
+            json!({"description": "ohne Namen"}),
+        ];
+        let registered: HashSet<CommandKey> = [("rank".to_string(), 1), ("Profil".to_string(), 1)]
+            .into_iter()
+            .collect();
+        let missing = missing_command_definitions(definitions, &registered);
+        let keys: Vec<_> = missing.iter().filter_map(command_key).collect();
+        assert_eq!(
+            keys,
+            vec![("pug".to_string(), 1), ("Profil".to_string(), 2)]
+        );
+    }
 
     #[test]
     fn message_data_baut_flags_und_felder() {

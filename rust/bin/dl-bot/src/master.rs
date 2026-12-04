@@ -335,6 +335,35 @@ impl DiscordCommandSync {
         }
     }
 
+    pub async fn register_missing(&self) {
+        let Some(guild_id) = self.guild_id else {
+            tracing::warn!("Keine Guild-ID für die Registrierung fehlender Slash-Commands.");
+            return;
+        };
+        match dl_discord::dispatch::register_missing_guild_commands(
+            &self.adapter.http,
+            &self.router,
+            guild_id,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                for (name, err) in &outcome.failed {
+                    tracing::error!(guild_id, command = %name, %err, "Slash-Command-Registrierung fehlgeschlagen");
+                }
+                tracing::info!(
+                    guild_id,
+                    created = ?outcome.created,
+                    failed = outcome.failed.len(),
+                    "Fehlende Slash-Commands registriert"
+                );
+            }
+            Err(err) => {
+                tracing::error!(guild_id, %err, "Registrierte Slash-Commands nicht lesbar");
+            }
+        }
+    }
+
     pub async fn sync_scope(&self, scope: CommandSyncScope) -> SyncSummary {
         let mut summary = SyncSummary::new(scope);
         let mut successes = 0usize;
