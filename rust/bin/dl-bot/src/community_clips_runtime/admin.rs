@@ -264,11 +264,17 @@ struct Complete {
     state_id: String,
 }
 async fn historical(h: &Host, id: &str) -> bool {
+    historical_grant(&h.runtime.pool, &h.runtime.guild, id).await
+}
+async fn historical_grant(pool: &sqlx::PgPool, guild: &str, id: &str) -> bool {
     if Snowflake::try_from(id.to_owned()).is_err() {
         return false;
     }
-    sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id=$1 AND creator_id=$2)")
-        .bind(&h.runtime.guild).bind(format!("discord:{id}")).fetch_one(&h.runtime.pool).await.unwrap_or(false)
+    let Ok(numeric) = id.parse::<i64>() else {
+        return false;
+    };
+    sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants g WHERE g.guild_id=$1 AND (g.creator_id=$2 OR g.creator_id IN (SELECT 'twitch:'||c.platform_user_id FROM core.discord_platform_connections c WHERE c.discord_id=$3 AND c.platform='twitch' AND c.verified)))")
+        .bind(guild).bind(format!("discord:{id}")).bind(numeric).fetch_one(pool).await.unwrap_or(false)
 }
 async fn complete(
     State(h): State<Host>,
