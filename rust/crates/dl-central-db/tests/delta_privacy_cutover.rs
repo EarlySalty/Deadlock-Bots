@@ -363,3 +363,50 @@ async fn protected_dm_verified_contract_backfill_generation_and_runtime_claim() 
     assert!(dm::claim_dm_send(pool, other).await.unwrap().is_none());
     assert!(dm::consent_generation(pool, other).await.unwrap().is_none());
 }
+
+#[tokio::test]
+#[ignore = "requires private migrated CENTRAL_TEST_DSN"]
+async fn bot_role_registers_suppression_keys_and_lookup_answers() {
+    let db = test_pool().await.unwrap();
+    let pool = db.pool();
+    let role_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock')")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(role_exists, "deadlock role must exist in the test cluster");
+    sqlx::query("GRANT USAGE ON SCHEMA core TO deadlock")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE deadlock")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_register_keys(1,ARRAY[1])")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_register_keys(1,ARRAY[1])")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_register_keys(2,ARRAY[1])")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    );
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT core.dm_suppression_lookup(42,ARRAY[1],ARRAY[decode(repeat('ab',32),'hex')])"
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap());
+    tx.commit().await.unwrap();
+}

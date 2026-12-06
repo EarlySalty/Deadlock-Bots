@@ -88,7 +88,9 @@ mod db {
             ))
             .unwrap()
         });
-        sqlx::query("UPDATE core.dm_suppression_policy SET active_version=1,lookup_versions=ARRAY[1] WHERE singleton").execute(pool).await.unwrap();
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("register suppression policy");
     }
 
     fn has_dsn() -> bool {

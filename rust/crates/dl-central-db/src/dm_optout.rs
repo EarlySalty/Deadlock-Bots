@@ -73,6 +73,20 @@ pub fn initialize_suppression_keys(protected_snapshot: &str) -> Result<(), Centr
     )?)
     .map_err(|_| unavailable())
 }
+pub async fn register_suppression_policy(pool: &PgPool) -> Result<(), CentralDbError> {
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let versions: Vec<i32> = keys.keys.keys().copied().collect();
+    let registered: bool = sqlx::query_scalar("SELECT core.dm_suppression_register_keys($1,$2)")
+        .bind(keys.active)
+        .bind(versions)
+        .fetch_one(pool)
+        .await?;
+    if registered {
+        Ok(())
+    } else {
+        Err(unavailable())
+    }
+}
 async fn lock(tx: &mut Transaction<'_, Postgres>, user_id: i64) -> Result<(), CentralDbError> {
     sqlx::query("SELECT core.dm_suppression_lock($1)")
         .bind(user_id)

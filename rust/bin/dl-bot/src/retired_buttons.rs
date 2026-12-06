@@ -95,7 +95,9 @@ mod tests {
         let pool = db.pool();
         dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)))
             .ok();
-        sqlx::query("UPDATE core.dm_suppression_policy SET active_version=1,lookup_versions=ARRAY[1] WHERE singleton").execute(pool).await.unwrap();
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("register suppression policy");
         let mut router = InteractionRouter::new();
         dl_discord::dm_gate::register(&mut router, pool.clone());
         register(&mut router, pool.clone());

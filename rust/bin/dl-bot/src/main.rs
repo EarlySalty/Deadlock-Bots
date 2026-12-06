@@ -636,6 +636,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
+            if dl_central_db::dm_optout::register_suppression_policy(&privacy_backfill_pool)
+                .await
+                .is_err()
+            {
+                tracing::warn!("DM suppression policy registration pending");
+            }
             if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100)
                 .await
                 .is_err()
