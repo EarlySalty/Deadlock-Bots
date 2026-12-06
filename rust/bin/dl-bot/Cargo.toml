@@ -18,6 +18,10 @@ async-trait.workspace = true
 reqwest.workspace = true
 dl-core.workspace = true
 dl-community.workspace = true
+dl-community-clips.workspace = true
+dl-community-clips-media = { path = "../../crates/dl-community-clips-media" }
+dl-community-clips-publish-bridge = { path = "../../crates/dl-community-clips-publish-bridge" }
+uuid.workspace = true
 dl-central-db.workspace = true
 sqlx.workspace = true
 dl-bridges.workspace = true
@@ -45,6 +49,7 @@ dl-dashboard.workspace = true
 workspace = true
 
 [dev-dependencies]
+dl-discord = { workspace = true, features = ["testing"] }
 fs2 = "0.4.3"
 dl-central-db = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

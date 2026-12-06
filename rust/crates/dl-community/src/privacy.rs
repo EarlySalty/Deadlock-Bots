@@ -4056,6 +4056,27 @@ pub async fn delete_user_data(
         counts.insert("user_privacy_updated".to_string(), 1);
     }
 
+    let clips_erasure: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if clips_erasure {
+        let mut subjects = vec![format!("discord:{user_id}")];
+        if relations.contains("core.discord_platform_connections") {
+            let linked: Vec<String> = sqlx::query_scalar(
+                "SELECT platform_user_id FROM core.discord_platform_connections
+                 WHERE discord_id=$1 AND platform='twitch' AND verified",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            subjects.extend(linked.into_iter().map(|id| format!("twitch:{id}")));
+        }
+        let revoked = crate::community_clips_privacy::erase(&mut tx, &subjects).await?;
+        counts.insert("community_clips.grants_revoked".to_string(), revoked);
+    }
+
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
 
     for (key, value) in
@@ -4309,7 +4330,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let user_key = user_id.to_string();
     let steam_ids = steam_ids_for_user(pool, user_id).await?;
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
-    let mut tbl = serde_json::Map::new();
+    let mut tbl = crate::community_clips_privacy::export(pool, user_id).await?;
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
 
     if relations.contains("community.scout_privacy_epochs") {
@@ -4681,6 +4702,10 @@ mod privacy_contract_tests {
             crate::invite_privacy::HANDLED_COLUMNS
                 .iter()
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
+        );
+        out.extend(
+            crate::community_clips_privacy::handled_columns()
+                .map(|(r, c)| (r.to_owned(), c.to_owned())),
         );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
@@ -6311,10 +6336,7 @@ mod tests {
         let outbox_since: DateTime<Utc> = sqlx::query_scalar("SELECT activity_since FROM community.scout_privacy_outbox WHERE discord_id = 42 AND epoch = $1")
             .bind(epoch).fetch_one(pool).await.expect("Originale Outboxgrenze");
         assert_eq!(since, outbox_since);
-        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42")
-            .execute(pool)
-            .await
-            .expect("Erfolgreichen ACK simulieren");
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
         assert_eq!(scout_consent_for_test(pool).await, (epoch, since));
         let exported = export_user_data(pool, 42, 2000)
             .await
@@ -6412,8 +6434,8 @@ mod tests {
             .await
             .expect("Optin");
         let (old_epoch, _) = scout_consent_for_test(pool).await;
-        sqlx::raw_sql("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42;
-            UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
+        sqlx::raw_sql("UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
             .execute(pool).await.expect("Unbelegte alte Consentgrenze");
         assert_eq!(
             apply_suggestion_outcome_page(
