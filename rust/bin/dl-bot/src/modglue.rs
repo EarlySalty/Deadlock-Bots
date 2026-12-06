@@ -3073,16 +3073,20 @@ impl dl_community::clips::ClipPort for ClipGlue {
     ) {
         let attachment = serenity::all::CreateAttachment::bytes(content.into_bytes(), filename);
         let dm = async {
-            let channel = self
+            let channel = match self
                 .adapter
                 .open_dm_channel(user_id, DmIntent::Proactive("clip_dump"))
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(channel) => channel,
+                Err(DmError::Discord(err)) => return Err(Some(err.to_string())),
+                Err(_) => return Err(None),
+            };
             let _claim = self
                 .adapter
                 .claim_dm_dispatch(user_id, DmIntent::Proactive("clip_dump"))
                 .await
-                .map_err(|_| "DM suppression denied".to_string())?;
+                .map_err(|_| None)?;
             channel
                 .send_files(
                     &self.adapter.http,
@@ -3092,18 +3096,24 @@ impl dl_community::clips::ClipPort for ClipGlue {
                         .components(vec![optout_action_row()]),
                 )
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| Some(e.to_string()))
         }
         .await;
-        if let Err(err) = dm {
-            tracing::warn!(%err, "Clip-Dump-DM fehlgeschlagen — Fallback in den Submit-Kanal");
-            let _ = ChannelId::new(fallback_channel_id)
-                .send_files(
-                    &self.adapter.http,
-                    vec![attachment],
-                    serenity::all::CreateMessage::new().content("📦 **Wochen-Dump (Clips)**"),
-                )
-                .await;
+        match dm {
+            Ok(_) => {}
+            Err(None) => {
+                tracing::warn!("Clip-Dump-DM durch DM-Gate verweigert; kein Kanal-Fallback");
+            }
+            Err(Some(err)) => {
+                tracing::warn!(%err, "Clip-Dump-DM fehlgeschlagen — Fallback in den Submit-Kanal");
+                let _ = ChannelId::new(fallback_channel_id)
+                    .send_files(
+                        &self.adapter.http,
+                        vec![attachment],
+                        serenity::all::CreateMessage::new().content("📦 **Wochen-Dump (Clips)**"),
+                    )
+                    .await;
+            }
         }
     }
 

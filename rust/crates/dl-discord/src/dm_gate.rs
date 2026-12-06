@@ -13,6 +13,7 @@ pub const DM_OPTIN_LABEL: &str = "Doch wieder Nachrichten erhalten";
 pub const DM_OPTIN_CONFIRMATION: &str = "Alles klar, der Bot darf dir wieder schreiben.";
 pub const DM_OPTOUT_FAILED: &str =
     "Das hat gerade nicht geklappt. Versuch es bitte gleich noch einmal.";
+pub const DM_OPTIN_STALE: &str = "Dieser Knopf ist veraltet. Deine Einstellung hat sich inzwischen geändert. Nutze bitte den Knopf in der neuesten Nachricht des Bots.";
 
 const MAX_CLASSIC_ACTION_ROWS: usize = 5;
 const COMPONENTS_V2_FLAG: u64 = 1 << 15;
@@ -283,7 +284,8 @@ impl InteractionHandler for DmOptinHandler {
         .await
         {
             Ok(true) => BridgeReply::ephemeral_text(DM_OPTIN_CONFIRMATION),
-            _ => BridgeReply::ephemeral_text(DM_OPTOUT_FAILED),
+            Ok(false) => BridgeReply::ephemeral_text(DM_OPTIN_STALE),
+            Err(_) => BridgeReply::ephemeral_text(DM_OPTOUT_FAILED),
         }
     }
 }
