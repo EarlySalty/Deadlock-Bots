@@ -939,3 +939,85 @@ fn build_with_web(
         .merge(protected.layer(middleware::from_fn_with_state(h.clone(), session)))
         .layer(middleware::from_fn_with_state(h, host_guard)))
 }
+#[cfg(test)]
+mod historical_grant_tests {
+    use super::{a, historical_grant};
+    use a::{
+        central::Central,
+        contract::{CreatorId, GrantCommand, Mode, Snowflake},
+        rights::{attestation::RightsAttestation, Actor},
+    };
+    use sqlx::PgPool;
+
+    async fn setup(pool: &PgPool) {
+        let _ = a::rights::evidence::initialize(
+            &format!("1;1:{}", "31".repeat(32)),
+            &format!("1;1:{}", "42".repeat(32)),
+        );
+        sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO community_clips.license_versions VALUES('123','fixture-v1','fixture-only',sha256(convert_to('fixture-only','UTF8')),now())").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.grant_attestation_policies(guild_id,license_version,revision,wording_hash,approved_at,active) SELECT guild_id,version,1,wording_hash,now(),true FROM community_clips.license_versions WHERE guild_id='123' AND version='fixture-v1'").execute(pool).await.unwrap();
+        sqlx::query("UPDATE community_clips.guild_settings SET enabled=true,current_license_version='fixture-v1' WHERE guild_id='123'").execute(pool).await.unwrap();
+        sqlx::query("SELECT community_clips.observe_eligibility('123','twitch:9876',true,clock_timestamp())").execute(pool).await.unwrap();
+    }
+
+    async fn twitch_grant(pool: &PgPool) {
+        let actor = Actor {
+            guild_id: Snowflake::try_from("123".to_owned()).unwrap(),
+            actor_id: CreatorId::try_from("twitch:9876".to_owned()).unwrap(),
+            discord_user_id: None,
+            creator_id: Some(CreatorId::try_from("twitch:9876".to_owned()).unwrap()),
+            roles: vec![],
+            member: true,
+            dashboard_read: true,
+            auto_eligible: true,
+        };
+        let wording_hash: String = sqlx::query_scalar("SELECT encode(wording_hash,'hex') FROM community_clips.license_versions WHERE guild_id='123' AND version='fixture-v1'").fetch_one(pool).await.unwrap();
+        let attestation = RightsAttestation {
+            license_version: "fixture-v1".into(),
+            policy_revision: 1,
+            wording_hash,
+            adult_confirmed: true,
+            rights_confirmed: true,
+            third_party_cleared: true,
+            music_cleared: true,
+            scope_confirmed: true,
+        };
+        let cmd = GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        };
+        Central::new(pool.clone())
+            .grant_attested(&actor, cmd, "historical-twitch-grant", &attestation)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn twitch_keyed_grant_admits_only_its_verified_discord_link() {
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool();
+        setup(pool).await;
+        twitch_grant(pool).await;
+        sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES(501,'twitch','9876','linked',false)").execute(pool).await.unwrap();
+        assert!(!historical_grant(pool, "123", "501").await);
+        sqlx::query(
+            "UPDATE core.discord_platform_connections SET verified=true WHERE discord_id=501",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(historical_grant(pool, "123", "501").await);
+        assert!(!historical_grant(pool, "123", "503").await);
+        assert!(!historical_grant(pool, "456", "501").await);
+    }
+}
