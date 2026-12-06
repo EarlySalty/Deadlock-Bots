@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},

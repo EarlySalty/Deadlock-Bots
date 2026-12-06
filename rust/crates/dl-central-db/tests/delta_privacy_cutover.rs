@@ -131,7 +131,7 @@ async fn suppression_policy_missing_or_incomplete_keyring_never_authorizes() {
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT core.dm_suppression_lookup(43,$1,$2)")
             .bind(vec![1, 2])
-            .bind(&vec![vec![3u8; 32], vec![4u8; 32]])
+            .bind(vec![vec![3u8; 32], vec![4u8; 32]])
             .fetch_one(pool)
             .await
             .unwrap()

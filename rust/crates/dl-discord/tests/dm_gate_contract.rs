@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::path::{Path, PathBuf};
 
 use dl_discord::dm_gate::{attach_optout_button, DmIntent, DM_OPTOUT_CUSTOM_ID};

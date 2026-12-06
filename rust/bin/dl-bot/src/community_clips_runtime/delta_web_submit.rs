@@ -408,6 +408,7 @@ pub(super) fn router(runtime: Runtime, port: Option<Arc<dyn SubmissionPort>>) ->
 }
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn provider_and_offset_inputs_are_strict() {

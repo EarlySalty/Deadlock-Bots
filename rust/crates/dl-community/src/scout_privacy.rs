@@ -160,7 +160,7 @@ async fn deliver_ordered(
         crate::privacy::lock_user_privacy(&mut tx, discord_id)
             .await
             .map_err(|_| "Scout subject lock unavailable")?;
-        let operation: Option<(String, i64, String, Option<DateTime<Utc>>, bool)> = sqlx::query_as(
+        let operation: Option<OutboxRow> = sqlx::query_as(
             "SELECT operation_id,epoch,action,activity_since,next_attempt_at<=clock_timestamp()
              FROM community.scout_privacy_outbox WHERE discord_id=$1 ORDER BY epoch LIMIT 1",
         )
@@ -220,6 +220,9 @@ async fn deliver_ordered(
     }
 }
 
+type OutboxRow = (String, i64, String, Option<DateTime<Utc>>, bool);
+type AckRow = (i32, Vec<u8>, i64, String, Option<DateTime<Utc>>, String);
+#[allow(clippy::too_many_arguments)]
 async fn acknowledge(
     tx: &mut Transaction<'_, Postgres>,
     client: &TwitchApiClient,
@@ -230,16 +233,15 @@ async fn acknowledge(
     activity_since: Option<DateTime<Utc>>,
     keys: Option<&ReceiptKeys>,
 ) -> Result<(), String> {
-    let stored: Option<(i32, Vec<u8>, i64, String, Option<DateTime<Utc>>, String)> =
-        sqlx::query_as(
-            "SELECT key_version,subject_tag,epoch,action,activity_since,status
+    let stored: Option<AckRow> = sqlx::query_as(
+        "SELECT key_version,subject_tag,epoch,action,activity_since,status
          FROM community.scout_privacy_ack_receipts WHERE operation_id=$1
          AND consumer='twitch-scout' AND tenant='global' AND status IN ('applied','replayed')",
-        )
-        .bind(operation_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| "Scout receipt lookup failed")?;
+    )
+    .bind(operation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| "Scout receipt lookup failed")?;
     if let Some((version, digest, receipt_epoch, receipt_action, receipt_since, status)) = stored {
         let keys = keys.ok_or("Scout receipt key unavailable; operation remains pending")?;
         if receipt_epoch != epoch

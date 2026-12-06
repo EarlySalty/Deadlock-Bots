@@ -1182,18 +1182,16 @@ async fn consume_result(
 
     let stored_service = state_data.requesting_service.as_deref().unwrap_or_default();
     let requested_service = string_field(&payload, "requesting_service").unwrap_or_default();
-    if stored_service.starts_with("community-clips")
-        || requested_service.starts_with("community-clips")
-    {
-        if !matches!(
+    if (stored_service.starts_with("community-clips")
+        || requested_service.starts_with("community-clips"))
+        && (!matches!(
             stored_service,
             "community-clips:self" | "community-clips:editorial"
         ) || stored_service != requested_service
             || string_field(&payload, "redirect_after").as_deref()
-                != Some(state_data.redirect_after.as_str())
-        {
-            return err_json(403, "ccs_oauth_binding_mismatch");
-        }
+                != Some(state_data.redirect_after.as_str()))
+    {
+        return err_json(403, "ccs_oauth_binding_mismatch");
     }
     let metadata = state_data
         .metadata

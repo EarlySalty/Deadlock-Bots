@@ -317,10 +317,8 @@ impl Runtime {
                 } else {
                     tracing::warn!("CCS off-policy gate unavailable");
                 }
-                if me.active() {
-                    if me.import_original_once().await.is_err() {
-                        tracing::warn!("CCS original import pending");
-                    }
+                if me.active() && me.import_original_once().await.is_err() {
+                    tracing::warn!("CCS original import pending");
                 }
                 let _ = lock.rollback().await;
             }

@@ -135,6 +135,7 @@ pub async fn verify_publication_grants(
 }
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn rejects_each_missing_declaration_and_stale_terms() {

@@ -236,20 +236,14 @@ pub async fn submit_attested(
         intent::Source::Upload { .. }
             if resolved.provider == "upload"
                 && input.source.upload_id == snapshot.upload_id
-                && input.source.upload_id.is_some_and(|id| !id.is_nil()) =>
-        {
-            ()
-        }
+                && input.source.upload_id.is_some_and(|id| !id.is_nil()) => {}
         intent::Source::Twitch {
             source_id,
             canonical_uri,
         } if resolved.provider == "twitch"
             && source_id == &resolved.source_id
             && input.source.url.as_ref() == Some(canonical_uri)
-            && resolved.source_uri.as_ref() == Some(canonical_uri) =>
-        {
-            ()
-        }
+            && resolved.source_uri.as_ref() == Some(canonical_uri) => {}
         _ => return Err(Error::Rights),
     }
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;

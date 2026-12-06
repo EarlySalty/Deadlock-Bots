@@ -219,7 +219,7 @@ async fn prospective_reimport_generation_consent_and_revocation() {
     assert!(reimport::confirm(pool, &a, Uuid::new_v4(), &third, true)
         .await
         .is_err());
-    assert_eq!(reimport::state(pool, &a).await.unwrap().unwrap().1, false);
+    assert!(!reimport::state(pool, &a).await.unwrap().unwrap().1);
     reimport::confirm(pool, &a, Uuid::new_v4(), &restored, true)
         .await
         .unwrap();

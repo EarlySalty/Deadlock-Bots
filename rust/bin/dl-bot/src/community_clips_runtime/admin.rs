@@ -941,6 +941,7 @@ fn build_with_web(
 }
 #[cfg(test)]
 mod historical_grant_tests {
+    #![allow(clippy::unwrap_used)]
     use super::{a, historical_grant};
     use a::{
         central::Central,

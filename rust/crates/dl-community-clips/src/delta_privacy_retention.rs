@@ -623,6 +623,7 @@ pub async fn object_decision(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     fn at() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2024-02-29T12:00:00Z")

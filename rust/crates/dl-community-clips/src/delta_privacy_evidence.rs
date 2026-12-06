@@ -575,6 +575,7 @@ pub async fn export_subject_in_transaction(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn evidence_domains_versions_tenants_and_roles_are_distinct() {

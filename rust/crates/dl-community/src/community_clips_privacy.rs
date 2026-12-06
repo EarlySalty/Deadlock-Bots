@@ -147,6 +147,7 @@ pub async fn export(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     #[tokio::test]
     async fn studio_privacy_export_erasure_preserves_audit_and_disables_owner() {
         let _ = dl_community_clips::rights::evidence::initialize(

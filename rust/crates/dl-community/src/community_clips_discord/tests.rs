@@ -1,7 +1,7 @@
+#![allow(clippy::unwrap_used)]
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
 const PUB: &str = "11111111-1111-4111-8111-111111111111";
-const CLIP: &str = "22222222-2222-4222-8222-222222222222";
 fn settings() -> Settings {
     Settings {
         guild_id: "123".into(),

@@ -158,7 +158,7 @@ pub struct Snapshot {
     pub input: Input,
 }
 pub enum Status {
-    Pending(Snapshot),
+    Pending(Box<Snapshot>),
     Accepted { grant: Uuid, clip: Uuid },
 }
 
@@ -529,7 +529,9 @@ async fn status_row(
         crate::rights::attestation::require_grant(tx, guild, grant).await?;
         return Ok(Status::Accepted { grant, clip });
     }
-    Ok(Status::Pending(pending(tx, guild, op, who, row).await?))
+    Ok(Status::Pending(Box::new(
+        pending(tx, guild, op, who, row).await?,
+    )))
 }
 pub async fn require_session_scope(
     pool: &PgPool,

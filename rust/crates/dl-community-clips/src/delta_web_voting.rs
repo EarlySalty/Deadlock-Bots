@@ -586,6 +586,7 @@ pub async fn cancel(store: &Store, actor: &Actor, id: Uuid, revision: i64) -> Re
 }
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn voter_key_is_purpose_contest_tenant_and_version_bound() {

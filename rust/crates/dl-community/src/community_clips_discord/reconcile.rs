@@ -234,6 +234,7 @@ impl Reconciler<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use serde_json::json;
     const NONCE: &str = "0123456789abcdef012345678";

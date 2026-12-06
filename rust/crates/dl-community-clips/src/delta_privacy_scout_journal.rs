@@ -581,6 +581,7 @@ pub async fn restore_source(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn sealed_event_rejects_tamper_wrong_operation_and_wrong_key() {

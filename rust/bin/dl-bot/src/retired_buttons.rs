@@ -38,6 +38,7 @@ pub fn register(router: &mut InteractionRouter, pool: PgPool) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use std::time::Duration;
 
     use dl_discord::dm_gate::DM_OPTOUT_FAILED;

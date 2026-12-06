@@ -608,6 +608,7 @@ impl VerifiedArchive<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     fn keys() -> JournalKeys {
         JournalKeys::new(vec![(1, [7; 32]), (2, [8; 32])]).unwrap()

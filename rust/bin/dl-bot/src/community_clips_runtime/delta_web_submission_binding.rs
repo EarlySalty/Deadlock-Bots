@@ -206,7 +206,7 @@ impl Policy {
     ) -> Result<intent::Snapshot, Error> {
         let actor = self.member_actor(p).await?;
         match intent::current(tx, &actor, op).await? {
-            intent::Status::Pending(s) => Ok(s),
+            intent::Status::Pending(s) => Ok(*s),
             _ => Err(Error::Rights),
         }
     }
@@ -749,7 +749,7 @@ impl SubmissionPort for Binding {
         };
         if let Some((asset, bytes, reviewed)) = receipt {
             if reviewed {
-                return self.finalize(&actor, op, s, asset, bytes).await;
+                return self.finalize(&actor, op, *s, asset, bytes).await;
             }
             return Self::phase(op, Phase::Quarantined, bytes);
         }

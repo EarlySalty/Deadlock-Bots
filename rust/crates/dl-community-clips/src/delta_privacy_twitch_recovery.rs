@@ -245,6 +245,7 @@ pub fn verify_twitch_commit(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     #[test]

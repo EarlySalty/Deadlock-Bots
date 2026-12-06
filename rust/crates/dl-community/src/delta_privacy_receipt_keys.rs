@@ -52,6 +52,7 @@ impl ReceiptKeys {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mac(
         &self,
         version: i32,
@@ -106,6 +107,7 @@ impl ReceiptKeys {
         )?;
         Some((self.active_version, mac.finalize().into_bytes().to_vec()))
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn verifies(
         &self,
         version: i32,
@@ -132,6 +134,7 @@ impl ReceiptKeys {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn ring(active: i32, versions: &[i32]) -> ReceiptKeys {
