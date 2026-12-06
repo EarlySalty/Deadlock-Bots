@@ -1,6 +1,3 @@
-//! Integration adapter to the existing DiscordAdapter, global DM gate and A's
-//! durable receipt/authorization backend. Register only after A's wiring review.
-//! This file is deliberately not included in the independent test harness.
 use super::{is_submission_button, Actor, Candidate, Claim, DeliveryPort, Effect, Error, Outcome};
 use async_trait::async_trait;
 use dl_discord::dm_gate::{DmError, DmIntent};
@@ -25,9 +22,6 @@ impl From<&BridgeInteraction> for Actor {
     }
 }
 
-/// Existing A backend must implement this against its transactional receipt
-/// ledger, settings, publication state and authoritative account links.
-/// Never implement with a process-local map. No shared schema changes here.
 #[async_trait]
 pub trait Authority: Send + Sync {
     async fn claim(
@@ -58,11 +52,6 @@ pub trait Authority: Send + Sync {
     ) -> Result<Vec<Candidate>, Error>;
     async fn linked_discord(&self, guild: &str, creator: &str) -> Result<Option<String>, Error>;
 
-    /// Immediately before send: check current guild settings, tenant, lease,
-    /// target, and publication/creator eligibility. For panel additionally
-    /// verify read-only permission configuration, serialize revisions per guild
-    /// and load the stable existing panel ID. Only a definitively absent prior
-    /// panel permits creation; uncertain prior create requires reconciliation.
     async fn authorize(
         &self,
         guild: &str,
@@ -88,9 +77,6 @@ pub struct Authorized {
     pub nonce: String,
 }
 
-/// Require explicit deny for @everyone and no non-bot write allow.
-/// Owners/Discord Administrator inherently bypass channel overwrites; no role
-/// or permission changes are made here. A's owner configuration remains mandatory.
 pub fn panel_readonly(channel: &GuildChannel, bot: u64) -> bool {
     let write = Permissions::SEND_MESSAGES
         | Permissions::SEND_MESSAGES_IN_THREADS
@@ -108,7 +94,6 @@ pub fn panel_readonly(channel: &GuildChannel, bot: u64) -> bool {
         })
 }
 
-/// Owner-configured channel must not be public to the guild's everyone role.
 pub fn team_private(channel: &GuildChannel) -> bool {
     channel.kind == ChannelType::Text
         && channel.permission_overwrites.iter().any(|o| {
@@ -118,8 +103,6 @@ pub fn team_private(channel: &GuildChannel) -> bool {
         })
 }
 
-/// No raw token or custom HTTP client; existing bot adapter supplies auth,
-/// rate limits, Discord API and the global DM opt-out button.
 pub struct RepoDelivery<A> {
     pub authority: Arc<A>,
     pub discord: Arc<DiscordAdapter>,
@@ -148,8 +131,6 @@ pub(crate) fn map_body(body: Value) -> Result<Map<String, Value>, Error> {
     }
 }
 
-/// Add a durable, non-secret operation reference; Discord nonce enforcement is
-/// supplemental (time-limited), never the basis for replaying unknown sends.
 pub(crate) fn wire_body(
     body: Value,
     nonce: &str,

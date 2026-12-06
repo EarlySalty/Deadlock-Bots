@@ -1,10 +1,8 @@
--- Disambiguate the SQL relation from the PL/pgSQL outbox row variable.
 CREATE OR REPLACE FUNCTION community_clips.discord_gate(g text,k text,t text,e uuid,gen bigint,rev bigint,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE s community_clips.guild_settings%ROWTYPE; cfg community_clips.discord_config%ROWTYPE;
  o community_clips.outbox%ROWTYPE; pub community_clips.publications%ROWTYPE; pid uuid;
 BEGIN
- -- Match the erasure lock order; an erased recipient cannot be replayed.
  PERFORM community_clips.lock_privacy_fence();
  IF k LIKE 'dm:%' AND EXISTS(SELECT 1 FROM community_clips.erased_subjects x WHERE x.subject_hash=community_clips.subject_hash('discord:'||t) OR x.subject_hash=community_clips.subject_hash(substring(k from '((discord|twitch):[0-9]+)$'))) THEN RETURN false; END IF;
  SELECT * INTO s FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;

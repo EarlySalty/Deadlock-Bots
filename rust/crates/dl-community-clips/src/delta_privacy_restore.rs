@@ -1,7 +1,3 @@
-//! Restore archive integrity and exact event-ID replay receipts. The archive
-//! must be kept outside the restored database. Ciphertext is supplied by an
-//! approved external sealing authority; this module never reconstructs IDs
-//! from a hash and deliberately has no API that opens the restore fence.
 use crate::{contract::Error, store::db};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -60,7 +56,6 @@ impl Kind {
         }
     }
 }
-/// Intentionally no Debug: sealed records must never be dumped into logs.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -86,8 +81,6 @@ pub struct Checkpoint {
 }
 pub struct JournalKeys(BTreeMap<i32, [u8; 32]>);
 impl JournalKeys {
-    /// Separate, purpose-specific verification keyring from a protected
-    /// snapshot. No default key, no reuse within versions.
     pub fn new(keys: Vec<(i32, [u8; 32])>) -> Result<Self, Error> {
         let mut result = BTreeMap::new();
         let mut values = BTreeSet::new();
@@ -161,11 +154,6 @@ fn checkpoint_bytes(c: &Checkpoint) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(&(c.backup_id, c.stream, c.through, c.tail, c.key_version))
         .map_err(|_| Error::Invalid)
 }
-/// A concrete, append-only archive segment outside the live/restore database.
-/// The private directory must be provisioned independently of database backups.
-/// The authenticated starting checkpoint fixes the backup and stream; the
-/// terminal checkpoint still comes from the independent recovery authority.
-/// This stores only already-sealed envelopes, not plaintext or key material.
 pub struct FileJournal<'a> {
     directory: PathBuf,
     keys: &'a JournalKeys,
@@ -221,10 +209,6 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> 
     serde_json::from_slice(&bytes).map_err(|_| Error::Rights)
 }
 
-/// Publish an immutable record without replacing an existing sequence.
-/// Fsync the temporary file, then the directory after publication. The caller
-/// can safely retry the identical event after an uncertain storage result.
-/// Only our own temporary file is removed; no backup object is overwritten.
 fn publish_record<T: Serialize>(dir: &Path, name: &str, record: &T) -> Result<(), Error> {
     let bytes = serde_json::to_vec(record).map_err(|_| Error::Invalid)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
@@ -257,9 +241,6 @@ fn publish_record<T: Serialize>(dir: &Path, name: &str, record: &T) -> Result<()
 }
 
 impl<'a> FileJournal<'a> {
-    /// The supplied directory is an operator-owned private archive segment,
-    /// not a path derived from request data. No directory is created here.
-    /// The caller must provide the independently authenticated start.
     pub fn open(
         directory: &Path,
         keys: &'a JournalKeys,
@@ -300,9 +281,6 @@ impl<'a> FileJournal<'a> {
         format!("{sequence:020}.json")
     }
 
-    /// Recover actual persisted records, validating sequence, authenticated
-    /// payload, stream and predecessor. No truncation, repair, or skipping
-    /// of a missing record. The bounded segment must rotate at its limit.
     pub fn entries(&self) -> Result<Vec<Entry>, Error> {
         let mut sequences = BTreeSet::new();
         let mut total_bytes = 0u64;
@@ -357,10 +335,6 @@ impl<'a> FileJournal<'a> {
         Ok(entries)
     }
 
-    /// Append the original event ID and the durable ciphertext supplied by
-    /// the transaction/outbox producer. Retry uses the same ciphertext and
-    /// metadata; a reused event ID with a different envelope is a conflict.
-    /// Concurrent writers never replace the winning sequence.
     pub fn append_sealed(
         &self,
         event_id: Uuid,
@@ -435,8 +409,6 @@ impl<'a> FileJournal<'a> {
         Ok(entry)
     }
 
-    /// Observed durable tail for an independent checkpoint signer. This is
-    /// not itself an authenticated terminal checkpoint or restore approval.
     pub fn observed_tail(&self) -> Result<(i64, [u8; 32]), Error> {
         let entries = self.entries()?;
         File::open(&self.directory)
@@ -462,9 +434,6 @@ pub struct VerifiedArchive<'a> {
     end_tail: [u8; 32],
     entries: Vec<VerifiedEntry<'a>>,
 }
-/// The end checkpoint must be obtained from an independent trusted archive
-/// authority, NOT from the restored database. This prevents accepting a
-/// self-consistent but truncated old backup as a complete replay.
 pub fn verify<'a>(
     keys: &JournalKeys,
     start: &Checkpoint,
@@ -520,9 +489,6 @@ pub fn verify<'a>(
         entries: result,
     })
 }
-/// Trusted replay consumer must decrypt and apply original event IDs with
-/// current domain invariants. The original transaction and receipt commit
-/// together. Do not acknowledge merely receiving or decrypting ciphertext.
 #[async_trait::async_trait]
 pub trait ReplayConsumer: Send + Sync {
     fn stream(&self) -> Stream;
@@ -560,9 +526,6 @@ impl VerifiedArchive<'_> {
         Ok(())
     }
 
-    /// Restore remains blocked; each event's mutation and exact receipt are
-    /// atomically committed by the caller. The caller must supply a consumer
-    /// for this archive's stream, not replay a Twitch event into Central.
     pub async fn replay(
         &self,
         tx: &mut Transaction<'_, Postgres>,

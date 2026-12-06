@@ -1,4 +1,3 @@
-//! Real router/session/DB/Discord adapter and Mux, loopback-only fixture APIs.
 use super::super::{a_media_consumer::Lifecycle, c_media_wiring, fanout, LocalCentral, Members};
 use super::*;
 use axum::{
@@ -331,16 +330,16 @@ async fn studio_local_host_auth_and_fanout() {
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
-    assert!(matches!(
+    assert_eq!(
         user.clone()
             .oneshot(req("GET", boot, &session, "", USER_ORIGIN, Value::Null))
             .await
             .unwrap()
             .status(),
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
-    ));
+        StatusCode::UNAUTHORIZED
+    );
     assert!(matches!(
         app.clone()
             .oneshot(req(
@@ -518,15 +517,15 @@ async fn studio_local_host_auth_and_fanout() {
                 .as_u16(),
             200
         );
-        assert!(matches!(
+        assert_eq!(
             proxied("deutsche-deadlock-community.de", boot, &session)
                 .send()
                 .await
                 .unwrap()
                 .status()
                 .as_u16(),
-            403 | 404
-        ));
+            401
+        );
         assert_eq!(
             proxied("untrusted.invalid", boot, &session)
                 .send()
@@ -579,6 +578,7 @@ async fn studio_local_host_auth_and_fanout() {
             .arg(port.to_string())
             .arg(addr.port().to_string())
             .env("HOME", d.path())
+            .env("PLAYWRIGHT_BROWSERS_PATH", "/opt/playwright-test/browsers")
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -681,7 +681,7 @@ async fn studio_local_host_auth_and_fanout() {
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
     let mut read1 = pool.begin().await.unwrap();
     let mut read2 = pool.begin().await.unwrap();
@@ -1391,14 +1391,19 @@ async fn studio_local_host_auth_and_fanout() {
 
 async fn seed_blocked_backup_rows(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid, Uuid) {
     assert_eq!(
-        std::env::var("CCS_QA_ISOLATED").as_deref(),
-        Ok("1"),
-        "private QA driver required"
+        std::env::var("TURNIER_TEST_DB_CONFIRM").as_deref(),
+        Ok("throwaway-only"),
+        "throwaway test database from test-db-run required"
     );
     let mut tx = pool.begin().await.unwrap();
-    let isolated:bool=sqlx::query_scalar("SELECT current_database() LIKE 'dlcentral_test_%' AND session_user='postgres'
-      AND current_user=session_user AND inet_server_addr() IS NULL AND current_setting('session_replication_role')='origin'
-      AND NOT community_clips.privacy_restore_ready()").fetch_one(&mut *tx).await.unwrap();
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT current_database() LIKE 'dlcentral_test_%' AND session_user='postgres'
+      AND current_user=session_user AND current_setting('session_replication_role')='origin'
+      AND NOT community_clips.privacy_restore_ready()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     assert!(
         isolated,
         "backup import requires the disposable local owner fixture"

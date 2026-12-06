@@ -1,5 +1,3 @@
-//! Explicit, versioned assent to legally approved terms. No date of birth or
-//! identity-document collection. Trust the authenticated session, not a user ID.
 use crate::{contract::Error, store::db};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
@@ -15,8 +13,6 @@ pub struct RightsAttestation {
     pub rights_confirmed: bool,
     pub third_party_cleared: bool,
     pub music_cleared: bool,
-    /// Editing, compilation, publication, monetization and attribution under
-    /// the exact approved license wording, not unlimited rights transfer.
     pub scope_confirmed: bool,
 }
 impl RightsAttestation {
@@ -59,8 +55,6 @@ impl RightsAttestation {
         }
         Ok(())
     }
-    /// Insert in the immutable event transaction. Never infer an attestation
-    /// from an old grant, a membership observation, or a DM opt-in.
     pub async fn record(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -97,8 +91,6 @@ pub async fn require_grant(
     }
     super::evidence::verify_grant(tx, guild, grant).await
 }
-/// Additional cryptographic evidence check for callers that already hold the
-/// privacy read/write fence and have passed the SQL project gate.
 pub async fn verify_project_grants(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -119,8 +111,6 @@ pub async fn verify_project_grants(
     }
     Ok(())
 }
-/// Publication snapshot, not the mutable project selection. Revoked/missing or
-/// unauthenticated evidence cannot authorize a provider-side visibility effect.
 pub async fn verify_publication_grants(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,

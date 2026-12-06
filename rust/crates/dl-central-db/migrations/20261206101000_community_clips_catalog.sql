@@ -1,4 +1,3 @@
--- Additive catalog metadata, independent of immutable publication evidence.
 ALTER TABLE community_clips.guild_clips ADD COLUMN tags text[] NOT NULL DEFAULT '{}',
  ADD COLUMN clip_note text NOT NULL DEFAULT '' CHECK(length(clip_note)<=4000),
  ADD COLUMN annotation_actor_hash bytea CHECK(octet_length(annotation_actor_hash)=32),
@@ -30,8 +29,6 @@ BEGIN
  n:=community_clips.erase_identity_v3(subject);
  UPDATE community_clips.guild_clips SET tags='{}',clip_note='',annotation_actor_hash=NULL,revision=revision+1 WHERE annotation_actor_hash=community_clips.subject_hash(subject);
  UPDATE community_clips.projects SET responsible_id=NULL,revision=revision+1 WHERE 'discord:'||responsible_id=subject;
- -- New editorial receipts retain only opaque result references for these
- -- projections; current rights and annotations are re-read on replay.
  RETURN n;
 END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)

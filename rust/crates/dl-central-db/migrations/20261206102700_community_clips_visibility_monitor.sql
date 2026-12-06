@@ -1,5 +1,3 @@
--- Active read-only provider checks are separate from publication evidence,
--- operator reviews and mutation leases. Store no duplicate remote IDs or secrets.
 CREATE TABLE community_clips.publication_visibility_checks (
  guild_id text NOT NULL, publication_id uuid NOT NULL,
  task_id uuid NOT NULL, claim_binding bytea NOT NULL CHECK(octet_length(claim_binding)=32),
@@ -16,8 +14,6 @@ CREATE TABLE community_clips.publication_visibility_checks (
  CHECK((outcome='observed' AND visibility IS NOT NULL AND processing IS NOT NULL)
     OR (outcome IS DISTINCT FROM 'observed' AND visibility IS NULL AND processing IS NULL))
 );
--- Never issue checks for erased subjects, unknown IDs, disabled guilds or
--- non-YouTube objects. Target removal is reported as unverified, not probed.
 CREATE VIEW community_clips.visibility_monitor_subjects AS
  SELECT p.guild_id,p.publication_id,p.lease_generation,p.video_id,p.target_channel_ref,p.privacy,
         p.target_channel_ref=ANY(s.target_channels) AS allowed,
@@ -27,8 +23,6 @@ CREATE VIEW community_clips.visibility_monitor_subjects AS
    AND p.state IN ('private','public','uncertain','cancelled','failed')
    AND NOT EXISTS (SELECT 1 FROM community_clips.privacy_deliveries d
       WHERE d.guild_id=p.guild_id AND d.publication_id=p.publication_id AND d.consumer='publisher');
--- Invalidate in-flight claims even if a target or feature flag is changed
--- and then restored before the old claim expires. Preserve the old evidence.
 CREATE FUNCTION community_clips.invalidate_visibility_claims() RETURNS trigger LANGUAGE plpgsql AS $fence$
 BEGIN
  IF OLD.enabled IS DISTINCT FROM NEW.enabled OR OLD.target_channels IS DISTINCT FROM NEW.target_channels THEN
@@ -42,8 +36,6 @@ $fence$;
 CREATE TRIGGER invalidate_visibility_claims AFTER UPDATE OF enabled,target_channels
  ON community_clips.guild_settings FOR EACH ROW EXECUTE FUNCTION community_clips.invalidate_visibility_claims();
 REVOKE EXECUTE ON FUNCTION community_clips.invalidate_visibility_claims() FROM PUBLIC;
--- Retain the legacy health fields for diagnosis. Active observations have their
--- own timestamps and must never be mistaken for old upload receipts.
 ALTER FUNCTION community_clips.operational_health(text) RENAME TO operational_health_before_visibility_monitor;
 CREATE FUNCTION community_clips.operational_health(g text) RETURNS jsonb LANGUAGE sql STABLE AS $health$
  WITH legacy AS (SELECT community_clips.operational_health_before_visibility_monitor(g) AS h),

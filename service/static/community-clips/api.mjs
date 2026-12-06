@@ -50,7 +50,6 @@ export function description(project,clips,settings,intro=''){
   const credits=ordered(project).filter(i=>i.included).map((i,n)=>{const c=clips.get(i.clip_id)?.credit||{};return (n+1)+'. '+(c.name||'—')+' ('+(c.platform||'—')+')'+(c.profile_url?' – '+c.profile_url:'');});
   return intro+'\n\n'+(settings.community_pitch||'[Community-Pitch fehlt]')+'\n'+(settings.invite_url||'[Invite fehlt]')+'\n\nCredits:\n'+credits.join('\n')+'\n\nStimme für deinen Lieblingsclip in der Community ab.\n'+(settings.standard_hashtags||[]).join(' ');
 }
-// E protocol is injected; no URL, chunk size, or receipt is invented by the UI.
 export async function transfer(file, session, port, onProgress=()=>{}) {
   if(!uuid(session.upload_id)||!Number.isSafeInteger(session.chunk_bytes)||session.chunk_bytes<=0)throw new Error('upload protocol');
   let offset=await port.offset(session.upload_id);

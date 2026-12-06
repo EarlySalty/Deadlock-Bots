@@ -1,4 +1,3 @@
--- Private operational state; only new/reopened episodes enqueue an alert.
 ALTER TABLE community_clips.team_alerts DROP CONSTRAINT team_alerts_kind_check;
 ALTER TABLE community_clips.team_alerts ADD CONSTRAINT team_alerts_kind_check
  CHECK(kind IN ('grant.revoked','clip.blocked','project.blocked','publication.failed','publication.uncertain','rights.incident','operations.alert'));
@@ -24,9 +23,6 @@ BEGIN
  INSERT INTO community_clips.team_alerts(guild_id,kind,subject_id) VALUES(g,'operations.alert',id) ON CONFLICT DO NOTHING;
  END IF;
 END $episode$;
--- Observed visibility is evidence, not a live provider assertion. A mismatch
--- may be a legitimate transient processing observation; it warrants review,
--- never an automatic workflow transition.
 CREATE FUNCTION community_clips.operational_health(g text) RETURNS jsonb LANGUAGE sql STABLE AS $health$
  SELECT jsonb_build_object(
  'queue_pending',(SELECT count(*) FROM community_clips.outbox WHERE guild_id=g AND delivered_at IS NULL AND NOT dead_letter),

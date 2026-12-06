@@ -1,12 +1,9 @@
-// Test-only browser fixture; run exclusively in the network-isolated host suite.
 const assert=require('node:assert/strict');
 const http=require('node:http');const net=require('node:net');const https=require('node:https');const fs=require('node:fs');const path=require('node:path');
-const {chromium}=require('/home/nathanael/repos/Deadlock-Twitch-Bot/bot/dashboard_v2/node_modules/playwright-core');
+const {chromium}=require('/opt/playwright-test/node_modules/playwright-core');
 const port=process.argv[2], simulatorPort=Number(process.argv[3]); assert(Number.isInteger(simulatorPort)&&simulatorPort>0); const admin='https://deutsche-deadlock-community.de', user=admin;
 const boot='/api/community-clips/v1/guilds/123/dashboard';
 (async()=>{
- // Explicit loopback CONNECT proxy preserves the original TLS SNI and browser origin.
- // No DNS resolution or non-loopback connection is performed.
  let callback='/community-clips/oauth-complete';
  const oauth=https.createServer({key:fs.readFileSync(path.join(process.env.HOME,'fixture.key')),cert:fs.readFileSync(path.join(process.env.HOME,'fixture.crt'))},(req,res)=>{
   if(req.url!=='/oauth2/authorize?state=fixture'){res.writeHead(404);res.end();return;}
@@ -20,7 +17,7 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
   upstream.on('error',e=>{console.log('upstream fixture',e.code);client.destroy()});client.on('error',()=>upstream.destroy());client.on('close',()=>upstream.destroy());
  });
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve));
- const browser=await chromium.launch({executablePath:'/usr/local/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-default-apps','--disable-sync','--no-first-run','--proxy-server=http://127.0.0.1:'+proxy.address().port]});
+ const browser=await chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-default-apps','--disable-sync','--no-first-run','--proxy-server=http://127.0.0.1:'+proxy.address().port]});
  try{
   const c=await browser.newContext({ignoreHTTPSErrors:true});
   await c.route('**/*',async r=>{
@@ -30,7 +27,6 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
    return r.abort();
   });
   const p=await c.newPage();
-  // Real self login first, then editorial login on the identical HTTPS origin.
   await p.goto(user+'/community-clips/login');
   assert.equal(new URL(p.url()).origin,user);
   const userCookie=(await c.cookies(user)).find(x=>x.name==='__Host-ccs_session');
@@ -53,8 +49,6 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
   assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/studio/oauth-complete?state_id=fixture',{redirect:'manual'})).status),403);
   assert.equal(await p.evaluate(async()=> (await fetch('/api/community-clips/v1/guilds/456/dashboard')).status)>=400,true);
   assert.equal(await p.evaluate(async boot=>(await fetch(boot.replace('/dashboard','/projects'),{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,boot),403);
-  // Ten real studio documents; separate contexts prevent hidden background tabs
-  // from being mistaken for ten active SSE clients.
   const sessions=await Promise.all(Array.from({length:10},()=>browser.newContext({ignoreHTTPSErrors:true})));
   const cookies=await c.cookies(admin);
   const tabs=await Promise.all(sessions.map(async ctx=>{
@@ -76,7 +70,6 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
    assert.equal(r.status,200);return r.json();
   };
   const loadStart=Date.now();
-  // Stagger cold starts, then exercise all ten connected tabs together.
   for(let i=0;i<tabs.length;i+=2)await Promise.all(tabs.slice(i,i+2).map(async t=>{
    const r=await t.goto(admin+'/community-clips/123/');
    assert.equal(r.status(),200);
@@ -108,7 +101,6 @@ const boot='/api/community-clips/v1/guilds/123/dashboard';
   await p.getByText('Bestätigt:',{exact:false}).waitFor();
   assert.equal(await ack.count(),0);
   console.log('Real inbox browser ACK/reload passed');
-  // Logging out one audience must not terminate the other.
   assert.equal(await p.evaluate(async csrf=>(await fetch('/community-clips/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}})).status,selfCsrf),204);
   assert.equal(await p.evaluate(async()=> (await fetch('/community-clips/session')).status),401);
   assert.equal(await p.evaluate(async boot=>(await fetch(boot)).status,boot),200);

@@ -1,6 +1,3 @@
--- Additive A expand, reserved slot 20261206102900 (QA local-ref preflight PASS).
--- No productive execution or cutover without migration/role/recovery acceptance.
--- Never backfill receipts for operations without proof. Existing pending rows remain.
 SET LOCAL lock_timeout = '5s';
 ALTER TABLE community.scout_privacy_outbox
     ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 30),
@@ -30,9 +27,6 @@ BEGIN
  END IF;
 END
 $roles$;
--- Enforce the new deferred erasure action. The protected runtime computes
--- and verifies the HMAC; this trigger additionally prevents a raw SQL
--- deletion without a matching durable receipt and the same proof.
 CREATE FUNCTION community.guard_scout_pending_ack() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $guard$
 BEGIN
@@ -50,8 +44,6 @@ CREATE TRIGGER scout_pending_delete_requires_ack BEFORE DELETE ON community.scou
  FOR EACH ROW EXECUTE FUNCTION community.guard_scout_pending_ack();
 REVOKE ALL ON FUNCTION community.guard_scout_pending_ack() FROM PUBLIC;
 
--- Add a real domain action rather than mislabeling deferred deletion as
--- immediate deletion or non-personal retention.
 ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_erasure_action_check;
 ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_erasure_action_check
  CHECK(erasure_action IN ('redact_on_user_delete','delete_row_on_user_delete','retain_hash_only','retain_non_personal','manual_review','delete_after_bound_ack'));
@@ -74,6 +66,3 @@ CREATE TABLE community.scout_privacy_ack_policy (
 );
 INSERT INTO community.scout_privacy_ack_policy DEFAULT VALUES;
 REVOKE ALL ON community.scout_privacy_ack_policy FROM PUBLIC;
--- The owner-controlled cutover bit is readiness metadata, never a bypass of
--- the mandatory marker/receipt guard. A false or missing policy cannot authorize
--- deletion without an authenticated receipt; old binaries fail closed.

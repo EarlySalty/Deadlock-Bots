@@ -1,4 +1,3 @@
-//! Explicit owner-only operations. No blind retry of uncertain Discord effects.
 use super::{a, discord_clips, e, Runtime};
 use a::dashboard::VerifiedSession;
 use axum::{

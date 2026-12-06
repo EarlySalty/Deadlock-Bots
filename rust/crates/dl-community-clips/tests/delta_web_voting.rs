@@ -1,6 +1,4 @@
 #![allow(clippy::unwrap_used)]
-//! Isolated DB voting state-machine test. Synthetic confirmation is inserted
-//! only by the disposable DB owner; real Publisher observation is a separate E2E.
 use dl_community_clips::{
     central::Central,
     contract::*,

@@ -1,5 +1,3 @@
-//! Self-only adapter. The central grant/withdraw ledger and the global DM
-//! suppression service remain authoritative. No browser-supplied creator ID.
 use super::{
     a,
     delta_web_control::{PrivacyCommand, PrivacyControl},

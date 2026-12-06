@@ -1,4 +1,3 @@
--- Additive, inactive until explicitly configured. No legacy clip migration.
 CREATE SCHEMA community_clips;
 CREATE TABLE community_clips.guild_settings (
  guild_id text PRIMARY KEY CHECK (guild_id ~ '^[1-9][0-9]{0,19}$'),
@@ -43,7 +42,6 @@ CREATE TRIGGER immutable_license BEFORE UPDATE OR DELETE ON community_clips.lice
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 CREATE TRIGGER immutable_grant BEFORE UPDATE OR DELETE ON community_clips.grant_events
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
--- Sources tenant scoped intentionally: no cross-guild metadata leakage.
 CREATE TABLE community_clips.sources (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  provider text NOT NULL, source_id text NOT NULL, broadcaster_id text,
@@ -135,8 +133,6 @@ CREATE TABLE community_clips.rights_incidents (
  reason_code text NOT NULL, resolved_at timestamptz, PRIMARY KEY(guild_id,incident_id),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
--- All rights-changing writes and gates must acquire the same guild row first.
--- Append and projection are in one transaction; a revoke invalidates unpublished use.
 CREATE FUNCTION community_clips.apply_grant_event() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE g community_clips.effective_grants%ROWTYPE;
 BEGIN
@@ -160,7 +156,6 @@ BEGIN
      WHERE p.guild_id=NEW.guild_id AND p.state NOT IN ('published','blocked') AND EXISTS
      (SELECT 1 FROM community_clips.project_items i JOIN community_clips.guild_clips c USING(guild_id,clip_id)
       WHERE i.guild_id=p.guild_id AND i.project_id=p.project_id AND i.included AND c.grant_id=NEW.grant_id);
-   -- Conservatively invalidate every outstanding export in this guild: snapshot items may have since changed.
    UPDATE community_clips.exports SET blocked=true WHERE guild_id=NEW.guild_id AND NOT blocked;
    UPDATE community_clips.publications p SET state=CASE WHEN state IN ('uploading','processing','ready_to_publish','uncertain') THEN 'uncertain' ELSE 'cancelled' END,
      lease_generation=lease_generation+1
@@ -184,8 +179,6 @@ BEGIN
 END $$;
 CREATE TRIGGER grant_projection AFTER INSERT ON community_clips.grant_events
  FOR EACH ROW EXECUTE FUNCTION community_clips.apply_grant_event();
--- Durable per-clip withdrawal uses the same guild lock as grant revoke and gates.
--- The application verifies creator ownership / incident role before invoking.
 CREATE FUNCTION community_clips.withdraw_clip(g text,c uuid,expected bigint,actor text,req text,blocked boolean)
 RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE next_rev bigint; target_rights text;
@@ -212,8 +205,6 @@ BEGIN
  VALUES(g,gen_random_uuid(),actor,target_rights,c);
  RETURN next_rev;
 END $$;
--- Lease a single pending event per transaction. Expired leases may be reclaimed;
--- generation fences stale acknowledgements. Consumer receipt + effect must commit together.
 CREATE FUNCTION community_clips.claim_outbox(g text,lease_seconds integer)
 RETURNS SETOF community_clips.outbox LANGUAGE sql AS $$
  UPDATE community_clips.outbox o SET lease_generation=o.lease_generation+1,
@@ -242,7 +233,6 @@ RETURNS boolean LANGUAGE sql AS $$
  AND delivered_at IS NULL AND NOT dead_letter RETURNING 1)
  SELECT EXISTS(SELECT 1 FROM done);
 $$;
--- A transaction must retain this lock through intent persistence, never through external HTTP.
 CREATE FUNCTION community_clips.project_use_gate(g text,p uuid,expected bigint) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=g AND enabled FOR UPDATE;

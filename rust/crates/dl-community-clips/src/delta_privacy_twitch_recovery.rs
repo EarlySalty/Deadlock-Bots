@@ -1,7 +1,3 @@
-//! Bridge from the single verified A archive to the B Scout recovery
-//! transaction. The B adapter returns a committed, authenticated proof for
-//! the exact plan. This deliberately cannot authorize general restore
-//! completion: non-Scout domains still need their original-event consumers.
 use super::{
     scout_journal::{ScoutEvent, SealingKeys},
     Stream, VerifiedArchive,
@@ -47,8 +43,6 @@ struct CommittedProof {
     end_tail: [u8; 32],
     receipt_count: i64,
 }
-/// Dedicated coordinator credentials from a protected recovery authority.
-/// Never accept these from an HTTP request or reuse the archive HMAC key.
 pub struct CoordinatorKeys {
     plan: Hmac<Sha256>,
     commit_public: [u8; 32],
@@ -70,8 +64,6 @@ fn mac(mut mac: Hmac<Sha256>, domain: &[u8], body: &[u8]) -> Hmac<Sha256> {
     mac.update(body);
     mac
 }
-/// Cannot be constructed from arbitrary events: only a VerifiedArchive can
-/// yield this exact signed plan, after decrypting and checking every envelope.
 pub struct SignedScoutPlan {
     restore_id: Uuid,
     backup_id: Uuid,
@@ -149,8 +141,6 @@ impl VerifiedArchive<'_> {
         })
     }
 
-    /// Exact persisted receipts, not a count-only proof. Also binds the
-    /// independently authenticated start/end and the intended recovery ID.
     pub async fn verify_persisted_scout_receipts(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -203,8 +193,6 @@ impl VerifiedArchive<'_> {
         Ok(())
     }
 }
-/// Explicitly Scout-scoped proof. No API accepts it to open either restore
-/// fence, since the remaining domains have not yet been proven complete.
 pub struct ScoutCommitProof {
     restore_id: Uuid,
     backup_id: Uuid,

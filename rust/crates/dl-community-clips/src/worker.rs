@@ -1,5 +1,3 @@
-//! Outbox pump with fencing. Consumers must implement durable idempotency
-//! by (guild,event_id) and check rights/lease immediately before external effects.
 use crate::{contract::*, store::db};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -15,7 +13,6 @@ pub struct Delivery {
 }
 #[async_trait::async_trait]
 pub trait Consumer: Send + Sync {
-    /// Stable consumer identifier; receiver must deduplicate by tenant + event ID.
     fn name(&self) -> &'static str {
         "community-clips-dispatch"
     }

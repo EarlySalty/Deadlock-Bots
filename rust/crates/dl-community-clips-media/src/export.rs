@@ -1,5 +1,3 @@
-//! A supplies the exact PostgreSQL JSONB UTF-8 snapshot and hash. E never hashes
-//! a reserialized Value as a substitute. ZIP names are generated, not user paths.
 use crate::store::{now, Access, Store};
 use crate::{authorize, sha256, valid_sha, Action, Check, Error, Gate, Principal, Result};
 use hmac::{Hmac, Mac};

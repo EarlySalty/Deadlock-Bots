@@ -23,8 +23,6 @@ function canMedia(){return canProject()&&st.boot?.capabilities?.download===true&
 function problem(e){if(e instanceof ApiError){if(e.status===409)return 'Konflikt oder geänderte Rechte. Aktueller Stand geladen; Änderungen erneut prüfen.';if(e.status===401||e.status===403)return 'Zugriff oder Berechtigung fehlt.';if(e.status===404)return 'Objekt nicht verfügbar.';if(e.status===422)return 'Datei oder Eingabe nicht gültig.';return 'Anfrage fehlgeschlagen ('+e.status+').';}return 'Verbindung oder Eingabe prüfen.';}
 function lockOut(){st.epoch++;st.boot=null;api.csrf=null;st.context=null;st.clips=[];st.projects=[];st.selected.clear();st.mediaSessions.clear();st.itemDrafts.clear();st.pending=null;st.recoveredKey=remembered();st.dirty=false;st.stale=false;st.current=null;st.clipPages=1;st.projectPages=1;clear('clips');clear('projects');clear('project');clear('retry');clear('operations');$('content').hidden=true;$('mode').textContent='Kein Zugriff';}
 function report(e){status(problem(e));if(e instanceof ApiError&&[401,403].includes(e.status)){lockOut();}}
-// Every mutation captures its original revision and key. Never replay a conflict
-// against a fresh revision or silently generate another key after a lost ACK.
 async function command(path,method,body,after=()=>{},key=api.key()){
   if(!st.boot?.capabilities?.edit||st.busy||st.pending||st.recoveredKey||st.stale)return false;
   st.pending={path,method,body,after,key,uncertain:false};remember(key);
@@ -81,20 +79,16 @@ async function refreshInner(force=false){
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
     if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
-    // An uncertain write is never replayed here, but cannot suppress fresh
-    // rights/redaction reads while its receipt remains unresolved.
     const [c,p,x]=await Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const cp=listPage(c),pp=listPage(p),ctx=x?checkContext(x):null;
     if([...cp.items,...pp.items].some(r=>r.guild_id!==api.guild))throw new ApiError(403);
-    // A fresh ACL always wins. Never retain an editable form on permission loss.
     if(st.recoveredKey){const r=await api.request('/dashboard/receipts/'+st.recoveredKey);if(epoch!==st.epoch||req!==st.readEpoch)return;if(r.committed===true){remember(null);st.recoveredKey=null;status('Vorherige Änderung durch Serverbeleg bestätigt.');}else status('Vorherige Anfrage ungewiss. Serverstand prüfen; keine automatische Wiederholung.');}
     const authChanged=st.boot&&(JSON.stringify(st.boot.capabilities)!==JSON.stringify(boot.capabilities)||st.boot.media_ready!==boot.media_ready);
     const rightsChanged=st.boot&&[...st.clips,...(st.context?.clips||[])].some(old=>old.rights==='active'&&[...cp.items,...(ctx?.clips||[])].every(fresh=>fresh.clip_id!==old.clip_id||fresh.rights!=='active'));
     const changed=JSON.stringify([st.boot,st.clips,st.projects,st.context])!==JSON.stringify([boot,cp.items,pp.items,ctx]);
     st.boot=boot;
     if(!force&&!authChanged&&!rightsChanged&&st.dirty&&changed){st.stale=true;$('content').hidden=false;$('mode').textContent=boot.capabilities.edit?'Redaktion · Cutter / Mod / Owner':'Nur Lesezugriff';status('Neue Änderungen verfügbar. Entwurf bleibt sichtbar; vor dem Speichern neu laden.');disableWrites();return;}
-    // Do not replace focused input or an open file/video chooser on identical polls.
     if(!force&&!authChanged&&!changed&&!st.stale)return;
     st.stale=false;st.dirty=false;
     st.clips=cp.items;st.clipCursor=cp.next_cursor;st.projects=pp.items;st.projectCursor=pp.next_cursor;st.context=ctx;
@@ -246,7 +240,6 @@ async function upload(p,kind,file){
   st.busy=true;setBusy(true);
   const epoch=st.epoch,path='/projects/'+p.project_id+'/uploads';
   try{
-    // Session and key retained for the same File in this page after interruption.
     let entry=st.mediaSessions.get(kind);
     if(!entry||entry.file!==file||entry.project!==p.project_id||(!entry.session&&entry.revision!==p.revision)){entry={file,project:p.project_id,revision:p.revision,key:api.key(),session:null,chunkKeys:new Map(),completeKey:api.key()};st.mediaSessions.set(kind,entry);}
     if(!entry.session)entry.session=await api.mutate(path,'POST',{kind,revision:p.revision,filename:file.name,size_bytes:String(file.size)},entry.key);
@@ -280,8 +273,6 @@ function renderPublication(panel,pub){
 $('filters').addEventListener('submit',e=>{e.preventDefault();if(st.pending||st.busy)return;if((st.dirty||st.itemDrafts.size)&&!window.confirm('Lokalen Entwurf verwerfen?'))return;st.itemDrafts.clear();const f=new FormData(e.target);st.filters={};for(const k of ['creator','editorial','rights','provider','tag'])if(f.get(k))st.filters[k]=f.get(k);if(f.get('date'))st.filters.date=f.get('date')+'T00:00:00Z';st.filters.search=String(f.get('search')||'');st.clipPages=1;st.selected.clear();st.dirty=false;refresh(true);});
 async function more(which){if(st.busy||st.pending||st.stale)return;const epoch=st.epoch,req=++st.readEpoch;try{const clips=which==='clips',cursor=clips?st.clipCursor:st.projectCursor;if(!cursor)return;const p=listPage(await api.list('/'+which,clips?st.filters:{},cursor));if(p.items.some(r=>r.guild_id!==api.guild))throw new ApiError(403);if(epoch!==st.epoch||req!==st.readEpoch)return;if(clips){st.clips=mergePage(st.clips,p.items,'clip_id');st.clipCursor=p.next_cursor;st.clipPages++;renderClips();}else{st.projects=mergePage(st.projects,p.items,'project_id');st.projectCursor=p.next_cursor;st.projectPages++;renderProjects();}}catch(e){report(e);}}
 $('more-clips').addEventListener('click',()=>more('clips'));$('more-projects').addEventListener('click',()=>more('projects'));
-// SSE carries only invalidations. Every reconnect and every fresh read crosses
-// the host ACL; event payloads never become state or authorize a write.
 function queueLiveRefresh(){
   if(!liveActive||document.hidden||!livePending||signalTimer)return;
   signalTimer=setTimeout(async()=>{
@@ -306,8 +297,6 @@ function startLive(){
     });
     source.onerror=()=>{
       if(events!==source||!liveActive)return;
-      // Normal bounded SSE EOF reconnects automatically. A rejected or
-      // unavailable endpoint instead triggers a fresh fail-closed API check.
       if(source.readyState===EventSource.CLOSED){
         source.close();events=null;requestLiveRefresh();
       }else if(Date.now()-lastSignal>30000){requestLiveRefresh();}

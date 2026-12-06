@@ -1,5 +1,3 @@
-//! Discord submission: C/E canonicalize source and credit, A persists consent and
-//! clip in one transaction. No network fetch or client-supplied media attestation.
 use crate::rights::attestation::RightsAttestation;
 use crate::{
     contract::*,
@@ -34,8 +32,6 @@ pub struct Submission {
     pub rights_confirmation: bool,
     pub license_version: String,
 }
-/// Result of trusted provider-specific validation; never deserialize this from
-/// browser input. The resolver may return an error rather than fetch unsafe URLs.
 #[derive(Debug, Clone)]
 pub struct CanonicalSubmission {
     pub provider: String,
@@ -74,8 +70,6 @@ fn valid_text(s: &str, max: usize) -> bool {
 fn valid_url(s: &str) -> bool {
     s.starts_with("https://") && valid_text(s, 1024) && !s.chars().any(char::is_whitespace)
 }
-/// Legacy request shape has no explicit age/third-party-rights evidence.
-/// The new website path must use submit_attested.
 pub async fn submit(
     _pool: &PgPool,
     _actor: &Actor,
@@ -85,7 +79,6 @@ pub async fn submit(
 ) -> Result<Value, Error> {
     Err(Error::Rights)
 }
-/// Discord is not a new manual submission surface.
 pub async fn submit_from_discord(
     _pool: &PgPool,
     _actor: &Actor,
@@ -97,11 +90,6 @@ pub async fn submit_from_discord(
     Err(Error::Forbidden)
 }
 
-/// Only a trusted in-process MEDIA adapter may implement this port. It must
-/// revalidate the current intent and signed receipt under this transaction,
-/// atomically consume the exact reviewed receipt and bind it to grant/clip.
-/// No user-provided "reviewed" boolean may implement this authority.
-/// Native metadata from the actual scanned MEDIA asset, never request JSON.
 #[derive(Debug, Clone)]
 pub struct ReviewedAsset {
     pub asset: Uuid,

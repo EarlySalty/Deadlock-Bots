@@ -1,20 +1,12 @@
--- A retirement tombstone denies access before E may unlink. This ledger
--- acknowledges the local logical ref deletion and separately records whether
--- physical bytes were removed (shared content may remain for another ref).
 ALTER TABLE community_clips.media_retired ADD COLUMN decision_revision bigint CHECK(decision_revision>0);
 ALTER TABLE community_clips.media_retired ADD COLUMN decision_due_epoch bigint CHECK(decision_due_epoch>0);
 ALTER TABLE community_clips.media_retired ADD CHECK((decision_revision IS NULL)=(decision_due_epoch IS NULL));
--- Typed non-secret facts are necessary to re-evaluate a retirement after
--- a restart, including a crash after removing the local logical ref.
 ALTER TABLE community_clips.media_retired ADD COLUMN decision_resource uuid;
 ALTER TABLE community_clips.media_retired ADD COLUMN decision_kind text CHECK(decision_kind IN ('original','final_video','thumbnail'));
 ALTER TABLE community_clips.media_retired ADD COLUMN decision_created_epoch bigint CHECK(decision_created_epoch>0);
 ALTER TABLE community_clips.media_retired ADD CHECK(
  (decision_revision IS NULL AND decision_resource IS NULL AND decision_kind IS NULL AND decision_created_epoch IS NULL)
  OR (decision_revision IS NOT NULL AND decision_resource IS NOT NULL AND decision_kind IS NOT NULL AND decision_created_epoch IS NOT NULL));
--- Additional media categories must be explicitly approved by the Privacy/
--- operations authority. Neither the local orphan TTL nor final-video policy
--- alone is permission to delete an unaccepted original or a thumbnail.
 CREATE TABLE community_clips.media_retention_parameters (
  policy_revision bigint PRIMARY KEY REFERENCES community_clips.retention_policies(revision),
  approved_at timestamptz NOT NULL,
@@ -22,7 +14,7 @@ CREATE TABLE community_clips.media_retention_parameters (
  thumbnail_from_public boolean NOT NULL DEFAULT false
 );
 REVOKE ALL ON community_clips.media_retention_parameters FROM PUBLIC;
-DO $media_retention_acl$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $media_retention_acl$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT SELECT ON community_clips.media_retention_parameters TO deadlock;
 END IF; END $media_retention_acl$;
 ALTER TABLE community_clips.media_retired ADD COLUMN receipt_pruned_at timestamptz;
@@ -35,11 +27,7 @@ CREATE TABLE community_clips.media_deletion_receipts (
  FOREIGN KEY(guild_id,asset_ref) REFERENCES community_clips.media_retired
 );
 REVOKE ALL ON community_clips.media_deletion_receipts FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
- -- The historical runtime role had table-wide UPDATE/DELETE/INSERT on
- -- media_retired. Narrow it explicitly; a column GRANT alone does not
- -- revoke those older privileges. Only the SECURITY DEFINER pruner may
- -- set receipt_pruned_at, and no runtime path may remove a tombstone.
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.media_retired FROM deadlock;
  GRANT SELECT ON community_clips.media_retired TO deadlock;
  GRANT INSERT(guild_id,asset_ref,decision_revision,decision_due_epoch,decision_resource,decision_kind,decision_created_epoch) ON community_clips.media_retired TO deadlock;
@@ -50,10 +38,6 @@ END IF; END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','media_deletion_receipts','asset_ref','domain_id','retain_audit','manual_review','dl-community-clips','opaque retired local reference; completion evidence, not proof all shared bytes were removed'),
  ('community_clips','media_retired','decision_resource','domain_id','retain_audit','manual_review','dl-community-clips','opaque resource for current retirement re-evaluation');
--- Owner/Legal policy maintenance may write directly under a separate role.
--- Protect the current decision even if such a writer has not yet acquired the
--- common advisory fence. NOWAIT makes a competing writer a retryable denial,
--- not an unbounded wait while E holds its local filesystem lock.
 CREATE FUNCTION community_clips.delta_media_lock_retention_policy()
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $policy_lock$
 BEGIN
@@ -64,13 +48,9 @@ BEGIN
   community_clips.media_retention_parameters IN SHARE MODE NOWAIT;
 END $policy_lock$;
 REVOKE ALL ON FUNCTION community_clips.delta_media_lock_retention_policy() FROM PUBLIC;
-DO $policy_acl$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $policy_acl$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_lock_retention_policy() TO deadlock;
 END IF; END $policy_acl$;
--- A current retirement decision is required even when the logical tombstone
--- already exists. Unknown historic decisions require review, not a TTL guess.
--- A tenant-wide outstanding privacy delivery is a conservative temporary hold
--- where the old schema does not have a complete asset-to-delivery relation.
 CREATE FUNCTION community_clips.delta_media_retirement_current(g text,a text) RETURNS boolean
 LANGUAGE sql AS $$
  SELECT community_clips.privacy_restore_ready() AND EXISTS(
@@ -89,12 +69,9 @@ LANGUAGE sql AS $$
  )
 $$;
 REVOKE EXECUTE ON FUNCTION community_clips.delta_media_retirement_current(text,text) FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_retirement_current(text,text) TO deadlock;
 END IF; END $$;
--- Only the explicit full-ACK observation may anchor the three-year evidence
--- retention period. A local unlink or a lost ACK is not the legal anchor.
--- Keep the permanent media_retired denial tombstone after pruning evidence.
 CREATE FUNCTION community_clips.prune_media_deletion_receipts(g text,batch_size integer)
 RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $prune$
 DECLARE n bigint;
@@ -129,7 +106,6 @@ BEGIN
  GET DIAGNOSTICS n=ROW_COUNT;
  RETURN n;
 END $prune$;
--- A stale local replay must never resurrect pruned evidence.
 CREATE FUNCTION community_clips.media_no_pruned_receipt() RETURNS trigger LANGUAGE plpgsql AS $no_pruned_receipt$
 BEGIN
  IF EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=NEW.guild_id
@@ -141,6 +117,6 @@ END $no_pruned_receipt$;
 CREATE TRIGGER media_no_pruned_receipt BEFORE INSERT ON community_clips.media_deletion_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.media_no_pruned_receipt();
 REVOKE ALL ON FUNCTION community_clips.prune_media_deletion_receipts(text,integer) FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.prune_media_deletion_receipts(text,integer) TO deadlock;
 END IF; END $$;

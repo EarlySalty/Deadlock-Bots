@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used)]
-//! Disposable central DB: exact purpose, generation, replay and retirement.
 use dl_community_clips::{
     contract::{CreatorId, Credit, Snowflake},
     rights::{attestation::RightsAttestation, evidence, Actor},

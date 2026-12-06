@@ -1,5 +1,3 @@
-//! Adapter router is opt-in. The host broker must supply authenticated tenant
-//! context via middleware; missing context always fails closed.
 use crate::contract::*;
 use axum::{
     extract::{Extension, Json, State},

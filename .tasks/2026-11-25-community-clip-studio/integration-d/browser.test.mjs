@@ -6,7 +6,7 @@ import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.D_PLAYWRIGHT_PATH||'/home/nathanael/repos/Deadlock-Twitch-Bot/bot/dashboard_v2/node_modules/playwright-core');
+const {chromium}=require('/opt/playwright-test/node_modules/playwright-core');
 const assets=new URL('../../../service/static/community-clips/',import.meta.url);
 const id=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const guild='123',base='/api/community-clips/v1/guilds/'+guild;
@@ -21,7 +21,7 @@ function fixture(){
       const url=new URL(req.url,'http://127.0.0.1');const pathname=url.pathname;
       if(pathname.startsWith('/community-clips/'+guild+'/')){
         const asset=pathname.split('/').pop()||'index.html';
-        const types={'index.html':'text/html','studio.css':'text/css','studio.mjs':'text/javascript','api.mjs':'text/javascript','ops.html':'text/html','ops.mjs':'text/javascript'};
+        const types={'index.html':'text/html','studio.css':'text/css','studio.mjs':'text/javascript','api.mjs':'text/javascript','ops.html':'text/html','ops.mjs':'text/javascript','delta_web_control.mjs':'text/javascript','delta_web_media_retry.mjs':'text/javascript','delta_web_vote_manage.mjs':'text/javascript'};
         if(!types[asset]){res.writeHead(404).end();return;}
         res.writeHead(200,{'Content-Type':types[asset],'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});
         res.end(await readFile(new URL(asset,assets)));return;
@@ -34,6 +34,8 @@ function fixture(){
       }
       if(pathname==='/community-clips/owner/config'&&req.method==='GET')return response(res,{revision:7,config:{submit_channel_id:'123456789012345678',announce_channel_id:'223456789012345678',license_url:'https://fixture.invalid/license',poll_hours:24,max_upload_bytes:1234}});
       if(pathname==='/community-clips/owner/uncertain')return response(res,{items:[]});
+      if(pathname==='/community-clips/review/web'&&req.method==='GET')return response(res,{items:[]});
+      if(pathname==='/community-clips/studio/vote/api/contests'&&req.method==='GET')return response(res,{publications:[],policies:[]});
       if(pathname==='/community-clips/owner/dlq')return response(res,{items:[]});
       if(pathname==='/community-clips/owner/config'&&req.method==='POST'){
         assert.equal(req.headers['x-csrf-token'],'fixture');f.ownerMutation=JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());return response(res,{revision:8});
@@ -44,7 +46,7 @@ function fixture(){
       if(req.method==='GET'){
         if(path==='/dashboard/events'){f.sseHits=(f.sseHits||0)+1;if(f.sseDenied)return response(res,null,503);res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});res.end('retry: 1000\nevent: refresh\ndata: {}\n\n');return;}
         if(path==='/dashboard'&&f.dashboardUnavailable)return response(res,null,503);
-        if(path==='/dashboard')return response(res,{guild_id:guild,enabled:true,revision:1,csrf_token:'fixture',media_ready:f.media,target_channels:['fixture-channel'],community_pitch:'Fixture pitch',invite_url:'https://fixture.invalid/invite',standard_hashtags:['#Deadlock'],capabilities:{read:true,edit,download:edit,publish:edit,vote:edit,configure:!!f.owner&&edit}});
+        if(path==='/dashboard')return response(res,{guild_id:guild,enabled:true,revision:1,csrf_token:'fixture',media_ready:f.media,target_channels:['fixture-channel'],community_pitch:'Fixture pitch',invite_url:'https://fixture.invalid/invite',standard_hashtags:['#Deadlock'],capabilities:{read:true,edit,download:edit,publish:edit,vote:edit,review:edit,approve:edit,configure:!!f.owner&&edit}});
         if(path.startsWith('/dashboard/receipts/'))return response(res,{committed:f.receipts.has(path.split('/').pop())});
         if(path==='/clips'){const filter=url.searchParams.get('editorial'),search=url.searchParams.get('search'),tag=url.searchParams.get('tag');f.lastSearch=search;return response(res,{items:f.clips.filter(c=>(!filter||c.editorial===filter)&&(!search||c.source.title.toLowerCase().includes(search.toLowerCase()))&&(!tag||c.tags?.includes(tag))),next_cursor:null});}
         if(path==='/projects')return response(res,{items:[f.p],next_cursor:null});
@@ -98,7 +100,7 @@ function fixture(){
 async function setup(t,{media=false}={}){
   const {model:f,server}=fixture();f.media=media;
   await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
-  const browser=await chromium.launch({executablePath:process.env.D_TEST_CHROME||'/usr/local/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-default-apps','--disable-sync','--no-first-run']});
+  const browser=await chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-default-apps','--disable-sync','--no-first-run']});
   t.after(async()=>{await browser.close();await new Promise(r=>server.close(r));assert.ifError(f.error);});
   async function page({reader=false,mobile=false,live=false}={}){
     const ctx=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1280,height:900}});

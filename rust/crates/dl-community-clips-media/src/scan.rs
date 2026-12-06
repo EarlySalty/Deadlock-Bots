@@ -1,5 +1,3 @@
-//! Mandatory, fail-closed malware scan before an asset may enter the readable store.
-//! A scanner is a trusted in-process dependency, never selected by a web request.
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -10,8 +8,6 @@ pub enum Verdict {
     Quarantined,
     Unavailable,
 }
-/// This value is derived from a verified adapter, never parsed from a request.
-/// Legacy is used only by existing non-Web import and upload callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScanPolicy {
     Legacy,
@@ -31,7 +27,9 @@ pub trait Scanner: Send + Sync {
 pub struct ClamScan;
 impl Scanner for ClamScan {
     fn available(&self) -> bool {
-        Path::new("/usr/bin/clamscan").is_file() && Path::new("/var/lib/clamav").is_dir()
+        Path::new("/usr/bin/clamscan").is_file()
+            && Path::new("/var/lib/clamav").is_dir()
+            && Path::new("/etc/clamav/certs").is_dir()
     }
     fn scan(&self, path: &Path, bytes: u64) -> Verdict {
         if !self.available() || bytes == 0 || bytes > 2_000_000_000 {
@@ -66,6 +64,9 @@ impl Scanner for ClamScan {
                 "--ro-bind",
                 "/var/lib/clamav",
                 "/database",
+                "--ro-bind",
+                "/etc/clamav/certs",
+                "/certs",
                 "--dev",
                 "/dev",
                 "--proc",
@@ -80,6 +81,7 @@ impl Scanner for ClamScan {
                 "--",
                 "/usr/bin/clamscan",
                 "--database=/database",
+                "--cvdcertsdir=/certs",
                 "--no-summary",
                 "--infected",
                 "--fail-if-cvd-older-than=7",
@@ -100,9 +102,6 @@ impl Scanner for ClamScan {
     }
 }
 
-/// Hash lookup only: no media bytes, filenames or user identifiers leave the host.
-/// A hash is still external data disclosure; construct the adapter only after
-/// the actual API contract, privacy policy and account have been approved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reputation {
     Harmless,
@@ -115,7 +114,6 @@ pub trait HashReputation: Send + Sync {
     fn lookup(&self, sha256: &str) -> Reputation;
 }
 
-/// Disabled or unavailable external hash authority. Never performs I/O.
 pub struct UnavailableHash;
 impl HashReputation for UnavailableHash {
     fn lookup(&self, _: &str) -> Reputation {
@@ -130,8 +128,6 @@ pub struct VirusTotalHash {
     max_age_secs: u64,
 }
 impl VirusTotalHash {
-    /// This is a trusted host configuration, never an endpoint selected by a
-    /// request. QA must leave the adapter absent until external approval.
     pub fn new(api_key: String, max_age_secs: u64) -> crate::Result<Self> {
         Self::at(
             url::Url::parse("https://www.virustotal.com/api/v3/files/")
@@ -239,9 +235,6 @@ fn reputation_report(value: &serde_json::Value, sha: &str, now: u64, max_age: u6
     Reputation::Harmless
 }
 
-/// Conservative composition for unverified provenance. This is injectable into
-/// the existing Store::with_scanner path; it never replaces local antivirus.
-/// Only verified direct-provider provenance may bypass the remote hash lookup.
 pub struct HashCheckedScanner {
     local: std::sync::Arc<dyn Scanner>,
     reputation: std::sync::Arc<dyn HashReputation>,

@@ -1,4 +1,3 @@
-//! Deterministic in-process fixture adapter. Never sends network requests.
 use crate::contract::*;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};

@@ -1,4 +1,3 @@
-//! Shared publication operator HTTP adapter; the host supplies fresh membership.
 use crate::dashboard::VerifiedSession;
 use axum::{
     extract::{Path, State},

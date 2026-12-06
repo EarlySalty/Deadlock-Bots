@@ -1,5 +1,3 @@
-//! Global DM suppression. Raw legacy rows remain a denying fence during expand;
-//! only explicitly authorized consent can clear protected entries.
 use crate::CentralDbError;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -26,8 +24,6 @@ fn db_user_id(user_id: u64) -> Result<i64, CentralDbError> {
         .ok_or_else(unavailable)
 }
 impl SuppressionKeys {
-    /// Protected secret-manager snapshot only: active;version:64-hex;...
-    /// No default key; no logging, Debug, or serialization.
     pub fn from_protected_snapshot(value: &str) -> Result<Self, CentralDbError> {
         let mut parts = value.split(';');
         let active = parts
@@ -99,7 +95,6 @@ async fn lookup(
             .await?,
     )
 }
-/// Read within an existing transaction, e.g. a survey outbox preflight.
 pub async fn lookup_dm_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     user_id: i64,
@@ -117,8 +112,6 @@ pub async fn is_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<bool, Centra
     tx.commit().await?;
     Ok(result)
 }
-/// Keep the claim alive through the bounded external dispatch. Writers and
-/// legacy refresh triggers take the same transaction lock.
 pub async fn claim_dm_send(
     pool: &PgPool,
     user_id: u64,
@@ -167,8 +160,6 @@ pub async fn set_dm_opted_out(
     tx.commit().await?;
     Ok(())
 }
-/// The old unbound API cannot authorize a new opt-in. All authenticated
-/// callers must present the generation that was displayed before consent.
 pub async fn clear_dm_opted_out(_pool: &PgPool, _user_id: u64) -> Result<(), CentralDbError> {
     Err(unavailable())
 }
@@ -188,9 +179,6 @@ pub async fn consent_generation(
             .await?,
     )
 }
-/// Only called from authenticated, purpose-specific UI confirmation. Replays
-/// cannot clear a newer generation. Missing keys, legacy denies, stale
-/// generations and another subject's operation never permit an effect.
 pub async fn confirm_dm_opt_in(
     pool: &PgPool,
     user_id: u64,
@@ -229,9 +217,6 @@ pub async fn confirm_dm_opt_in(
             .await?,
     )
 }
-/// Durable resumable expand backfill. The protected_version on each existing
-/// raw row is committed with the protected tag, so interruption needs no
-/// separate raw subject cursor and rows added below any prior cursor are seen.
 pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<u64, CentralDbError> {
     let keys = KEYS.get().ok_or_else(unavailable)?;
     let ids:Vec<i64> = sqlx::query_scalar(

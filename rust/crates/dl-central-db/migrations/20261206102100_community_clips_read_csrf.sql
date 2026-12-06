@@ -1,4 +1,3 @@
--- Concurrent read snapshots share the exact existing erasure fence.
 CREATE FUNCTION community_clips.lock_privacy_read_fence() RETURNS void
 LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $fence$
  SELECT pg_advisory_xact_lock_shared(hashtextextended('community-clips:privacy-fence:v1',0))
@@ -10,8 +9,6 @@ DO $grant$ BEGIN
  END IF;
 END $grant$;
 
--- Existing sessions cannot reconstruct the new origin-bound CSRF token.
--- Expire them, hash their former secret, retain ordinary expiry/erasure handling.
 UPDATE community_clips.admin_sessions
  SET csrf_token='sha256:'||encode(sha256(convert_to(csrf_token,'UTF8')),'hex'),
      expires_at=least(expires_at,clock_timestamp());

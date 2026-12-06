@@ -85,7 +85,6 @@ pub fn validate_grant(
     Ok(())
 }
 pub const DEADLOCK_GAME_ID: &str = "2132205352";
-/// For source ingestion, not for reuse of previously licensed clips after membership loss.
 pub fn permits_source(
     grant: &Grant,
     actor: &Actor,

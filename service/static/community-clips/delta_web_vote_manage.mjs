@@ -1,5 +1,3 @@
-// Editorial vote management: all decisions require explicit server capability,
-// exact durable PublicConfirmed identity, and approved policy. No user key.
 const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 const positive=v=>Number.isSafeInteger(v)&&v>0;
 const revision=v=>Number.isSafeInteger(v)&&v>=0;

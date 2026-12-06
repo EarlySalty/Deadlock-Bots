@@ -1,5 +1,3 @@
-//! Same-origin vote HTTP adapters. The self audience has no editorial
-//! privileges, and the editorial audience never authenticates self ballots.
 use super::delta_web_submit::fresh_actor;
 use super::{a, Runtime};
 use a::{

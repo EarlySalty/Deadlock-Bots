@@ -1,5 +1,3 @@
--- Separate creator evidence projection. Raw immutable licence events remain
--- available during expand; no Legal-dependent identity minimization here.
 CREATE TABLE community_clips.grant_creator_evidence (
  guild_id text NOT NULL,
  event_id uuid NOT NULL,
@@ -19,7 +17,7 @@ CREATE INDEX grant_creator_evidence_lookup ON community_clips.grant_creator_evid
 REVOKE ALL ON community_clips.grant_creator_evidence FROM PUBLIC;
 DO $roles$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT SELECT,INSERT ON community_clips.grant_creator_evidence TO deadlock;
   GRANT UPDATE(erasure_requested_at) ON community_clips.grant_creator_evidence TO deadlock;
  END IF;

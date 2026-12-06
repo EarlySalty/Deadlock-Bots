@@ -1,4 +1,3 @@
--- Additive WEB contest storage. No automatic activation or backfill of native polls.
 CREATE TABLE community_clips.web_vote_policies (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings(guild_id),
  version bigint NOT NULL CHECK(version>0),
@@ -62,11 +61,8 @@ CREATE TRIGGER immutable_web_vote_tally BEFORE UPDATE OR DELETE ON community_cli
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON community_clips.web_vote_policies,community_clips.web_vote_contests,
  community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies FROM PUBLIC;
--- Voter keys are per-contest, purpose-bound protected pseudonyms. No raw Discord ID.
--- QA/PRIVACY: registry, erasure-before-release, key custody/rotation and retention
--- must be completed before enabling the voter identity port. No default policy row.
 DO $$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT SELECT ON community_clips.web_vote_policies TO deadlock;
   GRANT SELECT,INSERT,UPDATE(state,revision,tally_redacted) ON community_clips.web_vote_contests TO deadlock;
   GRANT SELECT,INSERT ON community_clips.web_vote_candidates,community_clips.web_vote_ballots,community_clips.web_vote_tallies TO deadlock;
@@ -76,9 +72,6 @@ END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','web_vote_ballots','voter_key','pseudonym','expire_with_domain','manual_review','dl-community-clips','Purpose-bound per-contest protected voter identity; activation requires Privacy erasure and retention integration');
 
--- Approved, evidence-bound release cutover. No runtime grants to insert or
--- update readiness. A per-publication dispatch mode is pinned before a
--- Discord side effect so lost ACKs and restarts cannot switch message bodies.
 CREATE TABLE community_clips.web_vote_cutovers (
  guild_id text PRIMARY KEY REFERENCES community_clips.guild_settings,
  policy_version bigint NOT NULL,
@@ -87,8 +80,6 @@ CREATE TABLE community_clips.web_vote_cutovers (
  evidence_sha256 text NOT NULL CHECK(evidence_sha256~'^[0-9a-f]{64}$'),
  FOREIGN KEY(guild_id,policy_version) REFERENCES community_clips.web_vote_policies
 );
--- Approved evidence is immutable. The insertion takes the same fence as
--- fanout, allowing the service's read-only role to read without FOR SHARE.
 CREATE FUNCTION community_clips.guard_web_vote_cutover() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $cutover$
 BEGIN
@@ -122,7 +113,7 @@ CREATE TABLE community_clips.web_vote_dispatch_modes (
 CREATE TRIGGER immutable_web_vote_dispatch BEFORE UPDATE OR DELETE ON community_clips.web_vote_dispatch_modes
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON community_clips.web_vote_cutovers,community_clips.web_vote_dispatch_modes FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT SELECT ON community_clips.web_vote_cutovers TO deadlock;
  GRANT SELECT,INSERT ON community_clips.web_vote_dispatch_modes TO deadlock;
 END IF; END $$;

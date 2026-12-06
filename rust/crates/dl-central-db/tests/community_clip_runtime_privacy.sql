@@ -1,4 +1,3 @@
--- Execute as non-owner deadlock on a private fully migrated DB.
 BEGIN;
 \if :{?ccs_qa_isolated}
 \if :ccs_qa_isolated
@@ -31,7 +30,6 @@ BEGIN
  IF current_user <> 'deadlock' OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper) THEN RAISE EXCEPTION 'not runtime role'; END IF;
  IF NOT EXISTS(SELECT 1 FROM community_clips.audit WHERE actor_id='discord:42') THEN RAISE EXCEPTION 'pre-export projection missing'; END IF;
 END $test$;
--- A second, enabled tenant exercises revocation and raw Twitch ID minimization.
 INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('300','88');
 INSERT INTO community_clips.license_versions(guild_id,version,wording,wording_hash,approved_at)
  VALUES('300','fixture-v1','fixture only',sha256(convert_to('fixture only','UTF8')),now());
@@ -74,15 +72,11 @@ BEGIN
  EXCEPTION WHEN check_violation THEN NULL; END;
 END $test$;
 \if :{?ccs_qa_isolated}
--- Test-only owner scan of every CCS table, after the actual runtime operations.
--- No table grants or raw-ID scan exemptions are introduced.
 RESET ROLE;
 \endif
 DO $test$
 DECLARE r record; hits bigint;
 BEGIN
- -- Raw fixture ID scan over actual CCS tables. Only documented immutable
- -- evidence and not-yet-acknowledged deliveries may still contain it.
  FOR r IN SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname='community_clips' AND tablename NOT IN ('grant_events','privacy_deliveries') LOOP
   EXECUTE format('SELECT count(*) FROM community_clips.%I t WHERE to_jsonb(t)::text LIKE $1',r.tablename) INTO hits USING '%9876543210%';
   IF hits<>0 THEN RAISE EXCEPTION 'raw Twitch ID in % (% rows)',r.tablename,hits; END IF;

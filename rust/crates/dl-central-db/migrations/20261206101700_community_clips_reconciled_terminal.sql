@@ -1,5 +1,3 @@
--- Explicit terminal reconciliation is not a new mutation authorization.
--- Preserve quarantine history and all old generation fences.
 CREATE TABLE community_clips.publication_resolutions (
  guild_id text NOT NULL, publication_id uuid NOT NULL, generation bigint NOT NULL,
  review_id uuid NOT NULL, resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -7,8 +5,6 @@ CREATE TABLE community_clips.publication_resolutions (
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications,
  FOREIGN KEY(guild_id,review_id) REFERENCES community_clips.publication_reviews
 );
--- Re-check the frozen intent in the blocked revision produced by the recovery
--- trigger. Never rewind revisions or rewrite the original manifest.
 CREATE FUNCTION community_clips.publication_terminal_recovery_gate(g text,p uuid) RETURNS boolean LANGUAGE sql AS $$
  SELECT EXISTS (
  SELECT 1 FROM community_clips.publications x JOIN community_clips.publication_intents i USING(guild_id,publication_id)

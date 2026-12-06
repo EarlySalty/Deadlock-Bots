@@ -1,6 +1,3 @@
-//! Read-only Discord verification for durable uncertain effects. No repost,
-//! delete, message edit, channel create, or DM open. Owner identity must come
-//! from the authenticated A admin context; SQL rechecks it at commit.
 use super::repo_bridge::{parse_id, wire_body};
 use super::{is_submission_button, Effect, Error};
 use dl_discord::DiscordAdapter;
@@ -54,8 +51,6 @@ fn poll_matches(actual: &Value, expected: &Value) -> bool {
             .all(|(a, e)| a["poll_media"]["text"] == e["poll_media"]["text"])
 }
 
-/// Verify exact sender, target, operation reference and relevant message body.
-/// Never rely solely on Discord nonce (not reliably returned by later GET).
 pub(crate) fn matches_observed(
     effect: &Effect,
     body: &Value,
@@ -112,8 +107,6 @@ impl Reconciler<'_> {
         })
     }
 
-    /// Input message/channel IDs come from a confirmed operator investigation.
-    /// A missing message is not proof of no external effect. Remains uncertain.
     pub async fn confirm_sent(
         &self,
         guild: &str,
@@ -183,9 +176,6 @@ impl Reconciler<'_> {
             .map_err(db)
     }
 
-    /// Channel change is explicit: owner retires old panel outside this adapter,
-    /// then verify exact pointer is either disabled/removed or Unknown Message.
-    /// Old channel must still be verifiably in the same guild. Never deletes it.
     pub async fn confirm_retired_panel(&self, guild: &str, owner: &str) -> Result<bool, Error> {
         let r=sqlx::query("SELECT p.channel_id,p.message_id FROM community_clips.discord_panels p JOIN community_clips.guild_settings s USING(guild_id) JOIN community_clips.discord_config c USING(guild_id) WHERE p.guild_id=$1 AND s.owner_id=$2 AND p.channel_id<>c.submit_channel_id")
           .bind(guild).bind(owner).fetch_optional(self.pool).await.map_err(db)?.ok_or(Error::Forbidden)?;

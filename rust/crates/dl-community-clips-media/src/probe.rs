@@ -1,5 +1,3 @@
-//! Native ffprobe + complete decode in a Linux namespace with no network.
-//! Input is a private regular file; never a URL, playlist, or caller-selected path.
 use crate::{Error, Kind, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +41,6 @@ pub fn sniff(path: &Path, kind: Kind) -> Result<&'static str> {
 }
 #[derive(Clone)]
 pub struct Sandbox {
-    /// Conservative upper bound per process; tune with owner-approved upload limits.
     pub timeout_seconds: u32,
 }
 impl Sandbox {

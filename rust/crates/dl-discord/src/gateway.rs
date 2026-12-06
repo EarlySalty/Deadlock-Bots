@@ -843,7 +843,6 @@ pub async fn build_client(
         .map_err(Box::new)
 }
 
-/// Test-only local Gateway client using the same production Handler.
 #[cfg(feature = "testing")]
 pub async fn build_loopback_gateway(
     addr: std::net::SocketAddr,

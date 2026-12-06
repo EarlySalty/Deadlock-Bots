@@ -1,5 +1,3 @@
--- Review-based resumption never re-issues an upload. A waits for F to archive
--- its historical checkpoint before authorizing a new generation of the same video.
 ALTER TABLE community_clips.publication_quarantines ADD COLUMN released_at timestamptz;
 CREATE TABLE community_clips.publication_resume_requests (
  guild_id text NOT NULL, publication_id uuid NOT NULL, review_id uuid NOT NULL,

@@ -1,6 +1,3 @@
-//! Durable local private backend. One lock per storage root, atomic state snapshots,
-//! fsync before offset acknowledgement, and content-addressed immutable files.
-//! Opaque logical references are tenant-specific; physical checksums never grant access.
 use crate::probe::{Native, Sandbox};
 use crate::{
     authorize, digest, safe_filename, valid_sha, Action, Check, Error, Gate, Kind, Principal,
@@ -170,7 +167,6 @@ impl Store {
             scanner: Arc::new(crate::scan::ClamScan),
         })
     }
-    /// Dependency injection for trusted local simulators. Runtime always uses ClamScan.
     pub fn with_scanner(mut self, scanner: Arc<dyn crate::scan::Scanner>) -> Self {
         self.scanner = scanner;
         self
@@ -258,8 +254,6 @@ impl Store {
             "unscanned_refs":s.refs.values().filter(|r|r.guild==guild&&Self::clean(&s,&r.asset.checksum).is_err()).count()}),
         )
     }
-    /// Conservative aggregate logical quota, including reserved upload sizes.
-    /// The configured budget must additionally reserve temporary spool capacity.
     pub fn with_limits(mut self, global_quota: u64, slots: u32) -> Result<Self> {
         if global_quota < self.guild_quota || slots == 0 || slots > 64 {
             return Err(Error::Invalid);
@@ -268,8 +262,6 @@ impl Store {
         self.slots = slots;
         Ok(self)
     }
-    /// Trusted host configuration. The reserve is never taken from the
-    /// request and must be consistent across all processes sharing this root.
     pub fn with_disk_reserve(mut self, reserve: u64) -> Result<Self> {
         if reserve == 0 || reserve >= fs2::total_space(&self.root)? {
             return Err(Error::Invalid);
@@ -277,7 +269,6 @@ impl Store {
         self.disk_reserve = reserve;
         Ok(self)
     }
-    /// Leave existing reads, privacy retirement and reconciliation available.
     pub fn without_new_admission(mut self) -> Self {
         self.new_admission = false;
         self
@@ -326,8 +317,6 @@ impl Store {
         }
         self.require_disk(projected)
     }
-    /// Cross-process bounded work on a single private storage root. Kernel
-    /// releases the slot on process death; no persisted lease can get stuck.
     pub fn slot(&self) -> Result<File> {
         let deadline =
             std::time::Instant::now() + crate::limits::ms(crate::limits::current().slot_wait_ms);
@@ -461,8 +450,6 @@ impl Store {
         }
         self.create_inner(p, r, gate)
     }
-    /// Separate from project upload authority. The resource and operation
-    /// key are the same server-issued submission intent.
     pub(crate) fn create_original(
         &self,
         p: &Principal,
@@ -591,8 +578,6 @@ impl Store {
         authorize(gate, &Self::check_upload(u, p)?)?;
         Ok((u.request.project_revision, u.request.kind))
     }
-    /// Read-only resume lookup: operation is bound to the authenticated
-    /// principal, current intent revision and original-media purpose.
     pub(crate) fn original_status(
         &self,
         p: &Principal,
@@ -842,7 +827,6 @@ impl Store {
             None => Ok(None),
         }
     }
-    /// Only web imports with a durable non-legacy scan-policy proof qualify.
     pub(crate) fn web_import_receipt(
         &self,
         p: &Principal,
@@ -889,7 +873,6 @@ impl Store {
         Self::clean(&s, &i.asset.checksum)?;
         Ok(i.source_created_at.clone())
     }
-    /// Actor- and operation-bound C receipt, never a raw path.
     pub fn submission_receipt(
         &self,
         p: &Principal,
@@ -917,7 +900,6 @@ impl Store {
         Self::clean(&s, &i.asset.checksum)?;
         Ok(i.asset.clone())
     }
-    /// A metadata row for an accepted C upload must refer to its exact receipt.
     pub fn accepted_original(
         &self,
         p: &Principal,
@@ -950,8 +932,6 @@ impl Store {
     pub fn quarantine(&self) -> Result<tempfile::NamedTempFile> {
         Ok(tempfile::NamedTempFile::new_in(self.root.join("chunks"))?)
     }
-    /// Called only by a worker holding a slot for the entire lifetime of the
-    /// returned spool. Admission and reservation are atomic across processes.
     pub(crate) fn reserve_import(
         &self,
         p: &Principal,
@@ -1224,8 +1204,6 @@ impl Store {
         self.save(&s)?;
         Ok(a)
     }
-    /// Internal only. The gate must authorize the actual resource-to-asset relation.
-    /// No caller gets a raw filesystem path.
     pub fn open(&self, gate: Arc<dyn Gate>, access: Access, expires: u64) -> Result<GuardedReader> {
         if expires <= now() || expires > now() + 300 {
             return Err(Error::Forbidden);
@@ -1269,7 +1247,6 @@ impl Store {
             metadata,
         })
     }
-    /// Only trusted confirmed-public ledger may set the timestamp; routine opt-out is not public deletion.
     pub fn schedule_public_retention(
         &self,
         p: &Principal,
@@ -1285,7 +1262,6 @@ impl Store {
             .ok_or(Error::Invalid)?;
         self.schedule(p, asset, due, gate)
     }
-    /// Trusted policy supplies review/revocation deadline; gate checks open project references.
     pub fn schedule(&self, p: &Principal, asset: Uuid, due: u64, gate: &dyn Gate) -> Result<u64> {
         authorize(
             gate,
@@ -1309,8 +1285,6 @@ impl Store {
         self.save(&s)?;
         Ok(actual)
     }
-    /// A has committed the irreversible current retention decision. Unlike a
-    /// provisional publication TTL, this may shorten a prior local deadline.
     pub fn retire_now(&self, p: &Principal, asset: Uuid, gate: &dyn Gate) -> Result<u64> {
         if p.actor_id != "service:retention" {
             return Err(Error::Forbidden);
@@ -1445,8 +1419,6 @@ impl Store {
         );
         self.save(s)
     }
-    /// Restart-safe retry. The authoritative retirement gate is checked again
-    /// for each pending asset; no local deadline or receipt grants authority.
     pub fn retry_deletions(&self, p: &Principal, gate: &dyn Gate) -> Result<usize> {
         let ids = {
             let _lock = self.lock()?;
@@ -1477,7 +1449,6 @@ impl Store {
             .cloned()
             .collect())
     }
-    /// Call only after the identical authoritative central receipt commits.
     pub fn acknowledge_deletion(&self, receipt: &DeletionReceipt) -> Result<()> {
         self.acknowledge_deletion_fenced(receipt, |effect| effect())
     }
@@ -1498,9 +1469,6 @@ impl Store {
             self.save(&s)
         })
     }
-    /// The caller must hold the canonical privacy fence across the actual
-    /// local effect. Collect candidates while holding the store lock first,
-    /// matching the existing retention-effect lock order (store -> DB).
     pub(crate) fn purge_erased_uploads(
         &self,
         guild: &str,
@@ -1549,7 +1517,6 @@ impl Store {
             Ok(keys.len())
         })
     }
-    /// Local inventory for a scoped trusted lifecycle worker; never browser data.
     pub fn inventory(&self, guild: &str) -> Result<Vec<LocalRef>> {
         let _lock = self.lock()?;
         let s = self.state()?;
@@ -1575,8 +1542,6 @@ impl Store {
             })
             .collect())
     }
-    /// Remove abandoned unverified chunks and reconcile crash tails/orphan
-    /// blobs. Acquire all worker slots first: no concurrent E spool/probe.
     pub fn reconcile(&self, at: u64, upload_ttl: u64) -> Result<Recovery> {
         self.reconcile_fenced(at, upload_ttl, |_, effect| effect())
     }
@@ -1740,8 +1705,6 @@ impl Store {
     }
 }
 
-/// Private RAII reservation. Drop removes bytes before releasing logical
-/// capacity. If cleanup cannot commit, reconciliation reclaims it later.
 pub(crate) struct ReservedSpool {
     store: Store,
     file: Option<tempfile::NamedTempFile>,
@@ -2133,9 +2096,6 @@ mod delta_media_deletion_tests {
         assert_eq!((report.orphan_blobs, report.orphan_chunks), (1, 1));
         assert!(!blob.exists() && !chunk.exists());
     }
-    /// Actual private PostgreSQL roles and the production PgAuthority path.
-    /// The owner writes only synthetic fixtures, never a production restore
-    /// approval. The existing admitted media-db-runtime driver owns the DB.
     #[tokio::test]
     #[ignore = "requires isolated QA media DB and private socket"]
     async fn delta_media_pg_housekeeping_restore_and_hold_fence() {

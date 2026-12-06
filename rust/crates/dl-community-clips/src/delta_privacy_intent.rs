@@ -1,5 +1,3 @@
-//! Authoritative I2 intent. Trusted host supplies a freshly authenticated
-//! Actor; neither client identity nor a client-provided receipt grants rights.
 use crate::{
     contract::{Credit, Error},
     rights::{attestation::RightsAttestation, Actor},
@@ -434,12 +432,9 @@ async fn pending(
         input,
     })
 }
-/// Exact idempotent begin, never refresh expiry or accept changed declarations
-/// under an old operation. No receipt or Grant is created at this stage.
 pub async fn begin(pool: &PgPool, actor: &Actor, op: Uuid, input: Input) -> Result<Status, Error> {
     begin_scoped(pool, actor, op, input, None).await
 }
-/// Only the trusted restricted WEB session supplies this generation.
 pub async fn begin_reimport(
     pool: &PgPool,
     actor: &Actor,
@@ -536,10 +531,6 @@ async fn status_row(
     }
     Ok(Status::Pending(pending(tx, guild, op, who, row).await?))
 }
-/// The HTTP uploader must prove that its server-issued session audience
-/// matches the immutable operation's scope. This preflight cannot authorize
-/// another operation: all later MEDIA/PRIVACY steps revalidate current() and
-/// an erased or cancelled UUID can never be reused.
 pub async fn require_session_scope(
     pool: &PgPool,
     actor: &Actor,
@@ -556,8 +547,6 @@ pub async fn require_session_scope(
     status_row(&mut tx, g, op, &who, row).await?;
     tx.commit().await.map_err(db)
 }
-/// Only the canonical attested submission finalizer uses this exception to
-/// the ordinary erasure gate, and only after rechecking the exact operation.
 pub(crate) async fn reimport_operation(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -588,8 +577,6 @@ pub async fn configuration_reimport(
     tx.commit().await.map_err(db)?;
     Ok(cfg)
 }
-/// Caller owns the existing privacy/guild transaction and has authenticated
-/// fresh membership. MEDIA calls this on every gate/review/consume.
 pub async fn current(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -600,9 +587,6 @@ pub async fn current(
     let row = read(tx, guild, op).await?.ok_or(Error::NotFound)?;
     status_row(tx, guild, op, &who, row).await
 }
-/// Bounded, guild-scoped housekeeping. Retire expired operations while
-/// retaining the non-reusable operation binding. Never delete a consumed
-/// receipt, and never renew expiry or reopen an operation.
 pub async fn expire_pending(
     pool: &PgPool,
     guild: &crate::contract::Snowflake,
@@ -625,7 +609,6 @@ pub async fn expire_pending(
     tx.commit().await.map_err(db)?;
     Ok(n)
 }
-/// Actor-scoped host read, using the same lock ordering as begin/finalize.
 pub async fn status(pool: &PgPool, actor: &Actor, op: Uuid) -> Result<Status, Error> {
     let store = Store::new(pool.clone());
     let mut tx = store.lock(&actor.guild_id).await?;
@@ -633,8 +616,6 @@ pub async fn status(pool: &PgPool, actor: &Actor, op: Uuid) -> Result<Status, Er
     tx.commit().await.map_err(db)?;
     Ok(result)
 }
-/// Bind the E upload handle once, after MEDIA's begin_file returned the
-/// actual durable handle. Replaying begin cannot substitute a different file.
 pub async fn bind_upload(
     pool: &PgPool,
     actor: &Actor,
@@ -647,7 +628,6 @@ pub async fn bind_upload(
     tx.commit().await.map_err(db)?;
     Ok(())
 }
-/// Trusted MEDIA adapter uses the already-held tenant and privacy transaction.
 pub async fn bind_upload_locked(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -671,8 +651,6 @@ pub async fn bind_upload_locked(
     }
     Ok(())
 }
-/// For trusted reviewer composition only. Returns the pending subject to the
-/// host identity authority, never the browser or reviewer response.
 pub async fn review_subject(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -700,8 +678,6 @@ pub fn reviewer_binding(
         asset.as_bytes(),
     )
 }
-/// Only called after MEDIA has consumed its exact reviewed receipt under the
-/// same transaction. Any subsequent Grant/Clip/receipt failure rolls this back.
 pub async fn mark_consumed(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,

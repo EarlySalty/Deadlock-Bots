@@ -1,4 +1,4 @@
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use serenity::all::{ButtonStyle, ChannelId, CreateActionRow, CreateButton};
 use sqlx::PgPool;
 
@@ -90,11 +90,9 @@ pub fn optin_button_row(generation: &str) -> Value {
 }
 
 pub fn optout_action_row() -> CreateActionRow {
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(DM_OPTOUT_CUSTOM_ID)
-            .label(DM_OPTOUT_LABEL)
-            .style(ButtonStyle::Secondary),
-    ])
+    CreateActionRow::Buttons(vec![CreateButton::new(DM_OPTOUT_CUSTOM_ID)
+        .label(DM_OPTOUT_LABEL)
+        .style(ButtonStyle::Secondary)])
 }
 
 fn carries_optout_button(body: &Map<String, Value>) -> bool {
@@ -173,8 +171,6 @@ impl DiscordAdapter {
         Ok(channel.id)
     }
 
-    /// Must be held across the actual HTTP message write, including multipart
-    /// attachments. Opening a channel alone is not dispatch authorization.
     #[must_use = "hold the returned transaction until the message write finishes"]
     pub async fn claim_dm_dispatch(
         &self,

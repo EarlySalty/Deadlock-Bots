@@ -1,5 +1,3 @@
-//! Domain-specific privacy handlers: not generic DELETE of tenant configuration
-//! or immutable audit. SQL erasure and projected self-export share this contract.
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -37,7 +35,10 @@ const FIELDS: &[Field] = &[
 ];
 #[cfg(test)]
 pub fn handled_columns() -> impl Iterator<Item = (&'static str, &'static str)> {
-    FIELDS.iter().map(|f| (f.relation, f.column))
+    FIELDS
+        .iter()
+        .map(|f| (f.relation, f.column))
+        .chain([("community_clips.submission_intents", "actor_id")])
 }
 pub async fn erase(
     tx: &mut Transaction<'_, Postgres>,
@@ -148,6 +149,10 @@ pub async fn export(
 mod tests {
     #[tokio::test]
     async fn studio_privacy_export_erasure_preserves_audit_and_disables_owner() {
+        let _ = dl_community_clips::rights::evidence::initialize(
+            &format!("1;1:{}", "31".repeat(32)),
+            &format!("1;1:{}", "42".repeat(32)),
+        );
         let db = dl_central_db::test_pool().await.unwrap();
         let p = db.pool();
         sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true),('456','99',false)").execute(p).await.unwrap();

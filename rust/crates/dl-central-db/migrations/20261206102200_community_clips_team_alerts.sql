@@ -1,5 +1,3 @@
--- Durable, private team inbox, independent of the publication/outbox worker.
--- Only opaque event/object IDs and fixed categories; no creator or provider metadata.
 CREATE TABLE community_clips.team_alerts (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  kind text NOT NULL CHECK(kind IN ('grant.revoked','clip.blocked','project.blocked','publication.failed','publication.uncertain','rights.incident')),

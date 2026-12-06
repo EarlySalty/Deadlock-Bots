@@ -1,5 +1,3 @@
-//! Purpose-specific key ring for Scout ACK receipts. The caller supplies the
-//! protected Infisical/KMS snapshot; no environment fallback or default key.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;

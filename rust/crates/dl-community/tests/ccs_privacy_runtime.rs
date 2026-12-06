@@ -1,4 +1,3 @@
-//! Actual legacy Rust export/erasure path under the restricted DB runtime role.
 #![allow(clippy::unwrap_used)]
 use dl_community::privacy::{delete_user_data, export_user_data};
 use sqlx::postgres::PgPoolOptions;

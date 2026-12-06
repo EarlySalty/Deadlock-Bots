@@ -1,6 +1,3 @@
-//! Distinct keyed actor/creator evidence projections, not anonymization.
-//! The historical grant event remains immutable during expand. No raw identity
-//! is reconstructed from a tag; no optional identity vault until approved.
 use crate::{contract::Error, store::db};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -117,8 +114,6 @@ impl Ring {
         )
     }
 }
-/// Two independently provisioned secrets, identical key bytes across versions
-/// or roles are rejected. A missing/invalid ring cannot authorize new grants.
 pub fn initialize(actor: &str, creator: &str) -> Result<(), Error> {
     let mut used = BTreeSet::new();
     let actor = Ring::parse(actor, &mut used)?;
@@ -127,8 +122,6 @@ pub fn initialize(actor: &str, creator: &str) -> Result<(), Error> {
         .map_err(|_| Error::Forbidden)
 }
 
-/// Operation-scoped I2 binding, distinct from grant-event lookup and MAC
-/// purposes. Pin the original version for a resumed operation.
 pub(crate) fn intent_binding(
     creator: bool,
     version: Option<i32>,
@@ -262,8 +255,6 @@ async fn project_role(
     }
     Ok(())
 }
-/// Called inside the same transaction as a new grant/receipt, after inserting
-/// its immutable event. Safety revocations can instead be projected later.
 pub async fn project_event(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -309,7 +300,6 @@ pub async fn project_event(
     }
     Ok(())
 }
-/// Verify every stored key version, not just the presence of a projection.
 pub async fn verify_event(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -404,8 +394,6 @@ pub async fn verify_grant(
         .bind(guild).bind(grant).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::NotFound)?;
     verify_event(tx, guild, event).await
 }
-/// Resume on missing active-version projections. Do not advance a cursor past
-/// failed events; existing immutable events and new concurrent writes stay visible.
 pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
     let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let mut tx = pool.begin().await.map_err(db)?;
@@ -428,9 +416,6 @@ pub async fn backfill_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
     Ok(ids.len())
 }
 
-/// Restricted minimization worker. The connection must belong to the
-/// dedicated minimizer principal, and no policy is active by default.
-/// Verify both roles cryptographically before the identity-only SQL contract.
 pub async fn minimize_erased_batch(pool: &PgPool, limit: i64) -> Result<usize, Error> {
     let keys = KEYS.get().ok_or(Error::Forbidden)?;
     let mut tx = pool.begin().await.map_err(db)?;
@@ -497,9 +482,6 @@ pub async fn minimize_erased_batch(pool: &PgPool, limit: i64) -> Result<usize, E
     Ok(count)
 }
 
-/// Projection-level erasure disposition. Existing raw event association is
-/// used only while the additive schema is in expand. This does NOT revoke a
-/// creator merely because a different actor requested erasure.
 pub async fn mark_erased(tx: &mut Transaction<'_, Postgres>, subject: &str) -> Result<(), Error> {
     for role in [Role::Actor, Role::Creator] {
         let table = role.table();
@@ -517,8 +499,6 @@ pub async fn mark_erased(tx: &mut Transaction<'_, Postgres>, subject: &str) -> R
     }
     Ok(())
 }
-/// Minimal role-specific authenticated subject lookup; no digest or other
-/// participant identity is included. Raw fallback only during expand.
 pub async fn export_subject(pool: &PgPool, subject: &str) -> Result<Vec<serde_json::Value>, Error> {
     let mut tx = pool.begin().await.map_err(db)?;
     sqlx::query("SELECT community_clips.lock_privacy_read_fence()")

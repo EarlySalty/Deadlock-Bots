@@ -1,5 +1,3 @@
-//! Shared protected voting-key composition. No client or default keys.
-//! Voter erasure uses the same transaction and privacy fence as grant erasure.
 use crate::{
     contract::Error,
     store::{db, delta_web_voting::VoterKeys},
@@ -50,9 +48,6 @@ pub fn initialize_voters(protected_snapshot: &str) -> Result<(), Error> {
 pub fn voters() -> Option<Arc<VoterKeys>> {
     VOTERS.get().cloned()
 }
-/// Must run inside the caller's exclusive privacy-fence transaction. An
-/// absent pre-expand schema is compatible; an unavailable key with ballots
-/// is not success and the caller must retain the pending erasure.
 pub async fn erase_voter(tx: &mut Transaction<'_, Postgres>, subject: &str) -> Result<(), Error> {
     if !subject.starts_with("discord:") {
         return Ok(());

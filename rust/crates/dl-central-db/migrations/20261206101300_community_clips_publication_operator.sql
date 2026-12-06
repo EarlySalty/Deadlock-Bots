@@ -1,4 +1,3 @@
--- Operator requests are durable, generation-bound, and separate from effect leases.
 CREATE TABLE community_clips.publication_reviews (
  guild_id text NOT NULL, publication_id uuid NOT NULL, review_id uuid NOT NULL,
  generation bigint NOT NULL CHECK(generation>=0),
@@ -20,8 +19,6 @@ CREATE TABLE community_clips.publication_policy_requests (
  PRIMARY KEY(guild_id,publication_id,generation,action),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
--- An open incident of the same reason is one work item, even if multiple
--- triggers detect it. Keep resolved historical rows and distinct reasons.
 CREATE FUNCTION community_clips.deduplicate_publication_incident() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM 1 FROM community_clips.guild_settings WHERE guild_id=NEW.guild_id FOR UPDATE;
@@ -29,9 +26,6 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE TRIGGER deduplicate_publication_incident BEFORE INSERT ON community_clips.rights_incidents FOR EACH ROW EXECUTE FUNCTION community_clips.deduplicate_publication_incident();
--- Final private/unlisted publications are historical successes, not active
--- staging. Rights-loss still creates a takedown task via the clip trigger.
--- Never let a cancelled/no-effect project remain permanently publishing.
 CREATE FUNCTION community_clips.publication_project_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.state IN ('cancelled','uncertain','failed') AND NEW.state IS DISTINCT FROM OLD.state THEN

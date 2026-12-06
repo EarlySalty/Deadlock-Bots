@@ -1,4 +1,3 @@
-//! Manual external API rejects non-authorized link providers before resolver or DB I/O.
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},

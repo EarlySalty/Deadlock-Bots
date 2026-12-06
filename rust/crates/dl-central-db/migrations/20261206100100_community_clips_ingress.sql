@@ -1,6 +1,3 @@
--- v1 additive ingress proof, central eligibility latch, durable receipts.
--- An old auto grant can retain rights for existing clips after disconnect;
--- only the explicit new opt-in is current for future ingestion.
 ALTER TABLE community_clips.effective_grants ADD COLUMN ingest_current boolean NOT NULL DEFAULT true;
 DROP INDEX community_clips.community_clip_active_grant;
 CREATE UNIQUE INDEX community_clip_active_grant ON community_clips.effective_grants(guild_id,creator_id,mode) WHERE status='active' AND ingest_current AND scope_source_id IS NULL;
@@ -20,7 +17,6 @@ CREATE TABLE community_clips.ingress_receipts (
 CREATE TABLE community_clips.erased_subjects (
  subject_hash bytea PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now()
 );
--- Lock order: global privacy fence, then guild row(s), then domain rows.
 CREATE FUNCTION community_clips.lock_privacy_fence() RETURNS void LANGUAGE sql AS $$
  SELECT pg_advisory_xact_lock(hashtextextended('community-clips:privacy-fence:v1',0))
 $$;
@@ -31,8 +27,6 @@ CREATE TABLE community_clips.erasure_blocks (
 );
 CREATE FUNCTION community_clips.subject_hash(s text) RETURNS bytea
  LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT sha256(convert_to('community-clips:erasure:v1:'||s,'UTF8')) $$;
--- The trusted membership feed is ordered by observation time. Rejoin never
--- restores auto eligibility; only a new explicit grant can set the latch.
 CREATE FUNCTION community_clips.observe_eligibility(g text,c text,e boolean,observed timestamptz)
 RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
@@ -49,7 +43,6 @@ BEGIN
  WHERE community_clips.creator_eligibility.observed_at<excluded.observed_at;
  RETURN FOUND;
 END $$;
--- DB guard on grants from Twitch; revocations must remain possible after disconnect.
 CREATE FUNCTION community_clips.guard_twitch_grant() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
@@ -75,8 +68,6 @@ BEGIN
 END $$;
 CREATE TRIGGER guard_twitch_grant BEFORE INSERT ON community_clips.grant_events
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_twitch_grant();
--- Raw B metadata never certifies an asset. The native probe in package E must
--- independently populate the media reference and asset=ready.
 CREATE FUNCTION community_clips.ingest_twitch(g text, eid uuid, req text, grant_ref uuid, grant_rev bigint,
  src jsonb, manual boolean, fingerprint bytea)
 RETURNS jsonb LANGUAGE plpgsql AS $$

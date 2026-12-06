@@ -1,6 +1,3 @@
-// I5: only explicit media_busy GET responses may be retried.
-// Preserve method/URL/credentials, never retry an upload, mutation, quota
-// response, unknown 503, or authorization failure. The server rechecks rights.
 const MAX_RETRIES = 4;
 const MAX_MS = 15_000;
 
@@ -16,7 +13,6 @@ function delayMs(response, nowWall) {
 }
 async function busy(response) {
   if (response.status !== 503 || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') || '')) return false;
-  // The error contract is tiny. Never buffer an arbitrary proxy error body.
   const copy = response.clone();
   const reader = copy.body?.getReader();
   if (!reader) return false;

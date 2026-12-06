@@ -1,4 +1,3 @@
--- Publication evidence is separate from workflow authorization. Never store raw lease tokens.
 CREATE TABLE community_clips.publication_lease_history (
  guild_id text NOT NULL, publication_id uuid NOT NULL, generation bigint NOT NULL CHECK(generation>0),
  token_hash bytea NOT NULL CHECK(octet_length(token_hash)=32),
@@ -7,13 +6,10 @@ CREATE TABLE community_clips.publication_lease_history (
  PRIMARY KEY(guild_id,publication_id,generation),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
--- Old leases have no effect marker; conservatively treat them as possibly started.
 INSERT INTO community_clips.publication_lease_history(guild_id,publication_id,generation,token_hash,phase,effect_started)
  SELECT p.guild_id,p.publication_id,p.lease_generation,i.lease_token_hash,i.phase,true
  FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id)
  WHERE p.lease_generation>0 AND octet_length(i.lease_token_hash)=32 AND i.phase IN ('upload','poll','publish');
--- Capture every issued proof atomically with the lease, including callers of the
--- existing lease API. Reusing a generation with a different proof is forbidden.
 CREATE FUNCTION community_clips.remember_publication_lease() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE n bigint;
 BEGIN
@@ -59,7 +55,6 @@ CREATE TABLE community_clips.publication_takedowns (
  PRIMARY KEY(guild_id,publication_id,video_id,reason_code),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
--- Apply the quarantine fence to every consumer of the shared DB gate.
 ALTER FUNCTION community_clips.publication_use_gate(text,uuid) RENAME TO publication_use_gate_pre_recovery;
 CREATE FUNCTION community_clips.publication_use_gate(g text,p uuid) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
@@ -72,8 +67,6 @@ DO $$ BEGIN
    GRANT EXECUTE ON FUNCTION community_clips.publication_use_gate(text,uuid) TO deadlock;
  END IF;
 END $$;
--- Task creation is not a deletion or a legal decision. Never automatically delete
--- an external video, including a video currently reported as private.
 CREATE FUNCTION community_clips.publication_fence_task() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.lease_generation>OLD.lease_generation AND NEW.state IN ('cancelled','uncertain') THEN
@@ -96,7 +89,6 @@ BEGIN
 END $$;
 CREATE TRIGGER publication_fence_task AFTER UPDATE ON community_clips.publications
  FOR EACH ROW EXECUTE FUNCTION community_clips.publication_fence_task();
--- A staged video with a known identity is not a confirmed cancellation.
 CREATE FUNCTION community_clips.publication_fence_state() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.state='cancelled' AND OLD.state<>'cancelled' AND NEW.video_id IS NOT NULL THEN NEW.state:='uncertain'; END IF;
@@ -104,8 +96,6 @@ BEGIN
 END $$;
 CREATE TRIGGER publication_fence_state BEFORE UPDATE ON community_clips.publications
  FOR EACH ROW EXECUTE FUNCTION community_clips.publication_fence_state();
--- Includes already-public publications, which the original revocation trigger
--- intentionally leaves in their historical state.
 CREATE FUNCTION community_clips.publication_clip_takedown() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF OLD.rights IN ('active','pending') AND NEW.rights NOT IN ('active','pending') THEN
@@ -134,7 +124,6 @@ BEGIN
 END $$;
 CREATE TRIGGER publication_erasure_takedown AFTER INSERT ON community_clips.privacy_deliveries
  FOR EACH ROW EXECUTE FUNCTION community_clips.publication_erasure_takedown();
--- Registry: video references can identify a creator indirectly; policy remains open.
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES
  ('community_clips','publication_lease_history','token_hash','content_hash','retain_audit','retain_hash_only','dl-community-clips','generation-bound evidence proof; never raw token'),

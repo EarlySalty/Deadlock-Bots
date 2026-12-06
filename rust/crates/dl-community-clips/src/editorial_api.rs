@@ -1,6 +1,3 @@
-//! v1 external API for the dedicated community admin host. The host must
-//! inject a freshly authenticated Actor after session, Origin/CSRF and member
-//! lookup; this module deliberately does not trust the operator dashboard.
 use crate::{
     contract::*,
     editor::{ClipFilter, Command, Editor, PublishRequest, VotePlace},

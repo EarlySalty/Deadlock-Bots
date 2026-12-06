@@ -1,4 +1,3 @@
-//! Persistence for consent and rights intents. Every operation scopes by guild.
 use crate::{contract::*, rights::*};
 use sqlx::{Acquire, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -37,8 +36,6 @@ impl Store {
         }
         Ok(tx)
     }
-    /// Shared privacy and tenant locks: readers coexist; existing exclusive
-    /// writers/erasure still fence every snapshot. Never upgrade this lock.
     pub(crate) async fn read_lock(
         &self,
         guild: &Snowflake,
@@ -60,8 +57,6 @@ impl Store {
         }
         Ok(tx)
     }
-    /// Legacy grant shape lacks explicit age, third-party and scope assent.
-    /// It cannot authorize either a new grant or an unverified positive replay.
     pub async fn grant(
         &self,
         _actor: &Actor,
@@ -70,7 +65,6 @@ impl Store {
     ) -> Result<Uuid, Error> {
         Err(Error::Rights)
     }
-    /// Self-revoke remains available even with the feature kill switch off.
     pub async fn revoke(&self, actor: &Actor, grant_id: Uuid, key: &str) -> Result<(), Error> {
         valid_key(key)?;
         let creator = actor.creator_id.as_ref().ok_or(Error::Forbidden)?;
@@ -111,8 +105,6 @@ impl Store {
         }
         tx.commit().await.map_err(db)
     }
-    /// Clip-level withdrawal is available to the licensor even when disabled.
-    /// Incident blocking requires the configured owner or narrow moderator.
     pub async fn withdraw_clip(
         &self,
         actor: &Actor,
@@ -175,8 +167,6 @@ impl Store {
         tx.commit().await.map_err(db)?;
         u64::try_from(next).map_err(|_| Error::Storage)
     }
-    /// The caller persists the intent and commits in this same transaction.
-    /// Never hold this transaction over an external effect.
     pub async fn project_gate(
         &self,
         actor: &Actor,

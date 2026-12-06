@@ -1,4 +1,3 @@
-//! Community Clip Studio v1. No live effects or implicit feature activation.
 pub mod adapter;
 pub mod central;
 pub mod contract;

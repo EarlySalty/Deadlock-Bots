@@ -145,8 +145,14 @@ fn poll_limit_no_silent_truncation_no_rewards() {
 async fn panel_announce_poll_idempotent_across_event_ids() {
     let s = settings();
     let m = Mock::default();
-    assert_eq!(publish_panel_mode(&s, &m, 1, true).await, Ok(Delivery::Done));
-    assert_eq!(publish_panel_mode(&s, &m, 1, true).await, Ok(Delivery::Done));
+    assert_eq!(
+        publish_panel_mode(&s, &m, 1, true).await,
+        Ok(Delivery::Done)
+    );
+    assert_eq!(
+        publish_panel_mode(&s, &m, 1, true).await,
+        Ok(Delivery::Done)
+    );
     let mut e = announcement(2);
     assert_eq!(
         announce(&s, &e, &m).await,
@@ -167,11 +173,23 @@ async fn retry_known_no_effect_but_not_uncertain() {
     let s = settings();
     let m = Mock::default();
     *m.next.lock().unwrap() = Some(Outcome::Retry);
-    assert_eq!(publish_panel_mode(&s, &m, 1, true).await, Ok(Delivery::Retry));
-    assert_eq!(publish_panel_mode(&s, &m, 1, true).await, Ok(Delivery::Done));
+    assert_eq!(
+        publish_panel_mode(&s, &m, 1, true).await,
+        Ok(Delivery::Retry)
+    );
+    assert_eq!(
+        publish_panel_mode(&s, &m, 1, true).await,
+        Ok(Delivery::Done)
+    );
     *m.next.lock().unwrap() = Some(Outcome::Uncertain);
-    assert_eq!(publish_panel_mode(&s, &m, 2, true).await, Ok(Delivery::NeedsReconcile));
-    assert_eq!(publish_panel_mode(&s, &m, 2, true).await, Ok(Delivery::NeedsReconcile));
+    assert_eq!(
+        publish_panel_mode(&s, &m, 2, true).await,
+        Ok(Delivery::NeedsReconcile)
+    );
+    assert_eq!(
+        publish_panel_mode(&s, &m, 2, true).await,
+        Ok(Delivery::NeedsReconcile)
+    );
     assert_eq!(m.effects.lock().unwrap().len(), 3);
 }
 #[tokio::test]
@@ -276,7 +294,11 @@ async fn explicit_website_cutover_fences_old_modal_without_import() {
         dispatch_adapter::dispatch(&a, PANEL_ID, &ready).await,
         dispatch_adapter::Response::Ephemeral(WEB_SUBMISSION_NOTICE)
     );
-    for legacy in ["clip_submit_btn_v1", "clip_vote_select_v1:42", "ccs:v1:form:ddc-v1"] {
+    for legacy in [
+        "clip_submit_btn_v1",
+        "clip_vote_select_v1:42",
+        "ccs:v1:form:ddc-v1",
+    ] {
         assert_eq!(
             dispatch_adapter::dispatch(&a, legacy, &ready).await,
             dispatch_adapter::Response::NotHandled
@@ -287,7 +309,10 @@ async fn explicit_website_cutover_fences_old_modal_without_import() {
         dispatch_adapter::error_reply(Error::Disabled)
     );
     let m = Mock::default();
-    assert_eq!(publish_panel_mode(&s, &m, 1, false).await, Err(Error::Disabled));
+    assert_eq!(
+        publish_panel_mode(&s, &m, 1, false).await,
+        Err(Error::Disabled)
+    );
     assert!(m.effects.lock().unwrap().is_empty());
 }
 #[tokio::test]

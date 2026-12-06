@@ -1,6 +1,3 @@
-//! Composition against MEDIA's delta_media_submission and PRIVACY's
-//! submit_attested. This module is registered by the integration patch only
-//! when both authorities are present. No second storage or consent pipeline.
 use super::{a, delta_web_submit as web, e, Runtime};
 use a::{
     contract::{CreatorId, Credit, Error, Snowflake},

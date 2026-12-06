@@ -1,6 +1,3 @@
-//! Website voting. All data changes use the same privacy and guild locks as
-//! editorial/rights operations. Neither the browser nor an outbox hint may
-//! assert publication visibility, candidate identity or voter identity.
 use super::{
     db,
     delta_web_permissions::{check_actor, Action},
@@ -58,12 +55,8 @@ fn rank(mut rows: Vec<(Uuid, i32, i64)>, rule: TieRule) -> Vec<Rank> {
         })
         .collect()
 }
-/// Must be implemented by PRIVACY, with protected key custody, purpose/contest
-/// separation, stable replay across rotation and erasure under the same fence.
-/// No default/test key in product. Never deserialize a voter key from HTTP.
 #[async_trait::async_trait]
 pub trait VoterIdentity: Send + Sync {
-    /// Must return an approved positive key version; never from client input.
     async fn active_key_version(&self) -> Result<i32, Error>;
     async fn voter_key(
         &self,
@@ -73,9 +66,6 @@ pub trait VoterIdentity: Send + Sync {
         key_version: i32,
     ) -> Result<[u8; 32], Error>;
 }
-/// A concrete protected identity adapter. Key bytes are injected through the
-/// authorized secret manager by QA; never serialized, logged or derived from
-/// a public identifier. A contest pins a key version for its whole lifetime.
 pub struct VoterKeys {
     active: i32,
     keys: std::collections::BTreeMap<i32, [u8; 32]>,
@@ -117,10 +107,6 @@ impl VoterKeys {
         mac.update(contest.as_bytes());
         Ok(mac.finalize().into_bytes().into())
     }
-    /// I3 integration hook, called exclusively inside PRIVACY's existing
-    /// exclusive subject/guild transaction. Missing historical keys are a
-    /// retryable erasure blocker, never a silent success. No raw subject
-    /// enters the ballot table or the return value.
     pub async fn erase_ballots(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -196,8 +182,6 @@ async fn member_gate(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> Resul
     }
     Ok(())
 }
-/// Exact durable public event, not client-supplied video state or a scheduling
-/// intent. A new event must match the authoritative current publication tuple.
 pub async fn open_from_confirmation(
     store: &Store,
     actor: &Actor,
@@ -287,10 +271,6 @@ async fn open_locked(
     Ok(Some(id))
 }
 
-/// Trusted fanout entry point. No synthetic owner identity, client policy or
-/// public URL is authority. The leased announcement, current confirmation and
-/// approved cutover select a durable mode in one privacy/guild transaction.
-/// A stopped website after cutover defers delivery instead of starting a poll.
 pub async fn announcement_mode(
     store: &Store,
     guild: &Snowflake,
@@ -419,8 +399,6 @@ pub async fn list(store: &Store, actor: &Actor) -> Result<Value, Error> {
     Ok(json!({"items":contests}))
 }
 
-/// Editorial setup reads only durable confirmations and approved policies.
-/// A public URL or an outbox hint on its own is never sufficient.
 pub async fn manage_view(store: &Store, actor: &Actor) -> Result<Value, Error> {
     let g = actor.guild_id.as_str();
     let mut tx = store.read_lock(&actor.guild_id).await?;

@@ -1,7 +1,3 @@
-//! Native Discord transition: the same current assent, erasure fence and
-//! positive MEDIA review are required as for WEB. The old request shape
-//! cannot mint a new grant. No native intake cutoff until the separately
-//! verified owner/ops cutover, and already staged requests may finish safely.
 use super::{CanonicalSubmission, ReviewedAsset, Submission};
 use crate::{
     contract::Error,
@@ -73,8 +69,6 @@ async fn eligible(
     }
     att.require_current(tx, guild, &att.license_version).await
 }
-/// Called from signed gateway modal only, after canonical Discord import.
-/// Stage is not a grant/clip or approval and may not publish or serve preview.
 pub async fn stage(
     pool: &PgPool,
     actor: &Actor,
@@ -120,8 +114,6 @@ pub async fn stage(
     tx.commit().await.map_err(db)?;
     Ok(op.to_string())
 }
-/// Read-only lost-response recovery: the exact staged consent and receipt must
-/// still describe an active grant and clip. No new grant or effect.
 pub async fn committed_status(
     pool: &PgPool,
     actor: &Actor,
@@ -185,9 +177,6 @@ pub async fn committed_status(
     Ok(result)
 }
 
-/// Explicitly attested, independently reviewed native completion.
-/// The host obtains fresh membership for both actors and the ReviewedAsset
-/// from E's reputation-required scanned file, not from request JSON.
 pub async fn finish(
     pool: &PgPool,
     actor: &Actor,

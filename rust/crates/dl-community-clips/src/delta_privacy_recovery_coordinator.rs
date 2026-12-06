@@ -1,7 +1,3 @@
-//! Coordination of the existing canonical journal and recovery ports.
-//! This module does not sign terminal checkpoints or release the fence.
-//! Archive credentials and both independently authenticated checkpoints
-//! must come from the approved recovery authority, outside the restored DB.
 use super::{
     scout_journal::{self, SealingKeys},
     twitch_recovery::{self, CoordinatorKeys, ScoutCommitProof, SignedScoutPlan},
@@ -11,10 +7,6 @@ use crate::{contract::Error, store::db};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Read only a committed, consistent source snapshot using a dedicated
-/// archiver connection. The durable file prefix may survive a failed
-/// transaction or process; the next run revalidates it against the source.
-/// No terminal checkpoint is manufactured from a local high-water mark.
 pub async fn archive_committed_prefix(
     source: &PgPool,
     journal: &FileJournal<'_>,
@@ -31,17 +23,12 @@ pub async fn archive_committed_prefix(
     Ok(appended)
 }
 
-/// Transport for the existing B recovery adapter. It must use its
-/// independently authorized recovery principal, not a runtime account.
-/// The response is untrusted until verified with B's public signing key.
 #[async_trait::async_trait]
 pub trait TwitchRecoveryTransport: Send + Sync {
     async fn apply_signed_plan(&self, body: &[u8], tag: &[u8])
         -> Result<(Vec<u8>, Vec<u8>), Error>;
 }
 
-/// Result is deliberately scoped to implemented consumers, not a complete
-/// coverage attestation and not a token accepted by a fence-release port.
 pub struct SupportedDomainProof {
     pub restore_id: Uuid,
     pub central_backup_id: Uuid,
@@ -61,11 +48,6 @@ pub struct RecoveryInputs<'a> {
     pub coordinator_keys: &'a CoordinatorKeys,
 }
 
-/// Both archive ranges must be externally pinned before any domain replay.
-/// A commits its exact original-event receipts; B then commits its own
-/// batch and signs the proof. A lost response is retried with the same
-/// deterministic plan. No DB transaction is held across the B transport.
-/// On any error, already durable receipts remain, while the fence stays shut.
 pub async fn replay_supported_domains(
     central_db: &PgPool,
     input: &RecoveryInputs<'_>,

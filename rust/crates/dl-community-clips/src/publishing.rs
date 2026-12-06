@@ -1,4 +1,3 @@
-//! Publication intent/lease ledger. No platform client or external side effect.
 use crate::{
     contract::*,
     editor::{self, PublishRequest},
@@ -231,9 +230,6 @@ impl Publisher {
         }
         Ok(tx)
     }
-    /// The verified host must check fresh membership and the explicit action
-    /// permission. Until the shared I1 policy is wired, only the configured owner
-    /// can approve or change a publication. No legacy moderator/admin fallback.
     pub async fn schedule_command(
         &self,
         guild: &Snowflake,
@@ -409,8 +405,6 @@ impl Publisher {
         Ok(result)
     }
 
-    /// Current redacted schedule projection; permission is checked in the
-    /// same privacy/tenant transaction, not inferred from UI preflight.
     pub async fn schedule_view(
         &self,
         guild: &Snowflake,
@@ -455,7 +449,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(data)
     }
-    /// Renew only the same live, rights-authorized operation; never create or revive a lease.
     pub async fn renew(
         &self,
         guild: &Snowflake,
@@ -492,8 +485,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(until)
     }
-    /// Visible bounded same-session quota wait. This does not renew or revive
-    /// the lease. F retains the session and checks the provider offset on resume.
     pub async fn quota_wait(
         &self,
         guild: &Snowflake,
@@ -532,8 +523,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(json!({"accepted":true,"duplicate":false,"retry_not_before":until}))
     }
-    /// Leases exactly one operation. Expired upload/public intents are uncertain,
-    /// not automatically re-uploaded or publicly released again.
     pub async fn claim(&self, guild: &Snowflake) -> Result<Value, Error> {
         let mut tx = self.lock(guild).await?;
         let g = guild.as_str();
@@ -613,7 +602,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(json!([job]))
     }
-    /// Check immediately before an effect, with a persisted intent already leased.
     pub async fn gate(
         &self,
         guild: &Snowflake,
@@ -661,8 +649,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(effect_allowed)
     }
-    /// Fresh host membership is checked before this call; recheck the actual
-    /// role, tenant, generation and erasure fence inside the transaction.
     pub async fn operator_action(
         &self,
         guild: &Snowflake,
@@ -941,8 +927,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(result)
     }
-    /// One bounded read-only visibility check per guild. It never grants a
-    /// publication lease, authorizes a remote mutation or exposes an asset.
     pub async fn visibility_jobs(&self, guild: &Snowflake) -> Result<Value, Error> {
         let mut tx = self.lock(guild).await?;
         let g = guild.as_str();
@@ -977,8 +961,6 @@ impl Publisher {
         Ok(json!(jobs))
     }
 
-    /// Accept only the current task and exact current remote binding. An
-    /// observation is diagnostic evidence, never a workflow transition.
     pub async fn visibility_result(
         &self,
         guild: &Snowflake,
@@ -1058,7 +1040,6 @@ impl Publisher {
         Ok(json!({"accepted":true,"duplicate":false}))
     }
 
-    /// Read-only reconciliation tasks; no mutation lease, token or asset URI.
     pub async fn review_jobs(&self, guild: &Snowflake) -> Result<Value, Error> {
         let (mut tx, _) = self.lock_any(guild).await?;
         let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('review_id',r.review_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'video_id',r.video_id,'source_generation',r.source_generation,'target_channel_ref',p.target_channel_ref) FROM community_clips.publication_reviews r JOIN community_clips.publications p USING(guild_id,publication_id) WHERE r.guild_id=$1 AND r.generation=p.lease_generation AND (r.video_id IS NULL OR r.video_id=p.video_id) AND r.observed_at IS NULL ORDER BY r.requested_at LIMIT 1")
@@ -1202,7 +1183,6 @@ impl Publisher {
         tx.commit().await.map_err(db)?;
         Ok(json!({"acknowledged":true,"duplicate":false,"review_id":review}))
     }
-    /// Only separately approved tasks are delivered; no route can approve them.
     pub async fn policy_jobs(&self, guild: &Snowflake) -> Result<Value, Error> {
         let (mut tx, _) = self.lock_any(guild).await?;
         let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('request_id',r.request_id,'guild_id',r.guild_id,'publication_id',r.publication_id,'generation',r.generation,'source_generation',r.source_generation,'action',r.action,'video_id',r.video_id,'target_channel_ref',p.target_channel_ref,'cutoff',a.cutoff) || CASE WHEN r.automatic_failure_event IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('automatic_failure',jsonb_build_object('event_id',r.automatic_failure_event,'manifest_hash',p.manifest_hash,'final_asset',jsonb_build_object('asset_ref',u.asset_ref,'bytes',u.bytes,'sha256',u.sha256),'thumbnail_asset',CASE WHEN th.upload_id IS NULL THEN NULL ELSE jsonb_build_object('asset_ref',th.asset_ref,'bytes',th.bytes,'sha256',th.sha256) END)) END FROM community_clips.publication_policy_requests r JOIN community_clips.publication_policy_approvals a USING(guild_id,request_id) JOIN community_clips.publications p USING(guild_id,publication_id) JOIN community_clips.publication_quarantines q USING(guild_id,publication_id) JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE r.guild_id=$1 AND r.action IN ('erase','compensate') AND q.released_at IS NULL AND r.source_generation=q.generation AND p.lease_generation=r.generation AND p.state IN ('uncertain','cancelled','failed','private','public') AND (r.action='erase' OR (p.state IN ('uncertain','cancelled','failed') AND r.video_id=p.video_id AND NOT EXISTS(SELECT 1 FROM community_clips.publication_evidence e WHERE e.guild_id=r.guild_id AND e.publication_id=r.publication_id AND e.observed_visibility IN ('public','unlisted')))) AND (r.automatic_failure_event IS NULL OR community_clips.delta_media_failed_compensation_eligible(r.guild_id,r.publication_id,r.generation,r.automatic_failure_event)) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_policy_receipts d WHERE (d.guild_id,d.request_id)=(r.guild_id,r.request_id)) ORDER BY r.requested_at LIMIT 1")
@@ -1251,8 +1231,6 @@ impl Publisher {
     pub async fn result(&self, event: Event) -> Result<Value, Error> {
         self.result_inner(event, false).await
     }
-    /// Global runtime off: accept only evidence, even if the DB flag was not
-    /// disabled yet. This route cannot advance workflow or announce.
     pub async fn evidence(&self, event: Event) -> Result<Value, Error> {
         self.result_inner(event, true).await
     }

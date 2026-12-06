@@ -1,5 +1,3 @@
-// Shared Studio adapter. Server projection, permission, revision and generation
-// are authoritative; never infer a successful external publication from a request.
 const operations=new Map();
 export function mountPublicationControl(root,id,csrf,cap,isCurrent,refresh){
   if(!/^[0-9a-f-]{36}$/i.test(id)||!cap?.read)return;

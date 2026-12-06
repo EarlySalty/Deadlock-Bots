@@ -1,8 +1,4 @@
--- YouTube video IDs identify one external object across channel references.
--- Fail migration on pre-existing contradictory assignments; never choose a winner.
 CREATE UNIQUE INDEX publication_remote_identity_global ON community_clips.publications(platform,video_id) WHERE video_id IS NOT NULL;
--- Distinct rights incidents remain separate; do not create a generic duplicate
--- when the explicit revoke/withdraw or lease-expiry path records its own reason.
 CREATE OR REPLACE FUNCTION community_clips.publication_fence_task() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.lease_generation>OLD.lease_generation AND NEW.state IN ('cancelled','uncertain') THEN

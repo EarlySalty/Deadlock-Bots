@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use dl_discord::dm_gate::{DM_OPTOUT_CUSTOM_ID, DmIntent, attach_optout_button};
-use serde_json::{Map, Value, json};
+use dl_discord::dm_gate::{attach_optout_button, DmIntent, DM_OPTOUT_CUSTOM_ID};
+use serde_json::{json, Map, Value};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -77,7 +77,7 @@ fn optout_button_is_attached_once() {
 #[cfg(feature = "testing")]
 mod db {
     use dl_central_db::testing::test_pool;
-    use dl_discord::dm_gate::{DmError, DmIntent, check_dm_allowed};
+    use dl_discord::dm_gate::{check_dm_allowed, DmError, DmIntent};
 
     async fn setup_keys(pool: &sqlx::PgPool) {
         static INIT: std::sync::Once = std::sync::Once::new();
@@ -123,11 +123,9 @@ mod db {
         .await
         .expect("feature opt-out");
 
-        assert!(
-            dl_central_db::is_dm_opted_out(pool, user_id)
-                .await
-                .expect("read global opt-out")
-        );
+        assert!(dl_central_db::is_dm_opted_out(pool, user_id)
+            .await
+            .expect("read global opt-out"));
         assert!(matches!(
             check_dm_allowed(Some(pool), user_id, DmIntent::Proactive("voice_feedback")).await,
             Err(DmError::OptedOut)
@@ -242,29 +240,38 @@ mod db {
                 .unwrap()
         );
         assert!(opted_out(pool, button).await);
-        assert!(
-            dl_central_db::dm_optout::confirm_dm_opt_in(pool, button, &generation, &generation)
-                .await
-                .unwrap()
-        );
+        assert!(dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
         assert!(
             !opted_out(pool, button).await,
             "undo removes the global flag"
         );
 
-        assert!(
-            dl_central_db::dm_optout::confirm_dm_opt_in(pool, button, &generation, &generation)
-                .await
-                .unwrap()
-        );
+        assert!(dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
         dl_central_db::set_dm_opted_out(pool, button, "dm_optout_button")
             .await
             .unwrap();
-        assert!(
-            !dl_central_db::dm_optout::confirm_dm_opt_in(pool, button, &generation, &generation)
-                .await
-                .unwrap()
-        );
+        assert!(!dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
         assert!(opted_out(pool, button).await);
         let erased = 5_004_u64;
         exec(pool, kv_on, erased).await;

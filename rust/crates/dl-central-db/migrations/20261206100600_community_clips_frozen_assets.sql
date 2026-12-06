@@ -1,5 +1,3 @@
--- Proposed additive A migration (coordinate version 20261206100600 with A).
--- Intent refers to stable verified-upload rows; do not mutate their identities.
 CREATE FUNCTION community_clips.immutable_verified_upload_identity() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

@@ -1,7 +1,3 @@
-//! Explicit provider adapters. No URL guessing or extraction from web pages.
-//! Twitch uses only the documented Helix metadata and download endpoints.
-//! YouTube and Medal require an approved original-byte adapter; no generic
-//! scraping implementation or live configuration is provided.
 use crate::worker::{ProviderEvidence, ProviderOriginalAdapter};
 use crate::{
     ingress::{authorized_original, pin_addresses, Provider, ProviderReference},
@@ -12,8 +8,6 @@ use serde_json::Value;
 use std::{io::Read, net::ToSocketAddrs};
 use url::Url;
 
-/// Trusted size probe for the exact URL returned by the authorized API.
-/// The production implementation pins DNS and rejects redirects.
 pub trait OriginalSize: Send + Sync {
     fn bytes(&self, url: &Url) -> Result<u64>;
 }
@@ -69,9 +63,6 @@ impl OriginalSize for PinnedOriginalSize {
     }
 }
 
-/// Protected host configuration only; never deserialize this from HTTP.
-/// The caller must explicitly enable the approved Helix procedure and obtain
-/// scoped editor credentials. Do not derive hosts or credentials from URLs.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TwitchAccount {
@@ -105,10 +96,6 @@ impl ProviderOriginalAdapter for TwitchAccounts {
             .resolve_original(reference, expected_creator)
     }
 }
-/// Build the runtime registry without any network call. None is a deliberately
-/// disabled registry; malformed protected configuration fails closed. An
-/// explicitly approved set of accounts is routed by the verified broadcaster,
-/// never by a caller-selected token, editor ID or CDN hostname.
 pub fn twitch_registry(
     config: Option<&str>,
     max_bytes: u64,
@@ -147,10 +134,6 @@ pub fn twitch_registry(
     }])
 }
 
-/// Each instance is bound to one verified broadcaster and authorized editor
-/// credential. The host must obtain it from a scoped credential authority,
-/// never from submission JSON. API authorization is additionally enforced by
-/// Helix for the actual broadcaster/editor and download scope.
 pub struct TwitchHelix {
     base: Url,
     client_id: String,

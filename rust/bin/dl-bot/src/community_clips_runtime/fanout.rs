@@ -1,4 +1,3 @@
-//! Single A outbox claim loop; each concrete consumer has a durable receipt.
 use super::{a, a_media_consumer::Lifecycle, discord_clips, DiscordAdapter};
 use a::{
     contract::Error,

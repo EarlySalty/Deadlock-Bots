@@ -1,5 +1,3 @@
-//! O4 deadline computation. A policy decision never deletes media by itself;
-//! E must recheck the decision revision, shared refs, leases, and safety fence.
 use crate::{contract::Error, store::db};
 use chrono::{DateTime, Duration, Months, Utc};
 use sqlx::{Postgres, Transaction};
@@ -53,15 +51,11 @@ pub struct Facts {
     pub kind: DataKind,
     pub subject_revision: i64,
     pub rights: RightsState,
-    /// Actual authoritative event for this datakind, not a last-access time.
     pub anchor: Option<DateTime<Utc>>,
-    /// For published evidence, all relevant publications must have ended.
     pub publication_still_public: bool,
     pub active_need: Option<ProjectNeed>,
     pub hold: Option<Hold>,
     pub pending_ack: bool,
-    /// Only a verified purpose-specific explicit new consent may clear a
-    /// suppression or reimport fence. Membership and generic opt-in are not it.
     pub explicit_purpose_consent: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +83,6 @@ pub struct Policy {
     project_review_days: i64,
 }
 impl Policy {
-    /// No defaults for the proposed start points or unapproved policy.
     pub async fn load(tx: &mut Transaction<'_, Postgres>) -> Result<Self, Error> {
         let row:Option<(i64,i32)>=sqlx::query_as("SELECT revision,project_review_days FROM community_clips.retention_policies
         WHERE active AND approved_at IS NOT NULL AND unpublished_from_submission AND export_from_creation
@@ -199,9 +192,6 @@ impl Policy {
         decision(if now >= due { Due } else { RetainUntil }, Some(due))
     }
 }
-/// Authoritative original-media facts, evaluated in the caller's current
-/// privacy/guild transaction. Return one decision per reference: the physical
-/// executor may retire the asset only if ALL references authorize deletion.
 pub async fn original_decisions(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -295,8 +285,6 @@ pub async fn original_decisions(
     }
     Ok(decisions)
 }
-/// The exact stored export snapshot, not the mutable current project, is
-/// authoritative for ZIP rights. Unknown/missing snapshot facts never delete.
 pub async fn export_decision(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -345,8 +333,6 @@ pub async fn export_decision(
     ))
 }
 
-/// Conservative per-asset final/thumbnail retention: all uses need a confirmed
-/// publication anchor. Missing or unconfirmed use retains, not a guessed date.
 pub async fn final_decisions(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -427,16 +413,11 @@ async fn hold_for(
         expires_at,
     }))
 }
-/// When exact subject attribution cannot be proven, hold the whole tenant
-/// rather than dropping an object needed by a pending erasure delivery.
 async fn pending_for_guild(tx: &mut Transaction<'_, Postgres>, guild: &str) -> Result<bool, Error> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=$1 AND acked_at IS NULL)")
       .bind(guild).fetch_one(&mut **tx).await.map_err(db)
 }
 
-/// Derive the legal-evidence deadline from all actual grant uses. No caller
-/// may choose an earlier category, assume a provider takedown, or use an
-/// asset retirement timestamp as evidence of clip deletion.
 pub async fn evidence_decision(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
@@ -548,10 +529,6 @@ pub async fn evidence_decision(
     ))
 }
 
-/// Evaluate a persisted object, not caller-supplied rights or timestamps.
-/// Callers hold the existing privacy/guild fence throughout evaluation.
-/// A decision is not physical deletion authorization: MEDIA rechecks all
-/// references and leases; evidence/backup disposition uses its own executor.
 pub async fn object_decision(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,

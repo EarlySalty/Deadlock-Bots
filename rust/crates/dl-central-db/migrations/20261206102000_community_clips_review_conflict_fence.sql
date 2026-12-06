@@ -1,4 +1,3 @@
--- A contradictory authenticated observation cannot be resolved as a success.
 CREATE OR REPLACE FUNCTION community_clips.publication_terminal_recovery_gate(g text,p uuid) RETURNS boolean LANGUAGE sql AS $$
  SELECT EXISTS (
  SELECT 1 FROM community_clips.publications x JOIN community_clips.publication_intents i USING(guild_id,publication_id)

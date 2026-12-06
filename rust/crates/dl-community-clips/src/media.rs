@@ -1,4 +1,3 @@
-//! Trusted E attestation boundary; no client can certify files itself.
 use crate::{
     contract::*,
     rights::valid_native_media,

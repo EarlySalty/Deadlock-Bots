@@ -1,5 +1,3 @@
-//! PostgreSQL adapter for A's actual v1 outbox, publication ledger and C effect
-//! migration. No HTTP or transaction held across Discord writes.
 use super::dispatch_adapter::SettingsPort;
 use super::repo_bridge::{Authority, Authorized};
 use super::*;
@@ -56,17 +54,11 @@ impl SettingsPort for PgSettings {
     }
 }
 
-/// A/B supply authoritative fresh link lookup (no arbitrary actor in event).
-/// A verified Discord creator can map to itself only with fresh tenant
-/// identity verification; do not infer Twitch link from a username.
 #[async_trait]
 pub trait VerifiedLinks: Send + Sync {
     async fn linked_discord(&self, guild: &str, creator: &str) -> Result<Option<String>, Error>;
 }
 
-/// Use the existing verified Discord profile connection table; no new account
-/// mapping or display-name heuristic. For manual Discord creators, use the
-/// immutable discord:<id> subject. Check membership freshly via the bot REST API.
 pub struct PgVerifiedLinks {
     pub pool: PgPool,
     pub discord: Arc<dl_discord::DiscordAdapter>,
@@ -140,8 +132,6 @@ pub struct PgAuthority<L> {
 }
 
 impl<L: VerifiedLinks> PgAuthority<L> {
-    /// Only call with trusted guild/event/generation from A's leased worker.
-    /// Load exact envelope from the database; no trust in caller payload.
     pub async fn for_event(
         pool: PgPool,
         links: Arc<L>,
@@ -181,8 +171,6 @@ impl<L: VerifiedLinks> PgAuthority<L> {
         Ok((this, settings, event))
     }
 
-    /// The owner must originate in authenticated dashboard/Discord context.
-    /// DB gate verifies current owner. Panel channel moves are not implicit.
     pub async fn for_panel(
         pool: PgPool,
         links: Arc<L>,
@@ -288,8 +276,6 @@ impl<L: VerifiedLinks> PgAuthority<L> {
     }
 }
 
-/// Calls the isolated domain through the repository transport or a fake
-/// transport backed by PgAuthority. A owns ack/retry of the outbox lease.
 pub async fn process_event<L: VerifiedLinks>(
     a: &PgAuthority<L>,
     s: &Settings,
@@ -298,8 +284,6 @@ pub async fn process_event<L: VerifiedLinks>(
 ) -> Result<(), Error> {
     process_event_with_vote_mode(a, s, e, port, false).await
 }
-/// The mode is trusted composition configuration, never event/browser data.
-/// New Website effects are forbidden until readiness is explicitly confirmed.
 pub async fn process_event_with_vote_mode<L: VerifiedLinks>(
     a: &PgAuthority<L>,
     s: &Settings,
@@ -594,8 +578,6 @@ impl<L: VerifiedLinks> Authority for PgAuthority<L> {
         }
     }
 }
-/// Entry point for A's existing Worker::Consumer multiplexer.
-/// The lease and stored envelope are reloaded, never inferred from an event claim.
 pub async fn handle_leased_event<L: VerifiedLinks>(
     pool: PgPool,
     discord: Arc<dl_discord::DiscordAdapter>,
@@ -625,7 +607,6 @@ pub async fn handle_leased_event_mode<L: VerifiedLinks>(
     };
     process_event_with_vote_mode(&authority, &settings, envelope, &port, website_ready).await
 }
-/// Explicit owner operation, never a public route accepting arbitrary owner ID.
 pub async fn handle_owner_panel<L: VerifiedLinks>(
     pool: PgPool,
     discord: Arc<dl_discord::DiscordAdapter>,

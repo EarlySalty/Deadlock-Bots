@@ -1,6 +1,3 @@
--- DELTA-MEDIA expand. Existing immutable intent and asset proofs remain unchanged.
--- All non-private visibility changes require a fresh, explicit post-staging approval.
--- No backfill grants approval to old intents. Drain old publisher before migration.
 CREATE TABLE community_clips.publication_schedules (
  guild_id text NOT NULL, publication_id uuid NOT NULL,
  revision bigint NOT NULL CHECK(revision>0),
@@ -15,8 +12,6 @@ CREATE TABLE community_clips.publication_schedules (
  PRIMARY KEY(guild_id,publication_id),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publication_intents
 );
--- Durable immutable approval history; contains no raw actor IDs. Existing
--- protected editorial audit is written in the same transaction by the caller.
 CREATE TABLE community_clips.publication_schedule_events (
  guild_id text NOT NULL, publication_id uuid NOT NULL, revision bigint NOT NULL CHECK(revision>0),
  generation bigint NOT NULL CHECK(generation>=0),
@@ -43,8 +38,6 @@ LANGUAGE sql STABLE AS $$
  LEFT JOIN community_clips.verified_uploads t ON (t.guild_id,t.upload_id)=(i.guild_id,i.thumbnail_upload_id)
  WHERE x.guild_id=g AND x.publication_id=p AND x.video_id IS NOT NULL AND i.content_identity IS NOT NULL
 $$;
--- claim: current generation is approval generation; effect: exact next generation.
--- recovery: a previously approved visibility effect may be confirmed, not reissued.
 CREATE FUNCTION community_clips.delta_media_schedule_gate(g text,p uuid,mode text) RETURNS boolean
 LANGUAGE sql AS $$
  SELECT EXISTS(
@@ -65,8 +58,6 @@ LANGUAGE sql AS $$
  WHERE h.guild_id=g AND h.publication_id=p AND h.generation=s.approved_generation+1 AND h.phase='publish' AND h.effect_started)))
  )
 $$;
--- Enforce at the durable effect marker too, including old application binaries.
--- Existing uncertain observations remain evidence; no historical effect is rewritten.
 CREATE FUNCTION community_clips.delta_media_visibility_effect_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.phase='publish' AND NEW.effect_started AND
@@ -78,7 +69,7 @@ CREATE TRIGGER delta_media_visibility_effect_guard BEFORE UPDATE OF effect_start
  FOR EACH ROW EXECUTE FUNCTION community_clips.delta_media_visibility_effect_guard();
 REVOKE ALL ON community_clips.publication_schedules,community_clips.publication_schedule_events FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION community_clips.delta_media_schedule_binding(text,uuid),community_clips.delta_media_schedule_gate(text,uuid,text),community_clips.delta_media_visibility_effect_guard() FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT SELECT,INSERT,UPDATE ON community_clips.publication_schedules TO deadlock;
  GRANT SELECT,INSERT ON community_clips.publication_schedule_events TO deadlock;
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_schedule_binding(text,uuid),community_clips.delta_media_schedule_gate(text,uuid,text),community_clips.delta_media_visibility_effect_guard() TO deadlock;
@@ -86,8 +77,6 @@ END IF; END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('community_clips','publication_schedules','binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','opaque frozen publication approval binding'),
 ('community_clips','publication_schedule_events','binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','opaque approval history binding');
--- Automatic requests are separate from manual operator compensation. No
--- app role may approve, and old requests do not become automatic.
 ALTER TABLE community_clips.publication_policy_requests ADD COLUMN automatic_failure_event uuid;
 ALTER TABLE community_clips.publication_policy_requests ADD FOREIGN KEY(guild_id,automatic_failure_event) REFERENCES community_clips.publication_evidence(guild_id,event_id);
 ALTER TABLE community_clips.publication_policy_requests ADD CHECK(automatic_failure_event IS NULL OR (action='compensate' AND generation=source_generation AND video_id IS NOT NULL));
@@ -120,11 +109,9 @@ LANGUAGE sql AS $$
  )
 $$;
 REVOKE EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligible(text,uuid,bigint,uuid) FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_failed_compensation_eligible(text,uuid,bigint,uuid) TO deadlock;
 END IF; END $$;
--- Durable I4 PublicConfirmed identity. Existing historical public objects are
--- not backfilled with synthetic observations or fanout events.
 CREATE TABLE community_clips.publication_public_confirmations (
  guild_id text NOT NULL, publication_id uuid NOT NULL, event_id uuid NOT NULL,
  observation_id uuid NOT NULL, video_id text NOT NULL,
@@ -134,7 +121,7 @@ CREATE TABLE community_clips.publication_public_confirmations (
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
 REVOKE ALL ON community_clips.publication_public_confirmations FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT SELECT,INSERT ON community_clips.publication_public_confirmations TO deadlock;
 END IF; END $$;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)

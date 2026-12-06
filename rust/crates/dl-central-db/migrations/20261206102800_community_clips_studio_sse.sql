@@ -1,6 +1,3 @@
--- Transactional, guild-only invalidations for the existing studio SSE route.
--- PostgreSQL collapses identical channel/payload notifications in a transaction.
--- No row payload, actor, source, remote ID, revision or receipt leaves the DB.
 CREATE FUNCTION community_clips.notify_studio_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $notify$
 BEGIN

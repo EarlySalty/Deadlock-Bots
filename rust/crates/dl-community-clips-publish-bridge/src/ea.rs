@@ -1,5 +1,3 @@
-//! Concrete bridge to E's A-schema PgAuthority and guarded private store.
-//! Called only by bridge spawn_blocking; E executes the current DB gate per read/seek.
 use super::*;
 use dl_community_clips_media::{
     pg::PgAuthority, store::Store, Error as MediaError, Kind as MediaKind,
@@ -69,8 +67,6 @@ impl Authority for PgMediaAuthority {
         Ok(Box::new(r))
     }
 }
-/// This router must be passed through A's publisher-only protect_publisher_assets.
-/// The guild comes from the same server configuration as that Service, not HTTP.
 pub fn scoped_router(guild: String, authority: Arc<PgAuthority>, store: Store) -> Router {
     router(Arc::new(PgMediaAuthority { authority, store }))
         .layer(Extension(PublisherScope { guild_id: guild }))

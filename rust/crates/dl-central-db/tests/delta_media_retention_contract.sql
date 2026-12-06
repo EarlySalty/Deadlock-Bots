@@ -1,6 +1,3 @@
--- MEDIA 92200 integration fixture. Run only in the authorized QA namespace,
--- as the synthetic DB owner, with explicit -v ccs_qa_isolated=1. All data
--- changes and temporary fixture state roll back; no live database accepted.
 \set ON_ERROR_STOP on
 \if :{?ccs_qa_isolated}
 \else
@@ -41,7 +38,6 @@ INSERT INTO community_clips.retention_policies
        (99002,now()-interval '5 years',false,true,true,true,true,true,true,30);
 INSERT INTO community_clips.media_retention_parameters(policy_revision,approved_at,unaccepted_grace_seconds,thumbnail_from_public)
  VALUES(99001,now()-interval '5 years',3600,true);
--- Only the isolated owner simulates a verified restore; runtime must not do this.
 UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=clock_timestamp() WHERE singleton;
 SET LOCAL ROLE deadlock;
 DO $test$
@@ -122,8 +118,6 @@ BEGIN
 END $test$;
 RESET ROLE;
 UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_through=required_through,verified_at=now() WHERE singleton;
--- Pending submission receipts pin the exact asset, regardless of a due
--- tombstone. Expiry is not fabricated by a client-side timestamp.
 INSERT INTO community_clips.media_submission_receipts(guild_id,operation_id,operation_key,actor_hash,channel_id,attachment_id,expected_bytes,expires_at,asset_ref,checksum,duration_ms)
  VALUES('99001',gen_random_uuid(),'fixture-retention-pending',community_clips.subject_hash('discord:99002'),'99005','99006',10,now()+interval '1 hour','00000000-0000-4000-8000-000000099001',repeat('a',64),1000);
 SET LOCAL ROLE deadlock;
@@ -147,7 +141,6 @@ DO $test$ BEGIN
  EXCEPTION WHEN check_violation THEN NULL; END;
 END $test$;
 RESET ROLE;
--- Rollback-only synthetic owner cleanup, not an application retention path.
 DELETE FROM community_clips.web_media_receipts WHERE guild_id='99001';
 INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(community_clips.subject_hash('twitch:99007'));
 INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,subject_id)
@@ -158,7 +151,6 @@ DO $test$ BEGIN
 END $test$;
 RESET ROLE;
 DELETE FROM community_clips.privacy_deliveries WHERE guild_id='99001';
--- Historical ACK timestamps are synthetic OWNER fixtures, never runtime input.
 INSERT INTO community_clips.media_deletion_receipts(guild_id,asset_ref,completed_epoch,physical_removed,acknowledged_at)
  VALUES('99001','00000000-0000-4000-8000-000000099001',extract(epoch from now()-interval '4 years')::bigint,false,now()-interval '4 years'),
        ('99003','00000000-0000-4000-8000-000000099001',extract(epoch from now()-interval '4 years')::bigint,true,now()-interval '4 years');

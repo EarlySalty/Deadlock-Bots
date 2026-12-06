@@ -1,4 +1,3 @@
--- Separate immutable media identity from the editorial CAS revision.
 ALTER TABLE community_clips.projects ADD COLUMN content_epoch bigint NOT NULL DEFAULT 0 CHECK(content_epoch>=0);
 ALTER TABLE community_clips.verified_uploads ADD COLUMN content_identity bytea CHECK(octet_length(content_identity)=32);
 ALTER TABLE community_clips.publication_intents ADD COLUMN content_identity bytea CHECK(octet_length(content_identity)=32);
@@ -28,8 +27,6 @@ END $epoch$;
 CREATE TRIGGER advance_content_epoch AFTER INSERT OR UPDATE OR DELETE ON community_clips.project_items
  FOR EACH ROW EXECUTE FUNCTION community_clips.advance_content_epoch();
 
--- No locks taken here: callers hold the privacy/guild fence, or a shared read snapshot.
--- Opaque digest, not a new copy of creator/credit information. NULL means denied.
 CREATE FUNCTION community_clips.project_content_identity(g text,p uuid) RETURNS bytea LANGUAGE sql STABLE AS $identity$
  SELECT CASE WHEN count(*)>0 AND bool_and((
    c.rights='active' AND c.asset='ready' AND a.status='active'
@@ -53,7 +50,6 @@ CREATE FUNCTION community_clips.upload_revision_valid(g text,p uuid,r bigint) RE
  SELECT EXISTS(SELECT 1 FROM community_clips.upload_revision_proofs b WHERE b.guild_id=g AND b.project_id=p AND b.revision=r
  AND b.content_identity=community_clips.project_content_identity(g,p))
 $valid$;
--- Historical uploads without evidence retain the original exact-revision rule.
 CREATE FUNCTION community_clips.upload_current(g text,p uuid,r bigint,u uuid) RETURNS boolean LANGUAGE sql STABLE AS $current$
  SELECT EXISTS(SELECT 1 FROM community_clips.verified_uploads v WHERE v.guild_id=g AND v.project_id=p AND v.upload_id=u
  AND ((v.content_identity IS NULL AND v.project_revision=r) OR
@@ -102,7 +98,6 @@ VALUES ('community_clips','upload_revision_proofs','content_identity','content_h
 ('community_clips','verified_uploads','content_identity','content_hash','expire_with_domain','retain_hash_only','dl-community-clips','immutable verified upload binding'),
 ('community_clips','publication_intents','content_identity','content_hash','retain_audit','retain_hash_only','dl-community-clips','immutable publication binding');
 
--- A contradictory authenticated observation cannot be resolved as a success.
 CREATE OR REPLACE FUNCTION community_clips.publication_terminal_recovery_gate(g text,p uuid) RETURNS boolean LANGUAGE sql AS $$
  SELECT EXISTS (
  SELECT 1 FROM community_clips.publications x JOIN community_clips.publication_intents i USING(guild_id,publication_id)

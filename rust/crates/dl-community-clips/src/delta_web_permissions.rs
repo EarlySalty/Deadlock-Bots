@@ -1,7 +1,3 @@
-//! Explicit per-tenant role/action allowlist. Caller obtains the current
-//! authoritative membership, not a role claim from a browser, and holds the
-//! tenant/privacy lock through the protected DB operation. External effects
-//! must re-enter this check with a fresh membership before their effect.
 use crate::{
     contract::Error,
     rights::{Actor, Operation},
@@ -106,8 +102,6 @@ fn canonical_id(id: &str) -> bool {
     id.parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == id)
 }
-/// Returns the policy revision used for the authorization. No row or role
-/// grants means default deny, not a fallback to moderator/cutter/Admin.
 pub async fn check_subject(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,

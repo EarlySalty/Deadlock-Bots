@@ -1,6 +1,3 @@
--- Central erasure: suppress reimport, revoke unpublished usage and purge
--- operational copies. Immutable license/publication evidence is retained in
--- a restricted review queue until the owner/legal retention decision.
 CREATE TABLE community_clips.erasure_review (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  subject_hash bytea NOT NULL REFERENCES community_clips.erased_subjects,
@@ -15,8 +12,6 @@ BEGIN
  PERFORM community_clips.lock_privacy_fence();
  digest:=community_clips.subject_hash(subject);
  INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(digest) ON CONFLICT DO NOTHING;
- -- Deterministic lock order across tenants; same transaction as existing
- -- account erasure, before linked Twitch identity is removed.
  FOR g IN SELECT guild_id FROM community_clips.guild_settings ORDER BY guild_id FOR UPDATE LOOP
    INSERT INTO community_clips.erasure_blocks(guild_id,subject_hash) VALUES(g,digest) ON CONFLICT DO NOTHING;
    IF EXISTS(SELECT 1 FROM community_clips.grant_events WHERE guild_id=g AND (creator_id=subject OR actor_id=subject))
@@ -31,8 +26,6 @@ BEGIN
      VALUES(g,gen_random_uuid(),a.grant_id,'revoke',a.creator_id,'system:privacy',a.mode,a.license_version,a.effective_from,a.history_from,2,'erasure:'||a.grant_id::text,a.scope_source_id);
      cnt:=cnt+1;
    END LOOP;
-   -- Stop access even for a previously revoked source. No raw original blob
-   -- deletion here: E must check shared refs and leases.
    UPDATE community_clips.guild_clips c SET credit_snapshot=jsonb_build_object('name','[redacted]','platform',c.provider,'profile_url',NULL),
      submission=NULL,revision=c.revision+1
    FROM community_clips.effective_grants x WHERE c.guild_id=g AND (c.guild_id,c.grant_id)=(x.guild_id,x.grant_id) AND x.creator_id=subject;
@@ -40,8 +33,6 @@ BEGIN
    WHERE s.guild_id=g AND subject='twitch:'||s.broadcaster_id;
    UPDATE community_clips.outbox o SET payload='{}'::jsonb,dead_letter=true,lease_generation=lease_generation+1,lease_until=NULL
    WHERE o.guild_id=g AND (o.payload->>'creator_id'=subject OR (o.event_type='source.upserted' AND 'twitch:'||(o.payload->>'broadcaster_id')=subject));
-   -- Any current export potentially included the affected evidence, hence
-   -- conservative invalidation. Do not remove immutable public evidence.
    UPDATE community_clips.exports x SET manifest=NULL,blocked=true
    WHERE x.guild_id=g AND x.manifest IS NOT NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(x.manifest->'items') i
      JOIN community_clips.effective_grants a2 ON a2.guild_id=g AND a2.grant_id::text=i->>'grant_id' WHERE a2.creator_id=subject);

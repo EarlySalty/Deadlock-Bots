@@ -90,7 +90,6 @@ pub async fn current_epoch(
     .unwrap_or(0))
 }
 
-/// A v2 ACK is accepted only if every field is bound to the stored request.
 fn validate_ack(
     response: &Value,
     discord_id: i64,
@@ -137,8 +136,6 @@ pub async fn deliver_user(
     deliver_user_with_receipts(pool, client, discord_id, None).await
 }
 
-/// The compatibility entry point above may apply remote erasure, but cannot
-/// acknowledge or advance consent without a provisioned receipt key.
 pub async fn deliver_user_with_receipts(
     pool: &PgPool,
     client: &TwitchApiClient,
@@ -382,9 +379,6 @@ async fn consume_bound_receipt(
     Ok((version, digest, status))
 }
 
-/// Exact Scout-domain replay. This is not the general account-erasure
-/// consumer: that domain must replay independently before restore completion.
-/// The caller must supply a verified archive and hold the recovery fence.
 pub struct ScoutReplay<'a> {
     pub sealing: &'a SealingKeys,
     pub receipts: &'a ReceiptKeys,

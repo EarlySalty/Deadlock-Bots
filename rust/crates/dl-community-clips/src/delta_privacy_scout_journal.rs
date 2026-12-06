@@ -1,6 +1,3 @@
-//! Sealed transactional central privacy capture (Scout and prospective upload). Source mutations and ciphertext are
-//! committed together. An unavailable capture key creates an explicit gap;
-//! the archiver cannot skip it or manufacture a complete restore checkpoint.
 use super::{Entry, FileJournal, Kind, Stream, MAX_SEALED};
 use crate::{contract::Error, store::db, submission::intent::reimport::Offer};
 use chrono::{DateTime, Utc};
@@ -208,8 +205,6 @@ fn hex64(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// Dedicated encryption keys, not the journal HMAC or ACK-receipt keys.
-/// No default key or unprotected environment fallback.
 pub struct SealingKeys {
     active: i32,
     keys: BTreeMap<i32, LessSafeKey>,
@@ -234,7 +229,6 @@ impl SealingKeys {
         }
         Ok(Self { active, keys })
     }
-    /// Protected snapshot: active;version:64hex;version:64hex...
     pub fn from_protected_snapshot(value: &str) -> Result<Self, Error> {
         let mut fields = value.split(';');
         let active = fields
@@ -364,8 +358,6 @@ struct Capture {
 }
 static CAPTURE: OnceLock<Capture> = OnceLock::new();
 
-/// Host integration uses a protected snapshot and independent HMAC version.
-/// Neither this initialization nor capture can open the restore fence.
 pub fn initialize_capture(snapshot: &str, journal_key_version: i32) -> Result<(), Error> {
     if journal_key_version <= 0 {
         return Err(Error::Forbidden);
@@ -387,9 +379,6 @@ fn capture_event(id: Uuid, event: &ScoutEvent) -> Option<(i32, Vec<u8>)> {
         .map(|sealed| (config.journal_key_version, sealed))
 }
 
-/// Insert under the source mutation's transaction. If encryption is not
-/// available the explicit, non-secret gap remains durable; erase and ACK
-/// safety are not made dependent on archive availability.
 pub async fn stage(tx: &mut Transaction<'_, Postgres>, event: &ScoutEvent) -> Result<(), Error> {
     let op = event.validate()?;
     sqlx::query(
@@ -433,9 +422,6 @@ pub async fn stage(tx: &mut Transaction<'_, Postgres>, event: &ScoutEvent) -> Re
     Ok(())
 }
 
-/// Drain a committed, contiguous prefix into the independent FileJournal.
-/// Only the dedicated archive worker may call this, never an HTTP handler.
-/// No checkpoint is signed and no gap is skipped here.
 pub async fn drain(
     tx: &mut Transaction<'_, Postgres>,
     journal: &FileJournal<'_>,
@@ -544,10 +530,6 @@ pub async fn drain(
     Ok(appended)
 }
 
-/// Reconstitute the source ledger alongside a successful central domain
-/// replay. The independently stored ciphertext is reused byte-for-byte.
-/// A restored DB can continue the original sequence instead of silently
-/// restarting it. This is never a live mutation/producer path.
 pub async fn restore_source(
     tx: &mut Transaction<'_, Postgres>,
     entry: &Entry,

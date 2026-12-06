@@ -1,6 +1,4 @@
 #![allow(clippy::unwrap_used)]
-//! DB-level operation retirement: deliberately uses only synthetic IDs and
-//! synthetic bindings. The production adapter's HMAC checks are independent.
 use dl_community_clips::{contract::Snowflake, submission::intent};
 use sqlx::PgPool;
 use uuid::Uuid;

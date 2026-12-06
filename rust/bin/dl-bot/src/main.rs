@@ -636,10 +636,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100).await.is_err() {
+            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100)
+                .await
+                .is_err()
+            {
                 tracing::warn!("DM suppression backfill pending");
             }
-            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50).await.is_err() {
+            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50)
+                .await
+                .is_err()
+            {
                 tracing::warn!("Grant evidence backfill pending");
             }
         }
@@ -1330,9 +1336,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
     if !dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_SEAL_KEYS")
-        .zip(dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_HMAC_VERSION"))
-        .and_then(|(keys, version)| version.parse::<i32>().ok().map(|v| (keys,v)))
-        .is_some_and(|(keys, version)| dl_community_clips::rights::restore::scout_journal::initialize_capture(keys,version).is_ok())
+        .zip(dl_core::token_snapshot::value(
+            "CCS_PRIVACY_JOURNAL_HMAC_VERSION",
+        ))
+        .and_then(|(keys, version)| version.parse::<i32>().ok().map(|v| (keys, v)))
+        .is_some_and(|(keys, version)| {
+            dl_community_clips::rights::restore::scout_journal::initialize_capture(keys, version)
+                .is_ok()
+        })
     {
         tracing::warn!("Privacy journal sealing unavailable; recovery coverage is incomplete");
     }
@@ -1621,7 +1632,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                             Some(runtime)
                                 if runtime.active() && runtime.guild == guild.as_str() =>
                             {
-                                service.with_visibility_members(runtime.publisher_members()).publisher_router_with_assets(runtime.publisher_assets())
+                                service
+                                    .with_visibility_members(runtime.publisher_members())
+                                    .publisher_router_with_assets(runtime.publisher_assets())
                             }
                             _ => service.publisher_privacy_router(),
                         },

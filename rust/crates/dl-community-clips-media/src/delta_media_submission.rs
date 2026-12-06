@@ -1,7 +1,3 @@
-//! Web/provider original intake over the existing private E store.
-//! The Privacy port owns consent, verified creator identity, operation CAS,
-//! positive review, expiry, and durable receipt consumption. No browser
-//! supplied URL, rights flag, scan result, or actor identity authorizes import.
 use crate::{
     api::VerifiedMedia,
     ingress::{authorized_original, provider_reference, Fetch, Provider},
@@ -36,8 +32,6 @@ pub enum Source {
         creator: String,
     },
 }
-/// Server-side authorization snapshot, never Deserialize from HTTP.
-/// actor_binding is a versioned, protected Privacy binding (not a raw ID).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub operation: Uuid,
@@ -46,8 +40,6 @@ pub struct Intent {
     pub actor_binding: String,
     pub actor_key_version: u32,
     pub rights_binding: String,
-    /// Canonical upload identity allocated once by the private Store and
-    /// bound by PRIVACY; distinct from the eventual verified asset ID.
     pub upload_id: Option<Uuid>,
     pub source: Source,
 }
@@ -105,13 +97,8 @@ impl Intent {
     }
 }
 pub trait SubmissionAuthority: Send + Sync {
-    /// Return only current, fully eligible intent. Must enforce verified member,
-    /// 18+ attestation, license/rights, suppression/erasure and source type.
     fn intent(&self, principal: &Principal, operation: Uuid) -> Result<Intent>;
-    /// Only trusted local allocation may establish the canonical binding.
     fn bind_upload(&self, principal: &Principal, operation: Uuid, upload: Uuid) -> Result<()>;
-    /// Idempotent durable recording; same operation may never change asset,
-    /// digest, creator/provenance or rights revision. No automatic review.
     fn record_verified(
         &self,
         principal: &Principal,
@@ -121,8 +108,6 @@ pub trait SubmissionAuthority: Send + Sync {
         scan_policy: ScanPolicy,
         source_created_at: Option<&str>,
     ) -> Result<()>;
-    /// Must query durable positive review for the same asset/intent binding;
-    /// this cannot be satisfied by a user-supplied boolean or source label.
     fn reviewed(
         &self,
         principal: &Principal,
@@ -182,9 +167,6 @@ pub struct Receipt {
     pub source_created_at: Option<String>,
     pub expires_at: u64,
 }
-/// Separate domain/key from download URLs and provider credentials.
-/// Privacy must consume the verified receipt in its transaction, not treat
-/// this signature as sufficient authority. No raw actor ID in token.
 pub struct VerifiedReceipt(Receipt);
 impl VerifiedReceipt {
     pub fn receipt(&self) -> &Receipt {
@@ -298,8 +280,6 @@ pub struct SubmissionApi {
     pub signer: Arc<ReceiptSigner>,
 }
 impl SubmissionApi {
-    /// Mount only on verified same-origin creator session/CSRF host.
-    /// Route construction alone grants no media permission.
     pub fn router(self) -> Router {
         let prefix = "/api/community-clips/v1/guilds/{guild}/submission-media/{operation}";
         Router::new()
@@ -553,8 +533,6 @@ impl SubmissionApi {
         }
         self.signer.sign(p, &i, &a, policy, created_at.as_deref())
     }
-    /// In-process I2 hook: returns verified receipt only after a fresh positive
-    /// review. Privacy must recheck operation and consume it atomically.
     pub fn verify_reviewed_receipt(
         &self,
         p: &Principal,
@@ -733,9 +711,6 @@ pub trait IntentPolicy: Send + Sync {
         operation: Uuid,
         upload: Uuid,
     ) -> Result<()>;
-    /// Must validate fresh reviewer ACL and the actual current subject/rights
-    /// of this operation, and return an intent for that subject plus protected
-    /// reviewer identity. No implicit admin permission.
     async fn review(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -837,9 +812,6 @@ impl PgSubmissionAuthority {
         }
         Ok(tx)
     }
-    /// Explicit positive human review of the exact stored verified media.
-    /// A browser cannot set a verdict; the host must mount this only with the
-    /// reviewer audience and the actual I1/I2 policy.
     pub fn approve_review(&self, reviewer: &Principal, op: Uuid, asset: Uuid) -> Result<()> {
         self.runtime.block_on(async{
             let mut tx=self.lock(reviewer).await?;
@@ -949,10 +921,6 @@ impl SubmissionAuthority for PgSubmissionAuthority {
         })
     }
 }
-/// Privacy-only consumption. Caller holds the privacy/guild fence, has
-/// verified the signature/current review, and revalidated the actual Intent
-/// using the same transaction. The grant + source + clip are inserted in that
-/// transaction. Never call this from a public receipt-only route.
 pub async fn consume_reviewed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant: &str,

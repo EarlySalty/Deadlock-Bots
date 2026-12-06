@@ -1,5 +1,3 @@
-//! Community Clip Studio v1: isolated Discord adapter. No registration or live effects.
-//! Trusted gateway context and durable backend ports are mandatory.
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -58,7 +56,6 @@ fn safe_mentions() -> Value {
     json!({"parse":[],"replied_user":false})
 }
 
-/// Provided by authoritative tenant settings. Never derive from component payload.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub guild_id: String,
@@ -98,7 +95,6 @@ impl Settings {
     }
 }
 
-/// Construct ONLY from authenticated Discord interaction, never request JSON.
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub guild_id: String,
@@ -176,8 +172,6 @@ pub struct Notify {
     pub clip_numbers: Vec<u32>,
 }
 
-/// One native poll per publication. >10 requires owner-approved nomination; no silent truncation.
-/// Zero/one candidate does not warrant a poll. No votes aggregated or rewards claimed.
 pub fn poll(s: &Settings, candidates: &[Candidate]) -> Result<Option<Value>, Error> {
     let mut ids = HashSet::new();
     let mut numbers = HashSet::new();
@@ -207,9 +201,6 @@ pub fn poll(s: &Settings, candidates: &[Candidate]) -> Result<Option<Value>, Err
         "allowed_mentions":safe_mentions()}),
     ))
 }
-/// Persistent receipt keyed by (guild, operation) rather than event ID alone.
-/// Claim must be atomic and check active guild config/lease; never auto-resend
-/// an expired in-flight claim unless transport proves no external effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
     Acquired(String),
@@ -241,7 +232,6 @@ pub enum Delivery {
 }
 #[async_trait]
 pub trait DeliveryPort: Send + Sync {
-    /// Claim binds payload fingerprint and target, rejecting changed inputs under same operation.
     async fn claim(
         &self,
         guild: &str,
@@ -249,7 +239,6 @@ pub trait DeliveryPort: Send + Sync {
         target: &str,
         body: &Value,
     ) -> Result<Claim, Error>;
-    /// Recheck current tenant, lease, channel ownership, panel ownership / public publication before side effect.
     async fn deliver(
         &self,
         guild: &str,
@@ -259,7 +248,6 @@ pub trait DeliveryPort: Send + Sync {
         target: &str,
         body: Value,
     ) -> Outcome;
-    /// Compare-and-set lease; persist message ID or definitive no-effect / uncertain state.
     async fn finish(
         &self,
         guild: &str,
@@ -267,23 +255,19 @@ pub trait DeliveryPort: Send + Sync {
         lease: &str,
         outcome: &Outcome,
     ) -> Result<(), Error>;
-    /// Verify publication is actually public and exact URL matches persisted ledger, not just event claim.
     async fn public_matches(
         &self,
         guild: &str,
         publication: &str,
         url: &str,
     ) -> Result<bool, Error>;
-    /// Resolve nominated clip UUIDs to their actual numbered positions in the immutable publication manifest. Reject any foreign/unincluded UUID.
     async fn resolve_candidates(
         &self,
         guild: &str,
         publication: &str,
         clip_ids: &[String],
     ) -> Result<Vec<Candidate>, Error>;
-    /// Fresh authoritative linkage, not merely event hint.
     async fn linked_discord(&self, guild: &str, creator: &str) -> Result<Option<String>, Error>;
-    /// Existing dl_central_db::is_dm_opted_out (plus existing DM gate); errors fail closed.
     async fn dm_opted_out(&self, discord_id: &str) -> Result<bool, Error>;
 }
 
@@ -314,11 +298,6 @@ async fn deliver(
         }
     }
 }
-/// Upsert stable panel in configured read-only channel; transport must revalidate bot ownership
-/// and use edit rather than repost, including for newer license/config revisions.
-/// Only the integrated readiness/owner control may select website mode.
-/// Configuration revision must be bumped on transition; old receipt keys
-/// and expected bodies remain unchanged.
 pub async fn publish_panel_mode(
     s: &Settings,
     port: &impl DeliveryPort,
@@ -340,7 +319,6 @@ pub async fn publish_panel_mode(
     .await
 }
 
-/// Only opaque alert correlation in external messages, never creator data.
 pub async fn team_notify(
     guild: &str,
     alert: &str,
@@ -421,8 +399,6 @@ pub async fn announce(
     .await?;
     Ok((a, Some(v)))
 }
-/// Stable body across retries. The website locates a contest by the confirmed
-/// publication ID; it may show no contest when policy/rights do not allow one.
 pub fn website_announcement_body(p: &Announce) -> Result<Value, Error> {
     if !uuid(&p.publication_id) || !https(&p.public_url) {
         return Err(Error::Invalid);

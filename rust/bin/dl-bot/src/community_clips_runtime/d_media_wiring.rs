@@ -1,4 +1,3 @@
-//! Mount E only at the dedicated D verified-session host. No general dashboard.
 use axum::{
     extract::Request,
     http::StatusCode,

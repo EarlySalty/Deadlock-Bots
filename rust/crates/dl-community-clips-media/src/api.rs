@@ -1,6 +1,3 @@
-//! D's exact v1 HTTP upload/preview/export paths. Mount only below a host
-//! middleware that verifies the current session, membership, CSRF and origin.
-//! The host creates VerifiedMedia; there is no Deserialize implementation.
 use crate::export::{build_zip, Branding, Claim, DownloadKind, ExportSnapshot, Signer};
 use crate::store::{now, Access, CreateUpload, GuardedReader, CHUNK_BYTES};
 use crate::worker::{Central, MediaWorker};
@@ -23,8 +20,6 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct VerifiedMedia(pub Principal);
-/// All methods must consult the current central state, never browser roles or
-/// a cached export snapshot. Concrete authority is injected by A's host.
 pub trait Authority: Gate {
     fn project_revision(&self, p: &Principal, project: Uuid) -> Result<u64>;
     fn preview(&self, p: &Principal, clip: Uuid) -> Result<(Uuid, u64)>;
@@ -372,7 +367,6 @@ fn preview_file(
     )?;
     review_stream(reader, h)
 }
-/// Only callers holding a GuardedReader obtained through an authenticated gate.
 pub fn review_stream(mut reader: GuardedReader, h: &HeaderMap) -> Result<Response> {
     let size = reader.metadata.size_bytes;
     let mime = reader.metadata.native.mime.clone();
@@ -487,8 +481,6 @@ async fn redeem(
     })
     .await
 }
-/// Guard host integrations that resolve uploads at creation time. Exposed only
-/// for testing or a trusted host; all actual store operations recheck.
 pub fn check_project(gate: &dyn Gate, p: &Principal, project: Uuid, revision: u64) -> Result<()> {
     authorize(
         gate,

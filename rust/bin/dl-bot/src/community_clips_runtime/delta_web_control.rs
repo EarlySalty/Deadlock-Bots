@@ -1,5 +1,3 @@
-//! UI boundary for I3/I4. No publication or privacy state machine in WEB.
-//! Shared authorities own durable decisions and every side-effect fence.
 use super::{a, Runtime};
 use super::{delta_web_submit::fresh_actor, ReimportSession};
 use a::{
@@ -88,9 +86,6 @@ impl PublicationCommand {
         Ok(a)
     }
 }
-/// MEDIA must re-enter I1 in the same transaction that validates frozen
-/// identity/rights/target/generation/revision and persists the command. The
-/// preflight check is not a grant that may survive a concurrent revocation.
 #[async_trait::async_trait]
 pub trait PublicationControl: Send + Sync {
     async fn view(&self, actor: &Actor, publication: Uuid) -> Result<Value, Error>;
@@ -183,9 +178,6 @@ impl PrivacyCommand {
         }
     }
 }
-/// Self-only privacy authority. Safety/withdraw/erase/opt-out stay available
-/// even when capture is off or membership is lost. Opt-in/consent require
-/// fresh membership and explicit distinct purpose; no implied grant revival.
 #[async_trait::async_trait]
 pub trait PrivacyControl: Send + Sync {
     async fn status(&self, actor: &Actor, scope: Option<Uuid>) -> Result<Value, Error>;

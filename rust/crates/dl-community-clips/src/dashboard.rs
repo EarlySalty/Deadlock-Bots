@@ -1,5 +1,3 @@
-//! D: isolated Community Admin host adapter. Never mount in the operator router.
-//! The host must supply a freshly verified, guild-scoped session on EVERY request.
 use crate::{
     contract::{Error, Response as Envelope},
     editor::Editor,
@@ -30,9 +28,6 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-/// Construct only in the dedicated community host's authenticated middleware.
-/// Do not derive any field from a browser-supplied identity or role header.
-/// The expected origin is a validated deployment configuration, not Host/Origin.
 #[derive(Clone)]
 pub struct VerifiedSession {
     pub actor: Actor,
@@ -45,9 +40,6 @@ struct Dashboard {
     media_ready: bool,
     live: Arc<LiveHub>,
 }
-/// One lazily started LISTEN connection for all SSE tabs of this router.
-/// The shared channel carries guild-only hints, never protected records.
-/// Dropping the router stops the listener and releases its pool connection.
 struct LiveHub {
     tx: broadcast::Sender<Option<String>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -104,10 +96,6 @@ impl Drop for LiveHub {
     }
 }
 
-/// Explicitly opt in at the dedicated host after configuring its verified
-/// session/member lookup. Default false. A's persistent guild flag is checked
-/// again by every handler. E may supply its own media router, wrapped by the
-/// same guard and with its own operation/rights checks; no media stub is live.
 pub fn router(pool: PgPool, enabled: bool, media_ready: bool) -> Router {
     if !enabled {
         return Router::new();
@@ -131,8 +119,6 @@ pub fn router(pool: PgPool, enabled: bool, media_ready: bool) -> Router {
         .layer(middleware::from_fn(verified_guard))
 }
 
-/// The caller may also wrap E's registered routes with this guard. E still
-/// owns fresh operation authorization, tenant/rights gates and media validation.
 pub async fn verified_guard(mut req: Request, next: Next) -> Response {
     let Some(session) = req.extensions().get::<VerifiedSession>().cloned() else {
         return response(Err(Error::Unauthenticated));
@@ -270,8 +256,6 @@ async fn project_context(
         Ok(json!({"project":project,"clips":clips,"exports":exports,"uploads":uploads,"publications":publications}))
     }.await)
 }
-/// Actor-scoped confirmation only; never return an old command result (which
-/// may contain data no longer entitled after revocation or privacy erasure).
 async fn receipt(
     State(s): State<Dashboard>,
     Path((guild, key)): Path<(String, String)>,
@@ -290,9 +274,6 @@ async fn receipt(
     }.await)
 }
 
-/// Bounded, actual SSE stream: commit-triggered invalidations on one shared
-/// DB listener; fresh host session/member/ACL on every reconnect and data read.
-/// A stream is never an authorization or a delivery/outbox consumer.
 async fn events(
     State(s): State<Dashboard>,
     Path(guild): Path<String>,
@@ -395,15 +376,15 @@ async fn asset(
         "api.mjs" => static_response("text/javascript; charset=utf-8", API),
         "delta_web_vote_manage.mjs" => static_response(
             "text/javascript; charset=utf-8",
-            include_str!("delta_web_vote_manage.mjs"),
+            include_str!("../../../../service/static/community-clips/delta_web_vote_manage.mjs"),
         ),
         "delta_web_control.mjs" => static_response(
             "text/javascript; charset=utf-8",
-            include_str!("delta_web_control.mjs"),
+            include_str!("../../../../service/static/community-clips/delta_web_control.mjs"),
         ),
         "delta_web_media_retry.mjs" => static_response(
             "text/javascript; charset=utf-8",
-            include_str!("delta_web_media_retry.mjs"),
+            include_str!("../../../../service/static/community-clips/delta_web_media_retry.mjs"),
         ),
         _ => response(Err(Error::NotFound)),
     }

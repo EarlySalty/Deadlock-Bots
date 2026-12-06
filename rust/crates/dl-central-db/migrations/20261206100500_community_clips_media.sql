@@ -1,4 +1,3 @@
--- E additive, default-off through A settings. Apply after A and C migrations.
 CREATE TABLE community_clips.media_import_leases (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  clip_id uuid NOT NULL, revision bigint NOT NULL, generation bigint NOT NULL DEFAULT 1,
@@ -17,8 +16,6 @@ CREATE TABLE community_clips.media_retired (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings, asset_ref text NOT NULL,
  retired_at timestamptz NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY(guild_id,asset_ref)
 );
--- Capture only A's confirmed public event, in its own ledger transaction.
--- Retention remains durable even after the generic outbox is compacted.
 CREATE TABLE community_clips.media_public_refs (
  guild_id text NOT NULL, publication_id uuid NOT NULL, asset_ref text NOT NULL,
  confirmed_at timestamptz NOT NULL,
@@ -43,7 +40,6 @@ BEGIN
 END $$;
 CREATE TRIGGER media_capture_public AFTER INSERT ON community_clips.outbox
  FOR EACH ROW EXECUTE FUNCTION community_clips.media_capture_public();
--- Existing confirmed publications, if E is installed after A.
 INSERT INTO community_clips.media_public_refs(guild_id,publication_id,asset_ref,confirmed_at)
 SELECT p.guild_id,p.publication_id,a.asset_ref,max(o.occurred_at)
 FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id)
@@ -54,7 +50,6 @@ CROSS JOIN LATERAL (
 ) a
 WHERE o.event_type='publication.public' AND p.state='public' AND p.privacy='public' AND p.video_id IS NOT NULL AND p.public_url IS NOT NULL AND a.asset_ref IS NOT NULL
 GROUP BY p.guild_id,p.publication_id,a.asset_ref ON CONFLICT DO NOTHING;
--- Immutable asset references in a retired state may never become ready again via stale attestation.
 CREATE FUNCTION community_clips.media_no_reimport() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=NEW.guild_id AND r.asset_ref=NEW.blob_ref)
@@ -71,8 +66,6 @@ BEGIN
 END $$;
 CREATE TRIGGER media_no_retired_upload BEFORE INSERT OR UPDATE OF asset_ref ON community_clips.verified_uploads
  FOR EACH ROW EXECUTE FUNCTION community_clips.media_no_retired_upload();
--- C receipt consumption in same transaction as A's grant + source + clip.
--- Existing C channel gate and A's explicit consent remain mandatory.
 CREATE FUNCTION community_clips.media_consume_submission() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE r community_clips.media_submission_receipts%ROWTYPE;
 BEGIN

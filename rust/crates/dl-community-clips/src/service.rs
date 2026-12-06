@@ -1,5 +1,3 @@
-//! Dedicated Twitch service boundary. Single configured guild per token,
-//! loopback only, separate from the generic Master-Broker token.
 use crate::{
     central::{Central, ProvenSource},
     contract::*,
@@ -81,7 +79,6 @@ impl Service {
             auto_eligible: false,
         })
     }
-    /// Separate token instance for F. Never use a source token here.
     pub fn publisher_privacy_router(self) -> Router {
         Router::new()
             .route(
@@ -110,7 +107,6 @@ impl Service {
     pub fn publisher_router(self) -> Router {
         self.publisher_router_with_assets(Router::new())
     }
-    /// Caller supplies only F's private publisher asset routes, with trusted scope.
     pub fn publisher_router_with_assets(self, assets: Router) -> Router {
         Router::new()
             .route(
@@ -165,7 +161,6 @@ impl Service {
             .merge(assets)
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
-    /// Separate token instance for E; metadata only, no blob access.
     pub fn media_router(self) -> Router {
         Router::new()
             .route(
@@ -183,8 +178,6 @@ impl Service {
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
-    /// Configuration and activation are separate. Keep authenticated historical
-    /// rights and loss observation reachable, but never accept new grants/sources.
     pub fn rights_only_router(mut self) -> Router {
         self.rights_only = true;
         self.router()

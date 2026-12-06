@@ -1,4 +1,3 @@
-//! Central host wiring. All new behavior explicitly configured; no operator router.
 mod a_media_consumer;
 mod admin;
 mod c;
@@ -358,8 +357,6 @@ impl Runtime {
         }
     }
 }
-/// Same-host E -> A, not a second service credential or fake HTTP success.
-/// These methods are called from E's blocking workers.
 struct LocalCentral {
     pool: PgPool,
     guild: a::contract::Snowflake,

@@ -1,5 +1,3 @@
-//! Worker interfaces aligned with A's actual attestation DTOs and C's attachment port.
-//! The authority implementation must check a fresh central grant/lease and actor role.
 use crate::ingress::{authorized_original, discord_original, Fetch};
 use crate::probe::Sandbox;
 use crate::store::{Asset, Store};
@@ -51,8 +49,6 @@ pub trait Central: Send + Sync {
     }
     fn upload(&self, guild: &str, attestation: &UploadAttestation) -> Result<()>;
 }
-/// Existing secret-manager token passed into constructor; no token files, no
-/// Debug or raw HTTP errors. Loopback HTTP or approved HTTPS only.
 pub struct Broker {
     client: reqwest::blocking::Client,
     base: url::Url,
@@ -162,8 +158,6 @@ impl Central for Broker {
         Ok(())
     }
 }
-/// Provider adapters resolve metadata via authorized API. No scraping or
-/// unauthorised YouTube/Medal downloading. Unknown source => request original.
 pub struct Original {
     pub url: String,
     pub expected_bytes: u64,
@@ -178,9 +172,6 @@ pub trait OriginalResolver: Send + Sync {
     }
 }
 
-/// Trusted adapter response, never constructed from website form fields.
-/// The provider implementation must verify the resource and its creator using
-/// the authorized API and verify that the original-byte operation is permitted.
 pub struct ProviderEvidence {
     pub provider: crate::ingress::Provider,
     pub source_id: String,
@@ -191,15 +182,12 @@ pub struct ProviderEvidence {
     pub source_created_at: Option<String>,
 }
 pub trait ProviderOriginalAdapter: Send + Sync {
-    /// Availability hint only; resolve_original must independently authorize.
     fn configured_creators(&self) -> Vec<String> {
         Vec::new()
     }
     fn supports_creator(&self, _creator: &str) -> bool {
         false
     }
-    /// Only an explicitly installed authorized direct-byte adapter may opt in.
-    /// Merely matching a provider URL or metadata API is insufficient.
     fn verified_direct_bytes(&self) -> bool {
         false
     }
@@ -209,8 +197,6 @@ pub trait ProviderOriginalAdapter: Send + Sync {
         expected_creator: &str,
     ) -> Result<ProviderEvidence>;
 }
-/// Installation is an explicit, trusted host configuration. It must not be
-/// populated merely because a provider URL has an allowlisted hostname.
 pub struct AuthorizedProvider {
     pub provider: crate::ingress::Provider,
     pub original_hosts: Vec<String>,
@@ -300,8 +286,6 @@ impl AuthorizedOriginals {
             .flat_map(|p| p.original_hosts.iter().cloned())
             .collect()
     }
-    /// For the new I2 port, expected_creator is a provider-specific identity
-    /// verified by Privacy, not the old Twitch-only broadcaster field.
     pub fn resolve_reference(
         &self,
         reference: &crate::ingress::ProviderReference,
@@ -367,7 +351,6 @@ pub struct MediaWorker {
     pub probe: Sandbox,
 }
 impl MediaWorker {
-    /// The C operation key is deterministic per authenticated interaction.
     pub fn discord_operation(key: &str) -> Result<Uuid> {
         let id = key
             .strip_prefix("discord:submission:")
@@ -445,8 +428,6 @@ impl MediaWorker {
             None,
         )
     }
-    /// Concrete PostgreSQL import entrypoint: central source and grant identity
-    /// come from the fenced database row, not an untrusted scheduler payload.
     #[allow(clippy::too_many_arguments)]
     pub fn import_claimed(
         &self,

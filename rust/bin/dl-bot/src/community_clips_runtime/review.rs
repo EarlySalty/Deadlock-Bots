@@ -1,5 +1,3 @@
-//! Quarantined upload review. No clip/grant exists until the explicit review
-//! and the original C operation's consent are verified by A/E together.
 use super::{a, e, Runtime};
 use a::dashboard::VerifiedSession;
 use axum::{

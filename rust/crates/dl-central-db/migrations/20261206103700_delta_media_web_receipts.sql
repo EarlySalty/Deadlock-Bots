@@ -1,5 +1,3 @@
--- Additive I2 ledger. Privacy owns intent authorization and atomic Grant/Clip
--- creation. E records only locally scanned/probed media, never browser claims.
 CREATE TABLE community_clips.web_media_receipts (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  operation_id uuid NOT NULL, intent_revision bigint NOT NULL CHECK(intent_revision>0),
@@ -29,8 +27,6 @@ CREATE TABLE community_clips.web_media_receipts (
  OR (consumed_at IS NOT NULL AND consumed_clip IS NOT NULL AND consumed_grant IS NOT NULL AND reviewed_at IS NOT NULL)),
  CHECK(provider<>'upload' OR source_id=asset_ref::text)
 );
--- Reject updates to the verified identity and changes to an already
--- consumed tuple. Review is performed by the authorized review port.
 CREATE FUNCTION community_clips.delta_media_immutable_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (NEW.guild_id,NEW.operation_id,NEW.intent_revision,NEW.actor_key_version,NEW.actor_binding,NEW.rights_binding,NEW.provenance,
@@ -44,9 +40,6 @@ BEGIN
 END $$;
 CREATE TRIGGER delta_media_immutable_receipt BEFORE UPDATE ON community_clips.web_media_receipts
  FOR EACH ROW EXECUTE FUNCTION community_clips.delta_media_immutable_receipt();
--- Preserve historical Discord receipt consumption. New Web receipts are
--- consumed by the explicit Privacy transaction before inserting the clip.
--- Do not derive actor/creator identity from raw fields in new receipts.
 CREATE OR REPLACE FUNCTION community_clips.media_consume_submission() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE r community_clips.media_submission_receipts%ROWTYPE;
 BEGIN
@@ -71,8 +64,6 @@ BEGIN
  AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=w.guild_id AND t.asset_ref=w.asset_ref::text)
  ) THEN RETURN NEW; END IF;
  IF NEW.provider<>'upload' THEN
-   -- Auto-capture has its own authoritative Grant path; manual website
-   -- provider links may not bypass receipt consumption.
    IF NEW.provider IN ('twitch','youtube','medal') AND EXISTS(
       SELECT 1 FROM community_clips.grant_events e WHERE e.guild_id=NEW.guild_id AND e.grant_id=NEW.grant_id
       AND e.kind='grant' AND e.idempotency_key LIKE 'submission:%')
@@ -92,7 +83,7 @@ BEGIN
 END $$;
 REVOKE ALL ON community_clips.web_media_receipts FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION community_clips.delta_media_immutable_receipt() FROM PUBLIC;
-DO $$ BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT SELECT,INSERT,UPDATE(reviewed_at,reviewer_key_version,reviewer_binding,consumed_at,consumed_clip,consumed_grant) ON community_clips.web_media_receipts TO deadlock;
  GRANT EXECUTE ON FUNCTION community_clips.delta_media_immutable_receipt() TO deadlock;
 END IF; END $$;

@@ -1,4 +1,3 @@
--- No approval or feature activation is manufactured by this migration.
 CREATE TABLE community_clips.grant_attestation_policies (
  guild_id text NOT NULL,
  license_version text NOT NULL,
@@ -31,8 +30,6 @@ CREATE TABLE community_clips.grant_attestations (
 CREATE TRIGGER immutable_grant_attestation BEFORE UPDATE OR DELETE ON community_clips.grant_attestations
  FOR EACH ROW EXECUTE FUNCTION community_clips.immutable();
 
--- Restore remains blocked until the independently verified recovery barrier
--- has been opened by an authorized migrator/operator, never by ordinary UI.
 CREATE TABLE community_clips.privacy_restore_fence (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  restore_id uuid NOT NULL DEFAULT gen_random_uuid(),
@@ -50,9 +47,6 @@ CREATE FUNCTION community_clips.privacy_restore_ready() RETURNS boolean
  FROM community_clips.privacy_restore_fence WHERE singleton),false)
 $$;
 
--- Only new grants are constrained. Existing events are not rewritten or
--- retroactively attested. Old binaries cannot create unattested new grants;
--- revoke/erasure are intentionally exempt during coordinated expand.
 CREATE FUNCTION community_clips.require_new_grant_attestation() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -90,8 +84,6 @@ CREATE FUNCTION community_clips.grant_attestation_ok(g text,gr uuid) RETURNS boo
  )
 $$;
 
--- O4 values are fixed in the policy evaluator; start points, project review
--- period and Legal hold approval are not silently assumed.
 CREATE TABLE community_clips.retention_policies (
  revision bigint PRIMARY KEY CHECK(revision>0),
  approved_at timestamptz,
@@ -125,7 +117,7 @@ REVOKE ALL ON FUNCTION community_clips.privacy_restore_ready(),
  community_clips.require_new_grant_attestation(),community_clips.grant_attestation_ok(text,uuid) FROM PUBLIC;
 DO $roles$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT SELECT ON community_clips.grant_attestation_policies,community_clips.retention_policies,
    community_clips.retention_holds TO deadlock;
   GRANT SELECT,INSERT ON community_clips.grant_attestations TO deadlock;
@@ -135,8 +127,6 @@ BEGIN
 END
 $roles$;
 
--- Erasing the submitting actor alone must not manufacture a creator revocation.
--- Existing source/broadcaster and creator safety fences remain in place.
 CREATE OR REPLACE FUNCTION community_clips.erase_identity_v1(subject text) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE g text; a community_clips.effective_grants%ROWTYPE; digest bytea; cnt bigint:=0;
 BEGIN
@@ -144,8 +134,6 @@ BEGIN
  PERFORM community_clips.lock_privacy_fence();
  digest:=community_clips.subject_hash(subject);
  INSERT INTO community_clips.erased_subjects(subject_hash) VALUES(digest) ON CONFLICT DO NOTHING;
- -- Deterministic lock order across tenants; same transaction as existing
- -- account erasure, before linked Twitch identity is removed.
  FOR g IN SELECT guild_id FROM community_clips.guild_settings ORDER BY guild_id FOR UPDATE LOOP
    INSERT INTO community_clips.erasure_blocks(guild_id,subject_hash) VALUES(g,digest) ON CONFLICT DO NOTHING;
    IF EXISTS(SELECT 1 FROM community_clips.grant_events WHERE guild_id=g AND (creator_id=subject OR actor_id=subject))
@@ -160,8 +148,6 @@ BEGIN
      VALUES(g,gen_random_uuid(),a.grant_id,'revoke',a.creator_id,'system:privacy',a.mode,a.license_version,a.effective_from,a.history_from,2,'erasure:'||a.grant_id::text,a.scope_source_id);
      cnt:=cnt+1;
    END LOOP;
-   -- Stop access even for a previously revoked source. No raw original blob
-   -- deletion here: E must check shared refs and leases.
    UPDATE community_clips.guild_clips c SET credit_snapshot=jsonb_build_object('name','[redacted]','platform',c.provider,'profile_url',NULL),
      submission=NULL,revision=c.revision+1
    FROM community_clips.effective_grants x WHERE c.guild_id=g AND (c.guild_id,c.grant_id)=(x.guild_id,x.grant_id) AND x.creator_id=subject;
@@ -169,8 +155,6 @@ BEGIN
    WHERE s.guild_id=g AND subject='twitch:'||s.broadcaster_id;
    UPDATE community_clips.outbox o SET payload='{}'::jsonb,dead_letter=true,lease_generation=lease_generation+1,lease_until=NULL
    WHERE o.guild_id=g AND (o.payload->>'creator_id'=subject OR (o.event_type='source.upserted' AND 'twitch:'||(o.payload->>'broadcaster_id')=subject));
-   -- Any current export potentially included the affected evidence, hence
-   -- conservative invalidation. Do not remove immutable public evidence.
    UPDATE community_clips.exports x SET manifest=NULL,blocked=true
    WHERE x.guild_id=g AND x.manifest IS NOT NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(x.manifest->'items') i
      JOIN community_clips.effective_grants a2 ON a2.guild_id=g AND a2.grant_id::text=i->>'grant_id' WHERE a2.creator_id=subject);
@@ -207,7 +191,6 @@ INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,pu
       WHERE p.guild_id=g AND (a.creator_id=subject OR a.creator_id='erased:'||encode(digest,'hex') OR 'twitch:'||s.broadcaster_id=subject)
       ON CONFLICT DO NOTHING;
    DELETE FROM community_clips.admin_sessions WHERE guild_id=g AND 'discord:'||discord_id=subject;
-   -- Third-party submitted material of an erased broadcaster is not usable either.
    FOR affected_clip IN SELECT x.clip_id,x.revision FROM community_clips.guild_clips x JOIN community_clips.sources s USING(guild_id,provider,source_id)
     JOIN community_clips.effective_grants a USING(guild_id,grant_id)
     WHERE x.guild_id=g AND x.rights IN ('active','pending') AND 'twitch:'||s.broadcaster_id=subject AND a.creator_id<>subject LOOP
@@ -220,7 +203,6 @@ INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,pu
    UPDATE community_clips.sources s SET title='[redacted]',source_uri=NULL WHERE s.guild_id=g AND EXISTS(
      SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id)
        WHERE c.guild_id=s.guild_id AND c.provider=s.provider AND c.source_id=s.source_id AND a.creator_id=subject);
-   -- Fence unresolved recipient effects. Keep evidence for restricted legal review; never compensate blindly.
    UPDATE community_clips.discord_effects d SET state=CASE WHEN d.state='sending' OR d.state='uncertain' THEN 'uncertain' ELSE 'skipped' END,
      generation=d.generation+1,lease_until=clock_timestamp(),updated_at=clock_timestamp()
      WHERE d.guild_id=g AND d.state NOT IN ('sent','skipped') AND
@@ -230,8 +212,6 @@ INSERT INTO community_clips.privacy_deliveries(guild_id,consumer,subject_hash,pu
  RETURN cnt;
 END $$;
 
--- Preserve current content/recovery checks; add attestation and restore fencing
--- at the DB authorization boundary (not only at the HTTP handler).
 ALTER FUNCTION community_clips.project_use_gate(text,uuid,bigint) RENAME TO project_use_gate_pre_privacy;
 CREATE FUNCTION community_clips.project_use_gate(g text,p uuid,expected bigint) RETURNS boolean
 LANGUAGE plpgsql AS $$
@@ -263,13 +243,11 @@ $$;
 REVOKE ALL ON FUNCTION community_clips.project_use_gate(text,uuid,bigint),
  community_clips.publication_use_gate(text,uuid),community_clips.publication_terminal_recovery_gate(text,uuid) FROM PUBLIC;
 DO $g$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.project_use_gate(text,uuid,bigint),
  community_clips.publication_use_gate(text,uuid),community_clips.publication_terminal_recovery_gate(text,uuid) TO deadlock;
  END IF;
 END $g$;
--- Anchors must be actual observations. Do not assign migration time to
--- historic rows whose submission/completion/deletion time is unknown.
 ALTER TABLE community_clips.guild_clips ADD COLUMN submitted_at timestamptz;
 ALTER TABLE community_clips.guild_clips ALTER COLUMN submitted_at SET DEFAULT clock_timestamp();
 CREATE TABLE community_clips.retention_project_need (
@@ -293,16 +271,11 @@ CREATE TABLE community_clips.retention_observations (
 );
 REVOKE ALL ON community_clips.retention_project_need,community_clips.retention_observations FROM PUBLIC;
 DO $r$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT SELECT ON community_clips.retention_project_need,community_clips.retention_observations TO deadlock;
  END IF;
 END $r$;
--- Only the approved review/observation authority may persist these facts;
--- ordinary editors cannot manufacture the legal anchor or active-project hold.
 
--- Leaving stops *all* new collection. Prior licensed uses remain valid.
--- Rejoin observations never restore ingest_current. Only a fresh, explicit
--- grant event can do so; duplicate operation keys return the retired grant.
 CREATE OR REPLACE FUNCTION community_clips.observe_eligibility(g text,c text,e boolean,observed timestamptz)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE changed boolean;
@@ -329,8 +302,6 @@ BEGIN
  RETURN changed;
 END $$;
 
--- A direct SQL ingress caller is subject to the same new rights/restore gate
--- as the service adapter. Keep all existing ingress validation and replay rules.
 ALTER FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea)
  RENAME TO ingest_twitch_pre_privacy;
 CREATE FUNCTION community_clips.ingest_twitch(g text,eid uuid,req text,grant_ref uuid,grant_rev bigint,
@@ -342,23 +313,19 @@ BEGIN
  THEN RAISE EXCEPTION 'current attested grant required' USING ERRCODE='23514'; END IF;
  RETURN community_clips.ingest_twitch_pre_privacy(g,eid,req,grant_ref,grant_rev,src,manual,fingerprint);
 END $$;
--- Keep the delegated original callable only through the checked entry point.
 ALTER FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea)
  SECURITY DEFINER SET search_path=pg_catalog,pg_temp;
 REVOKE ALL ON FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea),
  community_clips.ingest_twitch_pre_privacy(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) FROM PUBLIC;
 DO $ingress$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  REVOKE ALL ON FUNCTION community_clips.ingest_twitch_pre_privacy(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) FROM deadlock;
  GRANT EXECUTE ON FUNCTION community_clips.ingest_twitch(text,uuid,text,uuid,bigint,jsonb,boolean,bytea) TO deadlock;
  END IF;
 END
 $ingress$;
 
--- Cross-service evidence descriptor. B receives a checked event reference,
--- not raw subject identifiers or their keyed lookup tags. No legacy grant is
--- silently upgraded into an attested one.
 CREATE FUNCTION community_clips.grant_evidence_descriptor(g text,gr uuid) RETURNS jsonb
  LANGUAGE sql STABLE SET search_path=pg_catalog,pg_temp AS $$
  SELECT jsonb_build_object('version',1,'event_id',e.event_id,
@@ -372,14 +339,12 @@ $$;
 REVOKE ALL ON FUNCTION community_clips.grant_evidence_descriptor(text,uuid) FROM PUBLIC;
 DO $descriptor$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT EXECUTE ON FUNCTION community_clips.grant_evidence_descriptor(text,uuid) TO deadlock;
  END IF;
 END
 $descriptor$;
 
--- I2: durable operation intent, independent of E's verified byte receipt.
--- No default provider enablement, size, expiration or license approval.
 CREATE TABLE community_clips.submission_intent_policies (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  revision bigint NOT NULL CHECK(revision>0),
@@ -404,8 +369,6 @@ CREATE TABLE community_clips.submission_intents (
  creator_key_version integer NOT NULL CHECK(creator_key_version>0),
  creator_binding text NOT NULL CHECK(creator_binding~'^[0-9a-f]{64}$'),
  rights_binding text NOT NULL CHECK(rights_binding~'^[0-9a-f]{64}$'),
- -- Raw identities and declarations are operational only while pending.
- -- They are removed in the grant/receipt commit or on erasure.
  actor_id text, creator_id text, input jsonb,
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  consumed_at timestamptz, consumed_grant uuid, consumed_clip uuid, cancelled_at timestamptz, upload_id uuid,
@@ -465,7 +428,7 @@ REVOKE ALL ON community_clips.submission_intent_policies,community_clips.submiss
 REVOKE ALL ON FUNCTION community_clips.guard_submission_intent(),community_clips.erase_pending_submission_intents() FROM PUBLIC;
 DO $intent$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   REVOKE DELETE,TRUNCATE ON community_clips.submission_intents FROM deadlock;
   GRANT SELECT ON community_clips.submission_intent_policies TO deadlock;
   GRANT SELECT,INSERT,UPDATE(actor_id,creator_id,input,consumed_at,consumed_grant,consumed_clip,cancelled_at,upload_id) ON community_clips.submission_intents TO deadlock;
@@ -481,9 +444,6 @@ VALUES
  ('community_clips','submission_intents','creator_binding','pseudonym','expire_with_domain','retain_hash_only','dl-community-clips','Operation-bound keyed creator binding, no raw subject after commit'),
  ('community_clips','submission_intents','rights_binding','content_hash','expire_with_domain','retain_hash_only','dl-community-clips','Keyed exact declaration binding for reviewed media receipt');
 
--- Restore archive binding and receipts are not a restore authorization.
--- The external archive/decryption authority and domain replay consumers
--- must be deployed and verified before the restore fence can be opened.
 CREATE TABLE community_clips.privacy_replay_batches (
  restore_id uuid NOT NULL,
  stream text NOT NULL CHECK(stream IN ('central','twitch')),
@@ -555,8 +515,6 @@ CREATE TRIGGER immutable_privacy_replay_batch_truncate BEFORE TRUNCATE ON commun
  FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON community_clips.privacy_replay_batches,community_clips.privacy_replay_receipts FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.guard_privacy_replay_receipt(),community_clips.guard_privacy_replay_batch() FROM PUBLIC;
--- Proposed separate recovery principal. Never create or assign production
--- roles from this migration; absence of a provisioned role is fail-closed.
 DO $restore_acl$
 BEGIN
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN
@@ -572,13 +530,9 @@ VALUES ('community_clips','privacy_replay_receipts','digest','content_hash','ret
  ('community_clips','privacy_replay_batches','start_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated archive checkpoint'),
  ('community_clips','privacy_replay_batches','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Authenticated independent terminal checkpoint');
 
--- Never infer historical ZIP age from migration time.
 ALTER TABLE community_clips.exports ADD COLUMN retention_created_at timestamptz;
 ALTER TABLE community_clips.exports ALTER COLUMN retention_created_at SET DEFAULT clock_timestamp();
 
--- The readiness evidence is supplied only after full integrated website
--- acceptance. No row means native intake remains available with all existing
--- consent/scan/review gates. No ordinary runtime can create a cutover.
 CREATE TABLE community_clips.submission_cutovers(
  guild_id text PRIMARY KEY REFERENCES community_clips.guild_settings,
  website_ready_at timestamptz NOT NULL,
@@ -595,7 +549,7 @@ REVOKE ALL ON community_clips.submission_cutovers FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.native_intake_available(text) FROM PUBLIC;
 DO $native_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.native_intake_available(text) TO deadlock;
  REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.submission_cutovers FROM deadlock;
  END IF;
@@ -669,8 +623,6 @@ BEGIN
  OR EXISTS(SELECT 1 FROM community_clips.privacy_deliveries WHERE guild_id=g AND subject_hash=community_clips.subject_hash(raw_subject) AND acked_at IS NULL)
  OR EXISTS(SELECT 1 FROM community_clips.retention_holds WHERE guild_id=g AND object_kind=r||'_evidence' AND expires_at>clock_timestamp())
  THEN RETURN false; END IF;
- -- Creator rights must already have been revoked; actor erasure alone
- -- does not revoke a different creator's authorization.
  IF r='creator' AND EXISTS(SELECT 1 FROM community_clips.effective_grants WHERE guild_id=g AND grant_id=ev.grant_id AND status<>'revoked')
  THEN RETURN false; END IF;
  IF r='actor' THEN
@@ -693,7 +645,7 @@ REVOKE ALL ON community_clips.grant_minimization_policies,community_clips.grant_
 REVOKE ALL ON FUNCTION community_clips.guard_minimized_grant(),community_clips.minimize_grant_identity(text,uuid,text,integer,bytea,bytea,bytea) FROM PUBLIC;
 DO $min_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT SELECT ON community_clips.grant_minimization_receipts TO deadlock;
   REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON community_clips.grant_minimization_receipts,community_clips.grant_minimization_policies FROM deadlock;
  END IF;
@@ -718,12 +670,11 @@ $web_ready$;
 REVOKE ALL ON FUNCTION community_clips.website_submission_ready(text) FROM PUBLIC;
 DO $web_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION community_clips.website_submission_ready(text) TO deadlock;
  END IF;
 END $web_acl$;
 
--- Retired operation cannot authorize a new grant after actor minimization.
 CREATE FUNCTION community_clips.reject_minimized_grant_operation_reuse() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $reuse$
 BEGIN
@@ -736,9 +687,6 @@ CREATE TRIGGER reject_minimized_grant_operation_reuse BEFORE INSERT ON community
  FOR EACH ROW EXECUTE FUNCTION community_clips.reject_minimized_grant_operation_reuse();
 REVOKE ALL ON FUNCTION community_clips.reject_minimized_grant_operation_reuse() FROM PUBLIC;
 
--- One transactional central journal sequence. This first writer covers
--- Scout request and bound ACK only; other domains must use this same ledger.
--- NULL ciphertext is a permanent evidence gap, not an archive event.
 CREATE TABLE community_clips.privacy_journal_outbox (
  sequence bigint PRIMARY KEY CHECK(sequence>0),
  event_id uuid NOT NULL UNIQUE CHECK(event_id<>'00000000-0000-0000-0000-000000000000'::uuid),
@@ -775,7 +723,7 @@ CREATE TRIGGER privacy_journal_no_truncate BEFORE TRUNCATE ON community_clips.pr
 REVOKE ALL ON community_clips.privacy_journal_outbox FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.guard_privacy_journal_append() FROM PUBLIC;
 DO $journal_acl$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
    GRANT SELECT(sequence) ON community_clips.privacy_journal_outbox TO deadlock;
    GRANT INSERT(sequence,event_id,operation_id,kind,journal_key_version,sealed_payload,payload_sha256,domain,tenant) ON community_clips.privacy_journal_outbox TO deadlock;
    REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.privacy_journal_outbox FROM deadlock;
@@ -785,8 +733,6 @@ DO $journal_acl$ BEGIN
    GRANT SELECT ON community_clips.privacy_journal_outbox TO ccs_privacy_archiver;
  END IF;
 END $journal_acl$;
--- Ciphertext is still sensitive personal evidence, not a hash or anonymous
--- data. Until independent backup expiry is implemented, retain for review.
 ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_data_category_check;
 ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_data_category_check
  CHECK(data_category IN ('user_id','display_name','json_payload','free_text','domain_id','machine_code','machine_timestamp','content_hash','pseudonym','encrypted_payload'));
@@ -795,8 +741,6 @@ INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_
  'Restricted AEAD-sealed recovery evidence; independent archive coverage and approved backup expiry required before payload disposal'),
  ('community_clips','privacy_journal_outbox','payload_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Ciphertext integrity digest, not a raw identity');
 
--- The dedicated recovery principal may replay the original Scout domain
--- transaction while recovery is blocked, never modify general consent.
 CREATE FUNCTION community_clips.guard_scout_recovery_write() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $scout_recovery$
 BEGIN
@@ -828,8 +772,6 @@ DO $scout_recovery_acl$ BEGIN
  END IF;
 END $scout_recovery_acl$;
 
--- A recovery run is bound by the independent backup authority before
--- replaying any event. A valid older archive cannot select its own target.
 CREATE TABLE community_clips.privacy_restore_requirements (
  restore_id uuid NOT NULL,
  stream text NOT NULL CHECK(stream IN ('central','twitch')),
@@ -861,9 +803,6 @@ DO $acl$ BEGIN
    GRANT SELECT ON community_clips.privacy_restore_requirements TO ccs_privacy_restore;
  END IF;
 END $acl$;
--- No complete domain release proof is implemented yet. Once a real restore
--- has a bound requirement, it cannot be unblocked by a mere row update or
--- Scout-only proof. Fresh-install handling remains unchanged.
 CREATE FUNCTION community_clips.guard_privacy_restore_release() RETURNS trigger
  LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $release$
 BEGIN
@@ -883,10 +822,6 @@ INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_
  ('community_clips','privacy_restore_requirements','end_tail','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent terminal recovery anchor'),
  ('community_clips','privacy_restore_requirements','coverage_manifest_sha256','content_hash','retain_audit','retain_hash_only','dl-community-clips','Independent required recovery coverage manifest digest');
 
--- O4.10: add a generation to the EXISTING global erasure tombstone. A new
--- prospective manual-upload consent is not a deletion of the tombstone, not
--- a generic account opt-in, and not a grant/receipt/submission authority.
--- Deployment and consumer cutover remain separately approved, default-off.
 ALTER TABLE community_clips.erasure_blocks ADD COLUMN reimport_generation uuid NOT NULL DEFAULT gen_random_uuid();
 ALTER TABLE community_clips.erased_subjects ADD COLUMN last_erased_at timestamptz;
 UPDATE community_clips.erased_subjects SET last_erased_at=created_at;
@@ -899,14 +834,9 @@ CREATE FUNCTION community_clips.rotate_erasure_generation() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $rotate$
 BEGIN
  PERFORM community_clips.lock_privacy_fence();
- -- Existing erase_identity_v1/v2 deliberately use ON CONFLICT DO NOTHING.
- -- A repeated erasure must invalidate every preceding prospective consent,
- -- even where the immutable global tombstone already exists.
  UPDATE community_clips.erased_subjects SET last_erased_at=GREATEST(last_erased_at,clock_timestamp()) WHERE subject_hash=NEW.subject_hash;
  IF FOUND THEN
   UPDATE community_clips.erasure_blocks SET reimport_generation=gen_random_uuid() WHERE subject_hash=NEW.subject_hash;
-  -- BEFORE INSERT returns NULL on a repeated tombstone. The original
-  -- AFTER INSERT cancellation therefore cannot run on this path.
   UPDATE community_clips.submission_intents i
     SET actor_id=NULL,creator_id=NULL,input=NULL,cancelled_at=clock_timestamp()
     WHERE i.consumed_at IS NULL AND i.cancelled_at IS NULL
@@ -918,9 +848,6 @@ BEGIN
 END $rotate$;
 CREATE TRIGGER rotate_erasure_generation BEFORE INSERT ON community_clips.erased_subjects
  FOR EACH ROW EXECUTE FUNCTION community_clips.rotate_erasure_generation();
--- Bind the effective generation to the canonical restore epoch. Restoring
--- an earlier backup must install a fresh restore_id before reopening the
--- existing fence; old consent, pending intents and sessions then stay denied.
 CREATE FUNCTION community_clips.reimport_current_generation(g text,subject text)
 RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $generation$
  SELECT substring(encode(sha256(convert_to('ccs:reimport:restore:v1:'||b.reimport_generation::text||':'||f.restore_id::text,'UTF8')),'hex') from 1 for 32)::uuid
@@ -930,7 +857,7 @@ $generation$;
 REVOKE ALL ON FUNCTION community_clips.reimport_current_generation(text,text) FROM PUBLIC;
 DO $generation_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT EXECUTE ON FUNCTION community_clips.reimport_current_generation(text,text) TO deadlock;
  END IF;
 END $generation_acl$;
@@ -958,9 +885,6 @@ CREATE TRIGGER immutable_reimport_consent BEFORE UPDATE OR DELETE ON community_c
 CREATE TRIGGER immutable_reimport_consent_truncate BEFORE TRUNCATE ON community_clips.reimport_consent_receipts
  FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 
--- Called only for the fresh authenticated Discord identity, not a browser
--- supplied user ID. Local CCS erasure remains distinct from global account
--- privacy. Neither a rejoin nor a generic global opt-in creates a receipt.
 CREATE FUNCTION community_clips.reimport_upload_offer(g text,uid bigint)
 RETURNS TABLE(generation uuid,policy_revision bigint,license_version text,license_policy_revision bigint,wording_hash text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $offer$
@@ -1039,9 +963,7 @@ REVOKE ALL ON FUNCTION community_clips.rotate_erasure_generation(),
  community_clips.confirm_reimport_upload(text,bigint,uuid,uuid,bigint,text,bigint,text,integer,text) FROM PUBLIC;
 DO $reimport_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
-  -- Erasure only via append/repeat. A service may never clear the historical
-  -- fence or directly mutate the approved prospective consent evidence.
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   REVOKE UPDATE,DELETE,TRUNCATE ON community_clips.erased_subjects,community_clips.erasure_blocks FROM deadlock;
   REVOKE ALL ON community_clips.reimport_consent_receipts FROM deadlock;
   GRANT EXECUTE ON FUNCTION community_clips.reimport_upload_offer(text,bigint),
@@ -1053,8 +975,6 @@ INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_
 VALUES ('community_clips','reimport_consent_receipts','subject_hash','pseudonym','retain_audit','retain_hash_only','dl-community-clips','Existing tombstone reference; immutable purpose-specific prospective consent, invalidated on erasure generation change'),
 ('community_clips','reimport_consent_receipts','consent_binding','content_hash','retain_audit','retain_hash_only','dl-community-clips','Keyed tenant/subject/purpose/operation/generation/approved-policy receipt, no raw identity');
 
--- Only the canonical NEW, file-only intent may cross the erasure generation.
--- Keep all non-I2 checks (native, DM, owner, auto capture, voting) untouched.
 CREATE FUNCTION community_clips.reimport_intent_allowed(g text,actor text,creator text,gen uuid,created timestamptz,input jsonb)
 RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $gate$
 BEGIN
@@ -1068,8 +988,6 @@ BEGIN
    AND r.wording_hash=input#>>'{attestation,wording_hash}');
 END $gate$;
 
--- This helper is resolved when a post-expand grant is inserted (MEDIA
--- migration 92000 then exists). A receipt-only or legacy grant cannot pass.
 CREATE FUNCTION community_clips.reimport_grant_allowed(g text,actor text,creator text,idem text,source text)
 RETURNS boolean LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $grant_gate$
 BEGIN
@@ -1151,14 +1069,13 @@ REVOKE ALL ON FUNCTION community_clips.reimport_intent_allowed(text,text,text,uu
  community_clips.reimport_editorial_receipt_allowed(text,text,text,jsonb) FROM PUBLIC;
 DO $consumer_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT EXECUTE ON FUNCTION community_clips.reimport_intent_allowed(text,text,text,uuid,timestamptz,jsonb),
    community_clips.reimport_grant_allowed(text,text,text,text,text),
    community_clips.reimport_editorial_receipt_allowed(text,text,text,jsonb) TO deadlock;
  END IF;
 END $consumer_acl$;
 
--- An approved reimport policy may be retired but never silently reopened.
 CREATE FUNCTION community_clips.guard_reimport_policy() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $policy$
 BEGIN
@@ -1172,8 +1089,6 @@ CREATE TRIGGER guard_reimport_policy BEFORE UPDATE ON community_clips.submission
  FOR EACH ROW EXECUTE FUNCTION community_clips.guard_reimport_policy();
 REVOKE ALL ON FUNCTION community_clips.guard_reimport_policy() FROM PUBLIC;
 
--- Withdraw only this tenant's future purpose. Never restore an old grant,
--- erase the global tombstone or affect a different tenant's consent.
 CREATE FUNCTION community_clips.revoke_reimport_upload(g text,uid bigint,gen uuid,op uuid)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $withdraw$
 DECLARE prior uuid; digest bytea;
@@ -1204,14 +1119,13 @@ REVOKE ALL ON community_clips.reimport_consent_revocations FROM PUBLIC;
 REVOKE ALL ON FUNCTION community_clips.revoke_reimport_upload(text,bigint,uuid,uuid) FROM PUBLIC;
 DO $withdraw_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   REVOKE ALL ON community_clips.reimport_consent_revocations FROM deadlock;
   GRANT EXECUTE ON FUNCTION community_clips.revoke_reimport_upload(text,bigint,uuid,uuid) TO deadlock;
  END IF;
 END $withdraw_acl$;
 
 
--- Safety-only discovery, independent of whether the positive policy is still active.
 CREATE FUNCTION community_clips.reimport_upload_revocable(g text,uid bigint,gen uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $revocable$
  SELECT EXISTS(SELECT 1 FROM community_clips.reimport_consent_receipts r
@@ -1223,7 +1137,7 @@ $revocable$;
 REVOKE ALL ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) FROM PUBLIC;
 DO $safety_acl$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT EXECUTE ON FUNCTION community_clips.reimport_upload_revocable(text,bigint,uuid) TO deadlock;
  END IF;
 END $safety_acl$;
@@ -1250,9 +1164,6 @@ CREATE TRIGGER erasure_blocks_no_truncate BEFORE TRUNCATE ON community_clips.era
  FOR EACH STATEMENT EXECUTE FUNCTION community_clips.immutable();
 REVOKE ALL ON FUNCTION community_clips.guard_erasure_tombstone() FROM PUBLIC;
 
--- The live revoke port returns only the bound historical receipt metadata
--- for its authenticated subject. The receipt is immutable even after a
--- newer generation has been established.
 CREATE FUNCTION community_clips.reimport_revocation_journal(g text,uid bigint,gen uuid,op uuid)
  RETURNS TABLE(consent_operation_id uuid,revoked_at timestamptz,source_restore_id uuid)
  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $f$
@@ -1264,8 +1175,6 @@ CREATE FUNCTION community_clips.reimport_revocation_journal(g text,uid bigint,ge
  AND c.generation=gen AND c.purpose='web_manual_upload' AND f.singleton
  $f$;
 REVOKE ALL ON FUNCTION community_clips.reimport_revocation_journal(text,bigint,uuid,uuid) FROM PUBLIC;
--- A new positive consent requires the sealed transactional producer.
--- Negative revocations may persist a detectable gap when keys are absent.
 CREATE FUNCTION community_clips.require_reimport_journal() RETURNS trigger
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $f$
 DECLARE event_kind text;
@@ -1283,7 +1192,7 @@ CREATE CONSTRAINT TRIGGER reimport_revocation_journal AFTER INSERT ON community_
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION community_clips.require_reimport_journal();
 REVOKE ALL ON FUNCTION community_clips.require_reimport_journal() FROM PUBLIC;
 DO $acl$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
    GRANT EXECUTE ON FUNCTION community_clips.reimport_revocation_journal(text,bigint,uuid,uuid) TO deadlock;
  END IF;
  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='ccs_privacy_restore') THEN

@@ -1,4 +1,3 @@
-//! Persisted editorial commands under the shared tenant lock.
 use crate::{
     contract::*,
     rights::*,

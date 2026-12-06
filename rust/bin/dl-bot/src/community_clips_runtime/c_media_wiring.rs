@@ -1,4 +1,3 @@
-//! Concrete C/E/A bridge, installed only by the common integration.
 use async_trait::async_trait;
 use dl_community_clips as a;
 use dl_community_clips_media as e;
@@ -13,9 +12,6 @@ fn a_error(e: e::Error) -> a::contract::Error {
         e::Error::Storage | e::Error::Provider | e::Error::Busy => a::contract::Error::Storage,
     }
 }
-/// A's resolver is not permitted to infer the game from filename/size, and
-/// link resolution is a separate trusted, provider-authorized metadata port.
-/// Without positive proof (including a human review for uploads) fail closed.
 pub struct Resolver {
     pub worker: Arc<e::worker::MediaWorker>,
     pub authority: Arc<e::pg::PgAuthority>,

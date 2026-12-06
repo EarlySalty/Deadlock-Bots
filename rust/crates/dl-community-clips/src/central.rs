@@ -1,5 +1,3 @@
-//! Durable, tenant-scoped Twitch ingress. A trusts only the dedicated service
-//! boundary for canonical metadata and membership observations.
 use crate::{
     contract::*,
     rights::*,
@@ -18,7 +16,6 @@ pub struct ProvenSource {
     pub source: Source,
     pub grant_id: Uuid,
     pub grant_revision: u64,
-    /// Optional canonical login asserted by the trusted source service, never the browser.
     pub broadcaster_login: Option<String>,
 }
 #[derive(Clone)]
@@ -119,7 +116,6 @@ impl Central {
         tx.commit().await.map_err(db)?;
         Ok(result)
     }
-    /// Old request shape cannot express the required age/rights assent.
     pub async fn grant(
         &self,
         _actor: &Actor,

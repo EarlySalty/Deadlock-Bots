@@ -342,7 +342,7 @@ mod tests {
                 action: Action::Export,
                 clear_runtime_state: Arc::new(|_| {}),
                 scout_client,
-            receipt_keys: None,
+                receipt_keys: None,
             };
             let reply = handler
                 .handle(BridgeInteraction {

@@ -1,4 +1,3 @@
--- Non-owner role, synthetic data, rollback. Tests DB-side invariants only.
 BEGIN;
 INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('83001','83002'),('83003','83004');
 INSERT INTO community_clips.license_versions VALUES('83001','v1','fixture',sha256(convert_to('fixture','UTF8')),now());

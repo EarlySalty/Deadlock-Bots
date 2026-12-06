@@ -1,5 +1,3 @@
--- Proposed additive migration for A. Apply AFTER A's 130000/131000/132000/133000.
--- No changes to legacy clips.*. All mutation functions lock guild first.
 CREATE TABLE community_clips.discord_config (
  guild_id text PRIMARY KEY REFERENCES community_clips.guild_settings,
  submit_channel_id text NOT NULL CHECK(submit_channel_id ~ '^[1-9][0-9]{0,19}$'),
@@ -7,7 +5,6 @@ CREATE TABLE community_clips.discord_config (
  license_url text NOT NULL CHECK(license_url LIKE 'https://%'),
  poll_hours integer NOT NULL CHECK(poll_hours BETWEEN 1 AND 768),
  max_upload_bytes bigint NOT NULL CHECK(max_upload_bytes > 0),
- -- Owner-confirmed permissions; additionally verify live channel before effect.
  readonly_verified boolean NOT NULL DEFAULT false
 );
 CREATE TABLE community_clips.discord_panels (
@@ -21,7 +18,6 @@ CREATE TABLE community_clips.discord_effects (
  operation text NOT NULL,
  target text NOT NULL,
  fingerprint bytea NOT NULL,
- -- Generated Discord message only, not the raw interaction or attachment URL.
  expected_body jsonb NOT NULL,
  state text NOT NULL CHECK(state IN ('claimed','sending','retry','sent','skipped','uncertain')),
  generation bigint NOT NULL DEFAULT 1,
@@ -36,8 +32,6 @@ CREATE TABLE community_clips.discord_effects (
  CHECK((event_id IS NULL)=(event_generation IS NULL)),
  CHECK((state='sent')=(message_id IS NOT NULL))
 );
--- Config is an A-owned transaction: update must bump the same guild revision.
--- Existing panel pointer is never reset by a config edit.
 CREATE FUNCTION community_clips.discord_config_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id=NEW.guild_id;
@@ -54,7 +48,6 @@ RETURNS boolean LANGUAGE sql AS $$
  AND o.event_type IN ('discord.announce','creator.notify'));
 $$;
 
--- Check canonical operation against the actual leased event, never client data.
 CREATE FUNCTION community_clips.discord_gate(g text,k text,t text,e uuid,gen bigint,rev bigint,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE s community_clips.guild_settings%ROWTYPE; cfg community_clips.discord_config%ROWTYPE;
@@ -89,7 +82,6 @@ RETURNS TABLE(result text,lease text) LANGUAGE plpgsql AS $$
 DECLARE r community_clips.discord_effects%ROWTYPE; fp bytea:=sha256(convert_to(b::text,'UTF8'));
 BEGIN
  IF community_clips.discord_gate(g,k,t,e,gen,rev,owner_actor) IS DISTINCT FROM true THEN RETURN QUERY SELECT 'denied'::text,NULL::text; RETURN; END IF;
- -- Panel: do not start another revision while an earlier side effect is uncertain.
  IF e IS NULL THEN
    UPDATE community_clips.discord_effects SET state='uncertain',updated_at=clock_timestamp()
     WHERE guild_id=g AND operation LIKE 'panel:%' AND state='sending' AND lease_until<=clock_timestamp();
@@ -119,8 +111,6 @@ BEGIN
  RETURN QUERY SELECT 'acquired'::text,r.generation::text;
 END $$;
 
--- Transition to sending BEFORE external call. A crash after this point requires
--- reconciliation; a crash before it is a safe retry. No SQL transaction spans HTTP.
 CREATE FUNCTION community_clips.discord_start(g text,k text,t text,b jsonb,lease bigint,e uuid,gen bigint,rev bigint,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
@@ -141,8 +131,6 @@ BEGIN
  SELECT * INTO r FROM community_clips.discord_effects WHERE guild_id=g AND operation=k AND generation=lease FOR UPDATE;
  IF NOT FOUND OR r.lease_until<=clock_timestamp() OR r.state NOT IN ('claimed','sending')
  OR (result='sent' AND r.state<>'sending') THEN RETURN false; END IF;
- -- A late successful response is evidence, not authorization to make another write.
- -- Require current outbox lease to finalize, otherwise keep sending for reconciliation.
  IF r.event_id IS NOT NULL AND NOT community_clips.discord_event_valid(g,r.event_id,r.event_generation) THEN RETURN false; END IF;
  IF k LIKE 'panel:%' AND result='sent' THEN
   INSERT INTO community_clips.discord_panels(guild_id,channel_id,message_id,config_revision)
@@ -158,9 +146,6 @@ BEGIN
  RETURN FOUND;
 END $$;
 
--- Only an authenticated, owner-authorized reconciler may call this after
--- verifying the external bot message in the exact destination (and operation
--- correlation). An absent/ambiguous message is NEVER sufficient to resend.
 CREATE FUNCTION community_clips.discord_reconcile_sent(g text,k text,lease bigint,t text,b jsonb,msg text,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE r community_clips.discord_effects%ROWTYPE;
@@ -180,7 +165,6 @@ BEGIN
  UPDATE community_clips.discord_effects SET state='sent',message_id=msg,updated_at=clock_timestamp() WHERE guild_id=g AND operation=k;
  RETURN FOUND;
 END $$;
--- Recheck after REST read preflight, immediately before external write.
 CREATE FUNCTION community_clips.discord_recheck(g text,k text,t text,b jsonb,lease bigint,e uuid,gen bigint,rev bigint,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
@@ -190,13 +174,9 @@ BEGIN
  AND generation=lease AND state='sending' AND lease_until>clock_timestamp()
  AND event_id IS NOT DISTINCT FROM e AND event_generation IS NOT DISTINCT FROM gen AND config_revision=rev);
 END $$;
--- Non-secret, stable message correlation across restarts and config revisions.
 CREATE FUNCTION community_clips.discord_nonce(g text,k text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
  SELECT left(encode(sha256(convert_to(g||chr(31)||k,'UTF8')),'hex'),25);
 $$;
--- Retire old pointer ONLY after owner explicitly retires old message and the
--- reconciler has verified exact old message disabled or definitively absent.
--- No destructive operation on Discord here. Receipt history remains.
 CREATE FUNCTION community_clips.discord_retire_pointer(g text,old_channel text,old_message text,owner_actor text)
 RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN

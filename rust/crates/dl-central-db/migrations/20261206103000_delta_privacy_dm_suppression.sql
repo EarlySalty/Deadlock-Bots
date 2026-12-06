@@ -1,6 +1,3 @@
--- Expand: raw legacy fences remain authoritative until an approved, verified
--- cutover. No secret material or implicit opt-in is persisted here.
--- Reuse the raw expand row as the durable backfill work item. No second raw-ID queue.
 ALTER TABLE core.dm_optout ADD COLUMN protected_version integer CHECK(protected_version>0), ADD COLUMN consent_generation uuid NOT NULL DEFAULT gen_random_uuid();
 CREATE INDEX dm_optout_protected_version_idx ON core.dm_optout(protected_version,user_id);
 CREATE TABLE core.dm_suppression_policy (
@@ -14,8 +11,6 @@ CREATE TABLE core.dm_suppression_policy (
     CHECK(active_version IS NULL OR active_version = ANY(lookup_versions))
 );
 INSERT INTO core.dm_suppression_policy DEFAULT VALUES;
--- Contract cannot be rolled back to a raw-only binary. A forward-compatible
--- binary may keep reading keyed rows and fail closed on unavailable policy.
 CREATE FUNCTION core.guard_dm_suppression_contract() RETURNS trigger LANGUAGE plpgsql AS $guard$
 BEGIN
  IF OLD.contract_ready AND (TG_OP='DELETE' OR NOT NEW.contract_ready) THEN
@@ -41,7 +36,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $cont
 $contract$;
 REVOKE ALL ON FUNCTION core.dm_suppression_contract_ready() FROM PUBLIC;
 DO $contract_acl$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
  GRANT EXECUTE ON FUNCTION core.dm_suppression_contract_ready() TO deadlock;
  END IF;
 END $contract_acl$;
@@ -51,8 +46,6 @@ LANGUAGE sql SET search_path=pg_catalog,pg_temp AS $$
  SELECT pg_advisory_xact_lock(22061128,hashtext(target::text))
 $$;
 
--- Validate the supplied key ring against the authorized policy and all stored
--- versions. NULL/missing policy or missing historical keys cannot authorize DM.
 CREATE FUNCTION core.dm_suppression_keys_valid(versions integer[], tags bytea[])
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
@@ -79,8 +72,6 @@ BEGIN
    RAISE EXCEPTION 'DM suppression policy unavailable' USING ERRCODE='55000';
  END IF;
  RETURN EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=target AND (opted_out OR deleted_at IS NOT NULL))
-    -- After verified cutover, unexpected legacy writes are queued and
-    -- fail the entire suppression authority closed until projected.
     OR (contracted AND EXISTS(SELECT 1 FROM core.dm_optout))
     OR core.dm_optout_active_source(target) IS NOT NULL
     OR (NOT contracted AND EXISTS(SELECT 1 FROM core.dm_optout WHERE user_id=target))
@@ -89,8 +80,6 @@ BEGIN
 END
 $$;
 
--- Legacy callers continue to write their original tables during expand.
--- Removing a legacy row (including during erasure) is NOT explicit DM consent.
 CREATE OR REPLACE FUNCTION core.refresh_dm_optout(target_user_id bigint)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE active text;
@@ -140,8 +129,6 @@ BEGIN
 END
 $$;
 
--- Only the authorized explicit consent caller may invoke this operation.
--- An independent still-active legacy preference blocks clearing all fences.
 CREATE FUNCTION core.dm_suppression_clear(target bigint, versions integer[], tags bytea[])
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
@@ -160,10 +147,9 @@ REVOKE ALL ON FUNCTION core.dm_suppression_keys_valid(integer[],bytea[]),
  core.dm_suppression_lookup(bigint,integer[],bytea[]),
  core.dm_suppression_put(bigint,integer[],bytea[],integer),
  core.dm_suppression_clear(bigint,integer[],bytea[]) FROM PUBLIC;
--- Legacy trigger roles need the lock; it exposes no data.
 DO $roles$
 BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   GRANT EXECUTE ON FUNCTION core.dm_suppression_lookup(bigint,integer[],bytea[]),
    core.dm_suppression_put(bigint,integer[],bytea[],integer) TO deadlock;
  END IF;
@@ -177,9 +163,6 @@ INSERT INTO core.privacy_field_registry
 (schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
 VALUES ('core','dm_suppression','subject_tag','pseudonym','retain_operational','retain_hash_only','dl-discord',
  'Dedicated versioned keyed suppression; persists until authorized purpose-specific consent');
--- Expand is non-destructive; the automatic project-and-delete path above
--- executes only after a verified owner/Ops cutover. A pending legacy row
--- cannot silently allow delivery.
 ALTER TABLE core.privacy_field_registry DROP CONSTRAINT privacy_field_registry_erasure_action_check;
 ALTER TABLE core.privacy_field_registry ADD CONSTRAINT privacy_field_registry_erasure_action_check
  CHECK(erasure_action IN ('redact_on_user_delete','delete_row_on_user_delete','retain_hash_only','retain_non_personal','manual_review','delete_after_bound_ack','project_and_delete_after_verified_cutover'));
@@ -187,9 +170,6 @@ UPDATE core.privacy_field_registry SET erasure_action='project_and_delete_after_
  reason='Resumable keyed projection; raw row atomically removed by dm_suppression_put only after independently verified consumer cutover; pending rows deny all delivery during contract'
  WHERE schema_name='core' AND table_name='dm_optout' AND column_name='user_id';
 
--- Generation-bound explicit consent. The generation changes at every new
--- explicit deny or active legacy refresh, including repeated opt-out.
--- Old buttons/requests cannot clear a newer suppression.
 CREATE TABLE core.dm_suppression_consent_receipts(
  operation_id uuid PRIMARY KEY,
  generation uuid NOT NULL,
@@ -245,7 +225,7 @@ END $confirm$;
 REVOKE ALL ON FUNCTION core.dm_suppression_consent_generation(bigint,integer[],bytea[]),
  core.dm_suppression_confirm(bigint,integer[],bytea[],bytea[],integer,text,text) FROM PUBLIC;
 DO $consent_roles$ BEGIN
- IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='deadlock') THEN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
   REVOKE DELETE,TRUNCATE ON core.dm_optout FROM deadlock;
   REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON core.dm_suppression_policy FROM deadlock;
   REVOKE EXECUTE ON FUNCTION core.dm_suppression_clear(bigint,integer[],bytea[]) FROM deadlock;

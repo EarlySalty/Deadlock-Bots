@@ -1,7 +1,3 @@
-//! Purpose-bound prospective consent for NEW manual website uploads only.
-//! Never clears the global erased-subject tombstone or global DM suppression.
-//! The existing I2 intent/receipt/grant transaction must enforce the returned
-//! generation and creation boundary before any import can be authorized.
 use super::{operation_binding, subject, Store};
 use crate::{
     contract::Error,
@@ -111,9 +107,6 @@ async fn receipt_locked(
     }
     Ok(row)
 }
-/// The host has already authenticated fresh membership. No user ID or policy
-/// revision selected by the browser can become an offer without this query.
-/// A returned offer is not a permission to import.
 pub async fn offer(pool: &PgPool, actor: &Actor) -> Result<Option<Offer>, Error> {
     let (_, id) = user(actor)?;
     let store = Store::new(pool.clone());
@@ -122,8 +115,6 @@ pub async fn offer(pool: &PgPool, actor: &Actor) -> Result<Option<Offer>, Error>
     tx.commit().await.map_err(db)?;
     Ok(result)
 }
-/// Return only the current verified offer and whether its exact receipt has
-/// been recorded. No raw tombstone, key version, receipt tag or operation ID.
 pub async fn state(pool: &PgPool, actor: &Actor) -> Result<Option<(Offer, bool)>, Error> {
     let mut tx = Store::new(pool.clone()).lock(&actor.guild_id).await?;
     let result = state_locked(&mut tx, actor).await?;
@@ -131,10 +122,6 @@ pub async fn state(pool: &PgPool, actor: &Actor) -> Result<Option<(Offer, bool)>
     Ok(result)
 }
 
-/// Snapshot for the self-service status adapter. The caller must hold the
-/// canonical privacy read/write fence and the guild row lock in this same
-/// transaction and supply a freshly authenticated member. Never open a
-/// second transaction or return an offer from another restore generation.
 pub async fn state_locked(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -164,10 +151,6 @@ pub async fn state_locked(
         Ok(None)
     }
 }
-/// Exact policy and generation displayed before the affirmative action must
-/// be submitted. No implicit grant, no clearing of any erased identifier.
-/// Replaying the same request is safe across key rotation; different or old
-/// operation IDs, generations and policy revisions fail closed.
 pub async fn confirm(
     pool: &PgPool,
     actor: &Actor,
@@ -241,10 +224,6 @@ pub async fn confirm(
     tx.commit().await.map_err(db)?;
     Ok(())
 }
-/// Only the existing canonical submission-intent caller may use this after
-/// holding the privacy/guild fence. This is an additional prospective proof,
-/// not an alternative to attestation, membership, MEDIA review or retention.
-/// Old intents must pass their immutable creation time and generation.
 pub async fn require_new_upload(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -282,9 +261,6 @@ pub(super) async fn require_subject_upload(
     Ok(())
 }
 
-/// Safety action: no membership or active product policy is required to
-/// revoke a prior prospective consent. The host authenticates the subject.
-/// A stale request never rotates a newer epoch.
 pub async fn revoke(
     pool: &PgPool,
     actor: &Actor,
@@ -338,10 +314,6 @@ pub async fn revoke(
     tx.commit().await.map_err(db)
 }
 
-/// Recovery preserves immutable historical evidence, never calls the live
-/// consent port or creates new upload authority. It only runs in a fresh,
-/// blocked recovery epoch. Original ciphertext/source and replay receipt
-/// are persisted by the enclosing canonical replay transaction.
 pub async fn replay_historical(
     tx: &mut Transaction<'_, Postgres>,
     event: &DomainEvent,

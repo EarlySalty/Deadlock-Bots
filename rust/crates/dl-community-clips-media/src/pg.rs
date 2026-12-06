@@ -1,6 +1,3 @@
-//! Concrete A-schema authority. Synchronous Gate is called only on blocking
-//! threads. Every authorization takes A's privacy fence then guild row lock.
-//! The session port MUST refresh membership/roles; never use browser claims.
 use crate::{
     api::Authority,
     export::{Branding, ExportSnapshot},
@@ -29,8 +26,6 @@ pub struct PgAuthority {
     guild: String,
     retention_policy: Option<Arc<dyn RetentionPolicy>>,
 }
-/// Privacy returns a current disposition while the caller holds the same
-/// privacy/tenant fence. Do not derive policy from browser or event fields.
 #[derive(Clone, Debug)]
 pub struct RetentionDecision {
     pub guild: String,
@@ -330,7 +325,6 @@ impl PgAuthority {
          .bind(&p.guild_id).bind(c.resource).bind(&p.actor_id).bind(c.asset).fetch_one(&mut **tx).await.map_err(db)?;
         permit(ok)
     }
-    /// Claim exactly one clip at its current revision. No reuse of expired token.
     pub fn claim_import(&self, clip: Uuid, revision: u64) -> Result<Uuid> {
         let p = self.service("media");
         self.runtime.block_on(async{
@@ -342,8 +336,6 @@ impl PgAuthority {
             permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(token)
         })
     }
-    /// Resolve the actual central source under the same lease fence. Never trust a
-    /// caller's URL, provider or grant attributes when selecting import content.
     pub fn leased_source(
         &self,
         clip: Uuid,
@@ -400,7 +392,6 @@ impl PgAuthority {
             permit(row.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(())
         })
     }
-    /// Explicit positive human provenance decision, not filename or media dimensions.
     pub fn approve_deadlock(&self, reviewer: &Principal, id: Uuid) -> Result<()> {
         self.runtime.block_on(async{
             let m=self.member(reviewer).await?;
@@ -411,8 +402,6 @@ impl PgAuthority {
             permit(n.rows_affected()==1)?;tx.commit().await.map_err(db)?;Ok(())
         })
     }
-    /// Retire an asset in A first, under the same guild/privacy fence as
-    /// project mutation. Local unlink is retryable and never precedes this commit.
     async fn retention_decision(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -530,9 +519,6 @@ impl PgAuthority {
             .map_err(db)?;
         permit(ready)
     }
-    /// Only ordinary lifecycle housekeeping; never opens the restore fence
-    /// or grants replay authority. All local worker slots and the store lock
-    /// are obtained before the canonical DB fence, as with collect().
     pub fn reconcile_local(
         &self,
         store: &Store,
@@ -562,8 +548,6 @@ impl PgAuthority {
             })
         })
     }
-    /// Scan durable local inventory. A's authoritative public ledger governs
-    /// eligibility; an event is a wakeup, never the source of truth.
     pub fn retention_tick(&self, store: &Store, orphan_ttl: u64) -> Result<usize> {
         let p = self.service("retention");
         let mut n = store.purge_erased_uploads(&p.guild_id, |candidates, effect| {
@@ -648,8 +632,6 @@ impl PgAuthority {
         })?;
         Ok(n)
     }
-    /// A outbox generation must still be active. Consumer calls only for
-    /// publication.public / retention.due; periodic tick also recovers lost wakeups.
     pub fn retention_event(
         &self,
         store: &Store,

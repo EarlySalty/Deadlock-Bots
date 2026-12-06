@@ -1,4 +1,3 @@
--- Additive host sessions and durable cross-service erasure handoff.
 CREATE TABLE community_clips.admin_oauth (
  guild_id text NOT NULL REFERENCES community_clips.guild_settings,
  nonce_hash bytea NOT NULL, state_hash bytea NOT NULL,
@@ -24,7 +23,6 @@ CREATE TABLE community_clips.privacy_deliveries (
 );
 CREATE UNIQUE INDEX privacy_twitch_once ON community_clips.privacy_deliveries(guild_id,subject_hash) WHERE consumer='twitch';
 CREATE UNIQUE INDEX privacy_publisher_once ON community_clips.privacy_deliveries(guild_id,subject_hash,publication_id) WHERE consumer='publisher';
--- Preserve the original migration and its checksum; extend the actual erasure entry point.
 ALTER FUNCTION community_clips.erase_identity(text) RENAME TO erase_identity_v1;
 CREATE FUNCTION community_clips.erase_identity(subject text) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE digest bytea; g text; affected_clip record; cnt bigint;
@@ -48,7 +46,6 @@ BEGIN
       OR EXISTS(SELECT 1 FROM community_clips.grant_events ge WHERE ge.guild_id=g AND ge.grant_id=a.grant_id AND ge.actor_id=subject))
       ON CONFLICT DO NOTHING;
    DELETE FROM community_clips.admin_sessions WHERE guild_id=g AND 'discord:'||discord_id=subject;
-   -- Third-party submitted material of an erased broadcaster is not usable either.
    FOR affected_clip IN SELECT x.clip_id,x.revision FROM community_clips.guild_clips x JOIN community_clips.sources s USING(guild_id,provider,source_id)
     JOIN community_clips.effective_grants a USING(guild_id,grant_id)
     WHERE x.guild_id=g AND x.rights IN ('active','pending') AND 'twitch:'||s.broadcaster_id=subject AND a.creator_id<>subject LOOP
@@ -61,7 +58,6 @@ BEGIN
    UPDATE community_clips.sources s SET title='[redacted]',source_uri=NULL WHERE s.guild_id=g AND EXISTS(
      SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.effective_grants a USING(guild_id,grant_id)
        WHERE c.guild_id=s.guild_id AND c.provider=s.provider AND c.source_id=s.source_id AND a.creator_id=subject);
-   -- Fence unresolved recipient effects. Keep evidence for restricted legal review; never compensate blindly.
    UPDATE community_clips.discord_effects d SET state=CASE WHEN d.state='sending' OR d.state='uncertain' THEN 'uncertain' ELSE 'skipped' END,
      generation=d.generation+1,lease_until=clock_timestamp(),updated_at=clock_timestamp()
      WHERE d.guild_id=g AND d.state NOT IN ('sent','skipped') AND
@@ -70,7 +66,6 @@ BEGIN
  cnt:=community_clips.erase_identity_v1(subject);
  RETURN cnt;
 END $$;
--- A disabled tenant must never resume an old publication or media lease on reactivation.
 CREATE FUNCTION community_clips.fence_on_disable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF OLD.enabled AND NOT NEW.enabled THEN

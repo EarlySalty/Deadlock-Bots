@@ -1,4 +1,3 @@
-//! Compose current Privacy policy with the MEDIA executor; no independent TTL.
 use super::{a, e};
 use a::rights::retention::{self, DataKind, Decision, Disposition, Facts, Policy, RightsState};
 use chrono::{DateTime, Utc};

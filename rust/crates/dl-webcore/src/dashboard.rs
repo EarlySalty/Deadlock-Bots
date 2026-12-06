@@ -135,18 +135,32 @@ impl DashboardClient {
         })
     }
 
-    /// Consume a CCS state only for its exact trusted audience and callback.
-    pub async fn discord_consume_ccs(&self, state_id: &str, service: &str, callback: &str) -> Option<ConsumeResult> {
-        let data = self.post(
-            self.relay_token.as_deref(),
-            "/internal/v1/discord/consume-result",
-            json!({"state_id":state_id,"requesting_service":service,"redirect_after":callback}),
-        ).await?;
+    pub async fn discord_consume_ccs(
+        &self,
+        state_id: &str,
+        service: &str,
+        callback: &str,
+    ) -> Option<ConsumeResult> {
+        let data = self
+            .post(
+                self.relay_token.as_deref(),
+                "/internal/v1/discord/consume-result",
+                json!({"state_id":state_id,"requesting_service":service,"redirect_after":callback}),
+            )
+            .await?;
         let discord_id = non_empty_str(&data, "discord_id")?;
         Some(ConsumeResult {
             discord_id,
-            discord_name: data.get("discord_name").and_then(Value::as_str).unwrap_or_default().to_string(),
-            discord_avatar: data.get("discord_avatar").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty()),
+            discord_name: data
+                .get("discord_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            discord_avatar: data
+                .get("discord_avatar")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty()),
         })
     }
     /// `POST /internal/twitch/v1/discord/validate-session` — prüft einen

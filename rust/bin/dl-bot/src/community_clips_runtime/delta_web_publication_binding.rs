@@ -1,5 +1,3 @@
-//! Direct adapter to the single authoritative MEDIA schedule ledger.
-//! Registered only after MEDIA schedule_command/schedule_view are integrated.
 use super::{
     a,
     delta_web_control::{PublicationCommand, PublicationControl},

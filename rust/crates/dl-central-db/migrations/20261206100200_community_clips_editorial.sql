@@ -1,4 +1,3 @@
--- Additive editorial command receipts and immutable manifest snapshots.
 ALTER TABLE community_clips.guild_settings ADD COLUMN community_name text;
 ALTER TABLE community_clips.guild_settings ADD COLUMN community_pitch text;
 ALTER TABLE community_clips.guild_settings ADD COLUMN invite_url text;
@@ -10,8 +9,6 @@ CREATE TABLE community_clips.editorial_receipts (
 );
 ALTER TABLE community_clips.exports ADD COLUMN manifest jsonb;
 ALTER TABLE community_clips.exports ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
--- E attests the completed and checked upload under the same tenant/project/revision.
--- No client endpoint may directly write verified_uploads.
 CREATE TABLE community_clips.verified_uploads (
  guild_id text NOT NULL, upload_id uuid NOT NULL, project_id uuid NOT NULL,
  project_revision bigint NOT NULL, kind text NOT NULL CHECK(kind IN ('final_video','thumbnail')),
@@ -40,8 +37,6 @@ CREATE TABLE community_clips.vote_results (
  places jsonb NOT NULL, note text, PRIMARY KEY(guild_id,publication_id),
  FOREIGN KEY(guild_id,publication_id) REFERENCES community_clips.publications
 );
--- The caller holds the guild lock and authorizes the current actor. Returns
--- an exact snapshot of included items, license evidence and probed assets.
 CREATE FUNCTION community_clips.project_manifest(g text,p uuid,rev bigint) RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE manifest jsonb;
@@ -56,14 +51,11 @@ BEGIN
  JOIN community_clips.effective_grants a USING(guild_id,grant_id)
  JOIN community_clips.sources s USING(guild_id,provider,source_id)
  WHERE i.guild_id=g AND i.project_id=p AND i.included;
- -- E must have attested the native file, not just metadata dimensions.
  IF EXISTS(SELECT 1 FROM jsonb_array_elements(manifest->'items') it
  WHERE it->>'asset_ref' IS NULL OR it->>'checksum' IS NULL OR it->>'checksum' !~ '^[0-9a-f]{64}$')
  THEN RETURN NULL; END IF;
  RETURN manifest;
 END $$;
--- Publication checks immutable items, not an editor's current project item list.
--- A revision change blocks an unpublished intent; no reusing stale video bytes.
 CREATE FUNCTION community_clips.publication_use_gate(g text,p uuid) RETURNS boolean
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -87,7 +79,6 @@ BEGIN
  WHERE pi.guild_id=g AND pi.publication_id=p AND m->>'clip_id'=c.clip_id::text
  AND m->>'asset_ref'=s.blob_ref AND m->>'checksum'=s.checksum)));
 END $$;
--- Immutable snapshot columns are never updated during worker lease changes.
 CREATE FUNCTION community_clips.immutable_intent_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF (NEW.guild_id,NEW.publication_id,NEW.project_revision,NEW.upload_id,NEW.thumbnail_upload_id,

@@ -85,8 +85,8 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
     async fn legacy_never_buttons_persist_global_optout_for_clicking_user() {
         use dl_discord::dm_gate::{
-            DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID, DM_OPTOUT_CONFIRMATION, DmError, DmIntent,
-            check_dm_allowed,
+            check_dm_allowed, DmError, DmIntent, DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID,
+            DM_OPTOUT_CONFIRMATION,
         };
 
         let db = dl_central_db::test_pool()
@@ -115,13 +115,11 @@ mod tests {
                 })
                 .await;
             assert_eq!(reply.content.as_deref(), Some(DM_OPTOUT_CONFIRMATION));
-            assert!(
-                reply
-                    .components
-                    .unwrap()
-                    .to_string()
-                    .contains(DM_OPTIN_CUSTOM_ID)
-            );
+            assert!(reply
+                .components
+                .unwrap()
+                .to_string()
+                .contains(DM_OPTIN_CUSTOM_ID));
             assert!(dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
             assert!(matches!(
                 check_dm_allowed(

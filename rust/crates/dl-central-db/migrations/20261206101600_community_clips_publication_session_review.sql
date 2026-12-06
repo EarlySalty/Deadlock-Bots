@@ -1,5 +1,3 @@
--- A review may name an exact provider ID or a historical generation whose
--- encrypted F checkpoint can be inspected without another mutation.
 ALTER TABLE community_clips.publication_reviews ALTER COLUMN video_id DROP NOT NULL;
 ALTER TABLE community_clips.publication_reviews ADD COLUMN source_generation bigint;
 ALTER TABLE community_clips.publication_reviews ADD COLUMN observed_video_id text CHECK(observed_video_id ~ '^[A-Za-z0-9_-]{11}$');
@@ -8,8 +6,6 @@ ALTER TABLE community_clips.publication_reviews ADD CHECK(source_generation IS N
 UPDATE community_clips.publication_reviews SET observed_video_id=video_id WHERE observed_at IS NOT NULL;
 INSERT INTO core.privacy_field_registry(schema_name,table_name,column_name,data_category,retention_action,erasure_action,owner_service,reason)
  VALUES('community_clips','publication_reviews','observed_video_id','domain_id','retain_audit','manual_review','dl-community-clips','read-only recovered provider identity; policy pending');
--- Rights-loss paths predate the publication ledger and do not otherwise emit
--- a publication incident event. No notification is sent to creators here.
 CREATE FUNCTION community_clips.emit_publication_rights_incident() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.reason_code IN ('grant_revoked_in_flight','clip_withdrawn_in_flight','publication_disabled') THEN

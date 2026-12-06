@@ -1,5 +1,3 @@
--- Requesting a policy action is distinct from approving it. No application role
--- may approve. No production F adapter can execute destructive policy work.
 ALTER TABLE community_clips.publication_policy_requests ADD COLUMN request_id uuid NOT NULL DEFAULT gen_random_uuid();
 ALTER TABLE community_clips.publication_policy_requests ADD UNIQUE(guild_id,request_id);
 ALTER TABLE community_clips.publication_policy_requests ADD COLUMN source_generation bigint CHECK(source_generation>0);

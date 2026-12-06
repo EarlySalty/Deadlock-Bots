@@ -1,6 +1,3 @@
-//! Browser ingress for I2. The port is supplied by the integrated Privacy
-//! and Media authorities, never a browser or a mock in production. In its
-//! absence routes return unavailable; no grant, receipt or upload is fabricated.
 use super::{a, e, ReimportSession, Runtime};
 use a::{
     contract::{Error, Snowflake},
@@ -86,17 +83,8 @@ pub struct Status {
     pub phase: Phase,
     pub offset: String,
     pub chunk_bytes: u32,
-    /// Opaque, public-safe status category only; never provider errors/URLs.
     pub reason_code: Option<String>,
 }
-/// Port contract: all commands recheck actor/guild/operation, erasure and current
-/// consent under the authoritative lock. Begin binds exact body + expected
-/// digest; retries with different input conflict. Chunk checks offset and
-/// size, server-computed digest, no overwrite. Complete idempotently starts
-/// quarantine/scan/review and consumes only a trusted MEDIA receipt through
-/// PRIVACY's atomic grant+submission transaction; it never trusts a raw asset ID.
-/// Status is actor-scoped, current and redacted, and no accepted status before
-/// durable commit. Media busy is a distinct port error, never inferred from 503.
 #[derive(Debug)]
 pub enum PortError {
     Contract(Error),
@@ -110,7 +98,6 @@ impl From<Error> for PortError {
 }
 #[async_trait::async_trait]
 pub trait SubmissionPort: Send + Sync {
-    /// Optional editor-only review routes supplied by the same authority.
     fn reviewer_router(&self) -> Router {
         Router::new()
     }

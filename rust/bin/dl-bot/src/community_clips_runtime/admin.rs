@@ -1,4 +1,3 @@
-//! Dedicated community host; never reuse an operator session.
 use super::{a, e, Runtime};
 use a::{
     contract::{CreatorId, Snowflake},
@@ -19,7 +18,6 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
-/// Server-authenticated purpose-bound audience, never client-supplied.
 #[derive(Clone, Copy)]
 pub(super) struct ReimportSession(pub Uuid);
 #[derive(Clone)]

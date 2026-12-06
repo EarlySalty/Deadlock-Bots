@@ -1,4 +1,3 @@
--- Team inbox has stable IDs and explicit ACK; reuse the existing outbox and Discord effect journal.
 ALTER TABLE community_clips.team_alerts ADD COLUMN alert_id uuid NOT NULL DEFAULT gen_random_uuid();
 ALTER TABLE community_clips.team_alerts ADD COLUMN acknowledged_at timestamptz;
 ALTER TABLE community_clips.team_alerts ADD CONSTRAINT team_alert_identity UNIQUE(guild_id,alert_id);
@@ -17,8 +16,6 @@ INSERT INTO community_clips.outbox(guild_id,event_id,request_id,event_type,paylo
  SELECT guild_id,alert_id,alert_id::text,'team.alert',jsonb_build_object('alert_id',alert_id) FROM community_clips.team_alerts
  ON CONFLICT DO NOTHING;
 
--- Safety alerts are independent of capture activation; no public announcement/DM
--- is claimed while off. Do not claim alerts until an explicit private channel exists.
 CREATE FUNCTION community_clips.claim_outbox_mode(g text,lease_seconds integer,active boolean)
 RETURNS SETOF community_clips.outbox LANGUAGE sql AS $claim$
  UPDATE community_clips.outbox o SET lease_generation=o.lease_generation+1,
@@ -41,7 +38,6 @@ RETURNS boolean LANGUAGE sql AS $event$
  AND (o.event_type='team.alert' OR (s.enabled AND o.event_type IN ('discord.announce','creator.notify'))));
 $event$;
 
--- Persist the off-policy cancellation, never pretend an unknown send did not occur.
 CREATE FUNCTION community_clips.cancel_off_discord(g text,active boolean) RETURNS bigint
 LANGUAGE plpgsql AS $off$
 DECLARE n bigint; on_flag boolean;
@@ -77,7 +73,6 @@ RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE s community_clips.guild_settings%ROWTYPE; cfg community_clips.discord_config%ROWTYPE;
  o community_clips.outbox%ROWTYPE; pub community_clips.publications%ROWTYPE; pid uuid;
 BEGIN
- -- Match the erasure lock order; an erased recipient cannot be replayed.
  PERFORM community_clips.lock_privacy_fence();
  IF k LIKE 'dm:%' AND EXISTS(SELECT 1 FROM community_clips.erased_subjects x WHERE x.subject_hash=community_clips.subject_hash('discord:'||t) OR x.subject_hash=community_clips.subject_hash(substring(k from '((discord|twitch):[0-9]+)$'))) THEN RETURN false; END IF;
  SELECT * INTO s FROM community_clips.guild_settings WHERE guild_id=g FOR UPDATE;

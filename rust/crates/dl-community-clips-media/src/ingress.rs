@@ -1,5 +1,3 @@
-//! Exact provider allowlists, pinned DNS and no redirects or environment proxies.
-//! No arbitrary link download; provider policy must separately authorize the original URL.
 use crate::{authorize, snowflake, Check, Error, Gate, Result};
 use std::{
     io::{Read, Write},
@@ -25,10 +23,6 @@ pub fn provider_link(raw: &str) -> Result<(Provider, Url)> {
     };
     Ok((p, u))
 }
-/// Link syntax alone is not provenance or permission to download. Only these
-/// exact resource shapes are admitted to the separately authorized metadata port.
-/// Never normalize a clip into a different resource (e.g. a YouTube Clip into its
-/// parent video). Tracking query parameters have no effect on path-based IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderReference {
     pub provider: Provider,
@@ -147,8 +141,6 @@ pub fn pin_addresses(addrs: &[SocketAddr]) -> Result<SocketAddr> {
     }
     Ok(addrs[0])
 }
-/// Validate the raw path before URL normalization can remove dot segments.
-/// Both native modal and classic attachment paths bind the resolved snowflake.
 pub fn discord_original(raw: &str, attachment_id: &str) -> Result<Url> {
     if !snowflake(attachment_id) {
         return Err(Error::Invalid);
@@ -220,17 +212,12 @@ fn discord_expiry(u: &Url) -> Result<Option<u64>> {
     Ok(expiry)
 }
 
-/// Discord signs URLs with a hexadecimal Unix expiry. Never refresh a URL
-/// through an arbitrary user-supplied endpoint. URLs without an expiry parameter still
-/// depend on the CDN returning a valid original.
 pub fn discord_fresh(u: &Url, now: u64) -> Result<()> {
     if discord_expiry(u)?.is_some_and(|expiry| expiry <= now) {
         return Err(Error::Invalid);
     }
     Ok(())
 }
-/// Explicitly configured trusted provider adapter may authorize an exact CDN host.
-/// It must obtain the original through a permitted API, not scrape arbitrary links.
 pub fn authorized_original(raw: &str, allowed_hosts: &[String]) -> Result<Url> {
     let u = parse_https(raw)?;
     if !allowed_hosts

@@ -1,5 +1,3 @@
-//! Additive publisher-only media bridge. Host must install authenticated scope,
-//! current A lease/binding authority and E guarded reader. No filesystem paths.
 pub mod ea;
 use axum::{
     body::Body,
@@ -46,11 +44,7 @@ pub struct Binding {
 pub trait Reader: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Reader for T {}
 pub trait Authority: Send + Sync {
-    /// Atomically verify tenant, current lease, grants, phase and exact frozen
-    /// publication asset kind in A. Never trust a caller-provided asset ref.
     fn bind(&self, guild: &str, publication: Uuid, proof: &Request) -> Result<Binding, StatusCode>;
-    /// E Store::open with PublishRead, publication ID, generation and token;
-    /// compare its actual metadata with binding and recheck A on every read.
     fn open(
         &self,
         guild: &str,

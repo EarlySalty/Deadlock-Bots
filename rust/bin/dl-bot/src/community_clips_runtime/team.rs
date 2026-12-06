@@ -1,4 +1,3 @@
-//! Private editorial safety surface; works while capture/publication is off.
 use super::{a, e, Runtime};
 use axum::{
     extract::{Path, State},

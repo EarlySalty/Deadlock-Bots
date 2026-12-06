@@ -1,4 +1,3 @@
-//! Install in A's existing worker mux, not a second outbox claim loop.
 use dl_community_clips as a;
 use dl_community_clips_media as e;
 use std::sync::Arc;
