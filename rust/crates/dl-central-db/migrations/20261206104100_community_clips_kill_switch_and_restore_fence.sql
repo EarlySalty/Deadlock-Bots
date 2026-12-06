@@ -33,7 +33,10 @@ REVOKE ALL ON FUNCTION community_clips.privacy_restore_fenced() FROM PUBLIC;
 DO $fenced_acl$
 DECLARE r text;
 BEGIN
- FOREACH r IN ARRAY ARRAY['deadlock','twitchbot','ccs_privacy_restore'] LOOP
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
+  GRANT EXECUTE ON FUNCTION community_clips.privacy_restore_fenced() TO deadlock;
+ END IF;
+ FOREACH r IN ARRAY ARRAY['twitchbot','ccs_privacy_restore'] LOOP
   IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname=r) THEN
    EXECUTE format('GRANT EXECUTE ON FUNCTION community_clips.privacy_restore_fenced() TO %I',r);
   END IF;
