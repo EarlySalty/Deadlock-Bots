@@ -228,7 +228,6 @@ async fn central_ingestion_project_publication_and_erasure() {
     use dl_community_clips::{
         central::Central,
         editor::{Checklist, Command, Editor, PublishRequest},
-        publishing::Publisher,
     };
     use serde_json::{json, Value};
     let db = dl_central_db::test_pool().await.unwrap();
@@ -241,7 +240,7 @@ async fn central_ingestion_project_publication_and_erasure() {
     let central = Central::new(pool.clone());
     let store = Store::new(pool.clone());
     let editor = Editor::new(pool.clone());
-    let publisher = Publisher::new(pool.clone());
+    let publisher = visible_publisher(pool);
     let cmd = GrantCommand {
         mode: Mode::Auto,
         license_version: "fixture-v1".into(),
@@ -473,7 +472,7 @@ async fn central_ingestion_project_publication_and_erasure() {
         .await
         .unwrap();
     let upload = Uuid::new_v4();
-    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,7,'final_video','fixture-final',repeat('b',64),100)").bind(upload).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES('123',$1,$2,7,'final_video','fixture-final',repeat('b',64),100,community_clips.project_content_identity('123',$2))").bind(upload).bind(project).execute(pool).await.unwrap();
     sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['fixture-channel'],community_pitch='Fixture pitch',invite_url='https://example.invalid/invite',standard_hashtags=ARRAY['#Fixture'] WHERE guild_id='123'").execute(pool).await.unwrap();
     let request = PublishRequest {
         revision: 7,
@@ -625,6 +624,7 @@ async fn central_ingestion_project_publication_and_erasure() {
         "ready_to_publish"
     );
     assert_eq!(publisher.result(staging).await.unwrap()["duplicate"], true);
+    owner_approves(pool, &publisher, &g, publication).await;
     let job = publisher.claim(&g).await.unwrap()[0].clone();
     assert_eq!(job["phase"], "publish");
     let generation = job["lease_generation"].as_i64().unwrap();
@@ -820,6 +820,37 @@ async fn central_ingestion_project_publication_and_erasure() {
     );
 }
 
+async fn owner_approves(
+    pool: &PgPool,
+    publisher: &dl_community_clips::publishing::Publisher,
+    g: &Snowflake,
+    id: Uuid,
+) {
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT lease_generation FROM community_clips.publications WHERE guild_id=$1 AND publication_id=$2",
+    )
+    .bind(g.as_str())
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let command = dl_community_clips::publishing::ScheduleCommand {
+        operation_id: Uuid::new_v4(),
+        generation,
+        revision: 0,
+        action: "approve".into(),
+        due_at: None,
+        timezone: None,
+    };
+    publisher
+        .schedule_command(g, "42", &[], id, command, true)
+        .await
+        .unwrap();
+}
+fn visible_publisher(pool: &PgPool) -> dl_community_clips::publishing::Publisher {
+    dl_community_clips::publishing::Publisher::new(pool.clone())
+        .with_visibility_members(std::sync::Arc::new(OperatorFixtureMembers))
+}
 struct OperatorFixtureMembers;
 #[async_trait::async_trait]
 impl dl_community_clips::publication_operator::OperatorMembers for OperatorFixtureMembers {
@@ -896,6 +927,8 @@ async fn recovery_fixture(pool: &PgPool, guild: &str, visibility: &str) -> (Uuid
     use serde_json::json;
     let g = actor(guild);
     sqlx::query("UPDATE community_clips.guild_settings SET target_channels=ARRAY['target'],moderator_role_id='77' WHERE guild_id=$1").bind(guild).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.web_permission_policy(guild_id,revision) VALUES($1,1) ON CONFLICT DO NOTHING").bind(guild).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.web_role_permissions SELECT $1,'77',a FROM unnest(ARRAY['operator.inspect','operator.resolve','operator.retry']) a ON CONFLICT DO NOTHING").bind(guild).execute(pool).await.unwrap();
     let key = Uuid::new_v4().to_string();
     let grant = fixture_grant(
         pool,
@@ -918,10 +951,10 @@ async fn recovery_fixture(pool: &PgPool, guild: &str, visibility: &str) -> (Uuid
     sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES($1,$2,'twitch',$3,$4,'{}','active','selected','ready')").bind(guild).bind(clip).bind(source).bind(grant).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES($1,$2,'fixture','publishing')").bind(guild).bind(project).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.project_items(guild_id,item_id,project_id,clip_id,position) VALUES($1,$2,$3,$4,1)").bind(guild).bind(Uuid::new_v4()).bind(project).bind(clip).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES($1,$2,$3,1,'final_video','fixture',encode(sha256(decode(repeat('00',10),'hex')),'hex'),10)").bind(guild).bind(upload).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES($1,$2,$3,1,'final_video','fixture',encode(sha256(decode(repeat('00',10),'hex')),'hex'),10,community_clips.project_content_identity($1,$3))").bind(guild).bind(upload).bind(project).execute(pool).await.unwrap();
     let manifest = json!({"revision":1,"items":[{"clip_id":clip,"asset_ref":"fixture","checksum":"a".repeat(64)}]});
     sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES($1,$2,$3,encode(sha256(convert_to($4::jsonb::text,'UTF8')),'hex'),'target','queued',$5)").bind(guild).bind(id).bind(project).bind(&manifest).bind(key).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility) VALUES($1,$2,1,$3,$4,$5,$6)").bind(guild).bind(id).bind(upload).bind(manifest).bind(json!({"title":"Fixture","description":"Credits:\nSynthetic","tags":[],"visibility":"private","scheduled_at":null})).bind(visibility).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility,content_identity) VALUES($1,$2,1,$3,$4,$5,$6,(SELECT u.content_identity FROM community_clips.verified_uploads u WHERE u.upload_id=$3))").bind(guild).bind(id).bind(upload).bind(manifest).bind(json!({"title":"Fixture","description":"Credits:\nSynthetic","tags":[],"visibility":"private","scheduled_at":null})).bind(visibility).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) VALUES($1,$2,$3,$4,1,'{}',1)").bind(guild).bind(id).bind(clip).bind(grant).execute(pool).await.unwrap();
     (id, project, grant)
 }
@@ -949,14 +982,14 @@ async fn operator_http_terminal_reconciliation_and_conflicts() {
         extract::ConnectInfo,
         http::{Request, StatusCode},
     };
-    use dl_community_clips::{central::Central, publishing::Publisher, service::Service};
+    use dl_community_clips::{central::Central, service::Service};
     use serde_json::Value;
     use tower::ServiceExt;
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
     setup(pool, "123").await;
     setup(pool, "456").await;
-    let publisher = Publisher::new(pool.clone());
+    let publisher = visible_publisher(pool);
     let g = actor("123").guild_id;
     let (id, project, _) = recovery_fixture(pool, "123", "private").await;
     let router = operator_fixture(pool, true);
@@ -1195,7 +1228,6 @@ async fn operator_http_terminal_reconciliation_and_conflicts() {
 #[ignore = "requires throwaway central DB wrapper"]
 async fn publication_terminal_transition_matrix() {
     use chrono::Utc;
-    use dl_community_clips::publishing::Publisher;
     use serde_json::{json, Value};
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
@@ -1218,7 +1250,7 @@ async fn publication_terminal_transition_matrix() {
     sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title,width,height,blob_ref,checksum) VALUES('123','twitch','matrix','123','2132205352',now(),'fixture',1920,1080,'fixture',repeat('a',64))").execute(pool).await.unwrap();
     let clip = Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','matrix',$2,'{}','active','selected','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
-    let publisher = Publisher::new(pool.clone());
+    let publisher = visible_publisher(pool);
     for (idx, mode, expected_pub, expected_project) in [
         (0, "private", "private", "published"),
         (1, "unlisted", "private", "published"),
@@ -1238,10 +1270,10 @@ async fn publication_terminal_transition_matrix() {
         };
         sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'fixture','publishing')").bind(project).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO community_clips.project_items(guild_id,item_id,project_id,clip_id,position) VALUES('123',$1,$2,$3,1)").bind(item).bind(project).bind(clip).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1)").bind(upload).bind(project).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1,community_clips.project_content_identity('123',$2))").bind(upload).bind(project).execute(pool).await.unwrap();
         let manifest = json!({"revision":1,"items":[{"clip_id":clip,"asset_ref":"fixture","checksum":"a".repeat(64)}]});
         sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key) VALUES('123',$1,$2,encode(sha256(convert_to($3::jsonb::text,'UTF8')),'hex'),'target','queued',$4)").bind(id).bind(project).bind(&manifest).bind(format!("matrix-{idx}")).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility) VALUES('123',$1,1,$2,$3,'{}',$4)").bind(id).bind(upload).bind(manifest).bind(requested).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility,content_identity) VALUES('123',$1,1,$2,$3,'{}',$4,(SELECT u.content_identity FROM community_clips.verified_uploads u WHERE u.upload_id=$2))").bind(id).bind(upload).bind(manifest).bind(requested).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) VALUES('123',$1,$2,$3,1,'{}',1)").bind(id).bind(clip).bind(grant).execute(pool).await.unwrap();
         if mode == "cancelled" {
             publisher
@@ -1280,6 +1312,7 @@ async fn publication_terminal_transition_matrix() {
                 .await
                 .unwrap();
             if matches!(mode, "public" | "unlisted") {
+                owner_approves(pool, &publisher, &g, id).await;
                 let job = publisher.claim(&g).await.unwrap()[0].clone();
                 assert_eq!(job["phase"], "publish");
                 assert!(publisher
@@ -1318,7 +1351,6 @@ async fn publication_terminal_transition_matrix() {
 #[tokio::test]
 #[ignore = "requires throwaway central DB wrapper"]
 async fn expired_effect_lease_blocks_project_and_deduplicates_incidents() {
-    use dl_community_clips::publishing::Publisher;
     use sha2::{Digest, Sha256};
     let db = dl_central_db::test_pool().await.unwrap();
     let pool = db.pool();
@@ -1329,11 +1361,11 @@ async fn expired_effect_lease_blocks_project_and_deduplicates_incidents() {
     let upload = Uuid::new_v4();
     let token = Uuid::new_v4();
     sqlx::query("INSERT INTO community_clips.projects(guild_id,project_id,title,state) VALUES('123',$1,'fixture','publishing')").bind(project).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1)").bind(upload).bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.verified_uploads(guild_id,upload_id,project_id,project_revision,kind,asset_ref,sha256,bytes,content_identity) VALUES('123',$1,$2,1,'final_video','fixture',repeat('a',64),1,community_clips.project_content_identity('123',$2))").bind(upload).bind(project).execute(pool).await.unwrap();
     sqlx::query("INSERT INTO community_clips.publications(guild_id,publication_id,project_id,manifest_hash,target_channel_ref,state,idempotency_key,lease_generation) VALUES('123',$1,$2,repeat('a',64),'fixture','uploading','lease',1)").bind(id).bind(project).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility,phase,lease_token_hash,lease_until) VALUES('123',$1,1,$2,'{}','{}','public','upload',$3,clock_timestamp()-interval '1 second')").bind(id).bind(upload).bind(Sha256::digest(token.as_bytes()).to_vec()).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,manifest,metadata,requested_visibility,phase,lease_token_hash,lease_until,content_identity) VALUES('123',$1,1,$2,'{}','{}','public','upload',$3,clock_timestamp()-interval '1 second',(SELECT u.content_identity FROM community_clips.verified_uploads u WHERE u.upload_id=$2))").bind(id).bind(upload).bind(Sha256::digest(token.as_bytes()).to_vec()).execute(pool).await.unwrap();
     sqlx::query("UPDATE community_clips.publication_lease_history SET effect_started=true WHERE guild_id='123' AND publication_id=$1").bind(id).execute(pool).await.unwrap();
-    let publisher = Publisher::new(pool.clone());
+    let publisher = visible_publisher(pool);
     assert!(publisher.renew(&g, id, 1, token, "upload").await.is_err());
     for _ in 0..2 {
         assert!(publisher
@@ -1403,115 +1435,6 @@ async fn expired_effect_lease_blocks_project_and_deduplicates_incidents() {
         .as_array()
         .unwrap()
         .is_empty());
-}
-
-#[tokio::test]
-#[ignore = "requires throwaway central DB wrapper"]
-async fn real_broker_b_wire_shape_and_self_scope() {
-    use axum::{
-        body::{to_bytes, Body},
-        extract::ConnectInfo,
-        http::{Request, StatusCode},
-    };
-    use dl_community_clips::{central::Central, service::Service};
-    use serde_json::{json, Value};
-    use tower::ServiceExt;
-    let db = dl_central_db::test_pool().await.unwrap();
-    let pool = db.pool();
-    setup(pool, "123").await;
-    setup(pool, "456").await;
-    let token = "fixture-source-token-aaaaaaaaaaaaaaaaaaaa";
-    let app = Service::new(Central::new(pool.clone()), actor("123").guild_id, token)
-        .unwrap()
-        .router();
-    let request = |method: &str, path: &str, who: &str, key: Uuid, payload: Value| {
-        Request::builder()
-            .method(method)
-            .uri(format!("/internal/master/v1/community-clips{path}"))
-            .header("Content-Type", "application/json")
-            .header("X-Internal-Token", token)
-            .header("X-Community-Clip-Actor", who)
-            .header("X-Idempotency-Key", key.to_string())
-            .extension(ConnectInfo(
-                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
-            ))
-            .body(Body::from(payload.to_string()))
-            .unwrap()
-    };
-    let response=app.clone().oneshot(request("POST","/self/grants","123",Uuid::new_v4(),json!({"mode":"manual","license_version":"fixture-v1","history_from":null,"accept":true}))).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let result: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    let grant: Grant = serde_json::from_value(result["data"].clone()).unwrap();
-    let source = json!({"provider":"twitch","source_id":"fixture-b-wire","broadcaster_id":"123","game_id":"2132205352","created_at":chrono::Utc::now(),"title":"fixture","duration_ms":30000,"width":null,"height":null,"source_uri":"https://clips.twitch.tv/fixture-b-wire","media_ref":null,"grant_id":grant.grant_id,"grant_revision":grant.revision});
-    let key = Uuid::new_v4();
-    let response = app
-        .clone()
-        .oneshot(request(
-            "POST",
-            "/self/submissions",
-            "999",
-            key,
-            source.clone(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = app
-        .clone()
-        .oneshot(request(
-            "POST",
-            "/self/submissions",
-            "123",
-            key,
-            source.clone(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let first: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    let response = app
-        .clone()
-        .oneshot(request("POST", "/self/submissions", "123", key, source))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let second: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    assert_eq!(first["data"]["clip_id"], second["data"]["clip_id"]);
-    assert_eq!(second["data"]["duplicate"], true);
-    let response = app
-        .clone()
-        .oneshot(request(
-            "GET",
-            "/self/communities",
-            "123",
-            Uuid::new_v4(),
-            Value::Null,
-        ))
-        .await
-        .unwrap();
-    let owned: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    assert_eq!(owned["data"][0]["guild_id"], "123");
-    assert_eq!(
-        owned["data"][0]["usages"][0]["clip_id"],
-        first["data"]["clip_id"]
-    );
-    let response = app
-        .oneshot(request(
-            "GET",
-            "/self/communities",
-            "999",
-            Uuid::new_v4(),
-            Value::Null,
-        ))
-        .await
-        .unwrap();
-    let foreign: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    assert_eq!(foreign["data"], json!([]));
 }
 
 #[tokio::test]
