@@ -661,8 +661,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     if !relay_addr.ip().is_loopback() {
         return Err(());
     }
-    let relay_token =
-        super::super::operating_value("COMMUNITY_CLIPS_OAUTH_RELAY_TOKEN").ok_or(())?;
+    let relay_token = super::super::broker_token_chain().ok_or(())?;
     if relay_token.len() < 32 {
         return Err(());
     }

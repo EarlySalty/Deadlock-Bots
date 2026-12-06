@@ -175,7 +175,7 @@ impl Runtime {
             None
         };
         let vt = if super::env_bool_default("COMMUNITY_CLIPS_HASH_LOOKUP_APPROVED", false) {
-            super::operating_value("CCS_VIRUSTOTAL_HASH_KEY")
+            super::operating_value("VIRUSTOTAL_API_KEY")
                 .zip(number::<u64>("COMMUNITY_CLIPS_HASH_REPORT_MAX_AGE_SECONDS"))
         } else {
             None
