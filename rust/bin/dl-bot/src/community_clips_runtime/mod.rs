@@ -15,6 +15,7 @@ use dl_discord::DiscordAdapter;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+const IMPORT_BACKOFF_SECS: u64 = 600;
 #[derive(Clone)]
 pub struct Members {
     discord: Arc<DiscordAdapter>,
@@ -77,6 +78,8 @@ pub struct Runtime {
     lifecycle: a_media_consumer::Lifecycle,
     enabled: bool,
     web_vote_ready: Arc<std::sync::atomic::AtomicBool>,
+    import_backoff:
+        Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>>,
 }
 fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     super::operating_value(name)?.parse().ok()
@@ -243,6 +246,7 @@ impl Runtime {
             lifecycle,
             enabled: super::env_bool_default("COMMUNITY_CLIPS_ENABLED", false),
             web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            import_backoff: Arc::default(),
         })
     }
     pub fn active(&self) -> bool {
@@ -326,14 +330,31 @@ impl Runtime {
             }
         });
     }
+    fn import_backoff_ids(&self) -> Vec<uuid::Uuid> {
+        let now = std::time::Instant::now();
+        let Ok(mut map) = self.import_backoff.lock() else {
+            return Vec::new();
+        };
+        map.retain(|_, until| *until > now);
+        map.keys().copied().collect()
+    }
+    fn back_off_import(&self, clip: uuid::Uuid) {
+        if let Ok(mut map) = self.import_backoff.lock() {
+            map.insert(
+                clip,
+                std::time::Instant::now() + std::time::Duration::from_secs(IMPORT_BACKOFF_SECS),
+            );
+        }
+    }
     async fn import_original_once(&self) -> e::Result<()> {
         let creators = self.providers.twitch_creators();
-        let row:Option<(uuid::Uuid,i64)>=sqlx::query_as("SELECT c.clip_id,c.revision FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) JOIN community_clips.sources src USING(guild_id,provider,source_id) WHERE c.guild_id=$1 AND (c.provider='upload' OR (c.provider='twitch' AND src.broadcaster_id=ANY($2::text[])) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_at IS NOT NULL)) AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.enabled AND NOT EXISTS(SELECT 1 FROM community_clips.media_import_leases l WHERE l.guild_id=c.guild_id AND l.clip_id=c.clip_id AND l.expires_at>clock_timestamp()) ORDER BY c.clip_id LIMIT 1").bind(&self.guild).bind(creators).fetch_optional(&self.pool).await.map_err(|_|e::Error::Storage)?;
+        let skipped = self.import_backoff_ids();
+        let row:Option<(uuid::Uuid,i64)>=sqlx::query_as("SELECT c.clip_id,c.revision FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) JOIN community_clips.guild_settings s USING(guild_id) JOIN community_clips.sources src USING(guild_id,provider,source_id) WHERE c.guild_id=$1 AND (c.provider='upload' OR (c.provider='twitch' AND src.broadcaster_id=ANY($2::text[])) OR EXISTS(SELECT 1 FROM community_clips.web_media_receipts w WHERE w.guild_id=c.guild_id AND w.consumed_clip=c.clip_id AND w.consumed_at IS NOT NULL)) AND c.rights='active' AND c.asset IN ('metadata','fetching') AND g.status='active' AND s.enabled AND community_clips.grant_attestation_ok(c.guild_id,c.grant_id) AND src.game_id='2132205352' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref IN(src.blob_ref,src.source_id)) AND NOT (c.clip_id=ANY($3::uuid[])) AND NOT EXISTS(SELECT 1 FROM community_clips.media_import_leases l WHERE l.guild_id=c.guild_id AND l.clip_id=c.clip_id AND l.expires_at>clock_timestamp()) ORDER BY c.clip_id LIMIT 1").bind(&self.guild).bind(creators).bind(skipped).fetch_optional(&self.pool).await.map_err(|_|e::Error::Storage)?;
         let Some((clip, rev)) = row else {
             return Ok(());
         };
         let me = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let revision = u64::try_from(rev).map_err(|_| e::Error::Invalid)?;
             let token = me.authority.claim_import(clip, revision)?;
             me.worker.import_claimed(
@@ -349,7 +370,12 @@ impl Runtime {
             Ok(())
         })
         .await
-        .map_err(|_| e::Error::Storage)?
+        .map_err(|_| e::Error::Storage)
+        .and_then(|inner| inner);
+        if result.is_err() {
+            self.back_off_import(clip);
+        }
+        result
     }
     pub async fn start_admin(&self) {
         if let Err(()) = admin::start(self.clone()).await {
