@@ -71,11 +71,8 @@ pub enum Phase {
     Uploading,
     Quarantined,
     Processing,
-    Review,
     Reviewed,
     Accepted,
-    Rejected,
-    Failed,
 }
 #[derive(Debug, Serialize)]
 pub struct Status {

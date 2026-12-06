@@ -10,22 +10,8 @@ use axum::{
 use e::pg::Members as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
-pub async fn stage(
-    pool: &PgPool,
-    actor: &a::rights::Actor,
-    key: &str,
-    input: &a::submission::Submission,
-    channel: &str,
-    attestation: &a::rights::attestation::RightsAttestation,
-) -> Result<String, a::contract::Error> {
-    let op =
-        e::worker::MediaWorker::discord_operation(key).map_err(|_| a::contract::Error::Invalid)?;
-    a::submission::stage_from_discord_attested(pool, actor, key, op, input, channel, attestation)
-        .await
-}
 fn principal(s: &VerifiedSession) -> e::Principal {
     e::Principal {
         guild_id: s.actor.guild_id.as_str().into(),
