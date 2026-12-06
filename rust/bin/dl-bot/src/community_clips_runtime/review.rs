@@ -79,32 +79,80 @@ async fn list(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>
 struct ReviewGate {
     r: Runtime,
     handle: tokio::runtime::Handle,
+    roles: std::sync::Mutex<Option<Vec<String>>>,
 }
-impl e::Gate for ReviewGate {
-    fn allowed(&self, c: &e::Check<'_>) -> e::Result<()> {
+impl ReviewGate {
+    fn reviewer<'a>(&self, c: &'a e::Check<'_>) -> e::Result<&'a str> {
         if c.action != e::Action::Preview
             || c.principal.guild_id != self.r.guild
             || c.lease.is_some()
         {
             return Err(e::Error::Forbidden);
         }
-        let id = c
-            .principal
+        c.principal
             .actor_id
             .strip_prefix("discord:")
-            .ok_or(e::Error::Forbidden)?;
-        self.handle.block_on(async{
-            let m=self.r.members.fresh(&self.r.guild,id).await?;
-            let mut tx=self.r.pool.begin().await.map_err(|_|e::Error::Storage)?;
-            sqlx::query("SELECT community_clips.lock_privacy_fence()").execute(&mut *tx).await.map_err(|_|e::Error::Storage)?;
-            sqlx::query_scalar::<_,String>("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
-                .bind(&self.r.guild).fetch_optional(&mut *tx).await.map_err(|_|e::Error::Storage)?.ok_or(e::Error::Forbidden)?;
-            check_subject(&mut tx,&self.r.guild,id,&m.roles,Action::Review).await.map_err(|err|match err{
-                a::contract::Error::Storage=>e::Error::Storage,_=>e::Error::Forbidden,
-            })?;
-            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.discord_config d USING(guild_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND r.asset_ref=$3 AND p.clip_id IS NULL AND NOT r.consumed AND r.expires_at>clock_timestamp() AND r.checksum IS NOT NULL AND d.submit_channel_id=p.channel_id AND d.readonly_verified AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash OR subject_hash=community_clips.subject_hash($4)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text))").bind(&self.r.guild).bind(c.resource).bind(c.asset).bind(&c.principal.actor_id).fetch_one(&mut *tx).await.map_err(|_|e::Error::Storage)?;
-            if !ok{return Err(e::Error::Forbidden)} tx.commit().await.map_err(|_|e::Error::Storage)
+            .ok_or(e::Error::Forbidden)
+    }
+    async fn verify(
+        &self,
+        c: &e::Check<'_>,
+        id: &str,
+        roles: &[String],
+        read_only: bool,
+    ) -> e::Result<()> {
+        let mut tx = self.r.pool.begin().await.map_err(|_| e::Error::Storage)?;
+        sqlx::query(if read_only {
+            "SET TRANSACTION READ ONLY"
+        } else {
+            "SELECT community_clips.lock_privacy_fence()"
         })
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| e::Error::Storage)?;
+        sqlx::query_scalar::<_, String>(if read_only {
+            "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1"
+        } else {
+            "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+        })
+        .bind(&self.r.guild)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| e::Error::Storage)?
+        .ok_or(e::Error::Forbidden)?;
+        check_subject(&mut tx, &self.r.guild, id, roles, Action::Review)
+            .await
+            .map_err(|err| match err {
+                a::contract::Error::Storage => e::Error::Storage,
+                _ => e::Error::Forbidden,
+            })?;
+        let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) JOIN community_clips.discord_config d USING(guild_id) WHERE p.guild_id=$1 AND p.operation_id=$2 AND r.asset_ref=$3 AND p.clip_id IS NULL AND NOT r.consumed AND r.expires_at>clock_timestamp() AND r.checksum IS NOT NULL AND d.submit_channel_id=p.channel_id AND d.readonly_verified AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash OR subject_hash=community_clips.subject_hash($4)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text))").bind(&self.r.guild).bind(c.resource).bind(c.asset).bind(&c.principal.actor_id).fetch_one(&mut *tx).await.map_err(|_|e::Error::Storage)?;
+        if !ok {
+            return Err(e::Error::Forbidden);
+        }
+        tx.commit().await.map_err(|_| e::Error::Storage)
+    }
+}
+impl e::Gate for ReviewGate {
+    fn allowed(&self, c: &e::Check<'_>) -> e::Result<()> {
+        let id = self.reviewer(c)?;
+        self.handle.block_on(async {
+            let m = self.r.members.fresh(&self.r.guild, id).await?;
+            self.verify(c, id, &m.roles, false).await?;
+            *self.roles.lock().map_err(|_| e::Error::Storage)? = Some(m.roles);
+            Ok(())
+        })
+    }
+    fn recheck(&self, c: &e::Check<'_>) -> e::Result<()> {
+        let id = self.reviewer(c)?;
+        let roles = self
+            .roles
+            .lock()
+            .map_err(|_| e::Error::Storage)?
+            .clone()
+            .ok_or(e::Error::Forbidden)?;
+        self.handle
+            .block_on(async { self.verify(c, id, &roles, true).await })
     }
 }
 async fn preview(
@@ -127,6 +175,7 @@ async fn preview(
         let gate = Arc::new(ReviewGate {
             r: r.clone(),
             handle,
+            roles: Default::default(),
         });
         let reader = r.worker.store.open(
             gate,

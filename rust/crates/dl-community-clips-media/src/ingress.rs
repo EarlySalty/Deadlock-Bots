@@ -425,6 +425,9 @@ mod response_tests {
         fn allowed(&self, _: &Check<'_>) -> Result<()> {
             Ok(())
         }
+        fn recheck(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
     }
     #[test]
     fn loopback_response_gates() {

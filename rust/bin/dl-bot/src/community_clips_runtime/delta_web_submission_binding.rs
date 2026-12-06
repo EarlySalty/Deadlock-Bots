@@ -137,14 +137,26 @@ impl Policy {
         }
     }
     async fn lock(&self) -> Result<Transaction<'static, Postgres>, Error> {
+        self.open(false).await
+    }
+    async fn snapshot(&self) -> Result<Transaction<'static, Postgres>, Error> {
+        self.open(true).await
+    }
+    async fn open(&self, read_only: bool) -> Result<Transaction<'static, Postgres>, Error> {
         let mut tx = self.runtime.pool.begin().await.map_err(db)?;
-        sqlx::query("SELECT community_clips.lock_privacy_fence()")
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let on: bool = sqlx::query_scalar(
-            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
-        )
+        sqlx::query(if read_only {
+            "SET TRANSACTION READ ONLY"
+        } else {
+            "SELECT community_clips.lock_privacy_fence()"
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let on: bool = sqlx::query_scalar(if read_only {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1"
+        } else {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+        })
         .bind(&self.runtime.guild)
         .fetch_optional(&mut *tx)
         .await
@@ -797,7 +809,34 @@ struct PreviewGate {
     policy: Policy,
     handle: tokio::runtime::Handle,
 }
+impl PreviewGate {
+    async fn verify(&self, c: &e::Check<'_>, read_only: bool) -> e::Result<()> {
+        let mut tx = if read_only {
+            self.policy.snapshot().await
+        } else {
+            self.policy.lock().await
+        }
+        .map_err(em)?;
+        self.policy
+            .reviewer(
+                &mut tx,
+                c.principal,
+                c.resource,
+                c.asset.ok_or(e::Error::Forbidden)?,
+                Action::Review,
+            )
+            .await
+            .map_err(em)?;
+        tx.commit().await.map_err(|_| e::Error::Storage)
+    }
+}
 impl e::Gate for PreviewGate {
+    fn recheck(&self, c: &e::Check<'_>) -> e::Result<()> {
+        if c.action != e::Action::Preview || c.lease.is_some() {
+            return Err(e::Error::Forbidden);
+        }
+        self.handle.block_on(self.verify(c, true))
+    }
     fn allowed(&self, c: &e::Check<'_>) -> e::Result<()> {
         if c.action != e::Action::Preview || c.lease.is_some() {
             return Err(e::Error::Forbidden);
@@ -807,18 +846,7 @@ impl e::Gate for PreviewGate {
                 .resolve_review(c.principal, c.resource)
                 .await
                 .map_err(em)?;
-            let mut tx = self.policy.lock().await.map_err(em)?;
-            self.policy
-                .reviewer(
-                    &mut tx,
-                    c.principal,
-                    c.resource,
-                    c.asset.ok_or(e::Error::Forbidden)?,
-                    Action::Review,
-                )
-                .await
-                .map_err(em)?;
-            tx.commit().await.map_err(|_| e::Error::Storage)
+            self.verify(c, false).await
         })
     }
 }

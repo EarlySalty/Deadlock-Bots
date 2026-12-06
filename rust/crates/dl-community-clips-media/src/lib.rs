@@ -98,9 +98,7 @@ pub struct Check<'a> {
 }
 pub trait Gate: Send + Sync {
     fn allowed(&self, check: &Check<'_>) -> Result<()>;
-    fn recheck(&self, check: &Check<'_>) -> Result<()> {
-        self.allowed(check)
-    }
+    fn recheck(&self, check: &Check<'_>) -> Result<()>;
     fn retention_effect(
         &self,
         check: &Check<'_>,

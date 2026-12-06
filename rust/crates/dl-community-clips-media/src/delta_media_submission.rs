@@ -98,6 +98,7 @@ impl Intent {
 }
 pub trait SubmissionAuthority: Send + Sync {
     fn intent(&self, principal: &Principal, operation: Uuid) -> Result<Intent>;
+    fn recheck_intent(&self, principal: &Principal, operation: Uuid) -> Result<Intent>;
     fn bind_upload(&self, principal: &Principal, operation: Uuid, upload: Uuid) -> Result<()>;
     fn record_verified(
         &self,
@@ -123,8 +124,8 @@ struct IntentGate<'a> {
     principal: &'a Principal,
     intent: &'a Intent,
 }
-impl Gate for IntentGate<'_> {
-    fn allowed(&self, check: &Check<'_>) -> Result<()> {
+impl IntentGate<'_> {
+    fn verify(&self, check: &Check<'_>, current: impl FnOnce() -> Result<Intent>) -> Result<()> {
         if check.action != Action::Import
             || check.principal != self.principal
             || check.resource != self.intent.operation
@@ -135,14 +136,25 @@ impl Gate for IntentGate<'_> {
         {
             return Err(Error::Forbidden);
         }
-        let current = self
-            .authority
-            .intent(self.principal, self.intent.operation)?;
+        let current = current()?;
         current.validate(self.intent.operation)?;
         if current != *self.intent {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+}
+impl Gate for IntentGate<'_> {
+    fn allowed(&self, check: &Check<'_>) -> Result<()> {
+        self.verify(check, || {
+            self.authority.intent(self.principal, self.intent.operation)
+        })
+    }
+    fn recheck(&self, check: &Check<'_>) -> Result<()> {
+        self.verify(check, || {
+            self.authority
+                .recheck_intent(self.principal, self.intent.operation)
+        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,18 +804,34 @@ impl PgSubmissionAuthority {
         })
     }
     async fn lock(&self, p: &Principal) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        self.open(p, false).await
+    }
+    async fn snapshot(&self, p: &Principal) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        self.open(p, true).await
+    }
+    async fn open(
+        &self,
+        p: &Principal,
+        read_only: bool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
         p.validate()?;
         if p.guild_id != self.guild {
             return Err(Error::NotFound);
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("SELECT community_clips.lock_privacy_fence()")
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let enabled: bool = sqlx::query_scalar(
-            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
-        )
+        sqlx::query(if read_only {
+            "SET TRANSACTION READ ONLY"
+        } else {
+            "SELECT community_clips.lock_privacy_fence()"
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let enabled: bool = sqlx::query_scalar(if read_only {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1"
+        } else {
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+        })
         .bind(&self.guild)
         .fetch_optional(&mut *tx)
         .await
@@ -835,6 +863,15 @@ impl SubmissionAuthority for PgSubmissionAuthority {
         self.runtime.block_on(async {
             self.policy.prepare(p).await?;
             let mut tx = self.lock(p).await?;
+            let i = self.policy.current(&mut tx, p, op).await?;
+            i.validate(op)?;
+            tx.commit().await.map_err(db)?;
+            Ok(i)
+        })
+    }
+    fn recheck_intent(&self, p: &Principal, op: Uuid) -> Result<Intent> {
+        self.runtime.block_on(async {
+            let mut tx = self.snapshot(p).await?;
             let i = self.policy.current(&mut tx, p, op).await?;
             i.validate(op)?;
             tx.commit().await.map_err(db)?;

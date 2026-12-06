@@ -1420,8 +1420,20 @@ impl Store {
             lease: None,
         };
         authorize(gate, &check)?;
-        let _lock = self.lock()?;
-        let mut s = self.state()?;
+        {
+            let _lock = self.lock()?;
+            if !Self::collectable(&self.state()?, p, asset, at)? {
+                return Ok(false);
+            }
+        }
+        let mut collected = false;
+        gate.retention_effect(&check, &mut || {
+            collected = self.collect_locked(p, asset, at)?;
+            Ok(())
+        })?;
+        Ok(collected)
+    }
+    fn collectable(s: &State, p: &Principal, asset: Uuid, at: u64) -> Result<bool> {
         if let Some(receipt) = s.deletion_receipts.get(&asset) {
             return if receipt.guild == p.guild_id {
                 Ok(false)
@@ -1430,11 +1442,11 @@ impl Store {
             };
         }
         if let Some(pending) = s.pending_deletions.get(&asset) {
-            if pending.guild != p.guild_id {
-                return Err(Error::NotFound);
-            }
-            gate.retention_effect(&check, &mut || self.finish_deletion(&mut s, asset))?;
-            return Ok(true);
+            return if pending.guild == p.guild_id {
+                Ok(true)
+            } else {
+                Err(Error::NotFound)
+            };
         }
         let Some(r) = s.refs.get(&asset) else {
             return Ok(false);
@@ -1442,41 +1454,52 @@ impl Store {
         if r.guild != p.guild_id {
             return Err(Error::NotFound);
         }
-        if r.due.is_none_or(|due| due > at)
-            || s.leases
+        Ok(r.due.is_some_and(|due| due <= at)
+            && !s
+                .leases
                 .values()
-                .any(|l| l.asset == asset && l.expires > at)
-        {
+                .any(|l| l.asset == asset && l.expires > at))
+    }
+    fn collect_locked(&self, p: &Principal, asset: Uuid, at: u64) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut s = self.state()?;
+        if !Self::collectable(&s, p, asset, at)? {
             return Ok(false);
         }
-        let sha = r.asset.checksum.clone();
-        gate.retention_effect(&check, &mut || {
-            s.refs.remove(&asset);
-            if let Some(i) = s.imports.remove(&asset) {
-                s.retired_operations
-                    .insert(Self::op_hash(&i.principal, i.operation));
-            }
-            let keys: Vec<_> = s
-                .uploads
-                .iter()
-                .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
-                .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
-                .collect();
-            for (id, key) in keys {
-                s.uploads.remove(&id);
-                s.retired_operations.insert(key);
-            }
-            s.leases.retain(|_, l| l.asset != asset && l.expires > at);
-            s.pending_deletions.insert(
-                asset,
-                PendingDeletion {
-                    guild: p.guild_id.clone(),
-                    checksum: sha.clone(),
-                },
-            );
-            self.save(&s)?;
-            self.finish_deletion(&mut s, asset)
-        })?;
+        if s.pending_deletions.contains_key(&asset) {
+            self.finish_deletion(&mut s, asset)?;
+            return Ok(true);
+        }
+        let sha = s
+            .refs
+            .get(&asset)
+            .map(|r| r.asset.checksum.clone())
+            .ok_or(Error::NotFound)?;
+        s.refs.remove(&asset);
+        if let Some(i) = s.imports.remove(&asset) {
+            s.retired_operations
+                .insert(Self::op_hash(&i.principal, i.operation));
+        }
+        let keys: Vec<_> = s
+            .uploads
+            .iter()
+            .filter(|(_, u)| u.completed.as_ref().is_some_and(|a| a.asset_ref == asset))
+            .map(|(id, u)| (*id, Self::op_hash(&u.principal, u.request.operation_key)))
+            .collect();
+        for (id, key) in keys {
+            s.uploads.remove(&id);
+            s.retired_operations.insert(key);
+        }
+        s.leases.retain(|_, l| l.asset != asset && l.expires > at);
+        s.pending_deletions.insert(
+            asset,
+            PendingDeletion {
+                guild: p.guild_id.clone(),
+                checksum: sha,
+            },
+        );
+        self.save(&s)?;
+        self.finish_deletion(&mut s, asset)?;
         Ok(true)
     }
     fn finish_deletion(&self, s: &mut State, asset: Uuid) -> Result<()> {
@@ -1962,6 +1985,9 @@ mod delta_media_reservation_tests {
         fn allowed(&self, _: &Check<'_>) -> Result<()> {
             Ok(())
         }
+        fn recheck(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
     }
     fn principal(guild: &str) -> Principal {
         Principal {
@@ -2117,6 +2143,9 @@ mod delta_media_deletion_tests {
         fn allowed(&self, _: &Check<'_>) -> Result<()> {
             Ok(())
         }
+        fn recheck(&self, _: &Check<'_>) -> Result<()> {
+            Ok(())
+        }
         fn retention_effect(
             &self,
             c: &Check<'_>,
@@ -2155,6 +2184,61 @@ mod delta_media_deletion_tests {
             },
         );
         store.save(&state).unwrap();
+    }
+    struct LockAware {
+        root: std::path::PathBuf,
+        rechecks: AtomicUsize,
+    }
+    impl LockAware {
+        fn store_locked(&self) -> bool {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.root.join("lock"))
+                .unwrap();
+            let held = f.try_lock_exclusive().is_err();
+            if !held {
+                fs2::FileExt::unlock(&f).unwrap();
+            }
+            held
+        }
+    }
+    impl Gate for LockAware {
+        fn allowed(&self, _: &Check<'_>) -> Result<()> {
+            if self.store_locked() {
+                return Err(Error::Forbidden);
+            }
+            Ok(())
+        }
+        fn recheck(&self, _: &Check<'_>) -> Result<()> {
+            if !self.store_locked() {
+                return Err(Error::Storage);
+            }
+            self.rechecks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    #[test]
+    fn retention_runs_full_checks_outside_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 1024, 4096).unwrap();
+        let p = Principal {
+            guild_id: "123".into(),
+            actor_id: "service:retention".into(),
+        };
+        let id = Uuid::new_v4();
+        let sha = crate::sha256(b"fixture");
+        std::fs::write(store.blob(&sha).unwrap(), b"fixture").unwrap();
+        ref_fixture(&store, &p.guild_id, id, &sha);
+        let gate = LockAware {
+            root: dir.path().to_path_buf(),
+            rechecks: AtomicUsize::new(0),
+        };
+        let due = store.retire_now(&p, id, &gate).unwrap();
+        assert_eq!(gate.rechecks.load(Ordering::SeqCst), 1);
+        assert!(store.collect(&p, id, due, &gate).unwrap());
+        assert!(!store.collect(&p, id, due, &gate).unwrap());
+        assert!(!store.blob(&sha).unwrap().exists());
     }
     #[test]
     fn deletion_effect_fence_and_shared_bytes_are_distinct() {

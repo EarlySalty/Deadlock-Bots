@@ -154,17 +154,47 @@ impl PgAuthority {
         .await
         .map_err(db)?
         .ok_or(Error::NotFound)?;
+        Self::admit(&mut tx, p, enabled, on).await?;
+        Ok(tx)
+    }
+    async fn snapshot(
+        &self,
+        p: &Principal,
+        enabled: bool,
+    ) -> Result<Transaction<'static, Postgres>> {
+        self.scope(p)?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let on: bool = sqlx::query_scalar(
+            "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1",
+        )
+        .bind(&p.guild_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(Error::NotFound)?;
+        Self::admit(&mut tx, p, enabled, on).await?;
+        Ok(tx)
+    }
+    async fn admit(
+        tx: &mut Transaction<'static, Postgres>,
+        p: &Principal,
+        enabled: bool,
+        on: bool,
+    ) -> Result<()> {
         if enabled {
             permit(on)?;
             let ready: bool = sqlx::query_scalar("SELECT community_clips.privacy_restore_ready()")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(db)?;
             permit(ready)?;
         }
-        let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(&p.actor_id).fetch_one(&mut *tx).await.map_err(db)?;
-        permit(!erased)?;
-        Ok(tx)
+        let erased:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($1))").bind(&p.actor_id).fetch_one(&mut **tx).await.map_err(db)?;
+        permit(!erased)
     }
     async fn member(&self, p: &Principal) -> Result<Member> {
         self.scope(p)?;
@@ -724,13 +754,13 @@ impl PgAuthority {
             } else {
                 None
             };
-            let mut tx = self
-                .lock_mode(
-                    p,
-                    c.action != Action::Retention,
-                    c.action == Action::Preview,
-                )
-                .await?;
+            let enabled = c.action != Action::Retention;
+            let mut tx = if lookup {
+                self.lock_mode(p, enabled, c.action == Action::Preview)
+                    .await?
+            } else {
+                self.snapshot(p, enabled).await?
+            };
             match c.action {
                 Action::Upload => {
                     self.role(
@@ -781,8 +811,20 @@ impl PgAuthority {
                 }
                 Action::Retention => {
                     permit(p.actor_id == "service:retention" && c.asset == Some(c.resource))?;
-                    self.refresh_retirement(&mut tx, &p.guild_id, c.resource)
-                        .await?;
+                    if lookup {
+                        self.refresh_retirement(&mut tx, &p.guild_id, c.resource)
+                            .await?;
+                    } else {
+                        let current: bool = sqlx::query_scalar(
+                            "SELECT community_clips.delta_media_retirement_current($1,$2)",
+                        )
+                        .bind(&p.guild_id)
+                        .bind(c.resource.to_string())
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                        permit(current)?;
+                    }
                 }
             }
             tx.commit().await.map_err(db)?;

@@ -119,6 +119,9 @@ impl Gate for Authority {
         }
         Ok(())
     }
+    fn recheck(&self, c: &Check<'_>) -> Result<()> {
+        self.allowed(c)
+    }
 }
 fn request(project: Uuid, bytes: &[u8], kind: Kind) -> CreateUpload {
     CreateUpload {
@@ -703,6 +706,9 @@ impl Gate for ApiFixture {
             _ => Err(Error::Forbidden),
         }
     }
+    fn recheck(&self, c: &Check<'_>) -> Result<()> {
+        self.allowed(c)
+    }
 }
 impl e::api::Authority for ApiFixture {
     fn project_revision(&self, p: &Principal, project: Uuid) -> Result<u64> {
@@ -1018,6 +1024,9 @@ impl Gate for ExportFixture {
         }
         Ok(())
     }
+    fn recheck(&self, c: &Check<'_>) -> Result<()> {
+        self.allowed(c)
+    }
 }
 impl e::api::Authority for ExportFixture {
     fn project_revision(&self, _: &Principal, _: Uuid) -> Result<u64> {
@@ -1202,6 +1211,13 @@ struct IntentFixture {
     lose_record_ack: AtomicBool,
 }
 impl e::delta_media_submission::SubmissionAuthority for IntentFixture {
+    fn recheck_intent(
+        &self,
+        principal: &Principal,
+        operation: Uuid,
+    ) -> Result<e::delta_media_submission::Intent> {
+        self.intent(principal, operation)
+    }
     fn intent(
         &self,
         principal: &Principal,
