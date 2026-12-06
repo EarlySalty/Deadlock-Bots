@@ -172,11 +172,11 @@ impl Runtime {
             )),
         );
         let reserve = number::<u64>("COMMUNITY_CLIPS_DISK_RESERVE_BYTES");
-        let twitch = if super::env_bool_default("COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED", false) {
-            super::operating_value("CCS_TWITCH_APPROVED_IMPORT_ACCOUNTS")
-        } else {
-            None
-        };
+        if super::env_bool_default("COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED", false) {
+            tracing::error!(
+                "CCS Twitch import stays off: account tokens must come from the encrypted token store"
+            );
+        }
         let vt = if super::env_bool_default("COMMUNITY_CLIPS_HASH_LOOKUP_APPROVED", false) {
             super::operating_value("VIRUSTOTAL_API_KEY")
                 .zip(number::<u64>("COMMUNITY_CLIPS_HASH_REPORT_MAX_AGE_SECONDS"))
@@ -201,11 +201,7 @@ impl Runtime {
                 Arc::new(e::scan::ClamScan),
                 reputation,
             ));
-            let providers = e::delta_media_provider::twitch_registry(twitch.as_deref(), max)
-                .unwrap_or_else(|_| {
-                    tracing::warn!("CCS Twitch original adapter unavailable");
-                    e::worker::AuthorizedOriginals::default()
-                });
+            let providers = e::worker::AuthorizedOriginals::default();
             Ok((store.with_scanner(scanner), Arc::new(providers)))
         })
         .await

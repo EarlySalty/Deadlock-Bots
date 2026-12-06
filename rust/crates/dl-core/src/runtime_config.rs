@@ -976,7 +976,6 @@ pub fn secret_value(key: &str) -> Option<String> {
         | "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY"
         | "CCS_WEB_RECEIPT_SIGNING_KEY"
         | "CCS_WEB_INTENT_KEYS"
-        | "CCS_TWITCH_APPROVED_IMPORT_ACCOUNTS"
         | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1063,7 +1062,6 @@ mod discord_brain_daily_limit_tests {
             "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY",
             "CCS_WEB_RECEIPT_SIGNING_KEY",
             "CCS_WEB_INTENT_KEYS",
-            "CCS_TWITCH_APPROVED_IMPORT_ACCOUNTS",
             "VIRUSTOTAL_API_KEY",
         ] {
             assert_eq!(config.runtime_value(key), None, "{key}");
