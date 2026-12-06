@@ -654,6 +654,15 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             {
                 tracing::warn!("Grant evidence backfill pending");
             }
+            if dl_community_clips::rights::evidence::minimize_erased_batch(
+                &privacy_backfill_pool,
+                50,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("Grant evidence minimization pending");
+            }
         }
     });
     adapter.link_dm_gate(central_pool.clone());

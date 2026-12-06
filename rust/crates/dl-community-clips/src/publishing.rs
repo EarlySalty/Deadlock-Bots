@@ -128,7 +128,7 @@ pub(crate) async fn queue(
         .bind(g).bind(id).bind(project).bind(&manifest).bind(&req.target_channel_ref).bind(format!("{a}:{key}")).execute(&mut **tx).await.map_err(db)?;
     let next:i64=sqlx::query_scalar("UPDATE community_clips.projects SET state='publishing',revision=revision+1 WHERE guild_id=$1 AND project_id=$2 RETURNING revision").bind(g).bind(project).fetch_one(&mut **tx).await.map_err(db)?;
     sqlx::query("INSERT INTO community_clips.publication_intents(guild_id,publication_id,project_revision,upload_id,thumbnail_upload_id,manifest,metadata,requested_visibility,scheduled_at,content_identity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(Option::<DateTime<Utc>>::None).bind(identity).execute(&mut **tx).await.map_err(db)?;
+        .bind(g).bind(id).bind(next).bind(req.upload_id).bind(req.thumbnail_upload_id).bind(manifest).bind(metadata).bind(req.visibility).bind(req.scheduled_at).bind(identity).execute(&mut **tx).await.map_err(db)?;
     sqlx::query("INSERT INTO community_clips.publication_items(guild_id,publication_id,clip_id,grant_id,position,credit_snapshot,grant_revision) SELECT i.guild_id,$3,c.clip_id,c.grant_id,row_number() OVER (ORDER BY i.position)::integer,c.credit_snapshot,a.revision FROM community_clips.project_items i JOIN community_clips.guild_clips c USING(guild_id,clip_id) JOIN community_clips.effective_grants a USING(guild_id,grant_id) WHERE i.guild_id=$1 AND i.project_id=$2 AND i.included")
         .bind(g).bind(project).bind(id).execute(&mut **tx).await.map_err(db)?;
     editor::emit(
@@ -364,8 +364,8 @@ impl Publisher {
                 if zone.len() > 128 || (zone != "UTC" && !zone.contains('/')) {
                     return Err(Error::Invalid);
                 }
-                let valid:bool=sqlx::query_scalar("SELECT $1::timestamptz>clock_timestamp() AND EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$2)")
-                    .bind(due).bind(&zone).fetch_one(&mut *tx).await.map_err(db)?;
+                let valid:bool=sqlx::query_scalar("SELECT $1::timestamptz>clock_timestamp() AND EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$2) AND NOT EXISTS(SELECT 1 FROM community_clips.publication_intents i WHERE i.guild_id=$3 AND i.publication_id=$4 AND i.scheduled_at>$1::timestamptz)")
+                    .bind(due).bind(&zone).bind(g).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
                 if !valid {
                     return Err(Error::Invalid);
                 }
@@ -532,7 +532,7 @@ impl Publisher {
             sqlx::query("INSERT INTO community_clips.rights_incidents(guild_id,incident_id,publication_id,reason_code) VALUES($1,$2,$3,'lease_expired_uncertain')").bind(g).bind(Uuid::new_v4()).bind(id).execute(&mut *tx).await.map_err(db)?;
             editor::emit(&mut tx,g,&id.to_string(),"publication.uncertain",json!({"publication_id":id,"visibility":"private","processing_status":"unknown","reason_code":"lease_expired_uncertain"})).await?;
         }
-        let row=sqlx::query("SELECT p.publication_id,p.state,p.video_id,p.manifest_hash,p.target_channel_ref,i.metadata,i.requested_visibility,(SELECT s.due_at FROM community_clips.publication_schedules s WHERE (s.guild_id,s.publication_id)=(p.guild_id,p.publication_id)) AS approved_due,u.asset_ref,u.bytes AS final_bytes,u.sha256 AS final_sha,th.asset_ref AS thumbnail_ref,th.bytes AS thumbnail_bytes,th.sha256 AS thumbnail_sha FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE p.guild_id=$1 AND i.retry_not_before<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL) AND (i.lease_until IS NULL OR i.lease_until<=clock_timestamp()) AND (p.state='queued' OR p.state='processing' OR ($2 AND p.state='ready_to_publish' AND i.requested_visibility<>'private' AND community_clips.delta_media_schedule_gate(p.guild_id,p.publication_id,'claim'))) ORDER BY p.publication_id LIMIT 1").bind(g).bind(self.visibility_members.is_some()).fetch_optional(&mut *tx).await.map_err(db)?;
+        let row=sqlx::query("SELECT p.publication_id,p.state,p.video_id,p.manifest_hash,p.target_channel_ref,i.metadata,i.requested_visibility,GREATEST((SELECT s.due_at FROM community_clips.publication_schedules s WHERE (s.guild_id,s.publication_id)=(p.guild_id,p.publication_id)),i.scheduled_at) AS approved_due,u.asset_ref,u.bytes AS final_bytes,u.sha256 AS final_sha,th.asset_ref AS thumbnail_ref,th.bytes AS thumbnail_bytes,th.sha256 AS thumbnail_sha FROM community_clips.publications p JOIN community_clips.publication_intents i USING(guild_id,publication_id) JOIN community_clips.verified_uploads u ON (u.guild_id,u.upload_id)=(i.guild_id,i.upload_id) LEFT JOIN community_clips.verified_uploads th ON (th.guild_id,th.upload_id)=(i.guild_id,i.thumbnail_upload_id) WHERE p.guild_id=$1 AND i.retry_not_before<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL) AND (i.lease_until IS NULL OR i.lease_until<=clock_timestamp()) AND (p.state='queued' OR p.state='processing' OR ($2 AND p.state='ready_to_publish' AND i.requested_visibility<>'private' AND (i.scheduled_at IS NULL OR i.scheduled_at<=clock_timestamp()) AND community_clips.delta_media_schedule_gate(p.guild_id,p.publication_id,'claim'))) ORDER BY p.publication_id LIMIT 1").bind(g).bind(self.visibility_members.is_some()).fetch_optional(&mut *tx).await.map_err(db)?;
         let Some(r) = row else {
             tx.commit().await.map_err(db)?;
             return Ok(json!([]));
@@ -677,7 +677,9 @@ impl Publisher {
         let permission = match action {
             "inspect" => "operator.inspect",
             "retry" => "operator.retry",
-            "resolve" | "cancel" | "escalate" | "erase" | "compensate" => "operator.resolve",
+            "resolve" | "cancel" | "escalate" | "erase" | "compensate" | "edit" => {
+                "operator.resolve"
+            }
             _ => return Err(Error::Invalid),
         };
         let permission_revision: Option<i64> =
