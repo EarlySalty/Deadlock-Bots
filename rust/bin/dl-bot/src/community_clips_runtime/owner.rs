@@ -281,7 +281,7 @@ async fn retry(
     if !allowed.is_ok_and(|v| v == Some(true)) {
         return denied();
     }
-    let res=sqlx::query("UPDATE community_clips.outbox o SET dead_letter=false,attempts=0,lease_generation=lease_generation+1,lease_until=NULL,not_before=clock_timestamp() WHERE guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND dead_letter AND delivered_at IS NULL AND payload<>'{}'::jsonb AND (event_type='team.alert' OR ($4 AND EXISTS(SELECT 1 FROM community_clips.guild_settings s WHERE s.guild_id=$1 AND s.enabled) AND event_type IN ('discord.announce','creator.notify','publication.public','retention.due'))) AND NOT EXISTS(SELECT 1 FROM community_clips.discord_effects d WHERE d.guild_id=o.guild_id AND d.event_id=o.event_id AND d.state IN ('sending','uncertain'))").bind(&r.guild).bind(id).bind(v.generation).bind(r.active()).execute(&mut *tx).await;
+    let res=sqlx::query("UPDATE community_clips.outbox o SET dead_letter=false,attempts=0,lease_generation=lease_generation+1,lease_until=NULL,not_before=clock_timestamp() WHERE guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND dead_letter AND delivered_at IS NULL AND payload<>'{}'::jsonb AND $4 AND EXISTS(SELECT 1 FROM community_clips.guild_settings s WHERE s.guild_id=$1 AND s.enabled) AND event_type IN ('team.alert','discord.announce','creator.notify','publication.public','retention.due') AND NOT EXISTS(SELECT 1 FROM community_clips.discord_effects d WHERE d.guild_id=o.guild_id AND d.event_id=o.event_id AND d.state IN ('sending','uncertain'))").bind(&r.guild).bind(id).bind(v.generation).bind(r.active()).execute(&mut *tx).await;
     if !res.is_ok_and(|v| v.rows_affected() == 1) {
         return conflict();
     }

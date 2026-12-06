@@ -244,13 +244,7 @@ impl<L: VerifiedLinks> PgAuthority<L> {
         Ok(())
     }
     async fn mark_event_received(&self) -> Result<(), Error> {
-        let Scope::Event {
-            id,
-            generation,
-            event_type,
-            ..
-        } = &self.scope
-        else {
+        let Scope::Event { id, generation, .. } = &self.scope else {
             return Err(Error::Forbidden);
         };
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -261,7 +255,7 @@ impl<L: VerifiedLinks> PgAuthority<L> {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        if enabled.is_none() || (enabled != Some(true) && event_type != "team.alert") {
+        if enabled != Some(true) {
             return Err(Error::Forbidden);
         }
         let valid:Option<i64>=sqlx::query_scalar("SELECT lease_generation FROM community_clips.outbox WHERE guild_id=$1 AND event_id=$2::text::uuid AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter FOR UPDATE")

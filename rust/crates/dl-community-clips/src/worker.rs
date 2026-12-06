@@ -18,6 +18,10 @@ pub trait Consumer: Send + Sync {
     }
     async fn deliver(&self, delivery: &Delivery) -> Result<(), Error>;
 }
+fn outbox_lease_seconds() -> i32 {
+    let delivery = crate::limits::outbox_delivery().as_secs();
+    i32::try_from(delivery.saturating_add(30).clamp(60, 900)).unwrap_or(900)
+}
 pub struct Worker {
     pool: PgPool,
 }
@@ -26,7 +30,7 @@ impl Worker {
         Self { pool }
     }
     pub async fn lease_valid(&self, d: &Delivery) -> Result<bool, Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.outbox o JOIN community_clips.guild_settings s USING(guild_id) WHERE o.guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter AND (s.enabled OR o.event_type='team.alert'))")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.outbox o JOIN community_clips.guild_settings s USING(guild_id) WHERE o.guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND lease_until>clock_timestamp() AND delivered_at IS NULL AND NOT dead_letter AND s.enabled)")
           .bind(d.event.guild_id.as_str()).bind(d.event.event_id).bind(d.generation).fetch_one(&self.pool).await.map_err(db)
     }
     pub async fn run_once(
@@ -42,8 +46,9 @@ impl Worker {
         consumer: &dyn Consumer,
         active: bool,
     ) -> Result<bool, Error> {
-        let row = sqlx::query("SELECT * FROM community_clips.claim_outbox_mode($1,60,$2)")
+        let row = sqlx::query("SELECT * FROM community_clips.claim_outbox_mode($1,$2,$3)")
             .bind(guild.as_str())
+            .bind(outbox_lease_seconds())
             .bind(active)
             .fetch_optional(&self.pool)
             .await

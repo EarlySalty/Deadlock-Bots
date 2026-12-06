@@ -698,6 +698,8 @@ async fn reviewed(
 
 #[async_trait::async_trait]
 pub trait IntentPolicy: Send + Sync {
+    async fn prepare(&self, p: &Principal) -> Result<()>;
+    async fn prepare_review(&self, reviewer: &Principal, op: Uuid) -> Result<()>;
     async fn current(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -814,6 +816,7 @@ impl PgSubmissionAuthority {
     }
     pub fn approve_review(&self, reviewer: &Principal, op: Uuid, asset: Uuid) -> Result<()> {
         self.runtime.block_on(async{
+            self.policy.prepare_review(reviewer,op).await?;
             let mut tx=self.lock(reviewer).await?;
             let (i,version,binding)=self.policy.review(&mut tx,reviewer,op,asset).await?;
             i.validate(op)?;
@@ -830,6 +833,7 @@ impl PgSubmissionAuthority {
 impl SubmissionAuthority for PgSubmissionAuthority {
     fn intent(&self, p: &Principal, op: Uuid) -> Result<Intent> {
         self.runtime.block_on(async {
+            self.policy.prepare(p).await?;
             let mut tx = self.lock(p).await?;
             let i = self.policy.current(&mut tx, p, op).await?;
             i.validate(op)?;
@@ -842,6 +846,7 @@ impl SubmissionAuthority for PgSubmissionAuthority {
             return Err(Error::Invalid);
         }
         self.runtime.block_on(async {
+            self.policy.prepare(p).await?;
             let mut tx = self.lock(p).await?;
             let before = self.policy.current(&mut tx, p, op).await?;
             before.validate(op)?;
@@ -871,6 +876,7 @@ impl SubmissionAuthority for PgSubmissionAuthority {
         let policy = validate_scan_policy(i, scan_policy)?;
         validate_created_at(i, source_created_at)?;
         self.runtime.block_on(async{
+            self.policy.prepare(p).await?;
             let mut tx=self.lock(p).await?;
             let current=self.policy.current(&mut tx,p,i.operation).await?;
             current.validate(i.operation)?;
@@ -909,6 +915,7 @@ impl SubmissionAuthority for PgSubmissionAuthority {
         let policy = validate_scan_policy(i, scan_policy)?;
         validate_created_at(i, source_created_at)?;
         self.runtime.block_on(async{
+            self.policy.prepare(p).await?;
             let mut tx=self.lock(p).await?;
             let current=self.policy.current(&mut tx,p,i.operation).await?;
             current.validate(i.operation)?;

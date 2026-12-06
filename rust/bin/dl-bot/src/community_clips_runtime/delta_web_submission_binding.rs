@@ -88,11 +88,54 @@ fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
         source,
     })
 }
+const RESOLVED_MEMBER_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+type ResolvedMembers =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>>;
 #[derive(Clone)]
 struct Policy {
     runtime: Runtime,
+    resolved: ResolvedMembers,
 }
 impl Policy {
+    async fn resolve(&self, p: &e::Principal) -> Result<(), Error> {
+        if p.guild_id != self.runtime.guild || !self.runtime.active() {
+            return Err(Error::Forbidden);
+        }
+        let id = p
+            .actor_id
+            .strip_prefix("discord:")
+            .filter(|x| e::snowflake(x))
+            .ok_or(Error::Forbidden)?;
+        let m = self
+            .runtime
+            .members
+            .fresh(&p.guild_id, id)
+            .await
+            .map_err(me)?;
+        let now = std::time::Instant::now();
+        let mut map = self.resolved.lock().map_err(|_| Error::Storage)?;
+        map.retain(|_, (at, _)| now.duration_since(*at) < RESOLVED_MEMBER_TTL);
+        map.insert(p.actor_id.clone(), (now, m.roles));
+        Ok(())
+    }
+    async fn resolve_review(&self, reviewer: &e::Principal, op: Uuid) -> Result<(), Error> {
+        self.resolve(reviewer).await?;
+        let mut tx = self.runtime.pool.begin().await.map_err(db)?;
+        let creator = intent::review_subject(&mut tx, &reviewer.guild_id, op).await?;
+        tx.rollback().await.map_err(db)?;
+        self.resolve(&e::Principal {
+            guild_id: reviewer.guild_id.clone(),
+            actor_id: creator,
+        })
+        .await
+    }
+    fn resolved_roles(&self, actor_id: &str) -> Result<Vec<String>, Error> {
+        let map = self.resolved.lock().map_err(|_| Error::Storage)?;
+        match map.get(actor_id) {
+            Some((at, roles)) if at.elapsed() < RESOLVED_MEMBER_TTL => Ok(roles.clone()),
+            _ => Err(Error::Forbidden),
+        }
+    }
     async fn lock(&self) -> Result<Transaction<'static, Postgres>, Error> {
         let mut tx = self.runtime.pool.begin().await.map_err(db)?;
         sqlx::query("SELECT community_clips.lock_privacy_fence()")
@@ -121,12 +164,7 @@ impl Policy {
             .strip_prefix("discord:")
             .filter(|x| e::snowflake(x))
             .ok_or(Error::Forbidden)?;
-        let m = self
-            .runtime
-            .members
-            .fresh(&p.guild_id, id)
-            .await
-            .map_err(me)?;
+        let roles = self.resolved_roles(&p.actor_id)?;
         Ok(Actor {
             guild_id: Snowflake::try_from(p.guild_id.clone()).map_err(|_| Error::Forbidden)?,
             actor_id: CreatorId::try_from(p.actor_id.clone()).map_err(|_| Error::Forbidden)?,
@@ -134,8 +172,7 @@ impl Policy {
                 Snowflake::try_from(id.to_owned()).map_err(|_| Error::Forbidden)?,
             ),
             creator_id: None,
-            roles: m
-                .roles
+            roles: roles
                 .into_iter()
                 .map(Snowflake::try_from)
                 .collect::<Result<_, _>>()
@@ -146,6 +183,7 @@ impl Policy {
         })
     }
     async fn actor(&self, p: &e::Principal) -> Result<Actor, Error> {
+        self.resolve(p).await?;
         let mut actor = self.member_actor(p).await?;
         let id = p
             .actor_id
@@ -215,6 +253,12 @@ impl Policy {
 }
 #[async_trait::async_trait]
 impl media::IntentPolicy for Policy {
+    async fn prepare(&self, p: &e::Principal) -> e::Result<()> {
+        self.resolve(p).await.map_err(em)
+    }
+    async fn prepare_review(&self, reviewer: &e::Principal, op: Uuid) -> e::Result<()> {
+        self.resolve_review(reviewer, op).await.map_err(em)
+    }
     async fn current(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -332,6 +376,7 @@ impl Binding {
     pub(super) fn new(runtime: Runtime, signer: Arc<media::ReceiptSigner>) -> Result<Self, Error> {
         let policy = Policy {
             runtime: runtime.clone(),
+            resolved: Arc::default(),
         };
         let authority = Arc::new(
             media::PgSubmissionAuthority::new(
@@ -402,6 +447,7 @@ impl Binding {
         p: &e::Principal,
         op: Uuid,
     ) -> Result<(intent::Status, Option<(Uuid, i64, bool)>), Error> {
+        self.policy.resolve(p).await?;
         let mut tx = self.policy.lock().await?;
         let actor = self.policy.member_actor(p).await?;
         let state = intent::current(&mut tx, &actor, op).await?;
@@ -738,7 +784,7 @@ async fn list_review(
     Extension(s): Extension<a::dashboard::VerifiedSession>,
 ) -> Response {
     let result=async{
-        let p=principal(&s.actor);let mut tx=b.policy.lock().await?;
+        let p=principal(&s.actor);b.policy.resolve(&p).await?;let mut tx=b.policy.lock().await?;
         let actor=b.policy.member_actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
         check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
         let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
@@ -757,6 +803,10 @@ impl e::Gate for PreviewGate {
             return Err(e::Error::Forbidden);
         }
         self.handle.block_on(async {
+            self.policy
+                .resolve_review(c.principal, c.resource)
+                .await
+                .map_err(em)?;
             let mut tx = self.policy.lock().await.map_err(em)?;
             self.policy
                 .reviewer(
@@ -830,7 +880,7 @@ async fn approve(
 ) -> Response {
     let result=async{
         if !v.confirmed_deadlock{return Err(Error::Invalid);}
-        let p=principal(&s.actor);let mut tx=b.policy.lock().await?;
+        let p=principal(&s.actor);b.policy.resolve_review(&p,op).await?;let mut tx=b.policy.lock().await?;
         let asset:Uuid=sqlx::query_scalar("SELECT asset_ref FROM community_clips.web_media_receipts WHERE guild_id=$1 AND operation_id=$2").bind(&p.guild_id).bind(op).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(Error::NotFound)?;
         b.policy.reviewer(&mut tx,&p,op,asset,Action::Approve).await?;
         tx.commit().await.map_err(db)?;
