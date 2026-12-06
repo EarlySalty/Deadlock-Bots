@@ -608,8 +608,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     };
     let adapter = dl_discord::DiscordAdapter::new(&discord_token);
     match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
-        Some(value) if dl_central_db::dm_optout::initialize_suppression_keys(value).is_ok() => {}
-        _ => tracing::warn!("DM suppression authority unavailable; proactive DMs denied"),
+        Some(value) => {
+            if let Err(error) =
+                dl_central_db::dm_optout::start_suppression_authority(&central_pool, value).await
+            {
+                tracing::error!(%error, "DM suppression authority not registered; proactive DMs denied until registration succeeds");
+            }
+        }
+        None => tracing::error!("CCS_DM_SUPPRESSION_KEYS missing; proactive DMs denied"),
     }
     if let (Some(actor), Some(creator)) = (
         dl_core::token_snapshot::value("CCS_GRANT_ACTOR_KEYS"),

@@ -87,6 +87,13 @@ pub async fn register_suppression_policy(pool: &PgPool) -> Result<(), CentralDbE
         Err(unavailable())
     }
 }
+pub async fn start_suppression_authority(
+    pool: &PgPool,
+    protected_snapshot: &str,
+) -> Result<(), CentralDbError> {
+    initialize_suppression_keys(protected_snapshot)?;
+    register_suppression_policy(pool).await
+}
 async fn lock(tx: &mut Transaction<'_, Postgres>, user_id: i64) -> Result<(), CentralDbError> {
     sqlx::query("SELECT core.dm_suppression_lock($1)")
         .bind(user_id)
