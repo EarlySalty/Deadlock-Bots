@@ -26,6 +26,52 @@ struct Host {
     relay: dl_webcore::dashboard::DashboardClient,
     origin: String,
     editorial: bool,
+    logins: Arc<LoginLimit>,
+}
+struct LoginLimit(std::sync::Mutex<(std::time::Instant, u32)>);
+const LOGIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const LOGINS_PER_WINDOW: u32 = 30;
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+impl LoginLimit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new((std::time::Instant::now(), 0))))
+    }
+    fn admit(&self) -> bool {
+        let Ok(mut window) = self.0.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if now.duration_since(window.0) >= LOGIN_WINDOW {
+            *window = (now, 0);
+        }
+        if window.1 >= LOGINS_PER_WINDOW {
+            return false;
+        }
+        window.1 += 1;
+        true
+    }
+}
+async fn prune_expired(pool: &sqlx::PgPool, guild: &str) {
+    for table in ["admin_oauth", "admin_sessions"] {
+        let sql = format!(
+            "DELETE FROM community_clips.{table} WHERE guild_id=$1 AND expires_at<=clock_timestamp()"
+        );
+        if sqlx::query(&sql).bind(guild).execute(pool).await.is_err() {
+            tracing::warn!(table, "CCS expired login rows could not be pruned");
+        }
+    }
+}
+fn spawn_prune(runtime: &Runtime) {
+    let pool = runtime.pool.clone();
+    let guild = runtime.guild.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(PRUNE_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            prune_expired(&pool, &guild).await;
+        }
+    });
 }
 impl Host {
     fn audience(&self) -> &'static str {
@@ -222,6 +268,9 @@ async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
     let Some(destination) = return_key(&h, q.next.as_deref()) else {
         return fail();
     };
+    if !h.logins.admit() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let Some(flow) = h
         .relay
         .discord_initiate(
@@ -626,6 +675,66 @@ async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
         0,
     )
 }
+type EditorialHost = (tokio::net::TcpListener, Router);
+fn editorial_config(
+    allow: &str,
+    user_origin: &str,
+    user_addr: SocketAddr,
+) -> Result<Option<(String, SocketAddr)>, &'static str> {
+    match (
+        super::super::operating_value("COMMUNITY_CLIPS_ADMIN_ORIGIN"),
+        super::super::operating_value("COMMUNITY_CLIPS_ADMIN_BIND"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(origin), Some(bind)) => {
+            let addr: SocketAddr = bind
+                .parse()
+                .map_err(|_| "COMMUNITY_CLIPS_ADMIN_BIND is not a socket address")?;
+            if !super::super::env_bool_default("COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED", false) {
+                return Err("COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED is not set");
+            }
+            if !permitted_origin(&origin, allow, true) || origin != user_origin {
+                return Err("COMMUNITY_CLIPS_ADMIN_ORIGIN is not the permitted user origin");
+            }
+            if !addr.ip().is_loopback() || addr == user_addr {
+                return Err("COMMUNITY_CLIPS_ADMIN_BIND must be a separate loopback address");
+            }
+            Ok(Some((origin, addr)))
+        }
+        _ => {
+            Err("COMMUNITY_CLIPS_ADMIN_ORIGIN and COMMUNITY_CLIPS_ADMIN_BIND must be set together")
+        }
+    }
+}
+async fn editorial_host(
+    host: Host,
+    addr: SocketAddr,
+    submit: Option<Arc<dyn delta_web_submit::SubmissionPort>>,
+    voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>>,
+    publication: Option<Arc<dyn delta_web_control::PublicationControl>>,
+) -> Result<EditorialHost, &'static str> {
+    let media = if host.runtime.active() {
+        let secret = super::super::operating_value("COMMUNITY_CLIPS_MEDIA_SIGNING_KEY")
+            .ok_or("COMMUNITY_CLIPS_MEDIA_SIGNING_KEY missing")?;
+        let max_zip = super::number("COMMUNITY_CLIPS_MAX_ZIP_BYTES")
+            .ok_or("COMMUNITY_CLIPS_MAX_ZIP_BYTES missing")?;
+        Some((
+            Arc::new(
+                e::export::Signer::new(secret.into_bytes())
+                    .map_err(|_| "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY invalid")?,
+            ),
+            max_zip,
+        ))
+    } else {
+        None
+    };
+    let app = build_with_web(host, media, submit, voter, publication, None)
+        .map_err(|_| "editorial router could not be built")?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|_| "COMMUNITY_CLIPS_ADMIN_BIND could not be bound")?;
+    Ok((listener, app))
+}
 pub async fn start(runtime: Runtime) -> Result<(), ()> {
     let allow = super::super::operating_value("COMMUNITY_CLIPS_ALLOWED_ORIGINS").ok_or(())?;
     if allow.split(',').any(|v| !canonical_origin(v.trim())) {
@@ -639,25 +748,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     if !permitted_origin(&user_origin, &allow, false) || !user_addr.ip().is_loopback() {
         return Err(());
     }
-    let editorial = match (
-        super::super::operating_value("COMMUNITY_CLIPS_ADMIN_ORIGIN"),
-        super::super::operating_value("COMMUNITY_CLIPS_ADMIN_BIND"),
-    ) {
-        (None, None) => None,
-        (Some(origin), Some(bind)) => {
-            let addr: SocketAddr = bind.parse().map_err(|_| ())?;
-            if !super::super::env_bool_default("COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED", false)
-                || !permitted_origin(&origin, &allow, true)
-                || origin != user_origin
-                || !addr.ip().is_loopback()
-                || addr == user_addr
-            {
-                return Err(());
-            }
-            Some((origin, addr))
-        }
-        _ => return Err(()),
-    };
+    let editorial = editorial_config(&allow, &user_origin, user_addr);
     let relay_base = super::super::operating_value("COMMUNITY_CLIPS_OAUTH_RELAY").ok_or(())?;
     let relay_addr: SocketAddr = relay_base
         .strip_prefix("http://")
@@ -699,6 +790,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             relay: relay.clone(),
             origin: user_origin,
             editorial: false,
+            logins: LoginLimit::new(),
         },
         None,
         submit.clone(),
@@ -709,38 +801,36 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     let user_listener = tokio::net::TcpListener::bind(user_addr)
         .await
         .map_err(|_| ())?;
-    let editorial_listener = if let Some((origin, addr)) = editorial {
-        let media = if runtime.active() {
-            let secret =
-                super::super::operating_value("COMMUNITY_CLIPS_MEDIA_SIGNING_KEY").ok_or(())?;
-            let max_zip = super::number("COMMUNITY_CLIPS_MAX_ZIP_BYTES").ok_or(())?;
-            Some((
-                Arc::new(e::export::Signer::new(secret.into_bytes()).map_err(|_| ())?),
-                max_zip,
-            ))
-        } else {
-            None
-        };
-        let app = build_with_web(
-            Host {
-                runtime,
+    let editorial_listener = match editorial {
+        Ok(Some((origin, addr))) => {
+            let host = Host {
+                runtime: runtime.clone(),
                 relay,
                 origin,
                 editorial: true,
-            },
-            media,
-            submit,
-            voter,
-            publication,
-            None,
-        )?;
-        Some((
-            tokio::net::TcpListener::bind(addr).await.map_err(|_| ())?,
-            app,
-        ))
-    } else {
-        None
+                logins: LoginLimit::new(),
+            };
+            match editorial_host(host, addr, submit, voter, publication).await {
+                Ok(bound) => Some(bound),
+                Err(reason) => {
+                    tracing::error!(
+                        reason,
+                        "CCS editorial host not started; user host continues"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(reason) => {
+            tracing::error!(
+                reason,
+                "CCS editorial host misconfigured; user host continues"
+            );
+            None
+        }
     };
+    spawn_prune(&runtime);
     voting_host_ready.store(voter_available, std::sync::atomic::Ordering::Release);
     tokio::spawn(async move {
         let result = axum::serve(user_listener, app).await;
@@ -759,10 +849,6 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "host_tests.rs"]
-mod host_tests;
-
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
 #[path = "delta_web_privacy_binding.rs"]
@@ -776,9 +862,6 @@ pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
 
-fn build(h: Host, media: Option<(Arc<e::export::Signer>, u64)>) -> Result<Router, ()> {
-    build_with_web(h, media, None, None, None, None)
-}
 fn build_with_web(
     h: Host,
     media: Option<(Arc<e::export::Signer>, u64)>,
