@@ -195,10 +195,13 @@ impl Runtime {
             let reputation: Arc<dyn e::scan::HashReputation> =
                 match vt.and_then(|(key, age)| e::scan::VirusTotalHash::new(key, age).ok()) {
                     Some(v) => Arc::new(v),
-                    None => Arc::new(e::scan::UnavailableHash),
+                    None => {
+                        tracing::error!("CCS hash reputation not configured; original uploads fail closed and scanner health reports unavailable");
+                        Arc::new(e::scan::UnavailableHash)
+                    }
                 };
             let scanner = Arc::new(e::scan::HashCheckedScanner::new(
-                Arc::new(e::scan::ClamScan),
+                Arc::new(e::scan::ClamScan::default()),
                 reputation,
             ));
             let providers = e::worker::AuthorizedOriginals::default();

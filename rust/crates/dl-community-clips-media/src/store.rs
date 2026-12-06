@@ -136,6 +136,7 @@ pub struct Store {
     disk_reserve: u64,
     new_admission: bool,
     scanner: Arc<dyn crate::scan::Scanner>,
+    scan_failing: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Store {
     pub fn new(root: impl AsRef<Path>, max_upload: u64, guild_quota: u64) -> Result<Self> {
@@ -164,7 +165,8 @@ impl Store {
             slots: 8,
             disk_reserve: 0,
             new_admission: true,
-            scanner: Arc::new(crate::scan::ClamScan),
+            scanner: Arc::new(crate::scan::ClamScan::default()),
+            scan_failing: Arc::default(),
         })
     }
     pub fn with_scanner(mut self, scanner: Arc<dyn crate::scan::Scanner>) -> Self {
@@ -193,6 +195,7 @@ impl Store {
             }
         }
         let verdict = self.scanner.scan_policy(path, size, policy);
+        self.note_scan(verdict, policy);
         if digest(File::open(path)?)? != (sha.to_owned(), size) {
             return Err(Error::Storage);
         }
@@ -213,6 +216,25 @@ impl Store {
                 Err(Error::Forbidden)
             }
             crate::scan::Verdict::Unavailable => Err(Error::Provider),
+        }
+    }
+    fn note_scan(&self, verdict: crate::scan::Verdict, policy: crate::scan::ScanPolicy) {
+        let failing = verdict == crate::scan::Verdict::Unavailable;
+        if self
+            .scan_failing
+            .swap(failing, std::sync::atomic::Ordering::SeqCst)
+            == failing
+        {
+            return;
+        }
+        if failing {
+            tracing::error!(
+                ?policy,
+                scanner_available = self.scanner.available(),
+                "CCS media scan unavailable; uploads fail closed until a scan succeeds"
+            );
+        } else {
+            tracing::info!(?policy, "CCS media scan available again");
         }
     }
     pub fn storage_health(&self, guild: &str) -> Result<serde_json::Value> {

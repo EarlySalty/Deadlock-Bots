@@ -1,7 +1,11 @@
 use std::{
+    io::Read,
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+const SIGNATURE_MAX_AGE_SECS: u64 = 7 * 86_400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
@@ -24,7 +28,10 @@ pub trait Scanner: Send + Sync {
         }
     }
 }
-pub struct ClamScan;
+#[derive(Default)]
+pub struct ClamScan {
+    failing: AtomicBool,
+}
 fn clam_signatures_present(dir: &Path) -> bool {
     ["main", "daily"].iter().all(|db| {
         ["cvd", "cld"].iter().any(|ext| {
@@ -33,14 +40,47 @@ fn clam_signatures_present(dir: &Path) -> bool {
         })
     })
 }
-impl Scanner for ClamScan {
-    fn available(&self) -> bool {
+fn cvd_signed_at(header: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(header.split(|b| *b == 0).next()?).ok()?;
+    let fields: Vec<&str> = text.split(':').collect();
+    if fields.first() != Some(&"ClamAV-VDB") {
+        return None;
+    }
+    fields.get(8)?.trim().parse().ok()
+}
+fn clam_daily_signed_at(dir: &Path) -> Option<u64> {
+    ["cvd", "cld"].iter().find_map(|ext| {
+        let mut header = [0u8; 512];
+        std::fs::File::open(dir.join(format!("daily.{ext}")))
+            .and_then(|mut f| f.read_exact(&mut header))
+            .ok()?;
+        cvd_signed_at(&header)
+    })
+}
+fn signatures_fresh(signed_at: Option<u64>, now: u64) -> bool {
+    signed_at.is_some_and(|t| {
+        t <= now.saturating_add(86_400) && now.saturating_sub(t) <= SIGNATURE_MAX_AGE_SECS
+    })
+}
+impl ClamScan {
+    fn ready(&self) -> bool {
+        let db = Path::new("/var/lib/clamav");
         Path::new("/usr/bin/clamscan").is_file()
             && Path::new("/etc/clamav/certs").is_dir()
-            && clam_signatures_present(Path::new("/var/lib/clamav"))
+            && clam_signatures_present(db)
+            && signatures_fresh(clam_daily_signed_at(db), crate::store::now())
+    }
+}
+impl Scanner for ClamScan {
+    fn available(&self) -> bool {
+        self.ready() && !self.failing.load(Ordering::SeqCst)
     }
     fn scan(&self, path: &Path, bytes: u64) -> Verdict {
-        if !self.available() || bytes == 0 || bytes > 2_000_000_000 {
+        if bytes == 0 || bytes > 2_000_000_000 {
+            return Verdict::Unavailable;
+        }
+        if !self.ready() {
+            self.failing.store(true, Ordering::SeqCst);
             return Verdict::Unavailable;
         }
         let result = Command::new("/usr/bin/timeout")
@@ -102,11 +142,14 @@ impl Scanner for ClamScan {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        match result.ok().and_then(|s| s.code()) {
+        let verdict = match result.ok().and_then(|s| s.code()) {
             Some(0) => Verdict::Clean,
             Some(1) => Verdict::Quarantined,
             _ => Verdict::Unavailable,
-        }
+        };
+        self.failing
+            .store(verdict == Verdict::Unavailable, Ordering::SeqCst);
+        verdict
     }
 }
 
@@ -140,6 +183,7 @@ pub struct VirusTotalHash {
     base: url::Url,
     api_key: String,
     max_age_secs: u64,
+    failing: AtomicBool,
 }
 impl VirusTotalHash {
     pub fn new(api_key: String, max_age_secs: u64) -> crate::Result<Self> {
@@ -170,12 +214,25 @@ impl VirusTotalHash {
             base,
             api_key,
             max_age_secs,
+            failing: AtomicBool::new(false),
         })
     }
 }
 impl HashReputation for VirusTotalHash {
+    fn available(&self) -> bool {
+        !self.failing.load(Ordering::SeqCst)
+    }
     fn lookup(&self, sha256: &str) -> Reputation {
-        use std::io::Read;
+        let r = self.query(sha256);
+        self.failing.store(
+            matches!(r, Reputation::Quota | Reputation::Unavailable),
+            Ordering::SeqCst,
+        );
+        r
+    }
+}
+impl VirusTotalHash {
+    fn query(&self, sha256: &str) -> Reputation {
         if !crate::valid_sha(sha256) {
             return Reputation::Unavailable;
         }
@@ -335,6 +392,30 @@ mod delta_media_scan_tests {
             reputation_report(&report(&sha, 99, 1, 0), &crate::sha256(b"other"), 100, 5),
             Reputation::Unavailable
         );
+    }
+
+    #[test]
+    fn stale_or_unreadable_daily_signatures_report_unavailable() {
+        let mut header = b"ClamAV-VDB:06 Dec 2026 06-28 +0000:28203:355834:90:b170:sig:svc.clamav-publisher:1796538527  ".to_vec();
+        header.resize(512, 0);
+        let signed = cvd_signed_at(&header);
+        assert_eq!(signed, Some(1_796_538_527));
+        assert!(signatures_fresh(
+            signed,
+            1_796_538_527 + SIGNATURE_MAX_AGE_SECS
+        ));
+        assert!(!signatures_fresh(
+            signed,
+            1_796_538_528 + SIGNATURE_MAX_AGE_SECS
+        ));
+        assert!(!signatures_fresh(None, 1_796_538_527));
+        assert_eq!(cvd_signed_at(b"garbage:1:2:3:4:5:6:7:8"), None);
+    }
+    #[test]
+    fn missing_hash_reputation_marks_scanner_unavailable() {
+        let scanner =
+            HashCheckedScanner::new(Arc::new(Local(Verdict::Clean)), Arc::new(UnavailableHash));
+        assert!(!scanner.available());
     }
 
     struct Local(Verdict);

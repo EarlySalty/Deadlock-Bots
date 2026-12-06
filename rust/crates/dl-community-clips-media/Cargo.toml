@@ -23,6 +23,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 tokio-stream = "0.1"
 async-trait = "0.1"
+tracing = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["postgres","runtime-tokio","tls-rustls","uuid","json"] }
 
 [dev-dependencies]
