@@ -1,7 +1,7 @@
 use crate::probe::{Native, Sandbox};
 use crate::{
-    authorize, digest, safe_filename, valid_sha, Action, Check, Error, Gate, Kind, Principal,
-    Result,
+    authorize, digest, reauthorize, safe_filename, valid_sha, Action, Check, Error, Gate, Kind,
+    Principal, Result,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -436,6 +436,26 @@ impl Store {
             lease: None,
         })
     }
+    fn preauthorize_upload(&self, p: &Principal, id: Uuid, gate: &dyn Gate) -> Result<()> {
+        let (action, resource, revision) = {
+            let _lock = self.lock()?;
+            let s = self.state()?;
+            let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
+            let c = Self::check_upload(u, p)?;
+            (c.action, c.resource, c.revision)
+        };
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action,
+                resource,
+                revision,
+                asset: None,
+                lease: None,
+            },
+        )
+    }
     fn status(id: Uuid, u: &Upload) -> UploadStatus {
         UploadStatus {
             upload_id: id,
@@ -551,6 +571,7 @@ impl Store {
         kind: Kind,
         gate: &dyn Gate,
     ) -> Result<()> {
+        self.preauthorize_upload(p, id, gate)?;
         let _lock = self.lock()?;
         let s = self.state()?;
         let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
@@ -560,7 +581,7 @@ impl Store {
         {
             return Err(Error::Conflict);
         }
-        authorize(gate, &Self::check_upload(u, p)?)
+        reauthorize(gate, &Self::check_upload(u, p)?)
     }
     pub fn upload_binding(
         &self,
@@ -569,13 +590,14 @@ impl Store {
         id: Uuid,
         gate: &dyn Gate,
     ) -> Result<(u64, Kind)> {
+        self.preauthorize_upload(p, id, gate)?;
         let _lock = self.lock()?;
         let s = self.state()?;
         let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
         if u.request.project_id != project {
             return Err(Error::NotFound);
         }
-        authorize(gate, &Self::check_upload(u, p)?)?;
+        reauthorize(gate, &Self::check_upload(u, p)?)?;
         Ok((u.request.project_revision, u.request.kind))
     }
     pub(crate) fn original_status(
@@ -585,6 +607,17 @@ impl Store {
         revision: u64,
         gate: &dyn Gate,
     ) -> Result<UploadStatus> {
+        let pending = {
+            let _lock = self.lock()?;
+            let s = self.state()?;
+            let mut matches = s
+                .uploads
+                .iter()
+                .filter(|(_, u)| u.principal == *p && u.request.operation_key == op);
+            let (id, _) = matches.next().ok_or(Error::NotFound)?;
+            *id
+        };
+        self.preauthorize_upload(p, pending, gate)?;
         let _lock = self.lock()?;
         let s = self.state()?;
         let mut candidates = s
@@ -599,7 +632,7 @@ impl Store {
         {
             return Err(Error::Conflict);
         }
-        authorize(gate, &Self::check_upload(u, p)?)?;
+        reauthorize(gate, &Self::check_upload(u, p)?)?;
         Ok(Self::status(*id, u))
     }
     pub fn offset(
@@ -609,13 +642,14 @@ impl Store {
         id: Uuid,
         gate: &dyn Gate,
     ) -> Result<UploadStatus> {
+        self.preauthorize_upload(p, id, gate)?;
         let _lock = self.lock()?;
         let s = self.state()?;
         let u = s.uploads.get(&id).ok_or(Error::NotFound)?;
         if u.request.project_id != project {
             return Err(Error::NotFound);
         }
-        authorize(gate, &Self::check_upload(u, p)?)?;
+        reauthorize(gate, &Self::check_upload(u, p)?)?;
         Ok(Self::status(id, u))
     }
     pub fn append(
@@ -630,13 +664,14 @@ impl Store {
         if bytes.is_empty() || bytes.len() as u64 > CHUNK_BYTES {
             return Err(Error::Limit);
         }
+        self.preauthorize_upload(p, id, gate)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
         let u = s.uploads.get_mut(&id).ok_or(Error::NotFound)?;
         if u.request.project_id != project {
             return Err(Error::NotFound);
         }
-        authorize(gate, &Self::check_upload(u, p)?)?;
+        reauthorize(gate, &Self::check_upload(u, p)?)?;
         if u.completed.is_some() || offset != u.offset {
             return Err(Error::Conflict);
         }
@@ -709,6 +744,7 @@ impl Store {
         gate: &dyn Gate,
     ) -> Result<Asset> {
         let _slot = self.slot()?;
+        self.preauthorize_upload(p, id, gate)?;
         let request = {
             let _lock = self.lock()?;
             let s = self.state()?;
@@ -716,7 +752,7 @@ impl Store {
             if u.request.project_id != project {
                 return Err(Error::NotFound);
             }
-            authorize(gate, &Self::check_upload(u, p)?)?;
+            reauthorize(gate, &Self::check_upload(u, p)?)?;
             if let Some(a) = &u.completed {
                 Self::clean(&s, &a.checksum)?;
                 if u.request.kind == Kind::Original
@@ -759,7 +795,7 @@ impl Store {
         let mut s = self.state()?;
         Self::clean(&s, &sha)?;
         let u = s.uploads.get_mut(&id).ok_or(Error::NotFound)?;
-        authorize(gate, &Self::check_upload(u, p)?)?;
+        reauthorize(gate, &Self::check_upload(u, p)?)?;
         if let Some(a) = &u.completed {
             return Ok(a.clone());
         }
@@ -897,13 +933,33 @@ impl Store {
         id: Uuid,
         gate: &dyn Gate,
     ) -> Result<Asset> {
+        let resource = {
+            let _lock = self.lock()?;
+            let s = self.state()?;
+            let i = s.imports.get(&id).ok_or(Error::NotFound)?;
+            if i.principal != *p || operation.is_some_and(|o| o != i.operation) {
+                return Err(Error::NotFound);
+            }
+            i.operation
+        };
+        authorize(
+            gate,
+            &Check {
+                principal: p,
+                action: Action::Import,
+                resource,
+                revision: None,
+                asset: Some(id),
+                lease: None,
+            },
+        )?;
         let _lock = self.lock()?;
         let s = self.state()?;
         let i = s.imports.get(&id).ok_or(Error::NotFound)?;
         if i.principal != *p || operation.is_some_and(|o| o != i.operation) {
             return Err(Error::NotFound);
         }
-        authorize(
+        reauthorize(
             gate,
             &Check {
                 principal: p,
@@ -1160,7 +1216,7 @@ impl Store {
         let _lock = self.lock()?;
         let mut s = self.state()?;
         Self::clean(&s, &sha)?;
-        authorize(gate, &check)?;
+        reauthorize(gate, &check)?;
         if s.retired_operations.contains(&Self::op_hash(p, operation)) {
             return Err(Error::Forbidden);
         }
@@ -1234,7 +1290,7 @@ impl Store {
         };
         let _lock = self.lock()?;
         let mut s = self.state()?;
-        authorize(gate.as_ref(), &access.check())?;
+        reauthorize(gate.as_ref(), &access.check())?;
         let r = s.refs.get(&access.asset).ok_or(Error::NotFound)?;
         if r.guild != access.principal.guild_id {
             return Err(Error::NotFound);
@@ -1323,7 +1379,7 @@ impl Store {
         if r.guild != p.guild_id {
             return Err(Error::NotFound);
         }
-        authorize(gate, &check)?;
+        reauthorize(gate, &check)?;
         let due = now();
         r.due = Some(due);
         self.save(&s)?;
@@ -1941,6 +1997,65 @@ mod delta_media_reservation_tests {
         );
         drop(slot);
         assert!(store.reconcile(now(), 60).is_ok());
+    }
+    struct LockProbe {
+        root: PathBuf,
+        rechecks: std::sync::atomic::AtomicUsize,
+    }
+    impl Gate for LockProbe {
+        fn allowed(&self, _: &Check<'_>) -> Result<()> {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(self.root.join("lock"))?;
+            if f.try_lock_exclusive().is_err() {
+                return Err(Error::Forbidden);
+            }
+            fs2::FileExt::unlock(&f)?;
+            Ok(())
+        }
+        fn recheck(&self, _: &Check<'_>) -> Result<()> {
+            self.rechecks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    #[test]
+    fn full_authorization_never_runs_under_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), 100, 100).unwrap();
+        let gate = LockProbe {
+            root: dir.path().to_path_buf(),
+            rechecks: Default::default(),
+        };
+        let p = principal("123");
+        let project = Uuid::new_v4();
+        let bytes = b"abcd";
+        let status = store
+            .create(
+                &p,
+                CreateUpload {
+                    project_id: project,
+                    project_revision: 3,
+                    kind: Kind::Thumbnail,
+                    filename: "t.png".into(),
+                    size_bytes: bytes.len() as u64,
+                    sha256: None,
+                    operation_key: Uuid::new_v4(),
+                },
+                &gate,
+            )
+            .unwrap();
+        let id = status.upload_id;
+        store.append(&p, project, id, 0, bytes, &gate).unwrap();
+        store.offset(&p, project, id, &gate).unwrap();
+        store.upload_binding(&p, project, id, &gate).unwrap();
+        store
+            .verify_upload_binding(&p, project, 3, id, Kind::Thumbnail, &gate)
+            .unwrap();
+        assert_eq!(gate.rechecks.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
     #[test]
     fn crashed_reservation_is_reclaimed_only_after_slots_are_free() {

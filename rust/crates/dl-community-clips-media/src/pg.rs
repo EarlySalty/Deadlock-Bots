@@ -6,8 +6,13 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const MEMBER_RECHECK_WINDOW: Duration = Duration::from_secs(60);
+type SeenMembers = Arc<Mutex<HashMap<(String, String), (Member, Instant)>>>;
 
 #[derive(Clone, Debug)]
 pub struct Member {
@@ -23,6 +28,7 @@ pub struct PgAuthority {
     pool: PgPool,
     runtime: tokio::runtime::Handle,
     members: Arc<dyn Members>,
+    seen: SeenMembers,
     guild: String,
     retention_policy: Option<Arc<dyn RetentionPolicy>>,
 }
@@ -100,6 +106,7 @@ impl PgAuthority {
             pool,
             runtime,
             members,
+            seen: Arc::default(),
             guild,
             retention_policy: None,
         })
@@ -166,7 +173,22 @@ impl PgAuthority {
             .strip_prefix("discord:")
             .filter(|s| crate::snowflake(s))
             .ok_or(Error::Forbidden)?;
-        self.members.fresh(&p.guild_id, id).await
+        let m = self.members.fresh(&p.guild_id, id).await?;
+        let mut seen = self.seen.lock().map_err(|_| Error::Storage)?;
+        seen.retain(|_, (_, at)| at.elapsed() < MEMBER_RECHECK_WINDOW);
+        seen.insert(
+            (p.guild_id.clone(), p.actor_id.clone()),
+            (m.clone(), Instant::now()),
+        );
+        Ok(m)
+    }
+    fn recent_member(&self, p: &Principal) -> Result<Member> {
+        self.scope(p)?;
+        let seen = self.seen.lock().map_err(|_| Error::Storage)?;
+        seen.get(&(p.guild_id.clone(), p.actor_id.clone()))
+            .filter(|(_, at)| at.elapsed() < MEMBER_RECHECK_WINDOW)
+            .map(|(m, _)| m.clone())
+            .ok_or(Error::Forbidden)
     }
     async fn role(
         &self,
@@ -681,12 +703,24 @@ impl Gate for PgAuthority {
         })
     }
     fn allowed(&self, c: &Check<'_>) -> Result<()> {
+        self.decide(c, true)
+    }
+    fn recheck(&self, c: &Check<'_>) -> Result<()> {
+        self.decide(c, false)
+    }
+}
+impl PgAuthority {
+    fn decide(&self, c: &Check<'_>, lookup: bool) -> Result<()> {
         self.runtime.block_on(async {
             let p = c.principal;
             let member = if matches!(c.action, Action::Upload | Action::Preview | Action::Export)
                 || (c.action == Action::Import && p.actor_id != "service:media")
             {
-                Some(self.member(p).await?)
+                Some(if lookup {
+                    self.member(p).await?
+                } else {
+                    self.recent_member(p)?
+                })
             } else {
                 None
             };

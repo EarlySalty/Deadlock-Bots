@@ -322,11 +322,6 @@ impl PrivacyControl for PrivacyBinding {
                 if !self.0.active() {
                     return Err(Error::Forbidden);
                 }
-                let (mut tx, subjects) = self.link_fence(actor).await?;
-                self.scope_locked(&mut tx, actor, None).await?;
-                if subjects.len() != 2 {
-                    return Err(Error::Forbidden);
-                }
                 self.0
                     .members
                     .fresh(&self.0.guild, &id.to_string())
@@ -335,6 +330,11 @@ impl PrivacyControl for PrivacyBinding {
                         e::Error::Provider => Error::Storage,
                         _ => Error::Forbidden,
                     })?;
+                let (mut tx, subjects) = self.link_fence(actor).await?;
+                self.scope_locked(&mut tx, actor, None).await?;
+                if subjects.len() != 2 {
+                    return Err(Error::Forbidden);
+                }
                 let mut verified = Self::scoped(actor, &subjects[1])?;
                 verified.member = true;
                 let mode = match mode.as_str() {

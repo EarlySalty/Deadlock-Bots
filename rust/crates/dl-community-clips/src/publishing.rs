@@ -183,30 +183,47 @@ impl Publisher {
         self.visibility_members = Some(members);
         self
     }
+    async fn owner_roles(&self, guild: &str) -> Result<Option<(String, Vec<String>)>, Error> {
+        let Some(members) = &self.visibility_members else {
+            return Ok(None);
+        };
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_id FROM community_clips.guild_settings WHERE guild_id=$1",
+        )
+        .bind(guild)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?
+        .flatten();
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        match members.fresh_roles(guild, &owner).await {
+            Ok(roles) => Ok(Some((owner, roles))),
+            Err(Error::Forbidden | Error::NotFound | Error::Unauthenticated) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     async fn fresh_visibility(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         guild: &str,
+        resolved: &Option<(String, Vec<String>)>,
     ) -> Result<bool, Error> {
-        let Some(members) = &self.visibility_members else {
+        let Some((owner, roles)) = resolved else {
             return Ok(false);
         };
-        let owner: Option<String> = sqlx::query_scalar(
+        let current: Option<String> = sqlx::query_scalar(
             "SELECT owner_id FROM community_clips.guild_settings WHERE guild_id=$1",
         )
         .bind(guild)
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
-        let Some(owner) = owner else {
+        if current.as_deref() != Some(owner.as_str()) {
             return Ok(false);
-        };
-        let roles = match members.fresh_roles(guild, &owner).await {
-            Ok(roles) => roles,
-            Err(Error::Forbidden | Error::NotFound | Error::Unauthenticated) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,'publish') IS NOT NULL AND community_clips.web_permission_revision($1,$2,$3,'schedule') IS NOT NULL AND community_clips.web_permission_revision($1,$2,$3,'approve') IS NOT NULL").bind(guild).bind(&owner).bind(&roles).fetch_one(&mut **tx).await.map_err(db)
+        }
+        sqlx::query_scalar("SELECT community_clips.web_permission_revision($1,$2,$3,'publish') IS NOT NULL AND community_clips.web_permission_revision($1,$2,$3,'schedule') IS NOT NULL AND community_clips.web_permission_revision($1,$2,$3,'approve') IS NOT NULL").bind(guild).bind(owner).bind(roles).fetch_one(&mut **tx).await.map_err(db)
     }
     async fn lock_any(&self, g: &Snowflake) -> Result<(Transaction<'_, Postgres>, bool), Error> {
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -460,6 +477,11 @@ impl Publisher {
         if generation < 1 || token.is_nil() || !matches!(phase, "upload" | "poll" | "publish") {
             return Err(Error::Invalid);
         }
+        let resolved = if phase == "publish" {
+            self.owner_roles(guild.as_str()).await?
+        } else {
+            None
+        };
         let mut tx = self.lock(guild).await?;
         let g = guild.as_str();
         lease(&mut tx, g, id, generation, token).await?;
@@ -474,7 +496,7 @@ impl Publisher {
             return Err(Error::Rights);
         }
         crate::rights::attestation::verify_publication_grants(&mut tx, g, id).await?;
-        if phase == "publish" && !self.fresh_visibility(&mut tx, g).await? {
+        if phase == "publish" && !self.fresh_visibility(&mut tx, g, &resolved).await? {
             return Err(Error::Forbidden);
         }
         let hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -524,6 +546,16 @@ impl Publisher {
         Ok(json!({"accepted":true,"duplicate":false,"retry_not_before":until}))
     }
     pub async fn claim(&self, guild: &Snowflake) -> Result<Value, Error> {
+        let publishable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.publications WHERE guild_id=$1 AND state='ready_to_publish')")
+            .bind(guild.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+        let resolved = if publishable {
+            self.owner_roles(guild.as_str()).await?
+        } else {
+            None
+        };
         let mut tx = self.lock(guild).await?;
         let g = guild.as_str();
         sqlx::query("WITH expired AS (UPDATE community_clips.publications p SET state=CASE WHEN p.state='uploading' THEN 'queued' ELSE p.state END,lease_generation=lease_generation+1 FROM community_clips.publication_intents i,community_clips.publication_lease_history h WHERE p.guild_id=$1 AND (p.guild_id,p.publication_id)=(i.guild_id,i.publication_id) AND (p.guild_id,p.publication_id,p.lease_generation)=(h.guild_id,h.publication_id,h.generation) AND p.state IN ('uploading','processing','ready_to_publish') AND i.lease_until<=clock_timestamp() AND NOT h.effect_started AND NOT EXISTS(SELECT 1 FROM community_clips.publication_quarantines q WHERE (q.guild_id,q.publication_id)=(p.guild_id,p.publication_id) AND q.released_at IS NULL) RETURNING p.guild_id,p.publication_id) UPDATE community_clips.publication_intents i SET lease_until=NULL,lease_token_hash=NULL,phase=NULL FROM expired x WHERE (i.guild_id,i.publication_id)=(x.guild_id,x.publication_id)").bind(g).execute(&mut *tx).await.map_err(db)?;
@@ -559,7 +591,7 @@ impl Publisher {
             "ready_to_publish" => "publish",
             _ => return Err(Error::Storage),
         };
-        if phase == "publish" && !self.fresh_visibility(&mut tx, g).await? {
+        if phase == "publish" && !self.fresh_visibility(&mut tx, g, &resolved).await? {
             tx.commit().await.map_err(db)?;
             return Ok(json!([]));
         }
@@ -609,6 +641,7 @@ impl Publisher {
         gen: i64,
         token: Uuid,
     ) -> Result<bool, Error> {
+        let resolved = self.owner_roles(guild.as_str()).await?;
         let mut tx = self.lock(guild).await?;
         let row = lease(&mut tx, guild.as_str(), id, gen, token).await?;
         let allowed: bool =
@@ -623,7 +656,8 @@ impl Publisher {
         let requested: String = row.try_get("requested_visibility").map_err(db)?;
         let due: bool = row.try_get("schedule_due").map_err(db)?;
         let fresh = if phase.as_deref() == Some("publish") && allowed && due {
-            self.fresh_visibility(&mut tx, guild.as_str()).await?
+            self.fresh_visibility(&mut tx, guild.as_str(), &resolved)
+                .await?
         } else {
             phase.as_deref() != Some("publish")
         };

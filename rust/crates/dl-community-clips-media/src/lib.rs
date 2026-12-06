@@ -98,6 +98,9 @@ pub struct Check<'a> {
 }
 pub trait Gate: Send + Sync {
     fn allowed(&self, check: &Check<'_>) -> Result<()>;
+    fn recheck(&self, check: &Check<'_>) -> Result<()> {
+        self.allowed(check)
+    }
     fn retention_effect(
         &self,
         check: &Check<'_>,
@@ -116,6 +119,13 @@ pub fn authorize(gate: &dyn Gate, check: &Check<'_>) -> Result<()> {
         return Err(Error::Forbidden);
     }
     gate.allowed(check)
+}
+pub fn reauthorize(gate: &dyn Gate, check: &Check<'_>) -> Result<()> {
+    check.principal.validate()?;
+    if check.resource.is_nil() {
+        return Err(Error::Forbidden);
+    }
+    gate.recheck(check)
 }
 pub fn valid_sha(s: &str) -> bool {
     s.len() == 64
