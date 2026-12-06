@@ -283,6 +283,26 @@ fn range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>> {
     }
     Ok(Some((start, end)))
 }
+type Chunk = std::result::Result<Bytes, std::io::Error>;
+const STALLED_CLIENT: std::time::Duration = std::time::Duration::from_secs(30);
+fn send_within(tx: &tokio::sync::mpsc::Sender<Chunk>, chunk: Chunk) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    let deadline = std::time::Instant::now() + STALLED_CLIENT;
+    let mut chunk = chunk;
+    loop {
+        match tx.try_send(chunk) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(back)) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                chunk = back;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
 fn stream<R: Read + Send + 'static>(
     mut reader: R,
     mime: &str,
@@ -290,22 +310,19 @@ fn stream<R: Read + Send + 'static>(
     length: Option<u64>,
     status: StatusCode,
 ) -> Result<Response> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(2);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(2);
     std::thread::spawn(move || {
         let mut buf = vec![0; 65536];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx
-                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                        .is_err()
-                    {
+                    if !send_within(&tx, Ok(Bytes::copy_from_slice(&buf[..n]))) {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
+                    send_within(&tx, Err(e));
                     break;
                 }
             }

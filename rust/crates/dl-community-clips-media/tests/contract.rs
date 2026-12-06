@@ -675,6 +675,7 @@ fn upload_gate_closes_midstream() {
     let mut b = [0; 16];
     reader.read_exact(&mut b).unwrap();
     g.open.store(false, Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_secs(6));
     assert!(reader.read(&mut b).is_err());
 }
 

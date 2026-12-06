@@ -244,6 +244,7 @@ pub fn build_zip(
         export_id: snapshot.export_id,
         revision: m.revision,
         expires: snapshot.expires_at.min(now() + 300),
+        checked_at: None,
     })
 }
 pub struct ExportReader {
@@ -255,21 +256,37 @@ pub struct ExportReader {
     export_id: Uuid,
     revision: u64,
     expires: u64,
+    checked_at: Option<std::time::Instant>,
+}
+const EXPORT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+impl ExportReader {
+    fn ensure_authorized(&mut self) -> io::Result<()> {
+        let fresh = self
+            .checked_at
+            .is_some_and(|at| at.elapsed() < EXPORT_RECHECK);
+        if now() < self.expires
+            && (fresh
+                || authorize(
+                    self.gate.as_ref(),
+                    &check(&self.p, self.export_id, self.revision, None),
+                )
+                .is_ok())
+        {
+            if !fresh {
+                self.checked_at = Some(std::time::Instant::now());
+            }
+            return Ok(());
+        }
+        self.checked_at = None;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "export expired or revoked",
+        ))
+    }
 }
 impl Read for ExportReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if now() >= self.expires
-            || authorize(
-                self.gate.as_ref(),
-                &check(&self.p, self.export_id, self.revision, None),
-            )
-            .is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "export expired or revoked",
-            ));
-        }
+        self.ensure_authorized()?;
         let n = buf.len().min(65536);
         self.file.read(&mut buf[..n])
     }

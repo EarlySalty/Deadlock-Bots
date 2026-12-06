@@ -25,11 +25,19 @@ pub trait Scanner: Send + Sync {
     }
 }
 pub struct ClamScan;
+fn clam_signatures_present(dir: &Path) -> bool {
+    ["main", "daily"].iter().all(|db| {
+        ["cvd", "cld"].iter().any(|ext| {
+            std::fs::metadata(dir.join(format!("{db}.{ext}")))
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+    })
+}
 impl Scanner for ClamScan {
     fn available(&self) -> bool {
         Path::new("/usr/bin/clamscan").is_file()
-            && Path::new("/var/lib/clamav").is_dir()
             && Path::new("/etc/clamav/certs").is_dir()
+            && clam_signatures_present(Path::new("/var/lib/clamav"))
     }
     fn scan(&self, path: &Path, bytes: u64) -> Verdict {
         if !self.available() || bytes == 0 || bytes > 2_000_000_000 {
@@ -112,12 +120,18 @@ pub enum Reputation {
 }
 pub trait HashReputation: Send + Sync {
     fn lookup(&self, sha256: &str) -> Reputation;
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 pub struct UnavailableHash;
 impl HashReputation for UnavailableHash {
     fn lookup(&self, _: &str) -> Reputation {
         Reputation::Unavailable
+    }
+    fn available(&self) -> bool {
+        false
     }
 }
 
@@ -249,7 +263,7 @@ impl HashCheckedScanner {
 }
 impl Scanner for HashCheckedScanner {
     fn available(&self) -> bool {
-        self.local.available()
+        self.local.available() && self.reputation.available()
     }
     fn scan_policy(&self, path: &Path, bytes: u64, policy: ScanPolicy) -> Verdict {
         if policy == ScanPolicy::VerifiedDirect {

@@ -662,25 +662,41 @@ impl Store {
         self.save(&s)?;
         Ok(status)
     }
-    fn install(&self, path: &Path, asset: &Asset) -> Result<()> {
-        let target = self.blob(&asset.checksum)?;
+    fn stage(
+        &self,
+        path: &Path,
+        checksum: &str,
+        size: u64,
+    ) -> Result<Option<tempfile::NamedTempFile>> {
+        let target = self.blob(checksum)?;
         if target.exists() {
             let (sha, n) = digest(File::open(&target)?)?;
-            if sha != asset.checksum || n != asset.size_bytes {
+            if sha != checksum || n != size {
                 return Err(Error::Storage);
             }
-        } else {
-            self.require_disk(asset.size_bytes)?;
-            let mut t = tempfile::NamedTempFile::new_in(self.root.join("blobs"))?;
-            let (mut input, mut out) = (File::open(path)?, t.as_file_mut());
-            io::copy(&mut input, &mut out)?;
-            t.as_file().sync_all()?;
-            let (sha, n) = digest(File::open(t.path())?)?;
-            if sha != asset.checksum || n != asset.size_bytes {
-                return Err(Error::Storage);
+            return Ok(None);
+        }
+        self.require_disk(size)?;
+        let mut t = tempfile::NamedTempFile::new_in(self.root.join("blobs"))?;
+        let (mut input, mut out) = (File::open(path)?, t.as_file_mut());
+        io::copy(&mut input, &mut out)?;
+        t.as_file().sync_all()?;
+        let (sha, n) = digest(File::open(t.path())?)?;
+        if sha != checksum || n != size {
+            return Err(Error::Storage);
+        }
+        Ok(Some(t))
+    }
+    fn install(&self, staged: Option<tempfile::NamedTempFile>, asset: &Asset) -> Result<()> {
+        let target = self.blob(&asset.checksum)?;
+        if let Some(t) = staged {
+            if t.persist_noclobber(&target).is_ok() {
+                File::open(self.root.join("blobs"))?.sync_all()?;
+                return Ok(());
             }
-            t.persist_noclobber(target).map_err(|_| Error::Storage)?;
-            File::open(self.root.join("blobs"))?.sync_all()?;
+        }
+        if fs::metadata(&target)?.len() != asset.size_bytes {
+            return Err(Error::Storage);
         }
         Ok(())
     }
@@ -738,6 +754,7 @@ impl Store {
             },
         )?;
         let native = probe.verify(&part, request.kind)?;
+        let staged = self.stage(&part, &sha, size)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
         Self::clean(&s, &sha)?;
@@ -752,7 +769,7 @@ impl Store {
             size_bytes: size,
             native,
         };
-        self.install(&part, &asset)?;
+        self.install(staged, &asset)?;
         u.completed = Some(asset.clone());
         if request.kind == Kind::Original {
             let identity = crate::sha256(
@@ -1139,6 +1156,7 @@ impl Store {
         }
         self.scan_file(path, &sha, size, scan_policy)?;
         let native = probe.verify(path, Kind::Original)?;
+        let staged = self.stage(path, &sha, size)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
         Self::clean(&s, &sha)?;
@@ -1178,7 +1196,7 @@ impl Store {
             size_bytes: size,
             native,
         };
-        self.install(path, &a)?;
+        self.install(staged, &a)?;
         s.refs.insert(
             a.asset_ref,
             Ref {
@@ -1245,6 +1263,7 @@ impl Store {
             id,
             file,
             metadata,
+            checked_at: None,
         })
     }
     pub fn schedule_public_retention(
@@ -1614,6 +1633,9 @@ impl Store {
                 return Err(Error::Storage);
             }
             let name = e.file_name().into_string().map_err(|_| Error::Storage)?;
+            if name.starts_with(".tmp") {
+                continue;
+            }
             if !valid_sha(&name) {
                 return Err(Error::Storage);
             }
@@ -1677,6 +1699,14 @@ impl Store {
             let name = e.file_name().to_string_lossy().into_owned();
             if !e.file_type()?.is_file() {
                 return Err(Error::Storage);
+            }
+            if name.starts_with(".tmp")
+                && e.metadata()?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|age| age < STAGING_GRACE)
+            {
+                continue;
             }
             if !s.refs.values().any(|r| r.asset.checksum == name)
                 && !s.pending_deletions.values().any(|d| d.checksum == name)
@@ -1787,8 +1817,32 @@ pub struct GuardedReader {
     id: Uuid,
     file: File,
     pub metadata: Asset,
+    checked_at: Option<std::time::Instant>,
 }
+const STAGING_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+const READER_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 impl GuardedReader {
+    fn ensure_authorized(&mut self) -> io::Result<()> {
+        if now() >= self.expires {
+            return Err(Self::denied());
+        }
+        if self
+            .checked_at
+            .is_some_and(|at| at.elapsed() < READER_RECHECK)
+        {
+            return Ok(());
+        }
+        if !self.scan_still_clean() || authorize(self.gate.as_ref(), &self.access.check()).is_err()
+        {
+            self.checked_at = None;
+            return Err(Self::denied());
+        }
+        self.checked_at = Some(std::time::Instant::now());
+        Ok(())
+    }
+    fn denied() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, "media access expired")
+    }
     fn scan_still_clean(&self) -> bool {
         (|| -> Result<()> {
             let _lock = self.store.lock()?;
@@ -1800,30 +1854,14 @@ impl GuardedReader {
 }
 impl Read for GuardedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if now() >= self.expires
-            || !self.scan_still_clean()
-            || authorize(self.gate.as_ref(), &self.access.check()).is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "media access expired",
-            ));
-        }
+        self.ensure_authorized()?;
         let n = buf.len().min(65536);
         self.file.read(&mut buf[..n])
     }
 }
 impl Seek for GuardedReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if now() >= self.expires
-            || !self.scan_still_clean()
-            || authorize(self.gate.as_ref(), &self.access.check()).is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "media access expired",
-            ));
-        }
+        self.ensure_authorized()?;
         self.file.seek(pos)
     }
 }
