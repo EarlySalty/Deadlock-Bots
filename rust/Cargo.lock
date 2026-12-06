@@ -1404,6 +1404,7 @@ dependencies = [
  "dl-webcore",
  "fs2",
  "hex",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",

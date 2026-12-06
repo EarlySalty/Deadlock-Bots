@@ -13,6 +13,7 @@ use axum::{
     Extension, Json, Router,
 };
 use e::pg::Members as _;
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
@@ -26,29 +27,70 @@ struct Host {
     relay: dl_webcore::dashboard::DashboardClient,
     origin: String,
     editorial: bool,
-    logins: Arc<LoginLimit>,
+    oauth_key: Arc<[u8; 32]>,
 }
-struct LoginLimit(std::sync::Mutex<(std::time::Instant, u32)>);
-const LOGIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-const LOGINS_PER_WINDOW: u32 = 30;
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
-impl LoginLimit {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(std::sync::Mutex::new((std::time::Instant::now(), 0))))
+const OAUTH_TTL_SECS: u64 = 600;
+fn oauth_key() -> Arc<[u8; 32]> {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    Arc::new(key)
+}
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+struct OauthSeal<'a> {
+    secret: &'a [u8],
+    origin: &'a str,
+    audience: &'a str,
+}
+impl OauthSeal<'_> {
+    fn mac(&self, nonce: &str, expires: u64, key: &str, state_id: &str) -> Option<Hmac<Sha256>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.secret).ok()?;
+        mac.update(
+            format!(
+                "ccs-oauth-v1\0{}\0{}\0{nonce}\0{expires}\0{key}\0{}",
+                self.origin,
+                self.audience,
+                hex::encode(hash(state_id))
+            )
+            .as_bytes(),
+        );
+        Some(mac)
     }
-    fn admit(&self) -> bool {
-        let Ok(mut window) = self.0.lock() else {
-            return false;
+    fn seal(&self, key: &str, state_id: &str, now: u64) -> Option<String> {
+        let nonce = token();
+        let expires = now.checked_add(OAUTH_TTL_SECS)?;
+        let tag = self
+            .mac(&nonce, expires, key, state_id)?
+            .finalize()
+            .into_bytes();
+        Some(format!("{nonce}.{expires}.{key}.{}", hex::encode(tag)))
+    }
+    fn open(&self, sealed: &str, state_id: &str, now: u64) -> Option<String> {
+        let mut parts = sealed.split('.');
+        let (Some(nonce), Some(expires), Some(key), Some(tag), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return None;
         };
-        let now = std::time::Instant::now();
-        if now.duration_since(window.0) >= LOGIN_WINDOW {
-            *window = (now, 0);
+        let expires: u64 = expires.parse().ok()?;
+        if expires <= now || expires > now.saturating_add(OAUTH_TTL_SECS) {
+            return None;
         }
-        if window.1 >= LOGINS_PER_WINDOW {
-            return false;
-        }
-        window.1 += 1;
-        true
+        let tag = hex::decode(tag).ok()?;
+        self.mac(nonce, expires, key, state_id)?
+            .verify_slice(&tag)
+            .ok()?;
+        Some(key.to_owned())
     }
 }
 async fn prune_expired(pool: &sqlx::PgPool, guild: &str) {
@@ -74,6 +116,13 @@ fn spawn_prune(runtime: &Runtime) {
     });
 }
 impl Host {
+    fn oauth_seal(&self) -> OauthSeal<'_> {
+        OauthSeal {
+            secret: self.oauth_key.as_slice(),
+            origin: &self.origin,
+            audience: self.audience(),
+        }
+    }
     fn audience(&self) -> &'static str {
         if self.editorial {
             "editorial"
@@ -205,6 +254,16 @@ fn exact_header(headers: &HeaderMap, name: &str, expected: &str) -> bool {
     values.next().and_then(|v| v.to_str().ok()) == Some(expected) && values.next().is_none()
 }
 fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
+    cookie_value(h, name, |v| {
+        v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+fn oauth_cookie_value(h: &HeaderMap, name: &str) -> Option<String> {
+    cookie_value(h, name, |v| {
+        v.len() <= 256 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    })
+}
+fn cookie_value(h: &HeaderMap, name: &str, valid: impl Fn(&str) -> bool) -> Option<String> {
     let mut found = None;
     for line in h.get_all(header::COOKIE) {
         for part in line.to_str().ok()?.split(';') {
@@ -212,7 +271,7 @@ fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
                 continue;
             };
             if k == name {
-                if found.is_some() || v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if found.is_some() || !valid(v) {
                     return None;
                 }
                 found = Some(v.to_owned());
@@ -268,9 +327,6 @@ async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
     let Some(destination) = return_key(&h, q.next.as_deref()) else {
         return fail();
     };
-    if !h.logins.admit() {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
     let Some(flow) = h
         .relay
         .discord_initiate(
@@ -287,25 +343,14 @@ async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
     {
         return fail();
     }
-    let t = token();
-    if sqlx::query(
-        "INSERT INTO community_clips.admin_oauth(guild_id,nonce_hash,state_hash,return_key) VALUES($1,$2,$3,$4)",
-    )
-    .bind(&h.runtime.guild)
-    .bind(bound_hash(&h, "oauth", &t))
-    .bind(hash(&flow.state_id))
-    .bind(destination)
-    .execute(&h.runtime.pool)
-    .await
-    .is_err()
-    {
+    let Some(sealed) = h.oauth_seal().seal(destination, &flow.state_id, unix_now()) else {
         return fail();
-    }
+    };
     issue(
         Redirect::to(&flow.authorize_url).into_response(),
         h.oauth_cookie(),
-        &t,
-        600,
+        &sealed,
+        OAUTH_TTL_SECS,
     )
 }
 #[derive(Deserialize)]
@@ -330,15 +375,15 @@ async fn complete(
     Query(q): Query<Complete>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(t) = cookie(&headers, h.oauth_cookie()) else {
+    let Some(sealed) = oauth_cookie_value(&headers, h.oauth_cookie()) else {
         return fail();
     };
-    if q.state_id.len() > 512 {
+    if q.state_id.is_empty() || q.state_id.len() > 512 {
         return fail();
     }
-    let used=sqlx::query_scalar::<_,String>("DELETE FROM community_clips.admin_oauth WHERE guild_id=$1 AND nonce_hash=$2 AND state_hash=$3 AND expires_at>clock_timestamp() RETURNING return_key")
-      .bind(&h.runtime.guild).bind(bound_hash(&h,"oauth",&t)).bind(hash(&q.state_id)).fetch_optional(&h.runtime.pool).await;
-    let Ok(Some(key)) = used else { return fail() };
+    let Some(key) = h.oauth_seal().open(&sealed, &q.state_id, unix_now()) else {
+        return fail();
+    };
     let Some(destination_key) = return_key(&h, Some(&key)) else {
         return fail();
     };
@@ -447,6 +492,46 @@ fn reimport_path(path: &str, session: &str, logout: &str) -> bool {
                 let op = suffix.strip_suffix("/complete").unwrap_or(suffix);
                 Uuid::parse_str(op).is_ok_and(|id| !id.is_nil() && id.to_string() == op)
             })
+}
+#[cfg(test)]
+mod oauth_seal_tests {
+    use super::{OauthSeal, OAUTH_TTL_SECS};
+    #[test]
+    fn sealed_login_state_is_bound_to_state_key_host_and_lifetime() {
+        let secret = [7u8; 32];
+        let seal = OauthSeal {
+            secret: &secret,
+            origin: "https://deutsche-deadlock-community.de",
+            audience: "self",
+        };
+        let now = 1_000_000;
+        let Some(sealed) = seal.seal("privacy", "state-a", now) else {
+            panic!("seal failed");
+        };
+        assert_eq!(
+            seal.open(&sealed, "state-a", now + 1).as_deref(),
+            Some("privacy")
+        );
+        assert_eq!(seal.open(&sealed, "state-b", now + 1), None);
+        assert_eq!(seal.open(&sealed, "state-a", now + OAUTH_TTL_SECS), None);
+        assert_eq!(
+            seal.open(&sealed.replace(".privacy.", ".submit."), "state-a", now + 1),
+            None
+        );
+        let other = OauthSeal {
+            secret: &secret,
+            origin: "https://deutsche-deadlock-community.de",
+            audience: "editorial",
+        };
+        assert_eq!(other.open(&sealed, "state-a", now + 1), None);
+        let rotated = [8u8; 32];
+        let restarted = OauthSeal {
+            secret: &rotated,
+            origin: "https://deutsche-deadlock-community.de",
+            audience: "self",
+        };
+        assert_eq!(restarted.open(&sealed, "state-a", now + 1), None);
+    }
 }
 #[cfg(test)]
 mod reimport_path_tests {
@@ -784,13 +869,14 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     ));
     let voting_host_ready = runtime.web_vote_ready.clone();
     let voter_available = voter.is_some();
+    let oauth_key = oauth_key();
     let app = build_with_web(
         Host {
             runtime: runtime.clone(),
             relay: relay.clone(),
             origin: user_origin,
             editorial: false,
-            logins: LoginLimit::new(),
+            oauth_key: oauth_key.clone(),
         },
         None,
         submit.clone(),
@@ -808,7 +894,7 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
                 relay,
                 origin,
                 editorial: true,
-                logins: LoginLimit::new(),
+                oauth_key: oauth_key.clone(),
             };
             match editorial_host(host, addr, submit, voter, publication).await {
                 Ok(bound) => Some(bound),
