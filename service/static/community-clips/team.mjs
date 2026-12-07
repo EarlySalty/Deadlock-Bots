@@ -15,15 +15,15 @@ async function req(path,method='GET',csrf){
 }
 const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
 const gb=v=>{const n=Number(v);return Number.isFinite(n)?(n/1073741824).toLocaleString('de-DE',{maximumFractionDigits:1})+' GB':'';};
-function tabs(cap){
+function tabs(cap,enabled){
  if(!guild)return;
- const base='/community-clips/'+guild+'/';
- const list=[['Studio',base,cap.read],['Prüfen',base+'ops.html',cap.review||cap.vote],['Team','/community-clips/team/',true],['Owner',base+'ops.html?owner',cap.configure||cap.roles_manage]];
+ const base='/community-clips/'+guild+'/',on=enabled===true;
+ const list=[['Studio',base,on&&cap.read],['Prüfen',base+'ops.html',on&&(cap.review||cap.vote)],['Team','/community-clips/team/',true],['Owner',base+'ops.html?owner',cap.configure||cap.roles_manage]];
  $('operations').replaceChildren(...list.filter(t=>t[2]===true).map(([label,href])=>{const a=el('a',label,{href});if(label==='Team')a.setAttribute('aria-current','page');return a;}));
 }
 async function loadTabs(){
  if(!guild)return;
- try{const r=await fetch('/api/community-clips/v1/guilds/'+guild+'/dashboard',{headers:{Accept:'application/json'},credentials:'same-origin',cache:'no-store',redirect:'error'});if(!r.ok)return;const j=await r.json();if(j?.data?.capabilities)tabs(j.data.capabilities);}catch{}
+ try{const r=await fetch('/api/community-clips/v1/guilds/'+guild+'/dashboard',{headers:{Accept:'application/json'},credentials:'same-origin',cache:'no-store',redirect:'error'});if(!r.ok)return;const j=await r.json();if(j?.data?.capabilities)tabs(j.data.capabilities,j.data.enabled);}catch{}
 }
 function reset(){for(const id of ['state','issues','health','count','alerts'])$(id).replaceChildren();}
 function fact(label,value,extra){const d=el('div');d.append(el('dt',label),el('dd',value));if(extra)d.append(extra);return d;}

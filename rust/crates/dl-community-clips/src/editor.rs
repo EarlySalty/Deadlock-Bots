@@ -202,6 +202,13 @@ impl Editor {
         tx.commit().await.map_err(db)?;
         Ok(json!({"items":rows,"next_cursor":next}))
     }
+    pub async fn creators(&self, actor: &Actor) -> Result<Value, Error> {
+        let mut tx = self.authorized(actor, Operation::Read).await?;
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('creator_id',creator_id,'name',name) FROM (SELECT DISTINCT ON (g.creator_id) g.creator_id,c.credit_snapshot->>'name' AS name FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.rights='active' AND g.status='active' AND c.credit_snapshot->'opt_out' IS DISTINCT FROM 'true'::jsonb AND nullif(btrim(c.credit_snapshot->>'name'),'') IS NOT NULL ORDER BY g.creator_id,c.clip_id DESC) x ORDER BY lower(name),creator_id LIMIT 500")
+            .bind(actor.guild_id.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(json!({"items":rows}))
+    }
     pub async fn clip(&self, actor: &Actor, id: Uuid) -> Result<Value, Error> {
         let mut tx = self.authorized(actor, Operation::Read).await?;
         let r = clip_json(&mut tx, actor.guild_id.as_str(), id).await?;

@@ -8,7 +8,6 @@ const control=(label,e)=>{const l=node('label',label);if(!e.hasAttribute('aria-l
 const check=(label,checked=false)=>{const e=node('input',null,{type:'checkbox'});e.checked=checked;const l=control(label,e);l.classList.add('check');return [l,e];};
 const input=(type,value='',attrs={})=>{const e=node('input',null,{type,...attrs});e.value=value;return e;};
 const select=(values,current='')=>{const e=node('select');for(const v of values){const o=node('option',v.label??v,{value:v.value??v});e.append(o);}e.value=current;return e;};
-const group=(...children)=>{const e=node('div',null,{class:'controls'});e.append(...children);return e;};
 const status=(s)=>{$('status').textContent=s;};
 const clear=(id)=>$(id).replaceChildren();
 const st={boot:null,clips:[],projects:[],clipCursor:null,projectCursor:null,clipPages:1,projectPages:1,selected:new Set(),current:null,filters:{},query:'',context:null,busy:false,pending:null,recoveredKey:null,epoch:0,readEpoch:0,dirty:false,stale:false,mediaSessions:new Map(),itemDrafts:new Map()};
@@ -80,14 +79,20 @@ async function refreshInner(force=false){
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
     if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
+    const who=await api.request('/creators');
+    if(epoch!==st.epoch||req!==st.readEpoch)return;
+    const known=creatorList(who);
+    if(st.filters.creator&&!known.has(st.filters.creator)){delete st.filters.creator;$('filters').elements.creator.value='';}
     const [c,p,x]=await Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
+    const creatorsChanged=JSON.stringify([...creators])!==JSON.stringify([...known]);
+    creators.clear();for(const [id,name] of known)creators.set(id,name);
     const cp=listPage(c),pp=listPage(p),ctx=x?checkContext(x):null;
     if([...cp.items,...pp.items].some(r=>r.guild_id!==api.guild))throw new ApiError(403);
     if(st.recoveredKey){const r=await api.request('/dashboard/receipts/'+st.recoveredKey);if(epoch!==st.epoch||req!==st.readEpoch)return;if(r.committed===true){remember(null);st.recoveredKey=null;status('Vorherige Änderung durch Serverbeleg bestätigt.');}else status('Vorherige Anfrage ungewiss. Serverstand prüfen; keine automatische Wiederholung.');}
     const authChanged=st.boot&&(JSON.stringify(st.boot.capabilities)!==JSON.stringify(boot.capabilities)||st.boot.media_ready!==boot.media_ready);
     const rightsChanged=st.boot&&[...st.clips,...(st.context?.clips||[])].some(old=>old.rights==='active'&&[...cp.items,...(ctx?.clips||[])].every(fresh=>fresh.clip_id!==old.clip_id||fresh.rights!=='active'));
-    const changed=JSON.stringify([st.boot,st.clips,st.projects,st.context])!==JSON.stringify([boot,cp.items,pp.items,ctx]);
+    const changed=creatorsChanged||JSON.stringify([st.boot,st.clips,st.projects,st.context])!==JSON.stringify([boot,cp.items,pp.items,ctx]);
     st.boot=boot;
     if(!force&&!authChanged&&!rightsChanged&&st.dirty&&changed){st.stale=true;$('content').hidden=false;$('mode').textContent=boot.capabilities.edit?'':'Nur Lesezugriff';status('Neue Änderungen verfügbar. Entwurf bleibt sichtbar; vor dem Speichern neu laden.');disableWrites();return;}
     if(!force&&!authChanged&&!changed&&!st.stale)return;
@@ -112,12 +117,11 @@ function render(){
   if(!st.boot)return;
   const key=focusKey();$('content').hidden=false;
   $('mode').textContent=st.boot.capabilities.edit?'':'Nur Lesezugriff';
-  $('operations').replaceChildren(...studioTabs(st.boot.capabilities,api.guild,'studio'));
+  $('operations').replaceChildren(...studioTabs(st.boot.capabilities,api.guild,'studio',st.boot.enabled));
   renderClips();renderProjects();renderProject();renderRetry();restoreFocus(key);
 }
+function creatorList(v){const m=new Map();for(const r of Array.isArray(v?.items)?v.items:[])if(typeof r.creator_id==='string'&&r.creator_id&&typeof r.name==='string'&&r.name.trim())m.set(r.creator_id,r.name);return m;}
 function syncCreators(){
-  if(!st.filters.creator)creators.clear();
-  for(const c of st.clips)if(c.rights==='active'&&c.creator_id&&c.credit?.name&&c.credit.opt_out!==true)creators.set(c.creator_id,c.credit.name);
   const s=$('filters').elements.creator,current=st.filters.creator||'';
   s.replaceChildren(node('option','Alle',{value:''}),...[...creators].sort((a,b)=>a[1].localeCompare(b[1],'de')).map(([id,name])=>node('option',name,{value:id})));
   s.value=creators.has(current)?current:'';
@@ -260,34 +264,33 @@ function renderFinal(panel,p,clips,x,allReady){
   if(st.boot.capabilities.publish!==true)return;
   const sec=block('Veröffentlichen'),blocked=publishGate(p,allReady);panel.append(sec);
   if(blocked){sec.append(node('p',blocked,{class:'hint'}));return;}
-  const allow=true;
   for(const [kind,label,accept] of [['final_video','Fertiges Video (MP4)','video/mp4'],['thumbnail','Thumbnail','image/*']]){
-    const file=input('file','',{accept});file.dataset.write='1';file.disabled=!allow;file.addEventListener('change',markDirty);
-    const previous=st.mediaSessions.get(kind),b=writeButton(previous?'Fortsetzen':'Hochladen',()=>{const prev=st.mediaSessions.get(kind);const selected=file.files[0]||prev?.file;if(selected)upload(p,kind,selected);},!allow);
+    const file=input('file','',{accept});file.dataset.write='1';file.addEventListener('change',markDirty);
+    const previous=st.mediaSessions.get(kind),b=writeButton(previous?'Fortsetzen':'Hochladen',()=>{const prev=st.mediaSessions.get(kind);const selected=file.files[0]||prev?.file;if(selected)upload(p,kind,selected);});
     const row=box('div','line');row.append(control(label,file),b);sec.append(row);
   }
   const f=node('form',null,{class:'form final'});
   const ups=x.uploads.filter(u=>u.project_revision===p.revision&&uuid(u.upload_id));
   const opt=(kind,name)=>{const list=ups.filter(u=>u.kind===kind);return [{value:'',label:kind==='thumbnail'?'Ohne Thumbnail':'Bitte wählen'},...list.map((u,n)=>({value:u.upload_id,label:name+' '+(n+1)+' · '+bytes(u.size_bytes)}))];};
-  const vids=opt('final_video','Video'),video=editable(select(vids),allow),thumb=editable(select(opt('thumbnail','Bild')),allow);
+  const vids=opt('final_video','Video'),video=editable(select(vids),true),thumb=editable(select(opt('thumbnail','Bild')),true);
   if(vids.length===2)video.value=vids[1].value;
-  const title=editable(input('text',p.title,{maxlength:100,required:''}),allow),intro=editable(node('textarea',null,{maxlength:2000}),allow);
-  const target=editable(select([{value:'',label:'Kanal wählen'},...st.boot.target_channels.map(t=>({value:t,label:targetLabel(t)}))]),allow);
+  const title=editable(input('text',p.title,{maxlength:100,required:''}),true),intro=editable(node('textarea',null,{maxlength:2000}),true);
+  const target=editable(select([{value:'',label:'Kanal wählen'},...st.boot.target_channels.map(t=>({value:t,label:targetLabel(t)}))]),true);
   if(st.boot.target_channels.length===1)target.value=st.boot.target_channels[0];
-  const visibility=editable(select(['private','unlisted','public'].map(v=>({value:v,label:VISIBILITY[v]})),'private'),allow),schedule=editable(input('datetime-local'),allow);
-  const [confirmedLabel,confirmed]=check('Clips und Reihenfolge stimmen');editable(confirmed,allow);
-  const [creditsLabel,credits]=check('Credits im Video geprüft');editable(credits,allow);
-  const [pitchLabel,pitch]=check('Community-Hinweis im Video geprüft');editable(pitch,allow);
-  const [reviewLabel,review]=check('Musik, Rechte und Inhalt geprüft');editable(review,allow);
+  const visibility=editable(select(['private','unlisted','public'].map(v=>({value:v,label:VISIBILITY[v]})),'private'),true),schedule=editable(input('datetime-local'),true);
+  const [confirmedLabel,confirmed]=check('Clips und Reihenfolge stimmen');editable(confirmed,true);
+  const [creditsLabel,credits]=check('Credits im Video geprüft');editable(credits,true);
+  const [pitchLabel,pitch]=check('Community-Hinweis im Video geprüft');editable(pitch,true);
+  const [reviewLabel,review]=check('Musik, Rechte und Inhalt geprüft');editable(review,true);
   const preview=node('pre',description(p,clips,st.boot));intro.addEventListener('input',()=>{preview.textContent=description(p,clips,st.boot,intro.value);});
   const desc=fold('Beschreibung ansehen',p.project_id+'desc');desc.append(preview);
   const r1=box('div','form-row'),r2=box('div','form-row'),r3=box('div','form-row');
   r1.append(control('Video',video),control('Thumbnail',thumb));r2.append(control('Kanal',target),control('Sichtbarkeit',visibility));r3.append(control('Geplant für (nur öffentlich)',schedule));
   const order=ordered(p).filter(i=>i.included).map((i,n)=>(n+1)+'. '+clipLabel(clips.get(i.clip_id))).join('  ');
-  const go=writeButton('Veröffentlichen',()=>{},!allow);go.classList.add('b-go');go.type='submit';
+  const go=writeButton('Veröffentlichen',()=>{});go.classList.add('b-go');go.type='submit';
   const checks=box('div','form');checks.append(confirmedLabel,creditsLabel,pitchLabel,reviewLabel);
   f.append(r1,control('Titel',title),control('Einleitung (optional)',intro),r2,r3,desc,node('p',order,{class:'hint'}),checks,box('div','row-actions'));f.lastChild.append(go);
-  f.addEventListener('submit',e=>{e.preventDefault();if(!allow)return;try{
+  f.addEventListener('submit',e=>{e.preventDefault();try{
     const body=publishBody(p,clips,{upload_id:video.value,thumbnail_upload_id:thumb.value,title:title.value,intro:intro.value,target_channel_ref:target.value,visibility:visibility.value,scheduled_at:schedule.value?new Date(schedule.value).toISOString():null,confirmed:confirmed.checked,checklist:{credits:credits.checked,pitch:pitch.checked,content_review:review.checked}},st.boot,ups);
     if(window.confirm('Veröffentlichung verbindlich beauftragen?'))command('/projects/'+p.project_id+'/publish','POST',body);
   }catch(err){status(err.message);}});sec.append(f);

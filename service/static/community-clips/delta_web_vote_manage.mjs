@@ -21,8 +21,8 @@ export function mountVoteManagement(parent,view,{mutate,confirmAction=globalThis
  if(!Array.isArray(view?.publications)||!Array.isArray(view.policies))throw Error('Voting-Stand ungültig.');
  const box=el('section',null,'card'),h=el('h2','Abstimmungen');box.append(h);
  const policies=view.policies.filter(p=>positive(p.version)&&positive(p.max_choices)&&positive(p.duration_seconds)&&p.eligibility==='current_member'&&['shared_rank','publication_position'].includes(p.tie_rule));
- const action=(label,call,cls='b')=>{const b=el('button',label,cls);b.type='button';b.onclick=async()=>{if(!confirmAction(label+'?'))return;b.disabled=true;try{await call();}finally{b.disabled=false;}};return b;};
- const list=el('div',null,'list');let shown=0;
+ const action=(label,call,cls='b',question=label+'?')=>{const b=el('button',label,cls);b.type='button';b.onclick=async()=>{if(!confirmAction(question))return;b.disabled=true;try{await call();}finally{b.disabled=false;}};return b;};
+ const list=el('div',null,'list');let shown=0,waiting=0;
  for(const row of view.publications){
   if(!uuid(row.publication_id)||!uuid(row.event_id)||!positive(row.generation))continue;
   const card=el('div',null,'line');card.append(el('strong','Video vom '+day(row.public_at)));
@@ -33,16 +33,16 @@ export function mountVoteManagement(parent,view,{mutate,confirmAction=globalThis
    card.append(el('span',(STATE[row.state]||'Unbekannt')+(row.state==='open'&&row.closes_at?' bis '+when(row.closes_at):''),'hint'));
    if(row.state==='open'){
     if(row.can_finalize===true)card.append(action('Auswerten',()=>{const c=contestCommand(row,'finalize');return mutate(c.path,c.body);},'b b-go'));
-    card.append(action('Abbrechen',()=>{const c=contestCommand(row,'cancel');return mutate(c.path,c.body);},'b b-bad'));
+    card.append(action('Abbrechen',()=>{const c=contestCommand(row,'cancel');return mutate(c.path,c.body);},'b b-bad','Abstimmung abbrechen?'));
    }
    if(row.state==='finalized'&&Array.isArray(row.result)){
     const ol=el('ol');for(const r of row.result){if(uuid(r.clip_id)&&positive(r.rank)&&Number.isSafeInteger(r.votes)&&r.votes>=0)ol.append(el('li',r.rank+'. Platz: Clip '+r.position+' ('+r.votes+(r.votes===1?' Stimme)':' Stimmen)')));}card.append(ol);
    }
-  }else continue;
+  }else{if(row.contest_id===null)waiting++;continue;}
   list.append(card);shown++;
  }
  if(!policies.length)box.append(el('p','Keine Abstimmungsregel freigegeben.','hint'));
- if(!shown)box.append(el('p','Abstimmungen erscheinen hier, sobald ein Video öffentlich ist.','hint'));
+ if(!shown&&!(waiting&&!policies.length))box.append(el('p',waiting?'Für die öffentlichen Videos passt keine freigegebene Abstimmungsregel.':'Abstimmungen erscheinen hier, sobald ein Video öffentlich ist.','hint'));
  else box.append(list);
  parent.append(box);
 }

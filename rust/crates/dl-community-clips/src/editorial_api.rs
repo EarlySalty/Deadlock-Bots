@@ -27,6 +27,10 @@ pub fn router(pool: sqlx::PgPool) -> Router {
         )
         .route("/api/community-clips/v1/guilds/{guild}/clips", get(clips))
         .route(
+            "/api/community-clips/v1/guilds/{guild}/creators",
+            get(creators),
+        )
+        .route(
             "/api/community-clips/v1/guilds/{guild}/clips/bulk",
             post(bulk_clips),
         )
@@ -191,6 +195,13 @@ async fn clips(
         }
         .await,
     )
+}
+async fn creators(
+    State(e): State<Editor>,
+    Path(g): Path<String>,
+    a: Option<Extension<Actor>>,
+) -> HttpResponse {
+    response(async { e.creators(&actor(&g, a)?).await }.await)
 }
 #[derive(Deserialize)]
 struct Page {

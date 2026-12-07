@@ -1510,6 +1510,7 @@ async fn integrated_revocation_redacts_and_erasure_survives_off() {
     assert_eq!(detail["rights"], "revoked");
     let list = ed.clips(&a, ClipFilter::default()).await.unwrap();
     assert_eq!(list["items"][0], detail);
+    assert_eq!(ed.creators(&a).await.unwrap()["items"], json!([]));
     assert_eq!(
         ed.clips(
             &a,

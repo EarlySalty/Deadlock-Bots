@@ -12,8 +12,8 @@ const guild=location.pathname.match(/^\/community-clips\/([1-9][0-9]{0,19})\/ops
 const ownerMode=new URLSearchParams(location.search).has('owner');
 const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen']];
 const EVENT={'team.alert':'Team-Meldung','discord.announce':'Discord-Ankündigung','creator.notify':'Nachricht an Einreicher','publication.public':'Veröffentlichungshinweis','retention.due':'Aufbewahrungsfrist'};
-const EFFECT={team:'Team-Meldung',announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel'};
-let api,csrf,busy=false,epoch=0,timer;
+const EFFECT={team:'Team-Meldung',announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel',dm:'Direktnachricht'};
+let api,csrf,busy=false,epoch=0,timer,failed=false;
 function status(t){$('status').textContent=t;}
 function reset(){for(const v of document.querySelectorAll('video')){v.removeAttribute('src');v.load();}$('content').replaceChildren();}
 async function request(path,body){
@@ -25,7 +25,8 @@ async function request(path,body){
  return r.status===204?null:(await r.json()).data;
 }
 async function mutate(path,body){
- if(busy||!csrf)return;
+ if(busy)return;
+ if(!csrf)return status('Einen Moment, die Seite lädt noch. Bitte gleich erneut versuchen.');
  busy=true;for(const b of document.querySelectorAll('#content button'))b.disabled=true;
  try{await request(path,body);status('Gespeichert.');}
  catch{status('Hat nicht geklappt. Der Stand wird neu geladen, bitte danach prüfen.');}
@@ -61,11 +62,11 @@ function reviewCard(title,items,canApprove,web){
  if(!valid.length){c.append(node('p','Nichts offen. Neue Einreichungen erscheinen hier automatisch.',{class:'hint'}));return c;}
  const list=node('ul',null,{class:'list'});for(const r of valid)list.append(reviewRow(r,canApprove,web));c.append(list);return c;
 }
-function channelSelect(name,channels,current,optional){
+function channelSelect(name,channels,current,optional,known){
  const s=node('select',null,{name});
  if(optional)s.append(node('option','Keiner',{value:''}));
  const ids=new Set(channels.map(c=>c.id));
- if(current&&!ids.has(current))s.append(node('option','Kanal nicht mehr verfügbar',{value:current}));
+ if(current&&!ids.has(current))s.append(node('option',known?'Kanal nicht mehr verfügbar':'Gespeicherter Kanal',{value:current}));
  for(const c of channels)s.append(node('option','#'+c.name,{value:c.id}));
  s.value=current||(optional?'':channels[0]?.id||'');
  return s;
@@ -73,13 +74,13 @@ function channelSelect(name,channels,current,optional){
 function settingsCard(v,dir){
  const c=card('Einstellungen'),cfg=v.config||{},f=node('form',null,{class:'form'});
  const all=dir?.channels||[];
- const submit=channelSelect('submit',all.filter(x=>x.panel),cfg.submit_channel_id,false);
- const announce=channelSelect('announce',all,cfg.announce_channel_id,false);
- const team=channelSelect('team',all.filter(x=>x.team),cfg.team_channel_id,true);
+ const submit=channelSelect('submit',all.filter(x=>x.panel),cfg.submit_channel_id,false,!!dir);
+ const announce=channelSelect('announce',all,cfg.announce_channel_id,false,!!dir);
+ const team=channelSelect('team',all.filter(x=>x.team),cfg.team_channel_id,true,!!dir);
  const license=node('input',null,{type:'url',required:'',maxlength:'500'});license.value=cfg.license_url||'';
  const hours=node('input',null,{type:'number',min:'1',max:'768',step:'1',required:''});hours.value=cfg.poll_hours??'';
  const originalBytes=Number(cfg.max_upload_bytes);
- const mb=node('input',null,{type:'number',min:'1',step:'1',required:''});mb.value=Number.isFinite(originalBytes)&&originalBytes>0?String(Math.round(originalBytes/1048576)):'';
+ const mb=node('input',null,{type:'number',min:'1',step:'1',required:''});mb.value=Number.isFinite(originalBytes)&&originalBytes>0?String(Math.max(1,Math.round(originalBytes/1048576))):'';
  const initialMb=mb.value;
  const row1=node('div',null,{class:'form-row'});row1.append(labelled('Einreichungen',submit),labelled('Ankündigungen',announce),labelled('Team-Kanal',team));
  const row2=node('div',null,{class:'form-row'});row2.append(labelled('Umfragedauer in Stunden',hours),labelled('Max. Uploadgröße in MB',mb));
@@ -91,15 +92,16 @@ function settingsCard(v,dir){
   const maxBytes=mb.value===initialMb&&Number.isSafeInteger(originalBytes)?originalBytes:Number(mb.value)*1048576;
   const body={revision:v.revision,submit_channel_id:submit.value,announce_channel_id:announce.value,team_channel_id:team.value,license_url:license.value.trim(),poll_hours:Number(hours.value),max_upload_bytes:maxBytes};
   if(!Number.isSafeInteger(body.poll_hours)||!Number.isSafeInteger(body.max_upload_bytes)||body.max_upload_bytes<=0)return status('Zahlen prüfen.');
+  if(!body.submit_channel_id||!body.announce_channel_id)return status('Bitte Kanäle wählen. Die Kanalliste lädt gerade nicht, bitte später neu laden.');
   if(body.submit_channel_id===body.announce_channel_id)return status('Einreichungen und Ankündigungen brauchen getrennte Kanäle.');
   mutate('/community-clips/owner/config',body);
  };
  c.append(f);
- const panel=v.panel,current=panel&&panel.config_revision===v.revision;
- const line=node('div',null,{class:'line'}),left=node('span');left.append(document.createTextNode('Einreichungs-Panel '),current?chip('Aktuell','ok'):chip(panel?'Veraltet':'Fehlt','warn'));line.append(left);
- if(!current)line.append(button('Panel veröffentlichen',()=>{if(confirm('Panel in Discord aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});},'b b-go'));
+ const panel=v.panel,moved=!!panel&&!!cfg.submit_channel_id&&panel.channel_id!==cfg.submit_channel_id;
+ const line=node('div',null,{class:'line'}),left=node('span');left.append(document.createTextNode('Einreichungs-Panel '),!panel?chip('Fehlt','warn'):moved?chip('In altem Kanal','warn'):chip('Veröffentlicht','ok'));line.append(left);
+ line.append(button(panel?'Panel aktualisieren':'Panel veröffentlichen',()=>{if(confirm('Panel in Discord aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});},panel&&!moved?'b':'b b-go'));
  c.append(line);
- if(panel&&!current){const more=node('details'),s=node('summary','Altes Panel');more.append(s,button('Altes Panel ist entfernt',()=>{if(confirm('Wurde das alte Panel in Discord wirklich gelöscht?'))mutate('/community-clips/owner/retire-panel',{});}));c.append(more);}
+ if(moved){const more=node('details'),s=node('summary','Altes Panel');more.append(s,button('Altes Panel ist entfernt',()=>{if(confirm('Wurde das alte Panel in Discord wirklich gelöscht?'))mutate('/community-clips/owner/retire-panel',{});}));c.append(more);}
  return c;
 }
 function permissionCard(v,dir){
@@ -133,7 +135,7 @@ function permissionCard(v,dir){
  };
  c.append(f);return c;
 }
-function messageLink(value){const m=/^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d{1,20})\/(\d{1,20})\/(\d{1,20})\/?$/.exec(value.trim());return m&&m[1]===guild?{channel_id:m[2],message_id:m[3]}:null;}
+function messageLink(value,dm){const m=/^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(@me|\d{1,20})\/(\d{1,20})\/(\d{1,20})\/?$/.exec(String(value??'').trim());return m&&m[1]===(dm?'@me':guild)?{channel_id:m[2],message_id:m[3]}:null;}
 function problemsCard(uncertain,dlq){
  const items=uncertain.filter(r=>typeof r.operation==='string'&&Number.isSafeInteger(r.generation)),failed=dlq.filter(r=>uuid(r.event_id));
  const total=items.length+failed.length;
@@ -141,15 +143,15 @@ function problemsCard(uncertain,dlq){
  if(!total){c.append(node('p','Alles läuft.',{class:'hint'}));return c;}
  const list=node('ul',null,{class:'list'});
  for(const r of items){
-  const li=node('li'),kind=EFFECT[r.operation.split(':')[0]]||'Discord-Nachricht';
+  const li=node('li'),prefix=r.operation.split(':')[0],dm=prefix==='dm',kind=EFFECT[prefix]||'Discord-Nachricht';
   const line=node('div',null,{class:'line'});line.append(node('span',kind+' · '+when(r.updated_at)),chip('Unklar, ob gesendet','warn'));
   const link=node('input',null,{type:'url',placeholder:'Link zur Nachricht in Discord','aria-label':'Link zur Nachricht'});
-  const act=node('div',null,{class:'row-actions'});act.append(link,button('Nachricht ist da',()=>{const ids=messageLink(link.value);if(!ids)return status('Bitte einen Nachrichtenlink aus diesem Server einfügen.');mutate('/community-clips/owner/reconcile',{operation:r.operation,generation:r.generation,...ids});}));
+  const act=node('div',null,{class:'row-actions'});act.append(link,button('Nachricht ist da',()=>{const ids=messageLink(link.value,dm);if(!ids)return status(dm?'Bitte den Link zur Direktnachricht einfügen.':'Bitte einen Nachrichtenlink aus diesem Server einfügen.');mutate('/community-clips/owner/reconcile',{operation:r.operation,generation:r.generation,...ids});}));
   li.append(line,act);list.append(li);
  }
  for(const r of failed){
   const li=node('li'),line=node('div',null,{class:'line'});
-  line.append(node('span',(EVENT[r.event_type]||'Auftrag')+' · '+when(r.occurred_at)),chip(r.attempts+' Versuche fehlgeschlagen','bad'));
+  line.append(node('span',(EVENT[r.event_type]||'Auftrag')+' · '+when(r.occurred_at)),chip(r.attempts===1?'1 Versuch fehlgeschlagen':r.attempts+' Versuche fehlgeschlagen','bad'));
   line.append(button('Erneut versuchen',()=>{if(confirm('Diesen Auftrag erneut versuchen?'))mutate('/community-clips/owner/dlq/'+r.event_id+'/retry',{generation:r.generation});}));
   li.append(line);list.append(li);
  }
@@ -181,20 +183,21 @@ async function loadOwner(cap,n){
  return out;
 }
 async function refresh(){
- if(busy)return;const n=++epoch;csrf=null;
+ if(busy)return;const n=++epoch;
  try{
   const boot=await api.request('/dashboard');
   if(n!==epoch)return;
   if(boot.guild_id!==guild||!boot.capabilities||!boot.csrf_token)throw new Error('denied');
   csrf=boot.csrf_token;const cap=boot.capabilities;
-  $('operations').replaceChildren(...studioTabs(cap,guild,ownerMode?'owner':'review'));
+  $('operations').replaceChildren(...studioTabs(cap,guild,ownerMode?'owner':'review',boot.enabled));
   $('title').textContent=ownerMode?'Owner':'Prüfen';
   const allowed=ownerMode?(cap.configure||cap.roles_manage):(boot.enabled&&(cap.review||cap.vote===true));
-  if(!allowed){reset();status(ownerMode?'Dieser Bereich ist nur für den Owner.':'Für das Prüfen fehlt dir die Berechtigung.');return;}
+  if(!allowed){reset();status(ownerMode?'Dieser Bereich ist nur für den Owner.':boot.enabled?'Für das Prüfen fehlt dir die Berechtigung.':'Das Clip-Studio ist gerade ausgeschaltet.');return;}
   const cards=ownerMode?await loadOwner(cap,n):await loadReview(cap,n);
   if(!cards||n!==epoch)return;
   reset();for(const c of cards)$('content').append(c);
- }catch{if(n===epoch){reset();csrf=null;status('Laden fehlgeschlagen. Seite neu laden.');}}
+  if(failed){failed=false;status('');}
+ }catch{if(n===epoch){reset();csrf=null;failed=true;status('Laden fehlgeschlagen. Seite neu laden.');}}
 }
 const engaged=()=>$('content').contains(document.activeElement)||!!document.querySelector('#content video,#content input:checked');
 const poll=async()=>{if(!ownerMode&&!busy&&!document.hidden&&!engaged())await refresh();timer=setTimeout(poll,25000);};
