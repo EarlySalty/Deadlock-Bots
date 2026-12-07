@@ -24,3 +24,7 @@ Pattern: every `COMMUNITY_CLIPS_*` literal in `community_clips_runtime/`. 36 key
 ## Class C: single-flight lock across remote call
 
 Pattern: `tokio::sync::Mutex` or `.lock().await` held across a Discord call in `member_cache.rs` and `mod.rs`. 0 left: lookups share results through `watch`, the map uses a short std mutex.
+
+# Twin sweep before gate round 3
+
+Class: a caller arriving after an invalidation must never receive a lookup that started before it. Pattern: every read or write of `slot.flight`, `slot.generation` and `store()` in `member_cache.rs`, and the generation read in `Members::fresh` (`mod.rs`). 6 members: `plan()` join fixed (flight carries its generation), `invalidate()` and `invalidate_all()` fixed (detach flight), `land()` already guarded by flight id and generation, eviction safe through the process-wide counter, `fresh`/`store` guarded by generation.
