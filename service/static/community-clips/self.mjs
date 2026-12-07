@@ -16,6 +16,7 @@ function badge([label, tone]) {
   return b;
 }
 function dateText(value) {
+  if (typeof value !== 'string' || !value) return '';
   const d = new Date(value);
   return Number.isFinite(d.getTime()) ? d.toLocaleDateString('de-DE', {day: '2-digit', month: '2-digit', year: 'numeric'}) : '';
 }

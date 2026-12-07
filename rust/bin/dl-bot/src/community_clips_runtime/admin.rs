@@ -741,7 +741,7 @@ async fn self_guard(mut req: Request, next: Next) -> Response {
     r
 }
 fn self_static(mime: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE,mime),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: https://cdn.discordapp.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],body).into_response()
+    ([(header::CONTENT_TYPE,mime),(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' https://cdn.discordapp.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],body).into_response()
 }
 async fn self_page() -> Response {
     self_static(
