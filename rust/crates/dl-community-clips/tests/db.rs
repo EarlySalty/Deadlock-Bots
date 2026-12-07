@@ -794,6 +794,18 @@ async fn central_ingestion_project_publication_and_erasure() {
     .await
     .unwrap();
     assert_eq!(public_events, 0);
+    sqlx::query("UPDATE community_clips.sources SET title='[redacted]' WHERE guild_id='123' AND source_id='fixture-two'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mine = central.self_community(&a).await.unwrap();
+    let usage = mine["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["source_id"] == "fixture-two")
+        .unwrap();
+    assert!(usage["title"].is_null());
     let erased: i64 = sqlx::query_scalar("SELECT community_clips.erase_identity('twitch:123')")
         .fetch_one(pool)
         .await
