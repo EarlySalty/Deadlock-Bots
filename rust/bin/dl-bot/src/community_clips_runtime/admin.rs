@@ -767,8 +767,16 @@ async fn self_js() -> Response {
     )
 }
 async fn self_status(State(h): State<Host>, Extension(s): Extension<VerifiedSession>) -> Response {
+    let subjects = match delta_web_privacy_binding::PrivacyBinding(h.runtime.clone())
+        .self_subjects(&s.actor)
+        .await
+    {
+        Ok(subjects) => subjects,
+        Err(a::contract::Error::Storage) => return unavailable(),
+        Err(_) => return fail(),
+    };
     match a::central::Central::new(h.runtime.pool.clone())
-        .self_community(&s.actor)
+        .self_community_for(&s.actor, &subjects)
         .await
     {
         Ok(mut v) => {
@@ -785,6 +793,18 @@ async fn self_status(State(h): State<Host>, Extension(s): Extension<VerifiedSess
         Err(_) => fail(),
     }
 }
+async fn self_command(
+    h: &Host,
+    s: &VerifiedSession,
+    key: &str,
+    command: delta_web_control::PrivacyCommand,
+) -> Result<serde_json::Value, a::contract::Error> {
+    use delta_web_control::PrivacyControl as _;
+    let operation = Uuid::parse_str(key).map_err(|_| a::contract::Error::Invalid)?;
+    delta_web_privacy_binding::PrivacyBinding(h.runtime.clone())
+        .command(&s.actor, operation, command, None)
+        .await
+}
 #[derive(Deserialize)]
 struct Withdraw {
     revision: u64,
@@ -796,11 +816,12 @@ async fn withdraw(
     Path(id): Path<Uuid>,
     Json(v): Json<Withdraw>,
 ) -> Response {
-    match a::store::Store::new(h.runtime.pool.clone())
-        .withdraw_clip(&s.actor, id, v.revision, &v.key, false)
-        .await
-    {
-        Ok(revision) => Json(serde_json::json!({"data":{"revision":revision}})).into_response(),
+    let command = delta_web_control::PrivacyCommand::Withdraw {
+        clip_id: id,
+        revision: v.revision,
+    };
+    match self_command(&h, &s, &v.key, command).await {
+        Ok(result) => Json(serde_json::json!({"data":{"revision":result["revision"]}})).into_response(),
         Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }
@@ -815,11 +836,9 @@ async fn revoke(
     Path(id): Path<Uuid>,
     Json(v): Json<Revoke>,
 ) -> Response {
-    match a::store::Store::new(h.runtime.pool.clone())
-        .revoke(&s.actor, id, &v.key)
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    let command = delta_web_control::PrivacyCommand::Revoke { grant_id: id };
+    match self_command(&h, &s, &v.key, command).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }

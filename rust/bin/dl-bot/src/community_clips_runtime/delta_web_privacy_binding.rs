@@ -57,6 +57,11 @@ impl PrivacyBinding {
         }
         Ok((tx, subjects))
     }
+    pub(super) async fn self_subjects(&self, actor: &Actor) -> Result<Vec<String>, Error> {
+        let (tx, subjects) = self.link_fence(actor).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(subjects)
+    }
     fn scoped(actor: &Actor, creator: &str) -> Result<Actor, Error> {
         let mut actor = actor.clone();
         actor.creator_id =
