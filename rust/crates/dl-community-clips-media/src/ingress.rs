@@ -82,6 +82,12 @@ pub fn provider_reference(raw: &str) -> Result<ProviderReference> {
         }
         (Provider::Medal, _, ["games", "deadlock", "clips", id])
         | (Provider::Medal, _, ["clips", id]) => (*id).to_owned(),
+        (Provider::Medal, _, ["games", "deadlock", "clips", id, slug])
+        | (Provider::Medal, _, ["clips", id, slug])
+            if opaque_id(slug, 256) =>
+        {
+            (*id).to_owned()
+        }
         _ => return Err(Error::Provider),
     };
     if !opaque_id(&id, 256) {
@@ -389,6 +395,11 @@ mod delta_media_reference_tests {
                 Provider::Medal,
                 "Medal-id",
             ),
+            (
+                "https://medal.tv/games/deadlock/clips/Medal-id/d1337Slug?invite=cr-abc",
+                Provider::Medal,
+                "Medal-id",
+            ),
         ] {
             let reference = provider_reference(raw).unwrap();
             assert_eq!(reference.provider, provider);
@@ -405,6 +416,8 @@ mod delta_media_reference_tests {
             "https://youtu.be/short",
             "https://www.youtube.com/playlist?list=abc",
             "https://medal.tv/games/other/clips/id",
+            "https://medal.tv/games/other/clips/id/slug",
+            "https://medal.tv/clips/id/slug/extra",
             "https://clips.twitch.tv/a/../id",
             "https://clips.twitch.tv/%69d",
             "https://clips.twitch.tv/id%2Fother",

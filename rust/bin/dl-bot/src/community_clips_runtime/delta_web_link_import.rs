@@ -187,3 +187,81 @@ pub(in super::super) fn router(b: Binding) -> Router {
         .route(&format!("{PREFIX}/{{op}}/failure"), post(failure))
         .with_state(b)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_link_round_trips_for_real_url_shapes() {
+        let cases = [
+            (
+                web::Provider::Twitch,
+                "https://clips.twitch.tv/FunnyClipSlug-AbCdEf123_xyz",
+                "clips.twitch.tv",
+            ),
+            (
+                web::Provider::Twitch,
+                "https://www.twitch.tv/somechannel/clip/FunnyClipSlug-AbCdEf123_xyz",
+                "clips.twitch.tv",
+            ),
+            (
+                web::Provider::Youtube,
+                "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+                "www.youtube.com",
+            ),
+            (
+                web::Provider::Youtube,
+                "https://youtu.be/dQw4w9WgXcQ",
+                "www.youtube.com",
+            ),
+            (
+                web::Provider::Youtube,
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "www.youtube.com",
+            ),
+            (
+                web::Provider::Youtube,
+                "https://www.youtube.com/clip/UgkxAbCdEfGhIjKlMnOpQrStUvWxYz0123",
+                "www.youtube.com",
+            ),
+            (
+                web::Provider::Medal,
+                "https://medal.tv/clips/abc123XYZ",
+                "medal.tv",
+            ),
+            (
+                web::Provider::Medal,
+                "https://medal.tv/games/deadlock/clips/abc123XYZ/slug-title",
+                "medal.tv",
+            ),
+        ];
+        for (provider, url, host) in cases {
+            let Ok(intent::Source::Link {
+                provider: name,
+                source_id,
+                canonical_uri,
+            }) = source(provider, url)
+            else {
+                panic!("rejected {url}");
+            };
+            let reference = e::ingress::provider_reference(&canonical_uri).expect(url);
+            assert_eq!(reference.source_id, source_id, "{url}");
+            assert_eq!(
+                intent::link_uri(&name, &reference.source_id).as_deref(),
+                Some(canonical_uri.as_str()),
+                "{url}"
+            );
+            assert!(
+                canonical_uri.starts_with(&format!("https://{host}/")),
+                "{url}"
+            );
+        }
+        assert!(source(
+            web::Provider::Youtube,
+            "https://clips.twitch.tv/FunnyClipSlug"
+        )
+        .is_err());
+        assert!(source(web::Provider::Medal, "https://evil.example/clips/abc").is_err());
+    }
+}
