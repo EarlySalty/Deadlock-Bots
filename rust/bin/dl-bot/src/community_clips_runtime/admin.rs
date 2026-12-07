@@ -200,18 +200,15 @@ fn permitted_origin(origin: &str, allow: &str, editorial: bool) -> bool {
 const SESSION_COOKIE: &str = "__Host-ccs_session";
 const SESSION_AUDIENCE: &str = "self";
 const LEGACY_STUDIO_COOKIE: &str = "__Host-ccs_studio_session";
-fn bound_hash(h: &Host, purpose: &str, value: &str) -> Vec<u8> {
+fn bound_hash(origin: &str, purpose: &str, value: &str) -> Vec<u8> {
     hash(&format!(
-        "ccs-v3:{purpose}\0{}\0{SESSION_AUDIENCE}\0{value}",
-        h.origin
+        "ccs-v3:{purpose}\0{origin}\0{SESSION_AUDIENCE}\0{value}"
     ))
 }
-fn csrf_token(h: &Host, secret: &str) -> String {
+fn csrf_token(origin: &str, secret: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(
-            format!("ccs-csrf-v3\0{}\0{SESSION_AUDIENCE}\0{secret}", h.origin).as_bytes()
-        )
+        Sha256::digest(format!("ccs-csrf-v3\0{origin}\0{SESSION_AUDIENCE}\0{secret}").as_bytes())
     )
 }
 fn csrf_hash(token: &str) -> String {
@@ -413,7 +410,7 @@ async fn complete(
         return fail();
     }
     let t = token();
-    let csrf = csrf_hash(&csrf_token(&h, &t));
+    let csrf = csrf_hash(&csrf_token(&h.origin, &t));
     let Ok(mut tx) = h.runtime.pool.begin().await else {
         return unavailable();
     };
@@ -445,7 +442,7 @@ async fn complete(
     }
     let age = if generation.is_some() { 900 } else { 28800 };
     if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision))")
-        .bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).bind(identity.discord_id).bind(csrf)
+        .bind(&h.runtime.guild).bind(bound_hash(&h.origin,"session",&t)).bind(identity.discord_id).bind(csrf)
         .bind(generation).bind(age as f64).execute(&mut *tx).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
     if tx.commit().await.is_err() {
         return unavailable();
@@ -520,6 +517,44 @@ mod oauth_seal_tests {
     }
 }
 #[cfg(test)]
+mod one_session_tests {
+    use super::{bound_hash, csrf_token, editorial_key, return_key, SESSION_COOKIE};
+    use sha2::Digest as _;
+
+    #[test]
+    fn member_and_team_pages_share_one_session() {
+        let origin = "https://deutsche-deadlock-community.de";
+        let token = "a".repeat(64);
+        let member_format = format!("ccs-v3:session\0{origin}\0self\0{token}");
+        assert_eq!(
+            bound_hash(origin, "session", &token),
+            super::hash(&member_format)
+        );
+        assert_ne!(
+            bound_hash(origin, "session", &token),
+            bound_hash("https://other.example", "session", &token)
+        );
+        let csrf = format!("ccs-csrf-v3\0{origin}\0self\0{token}");
+        assert_eq!(
+            csrf_token(origin, &token),
+            format!("{:x}", sha2::Sha256::digest(csrf.as_bytes()))
+        );
+        assert_eq!(SESSION_COOKIE, "__Host-ccs_session");
+    }
+
+    #[test]
+    fn team_destinations_never_use_the_historical_grant_fallback() {
+        for key in ["studio", "ops", "team"] {
+            assert_eq!(return_key(Some(key)), Some(key));
+            assert!(editorial_key(key));
+        }
+        for key in ["self", "submit", "vote", "privacy"] {
+            assert!(!editorial_key(key));
+        }
+        assert_eq!(return_key(Some("https://evil.example")), None);
+    }
+}
+#[cfg(test)]
 mod reimport_path_tests {
     use super::reimport_path;
     #[test]
@@ -553,7 +588,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
     let Some(t) = cookie(req.headers(), h.session_cookie()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let row=sqlx::query_as::<_,(String,String,Option<Uuid>)>("SELECT discord_id,csrf_token,s.reimport_generation FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND ((s.reimport_generation IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))) OR (s.reimport_generation IS NOT NULL AND community_clips.reimport_current_generation(s.guild_id,'discord:'||s.discord_id)=s.reimport_generation AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id::text=s.discord_id AND (u.opted_out OR u.deleted_at IS NOT NULL))))").bind(&h.runtime.guild).bind(bound_hash(&h,"session",&t)).fetch_optional(&h.runtime.pool).await;
+    let row=sqlx::query_as::<_,(String,String,Option<Uuid>)>("SELECT discord_id,csrf_token,s.reimport_generation FROM community_clips.admin_sessions s WHERE guild_id=$1 AND session_hash=$2 AND expires_at>clock_timestamp() AND ((s.reimport_generation IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||s.discord_id))) OR (s.reimport_generation IS NOT NULL AND community_clips.reimport_current_generation(s.guild_id,'discord:'||s.discord_id)=s.reimport_generation AND NOT EXISTS(SELECT 1 FROM core.user_privacy u WHERE u.user_id::text=s.discord_id AND (u.opted_out OR u.deleted_at IS NOT NULL))))").bind(&h.runtime.guild).bind(bound_hash(&h.origin,"session",&t)).fetch_optional(&h.runtime.pool).await;
     let (id, stored_csrf, generation) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
@@ -565,7 +600,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         }
         req.extensions_mut().insert(ReimportSession(generation));
     }
-    let csrf = csrf_token(&h, &t);
+    let csrf = csrf_token(&h.origin, &t);
     if stored_csrf != csrf_hash(&csrf) {
         return fail();
     }
@@ -736,7 +771,7 @@ async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
             "DELETE FROM community_clips.admin_sessions WHERE guild_id=$1 AND session_hash=$2",
         )
         .bind(&h.runtime.guild)
-        .bind(bound_hash(&h, "session", &t))
+        .bind(bound_hash(&h.origin, "session", &t))
         .execute(&h.runtime.pool)
         .await
         .is_err()

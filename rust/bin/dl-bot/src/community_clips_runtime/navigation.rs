@@ -134,7 +134,10 @@ pub(super) async fn navigate(State(site): State<Site>, req: Request, next: Next)
 fn page_outcome(r: Response, key: Option<&str>) -> Response {
     match (r.status(), key) {
         (StatusCode::UNAUTHORIZED, Some(key)) => see_other(&login_target(key)),
-        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => notice(Notice::Denied),
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Some("studio" | "ops" | "team")) => {
+            notice(Notice::Denied)
+        }
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => notice(Notice::SignInFailed),
         (s, _) if s.is_server_error() => notice(Notice::Unavailable),
         _ => r,
     }
@@ -143,6 +146,7 @@ fn page_outcome(r: Response, key: Option<&str>) -> Response {
 #[derive(Clone, Copy)]
 pub(super) enum Notice {
     Denied,
+    SignInFailed,
     Unavailable,
 }
 
@@ -163,9 +167,15 @@ fn notice_body(kind: Notice) -> String {
             "Mit anderem Konto anmelden",
             LOGIN_PATH,
         ),
+        Notice::SignInFailed => (
+            "Anmeldung nicht möglich",
+            "Die Discord-Anmeldung konnte nicht abgeschlossen werden. Das passiert, wenn der Anmeldelink abgelaufen ist oder dein Konto nicht auf dem Community-Server ist. Versuch es bitte noch einmal.",
+            "Erneut anmelden",
+            LOGIN_PATH,
+        ),
         Notice::Unavailable => (
             "Gerade nicht erreichbar",
-            "Wir konnten deine Discord-Mitgliedschaft gerade nicht prüfen. Bitte versuch es in ein paar Sekunden noch einmal.",
+            "Die Clip-Seiten sind gerade nicht erreichbar. Bitte versuch es in ein paar Sekunden noch einmal.",
             "Zur Clip-Übersicht",
             "/community-clips/",
         ),
@@ -180,7 +190,7 @@ fn notice_body(kind: Notice) -> String {
 
 pub(super) fn notice(kind: Notice) -> Response {
     let status = match kind {
-        Notice::Denied => StatusCode::FORBIDDEN,
+        Notice::Denied | Notice::SignInFailed => StatusCode::FORBIDDEN,
         Notice::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut r = (status, notice_body(kind)).into_response();
@@ -404,9 +414,101 @@ mod tests {
 
     #[test]
     fn notice_page_is_german_and_complete() {
-        let body = super::notice_body(super::Notice::Denied);
-        assert!(body.contains("Kein Zugriff"));
-        assert!(!body.contains("{{"));
-        assert!(body.contains("/brand/tokens.css"));
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        for kind in [
+            super::Notice::Denied,
+            super::Notice::SignInFailed,
+            super::Notice::Unavailable,
+        ] {
+            let body = super::notice_body(kind);
+            assert!(!body.contains("{{"));
+            assert!(body.contains("/brand/tokens.css"));
+            let style = body
+                .split_once("<style>")
+                .and_then(|(_, rest)| rest.split_once("</style>"))
+                .map(|(style, _)| style)
+                .unwrap_or_default();
+            let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(style));
+            assert!(super::notice_csp().contains(&format!("'sha256-{hash}'")));
+        }
+        assert!(super::notice_body(super::Notice::Denied).contains("Kein Zugriff"));
+        assert!(super::notice_body(super::Notice::SignInFailed).contains("Anmeldung nicht möglich"));
+    }
+
+    fn backend(editorial: bool) -> Router {
+        let login = || async {
+            (
+                StatusCode::SEE_OTHER,
+                [(header::LOCATION, "https://discord.com/oauth2/authorize")],
+            )
+        };
+        let unauthorized = || async { StatusCode::UNAUTHORIZED };
+        let base = if editorial {
+            Router::new()
+        } else {
+            Router::new().route("/community-clips/login", get(login))
+        };
+        base.fallback(unauthorized)
+            .layer(middleware::from_fn_with_state(
+                site(editorial, true),
+                navigate,
+            ))
+    }
+
+    #[tokio::test]
+    async fn logged_out_html_routes_redirect_to_login_or_page() {
+        let ops = format!("/community-clips/{GUILD}/ops.html");
+        let dash = format!("/community-clips/{GUILD}/");
+        let login = |k: &str| format!("/community-clips/login?next={k}");
+        let cases: Vec<(bool, String, String)> = vec![
+            (
+                false,
+                "/community-clips/login".into(),
+                "https://discord.com/oauth2/authorize".into(),
+            ),
+            (
+                false,
+                "/community-clips/self".into(),
+                "/community-clips/self/".into(),
+            ),
+            (false, "/community-clips/self/".into(), login("self")),
+            (true, "/community-clips/studio".into(), dash.clone()),
+            (true, "/community-clips/studio/".into(), dash.clone()),
+            (
+                true,
+                "/community-clips/studio/login".into(),
+                login("studio"),
+            ),
+            (true, "/community-clips/review".into(), ops.clone()),
+            (true, "/community-clips/review/".into(), ops.clone()),
+            (
+                true,
+                "/community-clips/team".into(),
+                "/community-clips/team/".into(),
+            ),
+            (true, "/community-clips/team/".into(), login("team")),
+            (true, "/community-clips/owner".into(), ops.clone()),
+            (true, "/community-clips/owner/".into(), ops.clone()),
+            (true, "/community-clips/owner/login".into(), ops.clone()),
+            (true, format!("/community-clips/{GUILD}"), dash.clone()),
+            (true, dash.clone(), login("studio")),
+            (true, ops.clone(), login("ops")),
+        ];
+        for (editorial, path, to) in cases {
+            let (s, l, _) = status_of(backend(editorial), &path).await;
+            assert_eq!(
+                (s, l.as_deref()),
+                (StatusCode::SEE_OTHER, Some(to.as_str())),
+                "{path}"
+            );
+        }
+        for (editorial, path) in [
+            (false, "/community-clips/self/status"),
+            (true, "/api/community-clips/review"),
+        ] {
+            let (s, l, _) = status_of(backend(editorial), path).await;
+            assert_eq!((s, l), (StatusCode::UNAUTHORIZED, None), "{path}");
+        }
     }
 }
