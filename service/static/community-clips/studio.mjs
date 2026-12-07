@@ -75,14 +75,12 @@ async function refreshInner(force=false){
   if(st.busy)return;
   const epoch=st.epoch, req=++st.readEpoch;
   try{
-    const reads=Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
-    reads.catch(()=>{});
     const boot=await api.request('/dashboard');
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
     if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
-    const [c,p,x]=await reads;
+    const [c,p,x]=await Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const cp=listPage(c),pp=listPage(p),ctx=x?checkContext(x):null;
     if([...cp.items,...pp.items].some(r=>r.guild_id!==api.guild))throw new ApiError(403);
