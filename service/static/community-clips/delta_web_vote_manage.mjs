@@ -1,3 +1,4 @@
+import {when} from './api.mjs';
 const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 const positive=v=>Number.isSafeInteger(v)&&v>0;
 const revision=v=>Number.isSafeInteger(v)&&v>=0;
@@ -11,8 +12,6 @@ export function contestCommand(row,action){
  return {path:root+'/'+row.contest_id+'/'+action,body:{revision:row.revision}};
 }
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n;};
-const day=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleDateString('de-DE',{day:'numeric',month:'numeric',year:'numeric'});};
-const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
 const unit=(n,one,many)=>{const v=Math.round(n*10)/10;return v.toLocaleString('de-DE')+' '+(v===1?one:many);};
 const span=s=>s<3600?unit(Math.max(1,s/60),'Minute','Minuten'):s<86400?unit(s/3600,'Stunde','Stunden'):unit(s/86400,'Tag','Tage');
 const TIE={shared_rank:'Gleichstand teilt Platz',publication_position:'Gleichstand nach Reihenfolge'};
@@ -25,10 +24,10 @@ export function mountVoteManagement(parent,view,{mutate,confirmAction=globalThis
  const list=el('div',null,'list');let shown=0,waiting=0;
  for(const row of view.publications){
   if(!uuid(row.publication_id)||!uuid(row.event_id)||!positive(row.generation))continue;
-  const card=el('div',null,'line');card.append(el('strong','Video vom '+day(row.public_at)));
+  const video='Video vom '+when(row.public_at),card=el('div',null,'line');card.append(el('strong',video));
   const policy=policies.find(p=>row.mode==='web'&&p.version===row.policy_version);
   if(row.contest_id===null&&policy){
-   card.append(el('span',policy.max_choices+(policy.max_choices===1?' Stimme':' Stimmen')+' · '+span(policy.duration_seconds)+' · '+TIE[policy.tie_rule],'hint'),action('Abstimmung starten',()=>mutate(root,openBody(row,policy.version)),'b b-go'));
+   card.append(el('span',policy.max_choices+(policy.max_choices===1?' Stimme':' Stimmen')+' · '+span(policy.duration_seconds)+' · '+TIE[policy.tie_rule],'hint'),action('Abstimmung starten',()=>mutate(root,openBody(row,policy.version)),'b b-go','Abstimmung für das '+video+' starten?'));
   }else if(uuid(row.contest_id)){
    card.append(el('span',(STATE[row.state]||'Unbekannt')+(row.state==='open'&&row.closes_at?' bis '+when(row.closes_at):''),'hint'));
    if(row.state==='open'){

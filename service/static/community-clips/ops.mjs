@@ -63,9 +63,10 @@ function reviewRow(r,canApprove,web){
  if(media)li.append(media);
  return li;
 }
-function reviewCard(title,items,canApprove,web){
+const counted=(n,more)=>String(n)+(more?'+':'');
+function reviewCard(title,items,canApprove,web,more){
  const valid=items.filter(r=>uuid(r.operation_id));
- const c=card(title,chip(String(valid.length)));
+ const c=card(title,chip(counted(valid.length,more)));
  if(!valid.length){c.append(node('p','Nichts offen. Neue Einreichungen erscheinen hier automatisch.',{class:'hint'}));return c;}
  const list=node('ul',null,{class:'list'});for(const r of valid)list.append(reviewRow(r,canApprove,web));c.append(list);return c;
 }
@@ -100,6 +101,7 @@ function settingsCard(v,dir){
   e.preventDefault();
   const maxBytes=mb.value===initialMb&&Number.isSafeInteger(originalBytes)?originalBytes:Number(mb.value)*1048576;
   const body={revision:v.revision,submit_channel_id:submit.value,announce_channel_id:announce.value,team_channel_id:team.value,license_url:license.value.trim(),poll_hours:Number(hours.value),max_upload_bytes:maxBytes};
+  if(!body.license_url.startsWith('https://'))return status('Die Lizenzseite muss mit https:// beginnen.');
   if(!Number.isSafeInteger(body.poll_hours)||!Number.isSafeInteger(body.max_upload_bytes)||body.max_upload_bytes<=0)return status('Zahlen prüfen.');
   if(!body.submit_channel_id||!body.announce_channel_id){
    if(!dir)return status('Bitte Kanäle wählen. Die Kanalliste lädt gerade nicht, bitte später neu laden.');
@@ -150,10 +152,10 @@ function permissionCard(v,dir){
 function messageLink(value,dm){const m=/^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(@me|\d{1,20})\/(\d{1,20})\/(\d{1,20})\/?$/.exec(String(value??'').trim());return m&&m[1]===(dm?'@me':guild)?{channel_id:m[2],message_id:m[3]}:null;}
 function problemsCard(uncertain,dlq){
  if(!uncertain&&!dlq)return unavailable('Probleme');
- const partial=!uncertain||!dlq;
- const items=(uncertain||[]).filter(r=>typeof r.operation==='string'&&Number.isSafeInteger(r.generation)),jobs=(dlq||[]).filter(r=>uuid(r.event_id));
+ const partial=!uncertain||!dlq,more=!!uncertain?.more||!!dlq?.more;
+ const items=(uncertain?.items||[]).filter(r=>typeof r.operation==='string'&&Number.isSafeInteger(r.generation)),jobs=(dlq?.items||[]).filter(r=>uuid(r.event_id));
  const total=items.length+jobs.length;
- const c=card('Probleme',total?chip(String(total),'bad'):partial?chip('Unvollständig','warn'):chip('Keine','ok'));
+ const c=card('Probleme',total?chip(counted(total,more),'bad'):partial?chip('Unvollständig','warn'):chip('Keine','ok'));
  if(partial)c.append(node('p','Ein Teil der Problemliste lässt sich gerade nicht laden.',{class:'warn'}));
  if(!total){if(!partial)c.append(node('p','Alles läuft.',{class:'hint'}));return c;}
  const list=node('ul',null,{class:'list'});
@@ -180,15 +182,15 @@ async function loadReview(cap,n){
  const votes=cap.vote===true?settle(request('/community-clips/studio/vote/api/contests')):null;
  if(native){
   const r=await native;if(n!==epoch)return null;
-  out.push(section('Discord',r,v=>reviewCard('Discord',v.items||[],cap.approve===true,false)));
+  out.push(section('Discord',r,v=>reviewCard('Discord',v.items||[],cap.approve===true,false,v.more===true)));
   const w=await web;if(n!==epoch)return null;
-  out.push(w?section('Website',{v:w},v=>reviewCard('Website',v.items||[],cap.approve===true,true)):unavailable('Website'));
+  out.push(w?section('Website',{v:w},v=>reviewCard('Website',v.items||[],cap.approve===true,true,v.more===true)):unavailable('Website'));
  }
  if(votes){const r=await votes;if(n!==epoch)return null;out.push(section('Abstimmungen',r,v=>{const holder=node('div');mountVoteManagement(holder,v,{mutate});return [...holder.children];}));}
  return out.flat();
 }
 const part=x=>x&&typeof x==='object'&&typeof x.state==='string'?x:{state:'error'};
-const listOf=x=>x.state==='ok'||x.state==='empty'?(Array.isArray(x.data?.items)?x.data.items:[]):null;
+const listOf=x=>x.state==='ok'||x.state==='empty'?{items:Array.isArray(x.data?.items)?x.data.items:[],more:x.data?.more===true}:null;
 function overviewSection(title,x,render){
  if(x.state==='forbidden')return null;
  if(x.state==='ok'||x.state==='empty')return section(title,{v:x.data},render);
@@ -227,11 +229,13 @@ async function load(){
   if(n!==epoch)return;
   if(e?.status===401){signedOut();return;}
   if(ownerMode&&e?.status===403){reset();status('Dieser Bereich ist nur für den Owner.');return;}
-  failed=true;status($('content').children.length?'Aktualisierung fehlgeschlagen. Angezeigt wird der letzte Stand.':'Laden fehlgeschlagen. Seite neu laden.');
+  failed=true;status(ownerMode?'Aktualisierung fehlgeschlagen. Bitte Seite neu laden.':$('content').children.length?'Aktualisierung fehlgeschlagen. Angezeigt wird der letzte Stand.':'Laden fehlgeschlagen. Seite neu laden.');
  }finally{if(loading===n){loading=0;lost=false;}}
 }
 const engaged=()=>$('content').contains(document.activeElement)||!!document.querySelector('#content video,#content input:checked');
 const idle=()=>!ownerMode&&!busy&&!document.hidden&&!engaged();
-const poll=async()=>{if(idle())await refresh();timer=setTimeout(poll,25000);};
-if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){if(loading){lost=true;loading=0;}epoch++;stopVideos();}else if(lost&&!busy){lost=false;refresh();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
+let loop=0;
+const poll=async t=>{if(t!==loop)return;if(idle())await refresh();if(t===loop)timer=setTimeout(()=>poll(t),25000);};
+const restart=()=>{clearTimeout(timer);const t=++loop;timer=setTimeout(()=>poll(t),25000);};
+if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){if(loading){lost=true;loading=0;}epoch++;stopVideos();}else if((lost||failed)&&!busy){lost=false;refresh();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;loop++;clearTimeout(timer);});addEventListener('pageshow',e=>{if(!e.persisted)return;restart();if(!busy)refresh();});await refresh();restart();}
 else status('Ungültiger Community-Pfad');

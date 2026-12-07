@@ -5,7 +5,7 @@ const ISSUE={dead_letters:'Fehlgeschlagene Aufträge',rights_incidents:'Offene R
 const KIND={'grant.revoked':'Rechte zurückgezogen','clip.blocked':'Clip gesperrt','project.blocked':'Projekt gesperrt','publication.failed':'Veröffentlichung fehlgeschlagen','publication.uncertain':'Veröffentlichung unklar','rights.incident':'Rechte-Sperre','operations.alert':'Betriebsproblem'};
 const DELIVERY={uncertain:['Zustellung unklar','warn'],dead_letter:['Nicht zugestellt','bad'],pending:['Wird zugestellt',null]};
 const guild=/^[1-9][0-9]{0,19}$/.test($('team').dataset.guild)?$('team').dataset.guild:null;
-let busy=false,epoch=0,timer;
+let busy=false,again=false,acking=false,note='',epoch=0,timer,loop=0;
 async function req(path,method='GET',csrf){
  const headers={Accept:'application/json'};
  if(csrf)headers['X-CSRF-Token']=csrf;
@@ -13,12 +13,12 @@ async function req(path,method='GET',csrf){
  if(!r.ok)throw new Error('HTTP '+r.status);
  return r.status===204?null:await r.json();
 }
-const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
+const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',year:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
 const gb=v=>{const n=Number(v);return Number.isFinite(n)?(n/1073741824).toLocaleString('de-DE',{maximumFractionDigits:1})+' GB':'';};
 function tabs(cap,enabled){
  if(!guild)return;
  const base='/community-clips/'+guild+'/',on=enabled===true;
- const list=[['Studio',base,on&&cap.read],['Prüfen',base+'ops.html',on&&(cap.review||cap.vote)],['Team','/community-clips/team/',true],['Owner',base+'ops.html?owner',cap.configure||cap.roles_manage]];
+ const list=[['Studio',base,on&&cap.read],['Prüfen',base+'ops.html',on&&(cap.review||cap.vote)],['Team','/community-clips/team/',cap.team_read],['Owner',base+'ops.html?owner',cap.configure||cap.roles_manage]];
  $('operations').replaceChildren(...list.filter(t=>t[2]===true).map(([label,href])=>{const a=el('a',label,{href});if(label==='Team')a.setAttribute('aria-current','page');return a;}));
 }
 async function loadTabs(){
@@ -39,7 +39,7 @@ function renderHealth(data){
   $('health').append(fact('Speicher',gb(used)+' von '+gb(total),m));
  }
 }
-function renderAlerts(data,csrf,n){
+function renderAlerts(data,csrf){
  const open=data.alerts.filter(a=>!a.acknowledged_at),done=data.alerts.filter(a=>a.acknowledged_at);
  const total=Number.isSafeInteger(data.health?.unacknowledged)?data.health.unacknowledged:open.length;
  $('count').append(total?chip(total+' offen','warn'):chip('Keine offen'));
@@ -53,11 +53,11 @@ function renderAlerts(data,csrf,n){
   else if(data.can_ack===true){
    const b=el('button','Gesehen',{type:'button',class:'b'});
    b.onclick=async()=>{
-    if(busy||document.hidden||n!==epoch)return;
-    busy=true;b.disabled=true;
-    try{await req('team/inbox/'+encodeURIComponent(a.alert_id)+'/ack','POST',csrf);$('status').textContent='';}
-    catch{$('status').textContent='Konnte nicht gespeichert werden. Bitte erneut versuchen.';}
-    finally{busy=false;await refresh();}
+    if(acking||document.hidden||!b.isConnected)return;
+    acking=true;b.disabled=true;
+    try{await req('team/inbox/'+encodeURIComponent(a.alert_id)+'/ack','POST',csrf);}
+    catch{note='Konnte nicht gespeichert werden. Bitte erneut versuchen.';$('status').textContent=note;}
+    finally{acking=false;await refresh();}
    };
    right.append(b);
   }
@@ -65,17 +65,22 @@ function renderAlerts(data,csrf,n){
  }
 }
 async function refresh(){
- if(busy||document.hidden)return;
- busy=true;const n=++epoch;
+ if(document.hidden)return;
+ if(busy){again=true;return;}
+ busy=true;again=false;const n=++epoch;
  try{
   const [{csrf_token},{data}]=await Promise.all([req('studio/session'),req('team/inbox')]);
   if(n!==epoch||document.hidden)return;
-  reset();$('status').textContent='';renderHealth(data);renderAlerts(data,csrf_token,n);
+  reset();$('status').textContent=note;renderHealth(data);renderAlerts(data,csrf_token);
  }catch{if(n===epoch){reset();$('status').textContent='Team-Bereich gerade nicht erreichbar.';}}
- finally{busy=false;}
+ finally{busy=false;if(again)refresh();}
 }
+const dismiss=()=>{if(!note)return;if($('status').textContent===note)$('status').textContent='';note='';};
+for(const type of ['pointerdown','keydown'])addEventListener(type,dismiss,{capture:true});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();}else refresh();});
-const poll=async()=>{await refresh();timer=setTimeout(poll,25000);};
-addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);reset();});
+const poll=async t=>{if(t!==loop)return;await refresh();if(t===loop)timer=setTimeout(()=>poll(t),25000);};
+const start=()=>{clearTimeout(timer);poll(++loop);};
+addEventListener('pagehide',()=>{epoch++;loop++;clearTimeout(timer);reset();});
+addEventListener('pageshow',e=>{if(e.persisted)start();});
 loadTabs();
-await poll();
+start();

@@ -1,3 +1,4 @@
+import {when} from './api.mjs';
 const operations=new Map();
 export function mountPublicationControl(root,id,csrf,cap,isCurrent,refresh){
   if(!/^[0-9a-f-]{36}$/i.test(id)||!cap?.read)return;
@@ -24,7 +25,7 @@ export function mountPublicationControl(root,id,csrf,cap,isCurrent,refresh){
   void (async()=>{try{
     const v=await request();if(!valid())return;
     if(!Number.isSafeInteger(v?.revision)||v.revision<0||!Number.isSafeInteger(v.generation)||v.generation<0||!Array.isArray(v.allowed_actions))throw Error('Status unklar');
-    status.textContent=typeof v.scheduled_at==='string'?'Geplant für '+new Date(v.scheduled_at).toLocaleString('de-DE',{day:'numeric',month:'numeric',year:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr':'';
+    status.textContent=typeof v.scheduled_at==='string'?'Geplant für '+when(v.scheduled_at):'';
     if(entry.pending){status.textContent='Letzte Aktion nicht bestätigt. Erst erneut senden, dann weiter.';const b=node('button','Erneut senden');b.type='button';b.onclick=()=>void send(entry.pending?.command);controls.append(b);return;}
     const base={revision:v.revision,generation:v.generation};
     for(const [action,label,permission] of [['approve','Freigeben','approve'],['schedule','Termin planen','schedule'],['reschedule','Termin ändern','schedule'],['cancel','Abbrechen','schedule']]){

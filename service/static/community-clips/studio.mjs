@@ -74,17 +74,17 @@ async function refreshInner(force=false){
   if(st.busy)return;
   const epoch=st.epoch, req=++st.readEpoch;
   try{
-    const early=Promise.all([api.request('/creators'),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
+    const who=api.request('/creators').catch(()=>null);
+    const early=Promise.all([readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
     early.catch(()=>{});
     const boot=await api.request('/dashboard');
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
     if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
-    const [who,p,x]=await early;
+    const [p,x]=await early,listed=await who;
     if(epoch!==st.epoch||req!==st.readEpoch)return;
-    const known=creatorList(who);
-    if(st.filters.creator&&!known.has(st.filters.creator)){delete st.filters.creator;$('filters').elements.creator.value='';}
+    const known=listed?creatorList(listed):new Map(creators);
     const c=await readPages('/clips',st.filters,st.clipPages);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const creatorsChanged=JSON.stringify([...creators])!==JSON.stringify([...known]);
@@ -126,7 +126,8 @@ function creatorList(v){const m=new Map();for(const r of Array.isArray(v?.items)
 function syncCreators(){
   const s=$('filters').elements.creator,current=st.filters.creator||'';
   s.replaceChildren(node('option','Alle',{value:''}),...[...creators].sort((a,b)=>a[1].localeCompare(b[1],'de')).map(([id,name])=>node('option',name,{value:id})));
-  s.value=creators.has(current)?current:'';
+  if(current&&!creators.has(current))s.append(node('option','Gewählter Streamer',{value:current}));
+  s.value=current;
 }
 function renderClips(){
   clear('clips');syncCreators();
@@ -338,7 +339,8 @@ function renderPublication(panel,pub,clips){
   const epoch=st.epoch;
   mountPublicationControl(section,pub.publication_id,api.csrf,st.boot.capabilities,()=>st.epoch===epoch&&st.boot?.capabilities?.read===true&&!st.stale&&!st.busy&&!st.pending&&!st.recoveredKey,()=>refresh(true));
 }
-$('filters').addEventListener('submit',e=>{e.preventDefault();if(st.pending||st.busy)return;if((st.dirty||st.itemDrafts.size)&&!window.confirm('Lokalen Entwurf verwerfen?'))return;st.itemDrafts.clear();const f=new FormData(e.target);st.filters={};for(const k of ['creator','editorial','rights','provider','tag'])if(f.get(k))st.filters[k]=f.get(k);if(f.get('date'))st.filters.date=f.get('date')+'T00:00:00Z';st.filters.search=String(f.get('search')||'');st.clipPages=1;st.selected.clear();st.dirty=false;refresh(true);});
+function showFilters(){const f=$('filters').elements;syncCreators();for(const k of ['editorial','rights','provider','tag','search'])f[k].value=st.filters[k]||'';f.date.value=(st.filters.date||'').slice(0,10);}
+$('filters').addEventListener('submit',e=>{e.preventDefault();if(st.pending||st.busy)return showFilters();if((st.dirty||st.itemDrafts.size)&&!window.confirm('Lokalen Entwurf verwerfen?'))return showFilters();st.itemDrafts.clear();const f=new FormData(e.target);st.filters={};for(const k of ['creator','editorial','rights','provider','tag'])if(f.get(k))st.filters[k]=f.get(k);if(f.get('date'))st.filters.date=f.get('date')+'T00:00:00Z';st.filters.search=String(f.get('search')||'');st.clipPages=1;st.selected.clear();st.dirty=false;refresh(true);});
 $('filters').addEventListener('change',e=>{if(e.target.tagName==='SELECT'||e.target.type==='date')$('filters').requestSubmit();});
 $('filters').elements.search.addEventListener('search',()=>{if(!$('filters').elements.search.value)$('filters').requestSubmit();});
 async function more(which){if(st.busy||st.pending||st.stale)return;const epoch=st.epoch,req=++st.readEpoch;try{const clips=which==='clips',cursor=clips?st.clipCursor:st.projectCursor;if(!cursor)return;const p=listPage(await api.list('/'+which,clips?st.filters:{},cursor));if(p.items.some(r=>r.guild_id!==api.guild))throw new ApiError(403);if(epoch!==st.epoch||req!==st.readEpoch)return;if(clips){st.clips=mergePage(st.clips,p.items,'clip_id');st.clipCursor=p.next_cursor;st.clipPages++;renderClips();}else{st.projects=mergePage(st.projects,p.items,'project_id');st.projectCursor=p.next_cursor;st.projectPages++;renderProjects();}}catch(e){report(e);}}
