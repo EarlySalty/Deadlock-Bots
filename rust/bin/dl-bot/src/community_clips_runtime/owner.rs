@@ -439,6 +439,7 @@ fn permission_error(e: a::contract::Error) -> Response {
 async fn permission_tx(
     r: &Runtime,
     s: &VerifiedSession,
+    write: bool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, a::contract::Error> {
     use a::{
         contract::Error,
@@ -461,11 +462,18 @@ async fn permission_tx(
         }
     })?;
     let mut tx = r.pool.begin().await.map_err(|_| Error::Storage)?;
-    sqlx::query("SELECT community_clips.lock_privacy_fence()")
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| Error::Storage)?;
-    sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
+    if write {
+        sqlx::query("SELECT community_clips.lock_privacy_fence()")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
+    }
+    let settings = if write {
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE"
+    } else {
+        "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1"
+    };
+    sqlx::query(settings)
         .bind(&r.guild)
         .fetch_optional(&mut *tx)
         .await
@@ -479,7 +487,7 @@ async fn permissions(
     Extension(s): Extension<VerifiedSession>,
 ) -> Response {
     use a::contract::Error;
-    let mut tx = match permission_tx(&r, &s).await {
+    let mut tx = match permission_tx(&r, &s, false).await {
         Ok(tx) => tx,
         Err(e) => return permission_error(e),
     };
@@ -528,7 +536,7 @@ async fn replace_permissions(
             return permission_error(Error::Invalid);
         }
     }
-    let mut tx = match permission_tx(&r, &s).await {
+    let mut tx = match permission_tx(&r, &s, true).await {
         Ok(tx) => tx,
         Err(e) => return permission_error(e),
     };
