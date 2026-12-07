@@ -46,7 +46,7 @@ async fn prospective_reimport_generation_consent_and_revocation() {
             bytes: 16,
             sha256: "a".repeat(64),
         },
-        credit: Credit {
+        credit: Credit::Named {
             name: "fixture".into(),
             platform: "discord".into(),
             profile_url: None,

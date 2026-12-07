@@ -60,6 +60,7 @@ function editable(e,allowed){e.dataset.write='1';e.disabled=!allowed;e.addEventL
 function focusKey(){const e=document.activeElement;return e?.dataset?.focusKey||null;}
 function restoreFocus(key){if(key)for(const e of $('content').querySelectorAll('[data-focus-key]'))if(e.dataset.focusKey===key&&!e.disabled){e.focus({preventScroll:true});break;}}
 function keyed(e,key){e.dataset.focusKey=key;return e;}
+function creditText(c){return c?.credit?.opt_out===true?'Keine Namensnennung gewünscht':c?.credit?.name;}
 function clipLabel(c){return c?.rights==='active'?(c.source?.title||c.credit?.name||'Clip'):'Clip (Rechte gesperrt)';}
 function listPage(p){if(!Array.isArray(p?.items)||p.next_cursor!=null&&!uuid(p.next_cursor))throw new Error('list');return p;}
 async function readPages(path,filters,count){let cursor=null,items=[];for(let i=0;i<count;i++){const p=listPage(await api.list(path,filters,cursor));items=mergePage(items,p.items,path==='/clips'?'clip_id':'project_id');cursor=p.next_cursor;if(!cursor)break;}return {items,next_cursor:cursor};}
@@ -113,7 +114,7 @@ function renderClips(){
   if(!visible.length)$('clips').append(node('p','Keine Clips in dieser Ansicht.'));
   for(const c of visible){
     if(!uuid(c.clip_id)||!revision(c.revision))continue;
-    const card=node('article');const active=c.rights==='active';card.append(node('h3',clipLabel(c)),node('p',[active?c.credit?.name:null,c.provider,c.editorial,c.rights,c.asset].filter(Boolean).join(' · '),{class:active?'muted':'warning'}));
+    const card=node('article');const active=c.rights==='active';card.append(node('h3',clipLabel(c)),node('p',[active?creditText(c):null,c.provider,c.editorial,c.rights,c.asset].filter(Boolean).join(' · '),{class:active?'muted':'warning'}));
     if(active&&c.source){const s=c.source;card.append(node('p',[s.created_at?new Date(s.created_at).toLocaleDateString('de-DE'):null,s.duration_ms?Math.round(s.duration_ms/1000)+' s':null,s.width&&s.height?s.width+' × '+s.height+(c.asset==='ready'?'':' (Metadaten, nativ nicht bestätigt)'):'Auflösung nicht bestätigt'].filter(Boolean).join(' · ')));}
     const [l,cb]=check('Clip auswählen',st.selected.has(c.clip_id));cb.dataset.write='1';cb.disabled=!canEdit();cb.addEventListener('change',()=>{if(cb.checked)st.selected.add(c.clip_id);else st.selected.delete(c.clip_id);renderBulk();});card.append(l);
     const buttons=group();

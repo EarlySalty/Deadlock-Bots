@@ -18,6 +18,25 @@ fn video_id_ok(s: &str) -> bool {
 fn clean_line(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
+fn credit_line(number: usize, raw: &Value) -> Result<String, Error> {
+    match Credit::deserialize(raw).map_err(|_| Error::Rights)? {
+        Credit::Named {
+            name,
+            platform,
+            profile_url,
+        } => {
+            if !clean_line(&name, 150)
+                || !clean_line(&platform, 32)
+                || profile_url.as_deref().is_some_and(|u| !https_link(u))
+            {
+                return Err(Error::Rights);
+            }
+            let suffix = profile_url.map(|u| format!(" – {u}")).unwrap_or_default();
+            Ok(format!("{number}. {name} ({platform}){suffix}"))
+        }
+        Credit::OptedOut => Ok(format!("{number}. Ohne Namensnennung")),
+    }
+}
 fn https_link(s: &str) -> bool {
     s.starts_with("https://")
         && s.len() <= 512
@@ -93,21 +112,11 @@ pub(crate) async fn queue(
     {
         return Err(Error::Rights);
     }
-    let mut credits = Vec::new();
-    for (n, i) in items.iter().enumerate() {
-        let credit = &i["credit"];
-        let name = credit["name"].as_str().ok_or(Error::Rights)?;
-        let platform = credit["platform"].as_str().ok_or(Error::Rights)?;
-        let url = credit["profile_url"].as_str();
-        if !clean_line(name, 150)
-            || !clean_line(platform, 32)
-            || url.is_some_and(|u| !https_link(u))
-        {
-            return Err(Error::Rights);
-        }
-        let suffix = url.map(|u| format!(" – {u}")).unwrap_or_default();
-        credits.push(format!("{}. {} ({}){}", n + 1, name, platform, suffix));
-    }
+    let credits = items
+        .iter()
+        .enumerate()
+        .map(|(n, i)| credit_line(n + 1, &i["credit"]))
+        .collect::<Result<Vec<_>, _>>()?;
     let description = format!(
         "{}\n\n{}\n{}\n\nCredits:\n{}\n\nStimme für deinen Lieblingsclip in der Community ab.\n{}",
         req.intro.as_deref().unwrap_or(""),
@@ -1700,4 +1709,27 @@ async fn lease(
         return Err(Error::Rights);
     }
     Ok(row)
+}
+#[cfg(test)]
+mod credit_line_tests {
+    use super::credit_line;
+    use serde_json::json;
+    #[test]
+    fn opted_out_credit_line_has_no_name() {
+        assert_eq!(
+            credit_line(3, &json!({"opt_out": true})).ok().as_deref(),
+            Some("3. Ohne Namensnennung")
+        );
+        assert_eq!(
+            credit_line(
+                1,
+                &json!({"name":"Nani","platform":"twitch","profile_url":null})
+            )
+            .ok()
+            .as_deref(),
+            Some("1. Nani (twitch)")
+        );
+        assert!(credit_line(1, &json!({})).is_err());
+        assert!(credit_line(1, &json!({"opt_out": true, "name": "Nani"})).is_err());
+    }
 }

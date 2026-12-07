@@ -1,6 +1,6 @@
 use super::{CanonicalSubmission, ReviewedAsset, Submission};
 use crate::{
-    contract::Error,
+    contract::{Credit, Error},
     rights::{attestation::RightsAttestation, Actor, DEADLOCK_GAME_ID},
     store::{db, valid_key, Store},
 };
@@ -25,9 +25,18 @@ fn valid_input(input: &Submission) -> Result<Uuid, Error> {
         || input.source.provider != "upload"
         || input.source.source_id.is_some()
         || input.source.url.is_some()
-        || !super::valid_text(&input.credit.name, 150)
-        || !super::valid_text(&input.credit.platform, 32)
-        || input.credit.profile_url.is_some()
+        || !match &input.credit {
+            Credit::Named {
+                name,
+                platform,
+                profile_url,
+            } => {
+                super::valid_text(name, 150)
+                    && super::valid_text(platform, 32)
+                    && profile_url.is_none()
+            }
+            Credit::OptedOut => false,
+        }
     {
         return Err(Error::Rights);
     }

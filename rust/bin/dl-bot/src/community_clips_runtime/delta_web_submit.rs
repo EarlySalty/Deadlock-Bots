@@ -51,8 +51,12 @@ pub struct Intent {
     pub third_party_rights: bool,
     pub music_cleared: bool,
     pub scope_confirmed: bool,
+    #[serde(default)]
     pub credit_name: String,
+    #[serde(default)]
     pub credit_platform: String,
+    #[serde(default)]
+    pub credit_opt_out: bool,
     pub source: Source,
 }
 #[derive(Debug, Serialize)]
@@ -194,6 +198,13 @@ pub(in crate::community_clips_runtime) async fn fresh_actor(
 fn bounded(v: &str, n: usize) -> bool {
     !v.trim().is_empty() && v.chars().count() <= n && !v.chars().any(char::is_control)
 }
+fn credit_ok(intent: &Intent) -> bool {
+    if intent.credit_opt_out {
+        intent.credit_name.trim().is_empty() && intent.credit_platform.trim().is_empty()
+    } else {
+        bounded(&intent.credit_name, 100) && bounded(&intent.credit_platform, 32)
+    }
+}
 fn decimal(v: &str) -> Option<u64> {
     v.parse::<u64>().ok().filter(|n| n.to_string() == v)
 }
@@ -231,8 +242,7 @@ pub(super) fn validate(intent: &Intent, cfg: &Configuration) -> Result<(), PortE
         || !intent.third_party_rights
         || !intent.music_cleared
         || !intent.scope_confirmed
-        || !bounded(&intent.credit_name, 100)
-        || !bounded(&intent.credit_platform, 32)
+        || !credit_ok(intent)
     {
         return Err(Error::Invalid.into());
     }
@@ -429,5 +439,40 @@ mod tests {
         assert_eq!(offset(&h).unwrap(), 0);
         h.append("upload-offset", "1".parse().unwrap());
         assert!(offset(&h).is_err());
+    }
+    fn intent(credit: serde_json::Value) -> Intent {
+        let mut v = serde_json::json!({
+            "operation_id": Uuid::new_v4(), "license_version": "ddc-v1", "policy_revision": 1,
+            "wording_hash": "0".repeat(64), "age_18": true, "rights_confirmed": true,
+            "third_party_rights": true, "music_cleared": true, "scope_confirmed": true,
+            "source": {"kind": "link", "provider": "twitch", "url": "https://clips.twitch.tv/Fixture"}
+        });
+        for (k, x) in credit.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+    #[test]
+    fn credit_opt_out_contract() {
+        let absent =
+            intent(serde_json::json!({"credit_name": "Nani", "credit_platform": "twitch"}));
+        assert!(!absent.credit_opt_out);
+        assert!(credit_ok(&absent));
+        assert!(!credit_ok(&intent(serde_json::json!({}))));
+        assert!(!credit_ok(&intent(
+            serde_json::json!({"credit_name": "Nani", "credit_opt_out": false})
+        )));
+        assert!(credit_ok(&intent(
+            serde_json::json!({"credit_opt_out": true})
+        )));
+        assert!(credit_ok(&intent(serde_json::json!(
+            {"credit_name": " ", "credit_platform": "", "credit_opt_out": true}
+        ))));
+        assert!(!credit_ok(&intent(
+            serde_json::json!({"credit_name": "Nani", "credit_opt_out": true})
+        )));
+        assert!(!credit_ok(&intent(
+            serde_json::json!({"credit_platform": "twitch", "credit_opt_out": true})
+        )));
     }
 }

@@ -160,13 +160,18 @@ pub async fn submit_attested(
             .all(|b| b.is_ascii_lowercase() || b == b'_')
         || !valid_text(&resolved.source_id, 256)
         || !valid_text(&resolved.title, 500)
-        || !valid_text(&resolved.credit.name, 150)
-        || !valid_text(&resolved.credit.platform, 32)
-        || resolved
-            .credit
-            .profile_url
-            .as_deref()
-            .is_some_and(|s| !valid_url(s))
+        || !match &resolved.credit {
+            Credit::Named {
+                name,
+                platform,
+                profile_url,
+            } => {
+                valid_text(name, 150)
+                    && valid_text(platform, 32)
+                    && profile_url.as_deref().is_none_or(valid_url)
+            }
+            Credit::OptedOut => true,
+        }
         || resolved
             .source_uri
             .as_deref()

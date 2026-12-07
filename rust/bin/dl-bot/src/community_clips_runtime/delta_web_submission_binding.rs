@@ -649,10 +649,14 @@ impl SubmissionPort for Binding {
         };
         let input = intent::Input {
             source,
-            credit: Credit {
-                name: i.credit_name,
-                platform: i.credit_platform,
-                profile_url: None,
+            credit: if i.credit_opt_out {
+                Credit::OptedOut
+            } else {
+                Credit::Named {
+                    name: i.credit_name,
+                    platform: i.credit_platform,
+                    profile_url: None,
+                }
             },
             attestation: proof,
         };

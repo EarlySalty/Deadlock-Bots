@@ -10,11 +10,75 @@ use std::{
 use uuid::Uuid;
 use zip::{write::FileOptions, ZipWriter};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Credit {
-    pub name: String,
-    pub platform: String,
-    pub profile_url: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "CreditRecord")]
+pub enum Credit {
+    Named {
+        name: String,
+        platform: String,
+        profile_url: Option<String>,
+    },
+    OptedOut,
+}
+#[derive(Deserialize)]
+struct CreditRecord {
+    name: Option<String>,
+    platform: Option<String>,
+    #[serde(default)]
+    profile_url: Option<String>,
+    #[serde(default)]
+    opt_out: bool,
+}
+impl TryFrom<CreditRecord> for Credit {
+    type Error = &'static str;
+    fn try_from(r: CreditRecord) -> std::result::Result<Self, Self::Error> {
+        let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+        if r.opt_out {
+            if !blank(&r.name) || !blank(&r.platform) || r.profile_url.is_some() {
+                return Err("opted-out credit carries a name");
+            }
+            return Ok(Self::OptedOut);
+        }
+        Ok(Self::Named {
+            name: r.name.ok_or("credit name missing")?,
+            platform: r.platform.ok_or("credit platform missing")?,
+            profile_url: r.profile_url,
+        })
+    }
+}
+const NO_CREDIT: &str = "Keine Namensnennung gewünscht";
+fn credit_row(number: usize, credit: &Credit, clip: Uuid) -> String {
+    match credit {
+        Credit::Named {
+            name,
+            platform,
+            profile_url,
+        } => format!(
+            "{},{},{},{},{}\r\n",
+            number,
+            csv(name),
+            csv(platform),
+            csv(profile_url.as_deref().unwrap_or("")),
+            clip
+        ),
+        Credit::OptedOut => format!("{},{},\"\",\"\",{}\r\n", number, csv(NO_CREDIT), clip),
+    }
+}
+fn description_line(number: usize, credit: &Credit) -> String {
+    match credit {
+        Credit::Named {
+            name,
+            platform,
+            profile_url,
+        } => format!(
+            "{:03} – {} ({}) {}\n",
+            number,
+            name,
+            platform,
+            profile_url.as_deref().unwrap_or("")
+        ),
+        Credit::OptedOut => format!("{number:03} – Ohne Namensnennung\n"),
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Item {
@@ -185,23 +249,9 @@ pub fn build_zip(
                 .large_file(true),
         )?;
         io::copy(&mut r, &mut z)?;
-        let profile = i.credit.profile_url.as_deref().unwrap_or("");
-        credits.push_str(&format!(
-            "{},{},{},{},{}\r\n",
-            n + 1,
-            csv(&i.credit.name),
-            csv(&i.credit.platform),
-            csv(profile),
-            i.clip_id
-        ));
+        credits.push_str(&credit_row(n + 1, &i.credit, i.clip_id));
         notes.push_str(&format!("{:03}: {}\n", n + 1, i.note));
-        description.push_str(&format!(
-            "{:03} – {} ({}) {}\n",
-            n + 1,
-            i.credit.name,
-            i.credit.platform,
-            profile
-        ));
+        description.push_str(&description_line(n + 1, &i.credit));
     }
     description.push_str(&format!(
         "\nWelcher Clip war dein Favorit?\n{}",
@@ -370,5 +420,30 @@ impl Signer {
         }
         Self::gate(&claim, gate)?;
         Ok(claim)
+    }
+}
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+    #[test]
+    fn opted_out_credit_renders_no_name() -> std::result::Result<(), serde_json::Error> {
+        let clip = Uuid::nil();
+        let out: Credit = serde_json::from_value(serde_json::json!({"opt_out": true}))?;
+        assert_eq!(out, Credit::OptedOut);
+        assert_eq!(
+            credit_row(2, &out, clip),
+            format!("2,\"Keine Namensnennung gewünscht\",\"\",\"\",{clip}\r\n")
+        );
+        assert_eq!(description_line(2, &out), "002 – Ohne Namensnennung\n");
+        let named: Credit = serde_json::from_value(
+            serde_json::json!({"name": "Nani", "platform": "twitch", "profile_url": null}),
+        )?;
+        assert!(description_line(1, &named).contains("Nani (twitch)"));
+        assert!(serde_json::from_value::<Credit>(
+            serde_json::json!({"name": "Nani", "platform": "twitch", "opt_out": true})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<Credit>(serde_json::json!({})).is_err());
+        Ok(())
     }
 }

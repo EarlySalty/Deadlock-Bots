@@ -47,7 +47,7 @@ export function publishBody(project,clips,form,settings,uploads){
   return {revision:project.revision,upload_id:v.upload_id,thumbnail_upload_id:t?t.upload_id:null,title:form.title,intro:form.intro||null,confirmed_item_ids:items.map(i=>i.item_id),target_channel_ref:form.target_channel_ref,visibility:form.visibility,scheduled_at:form.scheduled_at||null,checklist:form.checklist};
 }
 export function description(project,clips,settings,intro=''){
-  const credits=ordered(project).filter(i=>i.included).map((i,n)=>{const c=clips.get(i.clip_id)?.credit||{};return (n+1)+'. '+(c.name||'—')+' ('+(c.platform||'—')+')'+(c.profile_url?' – '+c.profile_url:'');});
+  const credits=ordered(project).filter(i=>i.included).map((i,n)=>{const c=clips.get(i.clip_id)?.credit||{};if(c.opt_out===true)return (n+1)+'. Ohne Namensnennung';return (n+1)+'. '+(c.name||'—')+' ('+(c.platform||'—')+')'+(c.profile_url?' – '+c.profile_url:'');});
   return intro+'\n\n'+(settings.community_pitch||'[Community-Pitch fehlt]')+'\n'+(settings.invite_url||'[Invite fehlt]')+'\n\nCredits:\n'+credits.join('\n')+'\n\nStimme für deinen Lieblingsclip in der Community ab.\n'+(settings.standard_hashtags||[]).join(' ');
 }
 export async function transfer(file, session, port, onProgress=()=>{}) {

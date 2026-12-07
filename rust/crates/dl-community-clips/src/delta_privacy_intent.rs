@@ -256,9 +256,14 @@ async fn creator_for(
     input.attestation.validate(&cfg.license_version)?;
     if input.attestation.policy_revision != cfg.license_policy_revision
         || input.attestation.wording_hash != cfg.wording_hash
-        || !bounded(&input.credit.name, 150)
-        || !bounded(&input.credit.platform, 32)
-        || input.credit.profile_url.is_some()
+        || !match &input.credit {
+            Credit::Named {
+                name,
+                platform,
+                profile_url,
+            } => bounded(name, 150) && bounded(platform, 32) && profile_url.is_none(),
+            Credit::OptedOut => true,
+        }
     {
         return Err(Error::Rights);
     }

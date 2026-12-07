@@ -2077,3 +2077,46 @@ async fn actor_and_creator_minimization_are_independent_and_preserve_evidence() 
     tx.commit().await.unwrap();
     assert_eq!(evidence::minimize_erased_batch(pool, 100).await.unwrap(), 0);
 }
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn credit_opt_out_snapshot_carries_no_name() {
+    use serde_json::json;
+    let db = dl_central_db::test_pool().await.unwrap();
+    let pool = db.pool();
+    setup(pool, "123").await;
+    let a = actor("123");
+    let grant = fixture_grant(
+        pool,
+        &a,
+        GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        },
+        "opt-out-grant",
+    )
+    .await;
+    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title) VALUES('123','twitch','opt-out','123','2132205352',now(),'t')").execute(pool).await.unwrap();
+    let insert = |credit: serde_json::Value| {
+        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','opt-out',$2,$3,'active','inbox','metadata')").bind(Uuid::new_v4()).bind(grant).bind(credit).execute(pool)
+    };
+    assert!(insert(json!({"opt_out": true})).await.is_ok());
+    assert!(insert(json!({})).await.is_ok());
+    assert!(
+        insert(json!({"name":"Nani","platform":"twitch","profile_url":null}))
+            .await
+            .is_ok()
+    );
+    for bad in [
+        json!({"opt_out": true, "name": "Nani"}),
+        json!({"opt_out": true, "platform": "twitch"}),
+        json!({"opt_out": false, "name": "Nani", "platform": "twitch"}),
+    ] {
+        let err = insert(bad).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.constraint()),
+            Some("guild_clips_credit_opt_out_anonymous")
+        );
+    }
+}

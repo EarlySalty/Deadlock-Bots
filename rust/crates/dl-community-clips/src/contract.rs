@@ -149,11 +149,68 @@ pub struct Source {
     pub source_uri: String,
     pub media_ref: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Credit {
-    pub name: String,
-    pub platform: String,
-    pub profile_url: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "CreditRecord")]
+pub enum Credit {
+    Named {
+        name: String,
+        platform: String,
+        profile_url: Option<String>,
+    },
+    OptedOut,
+}
+#[derive(Deserialize)]
+struct CreditRecord {
+    name: Option<String>,
+    platform: Option<String>,
+    #[serde(default)]
+    profile_url: Option<String>,
+    #[serde(default)]
+    opt_out: bool,
+}
+#[derive(Serialize)]
+struct NamedCredit<'a> {
+    name: &'a str,
+    platform: &'a str,
+    profile_url: &'a Option<String>,
+}
+#[derive(Serialize)]
+struct OptedOutCredit {
+    opt_out: bool,
+}
+impl TryFrom<CreditRecord> for Credit {
+    type Error = &'static str;
+    fn try_from(r: CreditRecord) -> Result<Self, Self::Error> {
+        let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+        if r.opt_out {
+            if !blank(&r.name) || !blank(&r.platform) || r.profile_url.is_some() {
+                return Err("opted-out credit carries a name");
+            }
+            return Ok(Self::OptedOut);
+        }
+        Ok(Self::Named {
+            name: r.name.ok_or("credit name missing")?,
+            platform: r.platform.ok_or("credit platform missing")?,
+            profile_url: r.profile_url,
+        })
+    }
+}
+impl Serialize for Credit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Named {
+                name,
+                platform,
+                profile_url,
+            } => NamedCredit {
+                name,
+                platform,
+                profile_url,
+            }
+            .serialize(s),
+            Self::OptedOut => OptedOutCredit { opt_out: true }.serialize(s),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuildClip {
@@ -308,4 +365,32 @@ pub trait AdapterPort: Send + Sync {
     async fn publish_results(&self, event: Event) -> Result<Value, Error>;
     async fn sources(&self, guild: Snowflake) -> Result<Value, Error>;
     async fn publish_jobs(&self, guild: Snowflake) -> Result<Value, Error>;
+}
+#[cfg(test)]
+mod credit_tests {
+    use super::Credit;
+    use serde_json::json;
+    #[test]
+    fn credit_json_contract() -> Result<(), serde_json::Error> {
+        let stored = r#"{"name":"Nani","platform":"twitch","profile_url":null}"#;
+        let named: Credit = serde_json::from_str(stored)?;
+        assert_eq!(serde_json::to_string(&named)?, stored);
+        let explicit: Credit = serde_json::from_value(
+            json!({"name":"Nani","platform":"twitch","profile_url":null,"opt_out":false}),
+        )?;
+        assert_eq!(explicit, named);
+        let out: Credit = serde_json::from_value(json!({"opt_out": true, "name": " "}))?;
+        assert_eq!(out, Credit::OptedOut);
+        assert_eq!(serde_json::to_value(&out)?, json!({"opt_out": true}));
+        for bad in [
+            json!({"opt_out": true, "name": "Nani"}),
+            json!({"opt_out": true, "platform": "twitch"}),
+            json!({"opt_out": true, "profile_url": "https://x"}),
+            json!({"name": "Nani"}),
+            json!({}),
+        ] {
+            assert!(serde_json::from_value::<Credit>(bad).is_err());
+        }
+        Ok(())
+    }
 }
