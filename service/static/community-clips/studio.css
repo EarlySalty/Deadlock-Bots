@@ -116,10 +116,41 @@ body:not(.ccs) {
 }
 
 .tool input[type="checkbox"] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
   width: 18px;
   height: 18px;
   margin: 0;
-  accent-color: var(--t-gold);
+  background: var(--t-bg);
+  border: 1px solid var(--t-line-strong);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.tool input[type="checkbox"]::before {
+  content: "";
+  width: 5px;
+  height: 9px;
+  margin-top: -2px;
+  border: solid var(--t-bg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0);
+}
+
+.tool input[type="checkbox"]:checked {
+  background: var(--t-gold);
+  border-color: var(--t-gold);
+}
+
+.tool input[type="checkbox"]:checked::before {
+  transform: rotate(45deg) scale(1);
+}
+
+.tool input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 
 .tool label {
@@ -210,6 +241,9 @@ body:not(.ccs) {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .chip {
@@ -848,7 +882,7 @@ body:not(.ccs) {
 
 .perm-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 0 12px;
 }
 

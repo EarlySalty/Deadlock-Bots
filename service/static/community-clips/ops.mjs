@@ -1,14 +1,21 @@
-import {Client,uuid} from './api.mjs';
+import {Client,uuid,duration,when,bytes,studioTabs} from './api.mjs';
 import {mediaBusyGet} from './delta_web_media_retry.mjs';
 import {mountVoteManagement} from './delta_web_vote_manage.mjs';
 const $=id=>document.getElementById(id);
 const node=(tag,t,attrs={})=>{const e=document.createElement(tag);if(t!=null)e.textContent=String(t);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);return e;};
-const button=(t,f)=>{const b=node('button',t,{type:'button'});b.onclick=f;return b;};
-const field=(label,value='',attrs={})=>{const l=node('label',label),e=node('input',null,attrs);e.value=value;l.append(e);return [l,e];};
+const button=(t,f,cls='b')=>{const b=node('button',t,{type:'button',class:cls});b.onclick=f;return b;};
+const chip=(t,tone)=>node('span',t,tone?{class:'chip','data-tone':tone}:{class:'chip'});
+const labelled=(label,control)=>{const l=node('label',label);l.append(control);return l;};
+const check=(label)=>{const l=node('label',null,{class:'check'}),e=node('input',null,{type:'checkbox'});l.append(e,document.createTextNode(label));return [l,e];};
+const card=(title,aside)=>{const c=node('section',null,{class:'card'}),h=node('header');h.append(node('h2',title));if(aside)h.append(aside);c.append(h);return c;};
 const guild=location.pathname.match(/^\/community-clips\/([1-9][0-9]{0,19})\/ops\.html$/)?.[1];
+const ownerMode=new URLSearchParams(location.search).has('owner');
+const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen']];
+const EVENT={'team.alert':'Team-Meldung','discord.announce':'Discord-Ankündigung','creator.notify':'Nachricht an Einreicher','publication.public':'Veröffentlichungshinweis','retention.due':'Aufbewahrungsfrist'};
+const EFFECT={announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel'};
 let api,csrf,busy=false,epoch=0;
 function status(t){$('status').textContent=t;}
-function reset(){for(const v of document.querySelectorAll('video')){v.removeAttribute('src');v.load();}for(const id of ['reviews','config','effects','dlq'])$(id).replaceChildren();$('review').hidden=true;$('owner').hidden=true;}
+function reset(){for(const v of document.querySelectorAll('video')){v.removeAttribute('src');v.load();}$('content').replaceChildren();}
 async function request(path,body){
  if(!path.startsWith('/community-clips/'))throw new Error('scope');
  const h={Accept:'application/json'};
@@ -19,69 +26,174 @@ async function request(path,body){
 }
 async function mutate(path,body){
  if(busy||!csrf)return;
- busy=true;for(const b of document.querySelectorAll('button'))b.disabled=true;
- try{await request(path,body);status('Server hat die Änderung bestätigt.');}
- catch(e){status('Anfrage fehlgeschlagen oder Ergebnis ungewiss. Kein automatischer erneuter Versand. '+e.message);}
+ busy=true;for(const b of document.querySelectorAll('#content button'))b.disabled=true;
+ try{await request(path,body);status('Gespeichert.');}
+ catch{status('Hat nicht geklappt. Der Stand wird neu geladen, bitte danach prüfen.');}
  finally{busy=false;await refresh();}
 }
-function review(items,canApprove,web=false){
- const prefix=web?'/community-clips/review/web/':'/community-clips/review/';
- $('review').hidden=false;const out=$('reviews');
- out.append(node('h3',web?'Website-Einreichungen':'Native Discord-Einreichungen'));
- if(!items.length)out.append(node('p','Keine offenen Einreichungen.'));
- for(const r of items){if(!uuid(r.operation_id))continue;const row=node('article'),path=prefix+r.operation_id;
- row.append(node('p','Vorgang '+r.operation_id+' · '+(r.reviewed?'Spiel bereits geprüft; Verarbeitung fortsetzen':'Spielprüfung erforderlich')));
- if(!r.committed){row.append(button('Quarantäne-Vorschau laden',()=>{const v=node('video',null,{controls:'',preload:'none'});v.src=path+'/preview';v.onerror=()=>status('Vorschau nicht verfügbar; keine Freigabe.');row.append(v);}));
- }
- if(!canApprove){out.append(row);continue;}
- if(web&&r.reviewed){row.append(node('p','Spiel geprüft; Creator muss die Einreichung abschließen.'));out.append(row);continue;}
- if(r.reviewed||r.committed){row.append(button('Denselben Vorgang fortsetzen',()=>mutate(path+'/approve',{confirmed_deadlock:false})));}
- else{const [l,e]=field('Ich habe die Vorschau geprüft und Deadlock bestätigt','',{type:'checkbox'});row.append(l,button('Bestätigen und Einreichung fortsetzen',()=>{if(e.checked&&confirm('Deadlock-Spielzuordnung ausdrücklich bestätigen?'))mutate(path+'/approve',{confirmed_deadlock:true});}));}
- out.append(row);
- }
+function preview(row,path){
+ const holder=node('div',null,{class:'clip-media'});
+ const b=button('Vorschau',()=>{const v=node('video',null,{controls:'',preload:'none',autoplay:''});v.src=path+'/preview';v.onerror=()=>status('Vorschau gerade nicht verfügbar.');holder.replaceChildren(v);b.remove();});
+ return [b,holder];
 }
-function owner(v,uncertain,dlq){
- $('owner').hidden=false;const out=$('config'),c=v.config||{},f=node('form');
- const fields=[['submit_channel_id','Einreichungskanal-ID'],['announce_channel_id','Ankündigungskanal-ID'],['team_channel_id','Privater Team-Kanal (optional)'],['license_url','Lizenz-URL'],['poll_hours','Poll-Stunden'],['max_upload_bytes','Max. Upload-Bytes']];
- const entries={};for(const [k,label] of fields){const [l,e]=field(label,c[k]??'',k==='team_channel_id'?{}:{required:''});f.append(l);entries[k]=e;}
- const save=node('button','Konfiguration speichern',{type:'submit'});f.append(save);
- f.onsubmit=e=>{e.preventDefault();const b={revision:v.revision};for(const [k] of fields)b[k]=['poll_hours','max_upload_bytes'].includes(k)?Number(entries[k].value):entries[k].value.trim();if(!Number.isSafeInteger(b.poll_hours)||!Number.isSafeInteger(b.max_upload_bytes))return status('Zahlen prüfen.');mutate('/community-clips/owner/config',b);};
- out.append(f,button('Panel für aktuelle Revision veröffentlichen',()=>{if(confirm('Panel aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});}),button('Entferntes altes Panel bestätigen',()=>{if(confirm('Altes Panel wurde tatsächlich entfernt?'))mutate('/community-clips/owner/retire-panel',{});}));
- const effects=$('effects');effects.append(node('h3','Ungewisse Discord-Effekte'));
- for(const r of uncertain){const x=node('article'),[cl,ch]=field('Nachgewiesene Kanal-ID'),[ml,m]=field('Nachgewiesene Nachrichten-ID');x.append(node('p',r.operation+' · Generation '+r.generation),cl,ml,button('Vorhandene Nachricht verifizieren',()=>{if(/^\d{1,20}$/.test(ch.value)&&/^\d{1,20}$/.test(m.value))mutate('/community-clips/owner/reconcile',{operation:r.operation,generation:r.generation,channel_id:ch.value,message_id:m.value});}));effects.append(x);}
- const q=$('dlq');q.append(node('h3','Dead Letter Queue'));for(const r of dlq){if(!uuid(r.event_id))continue;const x=node('article');x.append(node('p',r.event_type+' · '+r.event_id+' · '+r.attempts+' Versuche'),button('Sicher erneut einreihen',()=>{if(confirm('Nur diesen fehlgeschlagenen Vorgang erneut einreihen? Ungewisse Zustellungen bleiben gesperrt.'))mutate('/community-clips/owner/dlq/'+r.event_id+'/retry',{generation:r.generation});}));q.append(x);}
+function reviewRow(r,canApprove,web){
+ const path=(web?'/community-clips/review/web/':'/community-clips/review/')+r.operation_id;
+ const li=node('li'),meta=node('div',null,{class:'line'}),facts=[when(r.created_at),duration(r.duration_ms),bytes(r.size_bytes)].filter(Boolean).join(' · ');
+ meta.append(node('span',facts));
+ const chips=node('div',null,{class:'chips'});
+ chips.append(r.reviewed?chip('Geprüft','ok'):chip('Offen','warn'));
+ if(web&&r.reviewed)chips.append(chip('Wartet auf Einreicher'));
+ meta.append(chips);li.append(meta);
+ const actions=node('div',null,{class:'row-actions'});
+ let media=null;
+ if(!r.committed&&!(web&&r.reviewed)){const [b,m]=preview(r,path);actions.append(b);media=m;}
+ if(canApprove&&!(web&&r.reviewed)){
+  if(r.reviewed||r.committed)actions.append(button('Fortsetzen',()=>mutate(path+'/approve',{confirmed_deadlock:false}),'b b-go'));
+  else{const [l,e]=check('Ist Deadlock');const go=button('Freigeben',()=>{if(e.checked)mutate(path+'/approve',{confirmed_deadlock:true});else status('Erst bestätigen, dass der Clip Deadlock zeigt.');},'b b-go');actions.append(l,go);}
+ }
+ if(actions.children.length)li.append(actions);
+ if(media)li.append(media);
+ return li;
 }
-function permissionEditor(v){
+function reviewCard(title,items,canApprove,web){
+ const valid=items.filter(r=>uuid(r.operation_id));
+ const c=card(title,chip(String(valid.length)));
+ if(!valid.length){c.append(node('p','Nichts offen. Neue Einreichungen erscheinen hier automatisch.',{class:'hint'}));return c;}
+ const list=node('ul',null,{class:'list'});for(const r of valid)list.append(reviewRow(r,canApprove,web));c.append(list);return c;
+}
+function channelSelect(name,channels,current,optional){
+ const s=node('select',null,{name});
+ if(optional)s.append(node('option','Keiner',{value:''}));
+ const ids=new Set(channels.map(c=>c.id));
+ if(current&&!ids.has(current))s.append(node('option','Kanal nicht mehr verfügbar',{value:current}));
+ for(const c of channels)s.append(node('option','#'+c.name,{value:c.id}));
+ s.value=current||(optional?'':channels[0]?.id||'');
+ return s;
+}
+function settingsCard(v,dir){
+ const c=card('Einstellungen'),cfg=v.config||{},f=node('form',null,{class:'form'});
+ const all=dir?.channels||[];
+ const submit=channelSelect('submit',all.filter(x=>x.panel),cfg.submit_channel_id,false);
+ const announce=channelSelect('announce',all,cfg.announce_channel_id,false);
+ const team=channelSelect('team',all.filter(x=>x.team),cfg.team_channel_id,true);
+ const license=node('input',null,{type:'url',required:'',maxlength:'500'});license.value=cfg.license_url||'';
+ const hours=node('input',null,{type:'number',min:'1',max:'768',step:'1',required:''});hours.value=cfg.poll_hours??'';
+ const originalBytes=Number(cfg.max_upload_bytes);
+ const mb=node('input',null,{type:'number',min:'1',step:'1',required:''});mb.value=Number.isFinite(originalBytes)&&originalBytes>0?String(Math.round(originalBytes/1048576)):'';
+ const initialMb=mb.value;
+ const row1=node('div',null,{class:'form-row'});row1.append(labelled('Einreichungen',submit),labelled('Ankündigungen',announce),labelled('Team-Kanal',team));
+ const row2=node('div',null,{class:'form-row'});row2.append(labelled('Umfragedauer in Stunden',hours),labelled('Max. Uploadgröße in MB',mb));
+ f.append(row1,row2,labelled('Lizenzseite',license));
+ if(!dir)f.append(node('p','Kanalliste gerade nicht verfügbar.',{class:'warn'}));
+ const save=node('button','Speichern',{type:'submit',class:'b b-go'});f.append(save);
+ f.onsubmit=e=>{
+  e.preventDefault();
+  const maxBytes=mb.value===initialMb&&Number.isSafeInteger(originalBytes)?originalBytes:Number(mb.value)*1048576;
+  const body={revision:v.revision,submit_channel_id:submit.value,announce_channel_id:announce.value,team_channel_id:team.value,license_url:license.value.trim(),poll_hours:Number(hours.value),max_upload_bytes:maxBytes};
+  if(!Number.isSafeInteger(body.poll_hours)||!Number.isSafeInteger(body.max_upload_bytes)||body.max_upload_bytes<=0)return status('Zahlen prüfen.');
+  if(body.submit_channel_id===body.announce_channel_id)return status('Einreichungen und Ankündigungen brauchen getrennte Kanäle.');
+  mutate('/community-clips/owner/config',body);
+ };
+ c.append(f);
+ const panel=v.panel,current=panel&&panel.revision===v.revision;
+ const line=node('div',null,{class:'line'}),left=node('span');left.append(document.createTextNode('Einreichungs-Panel '),current?chip('Aktuell','ok'):chip(panel?'Veraltet':'Fehlt','warn'));line.append(left);
+ if(!current)line.append(button('Panel veröffentlichen',()=>{if(confirm('Panel in Discord aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});},'b b-go'));
+ c.append(line);
+ if(panel&&!current){const more=node('details'),s=node('summary','Altes Panel');more.append(s,button('Altes Panel ist entfernt',()=>{if(confirm('Wurde das alte Panel in Discord wirklich gelöscht?'))mutate('/community-clips/owner/retire-panel',{});}));c.append(more);}
+ return c;
+}
+function permissionCard(v,dir){
  if(!Number.isSafeInteger(v.revision)||!Array.isArray(v.permissions))throw new Error('Berechtigungsstand ungültig');
- $('owner').hidden=false;
- const box=node('section'),form=node('form'),rows=node('div'),actions=['read','edit','review','export','upload','approve','schedule','publish','vote.manage','incident','operator.inspect','operator.resolve','operator.retry','team.read','team.ack'];
- box.append(node('h3','Explizite Rollenberechtigungen'),node('p','Nur die aufgeführten Rollen/Aktionen werden gespeichert. Der Server prüft die Rollen der Community und die Revision.'));
- function add(role='',action='read'){
-  const row=node('div'),[label,input]=field('Rollen-ID',role,{required:'',pattern:'[1-9][0-9]{0,19}'}),select=node('select');
-  for(const a of actions){const o=node('option',a,{value:a});select.append(o);}select.value=action;
-  row.append(label,select,button('Entfernen',()=>row.remove()));rows.append(row);
+ const known=new Map((dir?.roles||[]).map(r=>[r.id,r.name])),valid=new Set(ACTIONS.map(a=>a[0]));
+ const grants=new Map();
+ for(const p of v.permissions){if(!/^[1-9][0-9]{0,19}$/.test(p.role_id)||!valid.has(p.action))throw new Error('Berechtigungsstand ungültig');if(!grants.has(p.role_id))grants.set(p.role_id,new Set());grants.get(p.role_id).add(p.action);}
+ const c=card('Rechte'),f=node('form',null,{class:'form'}),rows=node('div');
+ const gone=id=>dir&&!known.has(id);
+ function roleBlock(id,set){
+  const box=node('div',null,{class:'perm'}),head=node('div',null,{class:'perm-head'}),name=node('strong',known.get(id)||'Unbekannte Rolle');
+  const left=node('span');left.append(name);if(gone(id))left.append(document.createTextNode(' '),chip('Rolle gelöscht','bad'));
+  head.append(left,button('Entfernen',()=>{box.remove();grants.delete(id);fillAdd();},'b b-ghost'));
+  const grid=node('div',null,{class:'perm-grid'});
+  for(const [a,label] of ACTIONS){const [l,e]=check(label);e.checked=set.has(a);e.onchange=()=>{e.checked?set.add(a):set.delete(a);};grid.append(l);}
+  box.append(head,grid);box.dataset.role=id;return box;
  }
- for(const p of v.permissions){if(!/^[1-9][0-9]{0,19}$/.test(p.role_id)||!actions.includes(p.action))throw new Error('Berechtigungsstand ungültig');add(p.role_id,p.action);}
- form.append(rows,button('Rolle/Aktion ergänzen',()=>{if(rows.children.length<256)add();}),node('button','Berechtigungen ersetzen',{type:'submit'}));
- form.onsubmit=e=>{e.preventDefault();const permissions=[...rows.children].map(r=>({role_id:r.querySelector('input').value,action:r.querySelector('select').value}));if(confirm('Vollständige Rollenberechtigungen ersetzen?'))mutate('/community-clips/owner/permissions',{revision:v.revision,permissions});};
- box.append(form);$('config').append(box);
+ for(const [id,set] of grants)rows.append(roleBlock(id,set));
+ const add=node('select',null,{'aria-label':'Rolle hinzufügen'}),addRow=node('div',null,{class:'row-actions'});
+ function fillAdd(){add.replaceChildren(node('option','Rolle hinzufügen',{value:''}));for(const [id,name] of known)if(!grants.has(id))add.append(node('option',name,{value:id}));addRow.hidden=add.options.length<2;}
+ add.onchange=()=>{const id=add.value;if(!id)return;const set=new Set(['read']);grants.set(id,set);rows.append(roleBlock(id,set));fillAdd();};
+ fillAdd();addRow.append(add);
+ if(!grants.size)rows.append(node('p','Noch keine Rolle freigeschaltet.',{class:'hint'}));
+ f.append(rows,addRow,node('button','Rechte speichern',{type:'submit',class:'b b-go'}));
+ f.onsubmit=e=>{
+  e.preventDefault();
+  const permissions=[];for(const [id,set] of grants){if(gone(id))continue;for(const a of set)permissions.push({role_id:id,action:a});}
+  if(permissions.length>256)return status('Zu viele Einträge.');
+  mutate('/community-clips/owner/permissions',{revision:v.revision,permissions});
+ };
+ c.append(f);return c;
+}
+function messageLink(value){const m=/^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d{1,20})\/(\d{1,20})\/(\d{1,20})\/?$/.exec(value.trim());return m&&m[1]===guild?{channel_id:m[2],message_id:m[3]}:null;}
+function problemsCard(uncertain,dlq){
+ const items=uncertain.filter(r=>typeof r.operation==='string'&&Number.isSafeInteger(r.generation)),failed=dlq.filter(r=>uuid(r.event_id));
+ const total=items.length+failed.length;
+ const c=card('Probleme',total?chip(String(total),'bad'):chip('Keine','ok'));
+ if(!total){c.append(node('p','Alles läuft.',{class:'hint'}));return c;}
+ const list=node('ul',null,{class:'list'});
+ for(const r of items){
+  const li=node('li'),kind=EFFECT[r.operation.split(':')[0]]||'Discord-Nachricht';
+  const line=node('div',null,{class:'line'});line.append(node('span',kind+' · '+when(r.updated_at)),chip('Unklar, ob gesendet','warn'));
+  const link=node('input',null,{type:'url',placeholder:'Link zur Nachricht in Discord','aria-label':'Link zur Nachricht'});
+  const act=node('div',null,{class:'row-actions'});act.append(link,button('Nachricht ist da',()=>{const ids=messageLink(link.value);if(!ids)return status('Bitte einen Nachrichtenlink aus diesem Server einfügen.');mutate('/community-clips/owner/reconcile',{operation:r.operation,generation:r.generation,...ids});}));
+  li.append(line,act);list.append(li);
+ }
+ for(const r of failed){
+  const li=node('li'),line=node('div',null,{class:'line'});
+  line.append(node('span',(EVENT[r.event_type]||'Auftrag')+' · '+when(r.occurred_at)),chip(r.attempts+' Versuche fehlgeschlagen','bad'));
+  line.append(button('Erneut versuchen',()=>{if(confirm('Diesen Auftrag erneut versuchen?'))mutate('/community-clips/owner/dlq/'+r.event_id+'/retry',{generation:r.generation});}));
+  li.append(line);list.append(li);
+ }
+ c.append(list);return c;
+}
+async function optional(path){try{return await request(path);}catch{return null;}}
+async function loadReview(cap,n){
+ const out=[];
+ if(cap.review){
+  const rows=await request('/community-clips/review');if(n!==epoch)return null;
+  out.push(reviewCard('Discord',rows.items||[],cap.approve===true,false));
+  const web=await optional('/community-clips/review/web');if(n!==epoch)return null;
+  if(web)out.push(reviewCard('Website',web.items||[],cap.approve===true,true));
+  else out.push(card('Website',chip('Nicht erreichbar','warn')));
+ }
+ if(cap.vote===true){const v=await request('/community-clips/studio/vote/api/contests');if(n!==epoch)return null;const holder=node('div');mountVoteManagement(holder,v,{mutate});out.push(...holder.children);}
+ return out;
+}
+async function loadOwner(cap,n){
+ const out=[];let dir=null;
+ if(cap.configure||cap.roles_manage)dir=await optional('/community-clips/owner/directory');
+ if(n!==epoch)return null;
+ if(cap.configure){
+  const [v,e,q]=await Promise.all([request('/community-clips/owner/config'),request('/community-clips/owner/uncertain'),request('/community-clips/owner/dlq')]);
+  if(n!==epoch)return null;
+  out.push(problemsCard(e.items||[],q.items||[]),settingsCard(v,dir));
+ }
+ if(cap.roles_manage){const v=await request('/community-clips/owner/permissions');if(n!==epoch)return null;out.push(permissionCard(v,dir));}
+ return out;
 }
 async function refresh(){
- if(busy)return;const n=++epoch;reset();csrf=null;$('refresh').disabled=true;
+ if(busy)return;const n=++epoch;csrf=null;
  try{
- const boot=await api.request('/dashboard');
- if(n!==epoch)return;
- if(boot.guild_id!==guild||!boot.capabilities||!boot.csrf_token)throw new Error('Keine Bearbeitungsberechtigung');
- csrf=boot.csrf_token;
- if(boot.enabled&&boot.capabilities.review){
-  const rows=await request('/community-clips/review');if(n!==epoch)return;review(rows.items,boot.capabilities.approve===true);
-  try{const web=await request('/community-clips/review/web');if(n!==epoch)return;review(web.items,boot.capabilities.approve===true,true);}
-  catch(e){if(!csrf||n!==epoch)return;status('Website-Prüfung nicht verfügbar: '+e.message);}
- }
- if(boot.capabilities.configure){const [v,e,q]=await Promise.all([request('/community-clips/owner/config'),request('/community-clips/owner/uncertain'),request('/community-clips/owner/dlq')]);if(n===epoch)owner(v,e.items,q.items);}
- if(boot.capabilities.roles_manage){const v=await request('/community-clips/owner/permissions');if(n===epoch)permissionEditor(v);}
- if(boot.enabled&&boot.capabilities.vote===true){const v=await request('/community-clips/studio/vote/api/contests');if(n===epoch){$('owner').hidden=false;mountVoteManagement($('config'),v,{mutate});}}
- }catch(e){if(n===epoch){reset();csrf=null;status(e.message);}}finally{$('refresh').disabled=false;}
+  const boot=await api.request('/dashboard');
+  if(n!==epoch)return;
+  if(boot.guild_id!==guild||!boot.capabilities||!boot.csrf_token)throw new Error('denied');
+  csrf=boot.csrf_token;const cap=boot.capabilities;
+  $('operations').replaceChildren(...studioTabs(cap,guild,ownerMode?'owner':'review'));
+  $('title').textContent=ownerMode?'Owner':'Prüfen';
+  const allowed=ownerMode?(cap.configure||cap.roles_manage):(boot.enabled&&(cap.review||cap.vote===true));
+  if(!allowed){reset();status(ownerMode?'Dieser Bereich ist nur für den Owner.':'Für das Prüfen fehlt dir die Berechtigung.');return;}
+  const cards=ownerMode?await loadOwner(cap,n):await loadReview(cap,n);
+  if(!cards||n!==epoch)return;
+  reset();for(const c of cards)$('content').append(c);
+ }catch{if(n===epoch){reset();csrf=null;status('Laden fehlgeschlagen. Seite neu laden.');}}
 }
-if(guild){api=new Client(guild);$('refresh').onclick=refresh;document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();csrf=null;}else refresh();});await refresh();}
+if(guild){api=new Client(guild);document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();csrf=null;}else refresh();});await refresh();}
 else status('Ungültiger Community-Pfad');
