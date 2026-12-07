@@ -1,5 +1,9 @@
 const $=id=>document.getElementById(id);
-const el=(tag,t)=>{const x=document.createElement(tag);x.textContent=String(t);return x;};
+const el=(tag,t,attrs={})=>{const x=document.createElement(tag);if(t!=null)x.textContent=String(t);for(const [k,v] of Object.entries(attrs))x.setAttribute(k,v);return x;};
+const chip=(t,tone)=>el('span',t,tone?{class:'chip','data-tone':tone}:{class:'chip'});
+const ISSUE={dead_letters:'Fehlgeschlagene Aufträge',rights_incidents:'Offene Rechte-Sperren',uncertain:'Unklare Discord-Nachrichten',rights_gate:'Rechteprüfung hängt',visibility:'Sichtbarkeit nicht bestätigt',storage_budget:'Speicher fast voll',storage_unavailable:'Speicher nicht erreichbar',scan_unavailable:'Virenscan nicht verfügbar',unscanned_media:'Dateien noch nicht gescannt',quarantined_media:'Dateien in Quarantäne'};
+const DELIVERY={uncertain:['Zustellung unklar','warn'],dead_letter:['Nicht zugestellt','bad'],pending:['Wird zugestellt',null]};
+const guild=/^[1-9][0-9]{0,19}$/.test($('team').dataset.guild)?$('team').dataset.guild:null;
 let busy=false,epoch=0,timer;
 async function req(path,method='GET',csrf){
  const headers={Accept:'application/json'};
@@ -8,41 +12,68 @@ async function req(path,method='GET',csrf){
  if(!r.ok)throw new Error('HTTP '+r.status);
  return r.status===204?null:await r.json();
 }
-function reset(){ $('health').replaceChildren();$('alerts').replaceChildren(); }
+const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
+const gb=v=>{const n=Number(v);return Number.isFinite(n)?(n/1073741824).toLocaleString('de-DE',{maximumFractionDigits:1})+' GB':'';};
+function tabs(cap){
+ if(!guild)return;
+ const base='/community-clips/'+guild+'/';
+ const list=[['Studio',base,cap.read],['Prüfen',base+'ops.html',cap.review||cap.vote],['Team','/community-clips/team/',true],['Owner',base+'ops.html?owner',cap.configure||cap.roles_manage]];
+ $('operations').replaceChildren(...list.filter(t=>t[2]===true).map(([label,href])=>{const a=el('a',label,{href});if(label==='Team')a.setAttribute('aria-current','page');return a;}));
+}
+async function loadTabs(){
+ if(!guild)return;
+ try{const r=await fetch('/api/community-clips/v1/guilds/'+guild+'/dashboard',{headers:{Accept:'application/json'},credentials:'same-origin',cache:'no-store',redirect:'error'});if(!r.ok)return;const j=await r.json();if(j?.data?.capabilities)tabs(j.data.capabilities);}catch{}
+}
+function reset(){for(const id of ['state','issues','health','count','alerts'])$(id).replaceChildren();}
+function fact(label,value,extra){const d=el('div');d.append(el('dt',label),el('dd',value));if(extra)d.append(extra);return d;}
+function renderHealth(data){
+ const issues=(data.active_issues||[]).filter(k=>ISSUE[k]);
+ $('state').append(issues.length?chip(issues.length===1?'1 Problem':issues.length+' Probleme','bad'):chip('Alles in Ordnung','ok'));
+ if(issues.length){const ul=el('ul',null,{class:'chips'});for(const k of issues){const li=el('li');li.append(chip(ISSUE[k],'bad'));ul.append(li);}$('issues').append(ul);}
+ const h=data.health||{},s=data.storage||{};
+ $('health').append(fact('In Warteschlange',h.queue_pending??0),fact('Fehlgeschlagen',h.dead_letters??0),fact('Unklar',h.uncertain??0));
+ const used=Number(s.guild_reserved_bytes),total=Number(s.guild_budget_bytes);
+ if(Number.isFinite(used)&&total>0){
+  const share=Math.min(1,used/total),m=el('div',null,{class:'meter','data-tone':share>=0.9?'warn':'ok',role:'img','aria-label':Math.round(share*100)+' Prozent belegt'}),bar=el('span');bar.style.width=(share*100).toFixed(1)+'%';m.append(bar);
+  $('health').append(fact('Speicher',gb(used)+' von '+gb(total),m));
+ }
+}
+function renderAlerts(data,csrf,n){
+ const open=data.alerts.filter(a=>!a.acknowledged_at),done=data.alerts.filter(a=>a.acknowledged_at);
+ $('count').append(open.length?chip(open.length+' offen','warn'):chip('Keine offen'));
+ if(!data.alerts.length){const li=el('li');li.append(el('p','Keine Meldungen. Neue Meldungen erscheinen hier automatisch.',{class:'hint'}));$('alerts').append(li);return;}
+ for(const a of [...open,...done]){
+  const li=el('li'),line=el('div',null,{class:'line'}),text=el('span');
+  text.append(el('strong',ISSUE[a.code]||'Team-Meldung'),document.createTextNode(' · '+when(a.created_at)));
+  const right=el('div',null,{class:'row-actions'});
+  const d=DELIVERY[a.delivery];if(d)right.append(chip(d[0],d[1]));
+  if(a.acknowledged_at)right.append(chip('Gesehen','ok'));
+  else if(data.can_ack===true){
+   const b=el('button','Gesehen',{type:'button',class:'b'});
+   b.onclick=async()=>{
+    if(busy||document.hidden||n!==epoch)return;
+    busy=true;b.disabled=true;
+    try{await req('team/inbox/'+encodeURIComponent(a.alert_id)+'/ack','POST',csrf);$('status').textContent='';}
+    catch{$('status').textContent='Konnte nicht gespeichert werden. Bitte erneut versuchen.';}
+    finally{busy=false;await refresh();}
+   };
+   right.append(b);
+  }
+  line.append(text,right);li.append(line);$('alerts').append(li);
+ }
+}
 async function refresh(){
  if(busy||document.hidden)return;
  busy=true;const n=++epoch;
  try{
   const [{csrf_token},{data}]=await Promise.all([req('studio/session'),req('team/inbox')]);
   if(n!==epoch||document.hidden)return;
-  reset();
-  for(const [k,v] of Object.entries({...data.health,...data.storage,active_issues:data.active_issues})){
-   $('health').append(el('dt',k),el('dd',typeof v==='object'?JSON.stringify(v):v));
-  }
-  for(const a of data.alerts){
-   const row=document.createElement('article');
-   row.append(el('h3',a.kind+(a.code?' · '+a.code:'')),el('p',a.created_at+' · '+a.delivery+' · '+a.alert_id));
-   if(a.acknowledged_at)row.append(el('p','Bestätigt: '+a.acknowledged_at));
-   else if(data.can_ack===true){
-    const b=el('button','Kenntnisnahme bestätigen');b.type='button';
-    b.onclick=async()=>{
-     if(busy||document.hidden||n!==epoch)return;
-     busy=true;b.disabled=true;
-     try{await req('team/inbox/'+encodeURIComponent(a.alert_id)+'/ack','POST',csrf_token);}
-     catch(e){$('status').textContent='Bestätigung nicht sicher: '+e.message;}
-     finally{busy=false;await refresh();}
-    };
-    row.append(b);
-   }
-   $('alerts').append(row);
-  }
-  if(!data.alerts.length)$('alerts').append(el('p','Keine Meldungen.'));
-  $('status').textContent='Aktueller Serverstand.';
- }catch(e){if(n===epoch){reset();$('status').textContent='Team-Inbox nicht verfügbar: '+e.message;}}
+  reset();$('status').textContent='';renderHealth(data);renderAlerts(data,csrf_token,n);
+ }catch{if(n===epoch){reset();$('status').textContent='Team-Bereich gerade nicht erreichbar.';}}
  finally{busy=false;}
 }
-$('reload').onclick=refresh;
 document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();}else refresh();});
 const poll=async()=>{await refresh();timer=setTimeout(poll,25000);};
 addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);reset();});
+loadTabs();
 await poll();
