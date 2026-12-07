@@ -384,14 +384,15 @@ async fn complete(
     else {
         return fail();
     };
-    match h
+    let roles = match h
         .runtime
         .members
         .fresh(&h.runtime.guild, &identity.discord_id)
         .await
     {
-        Ok(_) => (),
+        Ok(m) => m.roles,
         Err(_) if !editorial_key(destination_key) && historical(&h, &identity.discord_id).await => {
+            Vec::new()
         }
         Err(e::Error::Provider) => return unavailable(),
         Err(_) => return fail(),
@@ -434,9 +435,20 @@ async fn complete(
         }
     }
     let age = if generation.is_some() { 900 } else { 28800 };
-    if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision))")
+    let profile = if generation.is_some() {
+        session_profile::Profile::default()
+    } else {
+        session_profile::Profile::from_sign_in(
+            &identity.discord_id,
+            &identity.discord_name,
+            identity.discord_avatar.as_deref(),
+            roles,
+        )
+    };
+    if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at,display_name,avatar_hash,member_roles) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision),$7,$8,$9)")
         .bind(&h.runtime.guild).bind(bound_hash(&h.origin,"session",&t)).bind(identity.discord_id).bind(csrf)
-        .bind(generation).bind(age as f64).execute(&mut *tx).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
+        .bind(generation).bind(age as f64).bind(profile.name).bind(profile.avatar_hash).bind(profile.roles)
+        .execute(&mut *tx).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
     if tx.commit().await.is_err() {
         return unavailable();
     }
@@ -755,8 +767,27 @@ async fn revoke(
         Err(_) => fail(),
     }
 }
-async fn csrf(Extension(s): Extension<VerifiedSession>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({"csrf_token":s.csrf_token}))
+async fn csrf(
+    State(h): State<Host>,
+    Extension(s): Extension<VerifiedSession>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(t) = cookie(&headers, h.session_cookie()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let session_hash = bound_hash(&h.origin, "session", &t);
+    match session_profile::session_body(
+        &h.runtime.pool,
+        &h.runtime.guild,
+        &session_hash,
+        &s.csrf_token,
+    )
+    .await
+    {
+        session_profile::Lookup::Found(body) => Json(body).into_response(),
+        session_profile::Lookup::Missing => StatusCode::UNAUTHORIZED.into_response(),
+        session_profile::Lookup::Unavailable => unavailable(),
+    }
 }
 async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
     if let Some(t) = cookie(&headers, h.session_cookie()) {
@@ -978,6 +1009,8 @@ pub(super) mod delta_web_submit;
 mod delta_web_vote_routes;
 #[path = "navigation.rs"]
 mod navigation;
+#[path = "session_profile.rs"]
+mod session_profile;
 
 fn build_with_web(
     h: Host,
