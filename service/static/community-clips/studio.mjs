@@ -74,16 +74,18 @@ async function refreshInner(force=false){
   if(st.busy)return;
   const epoch=st.epoch, req=++st.readEpoch;
   try{
+    const early=Promise.all([api.request('/creators'),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
+    early.catch(()=>{});
     const boot=await api.request('/dashboard');
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     if(boot.guild_id!==api.guild||boot.enabled!==true||boot.capabilities?.read!==true||typeof boot.csrf_token!=='string'||!boot.csrf_token||!Array.isArray(boot.target_channels))throw new ApiError(403);
     api.csrf=boot.csrf_token;
     if(st.pending&&boot.capabilities.edit!==true){lockOut();status('Berechtigung geändert; ungewisse Anfrage kann nur nach erneuter Prüfung bestätigt werden.');return;}
-    const who=await api.request('/creators');
+    const [who,p,x]=await early;
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const known=creatorList(who);
     if(st.filters.creator&&!known.has(st.filters.creator)){delete st.filters.creator;$('filters').elements.creator.value='';}
-    const [c,p,x]=await Promise.all([readPages('/clips',st.filters,st.clipPages),readPages('/projects',{},st.projectPages),st.current?api.request('/dashboard/projects/'+st.current):null]);
+    const c=await readPages('/clips',st.filters,st.clipPages);
     if(epoch!==st.epoch||req!==st.readEpoch)return;
     const creatorsChanged=JSON.stringify([...creators])!==JSON.stringify([...known]);
     creators.clear();for(const [id,name] of known)creators.set(id,name);
