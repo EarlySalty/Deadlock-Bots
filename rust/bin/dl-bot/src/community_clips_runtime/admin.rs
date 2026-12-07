@@ -348,18 +348,18 @@ async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
 struct Complete {
     state_id: String,
 }
-async fn historical(h: &Host, id: &str) -> bool {
+async fn historical(h: &Host, id: &str) -> Result<bool, sqlx::Error> {
     historical_grant(&h.runtime.pool, &h.runtime.guild, id).await
 }
-async fn historical_grant(pool: &sqlx::PgPool, guild: &str, id: &str) -> bool {
+async fn historical_grant(pool: &sqlx::PgPool, guild: &str, id: &str) -> Result<bool, sqlx::Error> {
     if Snowflake::try_from(id.to_owned()).is_err() {
-        return false;
+        return Ok(false);
     }
     let Ok(numeric) = id.parse::<i64>() else {
-        return false;
+        return Ok(false);
     };
     sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.effective_grants g WHERE g.guild_id=$1 AND (g.creator_id=$2 OR g.creator_id IN (SELECT 'twitch:'||c.platform_user_id FROM core.discord_platform_connections c WHERE c.discord_id=$3 AND c.platform='twitch' AND c.verified)))")
-        .bind(guild).bind(format!("discord:{id}")).bind(numeric).fetch_one(pool).await.unwrap_or(false)
+        .bind(guild).bind(format!("discord:{id}")).bind(numeric).fetch_one(pool).await
 }
 async fn complete(
     State(h): State<Host>,
@@ -396,11 +396,21 @@ async fn complete(
         .await
     {
         Ok(m) => m.roles,
-        Err(_) if !editorial_key(destination_key) && historical(&h, &identity.discord_id).await => {
-            Vec::new()
+        Err(err) => {
+            let past = if editorial_key(destination_key) {
+                Ok(false)
+            } else {
+                historical(&h, &identity.discord_id).await
+            };
+            match (past, err) {
+                (Ok(true), _) => Vec::new(),
+                (Err(_), _) => return unavailable(),
+                (Ok(false), e::Error::Provider | e::Error::Storage | e::Error::Busy) => {
+                    return unavailable()
+                }
+                (Ok(false), _) => return fail(),
+            }
         }
-        Err(e::Error::Provider) => return unavailable(),
-        Err(_) => return fail(),
     };
     let Ok(uid) = identity.discord_id.parse::<i64>() else {
         return fail();
@@ -435,8 +445,10 @@ async fn complete(
         }
         let allowed=sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL))")
             .bind(uid).fetch_one(&mut *tx).await;
-        if !matches!(allowed, Ok(true)) {
-            return fail();
+        match allowed {
+            Ok(true) => {}
+            Ok(false) => return fail(),
+            Err(_) => return unavailable(),
         }
     }
     let age = if generation.is_some() { 900 } else { 28800 };
@@ -450,10 +462,15 @@ async fn complete(
             roles,
         )
     };
-    if !sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at,display_name,avatar_hash,member_roles) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision),$7,$8,$9)")
+    let inserted = sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,reimport_generation,expires_at,display_name,avatar_hash,member_roles) VALUES($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs=>$6::double precision),$7,$8,$9)")
         .bind(&h.runtime.guild).bind(bound_hash(&h.origin,"session",&t)).bind(identity.discord_id).bind(csrf)
         .bind(generation).bind(age as f64).bind(profile.name).bind(profile.avatar_hash).bind(profile.roles)
-        .execute(&mut *tx).await.is_ok_and(|r|r.rows_affected()==1){return fail()}
+        .execute(&mut *tx).await;
+    match inserted {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => return fail(),
+        Err(_) => return unavailable(),
+    }
     if tx.commit().await.is_err() {
         return unavailable();
     }
@@ -752,6 +769,7 @@ async fn self_status(State(h): State<Host>, Extension(s): Extension<VerifiedSess
             "terms":null,"grants":[],"usages":[]
         }}))
         .into_response(),
+        Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }
 }
@@ -771,6 +789,7 @@ async fn withdraw(
         .await
     {
         Ok(revision) => Json(serde_json::json!({"data":{"revision":revision}})).into_response(),
+        Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }
 }
@@ -789,6 +808,7 @@ async fn revoke(
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }
 }
@@ -825,7 +845,7 @@ async fn logout(State(h): State<Host>, headers: HeaderMap) -> Response {
         .await
         .is_err()
         {
-            return fail();
+            return unavailable();
         }
     }
     issue(
@@ -1313,16 +1333,16 @@ mod historical_grant_tests {
         setup(pool).await;
         twitch_grant(pool).await;
         sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES(501,'twitch','9876','linked',false)").execute(pool).await.unwrap();
-        assert!(!historical_grant(pool, "123", "501").await);
+        assert!(!historical_grant(pool, "123", "501").await.unwrap());
         sqlx::query(
             "UPDATE core.discord_platform_connections SET verified=true WHERE discord_id=501",
         )
         .execute(pool)
         .await
         .unwrap();
-        assert!(historical_grant(pool, "123", "501").await);
-        assert!(!historical_grant(pool, "123", "503").await);
-        assert!(!historical_grant(pool, "456", "501").await);
+        assert!(historical_grant(pool, "123", "501").await.unwrap());
+        assert!(!historical_grant(pool, "123", "503").await.unwrap());
+        assert!(!historical_grant(pool, "456", "501").await.unwrap());
     }
 }
 #[cfg(test)]

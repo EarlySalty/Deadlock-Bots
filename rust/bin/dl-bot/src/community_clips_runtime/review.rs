@@ -20,9 +20,14 @@ fn principal(s: &VerifiedSession) -> e::Principal {
 }
 use a::store::delta_web_permissions::{check_subject, Action};
 fn contract_refusal(err: &a::contract::Error) -> Response {
-    StatusCode::from_u16(err.status())
-        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
-        .into_response()
+    match err {
+        a::contract::Error::Unauthenticated | a::contract::Error::Forbidden => {
+            StatusCode::CONFLICT.into_response()
+        }
+        _ => StatusCode::from_u16(err.status())
+            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+            .into_response(),
+    }
 }
 async fn authorized(
     r: &Runtime,

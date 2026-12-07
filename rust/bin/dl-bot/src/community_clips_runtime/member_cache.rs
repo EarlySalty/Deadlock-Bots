@@ -522,4 +522,36 @@ mod tests {
         ));
         assert!(cache.slots.lock().is_ok_and(|s| s.len() == 1));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_rechecks_answer_from_the_cache_instead_of_discord() {
+        let members = super::super::Members {
+            discord: dl_discord::DiscordAdapter::new("cache-test"),
+            guild: "123".into(),
+            read_roles: Vec::new(),
+            membership_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            cache: Arc::new(MemberCache::new(Duration::from_secs(60))),
+        };
+        let seeded = members
+            .cache
+            .get_or_fetch("6", || async { Ok(member("cached")) })
+            .await;
+        assert!(seeded.is_ok());
+        let outside = e::pg::Members::fresh(&members, "123", "6").await;
+        assert!(matches!(outside, Err(e::Error::Provider)));
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = members.clone();
+        e::pg::with_request_member("123".into(), "5".into(), member("r"), async move {
+            e::pg::spawn_thread_scoped(move || {
+                let got = handle.block_on(e::pg::Members::fresh(&shared, "123", "6"));
+                let _ = tx.send(got.map(|m| m.roles));
+            });
+        })
+        .await;
+        let inside = tokio::task::spawn_blocking(move || rx.recv()).await;
+        assert!(
+            inside.is_ok_and(|r| r.is_ok_and(|m| m.is_ok_and(|r| r == vec!["cached".to_owned()])))
+        );
+    }
 }

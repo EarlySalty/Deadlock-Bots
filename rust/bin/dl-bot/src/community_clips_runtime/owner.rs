@@ -406,17 +406,19 @@ async fn assign(
             .execute(&mut *tx)
             .await
             .is_err()
-            || sqlx::query_scalar::<_, String>(
-                "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
-            )
-            .bind(&guild)
-            .fetch_optional(&mut *tx)
-            .await
-            .ok()
-            .flatten()
-            .is_none()
         {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        match sqlx::query_scalar::<_, String>(
+            "SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+        )
+        .bind(&guild)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
         if let Err(err) = check_subject(&mut tx, &guild, id.as_str(), &m.roles, Action::Read).await
         {
@@ -457,7 +459,7 @@ impl a::publication_operator::OperatorMembers for super::Members {
             .await
             .map(|m| m.roles)
             .map_err(|e| {
-                if matches!(e, e::Error::Provider) {
+                if matches!(e, e::Error::Provider | e::Error::Storage | e::Error::Busy) {
                     a::contract::Error::Storage
                 } else {
                     a::contract::Error::Forbidden
@@ -524,7 +526,7 @@ async fn permission_tx(
         .ok_or(Error::Unauthenticated)?
         .as_str();
     let m = r.members.fresh(&r.guild, id).await.map_err(|e| {
-        if matches!(e, e::Error::Provider) {
+        if matches!(e, e::Error::Provider | e::Error::Storage | e::Error::Busy) {
             Error::Storage
         } else {
             Error::Forbidden
