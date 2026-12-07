@@ -1,4 +1,4 @@
 # Onboarding-Concierge
 
-Doku umgezogen ins SSOT-Repo Deadlock-Docs:
-`internal/deadlock-bots/onboarding-concierge-{devs,texte,llm-compliance}.md` (+ `fireworks-dpa-v3.2.pdf`).
+Die Doku liegt im Repo Deadlock-Brain unter
+`knowledge/internal/deadlock-bots/onboarding-concierge-{devs,texte,llm-compliance,slice-b-c}.html` (+ `fireworks-dpa-v3.2.pdf`).

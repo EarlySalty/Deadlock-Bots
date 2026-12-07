@@ -16,7 +16,6 @@ Units are user units of the host user (`systemctl --user`, unit files under `~/.
 | `dl-insights-sync.timer` | `dl-insights-sync` | Discord insights sync |
 | `dl-repostats.timer` | `dl-repostats` | Repository statistics |
 | `dl-verbinder.timer`, `dl-verbinder-summary.timer`, `dl-verbinder-auswertung.timer` | `dl-verbinder` | Verbinder reporting |
-| `dl-brain-feeder.timer` | `dl-brain-feeder` | Second-brain weekly digest feeder |
 
 Local listeners on `127.0.0.1` are set in `~/.config/deadlock-bots/web.toml` (keys `dashboard_port`, `public_stats_port`, `master_broker_port`, `tierlist_public_port`, `changelog_port`) and the MCP connector port in the bot config. Caddy on the public host proxies the public routes to these ports; the routes are defined in `~/repos/Caddy/hosts/v50671/Caddyfile`, not in this repo.
 

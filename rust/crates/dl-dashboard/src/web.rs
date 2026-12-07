@@ -443,14 +443,6 @@ pub fn router(app: DashboardApp) -> Router {
             "/api/brain/graph-library.js",
             get(crate::visual_brain::library),
         )
-        .route("/api/brain/plan", get(crate::brain::plan))
-        .route("/api/brain/plan/runs", get(crate::brain::plan_runs))
-        .route(
-            "/api/brain/plan/item/{id}",
-            post(crate::brain::update_plan_item),
-        )
-        .route("/api/brain/wiki", get(crate::brain::wiki))
-        .route("/api/brain/wiki/page", get(crate::brain::wiki_page))
         .route(
             "/api/co-player-network",
             get(crate::analytics::co_player_network),

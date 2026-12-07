@@ -45,7 +45,6 @@ pub async fn replay_pending() -> Result<usize, sqlx::Error> {
     let unit = match *service {
         "dl-bot" => "deadlock-bot-rust.service",
         "dl-web" => "deadlock-web-rust.service",
-        "dl-brain-feeder" => "dl-brain-feeder.service",
         "dl-knowledge" => "dl-knowledge.service",
         "dl-verbinder" => "dl-verbinder.service",
         "dl-ai-gateway" => "dl-ai-gateway.service",

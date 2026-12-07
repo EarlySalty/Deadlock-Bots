@@ -125,10 +125,7 @@ function payload(url) {
     if (uri.pathname === '/api/deadlock/heroes') return {heroes:[]};
     if (uri.pathname === '/api/audit-log') return {entries:[],total:0,noise_hidden:0};
     if (uri.pathname === '/api/repo-activity') return {available:true,generated_at:new Date().toISOString(),repos:[{name:'Diagramme – Prüfung',days:[{d:new Date().toISOString().slice(0,10),c:3,a:20,r:2,f:1}],total_commits:3}]};
-    if (uri.pathname === '/api/brain/overview') return {report:{period_start:'2026-07-27T00:00:00Z',period_end:'2026-08-02T00:00:00Z',report_text:'Alter Bericht'},report_stale:true,effectiveness_week:{decisions:5028,shadow_decisions:5024,snapshots_created:4,measured_outcomes:16,successful_outcomes:0},plan_usage:{total:19,open:19,decided:0,commented:0},ledger_week:[],top_reasons:[],feeder_runs:[]};
-    if (uri.pathname === '/api/brain/plan') return {run:null};
-    if (uri.pathname === '/api/brain/wiki') return {pages:['wissen/Team.md'],index:'Siehe [[Team|Team-Wissen]].',log:'Letzter Lauf'};
-    if (uri.pathname === '/api/brain/wiki/page') return {path:uri.searchParams.get('path'),content:'Gespeichertes Team-Wissen.'};
+    if (uri.pathname === '/api/brain/overview') return {report:{period_start:'2026-07-27T00:00:00Z',period_end:'2026-08-02T00:00:00Z',report_text:'Alter Bericht'},report_stale:true,effectiveness_week:{decisions:5028,shadow_decisions:5024,snapshots_created:4,measured_outcomes:16,successful_outcomes:0},ledger_week:[],top_reasons:[]};
     if (uri.pathname.startsWith('/api/insights/')) {
         if (uri.pathname.endsWith('/import')) return {files:1,rows:1,results:[]};
         if (uri.pathname.endsWith('/overview')) return {live:{cards:[]},imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:membershipBase},{import_kind:'membership',period_start:'2026-09-05',dimension:'total_membership',value:membershipBase+3},{import_kind:'retention',period_start:'2026-08-30',dimension:'pct_retained',value:12}],import_status:{rows:3,last_import_at:'2026-09-07T05:16:00Z',latest_period:'2026-09-05',kinds:['membership','retention']}};
@@ -283,16 +280,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     $('voice-user-reset').click();await wait(20);assert.equal($('voice-history-user').value,'');
     await tab('overview');assert.ok($('retention-recent').textContent.includes('Ausgetreten'));assert.ok($('retention-recent').textContent.includes('Versand fehlgeschlagen'));assert.equal($('retention-recent').querySelectorAll('img').length,0);
     await tab('scrims');assert.ok($('scrim-match-rows').textContent.includes('Erstes Team vs Zweites Team'));assert.ok($('scrim-match-rows').textContent.includes('Geplant'));assert.equal($('scrim-runtime-control').tagName,'DETAILS');assert.equal($('scrim-runtime-control').open,false);assert.equal(document.querySelector('.scrim-block-card').open,false);
-    await tab('brain');assert.equal($('brain-verdict').textContent,'Ein Nutzen ist bisher nicht belegt');assert.ok($('brain-report-period').textContent.includes('Veraltet'));assert.ok($('brain-plan-usage').textContent.includes('bewertet: 0'));
-    $('brain-wiki-nav').closest('details').open=true;
-    const wikiIndex=$('brain-wiki-nav').querySelector('[data-special="index"]');
-    assert.equal(wikiIndex.tagName,'BUTTON');assert.equal(wikiIndex.type,'button');assert.equal(wikiIndex.tabIndex,0,'wiki navigation uses native keyboard controls');
-    wikiIndex.focus();assert.equal(document.activeElement,wikiIndex);wikiIndex.click();
-    const wikiLink=$('brain-wiki-content').querySelector('.wiki-link');
-    assert.equal(wikiLink.tagName,'BUTTON');assert.equal(wikiLink.tabIndex,0,'inline wiki links are keyboard reachable');
-    wikiLink.focus();assert.equal(document.activeElement,wikiLink);wikiLink.click();await wait(20);
-    assert.ok($('brain-wiki-content').textContent.includes('Gespeichertes Team-Wissen.'));assert.equal(document.activeElement,$('brain-wiki-content').querySelector('h3'),'new wiki page receives focus');
-    assert.equal($('brain-wiki-nav').querySelector('[data-page]').getAttribute('aria-current'),'page');
+    await tab('brain');assert.equal($('brain-verdict').textContent,'Ein Nutzen ist bisher nicht belegt');assert.ok($('brain-report-period').textContent.includes('Veraltet'));assert.ok(!document.getElementById('brain-wiki-nav')&&!document.querySelector('.brain-plan-card'),'retired feeder views are gone');
     for(const target of ['brain','insights']) {
         await tab(target);document.querySelector('.skip-link').click();await wait(10);
         assert.equal(document.querySelector('.tab-panel.active').dataset.tab,target,'skip link preserves current tab');assert.equal(window.location.hash,'#'+target);assert.equal(document.activeElement,$('dashboard-main'));

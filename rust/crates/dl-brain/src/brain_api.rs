@@ -556,19 +556,6 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
     if response.status != AnswerStatus::Answered {
         return String::new();
     }
-    let mut seen = BTreeSet::new();
-    let docs = response
-        .citations
-        .iter()
-        .filter(|citation| citation.label.len() <= 256)
-        .filter_map(|citation| {
-            citation
-                .label
-                .split_whitespace()
-                .find(|url| valid_docs_url(url))
-        })
-        .filter(|url| seen.insert(*url))
-        .map(|url| format!("\n\nQuelle: <{url}>"));
     let artifacts = response
         .artifacts
         .iter()
@@ -583,7 +570,7 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
         });
     let mut links = String::new();
     let mut units = 0;
-    for link in docs.chain(artifacts) {
+    for link in artifacts {
         let added = link.encode_utf16().count();
         if added <= max_units.saturating_sub(units) {
             links.push_str(&link);
@@ -591,45 +578,6 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
         }
     }
     links
-}
-
-fn valid_docs_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://github.com/EarlySalty/Deadlock-Docs/blob/") else {
-        return false;
-    };
-    let Some((revision, section)) = rest.split_once("/public/") else {
-        return false;
-    };
-    if revision.len() != 40
-        || !revision
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return false;
-    }
-    let Some((path, lines)) = section.split_once("#L") else {
-        return false;
-    };
-    if !path.ends_with(".html")
-        || path.split('/').any(|part| {
-            part.is_empty()
-                || matches!(part, "." | "..")
-                || !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        })
-    {
-        return false;
-    }
-    let Some((start, end)) = lines.split_once("-L") else {
-        return false;
-    };
-    if !start.bytes().all(|byte| byte.is_ascii_digit())
-        || !end.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return false;
-    }
-    matches!((start.parse::<u32>(), end.parse::<u32>()), (Ok(start), Ok(end)) if start > 0 && end >= start)
 }
 
 fn without_links(text: &str) -> (String, bool) {
@@ -1966,7 +1914,7 @@ mod tests {
     #[test]
     fn artifact_titles_do_not_reintroduce_unvalidated_links() {
         let id = "a".repeat(64);
-        let docs_url = "https://github.com/EarlySalty/Deadlock-Docs/blob/7b0f0e645f026214f28b99dddbb18bd477bc2819/public/deadlock-helden/billy.html#L35-L38";
+        let docs_url = "https://github.com/EarlySalty/Deadlock-Brain/blob/7b0f0e645f026214f28b99dddbb18bd477bc2819/knowledge/public/deadlock-helden/billy.html#L35-L38";
         for (title, expected_title) in [
             ("Details http://127.0.0.1:9/private", "Details"),
             (
@@ -1984,10 +1932,7 @@ mod tests {
             let artifact = brain_client::PublicArtifact::hero_compare(&id, title)
                 .expect("Gültiges öffentliches Artefakt");
             assert!(artifact.validate().is_ok());
-            let links = format!(
-                "\n\nQuelle: <{docs_url}>\n\nGrafik: {expected_title}\n<{}>",
-                artifact.page_url
-            );
+            let links = format!("\n\nGrafik: {expected_title}\n<{}>", artifact.page_url);
             let response = PublicAnswerResponse {
                 actions: Vec::new(),
                 contract_version: brain_client::PUBLIC_API_VERSION.into(),
@@ -1998,7 +1943,7 @@ mod tests {
                 citations: vec![
                     brain_client::PublicCitation {
                         citation_id: "docs".into(),
-                        label: format!("Deadlock-Docs: {docs_url}"),
+                        label: format!("Beleg 1: {docs_url}"),
                     },
                     brain_client::PublicCitation {
                         citation_id: "duplicate".into(),
@@ -2016,7 +1961,8 @@ mod tests {
                 let body_units = max_units - links.encode_utf16().count();
                 assert_eq!(text, format!("{}{links}", "𐐷".repeat(body_units / 2)));
                 assert!(text.encode_utf16().count() <= max_units);
-                assert_eq!(text.matches(docs_url).count(), 1);
+                assert!(!text.contains(docs_url));
+                assert!(!text.contains("Quelle:"));
                 assert!(!text.contains("dl-knowledge"));
             }
             let mut unanswered = response;
@@ -2059,28 +2005,8 @@ mod tests {
     }
 
     #[test]
-    fn nur_immutable_oeffentliche_docs_quellen_erreichen_discord() {
-        let url = "https://github.com/EarlySalty/Deadlock-Docs/blob/7b0f0e645f026214f28b99dddbb18bd477bc2819/public/deadlock-helden/billy.html#L35-L38";
-        assert!(valid_docs_url(url));
-        for invalid in [
-            url.replace("https://", "http://"),
-            url.replace("github.com/", "github.com.evil.invalid/"),
-            url.replace("EarlySalty/", "Andere/"),
-            url.replace("/blob/", "/raw/"),
-            url.replace("7b0f0e645f026214f28b99dddbb18bd477bc2819", "main"),
-            url.replace("7b0f0e", "7B0F0E"),
-            url.replace("/public/", "/internal/"),
-            url.replace("/public/", "/public/../internal/"),
-            url.replace("/public/", "/public/%2e%2e/"),
-            url.replace(".html#", ".md#"),
-            url.replace("#L35-L38", "?query=1#L35-L38"),
-            url.replace("#L35-L38", "#early-game"),
-            url.replace("#L35-L38", "#L0-L38"),
-            url.replace("#L35-L38", "#L38-L35"),
-            url.replace("github.com", "user@github.com"),
-        ] {
-            assert!(!valid_docs_url(&invalid), "{invalid}");
-        }
+    fn zitate_erreichen_discord_nicht_als_link() {
+        let url = "https://github.com/EarlySalty/Deadlock-Brain/blob/7b0f0e645f026214f28b99dddbb18bd477bc2819/knowledge/public/deadlock-helden/billy.html#L35-L38";
         let response = PublicAnswerResponse {
             actions: Vec::new(),
             contract_version: brain_client::PUBLIC_API_VERSION.into(),
@@ -2088,41 +2014,18 @@ mod tests {
             knowledge_release: "test-release".into(),
             status: AnswerStatus::Answered,
             text: "ä".repeat(2000),
-            citations: vec![
-                brain_client::PublicCitation {
-                    citation_id: "docs".into(),
-                    label: format!("Deadlock-Docs: {url}"),
-                },
-                brain_client::PublicCitation {
-                    citation_id: "duplicate".into(),
-                    label: url.into(),
-                },
-                brain_client::PublicCitation {
-                    citation_id: "internal".into(),
-                    label: url.replace("/public/", "/internal/"),
-                },
-                brain_client::PublicCitation {
-                    citation_id: "oversized".into(),
-                    label: format!("{} {url}", "a".repeat(256)),
-                },
-            ],
+            citations: vec![brain_client::PublicCitation {
+                citation_id: "docs".into(),
+                label: format!("Beleg 1: {url}"),
+            }],
             artifacts: vec![],
         };
         let BrainOutcome::Answer(text) =
-            project_bounded(response.clone(), 1800).expect("Öffentliche Quelle")
+            project_bounded(response, 1800).expect("Antwort ohne Quellenlink")
         else {
             panic!("Beantwortete Frage");
         };
-        assert_eq!(text.matches(url).count(), 1);
-        assert!(!text.contains("/internal/"));
-        assert_eq!(text.encode_utf16().count(), 1800);
-        let mut unicode = response;
-        unicode.text = "🧠".into();
-        let budget = format!("\n\nQuelle: <{url}>").encode_utf16().count() + 1;
-        assert_eq!(
-            project_bounded(unicode, budget).expect("UTF-16-Textreserve"),
-            BrainOutcome::Answer("🧠".into())
-        );
+        assert_eq!(text, "ä".repeat(1800));
     }
 
     #[tokio::test]

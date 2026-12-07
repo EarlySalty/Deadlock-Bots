@@ -82,7 +82,6 @@ Gemini.ps1
 !scripts/test_dl_knowledge_launcher.py
 !scripts/wait_for_infisical.sh
 !scripts/export_infisical_env.py
-!scripts/run_brain_feeder.sh
 !scripts/run_verbinder.sh
 !scripts/run_dl_insights_sync.sh
 /service/pg_twitch/

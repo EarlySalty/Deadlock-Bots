@@ -1,11 +1,10 @@
-SSOT-HINWEIS (2026-07-07)
+SSOT-HINWEIS (Stand 2026-12-07)
 
-Das Wissens-SSOT ist jetzt das Repo Deadlock-Docs (github.com/EarlySalty/Deadlock-Docs).
+Das Wissens-SSOT liegt im Repo Deadlock-Brain unter knowledge/ (github.com/EarlySalty/Deadlock-Brain).
+Die früheren Repos Deadlock-Docs und Deadlock-2nd-Brain sind dort aufgegangen.
 
-- docs/support-kb/ ist vollständig dorthin umgezogen (public/discord-server/, als Markdown) und hier gelöscht.
-- Die Top-Level-*.md hier bleiben NUR als Laufzeit-Grounding des FAQ-Bots (load_docs) bis zur P2-Umstellung.
-  Änderungen zuerst in Deadlock-Docs pflegen, dann hier spiegeln.
-- In Deadlock-Docs sind die "Für Devs"-Sektionen nach internal/ abgespalten (Redaction); die Kopien hier
-  enthalten sie noch, bis das Grounding in P2 auf Deadlock-Docs umgestellt ist.
+- knowledge/public/: öffentliche Seiten, aus denen der Brain Antworten für Mitglieder belegt.
+- knowledge/internal/: Team-Doku, nie in Antworten für Mitglieder.
+- knowledge/archive/: Historie beider Alt-Repos, wird nicht eingelesen.
 
-(.txt statt .md, damit load_docs diese Notiz nicht als Bot-Wissen lädt.)
+Die Top-Level-*.md hier sind keine Laufzeitquelle mehr. Neues Wissen kommt in Deadlock-Brain knowledge/.

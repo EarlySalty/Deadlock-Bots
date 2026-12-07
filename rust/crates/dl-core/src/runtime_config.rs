@@ -248,7 +248,6 @@ section!(DashboardOptions {
     discord_redirect_uri: String => "MASTER_DASHBOARD_DISCORD_REDIRECT_URI",
     discord_api_base: String => "DISCORD_API_BASE",
     data_dir: PathBuf => "DEADLOCK_DB_DIR",
-    wiki_root: PathBuf => "DL_BRAIN_WIKI_ROOT",
     insights_guild_id: u64 => "DISCORD_INSIGHTS_GUILD_ID",
     insights_archive_dir: PathBuf => "INSIGHTS_ARCHIVE_DIR",
 });
@@ -436,7 +435,6 @@ impl RuntimeConfig {
             &mut self.start.mcp_export_dir,
             &mut self.bridges.matcher_state_path,
             &mut self.dashboard.data_dir,
-            &mut self.dashboard.wiki_root,
             &mut self.dashboard.insights_archive_dir,
             &mut self.web.static_dir,
             &mut self.community.recording_state_dir,
@@ -804,7 +802,6 @@ impl RuntimeConfig {
             &self.start.mcp_export_dir,
             &self.bridges.matcher_state_path,
             &self.dashboard.data_dir,
-            &self.dashboard.wiki_root,
             &self.dashboard.insights_archive_dir,
             &self.web.static_dir,
             &self.community.recording_state_dir,

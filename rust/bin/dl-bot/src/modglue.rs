@@ -39,7 +39,6 @@ const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
 const BRAIN_EPHEMERAL_FLAG: u64 = 1 << 6;
 const BRAIN_V2_TEXT_LIMIT: usize = 4000;
-const BRAIN_SOURCE_MARKER: &str = "\n\nQuelle: <https://github.com/EarlySalty/Deadlock-Docs/blob/";
 
 #[derive(Debug, Clone, Default)]
 pub struct BrainEmojiIndex {
@@ -1724,15 +1723,10 @@ fn brain_answer_embed_body(
     raw_answer: &str,
     emoji_index: &BrainEmojiIndex,
 ) -> Option<Map<String, Value>> {
-    let cleaned = clean_brain_markdown(raw_answer);
-    let (answer, sources) = match cleaned.find(BRAIN_SOURCE_MARKER) {
-        Some(start) => cleaned.split_at(start),
-        None => (cleaned.as_str(), ""),
-    };
-    let sources = sources.trim();
+    let answer = clean_brain_markdown(raw_answer);
     let heading = brain_answer_heading(question);
     let footer = format!("-# {BRAIN_EMBED_FOOTER}");
-    let reserved: usize = [heading.as_str(), sources, footer.as_str()]
+    let reserved: usize = [heading.as_str(), footer.as_str()]
         .iter()
         .map(|block| block.encode_utf16().count())
         .sum();
@@ -1740,14 +1734,11 @@ fn brain_answer_embed_body(
     if budget <= " …".encode_utf16().count() {
         return None;
     }
-    let answer = truncate_brain_chars(emoji_index.annotate_inline(answer).trim(), budget, " …");
+    let answer = truncate_brain_chars(emoji_index.annotate_inline(&answer).trim(), budget, " …");
     if answer.trim().is_empty() {
         return None;
     }
-    Some(brain_v2_body(
-        &[heading, answer, sources.to_owned(), footer],
-        Vec::new(),
-    ))
+    Some(brain_v2_body(&[heading, answer, footer], Vec::new()))
 }
 
 fn brain_answer_heading(question: &str) -> String {
@@ -8187,20 +8178,17 @@ mod tests {
 
     #[test]
     fn brain_answer_body_kuerzt_lange_antworten_in_einer_nachricht() {
-        let source = "Quelle: <https://github.com/EarlySalty/Deadlock-Docs/blob/abc/public/heroes/Warden.html#L1-L2>";
-        for answer in ["ä".repeat(5000), "🧠".repeat(3000)] {
-            let raw = format!("{answer}\n\n{source}");
+        for raw in ["ä".repeat(5000), "🧠".repeat(3000)] {
             let body =
                 brain_answer_embed_body(&"🧠".repeat(300), &raw, &BrainEmojiIndex::default())
                     .unwrap_or_else(|| panic!("long answer should create body"));
             assert_brain_v2(&body);
             let blocks = v2_blocks(&body);
-            assert_eq!(blocks.len(), 4);
+            assert_eq!(blocks.len(), 3);
             assert!(blocks[0].starts_with("### "));
             assert!(blocks[0].ends_with('…'));
             assert!(blocks[1].ends_with(" …"));
-            assert_eq!(blocks[2], source);
-            assert_eq!(blocks[3], format!("-# {BRAIN_EMBED_FOOTER}"));
+            assert_eq!(blocks[2], format!("-# {BRAIN_EMBED_FOOTER}"));
             let total: usize = blocks
                 .iter()
                 .map(|block| block.encode_utf16().count())
@@ -8252,44 +8240,6 @@ mod tests {
                 "{guild_id:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn brain_question_dispatch_preserves_docs_citation_after_emoji_expansion() {
-        let url = "https://github.com/EarlySalty/Deadlock-Docs/blob/7b0f0e645f026214f28b99dddbb18bd477bc2819/public/heroes/Warden.html#L35-L38";
-        let source = format!("\n\nQuelle: <{url}>");
-        let answer = format!("{}{source}", "Warden ".repeat(500));
-        assert!(answer.encode_utf16().count() <= 3800);
-        let (mut handler, _) = direct_test_handler();
-        handler.channel_allowlist = Some(HashSet::from([1]));
-        handler.emoji_index = Arc::new(BrainEmojiIndex {
-            entries: vec![("Warden".into(), "<:dlh_warden:7>".into())],
-        });
-        handler.answerer = Arc::new(RecordingDiscordAnswerer {
-            outcome: Some(dl_brain::BrainOutcome::Answer(answer)),
-            ..Default::default()
-        });
-        let replies = RecordingBrainReplies::default();
-        handler
-            .handle_message_event_with_replies(
-                &test_message_event(Some(1), "!brain Wie spiele ich Warden?"),
-                42,
-                &replies,
-            )
-            .await;
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 1);
-        assert_brain_v2(&sent[0].2);
-        let blocks = v2_blocks(&sent[0].2);
-        let text = brain_v2_text(&sent[0].2);
-        let total: usize = blocks
-            .iter()
-            .map(|block| block.encode_utf16().count())
-            .sum();
-        assert!(total <= BRAIN_V2_TEXT_LIMIT, "{total}");
-        assert!(blocks[1].starts_with("<:dlh_warden:7> Warden"));
-        assert_eq!(blocks[2], source.trim());
-        assert_eq!(text.matches(url).count(), 1);
     }
 
     #[tokio::test]
