@@ -2097,9 +2097,10 @@ async fn credit_opt_out_snapshot_carries_no_name() {
         "opt-out-grant",
     )
     .await;
-    sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title) VALUES('123','twitch','opt-out','123','2132205352',now(),'t')").execute(pool).await.unwrap();
-    let insert = |credit: serde_json::Value| {
-        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','opt-out',$2,$3,'active','inbox','metadata')").bind(Uuid::new_v4()).bind(grant).bind(credit).execute(pool)
+    let insert = |credit: serde_json::Value| async move {
+        let source = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title) VALUES('123','twitch',$1,'123','2132205352',now(),'t')").bind(&source).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch',$2,$3,$4,'active','inbox','metadata')").bind(Uuid::new_v4()).bind(&source).bind(grant).bind(credit).execute(pool).await
     };
     assert!(insert(json!({"opt_out": true})).await.is_ok());
     assert!(insert(json!({})).await.is_ok());
