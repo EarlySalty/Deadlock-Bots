@@ -109,6 +109,19 @@ fn json_request(headers: &HeaderMap) -> bool {
         && values.next().is_none()
 }
 
+fn page_key(key: &str) -> Option<&'static str> {
+    ["self", "submit", "vote", "privacy", "studio", "ops", "team"]
+        .into_iter()
+        .find(|k| *k == key)
+}
+
+fn requested_key(query: Option<&str>) -> Option<&'static str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("next="))
+        .and_then(page_key)
+}
+
 pub(super) fn login_target(key: &str) -> String {
     format!("{LOGIN_PATH}?next={key}")
 }
@@ -125,20 +138,24 @@ pub(super) async fn navigate(State(site): State<Site>, req: Request, next: Next)
     let route = site.classify(req.method(), req.uri().path(), req.headers());
     match route {
         Route::Entry(to) => see_other(&to),
-        Route::Page(key) => page_outcome(next.run(req).await, Some(key)),
-        Route::Notice => page_outcome(next.run(req).await, None),
+        Route::Page(key) => page_outcome(next.run(req).await, Some(key), Some(key)),
+        Route::Notice => {
+            let key = requested_key(req.uri().query());
+            page_outcome(next.run(req).await, None, key)
+        }
         Route::Other => next.run(req).await,
     }
 }
 
-fn page_outcome(r: Response, key: Option<&str>) -> Response {
-    match (r.status(), key) {
-        (StatusCode::UNAUTHORIZED, Some(key)) => see_other(&login_target(key)),
-        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Some("studio" | "ops" | "team")) => {
-            notice(Notice::Denied)
+fn page_outcome(r: Response, page: Option<&str>, key: Option<&str>) -> Response {
+    match (r.status(), page) {
+        (StatusCode::UNAUTHORIZED, Some(page)) => see_other(&login_target(page)),
+        (StatusCode::FORBIDDEN, Some("studio" | "ops" | "team")) => notice(Notice::Denied, key),
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => notice(Notice::SignInFailed, key),
+        (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, None) => {
+            notice(Notice::SignInFailed, key)
         }
-        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => notice(Notice::SignInFailed),
-        (s, _) if s.is_server_error() => notice(Notice::Unavailable),
+        (s, _) if s.is_server_error() => notice(Notice::Unavailable, key),
         _ => r,
     }
 }
@@ -159,19 +176,20 @@ fn notice_csp() -> String {
     format!("default-src 'none'; style-src 'self' 'sha256-{hash}'; font-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 }
 
-fn notice_body(kind: Notice) -> String {
+fn notice_body(kind: Notice, key: Option<&str>) -> String {
+    let retry = key.map_or_else(|| LOGIN_PATH.to_owned(), login_target);
     let (title, text, action, href) = match kind {
         Notice::Denied => (
             "Kein Zugriff",
             "Mit deinem Discord-Konto kannst du diese Seite nicht öffnen. Die Redaktionsbereiche sind nur für das Clip-Team freigeschaltet. Wenn du ein anderes Konto nutzen willst, melde dich neu an.",
             "Mit anderem Konto anmelden",
-            LOGIN_PATH,
+            retry.as_str(),
         ),
         Notice::SignInFailed => (
-            "Anmeldung nicht möglich",
-            "Die Discord-Anmeldung konnte nicht abgeschlossen werden. Das passiert, wenn der Anmeldelink abgelaufen ist oder dein Konto nicht auf dem Community-Server ist. Versuch es bitte noch einmal.",
+            "Anmeldung nicht abgeschlossen",
+            "Die Anmeldung mit Discord hat gerade nicht geklappt. Starte sie bitte neu. Klappt es weiterhin nicht, melde dich beim Clip-Team im Discord.",
             "Erneut anmelden",
-            LOGIN_PATH,
+            retry.as_str(),
         ),
         Notice::Unavailable => (
             "Gerade nicht erreichbar",
@@ -188,12 +206,12 @@ fn notice_body(kind: Notice) -> String {
         .replace("{{href}}", href)
 }
 
-pub(super) fn notice(kind: Notice) -> Response {
+pub(super) fn notice(kind: Notice, key: Option<&str>) -> Response {
     let status = match kind {
         Notice::Denied | Notice::SignInFailed => StatusCode::FORBIDDEN,
         Notice::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let mut r = (status, notice_body(kind)).into_response();
+    let mut r = (status, notice_body(kind, key)).into_response();
     let headers = r.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -421,7 +439,7 @@ mod tests {
             super::Notice::SignInFailed,
             super::Notice::Unavailable,
         ] {
-            let body = super::notice_body(kind);
+            let body = super::notice_body(kind, None);
             assert!(!body.contains("{{"));
             assert!(body.contains("/brand/tokens.css"));
             let style = body
@@ -432,8 +450,47 @@ mod tests {
             let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(style));
             assert!(super::notice_csp().contains(&format!("'sha256-{hash}'")));
         }
-        assert!(super::notice_body(super::Notice::Denied).contains("Kein Zugriff"));
-        assert!(super::notice_body(super::Notice::SignInFailed).contains("Anmeldung nicht möglich"));
+        assert!(super::notice_body(super::Notice::Denied, None).contains("Kein Zugriff"));
+        assert!(super::notice_body(super::Notice::SignInFailed, None)
+            .contains("Anmeldung nicht abgeschlossen"));
+    }
+
+    #[tokio::test]
+    async fn notice_buttons_keep_the_page_key() {
+        let denied = super::notice_body(super::Notice::Denied, Some("ops"));
+        assert!(denied.contains("href=\"/community-clips/login?next=ops\""));
+        let failed = super::notice_body(super::Notice::SignInFailed, None);
+        assert!(failed.contains("href=\"/community-clips/login\""));
+        let rejecting = Router::new()
+            .route(
+                "/community-clips/login",
+                get(|| async { StatusCode::BAD_REQUEST }),
+            )
+            .route(
+                "/community-clips/oauth-complete",
+                get(|| async { StatusCode::FORBIDDEN }),
+            )
+            .layer(middleware::from_fn_with_state(site(false, true), navigate));
+        for (path, next) in [
+            (
+                "/community-clips/login?next=studio&utm_source=x",
+                "/community-clips/login?next=studio",
+            ),
+            ("/community-clips/login?next=evil", "/community-clips/login"),
+            ("/community-clips/oauth-complete", "/community-clips/login"),
+        ] {
+            let Ok(r) = rejecting
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap_or_default())
+                .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("Anmeldung nicht abgeschlossen"), "{path}");
+            assert!(body.contains(&format!("href=\"{next}\"")), "{path}");
+        }
     }
 
     fn backend(editorial: bool) -> Router {

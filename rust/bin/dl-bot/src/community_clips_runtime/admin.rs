@@ -120,14 +120,7 @@ impl Host {
         OauthSeal {
             secret: self.oauth_key.as_slice(),
             origin: &self.origin,
-            audience: self.audience(),
-        }
-    }
-    fn audience(&self) -> &'static str {
-        if self.editorial {
-            "editorial"
-        } else {
-            "self"
+            audience: SESSION_AUDIENCE,
         }
     }
     fn relay_service(&self) -> &'static str {
@@ -283,7 +276,7 @@ fn issue(mut r: Response, name: &str, value: &str, age: u64) -> Response {
     r
 }
 fn fail() -> Response {
-    (StatusCode::FORBIDDEN, "Community-Anmeldung nicht verfügbar").into_response()
+    (StatusCode::FORBIDDEN, "Zugriff nicht möglich").into_response()
 }
 fn unavailable() -> Response {
     (
@@ -292,7 +285,7 @@ fn unavailable() -> Response {
             (header::RETRY_AFTER, "15"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        "Mitgliedschaftsprüfung vorübergehend nicht verfügbar",
+        "Vorübergehend nicht verfügbar",
     )
         .into_response()
 }
@@ -718,7 +711,7 @@ async fn self_status(State(h): State<Host>, Extension(s): Extension<VerifiedSess
             Json(serde_json::json!({"data":v})).into_response()
         }
         Err(a::contract::Error::NotFound) => Json(serde_json::json!({"data":{
-            "guild_id":h.runtime.guild,"enabled":false,"eligible":false,"auto_eligible":false,
+            "guild_id":h.runtime.guild,"name":h.runtime.guild,"enabled":false,"eligible":false,"auto_eligible":false,
             "terms":null,"grants":[],"usages":[]
         }}))
         .into_response(),
