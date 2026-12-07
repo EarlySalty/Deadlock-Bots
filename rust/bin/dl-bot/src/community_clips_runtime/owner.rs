@@ -725,6 +725,50 @@ async fn replace_permissions(
     }
 }
 
+async fn directory(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
+    if safety_owner(&r, &s).await.is_none() {
+        return denied();
+    }
+    let (Ok(guild), Some(bot)) = (
+        r.guild.parse::<u64>(),
+        r.discord.bot_user_id_cell().get().copied(),
+    ) else {
+        return conflict();
+    };
+    let id = serenity::all::GuildId::new(guild);
+    let (Ok(channels), Ok(roles)) = (
+        r.discord.http.get_channels(id).await,
+        r.discord.http.get_guild_roles(id).await,
+    ) else {
+        return conflict();
+    };
+    let mut channels: Vec<_> = channels
+        .iter()
+        .filter(|c| c.kind == ChannelType::Text)
+        .collect();
+    channels.sort_by_key(|c| (c.position, c.id.get()));
+    let channels: Vec<Value> = channels
+        .into_iter()
+        .map(|c| {
+            json!({
+                "id": c.id.get().to_string(),
+                "name": c.name,
+                "panel": discord_clips::repo_bridge::panel_readonly(c, bot),
+                "team": discord_clips::repo_bridge::team_private(c),
+            })
+        })
+        .collect();
+    let mut roles: Vec<_> = roles
+        .iter()
+        .filter(|role| role.id.get() != guild)
+        .collect();
+    roles.sort_by_key(|x| std::cmp::Reverse(x.position));
+    let roles: Vec<Value> = roles
+        .into_iter()
+        .map(|role| json!({"id": role.id.get().to_string(), "name": role.name}))
+        .collect();
+    Json(json!({"data": {"channels": channels, "roles": roles}})).into_response()
+}
 pub fn safety_router(r: Runtime) -> Router {
     Router::new()
         .route(
@@ -733,6 +777,7 @@ pub fn safety_router(r: Runtime) -> Router {
         )
         .route("/community-clips/owner/overview", get(overview))
         .route("/community-clips/owner/uncertain", get(uncertain))
+        .route("/community-clips/owner/directory", get(directory))
         .route("/community-clips/owner/reconcile", post(confirm))
         .route("/community-clips/owner/dlq", get(dlq))
         .route("/community-clips/owner/dlq/{id}/retry", post(retry))

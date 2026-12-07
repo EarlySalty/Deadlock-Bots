@@ -126,6 +126,7 @@ async fn ack(
     }
     StatusCode::NO_CONTENT.into_response()
 }
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 async fn page(
     State(r): State<Runtime>,
     Extension(s): Extension<a::dashboard::VerifiedSession>,
@@ -137,7 +138,46 @@ async fn page(
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    ([(axum::http::header::CONTENT_TYPE,"text/html; charset=utf-8"),(axum::http::header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),(axum::http::header::X_CONTENT_TYPE_OPTIONS,"nosniff")],include_str!("../../../../../service/static/community-clips/team.html")).into_response()
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, PAGE_CSP),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../../../../../service/static/community-clips/team.html")
+            .replace("{{guild}}", &r.guild),
+    )
+        .into_response()
+}
+async fn style(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+) -> Response {
+    let tx = match authorized(&r, &s, false).await {
+        Ok(v) => v,
+        Err(v) => return v.into_response(),
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_str!("../../../../../service/static/community-clips/studio.css"),
+    )
+        .into_response()
+}
+async fn studio_home(
+    State(r): State<Runtime>,
+    Extension(s): Extension<a::dashboard::VerifiedSession>,
+) -> Response {
+    if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    axum::response::Redirect::to(&format!("/community-clips/{}/", r.guild)).into_response()
 }
 async fn script(
     State(r): State<Runtime>,
@@ -163,6 +203,8 @@ pub fn router(r: Runtime) -> Router {
     Router::new()
         .route("/community-clips/team/", get(page))
         .route("/community-clips/team/team.mjs", get(script))
+        .route("/community-clips/team/studio.css", get(style))
+        .route("/community-clips/studio/", get(studio_home))
         .route("/community-clips/team/inbox", get(inbox))
         .route("/community-clips/team/inbox/{id}/ack", post(ack))
         .with_state(r)
