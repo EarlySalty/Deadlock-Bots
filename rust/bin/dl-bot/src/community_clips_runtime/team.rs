@@ -126,7 +126,6 @@ async fn ack(
     }
     StatusCode::NO_CONTENT.into_response()
 }
-const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 async fn page(
     State(r): State<Runtime>,
     Extension(s): Extension<a::dashboard::VerifiedSession>,
@@ -139,12 +138,7 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     (
-        [
-            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (axum::http::header::CONTENT_SECURITY_POLICY, PAGE_CSP),
-            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-        ],
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
         include_str!("../../../../../service/static/community-clips/team.html")
             .replace("{{guild}}", &r.guild),
     )
@@ -162,10 +156,7 @@ async fn style(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     (
-        [
-            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("../../../../../service/static/community-clips/studio.css"),
     )
         .into_response()

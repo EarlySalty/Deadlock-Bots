@@ -204,7 +204,7 @@ impl Editor {
     }
     pub async fn creators(&self, actor: &Actor) -> Result<Value, Error> {
         let mut tx = self.authorized(actor, Operation::Read).await?;
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('creator_id',creator_id,'name',name) FROM (SELECT DISTINCT ON (g.creator_id) g.creator_id,c.credit_snapshot->>'name' AS name FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.rights='active' AND g.status='active' AND c.credit_snapshot->'opt_out' IS DISTINCT FROM 'true'::jsonb AND nullif(btrim(c.credit_snapshot->>'name'),'') IS NOT NULL ORDER BY g.creator_id,c.clip_id DESC) x ORDER BY lower(name),creator_id LIMIT 500")
+        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('creator_id',creator_id,'name',name) FROM (SELECT DISTINCT ON (g.creator_id) g.creator_id,c.credit_snapshot->>'name' AS name,c.credit_snapshot->'opt_out' AS opt_out FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.rights='active' AND g.status='active' ORDER BY g.creator_id,c.submitted_at DESC NULLS LAST,g.effective_from DESC,c.clip_id DESC) x WHERE opt_out IS DISTINCT FROM 'true'::jsonb AND nullif(btrim(name),'') IS NOT NULL ORDER BY lower(name),creator_id")
             .bind(actor.guild_id.as_str()).fetch_all(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(json!({"items":rows}))

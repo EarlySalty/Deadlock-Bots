@@ -855,9 +855,9 @@ async fn list_review(
         let p=principal(&s.actor);b.policy.resolve(&p).await?;let mut tx=b.policy.lock().await?;
         let actor=b.policy.member_actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
         check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
-        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 100")
+        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 101")
             .bind(&p.guild_id).fetch_all(&mut *tx).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;Ok(json!({"items":items}))
+        tx.commit().await.map_err(db)?;Ok(super::super::owner::Capped::new(items,100).json())
     }.await;
     response(result)
 }

@@ -297,12 +297,27 @@ async fn dlq(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>)
         return refusal;
     }
     match dlq_items(&r).await {
-        Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
+        Ok(page) => Json(json!({"data":page.json()})).into_response(),
         Err(_) => unavailable(),
     }
 }
-async fn dlq_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
-    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('event_id',event_id,'event_type',event_type,'attempts',attempts,'generation',lease_generation,'occurred_at',occurred_at) FROM community_clips.outbox WHERE guild_id=$1 AND dead_letter AND delivered_at IS NULL ORDER BY occurred_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await
+const LIST_LIMIT: usize = 100;
+pub(super) struct Capped {
+    items: Vec<Value>,
+    more: bool,
+}
+impl Capped {
+    pub(super) fn new(mut items: Vec<Value>, limit: usize) -> Self {
+        let more = items.len() > limit;
+        items.truncate(limit);
+        Self { items, more }
+    }
+    pub(super) fn json(self) -> Value {
+        json!({"items": self.items, "more": self.more})
+    }
+}
+async fn dlq_items(r: &Runtime) -> Result<Capped, sqlx::Error> {
+    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('event_id',event_id,'event_type',event_type,'attempts',attempts,'generation',lease_generation,'occurred_at',occurred_at) FROM community_clips.outbox WHERE guild_id=$1 AND dead_letter AND delivered_at IS NULL ORDER BY occurred_at LIMIT $2").bind(&r.guild).bind(LIST_LIMIT as i64 + 1).fetch_all(&r.pool).await.map(|v| Capped::new(v, LIST_LIMIT))
 }
 #[derive(Deserialize)]
 struct Retry {
@@ -361,7 +376,10 @@ async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     }
 }
 async fn config_data(r: &Runtime) -> Result<Value, sqlx::Error> {
-    let (mut v, state, body, other_pending)=sqlx::query_as::<_,(Value,Option<String>,Option<Value>,bool)>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id'),e.state,e.expected_body,EXISTS(SELECT 1 FROM community_clips.discord_effects o WHERE o.guild_id=g.guild_id AND o.operation LIKE 'panel:%' AND o.operation IS DISTINCT FROM e.operation AND o.state IN ('sending','uncertain')) FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) LEFT JOIN community_clips.discord_effects e ON e.guild_id=g.guild_id AND e.operation='panel:'||p.config_revision WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await?;
+    config_view(&r.pool, &r.guild).await
+}
+async fn config_view(pool: &sqlx::PgPool, guild: &str) -> Result<Value, sqlx::Error> {
+    let (mut v, state, body, other_pending)=sqlx::query_as::<_,(Value,Option<String>,Option<Value>,bool)>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id'),e.state,e.expected_body,EXISTS(SELECT 1 FROM community_clips.discord_effects o WHERE o.guild_id=g.guild_id AND o.operation LIKE 'panel:%' AND o.operation IS DISTINCT FROM e.operation AND o.state IN ('sending','uncertain')) FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) LEFT JOIN community_clips.discord_effects e ON e.guild_id=g.guild_id AND e.operation='panel:'||p.config_revision WHERE g.guild_id=$1").bind(guild).fetch_one(pool).await?;
     let current = panel_current(&v, state.as_deref(), body.as_ref(), other_pending);
     v["panel_current"] = current.map_or(Value::Null, Value::Bool);
     Ok(v)
@@ -386,12 +404,12 @@ async fn uncertain(State(r): State<Runtime>, Extension(s): Extension<VerifiedSes
         return refusal;
     }
     match uncertain_items(&r).await {
-        Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
+        Ok(page) => Json(json!({"data":page.json()})).into_response(),
         Err(_) => unavailable(),
     }
 }
-async fn uncertain_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
-    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation',operation,'generation',generation,'state',state,'updated_at',updated_at) FROM community_clips.discord_effects WHERE guild_id=$1 AND state IN ('uncertain','sending') ORDER BY updated_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await
+async fn uncertain_items(r: &Runtime) -> Result<Capped, sqlx::Error> {
+    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation',operation,'generation',generation,'state',state,'updated_at',updated_at) FROM community_clips.discord_effects WHERE guild_id=$1 AND state IN ('uncertain','sending') ORDER BY updated_at LIMIT $2").bind(&r.guild).bind(LIST_LIMIT as i64 + 1).fetch_all(&r.pool).await.map(|v| Capped::new(v, LIST_LIMIT))
 }
 #[derive(Deserialize)]
 struct Assignment {
@@ -599,11 +617,11 @@ fn section<T>(
         Err(()) => json!({"state":"error"}),
     }
 }
-fn list_section(result: Result<Vec<Value>, sqlx::Error>) -> Value {
+fn list_section(result: Result<Capped, sqlx::Error>) -> Value {
     section(
         result.map_err(|_| ()),
-        Vec::is_empty,
-        |items| json!({"items":items}),
+        |page| page.items.is_empty(),
+        Capped::json,
     )
 }
 async fn when<T>(on: bool, f: impl std::future::Future<Output = T>) -> Option<T> {
@@ -751,14 +769,14 @@ async fn directory(State(r): State<Runtime>, Extension(s): Extension<VerifiedSes
         r.guild.parse::<u64>(),
         r.discord.bot_user_id_cell().get().copied(),
     ) else {
-        return conflict();
+        return unavailable();
     };
     let id = serenity::all::GuildId::new(guild);
-    let (Ok(channels), Ok(roles)) = (
-        r.discord.http.get_channels(id).await,
-        r.discord.http.get_guild_roles(id).await,
+    let (Ok(channels), Ok(roles)) = tokio::join!(
+        r.discord.http.get_channels(id),
+        r.discord.http.get_guild_roles(id),
     ) else {
-        return conflict();
+        return unavailable();
     };
     let mut channels: Vec<_> = channels
         .iter()
@@ -842,6 +860,77 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+}
+#[cfg(test)]
+mod config_db_tests {
+    use super::*;
+
+    async fn panel_effect(pool: &sqlx::PgPool, revision: i64, state: &str, body: &Value) {
+        let message = (state == "sent").then_some("77");
+        sqlx::query("INSERT INTO community_clips.discord_effects(guild_id,operation,target,fingerprint,expected_body,state,lease_until,config_revision,message_id) VALUES('123','panel:'||$1::text,'11','\\x00',$2,$3,clock_timestamp(),$1,$4)")
+            .bind(revision)
+            .bind(body)
+            .bind(state)
+            .bind(message)
+            .execute(pool)
+            .await
+            .expect("panel effect");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn panel_stays_current_after_permission_change_until_another_panel_is_pending() {
+        let db = dl_central_db::test_pool().await.expect("test db");
+        let pool = db.pool();
+        let url = "https://example.org/lizenz";
+        sqlx::query(
+            "INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42')",
+        )
+        .execute(pool)
+        .await
+        .expect("settings");
+        sqlx::query("INSERT INTO community_clips.discord_config(guild_id,submit_channel_id,announce_channel_id,license_url,poll_hours,max_upload_bytes,readonly_verified) VALUES('123','11','12',$1,24,1000,true)")
+            .bind(url)
+            .execute(pool)
+            .await
+            .expect("config");
+        let published: i64 = sqlx::query_scalar(
+            "SELECT revision FROM community_clips.guild_settings WHERE guild_id='123'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("revision");
+        sqlx::query("INSERT INTO community_clips.discord_panels(guild_id,channel_id,message_id,config_revision) VALUES('123','11','77',$1)")
+            .bind(published)
+            .execute(pool)
+            .await
+            .expect("panel");
+        let body = discord_clips::website_panel_body(url);
+        panel_effect(pool, published, "sent", &body).await;
+        assert_eq!(
+            config_view(pool, "123").await.expect("view")["panel_current"],
+            json!(true)
+        );
+        sqlx::query("INSERT INTO community_clips.web_permission_policy(guild_id,revision) VALUES('123',1) ON CONFLICT(guild_id) DO UPDATE SET revision=community_clips.web_permission_policy.revision+1")
+            .execute(pool)
+            .await
+            .expect("policy");
+        sqlx::query(
+            "UPDATE community_clips.guild_settings SET revision=revision+1 WHERE guild_id='123'",
+        )
+        .execute(pool)
+        .await
+        .expect("bump");
+        assert_eq!(
+            config_view(pool, "123").await.expect("view")["panel_current"],
+            json!(true)
+        );
+        panel_effect(pool, published + 1, "uncertain", &body).await;
+        assert_eq!(
+            config_view(pool, "123").await.expect("view")["panel_current"],
+            Value::Null
         );
     }
 }

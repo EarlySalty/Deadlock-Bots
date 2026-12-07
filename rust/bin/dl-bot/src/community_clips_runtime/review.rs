@@ -79,13 +79,14 @@ async fn authorized(
         })?;
     Ok(tx)
 }
+const LIST_LIMIT: usize = 100;
 async fn list(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
     let mut tx = match authorized(&r, &s, Action::Review).await {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
-    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation_id',p.operation_id,'created_at',p.created_at,'reviewed',r.review_at IS NOT NULL,'committed',r.consumed,'duration_ms',r.duration_ms,'size_bytes',r.expected_bytes::text) FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.clip_id IS NULL AND (NOT r.consumed OR EXISTS(SELECT 1 FROM community_clips.editorial_receipts q WHERE q.guild_id=p.guild_id AND q.actor_id=p.actor_id AND q.idempotency_key=r.operation_key)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text) ORDER BY p.created_at LIMIT 100").bind(&r.guild).fetch_all(&mut *tx).await{
-       Ok(items)=>{if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()} Json(json!({"data":{"items":items}})).into_response()},Err(_)=>StatusCode::SERVICE_UNAVAILABLE.into_response()
+    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation_id',p.operation_id,'created_at',p.created_at,'reviewed',r.review_at IS NOT NULL,'committed',r.consumed,'duration_ms',r.duration_ms,'size_bytes',r.expected_bytes::text) FROM community_clips.pending_submissions p JOIN community_clips.media_submission_receipts r USING(guild_id,operation_id) WHERE p.guild_id=$1 AND p.clip_id IS NULL AND (NOT r.consumed OR EXISTS(SELECT 1 FROM community_clips.editorial_receipts q WHERE q.guild_id=p.guild_id AND q.actor_id=p.actor_id AND q.idempotency_key=r.operation_key)) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=r.actor_hash) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired WHERE guild_id=p.guild_id AND asset_ref=r.asset_ref::text) ORDER BY p.created_at LIMIT $2").bind(&r.guild).bind(LIST_LIMIT as i64 + 1).fetch_all(&mut *tx).await{
+       Ok(items)=>{if tx.commit().await.is_err(){return StatusCode::SERVICE_UNAVAILABLE.into_response()} Json(json!({"data":super::owner::Capped::new(items, LIST_LIMIT).json()})).into_response()},Err(_)=>StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
 }
 struct ReviewGate {

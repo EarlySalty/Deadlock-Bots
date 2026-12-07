@@ -2122,3 +2122,93 @@ async fn credit_opt_out_snapshot_carries_no_name() {
         );
     }
 }
+#[tokio::test]
+#[ignore = "requires throwaway central DB wrapper"]
+async fn creators_pick_latest_credit_and_skip_opt_out_and_revoked() {
+    use dl_community_clips::editor::Editor;
+    use serde_json::json;
+    let db = dl_central_db::test_pool().await.unwrap();
+    let pool = db.pool();
+    setup(pool, "123").await;
+    let mut grants = Vec::new();
+    for (n, creator) in ["twitch:123", "twitch:124", "twitch:125"]
+        .iter()
+        .enumerate()
+    {
+        sqlx::query("SELECT community_clips.observe_eligibility('123',$1,true,clock_timestamp())")
+            .bind(creator)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut a = actor("123");
+        a.actor_id = CreatorId::try_from(format!("discord:4{n}")).unwrap();
+        a.discord_user_id = Some(Snowflake::try_from(format!("4{n}")).unwrap());
+        a.creator_id = Some(CreatorId::try_from((*creator).to_owned()).unwrap());
+        let cmd = GrantCommand {
+            mode: Mode::Auto,
+            license_version: "fixture-v1".into(),
+            history_from: None,
+            accept: true,
+        };
+        let grant = fixture_grant(pool, &a, cmd, &format!("creators-grant-{n}")).await;
+        grants.extend([(a, grant)]);
+    }
+    let insert = |clip: Uuid, grant: Uuid, credit: serde_json::Value, age: i32| async move {
+        let source = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,game_id,created_at,title) VALUES('123','twitch',$1,'123','2132205352',now(),'t')").bind(&source).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset,submitted_at) VALUES('123',$1,'twitch',$2,$3,$4,'active','inbox','metadata',now()-make_interval(hours=>$5))").bind(clip).bind(&source).bind(grant).bind(credit).bind(age).execute(pool).await.unwrap();
+    };
+    let low = Uuid::from_u128(1);
+    let high = Uuid::from_u128(u128::MAX);
+    insert(
+        high,
+        grants[0].1,
+        json!({"name":"Alt","platform":"twitch"}),
+        2,
+    )
+    .await;
+    insert(
+        low,
+        grants[0].1,
+        json!({"name":"Neu","platform":"twitch"}),
+        1,
+    )
+    .await;
+    insert(
+        Uuid::new_v4(),
+        grants[1].1,
+        json!({"name":"Bea","platform":"twitch"}),
+        3,
+    )
+    .await;
+    insert(Uuid::new_v4(), grants[1].1, json!({"opt_out":true}), 1).await;
+    insert(
+        Uuid::new_v4(),
+        grants[2].1,
+        json!({"name":"Cem","platform":"twitch"}),
+        1,
+    )
+    .await;
+    let ed = Editor::new(pool.clone());
+    let reader = actor("123");
+    assert_eq!(
+        ed.creators(&reader).await.unwrap()["items"],
+        json!([{"creator_id":"twitch:125","name":"Cem"},{"creator_id":"twitch:123","name":"Neu"}])
+    );
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'")
+        .execute(pool)
+        .await
+        .unwrap();
+    Store::new(pool.clone())
+        .revoke(&grants[2].0, grants[2].1, "creators-revoke")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ed.creators(&reader).await.unwrap()["items"],
+        json!([{"creator_id":"twitch:123","name":"Neu"}])
+    );
+}
