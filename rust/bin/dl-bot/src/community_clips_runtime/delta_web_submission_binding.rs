@@ -1080,3 +1080,75 @@ pub(super) fn reviewer_router(b: Binding) -> Router {
         .route("/community-clips/review/web/{op}/approve", post(approve))
         .with_state(b)
 }
+#[cfg(test)]
+mod finalizer_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{media, Backoff, Binding, Runtime};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    const BOUND: &str = "abababababababababababababababababababababababababababababababab";
+    const OTHER: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    async fn guild(pool: &PgPool) {
+        sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO community_clips.submission_intent_policies(guild_id,revision,approved_at,active,max_upload_bytes,intent_ttl_seconds,allow_upload) VALUES('123',1,now(),true,1000000,3600,true)").execute(pool).await.unwrap();
+    }
+
+    async fn pending(pool: &PgPool, rights: &str, reviewed: bool) -> (Uuid, Uuid) {
+        let op = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        sqlx::query("INSERT INTO community_clips.submission_intents(guild_id,operation_id,policy_revision,expires_epoch,actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input) VALUES('123',$1,1,extract(epoch from clock_timestamp())::bigint+3600,1,$2,1,$2,$2,'discord:501','discord:501','{}')")
+            .bind(op).bind(BOUND).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,scan_policy,source_id,asset_ref,digest,bytes,duration_ms,width,height,expires_epoch,reviewed_at,reviewer_key_version,reviewer_binding) VALUES('123',$1,1,1,$2,$3,$2,'upload','reputation_required',$4::text,$4,$2,1,1,1280,720,extract(epoch from clock_timestamp())::bigint+3600,CASE WHEN $5 THEN clock_timestamp() END,CASE WHEN $5 THEN 1 END,CASE WHEN $5 THEN $2 END)")
+            .bind(op).bind(BOUND).bind(rights).bind(asset).bind(reviewed).execute(pool).await.unwrap();
+        (op, asset)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn sweep_picks_only_current_reviewed_receipts_and_backs_off_failures() {
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool();
+        guild(pool).await;
+        let (ready, _) = pending(pool, BOUND, true).await;
+        pending(pool, BOUND, false).await;
+        pending(pool, OTHER, true).await;
+        let (_, retired) = pending(pool, BOUND, true).await;
+        sqlx::query(
+            "INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES('123',$1)",
+        )
+        .bind(retired.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("ccs-finalizer-{}", Uuid::new_v4()));
+        let runtime = Runtime::for_router_test(pool.clone(), "123", &root).unwrap();
+        let b = Binding::new(
+            runtime,
+            Arc::new(media::ReceiptSigner::new(1, vec![7; 32]).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(b.reviewed_pending(&[]).await.unwrap(), vec![ready]);
+        assert!(b.reviewed_pending(&[ready]).await.unwrap().is_empty());
+        let mut backoff = Backoff::new();
+        b.finalize_round(&mut backoff).await;
+        assert_eq!(backoff.get(&ready).map(|x| x.0), Some(1));
+        b.finalize_round(&mut backoff).await;
+        assert_eq!(backoff.get(&ready).map(|x| x.0), Some(1));
+        let consumed: bool = sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
+            .bind(ready)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(!consumed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

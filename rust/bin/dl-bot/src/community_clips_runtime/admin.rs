@@ -1312,7 +1312,7 @@ mod live_member_tests {
 #[cfg(test)]
 mod historical_grant_tests {
     #![allow(clippy::unwrap_used)]
-    use super::{a, historical_grant};
+    use super::{a, e, historical_grant};
     use a::{
         central::Central,
         contract::{CreatorId, GrantCommand, Mode, Snowflake},
@@ -1475,7 +1475,77 @@ mod historical_grant_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
+    struct CleanScan;
+    impl e::scan::Scanner for CleanScan {
+        fn scan(&self, _: &std::path::Path, _: u64) -> e::scan::Verdict {
+            e::scan::Verdict::Clean
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+    struct Permit;
+    impl e::Gate for Permit {
+        fn allowed(&self, _: &e::Check<'_>) -> e::Result<()> {
+            Ok(())
+        }
+        fn recheck(&self, _: &e::Check<'_>) -> e::Result<()> {
+            Ok(())
+        }
+    }
+    fn stored_original(root: &std::path::Path) -> (e::store::Store, uuid::Uuid) {
+        use std::io::Write as _;
+        let video = root.join("fixture.mp4");
+        assert!(std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=1280x720:rate=10:color=blue",
+                "-t",
+                "0.3",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+                "-y"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success());
+        let bytes = std::fs::read(&video).unwrap();
+        let store = e::store::Store::new(root.join("media"), 10_000_000, 50_000_000)
+            .unwrap()
+            .with_scanner(std::sync::Arc::new(CleanScan));
+        let mut q = store.quarantine().unwrap();
+        q.write_all(&bytes).unwrap();
+        let principal = e::Principal {
+            guild_id: "123".into(),
+            actor_id: "discord:501".into(),
+        };
+        let asset = store
+            .finish_import(
+                &principal,
+                uuid::Uuid::new_v4(),
+                &e::sha256(&bytes),
+                q.path(),
+                &e::probe::Sandbox {
+                    timeout_seconds: 20,
+                },
+                None,
+                &Permit,
+                None,
+            )
+            .unwrap();
+        (store, asset.asset_ref)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
     async fn poster_is_offered_and_gated_for_the_linked_owner_only() {
         let db = dl_central_db::test_pool().await.unwrap();
@@ -1484,8 +1554,9 @@ mod historical_grant_tests {
         twitch_grant(pool).await;
         let grant: uuid::Uuid = sqlx::query_scalar("SELECT grant_id FROM community_clips.effective_grants WHERE guild_id='123' AND creator_id='twitch:9876'").fetch_one(pool).await.unwrap();
         sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES(501,'twitch','9876','linked',true)").execute(pool).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, asset) = stored_original(dir.path());
         let clip = uuid::Uuid::new_v4();
-        let asset = uuid::Uuid::new_v4();
         sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,created_at,title,game_id,width,height,blob_ref) VALUES('123','twitch','poster-src','123',now(),'fixture','2132205352',1920,1080,$1)").bind(asset.to_string()).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','poster-src',$2,'{}','active','inbox','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
         let owner = vec!["discord:501".to_owned(), "twitch:9876".to_owned()];
@@ -1508,6 +1579,31 @@ mod historical_grant_tests {
             .await
             .unwrap());
         assert!(!owned_clip(pool, "456", clip, asset, &owner).await.unwrap());
+        let cut = |actor: &str, subjects: &[String]| {
+            super::self_poster::cut(
+                super::self_poster::Cut {
+                    pool: pool.clone(),
+                    store: store.clone(),
+                    sandbox: e::probe::Sandbox {
+                        timeout_seconds: 20,
+                    },
+                    guild: "123".to_owned(),
+                    actor: actor.to_owned(),
+                    subjects: subjects.to_vec(),
+                },
+                clip,
+            )
+        };
+        use super::self_poster::Poster;
+        assert!(
+            matches!(cut("discord:501", &owner).await, Poster::Jpeg(j) if j.starts_with(&[0xFF, 0xD8, 0xFF]))
+        );
+        assert!(matches!(cut("discord:501", &alone).await, Poster::Missing));
+        assert!(matches!(cut("discord:503", &owner).await, Poster::Missing));
+        assert!(matches!(
+            cut("discord:503", &["discord:503".to_owned()]).await,
+            Poster::Missing
+        ));
         sqlx::query(
             "INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES('123',$1)",
         )
@@ -1516,6 +1612,7 @@ mod historical_grant_tests {
         .await
         .unwrap();
         assert!(!owned_clip(pool, "123", clip, asset, &owner).await.unwrap());
+        assert!(matches!(cut("discord:501", &owner).await, Poster::Missing));
         let page = Central::new(pool.clone())
             .self_community_for(&session("123", "501"), &owner)
             .await

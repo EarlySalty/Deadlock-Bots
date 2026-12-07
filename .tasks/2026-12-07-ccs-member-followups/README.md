@@ -5,10 +5,10 @@ Branch `feat/ccs-member-followups-20261207`, base `origin/main` bcf1d5d8 (W4 mer
 ## Scope and result
 
 1. Server-side finalize of reviewed stalled submissions: `delta_web_submission_binding.rs` `finalize_reviewed`, `finalize_round`, `spawn_finalizer` (60 s round, batch 20, backoff up to 30 min). Same path as client `/complete` (snapshot, finalize, `submit_attested` with key = operation), so a client completion and the server round replay to the same clip and grant. Guard: `tests/delta_link_submit.rs` replays `submit_attested` and asserts one clip, one grant event.
-2. Thumbnails on "Meine Clips": `GET /community-clips/self/poster/{clip_id}` cuts one JPEG frame (480 px wide, cap 512 KiB, `-ss 1` then `-ss 0`) from the stored original inside the probe sandbox (bwrap, `/input` bind, file protocol only). Served only through `OwnerGate`: Preview action, no lease, no revision, actor = session subject, clip and `sources.blob_ref` match, grant creator in the verified subjects, rights active, asset ready, grant active, not in `media_retired`. The reader checks the gate before and after the cut and keeps the gate error kind (Storage gives 503, negatives give 404). `self_community_for` adds `poster` per usage so the page only asks for posters that can exist. Landing hero: lives in the Website repo, not done here.
+2. Thumbnails on "Meine Clips": `GET /community-clips/self/poster/{clip_id}` cuts one JPEG frame (480 px wide, cap 512 KiB, `-ss 1` then `-ss 0`) from the stored original inside the probe sandbox (bwrap, `/input` bind, file protocol only). Served only through `OwnerGate`: Preview action, no lease, no revision, actor = session subject, clip and `sources.blob_ref` match, grant creator in the verified subjects, rights active, asset ready, grant active, not in `media_retired`. The reader checks scan state and gate before and after the cut and keeps the error kind (gate or store Storage/Busy/Provider give 503 with Retry-After, negatives give 404). Load is bounded: `Store::open` takes a store slot for every non-Export reader and holds it through the cut, so a full slot pool answers Busy (503); ffmpeg runs with 2 threads and the probe timeout clamped to 20 s. `self_community_for` adds `poster` per usage so the page only asks for posters that can exist. Landing hero: lives in the Website repo, not done here.
 3. self_community subject bug: see four layers below.
 4. Error-to-denial twins: `member_error` maps Provider, Storage and Busy to Storage (503) and everything else to Forbidden (403) in the privacy and publication bindings.
-5. Tests only where they guard a contract: finalize replay (item 1), linked Twitch self access and revoke (item 3), poster owner gate and flag (item 2, DB), poster bounded JPEG behind reader gate (item 2, media contract). Submit client tests belong to the Website repo.
+5. Tests only where they guard a contract: finalize replay (item 1, `submit_attested` same key), finalizer sweep selection and backoff (item 1, `finalizer_tests`), linked Twitch self access and revoke (item 3), poster end to end through `OwnerGate` and a real store plus the `poster` flag (item 2, DB), poster bounded JPEG behind the reader gate (item 2, media contract). Submit client tests belong to the Website repo.
 
 ## Item 3: four layers
 
@@ -31,6 +31,8 @@ Closes `OFFENE-URSACHEN.md` row of 2026-12-07 (Deadlock-Bots, `self_community`) 
 
 - `GuardedReader` `Read`/`Seek` (`dl-community-clips-media/src/store.rs` `ensure_authorized`) turns every gate error, including a Storage error, into `PermissionDenied`. The poster path no longer uses it. Streaming download callers still collapse a DB outage into a denial. Repo-review backlog item.
 
+- Self status and poster read the subjects through `link_fence`, which maps every DB error to `contract::Error::Storage`; that enum has no Busy or Provider, so Storage gives 503 and the rest is a real negative.
+
 ## Visual check
 
 Local fixture (stubbed status, session and poster, live `ccs.css`/`tokens.css` from the Website repo, production CSP) in Moli 1.1.14 via CDP, screenshots `self-390.png` and `self-1280.png` in this folder. 390 px: thumb 96x54, side wraps under the lead, scrollWidth 390. 1280 px: thumb 112x63, one line per row. Poster 480 px decoded and faded in; 404 poster falls back to the film placeholder; clips without poster show the placeholder.
@@ -41,9 +43,9 @@ Moli limit: images with `loading="lazy"` never resolve in Moli; the harness swit
 
 - `cargo fmt --check -p dl-bot -p dl-community-clips -p dl-community-clips-media`: clean.
 - `clippy -p dl-bot -p dl-community-clips -p dl-community-clips-media --tests`: no warnings in touched code.
-- `test-db-run deadlock_test -- cargo-slot test -p dl-bot community_clips -- --include-ignored`: 43 passed.
+- `test-db-run deadlock_test -- cargo-slot test -p dl-bot community_clips -- --include-ignored`: 44 passed.
 - `test-db-run deadlock_test -- cargo-slot test -p dl-community-clips -- --include-ignored`: all suites passed.
-- `cargo-slot test -p dl-community-clips-media --test contract`: 18 passed.
+- `cargo-slot test -p dl-community-clips-media`: 28 unit and 18 contract passed.
 
 ## Deploy notes
 

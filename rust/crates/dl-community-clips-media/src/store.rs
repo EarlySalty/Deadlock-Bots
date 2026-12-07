@@ -1967,9 +1967,10 @@ impl GuardedReader {
     }
     fn authorized_now(&mut self) -> Result<()> {
         self.checked_at = None;
-        if now() >= self.expires || !self.scan_still_clean() {
+        if now() >= self.expires {
             return Err(Error::Forbidden);
         }
+        self.scan_clean()?;
         reauthorize(self.gate.as_ref(), &self.access.check())?;
         self.checked_at = Some(std::time::Instant::now());
         Ok(())
@@ -1981,13 +1982,13 @@ impl GuardedReader {
         self.authorized_now()?;
         Ok(poster)
     }
+    fn scan_clean(&self) -> Result<()> {
+        let _lock = self.store.lock()?;
+        let s = self.store.state()?;
+        Store::clean(&s, &self.metadata.checksum)
+    }
     fn scan_still_clean(&self) -> bool {
-        (|| -> Result<()> {
-            let _lock = self.store.lock()?;
-            let s = self.store.state()?;
-            Store::clean(&s, &self.metadata.checksum)
-        })()
-        .is_ok()
+        self.scan_clean().is_ok()
     }
 }
 impl Read for GuardedReader {

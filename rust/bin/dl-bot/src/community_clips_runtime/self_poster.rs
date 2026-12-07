@@ -90,6 +90,53 @@ fn busy() -> Response {
     )
         .into_response()
 }
+pub(super) enum Poster {
+    Jpeg(Vec<u8>),
+    Missing,
+    Busy,
+}
+pub(super) struct Cut {
+    pub(super) pool: PgPool,
+    pub(super) store: e::store::Store,
+    pub(super) sandbox: e::probe::Sandbox,
+    pub(super) guild: String,
+    pub(super) actor: String,
+    pub(super) subjects: Vec<String>,
+}
+pub(super) async fn cut(c: Cut, clip: Uuid) -> Poster {
+    let asset = match clip_asset(&c.pool, &c.guild, clip).await {
+        Ok(Some(asset)) => asset,
+        Ok(None) => return Poster::Missing,
+        Err(_) => return Poster::Busy,
+    };
+    let gate = Arc::new(OwnerGate {
+        pool: c.pool,
+        subjects: c.subjects,
+        handle: tokio::runtime::Handle::current(),
+    });
+    let access = e::store::Access {
+        principal: e::Principal {
+            guild_id: c.guild,
+            actor_id: c.actor,
+        },
+        action: e::Action::Preview,
+        resource: clip,
+        revision: None,
+        asset,
+        lease: None,
+    };
+    let (store, sandbox) = (c.store, c.sandbox);
+    let result = e::pg::spawn_blocking_scoped(move || {
+        let mut reader = store.open(gate, access, e::store::now() + POSTER_LEASE_SECONDS)?;
+        reader.poster(&sandbox)
+    })
+    .await;
+    match result {
+        Ok(Ok(jpeg)) => Poster::Jpeg(jpeg),
+        Ok(Err(e::Error::Busy | e::Error::Storage | e::Error::Provider)) | Err(_) => Poster::Busy,
+        Ok(Err(_)) => Poster::Missing,
+    }
+}
 pub(super) async fn poster(
     State(h): State<Host>,
     Extension(s): Extension<VerifiedSession>,
@@ -103,45 +150,23 @@ pub(super) async fn poster(
         Err(Error::Storage) => return busy(),
         Err(_) => return missing(),
     };
-    let pool = h.runtime.pool.clone();
-    let guild = s.actor.guild_id.as_str().to_owned();
-    let asset = match clip_asset(&pool, &guild, clip).await {
-        Ok(Some(asset)) => asset,
-        Ok(None) => return missing(),
-        Err(_) => return busy(),
-    };
-    let store = h.runtime.worker.store.clone();
-    let sandbox = e::probe::Sandbox {
-        timeout_seconds: h
-            .runtime
-            .worker
-            .probe
-            .timeout_seconds
-            .clamp(1, POSTER_TIMEOUT_SECONDS),
-    };
-    let gate = Arc::new(OwnerGate {
-        pool,
-        subjects,
-        handle: tokio::runtime::Handle::current(),
-    });
-    let access = e::store::Access {
-        principal: e::Principal {
-            guild_id: guild,
-            actor_id: s.actor.actor_id.as_str().to_owned(),
+    let c = Cut {
+        pool: h.runtime.pool.clone(),
+        store: h.runtime.worker.store.clone(),
+        sandbox: e::probe::Sandbox {
+            timeout_seconds: h
+                .runtime
+                .worker
+                .probe
+                .timeout_seconds
+                .clamp(1, POSTER_TIMEOUT_SECONDS),
         },
-        action: e::Action::Preview,
-        resource: clip,
-        revision: None,
-        asset,
-        lease: None,
+        guild: s.actor.guild_id.as_str().to_owned(),
+        actor: s.actor.actor_id.as_str().to_owned(),
+        subjects,
     };
-    let result = e::pg::spawn_blocking_scoped(move || {
-        let mut reader = store.open(gate, access, e::store::now() + POSTER_LEASE_SECONDS)?;
-        reader.poster(&sandbox)
-    })
-    .await;
-    match result {
-        Ok(Ok(jpeg)) => (
+    match cut(c, clip).await {
+        Poster::Jpeg(jpeg) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -149,7 +174,7 @@ pub(super) async fn poster(
             jpeg,
         )
             .into_response(),
-        Ok(Err(e::Error::Busy | e::Error::Storage | e::Error::Provider)) | Err(_) => busy(),
-        Ok(Err(_)) => missing(),
+        Poster::Missing => missing(),
+        Poster::Busy => busy(),
     }
 }
