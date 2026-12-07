@@ -49,7 +49,8 @@ Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and
 - `member_cache.rs`: per-user cache, single-flight per user, TTL `COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS` (default 60, range 1 to 300), successes only. Provider and Forbidden results are never cached.
 - Invalidation: `Runtime::watch_members` drops the entry on Discord role gained/removed, member remove and ban; a lagged event stream clears all entries. Events are best effort (role events need the old member in the serenity cache). The TTL is the hard bound: a revoked role takes effect at the latest after 60 s on read paths and immediately on every write.
 - Static assets: pages reference `./a/<content-hash>/<asset>`. Those responses carry `Cache-Control: private, max-age=31536000, immutable` and stay behind the same session and guild check. HTML and unversioned paths stay `no-store`. The `CacheableAsset` response marker is the only exemption from the `no-store` guards.
-- One-round loads: `ops.mjs` loads all sections in parallel after the dashboard check. `studio.mjs` starts clips, projects and context together with the dashboard check.
+- One-round owner data: `GET /community-clips/owner/overview` (safety router, so it also answers while the studio is disabled) returns `config`, `uncertain`, `dlq` and `permissions`, each as `{state: ok|empty|error|forbidden, data}`. Config, uncertain and dlq need `safety_owner`; permissions needs `roles.manage` via `check_subject`, so a non-owner role manager gets only that section. 403 only when neither applies. The four reads run concurrently inside one request and share the one member check of the session middleware. Measured live DB execution for all four: 0.5 to 3 ms total. `directory` stays a separate request (it lives on W3's branch).
+- Client side (`ops.mjs`, `studio.mjs`) is W3 territory and W3 is still editing those files. The one-round client loading and the vanishing-section fix are commit `fb9baf7d` on branch `feat/ccs-ux-perf-ops` (on top of W3's `91400acc`), handed to W3 to fold in. They are not part of `feat/ccs-ux-perf`.
 
 ## Vanishing "Explizite Rollenberechtigungen"
 
@@ -70,15 +71,23 @@ Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and
 - The serial load chain only looked acceptable with fast responses; with Discord-bound handlers each step cost 300 to 1700 ms.
 - No test or check ran the page with a tab switch or a single failing endpoint.
 
-### Fix and after (same harness, new code)
+### Fix and after (same harness, commit fb9baf7d on feat/ccs-ux-perf-ops, for W3)
 
 - No wipe on refresh or tab switch (tab hidden only stops preview videos). Each section has its own loading, empty and error state. 401 still clears the page.
 - Permission editor visible at 1.1 s (2.1 s with slow permissions) and never absent afterwards in all four modes, including contests 500 and unknown actions.
 - Empty states: "Keine ungewissen Discord-Effekte. Alle Discord-Aktionen sind bestätigt." and "Die Dead Letter Queue ist leer. Es gibt keine fehlgeschlagenen Vorgänge."
 
+## Config GET while the studio is disabled (W3 open cause)
+
+- `owner::router` (config GET/POST, panel) is merged only when `runtime.active()` (`COMMUNITY_CLIPS_ENABLED`). Inside it, config GET checked `owner()`, which also requires `guild_settings.enabled`. With the process active and the guild disabled, the owner got 403 exactly when settings were needed.
+- d5743dc5 makes config GET use `safety_owner`; POST keeps `owner()`. With the process flag off the route does not exist at all, so `/owner/overview` (safety router, always mounted on the editorial host) carries the config section too.
+
 ## After: server side
 
 - Local (harness): studio data round 686 ms to 353 ms; ops page first full render 2.7 s to 1.1 s at the same mock latencies.
+- Before, live Caddy `ddc.access.log` (all CCS 200s up to 2026-12-07 noon): static p50 298 / p95 590 / max 1026 ms; API p50 349 / p95 1011 / max 2891 ms.
+- After, warm (cache hit, every GET after the first per user per minute): Caddy and axum floor 1 to 3 ms + session SQL 0.14 ms + in-memory hit + handler SQL (overview 0.5 to 3 ms measured live). Expected well under 50 ms for static and under 30 ms for API.
+- After, cold (first GET per user per minute, or after a role event): one Discord call, 240 to 350 ms, shared by all parallel requests of that page load (single flight per user), so a page load pays it once instead of 5 to 8 times and never hits the 5/s bucket. Cold HTML can still be about 300 ms; the p95 target holds because cold requests are one per user per minute.
 - Cached GET path on the server: session lookup (0.14 ms execution) + in-memory member hit + the existing per-route DB queries. The Discord round trip (240 to 350 ms) is gone from every GET after the first per user per minute.
 - Live after-numbers need the deploy, which the integrator does. Same routes, same Caddy log:
 
