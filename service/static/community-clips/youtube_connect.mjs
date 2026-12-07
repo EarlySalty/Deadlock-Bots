@@ -1,0 +1,65 @@
+const base='/community-clips/owner/youtube/';
+const notices={
+ verbunden:'Der YouTube-Kanal ist verbunden.',
+ getrennt:'Der YouTube-Kanal wurde getrennt.',
+ abgebrochen:'Die Verbindung mit YouTube wurde abgebrochen. Es wurde nichts gespeichert.',
+ abgelaufen:'Die Anfrage ist abgelaufen oder wurde schon benutzt. Bitte starte die Verbindung neu.',
+ kanal_fehlt:'Zu diesem Google-Konto gibt es keinen YouTube-Kanal. Es wurde nichts gespeichert.',
+ scope_fehlt:'Google hat nicht alle nötigen Rechte erteilt. Bitte erlaube beim Verbinden das Hochladen und Lesen von Videos.',
+ kein_refresh:'Google hat keinen dauerhaften Zugang erteilt. Entferne den Zugriff in deinem Google-Konto und verbinde den Kanal neu.',
+ schluessel_fehlt:'Die YouTube-Verbindung ist auf dem Server noch nicht eingerichtet. Bitte gib dem Team Bescheid.',
+ berechtigung:'Du darfst die YouTube-Verbindung nicht ändern.',
+ fehler:'Die Verbindung mit YouTube ist fehlgeschlagen. Es wurde nichts gespeichert.',
+ revoked:'Der Zugriff auf den YouTube-Kanal wurde bei Google entzogen. Bitte verbinde den Kanal neu.'
+};
+const section=document.getElementById('youtube');
+let csrf='';
+function node(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;}
+function button(label,action){const b=node('button',label);b.type='button';b.onclick=action;return b;}
+function notice(code){return Object.prototype.hasOwnProperty.call(notices,code)?notices[code]:'';}
+async function call(path,method){
+ const init={method,credentials:'same-origin',redirect:'error',headers:{Accept:'application/json'}};
+ if(method==='POST'){init.headers['Content-Type']='application/json';init.headers['X-CSRF-Token']=csrf;init.body='{}';}
+ const r=await fetch(base+path,{...init,cache:'no-store'});
+ let body={};try{body=await r.json();}catch{body={};}
+ return {ok:r.ok,status:r.status,body};
+}
+function render(v,message){
+ const status=node('p');status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.textContent=message||'';
+ const state=v.connected?node('p','Verbunden mit '+v.channel_title+' (Kanal-ID '+v.channel_id+'), seit '+v.connected_at+'.'):node('p','Es ist kein YouTube-Kanal verbunden.');
+ const out=[node('h2','YouTube-Kanal'),state];
+ if(!v.connected&&v.notice==='revoked')out.push(node('p',notices.revoked));
+ if(!v.ready)out.push(node('p',notices.schluessel_fehlt));
+ const connect=button('YouTube-Kanal verbinden',async()=>{
+  connect.disabled=true;
+  try{const r=await call('start','POST');if(r.ok&&r.body.data&&typeof r.body.data.authorize_url==='string'&&r.body.data.authorize_url.startsWith('https://accounts.google.com/')){location.assign(r.body.data.authorize_url);return;}status.textContent=notice(r.body.error)||notices.fehler;}
+  catch{status.textContent=notices.fehler;}
+  connect.disabled=false;
+ });
+ connect.disabled=!v.ready;
+ out.push(connect);
+ if(v.connected){
+  const disconnect=button('Trennen',async()=>{
+   if(!confirm('YouTube-Kanal wirklich trennen? Neue Veröffentlichungen auf YouTube sind danach nicht mehr möglich.'))return;
+   disconnect.disabled=true;
+   try{const r=await call('disconnect','POST');if(r.ok){await load(notices.getrennt);return;}status.textContent=notice(r.body.error)||notices.fehler;}
+   catch{status.textContent=notices.fehler;}
+   disconnect.disabled=false;
+  });
+  out.push(disconnect);
+ }
+ out.push(status);
+ section.replaceChildren(...out);
+ section.hidden=false;
+}
+async function load(message){
+ let r;
+ try{r=await call('status','GET');}catch{return;}
+ if(!r.ok||!r.body.data){section.hidden=true;section.replaceChildren();return;}
+ csrf=typeof r.body.data.csrf_token==='string'?r.body.data.csrf_token:'';
+ render(r.body.data,message);
+}
+const params=new URLSearchParams(location.search);
+const code=params.get('youtube');
+if(code!==null){params.delete('youtube');const q=params.toString();history.replaceState(null,'',location.pathname+(q?'?'+q:'')+location.hash);}
+if(section)load(code===null?'':notice(code)||notices.fehler);

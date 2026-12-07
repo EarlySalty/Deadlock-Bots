@@ -1047,7 +1047,8 @@ fn build_with_web(
                 api,
             ))
             .merge(super::review::router(runtime.clone()))
-            .merge(super::owner::router(runtime.clone()));
+            .merge(super::owner::router(runtime.clone()))
+            .merge(super::youtube_connect::router(runtime.clone()));
     }
     let entry = if h.editorial {
         Router::new()
