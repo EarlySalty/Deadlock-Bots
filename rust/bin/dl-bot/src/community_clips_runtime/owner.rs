@@ -744,8 +744,8 @@ async fn replace_permissions(
 }
 
 async fn directory(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if safety_owner(&r, &s).await.is_none() {
-        return denied();
+    if let Err(refusal) = safety_owner(&r, &s).await {
+        return refusal;
     }
     let (Ok(guild), Some(bot)) = (
         r.guild.parse::<u64>(),

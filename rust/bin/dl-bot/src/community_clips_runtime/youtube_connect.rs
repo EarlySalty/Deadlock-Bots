@@ -449,7 +449,7 @@ async fn callback(
 }
 fn ops_location(guild: &str, outcome: Outcome) -> String {
     format!(
-        "/community-clips/{guild}/ops.html?youtube={}",
+        "/community-clips/{guild}/ops.html?owner&youtube={}",
         outcome.code()
     )
 }

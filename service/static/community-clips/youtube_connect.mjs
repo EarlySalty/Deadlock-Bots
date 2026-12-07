@@ -18,7 +18,7 @@ let csrf='';
 let shown='';
 let seq=0;
 function node(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;}
-function button(label,action){const b=node('button',label);b.type='button';b.onclick=action;return b;}
+function button(label,action,cls){const b=node('button',label);b.type='button';b.className=cls||'b';b.onclick=action;return b;}
 function say(status,text){shown=text;status.textContent=text;}
 function notice(code){return Object.prototype.hasOwnProperty.call(notices,code)?notices[code]:'';}
 async function call(path,method){
@@ -39,11 +39,11 @@ function render(v){
   try{const r=await call('start','POST');if(r.ok&&r.body.data&&typeof r.body.data.authorize_url==='string'&&r.body.data.authorize_url.startsWith('https://accounts.google.com/')){location.assign(r.body.data.authorize_url);return;}say(status,notice(r.body.error)||notices.fehler);}
   catch{say(status,notices.fehler);}
   connect.disabled=false;
- });
+ },'b b-go');
  const locked=v.connected&&v.may_change!==true;
  if(locked)out.push(node('p',notices.fremd));
  connect.disabled=!v.ready||locked;
- out.push(connect);
+ const actions=node('div');actions.className='row-actions';actions.append(connect);out.push(actions);
  if(v.connected&&!locked){
   const disconnect=button('Trennen',async()=>{
    if(!confirm('YouTube-Kanal wirklich trennen? Neue Veröffentlichungen auf YouTube sind danach nicht mehr möglich.'))return;
@@ -52,7 +52,7 @@ function render(v){
    catch{say(status,notices.fehler);}
    disconnect.disabled=false;
   });
-  out.push(disconnect);
+  actions.append(disconnect);
  }
  out.push(status);
  section.replaceChildren(...out);

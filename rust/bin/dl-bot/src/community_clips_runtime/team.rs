@@ -170,15 +170,6 @@ async fn style(
     )
         .into_response()
 }
-async fn studio_home(
-    State(r): State<Runtime>,
-    Extension(s): Extension<a::dashboard::VerifiedSession>,
-) -> Response {
-    if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    axum::response::Redirect::to(&super::admin::editorial_home(&r)).into_response()
-}
 async fn script(
     State(r): State<Runtime>,
     Extension(s): Extension<a::dashboard::VerifiedSession>,
@@ -204,7 +195,6 @@ pub fn router(r: Runtime) -> Router {
         .route("/community-clips/team/", get(page))
         .route("/community-clips/team/team.mjs", get(script))
         .route("/community-clips/team/studio.css", get(style))
-        .route("/community-clips/studio/", get(studio_home))
         .route("/community-clips/team/inbox", get(inbox))
         .route("/community-clips/team/inbox/{id}/ack", post(ack))
         .with_state(r)
