@@ -397,6 +397,7 @@ section!(CommunityClipsOptions {
     export_request_timeout_ms: u64 => "COMMUNITY_CLIPS_EXPORT_REQUEST_TIMEOUT_MS",
     outbox_delivery_timeout_ms: u64 => "COMMUNITY_CLIPS_OUTBOX_DELIVERY_TIMEOUT_MS",
     membership_lookup_timeout_ms: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS",
+    membership_cache_seconds: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS",
     allowed_origins: Vec<String> => "COMMUNITY_CLIPS_ALLOWED_ORIGINS",
     user_origin: String => "COMMUNITY_CLIPS_USER_ORIGIN",
     user_bind: String => "COMMUNITY_CLIPS_USER_BIND",
