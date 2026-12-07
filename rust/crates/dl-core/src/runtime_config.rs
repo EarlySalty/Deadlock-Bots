@@ -965,8 +965,6 @@ impl BotConfig {
     }
 }
 
-/// Nur bestehende Infisical-Zugangswerte dürfen aus dem Secret-Bootstrap kommen.
-/// Unbekannte Namen sind keine heimlichen Betriebs-ENV-Overrides.
 pub fn secret_value(key: &str) -> Option<String> {
     match key {
         "DISCORD_BRAIN_CLIENT_TOKEN"
@@ -977,6 +975,9 @@ pub fn secret_value(key: &str) -> Option<String> {
         | "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY"
         | "CCS_WEB_RECEIPT_SIGNING_KEY"
         | "CCS_WEB_INTENT_KEYS"
+        | "CCS_YOUTUBE_TOKEN_KEYS"
+        | "YOUTUBE_CLIENT_ID"
+        | "YOUTUBE_CLIENT_SECRET"
         | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1063,6 +1064,9 @@ mod discord_brain_daily_limit_tests {
             "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY",
             "CCS_WEB_RECEIPT_SIGNING_KEY",
             "CCS_WEB_INTENT_KEYS",
+            "CCS_YOUTUBE_TOKEN_KEYS",
+            "YOUTUBE_CLIENT_ID",
+            "YOUTUBE_CLIENT_SECRET",
             "VIRUSTOTAL_API_KEY",
         ] {
             assert_eq!(config.runtime_value(key), None, "{key}");

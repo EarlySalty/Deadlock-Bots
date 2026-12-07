@@ -9,6 +9,7 @@ mod member_cache;
 mod owner;
 mod review;
 mod team;
+mod youtube_connect;
 use dl_community::community_clips_discord as discord_clips;
 use dl_community_clips as a;
 use dl_community_clips_media as e;
@@ -306,6 +307,64 @@ impl Runtime {
             import_backoff: Arc::default(),
         })
     }
+    #[cfg(test)]
+    fn for_router_test(pool: PgPool, guild: &str, root: &std::path::Path) -> Option<Self> {
+        let discord = DiscordAdapter::new("router-test");
+        let members = Arc::new(Members {
+            discord: discord.clone(),
+            guild: guild.to_owned(),
+            read_roles: Vec::new(),
+            membership_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            cache: Arc::new(member_cache::MemberCache::new(
+                std::time::Duration::from_secs(60),
+            )),
+        });
+        let authority = Arc::new(
+            e::pg::PgAuthority::new(
+                pool.clone(),
+                tokio::runtime::Handle::current(),
+                members.clone(),
+                guild.to_owned(),
+            )
+            .ok()?,
+        );
+        let store = e::store::Store::new(root, 1024, 4096).ok()?;
+        let worker = Arc::new(e::worker::MediaWorker {
+            store: store.clone(),
+            probe: e::probe::Sandbox { timeout_seconds: 1 },
+        });
+        let resolver = Arc::new(c_media_wiring::Resolver {
+            worker: worker.clone(),
+            authority: authority.clone(),
+            links: None,
+        });
+        let lifecycle = a_media_consumer::Lifecycle {
+            authority: authority.clone(),
+            store,
+            orphan_ttl: 60,
+            upload_ttl: 60,
+        };
+        let central = Arc::new(LocalCentral {
+            pool: pool.clone(),
+            guild: a::contract::Snowflake::try_from(guild.to_owned()).ok()?,
+            handle: tokio::runtime::Handle::current(),
+        });
+        Some(Self {
+            guild: guild.to_owned(),
+            pool,
+            discord,
+            members,
+            authority,
+            worker,
+            providers: Arc::new(e::worker::AuthorizedOriginals::default()),
+            resolver,
+            central,
+            lifecycle,
+            enabled: true,
+            web_vote_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            import_backoff: Arc::default(),
+        })
+    }
     pub fn active(&self) -> bool {
         self.enabled
     }
@@ -357,6 +416,7 @@ impl Runtime {
             self.authority.clone(),
             self.worker.store.clone(),
         )
+        .merge(youtube_connect::broker_router(self.clone()))
     }
     pub fn register_discord(&self, router: &mut dl_discord::InteractionRouter) {
         if !self.active() {
