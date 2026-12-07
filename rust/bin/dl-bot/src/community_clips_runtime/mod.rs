@@ -5,6 +5,7 @@ mod c_media_wiring;
 mod d_media_wiring;
 mod delta_media_retention_port;
 mod fanout;
+mod member_cache;
 mod owner;
 mod review;
 mod team;
@@ -22,10 +23,34 @@ pub struct Members {
     guild: String,
     read_roles: Vec<String>,
     membership_slots: Arc<tokio::sync::Semaphore>,
+    cache: Arc<member_cache::MemberCache>,
 }
-#[async_trait::async_trait]
-impl e::pg::Members for Members {
-    async fn fresh(&self, guild: &str, discord_id: &str) -> e::Result<e::pg::Member> {
+pub(super) use member_cache::with_member as member_scope;
+impl Members {
+    pub(super) async fn verified(
+        &self,
+        guild: &str,
+        discord_id: &str,
+        method: &axum::http::Method,
+    ) -> e::Result<e::pg::Member> {
+        use axum::http::Method;
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return e::pg::Members::fresh(self, guild, discord_id).await;
+        }
+        if guild != self.guild || !e::snowflake(discord_id) {
+            return Err(e::Error::Forbidden);
+        }
+        self.cache
+            .get_or_fetch(discord_id, || self.live(guild, discord_id))
+            .await
+    }
+    pub(super) fn forget(&self, discord_id: &str) {
+        self.cache.invalidate(discord_id);
+    }
+    pub(super) fn forget_all(&self) {
+        self.cache.invalidate_all();
+    }
+    async fn live(&self, guild: &str, discord_id: &str) -> e::Result<e::pg::Member> {
         if guild != self.guild || !e::snowflake(guild) || !e::snowflake(discord_id) {
             return Err(e::Error::Forbidden);
         }
@@ -64,6 +89,21 @@ impl e::pg::Members for Members {
         })
     }
 }
+#[async_trait::async_trait]
+impl e::pg::Members for Members {
+    async fn fresh(&self, guild: &str, discord_id: &str) -> e::Result<e::pg::Member> {
+        if guild == self.guild {
+            if let Some(m) = member_cache::scoped(discord_id) {
+                return Ok(m);
+            }
+        }
+        let generation = self.cache.generation(discord_id);
+        let started = std::time::Instant::now();
+        let m = self.live(guild, discord_id).await?;
+        self.cache.store(discord_id, generation, started, &m).await;
+        Ok(m)
+    }
+}
 #[derive(Clone)]
 pub struct Runtime {
     pub guild: String,
@@ -85,6 +125,7 @@ fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     super::operating_value(name)?.parse().ok()
 }
 static MEMBERSHIP_LOOKUP_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static MEMBERSHIP_CACHE_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 fn configure_limits() {
     let d = e::limits::Limits::default();
     let ms = |name: &str, fallback: u64| {
@@ -122,6 +163,11 @@ fn configure_limits() {
         45_000,
     ));
     let _ = MEMBERSHIP_LOOKUP_MS.set(ms("COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS", 3_000));
+    let _ = MEMBERSHIP_CACHE_SECS.set(
+        number::<u64>("COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS")
+            .filter(|v| (1..=300).contains(v))
+            .unwrap_or(60),
+    );
 }
 impl Runtime {
     pub async fn from_config(pool: PgPool, discord: Arc<DiscordAdapter>) -> Option<Self> {
@@ -158,6 +204,9 @@ impl Runtime {
             guild: guild.clone(),
             read_roles,
             membership_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            cache: Arc::new(member_cache::MemberCache::new(
+                std::time::Duration::from_secs(MEMBERSHIP_CACHE_SECS.get().copied().unwrap_or(60)),
+            )),
         });
         let authority = Arc::new(
             e::pg::PgAuthority::new(
@@ -250,6 +299,42 @@ impl Runtime {
     }
     pub fn active(&self) -> bool {
         self.enabled
+    }
+    pub fn watch_members(&self, dispatcher: &dl_discord::Dispatcher) {
+        let Ok(guild) = self.guild.parse::<u64>() else {
+            return;
+        };
+        let mut roles = dispatcher.subscribe_roles();
+        let mut members = dispatcher.subscribe_members();
+        let cache = self.members.clone();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let user = tokio::select! {
+                    r = roles.recv() => match r {
+                        Ok(dl_discord::RoleEvent::Gained { guild_id, user_id, .. })
+                        | Ok(dl_discord::RoleEvent::Removed { guild_id, user_id, .. }) => {
+                            (guild_id == guild).then_some(user_id)
+                        }
+                        Err(RecvError::Lagged(_)) => { cache.forget_all(); None }
+                        Err(RecvError::Closed) => break,
+                    },
+                    m = members.recv() => match m {
+                        Ok(dl_discord::MemberEvent::Remove { guild_id, user_id, .. })
+                        | Ok(dl_discord::MemberEvent::Ban { guild_id, user_id, .. }) => {
+                            (guild_id == guild).then_some(user_id)
+                        }
+                        Ok(_) => None,
+                        Err(RecvError::Lagged(_)) => { cache.forget_all(); None }
+                        Err(RecvError::Closed) => break,
+                    },
+                };
+                if let Some(user) = user {
+                    cache.forget(&user.to_string());
+                }
+            }
+            tracing::warn!("CCS membership cache invalidation stopped; entries expire by TTL only");
+        });
     }
     pub fn publisher_members(&self) -> Arc<dyn a::publication_operator::OperatorMembers> {
         self.members.clone()

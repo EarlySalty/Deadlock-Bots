@@ -738,6 +738,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
     if let Some(runtime) = ccs.as_ref() {
         runtime.register_discord(&mut router);
+        runtime.watch_members(&dispatcher);
     }
     dl_discord::dm_gate::register(&mut router, central_pool.clone());
     // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt

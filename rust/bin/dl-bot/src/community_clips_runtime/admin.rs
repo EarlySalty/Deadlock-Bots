@@ -592,7 +592,12 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         return fail();
     }
     let member = if h.editorial {
-        match h.runtime.members.fresh(&h.runtime.guild, &id).await {
+        match h
+            .runtime
+            .members
+            .verified(&h.runtime.guild, &id, req.method())
+            .await
+        {
             Ok(m) => Some(m),
             Err(e::Error::Provider) => return unavailable(),
             Err(_) => return fail(),
@@ -622,7 +627,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         creator_id: Some(actor_id),
         roles,
         member: member.is_some(),
-        dashboard_read: member.is_some_and(|m| m.dashboard_read),
+        dashboard_read: member.as_ref().is_some_and(|m| m.dashboard_read),
         auto_eligible: false,
     };
     req.extensions_mut().insert(VerifiedSession {
@@ -630,7 +635,10 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         csrf_token: csrf,
         expected_origin: h.origin,
     });
-    next.run(req).await
+    match member {
+        Some(m) => super::member_scope(id, m, next.run(req)).await,
+        None => next.run(req).await,
+    }
 }
 async fn self_guard(mut req: Request, next: Next) -> Response {
     let Some(mut s) = req.extensions().get::<VerifiedSession>().cloned() else {
