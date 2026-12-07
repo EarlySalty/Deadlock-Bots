@@ -131,41 +131,28 @@ impl Host {
         }
     }
     fn relay_service(&self) -> &'static str {
-        if self.editorial {
-            "community-clips:editorial"
-        } else {
-            "community-clips:self"
-        }
+        "community-clips:self"
     }
     fn same_origin_editorial(&self) -> bool {
         self.editorial && self.origin == USER_ORIGIN
     }
     fn oauth_cookie(&self) -> &'static str {
-        if self.same_origin_editorial() {
-            "__Host-ccs_studio_oauth"
-        } else {
-            "__Host-ccs_oauth"
-        }
+        "__Host-ccs_oauth"
     }
     fn session_cookie(&self) -> &'static str {
-        if self.same_origin_editorial() {
-            "__Host-ccs_studio_session"
-        } else {
-            "__Host-ccs_session"
-        }
+        SESSION_COOKIE
     }
     fn login_path(&self) -> &'static str {
-        if self.same_origin_editorial() {
-            "/community-clips/studio/login"
-        } else {
-            "/community-clips/login"
-        }
+        navigation::LOGIN_PATH
     }
     fn callback_path(&self) -> &'static str {
-        if self.same_origin_editorial() {
-            "/community-clips/studio/oauth-complete"
-        } else {
-            "/community-clips/oauth-complete"
+        "/community-clips/oauth-complete"
+    }
+    fn site(&self) -> navigation::Site {
+        navigation::Site {
+            guild: self.runtime.guild.clone(),
+            studio_active: self.runtime.active(),
+            editorial: self.editorial,
         }
     }
     fn session_path(&self) -> &'static str {
@@ -210,17 +197,21 @@ fn permitted_origin(origin: &str, allow: &str, editorial: bool) -> bool {
         && (editorial || origin == USER_ORIGIN)
         && allow.split(',').any(|v| v.trim() == origin)
 }
+const SESSION_COOKIE: &str = "__Host-ccs_session";
+const SESSION_AUDIENCE: &str = "self";
+const LEGACY_STUDIO_COOKIE: &str = "__Host-ccs_studio_session";
 fn bound_hash(h: &Host, purpose: &str, value: &str) -> Vec<u8> {
     hash(&format!(
-        "ccs-v3:{purpose}\0{}\0{}\0{value}",
-        h.origin,
-        h.audience()
+        "ccs-v3:{purpose}\0{}\0{SESSION_AUDIENCE}\0{value}",
+        h.origin
     ))
 }
 fn csrf_token(h: &Host, secret: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(format!("ccs-csrf-v3\0{}\0{}\0{secret}", h.origin, h.audience()).as_bytes())
+        Sha256::digest(
+            format!("ccs-csrf-v3\0{}\0{SESSION_AUDIENCE}\0{secret}", h.origin).as_bytes()
+        )
     )
 }
 fn csrf_hash(token: &str) -> String {
@@ -313,18 +304,23 @@ fn unavailable() -> Response {
 struct Login {
     next: Option<String>,
 }
-fn return_key(h: &Host, next: Option<&str>) -> Option<&'static str> {
-    match (h.editorial, next) {
-        (true, None | Some("studio")) => Some("studio"),
-        (false, None | Some("self")) => Some("self"),
-        (false, Some("submit")) => Some("submit"),
-        (false, Some("vote")) => Some("vote"),
-        (false, Some("privacy")) => Some("privacy"),
+fn return_key(next: Option<&str>) -> Option<&'static str> {
+    match next {
+        None | Some("self") => Some("self"),
+        Some("submit") => Some("submit"),
+        Some("vote") => Some("vote"),
+        Some("privacy") => Some("privacy"),
+        Some("studio") => Some("studio"),
+        Some("ops") => Some("ops"),
+        Some("team") => Some("team"),
         _ => None,
     }
 }
+fn editorial_key(key: &str) -> bool {
+    matches!(key, "studio" | "ops" | "team")
+}
 async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
-    let Some(destination) = return_key(&h, q.next.as_deref()) else {
+    let Some(destination) = return_key(q.next.as_deref()) else {
         return fail();
     };
     let Some(flow) = h
@@ -384,7 +380,7 @@ async fn complete(
     let Some(key) = h.oauth_seal().open(&sealed, &q.state_id, unix_now()) else {
         return fail();
     };
-    let Some(destination_key) = return_key(&h, Some(&key)) else {
+    let Some(destination_key) = return_key(Some(&key)) else {
         return fail();
     };
     let Some(identity) = h
@@ -405,7 +401,8 @@ async fn complete(
         .await
     {
         Ok(_) => (),
-        Err(_) if !h.editorial && historical(&h, &identity.discord_id).await => (),
+        Err(_) if !editorial_key(destination_key) && historical(&h, &identity.discord_id).await => {
+        }
         Err(e::Error::Provider) => return unavailable(),
         Err(_) => return fail(),
     };
@@ -437,7 +434,7 @@ async fn complete(
         None => None,
     };
     if generation.is_some() {
-        if h.editorial || destination_key != "privacy" {
+        if destination_key != "privacy" {
             return fail();
         }
         let allowed=sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL))")
@@ -453,20 +450,8 @@ async fn complete(
     if tx.commit().await.is_err() {
         return unavailable();
     }
-    let destination = if h.editorial {
-        if h.runtime.active() {
-            format!("/community-clips/{}/", h.runtime.guild)
-        } else {
-            "/community-clips/team/".into()
-        }
-    } else {
-        match destination_key {
-            "submit" => "/community-clips/submit/",
-            "vote" => "/community-clips/vote/",
-            "privacy" => "/community-clips/privacy/",
-            _ => "/community-clips/self/",
-        }
-        .into()
+    let Some(destination) = h.site().destination(destination_key) else {
+        return fail();
     };
     let r = issue(
         Redirect::to(&destination).into_response(),
@@ -474,6 +459,7 @@ async fn complete(
         &t,
         age,
     );
+    let r = issue(r, LEGACY_STUDIO_COOKIE, "", 0);
     issue(r, h.oauth_cookie(), "", 0)
 }
 fn reimport_path(path: &str, session: &str, logout: &str) -> bool {
@@ -696,6 +682,11 @@ async fn self_status(State(h): State<Host>, Extension(s): Extension<VerifiedSess
             v["auto_eligible"] = serde_json::json!(false);
             Json(serde_json::json!({"data":v})).into_response()
         }
+        Err(a::contract::Error::NotFound) => Json(serde_json::json!({"data":{
+            "guild_id":h.runtime.guild,"enabled":false,"eligible":false,"auto_eligible":false,
+            "terms":null,"grants":[],"usages":[]
+        }}))
+        .into_response(),
         Err(_) => fail(),
     }
 }
@@ -957,6 +948,8 @@ mod delta_web_submission_binding;
 pub(super) mod delta_web_submit;
 #[path = "delta_web_vote_routes.rs"]
 mod delta_web_vote_routes;
+#[path = "navigation.rs"]
+mod navigation;
 
 fn build_with_web(
     h: Host,
@@ -1028,11 +1021,20 @@ fn build_with_web(
             .merge(super::review::router(runtime.clone()))
             .merge(super::owner::router(runtime.clone()));
     }
-    Ok(Router::new()
-        .route(h.login_path(), get(login))
-        .route(h.callback_path(), get(complete))
+    let entry = if h.editorial {
+        Router::new()
+    } else {
+        Router::new()
+            .route(h.login_path(), get(login))
+            .route(h.callback_path(), get(complete))
+    };
+    Ok(entry
         .with_state(h.clone())
         .merge(protected.layer(middleware::from_fn_with_state(h.clone(), session)))
+        .layer(middleware::from_fn_with_state(
+            h.site(),
+            navigation::navigate,
+        ))
         .layer(middleware::from_fn_with_state(h, host_guard)))
 }
 #[cfg(test)]

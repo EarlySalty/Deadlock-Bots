@@ -577,10 +577,14 @@ async fn self_grants(
     response(
         async {
             let a = actor(&g, a)?;
-            let c = crate::central::Central::new(e.pool)
+            match crate::central::Central::new(e.pool)
                 .self_community(&a)
-                .await?;
-            Ok(c["grants"].clone())
+                .await
+            {
+                Ok(c) => Ok(c["grants"].clone()),
+                Err(Error::NotFound) => Ok(json!([])),
+                Err(e) => Err(e),
+            }
         }
         .await,
     )
