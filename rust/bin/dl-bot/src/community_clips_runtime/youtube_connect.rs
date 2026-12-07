@@ -27,7 +27,7 @@ pub const REDIRECT_URI: &str =
 pub const BROKER_PATH: &str = "/internal/master/v1/community-clips/publish-credential/youtube";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const LOGIN_REDIRECT: &str = "/community-clips/studio/login?next=studio";
+const LOGIN_REDIRECT: &str = "/community-clips/login?next=ops";
 const CALLBACK_PATH: &str = "/community-clips/owner/youtube/callback";
 const CALLBACK_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const CHANNELS_URL: &str = "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true";
@@ -558,10 +558,10 @@ async fn connect(r: &Runtime, s: &VerifiedSession, q: CallbackQuery) -> Outcome 
     accept(r, s, &ring, &grant).await
 }
 async fn accept(r: &Runtime, s: &VerifiedSession, ring: &KeyRing, grant: &TokenReply) -> Outcome {
-    let scopes = granted_scopes(grant.scope.as_deref());
-    if !scopes.iter().any(|v| v == UPLOAD_SCOPE) || !scopes.iter().any(|v| v == READ_SCOPE) {
+    if !scopes_complete(grant.scope.as_deref()) {
         return Outcome::ScopeFehlt;
     }
+    let scopes = granted_scopes(grant.scope.as_deref());
     let Some(refresh) = grant.refresh_token.as_deref().filter(|v| usable_token(v)) else {
         return Outcome::KeinRefresh;
     };
@@ -581,6 +581,10 @@ async fn accept(r: &Runtime, s: &VerifiedSession, ring: &KeyRing, grant: &TokenR
         Ok(()) => Outcome::Verbunden,
         Err(outcome) => outcome,
     }
+}
+fn scopes_complete(scope: Option<&str>) -> bool {
+    let scopes = granted_scopes(scope);
+    scopes.iter().any(|v| v == UPLOAD_SCOPE) && scopes.iter().any(|v| v == READ_SCOPE)
 }
 fn granted_scopes(scope: Option<&str>) -> Vec<String> {
     let mut scopes: Vec<String> = scope
@@ -1102,5 +1106,15 @@ mod tests {
         let both = granted_scopes(Some(&format!("{READ_SCOPE} {UPLOAD_SCOPE} {READ_SCOPE}")));
         assert_eq!(both, vec![READ_SCOPE.to_owned(), UPLOAD_SCOPE.to_owned()]);
         assert!(granted_scopes(None).is_empty());
+        assert!(scopes_complete(Some(&format!(
+            "{UPLOAD_SCOPE} {READ_SCOPE}"
+        ))));
+        assert!(scopes_complete(Some(&format!(
+            "openid {READ_SCOPE} {UPLOAD_SCOPE}"
+        ))));
+        assert!(!scopes_complete(Some(UPLOAD_SCOPE)));
+        assert!(!scopes_complete(Some(READ_SCOPE)));
+        assert!(!scopes_complete(Some("")));
+        assert!(!scopes_complete(None));
     }
 }

@@ -81,7 +81,7 @@ async function refresh(){
  if(boot.capabilities.configure){const [v,e,q]=await Promise.all([request('/community-clips/owner/config'),request('/community-clips/owner/uncertain'),request('/community-clips/owner/dlq')]);if(n===epoch)owner(v,e.items,q.items);}
  if(boot.capabilities.roles_manage){const v=await request('/community-clips/owner/permissions');if(n===epoch)permissionEditor(v);}
  if(boot.enabled&&boot.capabilities.vote===true){const v=await request('/community-clips/studio/vote/api/contests');if(n===epoch){$('owner').hidden=false;mountVoteManagement($('config'),v,{mutate});}}
- }catch(e){if(n===epoch){reset();csrf=null;status(e.message);}}finally{$('refresh').disabled=false;}
+ }catch(e){if(n===epoch){reset();csrf=null;status(e.message);}}finally{$('refresh').disabled=false;document.dispatchEvent(new Event('ccs-ops-refreshed'));}
 }
 if(guild){api=new Client(guild);$('refresh').onclick=refresh;document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();csrf=null;}else refresh();});await refresh();}
 else status('Ungültiger Community-Pfad');

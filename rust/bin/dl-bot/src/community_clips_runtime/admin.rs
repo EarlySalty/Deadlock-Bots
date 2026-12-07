@@ -1113,7 +1113,7 @@ mod youtube_callback_router_tests {
         let h = r.headers();
         assert_eq!(
             h[header::LOCATION],
-            "/community-clips/studio/login?next=studio"
+            "/community-clips/login?next=ops"
         );
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");

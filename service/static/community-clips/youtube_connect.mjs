@@ -65,4 +65,4 @@ async function load(message){
 const params=new URLSearchParams(location.search);
 const code=params.get('youtube');
 if(code!==null){params.delete('youtube');const q=params.toString();history.replaceState(null,'',location.pathname+(q?'?'+q:'')+location.hash);}
-if(section)load(code===null?'':notice(code)||notices.fehler);
+if(section){document.addEventListener('ccs-ops-refreshed',()=>load());load(code===null?'':notice(code)||notices.fehler);}
