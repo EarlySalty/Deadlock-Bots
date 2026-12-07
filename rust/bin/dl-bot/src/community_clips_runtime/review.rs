@@ -171,7 +171,7 @@ async fn preview(
     let Ok(Some(id))=sqlx::query_scalar::<_,Uuid>("SELECT asset_ref FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND operation_id=$2 AND asset_ref IS NOT NULL").bind(&r.guild).bind(op).fetch_optional(&r.pool).await else{return StatusCode::NOT_FOUND.into_response()};
     let p = principal(&s);
     let handle = tokio::runtime::Handle::current();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = e::pg::spawn_blocking_scoped(move || {
         let gate = Arc::new(ReviewGate {
             r: r.clone(),
             handle,
@@ -281,7 +281,7 @@ async fn approve(
         actor_id: actor.clone(),
     };
     let store = r.worker.store.clone();
-    let scan = tokio::task::spawn_blocking(move || store.web_scan_proof(&p, op, id)).await;
+    let scan = e::pg::spawn_blocking_scoped(move || store.web_scan_proof(&p, op, id)).await;
     if !scan.is_ok_and(|v| v.is_ok_and(|policy| policy == e::scan::ScanPolicy::ReputationRequired))
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -292,7 +292,7 @@ async fn approve(
         }
         let p = principal(&s);
         let auth = r.authority.clone();
-        if !tokio::task::spawn_blocking(move || auth.approve_deadlock(&p, id))
+        if !e::pg::spawn_blocking_scoped(move || auth.approve_deadlock(&p, id))
             .await
             .is_ok_and(|v| v.is_ok())
         {
@@ -309,7 +309,7 @@ async fn approve(
     };
     let auth = r.authority.clone();
     let store = r.worker.store.clone();
-    let proof = tokio::task::spawn_blocking(move || -> e::Result<a::submission::ReviewedAsset> {
+    let proof = e::pg::spawn_blocking_scoped(move || -> e::Result<a::submission::ReviewedAsset> {
         if store.web_scan_proof(&p, op, id)? != e::scan::ScanPolicy::ReputationRequired {
             return Err(e::Error::Forbidden);
         }

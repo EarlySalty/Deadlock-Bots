@@ -104,7 +104,7 @@ impl a::submission::Resolver for Resolver {
         let worker = self.worker.clone();
         let gate = self.authority.clone();
         let key = key.to_owned();
-        let asset = tokio::task::spawn_blocking(move || {
+        let asset = e::pg::spawn_blocking_scoped(move || {
             let op = gate.reviewed_receipt(&p, &key, id)?;
             worker
                 .store

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use uuid::Uuid;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("forbidden or stale authority")]
     Forbidden,

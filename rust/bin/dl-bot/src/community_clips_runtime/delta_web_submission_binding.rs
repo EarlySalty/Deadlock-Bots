@@ -422,7 +422,7 @@ impl Binding {
         f: impl FnOnce(media::SubmissionApi) -> e::Result<T> + Send + 'static,
     ) -> Result<T, PortError> {
         let api = self.api.clone();
-        tokio::task::spawn_blocking(move || f(api))
+        e::pg::spawn_blocking_scoped(move || f(api))
             .await
             .map_err(|_| Error::Storage)?
             .map_err(|e| match e {
@@ -919,7 +919,7 @@ async fn preview(
         return StatusCode::NOT_FOUND.into_response();
     };
     let handle = tokio::runtime::Handle::current();
-    match tokio::task::spawn_blocking(move || {
+    match e::pg::spawn_blocking_scoped(move || {
         let reader = b.policy.runtime.worker.store.open(
             Arc::new(PreviewGate {
                 policy: b.policy.clone(),
@@ -969,7 +969,7 @@ async fn approve(
         b.policy.reviewer(&mut tx,&p,op,asset,Action::Approve).await?;
         tx.commit().await.map_err(db)?;
         let auth=b.authority.clone();
-        tokio::task::spawn_blocking(move||auth.approve_review(&p,op,asset)).await.map_err(|_|Error::Storage)?.map_err(me)?;
+        e::pg::spawn_blocking_scoped(move||auth.approve_review(&p,op,asset)).await.map_err(|_|Error::Storage)?.map_err(me)?;
         Ok(json!({"reviewed":true,"accepted":false}))
     }.await;
     response(result)

@@ -25,7 +25,14 @@ pub struct Members {
     membership_slots: Arc<tokio::sync::Semaphore>,
     cache: Arc<member_cache::MemberCache>,
 }
-pub(super) use member_cache::with_member as member_scope;
+pub(super) async fn member_scope<F: std::future::Future>(
+    guild: String,
+    discord_id: String,
+    member: e::pg::Member,
+    f: F,
+) -> F::Output {
+    e::pg::with_request_member(guild, discord_id, member, f).await
+}
 impl Members {
     pub(super) async fn verified(
         &self,
@@ -93,14 +100,16 @@ impl Members {
 impl e::pg::Members for Members {
     async fn fresh(&self, guild: &str, discord_id: &str) -> e::Result<e::pg::Member> {
         if guild == self.guild {
-            if let Some(m) = member_cache::scoped(discord_id) {
+            if let Some(m) = e::pg::request_member(guild, discord_id) {
                 return Ok(m);
             }
         }
         let generation = self.cache.generation(discord_id);
         let started = std::time::Instant::now();
         let m = self.live(guild, discord_id).await?;
-        self.cache.store(discord_id, generation, started, &m).await;
+        if let Some(generation) = generation {
+            self.cache.store(discord_id, generation, started, &m);
+        }
         Ok(m)
     }
 }

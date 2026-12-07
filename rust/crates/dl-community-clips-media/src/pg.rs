@@ -24,6 +24,50 @@ pub trait Members: Send + Sync {
     async fn fresh(&self, guild: &str, discord_id: &str) -> Result<Member>;
 }
 #[derive(Clone)]
+pub struct RequestMember {
+    guild: String,
+    discord_id: String,
+    member: Member,
+}
+tokio::task_local! {
+    static REQUEST_MEMBER: RequestMember;
+}
+pub async fn with_request_member<F: std::future::Future>(
+    guild: String,
+    discord_id: String,
+    member: Member,
+    f: F,
+) -> F::Output {
+    REQUEST_MEMBER
+        .scope(
+            RequestMember {
+                guild,
+                discord_id,
+                member,
+            },
+            f,
+        )
+        .await
+}
+pub fn request_member(guild: &str, discord_id: &str) -> Option<Member> {
+    REQUEST_MEMBER
+        .try_with(|s| (s.guild == guild && s.discord_id == discord_id).then(|| s.member.clone()))
+        .ok()
+        .flatten()
+}
+pub async fn spawn_blocking_scoped<R, F>(f: F) -> std::result::Result<R, tokio::task::JoinError>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let scope = REQUEST_MEMBER.try_with(Clone::clone).ok();
+    tokio::task::spawn_blocking(move || match scope {
+        Some(s) => REQUEST_MEMBER.sync_scope(s, f),
+        None => f(),
+    })
+    .await
+}
+#[derive(Clone)]
 pub struct PgAuthority {
     pool: PgPool,
     runtime: tokio::runtime::Handle,

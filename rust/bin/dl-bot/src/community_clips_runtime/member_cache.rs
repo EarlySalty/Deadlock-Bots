@@ -2,45 +2,55 @@ use super::e;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 const MAX_SLOTS: usize = 2048;
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
-tokio::task_local! {
-    static REQUEST_MEMBER: (String, e::pg::Member);
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn scoped(discord_id: &str) -> Option<e::pg::Member> {
-    REQUEST_MEMBER
-        .try_with(|(id, m)| (id == discord_id).then(|| m.clone()))
-        .ok()
-        .flatten()
-}
-
-pub(crate) async fn with_member<F: Future>(
-    discord_id: String,
-    member: e::pg::Member,
-    f: F,
-) -> F::Output {
-    REQUEST_MEMBER.scope((discord_id, member), f).await
-}
+type Outcome = Option<e::Result<e::pg::Member>>;
 
 struct Entry {
     at: Instant,
-    generation: u64,
     member: e::pg::Member,
 }
 
-#[derive(Default)]
+struct Flight {
+    id: u64,
+    outcome: watch::Receiver<Outcome>,
+}
+
 struct Slot {
-    generation: AtomicU64,
-    entry: tokio::sync::Mutex<Option<Entry>>,
+    generation: u64,
+    entry: Option<Entry>,
+    flight: Option<Flight>,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            generation: next_generation(),
+            entry: None,
+            flight: None,
+        }
+    }
+}
+
+enum Plan {
+    Hit(e::pg::Member),
+    Wait(watch::Receiver<Outcome>),
+    Lead(u64, u64, watch::Sender<Outcome>),
+    Direct,
 }
 
 pub(super) struct MemberCache {
     ttl: Duration,
-    slots: Mutex<HashMap<String, Arc<Slot>>>,
+    slots: Mutex<HashMap<String, Slot>>,
 }
 
 impl MemberCache {
@@ -51,15 +61,66 @@ impl MemberCache {
         }
     }
 
-    fn slot(&self, discord_id: &str) -> Option<Arc<Slot>> {
-        let mut slots = self.slots.lock().ok()?;
-        if slots.len() >= MAX_SLOTS && !slots.contains_key(discord_id) {
-            slots.retain(|_, s| Arc::strong_count(s) > 1);
-            if slots.len() >= MAX_SLOTS {
-                slots.clear();
+    fn make_room(&self, slots: &mut HashMap<String, Slot>, discord_id: &str) {
+        if slots.len() < MAX_SLOTS || slots.contains_key(discord_id) {
+            return;
+        }
+        let ttl = self.ttl;
+        slots.retain(|_, s| {
+            s.flight.is_some() || s.entry.as_ref().is_some_and(|x| x.at.elapsed() < ttl)
+        });
+        if slots.len() >= MAX_SLOTS {
+            slots.clear();
+        }
+    }
+
+    fn plan(&self, discord_id: &str) -> Plan {
+        let Ok(mut slots) = self.slots.lock() else {
+            return Plan::Direct;
+        };
+        self.make_room(&mut slots, discord_id);
+        let slot = slots.entry(discord_id.to_owned()).or_insert_with(Slot::new);
+        if let Some(hit) = slot.entry.as_ref().filter(|x| x.at.elapsed() < self.ttl) {
+            return Plan::Hit(hit.member.clone());
+        }
+        if let Some(f) = slot
+            .flight
+            .as_ref()
+            .filter(|f| f.outcome.has_changed().is_ok())
+        {
+            return Plan::Wait(f.outcome.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        let id = next_generation();
+        slot.flight = Some(Flight { id, outcome: rx });
+        Plan::Lead(id, slot.generation, tx)
+    }
+
+    fn land(
+        &self,
+        discord_id: &str,
+        flight: u64,
+        generation: u64,
+        started: Instant,
+        result: &e::Result<e::pg::Member>,
+    ) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let Some(slot) = slots.get_mut(discord_id) else {
+            return;
+        };
+        if slot.flight.as_ref().is_some_and(|f| f.id == flight) {
+            slot.flight = None;
+        }
+        if let Ok(member) = result {
+            if slot.generation == generation {
+                slot.entry = Some(Entry {
+                    at: started,
+                    member: member.clone(),
+                });
             }
         }
-        Some(slots.entry(discord_id.to_owned()).or_default().clone())
     }
 
     pub(super) async fn get_or_fetch<F, Fut>(
@@ -71,71 +132,76 @@ impl MemberCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = e::Result<e::pg::Member>>,
     {
-        let Some(slot) = self.slot(discord_id) else {
-            return fetch().await;
-        };
-        let mut entry = slot.entry.lock().await;
-        let generation = slot.generation.load(Ordering::Acquire);
-        if let Some(hit) = entry
-            .as_ref()
-            .filter(|x| x.generation == generation && x.at.elapsed() < self.ttl)
-        {
-            return Ok(hit.member.clone());
+        match self.plan(discord_id) {
+            Plan::Hit(m) => Ok(m),
+            Plan::Direct => fetch().await,
+            Plan::Wait(mut rx) => {
+                let shared = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone());
+                match shared {
+                    Some(result) => result,
+                    None => fetch().await,
+                }
+            }
+            Plan::Lead(flight, generation, tx) => {
+                let started = Instant::now();
+                let result = fetch().await;
+                self.land(discord_id, flight, generation, started, &result);
+                let _ = tx.send(Some(result.clone()));
+                result
+            }
         }
-        let started = Instant::now();
-        let result = fetch().await;
-        *entry = match &result {
-            Ok(member) if slot.generation.load(Ordering::Acquire) == generation => Some(Entry {
-                at: started,
-                generation,
-                member: member.clone(),
-            }),
-            _ => None,
-        };
-        result
     }
 
-    pub(super) async fn store(
+    pub(super) fn generation(&self, discord_id: &str) -> Option<u64> {
+        self.slots
+            .lock()
+            .ok()?
+            .get(discord_id)
+            .map(|s| s.generation)
+    }
+
+    pub(super) fn store(
         &self,
         discord_id: &str,
         generation: u64,
         started: Instant,
         member: &e::pg::Member,
     ) {
-        let Some(slot) = self.slot(discord_id) else {
+        let Ok(mut slots) = self.slots.lock() else {
             return;
         };
-        let mut entry = slot.entry.lock().await;
-        if slot.generation.load(Ordering::Acquire) == generation {
-            *entry = Some(Entry {
+        if let Some(slot) = slots
+            .get_mut(discord_id)
+            .filter(|s| s.generation == generation)
+        {
+            slot.entry = Some(Entry {
                 at: started,
-                generation,
                 member: member.clone(),
             });
         }
     }
 
-    pub(super) fn generation(&self, discord_id: &str) -> u64 {
-        self.slot(discord_id)
-            .map(|s| s.generation.load(Ordering::Acquire))
-            .unwrap_or(u64::MAX)
-    }
-
     pub(super) fn invalidate(&self, discord_id: &str) {
-        let Ok(slots) = self.slots.lock() else {
+        let Ok(mut slots) = self.slots.lock() else {
             return;
         };
-        if let Some(slot) = slots.get(discord_id) {
-            slot.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(slot) = slots.get_mut(discord_id) {
+            slot.generation = next_generation();
+            slot.entry = None;
         }
     }
 
     pub(super) fn invalidate_all(&self) {
-        let Ok(slots) = self.slots.lock() else {
+        let Ok(mut slots) = self.slots.lock() else {
             return;
         };
-        for slot in slots.values() {
-            slot.generation.fetch_add(1, Ordering::AcqRel);
+        for slot in slots.values_mut() {
+            slot.generation = next_generation();
+            slot.entry = None;
         }
     }
 }
@@ -144,6 +210,7 @@ impl MemberCache {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     fn member(role: &str) -> e::pg::Member {
         e::pg::Member {
@@ -156,20 +223,21 @@ mod tests {
     async fn concurrent_reads_share_one_lookup_and_invalidation_forces_a_new_one() {
         let cache = Arc::new(MemberCache::new(Duration::from_secs(60)));
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let cache = cache.clone();
-            let calls = calls.clone();
-            tasks.push(tokio::spawn(async move {
-                cache
-                    .get_or_fetch("42", || async {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok(member("1"))
-                    })
-                    .await
-            }));
-        }
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let calls = calls.clone();
+                tokio::spawn(async move {
+                    cache
+                        .get_or_fetch("42", || async {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(member("1"))
+                        })
+                        .await
+                })
+            })
+            .collect();
         for t in tasks {
             assert!(matches!(t.await, Ok(Ok(_))));
         }
@@ -231,12 +299,133 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_scope_only_answers_for_its_own_user() {
-        let inside = with_member("5".into(), member("1"), async {
-            (scoped("5").is_some(), scoped("6").is_none())
+    async fn request_scope_only_answers_for_its_own_user_and_guild() {
+        let inside = e::pg::with_request_member("1".into(), "5".into(), member("1"), async {
+            (
+                e::pg::request_member("1", "5").is_some(),
+                e::pg::request_member("1", "6").is_none(),
+                e::pg::request_member("2", "5").is_none(),
+            )
         })
         .await;
-        assert_eq!(inside, (true, true));
-        assert!(scoped("5").is_none());
+        assert_eq!(inside, (true, true, true));
+        assert!(e::pg::request_member("1", "5").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_scope_crosses_spawn_blocking_and_block_on() {
+        let handle = tokio::runtime::Handle::current();
+        let plain = handle.clone();
+        let (scoped, unscoped) =
+            e::pg::with_request_member("1".into(), "5".into(), member("r"), async move {
+                let scoped = e::pg::spawn_blocking_scoped(move || {
+                    handle.block_on(async { e::pg::request_member("1", "5") })
+                })
+                .await;
+                let unscoped = tokio::task::spawn_blocking(move || {
+                    plain.block_on(async { e::pg::request_member("1", "5") })
+                })
+                .await;
+                (scoped, unscoped)
+            })
+            .await;
+        assert!(scoped.is_ok_and(|m| m.is_some_and(|m| m.roles == vec!["r".to_owned()])));
+        assert!(unscoped.is_ok_and(|m| m.is_none()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_share_one_failure() {
+        let cache = Arc::new(MemberCache::new(Duration::from_secs(60)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let calls = calls.clone();
+                tokio::spawn(async move {
+                    cache
+                        .get_or_fetch("11", || async {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Err(e::Error::Provider)
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for t in tasks {
+            assert!(matches!(t.await, Ok(Err(e::Error::Provider))));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn store_and_invalidate_do_not_wait_for_an_in_flight_lookup() {
+        let cache = Arc::new(MemberCache::new(Duration::from_secs(60)));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let leader = {
+            let cache = cache.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch("12", || async move {
+                        gate.notified().await;
+                        Ok(member("stale"))
+                    })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let generation = cache.generation("12");
+        assert!(generation.is_some());
+        if let Some(g) = generation {
+            cache.store("12", g, Instant::now(), &member("live"));
+        }
+        cache.invalidate("12");
+        gate.notify_one();
+        assert!(matches!(leader.await, Ok(Ok(_))));
+        let calls = AtomicUsize::new(0);
+        let m = cache
+            .get_or_fetch("12", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(member("new"))
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(m.is_ok_and(|m| m.roles == vec!["new".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn eviction_never_lets_an_old_generation_store() {
+        let cache = MemberCache::new(Duration::from_secs(60));
+        let _ = cache
+            .get_or_fetch("13", || async { Err(e::Error::Provider) })
+            .await;
+        let old = cache.generation("13");
+        assert!(old.is_some());
+        for n in 0..MAX_SLOTS {
+            let _ = cache
+                .get_or_fetch(&format!("x{n}"), || async { Err(e::Error::Provider) })
+                .await;
+        }
+        assert!(cache.generation("13").is_none());
+        let _ = cache
+            .get_or_fetch("13", || async { Err(e::Error::Provider) })
+            .await;
+        if let Some(g) = old {
+            cache.store("13", g, Instant::now(), &member("stale"));
+        }
+        assert!(matches!(
+            cache
+                .get_or_fetch("13", || async { Err(e::Error::Forbidden) })
+                .await,
+            Err(e::Error::Forbidden)
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_results_for_unknown_users_do_not_take_slots() {
+        let cache = MemberCache::new(Duration::from_secs(60));
+        assert!(cache.generation("14").is_none());
+        assert!(cache.slots.lock().is_ok_and(|s| s.is_empty()));
     }
 }

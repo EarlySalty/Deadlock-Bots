@@ -101,7 +101,7 @@ pub(crate) fn err(e: Error) -> Response {
     response
 }
 async fn run(f: impl FnOnce() -> Result<Response> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(f).await {
+    match crate::pg::spawn_blocking_scoped(f).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => err(e),
         Err(_) => err(Error::Storage),

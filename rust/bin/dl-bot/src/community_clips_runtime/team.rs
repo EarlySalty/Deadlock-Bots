@@ -63,7 +63,7 @@ async fn authorized(
 async fn storage(r: &Runtime) -> e::Result<Value> {
     let store = r.worker.store.clone();
     let g = r.guild.clone();
-    tokio::task::spawn_blocking(move || store.storage_health(&g))
+    e::pg::spawn_blocking_scoped(move || store.storage_health(&g))
         .await
         .map_err(|_| e::Error::Storage)?
 }

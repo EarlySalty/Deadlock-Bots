@@ -144,7 +144,7 @@ async fn admitted(b: &Binding, length: u64) -> Result<bool, Error> {
         return Ok(false);
     }
     Ok(
-        tokio::task::spawn_blocking(move || store.admit_import(length))
+        e::pg::spawn_blocking_scoped(move || store.admit_import(length))
             .await
             .map_err(|_| Error::Storage)?
             .is_ok(),
@@ -180,7 +180,7 @@ async fn deliver(b: &Binding, op: Uuid, headers: &HeaderMap, body: Body) -> Resu
     let api = b.api.clone();
     let max_ms = MAX_DURATION_SECONDS * 1000;
     let imported =
-        tokio::task::spawn_blocking(move || api.import_link(&p, op, length, max_ms, &mut file))
+        e::pg::spawn_blocking_scoped(move || api.import_link(&p, op, length, max_ms, &mut file))
             .await
             .map_err(|_| Error::Storage)?;
     match imported {

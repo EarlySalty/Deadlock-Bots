@@ -641,7 +641,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         expected_origin: h.origin,
     });
     match member {
-        Some(m) => super::member_scope(id, m, next.run(req)).await,
+        Some(m) => super::member_scope(h.runtime.guild.clone(), id, m, next.run(req)).await,
         None => next.run(req).await,
     }
 }
