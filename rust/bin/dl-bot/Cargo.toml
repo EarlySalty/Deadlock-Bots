@@ -46,7 +46,6 @@ hex.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 ring = "0.17.14"
-base64.workspace = true
 toml.workspace = true
 dl-dashboard.workspace = true
 
