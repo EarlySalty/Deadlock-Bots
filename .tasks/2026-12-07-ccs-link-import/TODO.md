@@ -27,3 +27,14 @@ One public clip each from Twitch, Medal and YouTube, submitted through the live 
 ## Gate log
 - Website round 1: ALLOW. Twitch bot round 1: BLOCK (unreported post-claim errors, non-2xx upload as success), round 2: ALLOW.
 - dl-bot round 1: BLOCK. Classes: policy limits not enforced on delivery, capacity errors settled as media_rejected, admission not checked before spool or at claim, claim ignores kill switches and opt-outs, dedupe identity lost on the link path, stale task doc.
+- dl-bot round 1 fix found a live defect on main: the applied `web_media_receipts_source_id_shape` CHECK uses `{1,256}`, above the Postgres regex repetition limit of 255, so every receipt insert fails (production table has 0 rows; reproduced with `SELECT 'a' ~ '^[[:graph:]]{1,256}$'`). The branch migration replaces the constraint with a length bound plus `^[[:graph:]]+$`. No other migration has a repetition count above 255.
+
+### Integrator twin sweep before round 2 (over `git diff origin/main...HEAD`)
+| Class | Search pattern | Members | Result |
+|---|---|---|---|
+| Limits on delivery | every handler that writes a delivered original | 1 (`deliver`) | fixed: min(policy, store) bound before spool, duration bound via `bound_duration` |
+| Error classification | every `Err(` arm after `import_link` and every early return in `deliver` | 6 arms, 4 early returns | fixed; early spool errors keep the lease, worker reports `download_failed` (retry) by contract |
+| Admission | every claim and spool entry | 2 (`claim_job`, `deliver`) | fixed |
+| Claim re-checks | every query that hands out a lease | 1 (`claim`) | fixed; `leased` relies on runtime `live()` kill switch and `submit_attested` policy checks, exempt |
+| Link identity | every `INSERT INTO community_clips.link_imports` and every dedupe query on `guild_clips` | 1 insert (`create`), 2 dedupe queries (`create`, `submit_attested`) | fixed; cancel, expiry and erasure scrub via triggers and sweep |
+| Token redaction | every struct holding `lease_token` with `Debug` | 1 (`Claim`) | fixed; `Failure` has no `Debug` |
