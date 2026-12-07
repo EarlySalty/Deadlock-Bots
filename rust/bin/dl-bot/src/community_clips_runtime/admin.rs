@@ -1137,8 +1137,8 @@ mod youtube_callback_router_tests {
             .unwrap();
         let token = "ab".repeat(32);
         sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,expires_at) VALUES('123',$1,'42',$2,clock_timestamp()-interval '1 minute')")
-            .bind(bound_hash(&host, "session", &token))
-            .bind(csrf_hash(&csrf_token(&host, &token)))
+            .bind(bound_hash(&host.origin, "session", &token))
+            .bind(csrf_hash(&csrf_token(&host.origin, &token)))
             .execute(&pool)
             .await
             .unwrap();
