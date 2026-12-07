@@ -38,3 +38,9 @@ One public clip each from Twitch, Medal and YouTube, submitted through the live 
 | Claim re-checks | every query that hands out a lease | 1 (`claim`) | fixed; `leased` relies on runtime `live()` kill switch and `submit_attested` policy checks, exempt |
 | Link identity | every `INSERT INTO community_clips.link_imports` and every dedupe query on `guild_clips` | 1 insert (`create`), 2 dedupe queries (`create`, `submit_attested`) | fixed; cancel, expiry and erasure scrub via triggers and sweep |
 | Token redaction | every struct holding `lease_token` with `Debug` | 1 (`Claim`) | fixed; `Failure` has no `Debug` |
+- dl-bot round 2: BLOCK. Class: disk capacity reported as `Error::Limit` and settled as a media defect (stage, chunk write, admission). Fix: `require_disk` reports `Busy` (transient, 503 media_busy, link lease released).
+
+### Integrator twin sweep before round 3
+| Class | Search pattern | Members | Result |
+|---|---|---|---|
+| Disk capacity as Limit | every caller of `require_disk` / `require_disk_admission` and every downstream `Busy`/`Limit` mapping | 4 producers (admission, chunk append, stage via finish_upload and finish_import_inner), 6 mappers (import_link, deliver, admitted, binding `me`, c_media_wiring, api `err`) | producers fixed; mappers already route `Busy` to release/503/retry; overflow `Limit` exempt (bounded by max_upload) |
