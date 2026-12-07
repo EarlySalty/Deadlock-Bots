@@ -244,9 +244,13 @@ async fn dlq(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>)
     if safety_owner(&r, &s).await.is_none() {
         return denied();
     }
-    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('event_id',event_id,'event_type',event_type,'attempts',attempts,'generation',lease_generation,'occurred_at',occurred_at) FROM community_clips.outbox WHERE guild_id=$1 AND dead_letter AND delivered_at IS NULL ORDER BY occurred_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await{
-      Ok(items)=>Json(json!({"data":{"items":items}})).into_response(),Err(_)=>conflict()
+    match dlq_items(&r).await {
+        Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
+        Err(_) => conflict(),
     }
+}
+async fn dlq_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
+    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('event_id',event_id,'event_type',event_type,'attempts',attempts,'generation',lease_generation,'occurred_at',occurred_at) FROM community_clips.outbox WHERE guild_id=$1 AND dead_letter AND delivered_at IS NULL ORDER BY occurred_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await
 }
 #[derive(Deserialize)]
 struct Retry {
@@ -294,18 +298,25 @@ async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     if safety_owner(&r, &s).await.is_none() {
         return denied();
     }
-    let v=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id') FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await;
-    match v {
+    match config_data(&r).await {
         Ok(v) => Json(json!({"data":v})).into_response(),
         Err(_) => conflict(),
     }
+}
+async fn config_data(r: &Runtime) -> Result<Value, sqlx::Error> {
+    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id') FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await
 }
 async fn uncertain(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
     if safety_owner(&r, &s).await.is_none() {
         return denied();
     }
-    match sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation',operation,'generation',generation,'state',state,'updated_at',updated_at) FROM community_clips.discord_effects WHERE guild_id=$1 AND state IN ('uncertain','sending') ORDER BY updated_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await{
-  Ok(items)=>Json(json!({"data":{"items":items}})).into_response(),Err(_)=>conflict()}
+    match uncertain_items(&r).await {
+        Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
+        Err(_) => conflict(),
+    }
+}
+async fn uncertain_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
+    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('operation',operation,'generation',generation,'state',state,'updated_at',updated_at) FROM community_clips.discord_effects WHERE guild_id=$1 AND state IN ('uncertain','sending') ORDER BY updated_at LIMIT 100").bind(&r.guild).fetch_all(&r.pool).await
 }
 #[derive(Deserialize)]
 struct Assignment {
@@ -486,17 +497,74 @@ async fn permissions(
     State(r): State<Runtime>,
     Extension(s): Extension<VerifiedSession>,
 ) -> Response {
-    use a::contract::Error;
-    let mut tx = match permission_tx(&r, &s, false).await {
-        Ok(tx) => tx,
-        Err(e) => return permission_error(e),
-    };
-    let data = sqlx::query_scalar::<_, Value>("SELECT jsonb_build_object('revision',coalesce((SELECT revision FROM community_clips.web_permission_policy WHERE guild_id=$1),0),'permissions',coalesce((SELECT jsonb_agg(jsonb_build_object('role_id',role_id,'action',action) ORDER BY role_id,action) FROM community_clips.web_role_permissions WHERE guild_id=$1),'[]'::jsonb))")
-        .bind(&r.guild).fetch_one(&mut *tx).await;
-    match data {
-        Ok(data) if tx.commit().await.is_ok() => Json(json!({"data":data})).into_response(),
-        _ => permission_error(Error::Storage),
+    match permissions_data(&r, &s).await {
+        Ok(data) => Json(json!({"data":data})).into_response(),
+        Err(e) => permission_error(e),
     }
+}
+async fn permissions_data(r: &Runtime, s: &VerifiedSession) -> Result<Value, a::contract::Error> {
+    use a::contract::Error;
+    let mut tx = permission_tx(r, s, false).await?;
+    let data = sqlx::query_scalar::<_, Value>("SELECT jsonb_build_object('revision',coalesce((SELECT revision FROM community_clips.web_permission_policy WHERE guild_id=$1),0),'permissions',coalesce((SELECT jsonb_agg(jsonb_build_object('role_id',role_id,'action',action) ORDER BY role_id,action) FROM community_clips.web_role_permissions WHERE guild_id=$1),'[]'::jsonb))")
+        .bind(&r.guild).fetch_one(&mut *tx).await.map_err(|_| Error::Storage)?;
+    tx.commit().await.map_err(|_| Error::Storage)?;
+    Ok(data)
+}
+fn section<T>(result: Result<T, ()>, empty: impl FnOnce(&T) -> bool, value: impl FnOnce(T) -> Value) -> Value {
+    match result {
+        Ok(v) if empty(&v) => json!({"state":"empty","data":value(v)}),
+        Ok(v) => json!({"state":"ok","data":value(v)}),
+        Err(()) => json!({"state":"error"}),
+    }
+}
+fn list_section(result: Option<Result<Vec<Value>, sqlx::Error>>) -> Value {
+    match result {
+        None => json!({"state":"forbidden"}),
+        Some(r) => section(r.map_err(|_| ()), Vec::is_empty, |items| json!({"items":items})),
+    }
+}
+async fn when<T>(on: bool, f: impl std::future::Future<Output = T>) -> Option<T> {
+    if on {
+        Some(f.await)
+    } else {
+        None
+    }
+}
+async fn overview(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
+    use a::contract::Error;
+    let owner = safety_owner(&r, &s).await.is_some();
+    let (config, uncertain, dlq, permissions) = tokio::join!(
+        when(owner, config_data(&r)),
+        when(owner, uncertain_items(&r)),
+        when(owner, dlq_items(&r)),
+        permissions_data(&r, &s),
+    );
+    let permissions = match permissions {
+        Err(Error::Forbidden | Error::Unauthenticated) => None,
+        other => Some(other),
+    };
+    if !owner && permissions.is_none() {
+        return denied();
+    }
+    let config = match config {
+        None => json!({"state":"forbidden"}),
+        Some(r) => section(r.map_err(|_| ()), |_| false, |v| v),
+    };
+    let permissions = match permissions {
+        None => json!({"state":"forbidden"}),
+        Some(r) => section(
+            r.map_err(|_| ()),
+            |v| v.get("permissions").and_then(Value::as_array).is_some_and(Vec::is_empty),
+            |v| v,
+        ),
+    };
+    Json(json!({"data":{
+        "config": config,
+        "uncertain": list_section(uncertain),
+        "dlq": list_section(dlq),
+        "permissions": permissions,
+    }}))
+    .into_response()
 }
 async fn replace_permissions(
     State(r): State<Runtime>,
@@ -579,6 +647,7 @@ pub fn safety_router(r: Runtime) -> Router {
             "/community-clips/owner/permissions",
             get(permissions).post(replace_permissions),
         )
+        .route("/community-clips/owner/overview", get(overview))
         .route("/community-clips/owner/uncertain", get(uncertain))
         .route("/community-clips/owner/reconcile", post(confirm))
         .route("/community-clips/owner/dlq", get(dlq))
