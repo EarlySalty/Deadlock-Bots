@@ -22,6 +22,8 @@ use sqlx::{Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 use web::{Configuration, Phase, PortError, Status, SubmissionPort};
+#[path = "delta_web_link_import.rs"]
+pub(super) mod link_import;
 
 fn db(_: sqlx::Error) -> Error {
     Error::Storage
@@ -75,6 +77,9 @@ fn media_intent(s: &intent::Snapshot) -> Result<media::Intent, Error> {
                 .strip_prefix("twitch:")
                 .ok_or(Error::Rights)?
                 .to_owned(),
+        },
+        intent::Source::Link { canonical_uri, .. } => media::Source::Link {
+            canonical_uri: canonical_uri.clone(),
         },
     };
     Ok(media::Intent {
@@ -498,6 +503,7 @@ impl Binding {
                 None,
                 Some(s.upload_id.ok_or(Error::Rights)?),
             ),
+            intent::Source::Link { .. } => ("upload", asset.to_string(), None, None, None),
             intent::Source::Twitch {
                 source_id,
                 canonical_uri,
@@ -564,6 +570,25 @@ impl Binding {
         Self::phase(op, Phase::Accepted, bytes)
     }
 }
+impl Binding {
+    fn link_imports(&self, cfg: &intent::Configuration) -> bool {
+        cfg.allow_link && cfg.allow_upload && self.policy.runtime.worker.store.admits_new()
+    }
+    async fn link_status(&self, p: &e::Principal, op: Uuid) -> Result<Status, PortError> {
+        let failure = link_import::ensure(&self.policy.runtime.pool, &p.guild_id, op).await?;
+        Ok(Status {
+            operation_id: op,
+            phase: if failure.is_some() {
+                Phase::Failed
+            } else {
+                Phase::Processing
+            },
+            offset: "0".into(),
+            chunk_bytes: 0,
+            reason_code: failure,
+        })
+    }
+}
 #[async_trait::async_trait]
 impl SubmissionPort for Binding {
     fn reviewer_router(&self) -> Router {
@@ -579,6 +604,7 @@ impl SubmissionPort for Binding {
             Some(g) => intent::configuration_reimport(&self.policy.runtime.pool, &actor, g).await?,
             None => intent::configuration(&self.policy.runtime.pool, &actor).await?,
         };
+        let links = self.link_imports(&cfg);
         let url: String = sqlx::query_scalar(
             "SELECT license_url FROM community_clips.discord_config WHERE guild_id=$1",
         )
@@ -596,7 +622,13 @@ impl SubmissionPort for Binding {
                 .map_err(|_| Error::Storage)?
                 .min(self.policy.runtime.worker.store.max_upload())
                 .to_string(),
-            providers: if cfg.allow_twitch
+            providers: if links {
+                vec![
+                    web::Provider::Twitch,
+                    web::Provider::Youtube,
+                    web::Provider::Medal,
+                ]
+            } else if cfg.allow_twitch
                 && self.policy.runtime.worker.store.admits_new()
                 && actor
                     .creator_id
@@ -632,6 +664,9 @@ impl SubmissionPort for Binding {
                 bytes: size_bytes.parse::<i64>().map_err(|_| Error::Invalid)?,
                 sha256,
             },
+            web::Source::Link { provider, url } if cfg.providers.contains(&web::Provider::Youtube) => {
+                link_import::source(provider, &url)?
+            }
             web::Source::Link {
                 provider: web::Provider::Twitch,
                 url,
@@ -672,6 +707,9 @@ impl SubmissionPort for Binding {
             return self.status(&actor, op, scope).await;
         }
         if let intent::Status::Pending(s) = &state {
+            if matches!(&s.input.source, intent::Source::Link { .. }) {
+                return self.link_status(&p, op).await;
+            }
             if matches!(&s.input.source, intent::Source::Twitch { .. }) {
                 if !self.api.providers.supports_creator(
                     e::ingress::Provider::Twitch,
@@ -707,6 +745,10 @@ impl SubmissionPort for Binding {
                 },
                 bytes,
             );
+        }
+        if matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Link{..}))
+        {
+            return self.link_status(&p, op).await;
         }
         if matches!(&state, intent::Status::Pending(s) if matches!(&s.input.source, intent::Source::Twitch{..}))
         {
@@ -768,6 +810,9 @@ impl SubmissionPort for Binding {
                 return self.finalize(&actor, op, *s, asset, bytes).await;
             }
             return Self::phase(op, Phase::Quarantined, bytes);
+        }
+        if matches!(s.input.source, intent::Source::Link { .. }) {
+            return self.link_status(&p, op).await;
         }
         if matches!(s.input.source, intent::Source::Twitch { .. }) {
             self.media_call(move |api| api.import_provider(&p, op))

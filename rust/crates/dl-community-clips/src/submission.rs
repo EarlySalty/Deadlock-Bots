@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+#[path = "delta_link_queue.rs"]
+pub mod link_queue;
 #[path = "delta_privacy_intent.rs"]
 pub mod intent;
 #[path = "delta_privacy_native.rs"]
@@ -139,8 +141,7 @@ pub async fn submit_attested(
     attestation.validate(&input.license_version)?;
     let creator = match resolved.provider.as_str() {
         "upload"
-            if input.source.upload_id.is_some()
-                && input.source.url.is_none()
+            if input.source.url.is_none()
                 && input.source.source_id.is_none()
                 && resolved.broadcaster_id.is_none() =>
         {
@@ -242,6 +243,10 @@ pub async fn submit_attested(
             if resolved.provider == "upload"
                 && input.source.upload_id == snapshot.upload_id
                 && input.source.upload_id.is_some_and(|id| !id.is_nil()) => {}
+        intent::Source::Link { .. }
+            if resolved.provider == "upload"
+                && input.source.upload_id.is_none()
+                && snapshot.upload_id.is_none() => {}
         intent::Source::Twitch {
             source_id,
             canonical_uri,
@@ -294,6 +299,11 @@ pub async fn submit_attested(
         {
             return Err(Error::Media);
         }
+    }
+    if matches!(snapshot.input.source, intent::Source::Link { .. })
+        && resolved.source_id != media.asset.to_string()
+    {
+        return Err(Error::Media);
     }
     let receipt_ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts
       WHERE guild_id=$1 AND operation_id=$2 AND asset_ref=$3 AND digest=$4 AND bytes=$5 AND duration_ms=$6

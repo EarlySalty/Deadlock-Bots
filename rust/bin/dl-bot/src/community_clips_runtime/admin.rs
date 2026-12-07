@@ -935,6 +935,16 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     Ok(())
 }
 
+pub(super) fn link_import_router(runtime: super::Runtime) -> axum::Router {
+    match delta_web_submission_binding::Binding::from_config(runtime) {
+        Ok(Some(binding)) => delta_web_submission_binding::link_import::router(binding),
+        Ok(None) => axum::Router::new(),
+        Err(_) => {
+            tracing::warn!("CCS link import unavailable; safety retained");
+            axum::Router::new()
+        }
+    }
+}
 #[path = "delta_web_control.rs"]
 mod delta_web_control;
 #[path = "delta_web_privacy_binding.rs"]

@@ -107,6 +107,41 @@ pub enum Source {
         source_id: String,
         canonical_uri: String,
     },
+    Link {
+        provider: String,
+        source_id: String,
+        canonical_uri: String,
+    },
+}
+fn opaque(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 256
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+pub fn link_uri(provider: &str, source_id: &str) -> Option<String> {
+    if !opaque(source_id) {
+        return None;
+    }
+    match provider {
+        "twitch" => Some(format!("https://clips.twitch.tv/{source_id}")),
+        "youtube" if source_id.len() == 11 => {
+            Some(format!("https://www.youtube.com/watch?v={source_id}"))
+        }
+        "youtube" if source_id.len() > 11 => {
+            Some(format!("https://www.youtube.com/clip/{source_id}"))
+        }
+        "medal" => Some(format!("https://medal.tv/clips/{source_id}")),
+        _ => None,
+    }
+}
+pub fn link_source(provider: &str, source_id: &str) -> Result<Source, Error> {
+    let canonical_uri = link_uri(provider, source_id).ok_or(Error::Invalid)?;
+    Ok(Source::Link {
+        provider: provider.to_owned(),
+        source_id: source_id.to_owned(),
+        canonical_uri,
+    })
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +176,7 @@ pub struct Configuration {
     pub intent_ttl_seconds: i32,
     pub allow_upload: bool,
     pub allow_twitch: bool,
+    pub allow_link: bool,
     pub license_version: String,
     pub license_policy_revision: i64,
     pub wording_hash: String,
@@ -186,7 +222,7 @@ async fn configuration_tx(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
 ) -> Result<Configuration, Error> {
-    sqlx::query_as("SELECT p.revision,p.max_upload_bytes,p.intent_ttl_seconds,p.allow_upload,p.allow_twitch,
+    sqlx::query_as("SELECT p.revision,p.max_upload_bytes,p.intent_ttl_seconds,p.allow_upload,p.allow_twitch,p.allow_link,
        l.version AS license_version,a.revision AS license_policy_revision,encode(a.wording_hash,'hex') AS wording_hash
        FROM community_clips.submission_intent_policies p
        JOIN community_clips.guild_settings s USING(guild_id)
@@ -299,6 +335,16 @@ async fn creator_for(
                 return Err(Error::Rights);
             }
             format!("twitch:{}", links[0])
+        }
+        Source::Link {
+            provider,
+            source_id,
+            canonical_uri,
+        } if cfg.allow_upload
+            && cfg.allow_link
+            && link_uri(provider, source_id).as_ref() == Some(canonical_uri) =>
+        {
+            actor.to_owned()
         }
         _ => return Err(Error::Forbidden),
     };
@@ -581,6 +627,7 @@ pub async fn configuration_reimport(
     reimport::require_subject_upload(&mut tx, g, &who, generation, now).await?;
     let mut cfg = configuration_tx(&mut tx, g).await?;
     cfg.allow_twitch = false;
+    cfg.allow_link = false;
     tx.commit().await.map_err(db)?;
     Ok(cfg)
 }

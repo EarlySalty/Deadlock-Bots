@@ -38,6 +38,7 @@ dl-voice.workspace = true
 dl-webcore.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+http-body-util = "0.1.3"
 tokio.workspace = true
 tracing.workspace = true
 hex.workspace = true

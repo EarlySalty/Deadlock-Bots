@@ -254,6 +254,9 @@ impl Runtime {
     pub fn publisher_members(&self) -> Arc<dyn a::publication_operator::OperatorMembers> {
         self.members.clone()
     }
+    pub fn link_import_router(&self) -> axum::Router {
+        admin::link_import_router(self.clone())
+    }
     pub fn publisher_assets(&self) -> axum::Router {
         dl_community_clips_publish_bridge::ea::scoped_router(
             self.guild.clone(),

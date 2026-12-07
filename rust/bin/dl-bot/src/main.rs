@@ -1644,7 +1644,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                                 .as_ref()
                                 .is_some_and(|r| r.active() && r.guild == guild.as_str())
                             {
-                                service.media_router()
+                                match ccs.as_ref() {
+                                    Some(runtime) => {
+                                        service.media_router_with(runtime.link_import_router())
+                                    }
+                                    None => service.media_router(),
+                                }
                             } else {
                                 axum::Router::new()
                             }

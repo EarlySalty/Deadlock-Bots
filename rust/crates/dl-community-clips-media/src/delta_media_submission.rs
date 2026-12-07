@@ -31,6 +31,19 @@ pub enum Source {
         canonical_uri: String,
         creator: String,
     },
+    Link {
+        canonical_uri: String,
+    },
+}
+fn link_provider(canonical_uri: &str) -> Result<(&'static str, String)> {
+    let reference = provider_reference(canonical_uri)?;
+    let provider = match reference.provider {
+        Provider::Twitch => "twitch",
+        Provider::YouTube => "youtube",
+        Provider::Medal => "medal",
+        Provider::Discord => return Err(Error::Forbidden),
+    };
+    Ok((provider, reference.source_id))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
@@ -68,6 +81,9 @@ impl Intent {
                 }
                 Ok(())
             }
+            Source::Link { canonical_uri } if self.upload_id.is_none() => {
+                link_provider(canonical_uri).map(|_| ())
+            }
             _ => Err(Error::Invalid),
         }
     }
@@ -91,6 +107,10 @@ impl Intent {
                     Provider::Discord => return Err(Error::Forbidden),
                 };
                 json!([provider, reference.source_id, creator])
+            }
+            Source::Link { canonical_uri } => {
+                let (provider, source_id) = link_provider(canonical_uri)?;
+                json!(["link", provider, source_id])
             }
         };
         Ok(crate::sha256(&serde_json::to_vec(&data)?))
@@ -345,7 +365,7 @@ impl SubmissionApi {
             .worker
             .store
             .web_scan_proof(p, i.operation, a.asset_ref)?;
-        if matches!(i.source, Source::Upload { .. })
+        if matches!(i.source, Source::Upload { .. } | Source::Link { .. })
             && policy != crate::scan::ScanPolicy::ReputationRequired
         {
             return Err(Error::Forbidden);
@@ -523,6 +543,90 @@ impl SubmissionApi {
         self.record(p, &i, &asset)?;
         Ok(asset)
     }
+    fn link_identity(i: &Intent) -> Result<String> {
+        if !matches!(i.source, Source::Link { .. }) {
+            return Err(Error::Invalid);
+        }
+        Ok(crate::sha256(
+            format!(
+                "ccs-web-link:{}:{}:{}:{}",
+                i.operation,
+                i.revision,
+                i.rights_binding,
+                i.provenance()?
+            )
+            .as_bytes(),
+        ))
+    }
+    pub fn link_status(&self, p: &Principal, op: Uuid) -> Result<Option<Asset>> {
+        let i = self.intent(p, op)?;
+        let identity = Self::link_identity(&i)?;
+        let gate = self.gate(p, &i);
+        match self
+            .worker
+            .store
+            .web_import_receipt(p, op, &identity, i.revision, &gate)?
+        {
+            Some(asset) => {
+                self.record(p, &i, &asset)?;
+                Ok(Some(asset))
+            }
+            None => Ok(None),
+        }
+    }
+    pub fn import_link(
+        &self,
+        p: &Principal,
+        op: Uuid,
+        bytes: u64,
+        body: &mut dyn std::io::Read,
+    ) -> Result<Asset> {
+        let i = self.intent(p, op)?;
+        let identity = Self::link_identity(&i)?;
+        let gate = self.gate(p, &i);
+        let check = Check {
+            principal: p,
+            action: Action::Import,
+            resource: op,
+            revision: Some(i.revision),
+            asset: None,
+            lease: None,
+        };
+        let _slot = self.worker.store.slot()?;
+        if let Some(asset) = self
+            .worker
+            .store
+            .web_import_receipt(p, op, &identity, i.revision, &gate)?
+        {
+            self.record(p, &i, &asset)?;
+            return Ok(asset);
+        }
+        gate.allowed(&check)?;
+        let mut spool = self
+            .worker
+            .store
+            .reserve_import(p, op, bytes, &check, &gate)?;
+        let copied = std::io::copy(
+            &mut std::io::Read::take(body, bytes.saturating_add(1)),
+            spool.as_file_mut(),
+        )?;
+        spool.as_file_mut().flush()?;
+        if copied != bytes || spool.as_file().metadata()?.len() != bytes {
+            return Err(Error::Invalid);
+        }
+        let asset = self.worker.store.finish_reserved_discord_import(
+            p,
+            op,
+            &identity,
+            &spool,
+            &self.worker.probe,
+            Some(i.revision),
+            &gate,
+            None,
+        )?;
+        self.record(p, &i, &asset)?;
+        Ok(asset)
+    }
     pub fn reviewed_receipt(&self, p: &Principal, op: Uuid, asset: Uuid) -> Result<String> {
         let i = self.intent(p, op)?;
         let a = self
@@ -532,7 +636,7 @@ impl SubmissionApi {
         let policy = self.worker.store.web_scan_proof(p, op, asset)?;
         let created_at = self.worker.store.web_source_created_at(p, op, asset)?;
         validate_created_at(&i, created_at.as_deref())?;
-        if matches!(i.source, Source::Upload { .. })
+        if matches!(i.source, Source::Upload { .. } | Source::Link { .. })
             && policy != crate::scan::ScanPolicy::ReputationRequired
         {
             return Err(Error::Forbidden);
@@ -560,7 +664,7 @@ impl SubmissionApi {
         let policy = self.worker.store.web_scan_proof(p, op, asset)?;
         let created_at = self.worker.store.web_source_created_at(p, op, asset)?;
         validate_created_at(&i, created_at.as_deref())?;
-        if matches!(i.source, Source::Upload { .. })
+        if matches!(i.source, Source::Upload { .. } | Source::Link { .. })
             && policy != crate::scan::ScanPolicy::ReputationRequired
         {
             return Err(Error::Forbidden);
@@ -757,7 +861,7 @@ fn validate_scan_policy(i: &Intent, policy: ScanPolicy) -> Result<&'static str> 
 }
 fn validate_created_at(i: &Intent, created_at: Option<&str>) -> Result<()> {
     match (&i.source, created_at) {
-        (Source::Upload { .. }, None) => Ok(()),
+        (Source::Upload { .. } | Source::Link { .. }, None) => Ok(()),
         (Source::Provider { .. }, Some(t))
             if t.len() >= 20
                 && t.len() <= 40
@@ -771,7 +875,7 @@ fn validate_created_at(i: &Intent, created_at: Option<&str>) -> Result<()> {
 }
 fn source_fields(i: &Intent, asset: Uuid) -> Result<(&'static str, String)> {
     match &i.source {
-        Source::Upload { .. } => Ok(("upload", asset.to_string())),
+        Source::Upload { .. } | Source::Link { .. } => Ok(("upload", asset.to_string())),
         Source::Provider { canonical_uri, .. } => {
             let reference = provider_reference(canonical_uri)?;
             Ok((

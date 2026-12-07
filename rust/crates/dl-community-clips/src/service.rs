@@ -162,6 +162,9 @@ impl Service {
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
     pub fn media_router(self) -> Router {
+        self.media_router_with(Router::new())
+    }
+    pub fn media_router_with(self, extra: Router) -> Router {
         Router::new()
             .route(
                 "/internal/master/v1/community-clips/sources",
@@ -176,6 +179,7 @@ impl Service {
                 post(upload_attestation),
             )
             .with_state(self.clone())
+            .merge(extra)
             .layer(middleware::from_fn_with_state(self, authenticate))
     }
     pub fn rights_only_router(mut self) -> Router {
