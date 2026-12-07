@@ -22,6 +22,7 @@ struct Entry {
 
 struct Flight {
     id: u64,
+    generation: u64,
     outcome: watch::Receiver<Outcome>,
 }
 
@@ -86,13 +87,17 @@ impl MemberCache {
         if let Some(f) = slot
             .flight
             .as_ref()
-            .filter(|f| f.outcome.has_changed().is_ok())
+            .filter(|f| f.generation == slot.generation && f.outcome.has_changed().is_ok())
         {
             return Plan::Wait(f.outcome.clone());
         }
         let (tx, rx) = watch::channel(None);
         let id = next_generation();
-        slot.flight = Some(Flight { id, outcome: rx });
+        slot.flight = Some(Flight {
+            id,
+            generation: slot.generation,
+            outcome: rx,
+        });
         Plan::Lead(id, slot.generation, tx)
     }
 
@@ -192,6 +197,7 @@ impl MemberCache {
         if let Some(slot) = slots.get_mut(discord_id) {
             slot.generation = next_generation();
             slot.entry = None;
+            slot.flight = None;
         }
     }
 
@@ -202,6 +208,7 @@ impl MemberCache {
         for slot in slots.values_mut() {
             slot.generation = next_generation();
             slot.entry = None;
+            slot.flight = None;
         }
     }
 }
@@ -392,6 +399,60 @@ mod tests {
             .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(m.is_ok_and(|m| m.roles == vec!["new".to_owned()]));
+    }
+
+    async fn invalidation_detaches_the_running_lookup(invalidate: fn(&MemberCache)) {
+        let cache = Arc::new(MemberCache::new(Duration::from_secs(60)));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let leader = {
+            let cache = cache.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch("15", || async move {
+                        gate.notified().await;
+                        Ok(member("old"))
+                    })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let early = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch("15", || async { Ok(member("fallback")) })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        invalidate(&cache);
+        let calls = AtomicUsize::new(0);
+        let late = cache
+            .get_or_fetch("15", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(member("new"))
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(late.is_ok_and(|m| m.roles == vec!["new".to_owned()]));
+        gate.notify_one();
+        assert!(matches!(leader.await, Ok(Ok(m)) if m.roles == vec!["old".to_owned()]));
+        assert!(matches!(early.await, Ok(Ok(m)) if m.roles == vec!["old".to_owned()]));
+        let cached = cache
+            .get_or_fetch("15", || async { Ok(member("other")) })
+            .await;
+        assert!(cached.is_ok_and(|m| m.roles == vec!["new".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn invalidate_detaches_the_running_lookup() {
+        invalidation_detaches_the_running_lookup(|c| c.invalidate("15")).await;
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_detaches_the_running_lookup() {
+        invalidation_detaches_the_running_lookup(MemberCache::invalidate_all).await;
     }
 
     #[tokio::test]
