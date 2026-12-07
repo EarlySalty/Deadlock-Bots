@@ -14,7 +14,7 @@ const PANEL_NEED='Für Einreichungen fehlt ein passender Kanal: ein Textkanal, i
 const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen']];
 const EVENT={'team.alert':'Team-Meldung','discord.announce':'Discord-Ankündigung','creator.notify':'Nachricht an Einreicher','publication.public':'Veröffentlichungshinweis','retention.due':'Aufbewahrungsfrist'};
 const EFFECT={team:'Team-Meldung',announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel',dm:'Direktnachricht'};
-let api,csrf,busy=false,epoch=0,timer,failed=false;
+let api,csrf,busy=false,epoch=0,timer,failed=false,loading=0,lost=false;
 function status(t){$('status').textContent=t;}
 function stopVideos(){for(const v of document.querySelectorAll('video')){v.removeAttribute('src');v.load();}}
 function reset(){stopVideos();$('content').replaceChildren();}
@@ -209,7 +209,7 @@ async function refresh(){
  try{await load();}finally{if(ownerMode)document.dispatchEvent(new Event('ccs-ops-refreshed'));}
 }
 async function load(){
- const n=++epoch;
+ const n=++epoch;loading=n;
  try{
   const boot=await api.request('/dashboard');
   if(n!==epoch)return;
@@ -228,10 +228,10 @@ async function load(){
   if(e?.status===401){signedOut();return;}
   if(ownerMode&&e?.status===403){reset();status('Dieser Bereich ist nur für den Owner.');return;}
   failed=true;status($('content').children.length?'Aktualisierung fehlgeschlagen. Angezeigt wird der letzte Stand.':'Laden fehlgeschlagen. Seite neu laden.');
- }
+ }finally{if(loading===n){loading=0;lost=false;}}
 }
 const engaged=()=>$('content').contains(document.activeElement)||!!document.querySelector('#content video,#content input:checked');
 const idle=()=>!ownerMode&&!busy&&!document.hidden&&!engaged();
 const poll=async()=>{if(idle())await refresh();timer=setTimeout(poll,25000);};
-if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;stopVideos();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
+if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){if(loading){lost=true;loading=0;}epoch++;stopVideos();}else if(lost&&!busy){lost=false;refresh();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
 else status('Ungültiger Community-Pfad');
