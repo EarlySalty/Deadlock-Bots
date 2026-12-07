@@ -171,8 +171,17 @@ fn configure_limits() {
     let _ = MEMBERSHIP_CACHE_SECS.set(
         number::<u64>("COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS")
             .filter(|v| (1..=300).contains(v))
-            .unwrap_or(60),
+            .unwrap_or(e::pg::REQUEST_MEMBER_DEFAULT_SECS),
     );
+    e::pg::configure_request_member_max_age(membership_cache_ttl());
+}
+fn membership_cache_ttl() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        MEMBERSHIP_CACHE_SECS
+            .get()
+            .copied()
+            .unwrap_or(e::pg::REQUEST_MEMBER_DEFAULT_SECS),
+    )
 }
 impl Runtime {
     pub async fn from_config(pool: PgPool, discord: Arc<DiscordAdapter>) -> Option<Self> {
@@ -209,9 +218,7 @@ impl Runtime {
             guild: guild.clone(),
             read_roles,
             membership_slots: Arc::new(tokio::sync::Semaphore::new(16)),
-            cache: Arc::new(member_cache::MemberCache::new(
-                std::time::Duration::from_secs(MEMBERSHIP_CACHE_SECS.get().copied().unwrap_or(60)),
-            )),
+            cache: Arc::new(member_cache::MemberCache::new(membership_cache_ttl())),
         });
         let authority = Arc::new(
             e::pg::PgAuthority::new(

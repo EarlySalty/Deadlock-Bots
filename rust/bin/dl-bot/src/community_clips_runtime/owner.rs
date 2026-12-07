@@ -57,6 +57,24 @@ fn denied() -> Response {
 fn conflict() -> Response {
     StatusCode::CONFLICT.into_response()
 }
+fn member_refusal(err: e::Error) -> Response {
+    match err {
+        e::Error::Provider | e::Error::Storage | e::Error::Busy => unavailable(),
+        _ => denied(),
+    }
+}
+async fn guild_channel(r: &Runtime, id: u64) -> Result<serenity::all::GuildChannel, StatusCode> {
+    match r.discord.http.get_channel(ChannelId::new(id)).await {
+        Ok(Channel::Guild(c)) => Ok(c),
+        Ok(_) => Err(StatusCode::FORBIDDEN),
+        Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(e)))
+            if matches!(e.status_code.as_u16(), 403 | 404) =>
+        {
+            Err(StatusCode::FORBIDDEN)
+        }
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
 #[derive(Deserialize)]
 struct Config {
     revision: i64,
@@ -95,13 +113,15 @@ async fn configure(
         return denied();
     }
     let Some(bot) = r.discord.bot_user_id_cell().get().copied() else {
-        return conflict();
+        return unavailable();
     };
-    let Ok(Channel::Guild(sc)) = r.discord.http.get_channel(ChannelId::new(sub)).await else {
-        return denied();
+    let sc = match guild_channel(&r, sub).await {
+        Ok(c) => c,
+        Err(code) => return code.into_response(),
     };
-    let Ok(Channel::Guild(ac)) = r.discord.http.get_channel(ChannelId::new(ann)).await else {
-        return denied();
+    let ac = match guild_channel(&r, ann).await {
+        Ok(c) => c,
+        Err(code) => return code.into_response(),
     };
     if sc.guild_id.get() != guild
         || ac.guild_id.get() != guild
@@ -120,9 +140,9 @@ async fn configure(
             if id == 0 || id == sub || id == ann || id.to_string() != v {
                 return denied();
             }
-            let Ok(Channel::Guild(tc)) = r.discord.http.get_channel(ChannelId::new(id)).await
-            else {
-                return denied();
+            let tc = match guild_channel(&r, id).await {
+                Ok(c) => c,
+                Err(code) => return code.into_response(),
             };
             if tc.guild_id.get() != guild || !discord_clips::repo_bridge::team_private(&tc) {
                 return denied();
@@ -133,25 +153,27 @@ async fn configure(
     };
 
     let Ok(mut tx) = r.pool.begin().await else {
-        return conflict();
+        return unavailable();
     };
     if sqlx::query("SELECT community_clips.lock_privacy_fence()")
         .execute(&mut *tx)
         .await
         .is_err()
     {
-        return conflict();
+        return unavailable();
     }
     let current=sqlx::query_scalar::<_,i64>("SELECT revision FROM community_clips.guild_settings WHERE guild_id=$1 AND enabled AND owner_id=$2 FOR UPDATE").bind(&r.guild).bind(owner).fetch_optional(&mut *tx).await;
-    if !current.is_ok_and(|v| v == Some(c.revision)) {
-        return conflict();
+    match current {
+        Ok(Some(v)) if v == c.revision => {}
+        Ok(_) => return conflict(),
+        Err(_) => return unavailable(),
     }
     let res=sqlx::query("INSERT INTO community_clips.discord_config(guild_id,submit_channel_id,announce_channel_id,license_url,poll_hours,max_upload_bytes,readonly_verified,team_channel_id) VALUES($1,$2,$3,$4,$5,$6,true,$7) ON CONFLICT(guild_id) DO UPDATE SET submit_channel_id=EXCLUDED.submit_channel_id,announce_channel_id=EXCLUDED.announce_channel_id,license_url=EXCLUDED.license_url,poll_hours=EXCLUDED.poll_hours,max_upload_bytes=EXCLUDED.max_upload_bytes,readonly_verified=true,team_channel_id=CASE WHEN $8 THEN EXCLUDED.team_channel_id ELSE community_clips.discord_config.team_channel_id END").bind(&r.guild).bind(c.submit_channel_id).bind(c.announce_channel_id).bind(c.license_url).bind(c.poll_hours).bind(c.max_upload_bytes).bind(team).bind(c.team_channel_id.is_some()).execute(&mut *tx).await;
     if res.is_err() {
-        return conflict();
+        return unavailable();
     }
     if tx.commit().await.is_err() {
-        return conflict();
+        return unavailable();
     }
     Json(json!({"data":{"revision":c.revision+1}})).into_response()
 }
@@ -265,7 +287,7 @@ async fn dlq(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>)
     }
     match dlq_items(&r).await {
         Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
-        Err(_) => conflict(),
+        Err(_) => unavailable(),
     }
 }
 async fn dlq_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
@@ -286,14 +308,14 @@ async fn retry(
         Err(refusal) => return refusal,
     };
     let Ok(mut tx) = r.pool.begin().await else {
-        return conflict();
+        return unavailable();
     };
     if sqlx::query("SELECT community_clips.lock_privacy_fence()")
         .execute(&mut *tx)
         .await
         .is_err()
     {
-        return conflict();
+        return unavailable();
     }
     let allowed = sqlx::query_scalar::<_, bool>(
         "SELECT owner_id=$2 FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE",
@@ -302,15 +324,19 @@ async fn retry(
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await;
-    if !allowed.is_ok_and(|v| v == Some(true)) {
-        return denied();
+    match allowed {
+        Ok(Some(true)) => {}
+        Ok(_) => return denied(),
+        Err(_) => return unavailable(),
     }
     let res=sqlx::query("UPDATE community_clips.outbox o SET dead_letter=false,attempts=0,lease_generation=lease_generation+1,lease_until=NULL,not_before=clock_timestamp() WHERE guild_id=$1 AND event_id=$2 AND lease_generation=$3 AND dead_letter AND delivered_at IS NULL AND payload<>'{}'::jsonb AND $4 AND EXISTS(SELECT 1 FROM community_clips.guild_settings s WHERE s.guild_id=$1 AND s.enabled) AND event_type IN ('team.alert','discord.announce','creator.notify','publication.public','retention.due') AND NOT EXISTS(SELECT 1 FROM community_clips.discord_effects d WHERE d.guild_id=o.guild_id AND d.event_id=o.event_id AND d.state IN ('sending','uncertain'))").bind(&r.guild).bind(id).bind(v.generation).bind(r.active()).execute(&mut *tx).await;
-    if !res.is_ok_and(|v| v.rows_affected() == 1) {
-        return conflict();
+    match res {
+        Ok(v) if v.rows_affected() == 1 => {}
+        Ok(_) => return conflict(),
+        Err(_) => return unavailable(),
     }
     if tx.commit().await.is_err() {
-        return conflict();
+        return unavailable();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -320,7 +346,7 @@ async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     }
     match config_data(&r).await {
         Ok(v) => Json(json!({"data":v})).into_response(),
-        Err(_) => conflict(),
+        Err(_) => unavailable(),
     }
 }
 async fn config_data(r: &Runtime) -> Result<Value, sqlx::Error> {
@@ -332,7 +358,7 @@ async fn uncertain(State(r): State<Runtime>, Extension(s): Extension<VerifiedSes
     }
     match uncertain_items(&r).await {
         Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
-        Err(_) => conflict(),
+        Err(_) => unavailable(),
     }
 }
 async fn uncertain_items(r: &Runtime) -> Result<Vec<Value>, sqlx::Error> {
@@ -357,8 +383,9 @@ async fn assign(
         return denied();
     };
     if let Some(id) = v.responsible_id.as_ref() {
-        let Ok(m) = r.members.fresh(&guild, id.as_str()).await else {
-            return denied();
+        let m = match r.members.fresh(&guild, id.as_str()).await {
+            Ok(m) => m,
+            Err(err) => return member_refusal(err),
         };
         use a::store::delta_web_permissions::{check_subject, Action};
         let Ok(mut tx) = r.pool.begin().await else {

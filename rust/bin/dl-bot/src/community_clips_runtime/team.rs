@@ -80,14 +80,21 @@ async fn inbox(
     let Ok(mut data) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    data["can_ack"] = json!(a::store::delta_web_permissions::check_actor(
+    let can_ack = match a::store::delta_web_permissions::check_actor(
         &mut tx,
         &r.guild,
         &s.actor,
-        a::store::delta_web_permissions::Action::TeamAck
+        a::store::delta_web_permissions::Action::TeamAck,
     )
     .await
-    .is_ok());
+    {
+        Ok(_) => true,
+        Err(a::contract::Error::Storage) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => false,
+    };
+    data["can_ack"] = json!(can_ack);
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }

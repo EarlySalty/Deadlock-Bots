@@ -223,8 +223,12 @@ async fn approve(
     let Some(discord) = actor.strip_prefix("discord:") else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if r.members.fresh(&r.guild, discord).await.is_err() {
-        return StatusCode::FORBIDDEN.into_response();
+    match r.members.fresh(&r.guild, discord).await {
+        Ok(_) => {}
+        Err(e::Error::Provider | e::Error::Storage | e::Error::Busy) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return StatusCode::FORBIDDEN.into_response(),
     }
     let (Ok(guild), Ok(discord_id), Ok(actor_id)) = (
         a::contract::Snowflake::try_from(r.guild.clone()),
@@ -292,11 +296,12 @@ async fn approve(
         }
         let p = principal(&s);
         let auth = r.authority.clone();
-        if !e::pg::spawn_blocking_scoped(move || auth.approve_deadlock(&p, id))
-            .await
-            .is_ok_and(|v| v.is_ok())
-        {
-            return StatusCode::FORBIDDEN.into_response();
+        match e::pg::spawn_blocking_scoped(move || auth.approve_deadlock(&p, id)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e::Error::Forbidden | e::Error::NotFound | e::Error::Invalid)) => {
+                return StatusCode::FORBIDDEN.into_response()
+            }
+            _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
     let actor = submitter;
@@ -329,6 +334,7 @@ async fn approve(
     };
     let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s).await {
         Ok(a) => a,
+        Err(a::contract::Error::Storage) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => return StatusCode::FORBIDDEN.into_response(),
     };
     let Ok(result) = a::submission::submit_from_discord_attested(

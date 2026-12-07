@@ -28,9 +28,21 @@ pub struct RequestMember {
     guild: String,
     discord_id: String,
     member: Member,
+    since: Instant,
 }
 tokio::task_local! {
     static REQUEST_MEMBER: RequestMember;
+}
+pub const REQUEST_MEMBER_DEFAULT_SECS: u64 = 60;
+static REQUEST_MEMBER_MAX_AGE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+pub fn configure_request_member_max_age(age: Duration) -> bool {
+    REQUEST_MEMBER_MAX_AGE.set(age).is_ok()
+}
+fn request_member_max_age() -> Duration {
+    REQUEST_MEMBER_MAX_AGE
+        .get()
+        .copied()
+        .unwrap_or(Duration::from_secs(REQUEST_MEMBER_DEFAULT_SECS))
 }
 pub async fn with_request_member<F: std::future::Future>(
     guild: String,
@@ -44,6 +56,7 @@ pub async fn with_request_member<F: std::future::Future>(
                 guild,
                 discord_id,
                 member,
+                since: Instant::now(),
             },
             f,
         )
@@ -51,7 +64,12 @@ pub async fn with_request_member<F: std::future::Future>(
 }
 pub fn request_member(guild: &str, discord_id: &str) -> Option<Member> {
     REQUEST_MEMBER
-        .try_with(|s| (s.guild == guild && s.discord_id == discord_id).then(|| s.member.clone()))
+        .try_with(|s| {
+            (s.guild == guild
+                && s.discord_id == discord_id
+                && s.since.elapsed() < request_member_max_age())
+            .then(|| s.member.clone())
+        })
         .ok()
         .flatten()
 }
@@ -66,6 +84,16 @@ where
         None => f(),
     })
     .await
+}
+pub fn spawn_thread_scoped<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let scope = REQUEST_MEMBER.try_with(Clone::clone).ok();
+    std::thread::spawn(move || match scope {
+        Some(s) => REQUEST_MEMBER.sync_scope(s, f),
+        None => f(),
+    });
 }
 #[derive(Clone)]
 pub struct PgAuthority {

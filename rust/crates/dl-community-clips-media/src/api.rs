@@ -311,7 +311,7 @@ fn stream<R: Read + Send + 'static>(
     status: StatusCode,
 ) -> Result<Response> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(2);
-    std::thread::spawn(move || {
+    crate::pg::spawn_thread_scoped(move || {
         let mut buf = vec![0; 65536];
         loop {
             match reader.read(&mut buf) {
