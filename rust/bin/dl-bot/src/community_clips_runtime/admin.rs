@@ -307,12 +307,13 @@ fn return_key(next: Option<&str>) -> Option<&'static str> {
         Some("privacy") => Some("privacy"),
         Some("studio") => Some("studio"),
         Some("ops") => Some("ops"),
+        Some("owner") => Some("owner"),
         Some("team") => Some("team"),
         _ => None,
     }
 }
 fn editorial_key(key: &str) -> bool {
-    matches!(key, "studio" | "ops" | "team")
+    matches!(key, "studio" | "ops" | "owner" | "team")
 }
 async fn login(State(h): State<Host>, Query(q): Query<Login>) -> Response {
     let Some(destination) = return_key(q.next.as_deref()) else {
@@ -571,7 +572,7 @@ mod one_session_tests {
 
     #[test]
     fn team_destinations_never_use_the_historical_grant_fallback() {
-        for key in ["studio", "ops", "team"] {
+        for key in ["studio", "ops", "owner", "team"] {
             assert_eq!(return_key(Some(key)), Some(key));
             assert!(editorial_key(key));
         }

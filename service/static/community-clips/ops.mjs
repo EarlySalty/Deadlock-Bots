@@ -10,7 +10,8 @@ const check=(label)=>{const l=node('label',null,{class:'check'}),e=node('input',
 const card=(title,aside)=>{const c=node('section',null,{class:'card'}),h=node('header');h.append(node('h2',title));if(aside)h.append(aside);c.append(h);return c;};
 const guild=location.pathname.match(/^\/community-clips\/([1-9][0-9]{0,19})\/ops\.html$/)?.[1];
 const ownerMode=new URLSearchParams(location.search).has('owner');
-const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen'],['configure','Einstellungen ändern'],['roles.manage','Rechte verwalten'],['targets.manage','Ziele verwalten']];
+const PANEL_NEED='Für Einreichungen fehlt ein passender Kanal: ein Textkanal, in dem @everyone nicht schreiben darf.';
+const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen']];
 const EVENT={'team.alert':'Team-Meldung','discord.announce':'Discord-Ankündigung','creator.notify':'Nachricht an Einreicher','publication.public':'Veröffentlichungshinweis','retention.due':'Aufbewahrungsfrist'};
 const EFFECT={team:'Team-Meldung',announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel',dm:'Direktnachricht'};
 let api,csrf,busy=false,epoch=0,timer,failed=false;
@@ -92,13 +93,18 @@ function settingsCard(v,dir){
  const row2=node('div',null,{class:'form-row'});row2.append(labelled('Umfragedauer in Stunden',hours),labelled('Max. Uploadgröße in MB',mb));
  f.append(row1,row2,labelled('Lizenzseite',license));
  if(!dir)f.append(node('p','Kanalliste gerade nicht verfügbar.',{class:'warn'}));
+ else if(!all.length)f.append(node('p','Der Bot sieht keinen Textkanal. Bitte seine Kanalrechte prüfen.',{class:'warn'}));
+ else if(!all.some(x=>x.panel))f.append(node('p',PANEL_NEED,{class:'warn'}));
  const save=node('button','Speichern',{type:'submit',class:'b b-go'});f.append(save);
  f.onsubmit=e=>{
   e.preventDefault();
   const maxBytes=mb.value===initialMb&&Number.isSafeInteger(originalBytes)?originalBytes:Number(mb.value)*1048576;
   const body={revision:v.revision,submit_channel_id:submit.value,announce_channel_id:announce.value,team_channel_id:team.value,license_url:license.value.trim(),poll_hours:Number(hours.value),max_upload_bytes:maxBytes};
   if(!Number.isSafeInteger(body.poll_hours)||!Number.isSafeInteger(body.max_upload_bytes)||body.max_upload_bytes<=0)return status('Zahlen prüfen.');
-  if(!body.submit_channel_id||!body.announce_channel_id)return status('Bitte Kanäle wählen. Die Kanalliste lädt gerade nicht, bitte später neu laden.');
+  if(!body.submit_channel_id||!body.announce_channel_id){
+   if(!dir)return status('Bitte Kanäle wählen. Die Kanalliste lädt gerade nicht, bitte später neu laden.');
+   return status(body.submit_channel_id?'Bitte einen Kanal für Ankündigungen wählen.':PANEL_NEED);
+  }
   if(body.submit_channel_id===body.announce_channel_id)return status('Einreichungen und Ankündigungen brauchen getrennte Kanäle.');
   mutate('/community-clips/owner/config',body);
  };
@@ -225,6 +231,7 @@ async function load(){
  }
 }
 const engaged=()=>$('content').contains(document.activeElement)||!!document.querySelector('#content video,#content input:checked');
-const poll=async()=>{if(!ownerMode&&!busy&&!document.hidden&&!engaged())await refresh();timer=setTimeout(poll,25000);};
-if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;stopVideos();}else refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
+const idle=()=>!ownerMode&&!busy&&!document.hidden&&!engaged();
+const poll=async()=>{if(idle())await refresh();timer=setTimeout(poll,25000);};
+if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;stopVideos();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
 else status('Ungültiger Community-Pfad');

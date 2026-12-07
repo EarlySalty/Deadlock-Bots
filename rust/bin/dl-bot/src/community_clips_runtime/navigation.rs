@@ -40,6 +40,7 @@ impl Site {
             "privacy" => "/community-clips/privacy/".to_owned(),
             "studio" => studio(""),
             "ops" => studio("ops.html"),
+            "owner" => studio("ops.html?owner"),
             "team" => "/community-clips/team/".to_owned(),
             _ => return None,
         })
@@ -49,35 +50,41 @@ impl Site {
         self.destination(key).map_or(Route::Other, Route::Entry)
     }
 
-    pub(super) fn classify(&self, method: &Method, path: &str, headers: &HeaderMap) -> Route {
+    pub(super) fn classify(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Route {
         if !matches!(*method, Method::GET | Method::HEAD) {
             return Route::Other;
         }
         if self.editorial {
-            self.classify_editorial(path, headers)
+            self.classify_editorial(path, query, headers)
         } else {
             classify_user(path)
         }
     }
 
-    fn classify_editorial(&self, path: &str, headers: &HeaderMap) -> Route {
+    fn classify_editorial(&self, path: &str, query: Option<&str>, headers: &HeaderMap) -> Route {
         match path {
             "/community-clips/studio" | "/community-clips/studio/" => self.entry("studio"),
             "/community-clips/studio/login" | "/community-clips/studio/oauth-complete" => {
                 Route::Entry(login_target("studio"))
             }
             "/community-clips/review" if !json_request(headers) => self.entry("ops"),
-            "/community-clips/review/"
-            | "/community-clips/owner"
+            "/community-clips/review/" => self.entry("ops"),
+            "/community-clips/owner"
             | "/community-clips/owner/"
-            | "/community-clips/owner/login" => self.entry("ops"),
+            | "/community-clips/owner/login" => self.entry("owner"),
             "/community-clips/team" => self.entry("team"),
             "/community-clips/team/" => Route::Page("team"),
-            _ => self.classify_guild(path),
+            _ => self.classify_guild(path, query),
         }
     }
 
-    fn classify_guild(&self, path: &str) -> Route {
+    fn classify_guild(&self, path: &str, query: Option<&str>) -> Route {
         let Some(rest) = path
             .strip_prefix("/community-clips/")
             .and_then(|p| p.strip_prefix(self.guild.as_str()))
@@ -87,6 +94,7 @@ impl Site {
         match rest {
             "" => self.entry("studio"),
             "/" | "/index.html" => Route::Page("studio"),
+            "/ops.html" if owner_query(query) => Route::Page("owner"),
             "/ops.html" => Route::Page("ops"),
             _ => Route::Other,
         }
@@ -102,6 +110,13 @@ fn classify_user(path: &str) -> Route {
     }
 }
 
+fn owner_query(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair == "owner" || pair.starts_with("owner="))
+    })
+}
+
 fn json_request(headers: &HeaderMap) -> bool {
     let all = headers.get_all(header::ACCEPT);
     let mut values = all.iter();
@@ -110,9 +125,11 @@ fn json_request(headers: &HeaderMap) -> bool {
 }
 
 fn page_key(key: &str) -> Option<&'static str> {
-    ["self", "submit", "vote", "privacy", "studio", "ops", "team"]
-        .into_iter()
-        .find(|k| *k == key)
+    [
+        "self", "submit", "vote", "privacy", "studio", "ops", "owner", "team",
+    ]
+    .into_iter()
+    .find(|k| *k == key)
 }
 
 fn requested_key(query: Option<&str>) -> Option<&'static str> {
@@ -135,7 +152,12 @@ pub(super) fn see_other(location: &str) -> Response {
 }
 
 pub(super) async fn navigate(State(site): State<Site>, req: Request, next: Next) -> Response {
-    let route = site.classify(req.method(), req.uri().path(), req.headers());
+    let route = site.classify(
+        req.method(),
+        req.uri().path(),
+        req.uri().query(),
+        req.headers(),
+    );
     match route {
         Route::Entry(to) => see_other(&to),
         Route::Page(key) => page_outcome(next.run(req).await, Some(key), Some(key)),
@@ -150,7 +172,9 @@ pub(super) async fn navigate(State(site): State<Site>, req: Request, next: Next)
 fn page_outcome(r: Response, page: Option<&str>, key: Option<&str>) -> Response {
     match (r.status(), page) {
         (StatusCode::UNAUTHORIZED, Some(page)) => see_other(&login_target(page)),
-        (StatusCode::FORBIDDEN, Some("studio" | "ops" | "team")) => notice(Notice::Denied, key),
+        (StatusCode::FORBIDDEN, Some("studio" | "ops" | "owner" | "team")) => {
+            notice(Notice::Denied, key)
+        }
         (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => notice(Notice::SignInFailed, key),
         (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, None) => {
             notice(Notice::SignInFailed, key)
@@ -257,7 +281,10 @@ mod tests {
                 HeaderValue::from_str(a).unwrap_or(HeaderValue::from_static("")),
             );
         }
-        s.classify(&Method::GET, path, &headers)
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(p, q)| (p, Some(q)));
+        s.classify(&Method::GET, path, query, &headers)
     }
 
     fn entry(path: &str) -> Route {
@@ -269,6 +296,7 @@ mod tests {
         let s = site(true, true);
         let dash = format!("/community-clips/{GUILD}/");
         let ops = format!("/community-clips/{GUILD}/ops.html");
+        let owner = format!("/community-clips/{GUILD}/ops.html?owner");
         assert_eq!(route(&s, "/community-clips/studio", None), entry(&dash));
         assert_eq!(route(&s, "/community-clips/studio/", None), entry(&dash));
         assert_eq!(
@@ -284,13 +312,13 @@ mod tests {
             route(&s, "/community-clips/review", Some("application/json")),
             Route::Other
         );
+        assert_eq!(route(&s, "/community-clips/review/", None), entry(&ops));
         for p in [
-            "/community-clips/review/",
             "/community-clips/owner",
             "/community-clips/owner/",
             "/community-clips/owner/login",
         ] {
-            assert_eq!(route(&s, p, None), entry(&ops), "{p}");
+            assert_eq!(route(&s, p, None), entry(&owner), "{p}");
         }
         assert_eq!(
             route(&s, "/community-clips/team", None),
@@ -306,6 +334,15 @@ mod tests {
         );
         assert_eq!(route(&s, &dash, None), Route::Page("studio"));
         assert_eq!(route(&s, &ops, None), Route::Page("ops"));
+        assert_eq!(route(&s, &owner, None), Route::Page("owner"));
+        assert_eq!(
+            route(&s, &format!("{owner}&youtube=connected"), None),
+            Route::Page("owner")
+        );
+        assert_eq!(
+            route(&s, &format!("{ops}?ownership"), None),
+            Route::Page("ops")
+        );
         for p in [
             "/community-clips/team/inbox",
             "/community-clips/owner/config",
@@ -315,7 +352,12 @@ mod tests {
         ] {
             assert_eq!(route(&s, p, None), Route::Other, "{p}");
         }
-        let post = s.classify(&Method::POST, "/community-clips/owner", &HeaderMap::new());
+        let post = s.classify(
+            &Method::POST,
+            "/community-clips/owner",
+            None,
+            &HeaderMap::new(),
+        );
         assert_eq!(post, Route::Other);
     }
 
@@ -353,6 +395,10 @@ mod tests {
         assert_eq!(
             s.destination("ops").as_deref(),
             Some("/community-clips/1289721245281292288/ops.html")
+        );
+        assert_eq!(
+            s.destination("owner").as_deref(),
+            Some("/community-clips/1289721245281292288/ops.html?owner")
         );
     }
 
@@ -425,7 +471,7 @@ mod tests {
             (s, l.as_deref()),
             (
                 StatusCode::SEE_OTHER,
-                Some("/community-clips/1289721245281292288/ops.html")
+                Some("/community-clips/1289721245281292288/ops.html?owner")
             )
         );
     }
@@ -459,6 +505,8 @@ mod tests {
     async fn notice_buttons_keep_the_page_key() {
         let denied = super::notice_body(super::Notice::Denied, Some("ops"));
         assert!(denied.contains("href=\"/community-clips/login?next=ops\""));
+        let denied = super::notice_body(super::Notice::Denied, Some("owner"));
+        assert!(denied.contains("href=\"/community-clips/login?next=owner\""));
         let failed = super::notice_body(super::Notice::SignInFailed, None);
         assert!(failed.contains("href=\"/community-clips/login\""));
         let rejecting = Router::new()
@@ -516,6 +564,7 @@ mod tests {
     #[tokio::test]
     async fn logged_out_html_routes_redirect_to_login_or_page() {
         let ops = format!("/community-clips/{GUILD}/ops.html");
+        let owner = format!("/community-clips/{GUILD}/ops.html?owner");
         let dash = format!("/community-clips/{GUILD}/");
         let login = |k: &str| format!("/community-clips/login?next={k}");
         let cases: Vec<(bool, String, String)> = vec![
@@ -545,12 +594,14 @@ mod tests {
                 "/community-clips/team/".into(),
             ),
             (true, "/community-clips/team/".into(), login("team")),
-            (true, "/community-clips/owner".into(), ops.clone()),
-            (true, "/community-clips/owner/".into(), ops.clone()),
-            (true, "/community-clips/owner/login".into(), ops.clone()),
+            (true, "/community-clips/owner".into(), owner.clone()),
+            (true, "/community-clips/owner/".into(), owner.clone()),
+            (true, "/community-clips/owner/login".into(), owner.clone()),
             (true, format!("/community-clips/{GUILD}"), dash.clone()),
             (true, dash.clone(), login("studio")),
             (true, ops.clone(), login("ops")),
+            (true, owner.clone(), login("owner")),
+            (true, format!("{owner}&youtube=connected"), login("owner")),
         ];
         for (editorial, path, to) in cases {
             let (s, l, _) = status_of(backend(editorial), &path).await;

@@ -257,6 +257,8 @@ function renderProject(){
 }
 function publishGate(p,allReady){
   if(p.state==='blocked')return 'Gesperrt. Dieses Projekt kann gerade nicht veröffentlicht werden.';
+  if(p.state==='published')return 'Bereits veröffentlicht.';
+  if(p.state==='publishing')return 'Wird gerade veröffentlicht.';
   if(p.state!=='ready')return 'Möglich, sobald das Projekt auf „Fertig“ steht.';
   if(!allReady)return 'Alle Clips im Video brauchen Rechte und fertige Medien.';
   if(!canMedia())return 'Gerade nicht möglich. Medien oder Berechtigung fehlen.';
