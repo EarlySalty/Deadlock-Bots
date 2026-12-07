@@ -314,7 +314,7 @@ impl Store {
                     .checked_add(additional)
                     .ok_or(Error::Limit)?
         {
-            return Err(Error::Limit);
+            return Err(Error::Busy);
         }
         Ok(())
     }
@@ -2066,6 +2066,25 @@ mod delta_media_reservation_tests {
         );
         drop(slot);
         assert!(store.reconcile(now(), 60).is_ok());
+    }
+    #[test]
+    fn disk_reserve_shortage_is_transient_busy_not_media_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = fs2::total_space(dir.path()).unwrap();
+        let store = Store::new(dir.path(), 100, 100)
+            .unwrap()
+            .with_disk_reserve(total - 1)
+            .unwrap();
+        let source = dir.path().join("chunks").join("source");
+        fs::write(&source, b"clip").unwrap();
+        let (sha, size) = digest(File::open(&source).unwrap()).unwrap();
+        assert!(matches!(store.stage(&source, &sha, size), Err(Error::Busy)));
+        let p = principal("123");
+        let op = Uuid::new_v4();
+        assert!(matches!(
+            store.reserve_import(&p, op, 4, &check(&p, op), &Allow),
+            Err(Error::Busy)
+        ));
     }
     struct LockProbe {
         root: PathBuf,
