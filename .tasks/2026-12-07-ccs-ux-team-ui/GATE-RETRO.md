@@ -76,3 +76,10 @@ Search ran over `git diff origin/main...HEAD` plus the touched files.
 - User action sharing a busy flag with an automatic refresh: team.mjs ack has its own `acking` guard and checks that its row is still rendered instead of the refresh epoch; a refresh requested while one runs is queued (`again`). ops.mjs mutate already blocks refresh, not the reverse. Exempt.
 - ORDER BY picking "latest" by a UUID: editor.rs creators orders by submitted_at DESC NULLS LAST, effective_from DESC, clip_id DESC (clip_id only as tie-break). DB test `creators_pick_latest_credit_and_skip_opt_out_and_revoked` puts the older credit on the larger UUID. The latest credit also decides opt-out: a creator whose latest clip is opted out is not listed. No other "latest" order in the diff.
 - N23: `config_db_tests::panel_stays_current_after_permission_change_until_another_panel_is_pending` (owner.rs, via config_view). With a second pending panel effect, panel_current becomes null (unknown, UI shows "Unklar"), which is what panel_current() returns for other_pending; the test asserts null, not false.
+
+## Integrator sweep before the final round
+
+- Recovery triggers vs. unsaved edits (C4 rule, `visibilitychange|pageshow|pagehide` in ops.mjs, team.mjs, studio.mjs): the fixer reloaded on `failed` and on bfcache restore without the edit guard. Fixed by the integrator: one `recover()` used by tab return and pageshow; `lost` reloads (the load was discarded), `failed` reloads only when `engaged()` is false, otherwise the poll guard `idle()` decides. pagehide during a running load now sets `lost` like a tab hide. team.mjs has no inputs; studio.mjs keeps its own dirty-draft guard. Fixed or exempt.
+- Capped list consumers (`dlq|uncertain|review` list responses): ops.mjs is the only reader of these endpoints and reads `items` and `more`. team.mjs reads health totals, not these lists. No other member.
+- Team capability (`team_read`): served by dl-community-clips dashboard.rs:215, same key as api.mjs studioTabs. Consistent.
+- Remaining classes match the fixer sweep above; checked against `git diff origin/main...HEAD`.

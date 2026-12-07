@@ -236,6 +236,7 @@ const engaged=()=>$('content').contains(document.activeElement)||!!document.quer
 const idle=()=>!ownerMode&&!busy&&!document.hidden&&!engaged();
 let loop=0;
 const poll=async t=>{if(t!==loop)return;if(idle())await refresh();if(t===loop)timer=setTimeout(()=>poll(t),25000);};
+const recover=()=>{if(busy||document.hidden)return;if(lost){lost=false;refresh();}else if(failed&&!engaged())refresh();else if(idle())refresh();};
 const restart=()=>{clearTimeout(timer);const t=++loop;timer=setTimeout(()=>poll(t),25000);};
-if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){if(loading){lost=true;loading=0;}epoch++;stopVideos();}else if((lost||failed)&&!busy){lost=false;refresh();}else if(idle())refresh();});addEventListener('pagehide',()=>{epoch++;loop++;clearTimeout(timer);});addEventListener('pageshow',e=>{if(!e.persisted)return;restart();if(!busy)refresh();});await refresh();restart();}
+if(guild){api=new Client(guild);if(ownerMode)import('/community-clips/owner/youtube/connect.mjs').catch(()=>status('YouTube-Bereich konnte nicht geladen werden.'));document.addEventListener('visibilitychange',()=>{if(document.hidden){if(loading){lost=true;loading=0;}epoch++;stopVideos();}else recover();});addEventListener('pagehide',()=>{if(loading){lost=true;loading=0;}epoch++;loop++;clearTimeout(timer);});addEventListener('pageshow',e=>{if(!e.persisted)return;restart();recover();});await refresh();restart();}
 else status('Ungültiger Community-Pfad');
