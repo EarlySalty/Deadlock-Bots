@@ -45,6 +45,26 @@ pub enum Action {
     TargetsManage,
 }
 impl Action {
+    pub const ALL: [Self; 18] = [
+        Self::Read,
+        Self::Edit,
+        Self::Review,
+        Self::Export,
+        Self::Upload,
+        Self::Approve,
+        Self::Schedule,
+        Self::Publish,
+        Self::VoteManage,
+        Self::Incident,
+        Self::OperatorInspect,
+        Self::OperatorResolve,
+        Self::OperatorRetry,
+        Self::TeamRead,
+        Self::TeamAck,
+        Self::Configure,
+        Self::RolesManage,
+        Self::TargetsManage,
+    ];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
