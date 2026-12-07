@@ -28,3 +28,20 @@ User decision 2026-12-04: "Plus and supporter are the same thing, no difference"
 - `dl-core`: the `supporter_plus_monthly_cents` line in the rejected-key test list removed. The key was never read; unknown keys stay rejected by the parser.
 - Kept on purpose: `support_publish.rs` test asserting stored panel options with legacy `plus_monthly_cents` fail to parse (guards old DB rows). The Steam-Bot migrations `2026080701_steam_plus_subscriptions.sql` and `2026080801_steam_plus_priority_slots.sql` are applied migrations and are never edited.
 - The Steam-Bot notes `.tasks/2026-12-04-plus-equals-supporter/` named in the brief do not exist on this host.
+
+## Deploy (2026-12-07 02:39)
+
+- Release `66bcc4d2` installed via `/opt/deadlock/bots/.install-plusremoved-20261207.sh`; only `dl-bot` rebuilt (sole dependent of `dl-server-as-code`), other binaries retained byte-for-byte from `3bca94c3`.
+- `dl-bot` and `dl-web` run from `releases/66bcc4d2`, `journalctl -p err` empty, Gateway READY 02:40:05.
+
+## Code scanning (Package C)
+
+- GitHub Actions was disabled, which blocks default setup. Actions enabled with only GitHub-owned actions allowed (no workflow files exist); default setup configured, first run 47730538805 succeeded.
+- Before: 28 open alerts. Dismissed as won't fix because the file no longer exists: 9 Trivy (`cogs/steam/steam_presence/package-lock.json`) and 1 Scorecard (`.github/workflows/lint-and-typecheck.yml`).
+- Closed by the fresh analysis as fixed: 14 Python alerts on removed files and 3 JS alerts (`dashboard.html`, `visual-brain.js`).
+- After: 22 open, none dismissed: 1 old JS (`js/bad-tag-filter`, `scripts/test_dashboard_ui.cjs:155`) and 21 new from the first Rust analysis:
+  - `rust/hard-coded-cryptographic-value` x11: dl-verbinder `lib.rs` (5), dl-bot `pugglue/tests.rs` (2), dl-bot `coaching_seam.rs` (2), dl-community `team_applications.rs`, `community_clips_discord/reconcile.rs`.
+  - `rust/cleartext-transmission` x4: dl-dashboard `oauth.rs` (2), dl-ai `lib.rs`, `tool_chat/anthropic_http.rs`.
+  - `rust/non-https-url` x4: dl-token-secrets `lib.rs` (3), dl-unit-failure-notify `secrets.rs`.
+  - `rust/cleartext-logging` x2: dl-community `coaching_rework/launch_plan.rs`, dl-central-etl `tests/etl_barrier.rs`.
+- The new Rust alerts are not triaged here; they need a separate review.
