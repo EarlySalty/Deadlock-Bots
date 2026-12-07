@@ -13,13 +13,18 @@ use serde_json::{json, Value};
 use serenity::all::{Channel, ChannelId, ChannelType};
 use std::sync::Arc;
 use uuid::Uuid;
-async fn safety_owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
+async fn safety_owner_checked(r: &Runtime, s: &VerifiedSession) -> Result<Option<String>, ()> {
     if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
-        return None;
+        return Ok(None);
     }
-    let id = s.actor.discord_user_id.as_ref()?.as_str();
-    let allowed=sqlx::query_scalar::<_,bool>("SELECT owner_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1").bind(&r.guild).bind(id).fetch_optional(&r.pool).await.ok().flatten()?;
-    allowed.then(|| id.to_owned())
+    let Some(id) = s.actor.discord_user_id.as_ref().map(|d| d.as_str()) else {
+        return Ok(None);
+    };
+    let allowed=sqlx::query_scalar::<_,bool>("SELECT owner_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1").bind(&r.guild).bind(id).fetch_optional(&r.pool).await.map_err(|_| ())?;
+    Ok(allowed.unwrap_or(false).then(|| id.to_owned()))
+}
+async fn safety_owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
+    safety_owner_checked(r, s).await.ok().flatten()
 }
 async fn owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
     if !r.active() {
@@ -510,18 +515,23 @@ async fn permissions_data(r: &Runtime, s: &VerifiedSession) -> Result<Value, a::
     tx.commit().await.map_err(|_| Error::Storage)?;
     Ok(data)
 }
-fn section<T>(result: Result<T, ()>, empty: impl FnOnce(&T) -> bool, value: impl FnOnce(T) -> Value) -> Value {
+fn section<T>(
+    result: Result<T, ()>,
+    empty: impl FnOnce(&T) -> bool,
+    value: impl FnOnce(T) -> Value,
+) -> Value {
     match result {
         Ok(v) if empty(&v) => json!({"state":"empty","data":value(v)}),
         Ok(v) => json!({"state":"ok","data":value(v)}),
         Err(()) => json!({"state":"error"}),
     }
 }
-fn list_section(result: Option<Result<Vec<Value>, sqlx::Error>>) -> Value {
-    match result {
-        None => json!({"state":"forbidden"}),
-        Some(r) => section(r.map_err(|_| ()), Vec::is_empty, |items| json!({"items":items})),
-    }
+fn list_section(result: Result<Vec<Value>, sqlx::Error>) -> Value {
+    section(
+        result.map_err(|_| ()),
+        Vec::is_empty,
+        |items| json!({"items":items}),
+    )
 }
 async fn when<T>(on: bool, f: impl std::future::Future<Output = T>) -> Option<T> {
     if on {
@@ -530,38 +540,57 @@ async fn when<T>(on: bool, f: impl std::future::Future<Output = T>) -> Option<T>
         None
     }
 }
+fn owner_section<T>(
+    owner: Result<bool, ()>,
+    result: Option<T>,
+    ok: impl FnOnce(T) -> Value,
+) -> Value {
+    match (owner, result) {
+        (Err(()), _) => json!({"state":"error"}),
+        (Ok(_), Some(v)) => ok(v),
+        (Ok(_), None) => json!({"state":"forbidden"}),
+    }
+}
 async fn overview(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
     use a::contract::Error;
-    let owner = safety_owner(&r, &s).await.is_some();
+    let owner = safety_owner_checked(&r, &s).await.map(|o| o.is_some());
+    let on = owner == Ok(true);
     let (config, uncertain, dlq, permissions) = tokio::join!(
-        when(owner, config_data(&r)),
-        when(owner, uncertain_items(&r)),
-        when(owner, dlq_items(&r)),
+        when(on, config_data(&r)),
+        when(on, uncertain_items(&r)),
+        when(on, dlq_items(&r)),
         permissions_data(&r, &s),
     );
-    let permissions = match permissions {
-        Err(Error::Forbidden | Error::Unauthenticated) => None,
-        other => Some(other),
-    };
-    if !owner && permissions.is_none() {
-        return denied();
+    let transient = owner.is_err() || matches!(permissions, Err(Error::Storage));
+    if !on && permissions.is_err() {
+        return if transient {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else {
+            denied()
+        };
     }
-    let config = match config {
-        None => json!({"state":"forbidden"}),
-        Some(r) => section(r.map_err(|_| ()), |_| false, |v| v),
-    };
+    let config = owner_section(owner, config, |r| {
+        section(r.map_err(|_| ()), |_| false, |v| v)
+    });
+    let uncertain = owner_section(owner, uncertain, list_section);
+    let dlq = owner_section(owner, dlq, list_section);
     let permissions = match permissions {
-        None => json!({"state":"forbidden"}),
-        Some(r) => section(
-            r.map_err(|_| ()),
-            |v| v.get("permissions").and_then(Value::as_array).is_some_and(Vec::is_empty),
+        Err(Error::Storage) => json!({"state":"error"}),
+        Err(_) => json!({"state":"forbidden"}),
+        ok => section(
+            ok.map_err(|_| ()),
+            |v| {
+                v.get("permissions")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            },
             |v| v,
         ),
     };
     Json(json!({"data":{
         "config": config,
-        "uncertain": list_section(uncertain),
-        "dlq": list_section(dlq),
+        "uncertain": uncertain,
+        "dlq": dlq,
         "permissions": permissions,
     }}))
     .into_response()
