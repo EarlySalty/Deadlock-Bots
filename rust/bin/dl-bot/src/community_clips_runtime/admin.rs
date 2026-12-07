@@ -630,7 +630,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
             .await
         {
             Ok(m) => Some(m),
-            Err(e::Error::Provider) => return unavailable(),
+            Err(e::Error::Provider | e::Error::Storage | e::Error::Busy) => return unavailable(),
             Err(_) => return fail(),
         }
     } else {

@@ -104,6 +104,9 @@ impl e::pg::Members for Members {
                 return Ok(m);
             }
         }
+        if e::pg::in_stream() {
+            return self.verified(guild, discord_id, false).await;
+        }
         self.cache
             .observe_live(discord_id, || self.live(guild, discord_id))
             .await

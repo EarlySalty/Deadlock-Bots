@@ -57,6 +57,14 @@ fn denied() -> Response {
 fn conflict() -> Response {
     StatusCode::CONFLICT.into_response()
 }
+fn discord_refusal(err: discord_clips::Error) -> Response {
+    use discord_clips::Error;
+    match err {
+        Error::Backend | Error::Retry => unavailable(),
+        Error::Forbidden | Error::Disabled => denied(),
+        Error::Invalid | Error::StaleLicense | Error::Uncertain => conflict(),
+    }
+}
 fn member_refusal(err: e::Error) -> Response {
     match err {
         e::Error::Provider | e::Error::Storage | e::Error::Busy => unavailable(),
@@ -219,7 +227,8 @@ async fn panel(
         Ok(discord_clips::Delivery::Skipped) => {
             Json(json!({"data":{"state":"skipped"}})).into_response()
         }
-        _ => conflict(),
+        Ok(_) => conflict(),
+        Err(err) => discord_refusal(err),
     }
 }
 #[derive(Deserialize)]
@@ -261,7 +270,8 @@ async fn confirm(
         .await
     {
         Ok(true) => Json(json!({"data":{"confirmed":true}})).into_response(),
-        _ => conflict(),
+        Ok(false) => conflict(),
+        Err(err) => discord_refusal(err),
     }
 }
 async fn retire_panel(
@@ -278,7 +288,8 @@ async fn retire_panel(
     };
     match rec.confirm_retired_panel(&r.guild, &owner).await {
         Ok(true) => Json(json!({"data":{"confirmed":true}})).into_response(),
-        _ => conflict(),
+        Ok(false) => conflict(),
+        Err(err) => discord_refusal(err),
     }
 }
 async fn dlq(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {

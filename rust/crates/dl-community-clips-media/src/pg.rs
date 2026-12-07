@@ -29,6 +29,7 @@ pub struct RequestMember {
     discord_id: String,
     member: Member,
     since: Instant,
+    stream: bool,
 }
 tokio::task_local! {
     static REQUEST_MEMBER: RequestMember;
@@ -57,6 +58,7 @@ pub async fn with_request_member<F: std::future::Future>(
                 discord_id,
                 member,
                 since: Instant::now(),
+                stream: false,
             },
             f,
         )
@@ -85,11 +87,19 @@ where
     })
     .await
 }
+pub fn in_stream() -> bool {
+    REQUEST_MEMBER.try_with(|s| s.stream).unwrap_or(false)
+}
 pub fn spawn_thread_scoped<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
 {
-    let scope = REQUEST_MEMBER.try_with(Clone::clone).ok();
+    let scope = REQUEST_MEMBER
+        .try_with(|s| RequestMember {
+            stream: true,
+            ..s.clone()
+        })
+        .ok();
     std::thread::spawn(move || match scope {
         Some(s) => REQUEST_MEMBER.sync_scope(s, f),
         None => f(),
@@ -962,5 +972,53 @@ impl Authority for PgAuthority {
             let r=sqlx::query("SELECT community_pitch,invite_url,standard_hashtags FROM community_clips.guild_settings WHERE guild_id=$1").bind(&p.guild_id).fetch_one(&mut *tx).await.map_err(db)?;
             let v=Branding{community_pitch:r.try_get::<Option<String>,_>("community_pitch").map_err(db)?.unwrap_or_default(),invite_url:r.try_get::<Option<String>,_>("invite_url").map_err(db)?.unwrap_or_default(),hashtags:r.try_get::<Vec<String>,_>("standard_hashtags").map_err(db)?.join(" "),logo_png:None};
             tx.commit().await.map_err(db)?;Ok(v)})
+    }
+}
+#[cfg(test)]
+mod request_scope_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn member() -> Member {
+        Member {
+            roles: vec!["1".into()],
+            dashboard_read: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_thread_keeps_the_member_and_marks_the_stream() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_request_member("1".into(), "5".into(), member(), async {
+            assert!(!in_stream());
+            let tx = tx.clone();
+            spawn_thread_scoped(move || {
+                let _ = tx.send((request_member("1", "5").is_some(), in_stream()));
+            });
+        })
+        .await;
+        assert_eq!(rx.recv().unwrap(), (true, true));
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        spawn_thread_scoped(move || {
+            let _ = tx2.send((request_member("1", "5").is_some(), in_stream()));
+        });
+        assert_eq!(rx2.recv().unwrap(), (false, false));
+    }
+
+    #[test]
+    fn an_expired_scope_yields_no_member_but_stays_a_stream() {
+        let old = RequestMember {
+            guild: "1".into(),
+            discord_id: "5".into(),
+            member: member(),
+            since: Instant::now()
+                .checked_sub(request_member_max_age() + Duration::from_secs(1))
+                .unwrap(),
+            stream: true,
+        };
+        REQUEST_MEMBER.sync_scope(old, || {
+            assert!(request_member("1", "5").is_none());
+            assert!(in_stream());
+        });
     }
 }

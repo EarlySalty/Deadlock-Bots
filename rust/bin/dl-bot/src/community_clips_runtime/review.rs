@@ -19,6 +19,11 @@ fn principal(s: &VerifiedSession) -> e::Principal {
     }
 }
 use a::store::delta_web_permissions::{check_subject, Action};
+fn contract_refusal(err: &a::contract::Error) -> Response {
+    StatusCode::from_u16(err.status())
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+        .into_response()
+}
 async fn authorized(
     r: &Runtime,
     s: &VerifiedSession,
@@ -38,7 +43,9 @@ async fn authorized(
         .fresh(&r.guild, id)
         .await
         .map_err(|err| match err {
-            e::Error::Provider => StatusCode::SERVICE_UNAVAILABLE,
+            e::Error::Provider | e::Error::Storage | e::Error::Busy => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             _ => StatusCode::FORBIDDEN,
         })?;
     let mut tx = r
@@ -168,7 +175,11 @@ async fn preview(
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let Ok(Some(id))=sqlx::query_scalar::<_,Uuid>("SELECT asset_ref FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND operation_id=$2 AND asset_ref IS NOT NULL").bind(&r.guild).bind(op).fetch_optional(&r.pool).await else{return StatusCode::NOT_FOUND.into_response()};
+    let id = match sqlx::query_scalar::<_,Uuid>("SELECT asset_ref FROM community_clips.media_submission_receipts WHERE guild_id=$1 AND operation_id=$2 AND asset_ref IS NOT NULL").bind(&r.guild).bind(op).fetch_optional(&r.pool).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
     let p = principal(&s);
     let handle = tokio::runtime::Handle::current();
     let result = e::pg::spawn_blocking_scoped(move || {
@@ -194,7 +205,11 @@ async fn preview(
     .await;
     match result {
         Ok(Ok(r)) => r,
-        _ => StatusCode::FORBIDDEN.into_response(),
+        Ok(Err(e::Error::Provider | e::Error::Storage | e::Error::Busy)) | Err(_) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Ok(Err(e::Error::NotFound)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(_)) => StatusCode::FORBIDDEN.into_response(),
     }
 }
 #[derive(Deserialize)]
@@ -251,6 +266,7 @@ async fn approve(
     };
     let reviewer = match super::admin::delta_web_submit::fresh_actor(&r, s.clone()).await {
         Ok(a) => a,
+        Err(a::contract::Error::Storage) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => return StatusCode::FORBIDDEN.into_response(),
     };
     let submitter = a::rights::Actor {
@@ -277,7 +293,7 @@ async fn approve(
         .await
         {
             Ok(result) => Json(json!({"data":{"clip_id":result["clip_id"]}})).into_response(),
-            Err(_) => StatusCode::CONFLICT.into_response(),
+            Err(e) => contract_refusal(&e),
         };
     }
     let p = e::Principal {
@@ -305,8 +321,9 @@ async fn approve(
         }
     }
     let actor = submitter;
-    let Ok(resolved) = r.resolver.resolve_operation(&actor, &key, &input).await else {
-        return StatusCode::CONFLICT.into_response();
+    let resolved = match r.resolver.resolve_operation(&actor, &key, &input).await {
+        Ok(v) => v,
+        Err(e) => return contract_refusal(&e),
     };
     let p = e::Principal {
         guild_id: r.guild.clone(),
@@ -337,7 +354,7 @@ async fn approve(
         Err(a::contract::Error::Storage) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => return StatusCode::FORBIDDEN.into_response(),
     };
-    let Ok(result) = a::submission::submit_from_discord_attested(
+    let result = match a::submission::submit_from_discord_attested(
         &r.pool,
         &actor,
         &reviewer,
@@ -350,8 +367,9 @@ async fn approve(
         &proof,
     )
     .await
-    else {
-        return StatusCode::CONFLICT.into_response();
+    {
+        Ok(v) => v,
+        Err(e) => return contract_refusal(&e),
     };
     let Some(clip) = result["clip_id"]
         .as_str()

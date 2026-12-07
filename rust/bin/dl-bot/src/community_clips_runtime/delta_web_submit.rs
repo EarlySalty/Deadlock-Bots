@@ -182,7 +182,7 @@ pub(in crate::community_clips_runtime) async fn fresh_actor(
         .fresh(&runtime.guild, id)
         .await
         .map_err(|e| match e {
-            e::Error::Provider => Error::Storage,
+            e::Error::Provider | e::Error::Storage | e::Error::Busy => Error::Storage,
             _ => Error::Forbidden,
         })?;
     actor.roles = m

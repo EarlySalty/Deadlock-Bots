@@ -89,9 +89,7 @@ async fn inbox(
     .await
     {
         Ok(_) => true,
-        Err(a::contract::Error::Storage) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Err(a::contract::Error::Storage) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => false,
     };
     data["can_ack"] = json!(can_ack);
@@ -119,7 +117,7 @@ async fn ack(
         }
         Ok(_)=>{
             let found=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM community_clips.team_alerts WHERE guild_id=$1 AND alert_id=$2 AND acknowledged_at IS NOT NULL)").bind(&r.guild).bind(id).fetch_one(&mut *tx).await;
-            if !found.is_ok_and(|x|x){return StatusCode::NOT_FOUND.into_response()}
+            match found{Ok(true)=>{},Ok(false)=>return StatusCode::NOT_FOUND.into_response(),Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}
         }
         Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()
     }
