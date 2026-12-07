@@ -39,6 +39,7 @@ pub fn sniff(path: &Path, kind: Kind) -> Result<&'static str> {
         _ => Err(Error::Invalid),
     }
 }
+const POSTER_MAX_BYTES: usize = 512 * 1024;
 #[derive(Clone)]
 pub struct Sandbox {
     pub timeout_seconds: u32,
@@ -97,6 +98,56 @@ impl Sandbox {
             return Err(Error::Invalid);
         }
         Ok(output)
+    }
+    pub fn poster(&self, path: &Path, mime: &str) -> Result<Vec<u8>> {
+        let format = match mime {
+            "video/mp4" => "mov",
+            "video/webm" => "matroska",
+            _ => return Err(Error::Invalid),
+        };
+        for at in ["1", "0"] {
+            let out = self.run(
+                path,
+                "/usr/bin/ffmpeg",
+                &[
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-threads",
+                    "2",
+                    "-protocol_whitelist",
+                    "file",
+                    "-f",
+                    format,
+                    "-ss",
+                    at,
+                    "-i",
+                    "/input",
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "5",
+                    "-threads",
+                    "2",
+                    "-f",
+                    "image2pipe",
+                    "-c:v",
+                    "mjpeg",
+                    "-",
+                ],
+            )?;
+            if out.stdout.len() > POSTER_MAX_BYTES {
+                return Err(Error::Limit);
+            }
+            if out.stdout.starts_with(&[255, 216, 255]) {
+                return Ok(out.stdout);
+            }
+        }
+        Err(Error::Invalid)
     }
     pub fn verify(&self, path: &Path, kind: Kind) -> Result<Native> {
         let mime = sniff(path, kind)?;

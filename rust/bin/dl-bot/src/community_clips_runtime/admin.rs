@@ -760,6 +760,12 @@ async fn self_page() -> Response {
         include_str!("../../../../../service/static/community-clips/self.html"),
     )
 }
+async fn self_css() -> Response {
+    self_static(
+        "text/css; charset=utf-8",
+        include_str!("../../../../../service/static/community-clips/self.css"),
+    )
+}
 async fn self_js() -> Response {
     self_static(
         "text/javascript; charset=utf-8",
@@ -1088,6 +1094,8 @@ pub(super) mod delta_web_submit;
 mod delta_web_vote_routes;
 #[path = "navigation.rs"]
 mod navigation;
+#[path = "self_poster.rs"]
+mod self_poster;
 #[path = "session_profile.rs"]
 mod session_profile;
 
@@ -1107,9 +1115,14 @@ fn build_with_web(
         common = common
             .route("/community-clips/self/", get(self_page))
             .route("/community-clips/self/self.mjs", get(self_js))
+            .route("/community-clips/self/self.css", get(self_css))
             .route("/community-clips/self/status", get(self_status))
             .route("/community-clips/self/withdraw/{id}", post(withdraw))
-            .route("/community-clips/self/revoke/{id}", post(revoke));
+            .route("/community-clips/self/revoke/{id}", post(revoke))
+            .route(
+                "/community-clips/self/poster/{id}",
+                get(self_poster::poster),
+            );
     }
     let mut protected = common
         .with_state(h.clone())
@@ -1460,6 +1473,54 @@ mod historical_grant_tests {
         let status: String = sqlx::query_scalar("SELECT status FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
         assert_eq!(status, "revoked");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn poster_is_offered_and_gated_for_the_linked_owner_only() {
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool();
+        setup(pool).await;
+        twitch_grant(pool).await;
+        let grant: uuid::Uuid = sqlx::query_scalar("SELECT grant_id FROM community_clips.effective_grants WHERE guild_id='123' AND creator_id='twitch:9876'").fetch_one(pool).await.unwrap();
+        sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES(501,'twitch','9876','linked',true)").execute(pool).await.unwrap();
+        let clip = uuid::Uuid::new_v4();
+        let asset = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,created_at,title,game_id,width,height,blob_ref) VALUES('123','twitch','poster-src','123',now(),'fixture','2132205352',1920,1080,$1)").bind(asset.to_string()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','poster-src',$2,'{}','active','inbox','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
+        let owner = vec!["discord:501".to_owned(), "twitch:9876".to_owned()];
+        let alone = vec!["discord:501".to_owned()];
+        let page = Central::new(pool.clone())
+            .self_community_for(&session("123", "501"), &owner)
+            .await
+            .unwrap();
+        assert_eq!(page["usages"][0]["poster"], serde_json::json!(true));
+        assert_eq!(
+            super::self_poster::clip_asset(pool, "123", clip)
+                .await
+                .unwrap(),
+            Some(asset)
+        );
+        use super::self_poster::owned_clip;
+        assert!(owned_clip(pool, "123", clip, asset, &owner).await.unwrap());
+        assert!(!owned_clip(pool, "123", clip, asset, &alone).await.unwrap());
+        assert!(!owned_clip(pool, "123", clip, uuid::Uuid::new_v4(), &owner)
+            .await
+            .unwrap());
+        assert!(!owned_clip(pool, "456", clip, asset, &owner).await.unwrap());
+        sqlx::query(
+            "INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES('123',$1)",
+        )
+        .bind(asset.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(!owned_clip(pool, "123", clip, asset, &owner).await.unwrap());
+        let page = Central::new(pool.clone())
+            .self_community_for(&session("123", "501"), &owner)
+            .await
+            .unwrap();
+        assert_eq!(page["usages"][0]["poster"], serde_json::json!(false));
     }
 }
 #[cfg(test)]

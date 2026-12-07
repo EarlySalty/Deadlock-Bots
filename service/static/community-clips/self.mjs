@@ -20,7 +20,7 @@ function dateText(value) {
   const d = new Date(value);
   return Number.isFinite(d.getTime()) ? d.toLocaleDateString('de-DE', {day: '2-digit', month: '2-digit', year: 'numeric'}) : '';
 }
-function row(title, meta, state, action) {
+function row(title, meta, state, action, lead) {
   const li = document.createElement('li');
   li.className = 'ccs-row';
   const main = document.createElement('div');
@@ -34,8 +34,49 @@ function row(title, meta, state, action) {
   side.className = 'ccs-row-side';
   side.append(badge(state));
   if (action) side.append(action);
-  li.append(main, side);
+  if (lead) {
+    const wrap = document.createElement('div');
+    wrap.className = 'ccs-clip-lead';
+    wrap.append(lead, main);
+    li.append(wrap, side);
+  } else {
+    li.append(main, side);
+  }
   return li;
+}
+function filmIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of ['M4 5h16v14H4z', 'M8 5v14', 'M16 5v14', 'M4 9h4', 'M4 15h4', 'M16 9h4', 'M16 15h4']) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  return svg;
+}
+function thumb(c) {
+  const box = document.createElement('div');
+  box.className = 'ccs-thumb';
+  box.append(filmIcon());
+  if (c.poster !== true || typeof c.clip_id !== 'string') return box;
+  const img = document.createElement('img');
+  img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.width = 112;
+  img.height = 63;
+  img.addEventListener('load', () => { img.dataset.ready = ''; }, {once: true});
+  img.addEventListener('error', () => img.remove(), {once: true});
+  img.src = '/community-clips/self/poster/' + encodeURIComponent(c.clip_id);
+  box.append(img);
+  return box;
 }
 function actionButton(label, question, run) {
   const b = document.createElement('button');
@@ -96,7 +137,7 @@ async function load() {
   document.querySelector('#clip-rows').replaceChildren(...clips.map(c => {
     const state = rights[c.rights] || ['Unbekannt', 'off'];
     const action = c.rights === 'active' || c.rights === 'pending' ? actionButton('Zurückziehen', 'Diesen Clip wirklich zurückziehen? Er kommt danach in kein neues Video.', () => post('self/withdraw/' + encodeURIComponent(c.clip_id), {revision: c.revision})) : null;
-    return row(clipTitle(c), clipMeta(c), state, action);
+    return row(clipTitle(c), clipMeta(c), state, action, thumb(c));
   }));
   document.querySelector('#grant-rows').replaceChildren(...grants.map(g => {
     const state = grantStates[g.status] || ['Unbekannt', 'off'];

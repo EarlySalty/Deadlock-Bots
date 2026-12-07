@@ -1394,3 +1394,27 @@ fn web_original_upload_binding_survives_lost_bind_and_receipt_ack() {
         .verify_reviewed_receipt(&p, op, asset.asset_ref, &receipt)
         .is_err());
 }
+#[test]
+fn poster_is_a_bounded_jpeg_behind_the_reader_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir);
+    let p = principal("100");
+    let g = Authority::new();
+    let bytes = fs::read(&fixtures().landscape).unwrap();
+    let a = original(&s, &p, g.as_ref(), &bytes);
+    let access = || Access {
+        principal: p.clone(),
+        action: Action::Preview,
+        resource: Uuid::new_v4(),
+        revision: None,
+        asset: a.asset_ref,
+        lease: None,
+    };
+    let mut r = s.open(g.clone(), access(), now() + 100).unwrap();
+    let jpeg = r.poster(&sandbox()).unwrap();
+    assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(jpeg.len() <= 512 * 1024);
+    g.open.store(false, Ordering::SeqCst);
+    assert!(r.poster(&sandbox()).is_err());
+    assert!(s.open(g.clone(), access(), now() + 100).is_err());
+}

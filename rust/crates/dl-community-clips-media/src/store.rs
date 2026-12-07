@@ -1965,6 +1965,22 @@ impl GuardedReader {
     fn denied() -> io::Error {
         io::Error::new(io::ErrorKind::PermissionDenied, "media access expired")
     }
+    fn authorized_now(&mut self) -> Result<()> {
+        self.checked_at = None;
+        if now() >= self.expires || !self.scan_still_clean() {
+            return Err(Error::Forbidden);
+        }
+        reauthorize(self.gate.as_ref(), &self.access.check())?;
+        self.checked_at = Some(std::time::Instant::now());
+        Ok(())
+    }
+    pub fn poster(&mut self, sandbox: &Sandbox) -> Result<Vec<u8>> {
+        self.authorized_now()?;
+        let path = self.store.blob(&self.metadata.checksum)?;
+        let poster = sandbox.poster(&path, &self.metadata.native.mime)?;
+        self.authorized_now()?;
+        Ok(poster)
+    }
     fn scan_still_clean(&self) -> bool {
         (|| -> Result<()> {
             let _lock = self.store.lock()?;
