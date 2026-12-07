@@ -62,3 +62,14 @@ export async function transfer(file, session, port, onProgress=()=>{}) {
   }
   return port.complete(session.upload_id);
 }
+export const EDITORIAL={inbox:'Eingang',saved:'Gemerkt',selected:'Ausgewählt',used:'Verwendet',rejected:'Aussortiert'};
+export const RIGHTS={pending:['Rechte ausstehend','warn'],revoked:['Rechte zurückgezogen','bad'],blocked:['Gesperrt','bad']};
+export const PROJECT_STATE={draft:'Entwurf',preparing:'Vorbereitung',editing:'Schnitt',review:'Prüfung',ready:'Fertig',publishing:'Wird veröffentlicht',published:'Veröffentlicht'};
+export const PUBLICATION_STATE={queued:'In Warteschlange',uploading:'Wird hochgeladen',processing:'Wird verarbeitet',private:'Privat hochgeladen',ready_to_publish:'Bereit',public:'Öffentlich',failed:'Fehlgeschlagen',uncertain:'Status unklar',cancelled:'Abgebrochen'};
+export const VISIBILITY={private:'Privat',unlisted:'Nicht gelistet',public:'Öffentlich'};
+export function duration(ms){if(!Number.isFinite(ms)||ms<=0)return '';const s=Math.round(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+export function day(value){const d=new Date(value);return Number.isNaN(d.getTime())?'':d.toLocaleDateString('de-DE');}
+export function when(value){const d=new Date(value);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',year:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';}
+export function bytes(value){const n=Number(value);if(!Number.isFinite(n)||n<0)return '';const [d,u]=n>=1073741824?[1073741824,'GB']:n>=1048576?[1048576,'MB']:[1024,'KB'];return new Intl.NumberFormat('de-DE',{maximumFractionDigits:1}).format(n/d)+' '+u;}
+export function targetLabel(ref){const m=/^([a-z]+):(.+)$/.exec(String(ref));if(!m)return String(ref);const p={youtube:'YouTube',twitch:'Twitch',tiktok:'TikTok'}[m[1]]||m[1];return m[2]==='main'?p:p+' · '+m[2];}
+export function studioTabs(cap,guild,current){const base='/community-clips/'+guild+'/';return [['studio','Studio',base,cap?.read],['review','Prüfen',base+'ops.html',cap?.review||cap?.approve],['team','Team','/community-clips/team/',cap?.team_read],['owner','Owner',base+'ops.html?owner',cap?.configure||cap?.roles_manage||cap?.operator_inspect]].filter(t=>t[3]===true).map(([key,label,href])=>{const a=document.createElement('a');a.textContent=label;a.href=href;if(key===current)a.setAttribute('aria-current','page');return a;});}
