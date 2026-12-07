@@ -2,8 +2,9 @@ use super::{a, e, Runtime};
 use a::dashboard::VerifiedSession;
 use a::store::delta_web_permissions::{check_actor, Action};
 use axum::{
-    extract::{rejection::QueryRejection, Query, State},
+    extract::{rejection::QueryRejection, Query, Request, State},
     http::{header, HeaderValue, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
@@ -27,6 +28,8 @@ pub const BROKER_PATH: &str = "/internal/master/v1/community-clips/publish-crede
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const LOGIN_REDIRECT: &str = "/community-clips/studio/login?next=studio";
+const CALLBACK_PATH: &str = "/community-clips/owner/youtube/callback";
+const CALLBACK_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const CHANNELS_URL: &str = "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true";
 const UPLOAD_SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
 const READ_SCOPE: &str = "https://www.googleapis.com/auth/youtube.readonly";
@@ -246,6 +249,39 @@ async fn set_target(
         .await
         .map(|_| ())
 }
+async fn may_change(
+    tx: &mut Transaction<'static, Postgres>,
+    r: &Runtime,
+    s: &VerifiedSession,
+) -> Result<bool, StatusCode> {
+    let connected_by = sqlx::query_scalar::<_, Option<String>>("SELECT connected_by FROM community_clips.youtube_connections WHERE guild_id=$1 AND disconnected_at IS NULL")
+        .bind(&r.guild)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some(connected_by) = connected_by else {
+        return Ok(true);
+    };
+    if connected_by.is_some() && actor_id(s) == connected_by {
+        return Ok(true);
+    }
+    match check_actor(tx, &r.guild, &s.actor, Action::TargetsManage).await {
+        Ok(_) => Ok(true),
+        Err(a::contract::Error::Storage) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => Ok(false),
+    }
+}
+async fn begin_change(
+    r: &Runtime,
+    s: &VerifiedSession,
+) -> Result<Transaction<'static, Postgres>, StatusCode> {
+    let mut tx = begin(r, s, true).await?;
+    if may_change(&mut tx, r, s).await? {
+        Ok(tx)
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
 fn refuse(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
@@ -270,6 +306,10 @@ async fn status(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     let Ok(latest) = latest else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     };
+    let may_change = match may_change(&mut tx, &r, &s).await {
+        Ok(v) => v,
+        Err(status) => return refuse_status(status),
+    };
     if tx.commit().await.is_err() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     }
@@ -292,6 +332,7 @@ async fn status(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     };
     let mut data = data;
     data["csrf_token"] = json!(s.csrf_token);
+    data["may_change"] = json!(may_change);
     Json(json!({ "data": data })).into_response()
 }
 
@@ -318,7 +359,7 @@ async fn start(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession
     let Some(verifier_enc) = slot.seal(key, &verifier) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     };
-    let mut tx = match begin(&r, &s, true).await {
+    let mut tx = match begin_change(&r, &s).await {
         Ok(tx) => tx,
         Err(status) => return refuse_status(status),
     };
@@ -397,26 +438,46 @@ async fn take_state(r: &Runtime, state: &str) -> Result<Option<Pending>, sqlx::E
 }
 async fn callback(
     State(r): State<Runtime>,
-    session: Option<Extension<VerifiedSession>>,
+    Extension(s): Extension<VerifiedSession>,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
-    let Some(Extension(s)) = session else {
-        return see_other(LOGIN_REDIRECT);
+    let outcome = match query {
+        Ok(Query(q)) => connect(&r, &s, q).await,
+        Err(_) => Outcome::Fehler,
     };
-    let outcome = if !s.actor.member || s.actor.discord_user_id.is_none() {
-        Outcome::Berechtigung
-    } else {
-        match query {
-            Ok(Query(q)) => connect(&r, &s, q).await,
-            Err(_) => Outcome::Fehler,
-        }
-    };
-    let location = format!(
-        "/community-clips/{}/ops.html?youtube={}",
-        r.guild,
+    see_other(&ops_location(&r.guild, outcome))
+}
+fn ops_location(guild: &str, outcome: Outcome) -> String {
+    format!(
+        "/community-clips/{guild}/ops.html?youtube={}",
         outcome.code()
+    )
+}
+async fn redirect_refusal(State(guild): State<String>, req: Request, next: Next) -> Response {
+    let response = next.run(req).await;
+    harden(match response.status() {
+        StatusCode::UNAUTHORIZED => see_other(LOGIN_REDIRECT),
+        StatusCode::FORBIDDEN => see_other(&ops_location(&guild, Outcome::Berechtigung)),
+        _ => response,
+    })
+}
+fn harden(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
-    see_other(&location)
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CALLBACK_CSP),
+    );
+    r
 }
 fn see_other(location: &str) -> Response {
     match HeaderValue::from_str(location) {
@@ -604,7 +665,7 @@ async fn store(
     let refresh_enc = slot("refresh_token_enc")
         .seal(key, f.refresh)
         .ok_or(Outcome::Fehler)?;
-    let mut tx = begin(r, s, true).await.map_err(|status| {
+    let mut tx = begin_change(r, s).await.map_err(|status| {
         if status == StatusCode::FORBIDDEN {
             Outcome::Berechtigung
         } else {
@@ -644,7 +705,7 @@ async fn disconnect(
     let Some(actor) = actor_id(&s) else {
         return refuse(StatusCode::FORBIDDEN, "berechtigung");
     };
-    let mut tx = match begin(&r, &s, true).await {
+    let mut tx = match begin_change(&r, &s).await {
         Ok(tx) => tx,
         Err(status) => return refuse_status(status),
     };
@@ -655,15 +716,16 @@ async fn disconnect(
     let Ok(old) = old else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     };
-    if let Some(id) = &old {
-        let cleared = sqlx::query("UPDATE community_clips.youtube_connections SET access_token_enc=NULL,refresh_token_enc=NULL,expires_at=NULL,disconnected_at=clock_timestamp(),disconnected_by=$2,disconnect_reason='owner' WHERE connection_id=$1 AND disconnected_at IS NULL")
-            .bind(id)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await;
-        if cleared.is_err() {
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
-        }
+    let Some(id) = old else {
+        return Json(json!({ "data": { "connected": false } })).into_response();
+    };
+    let cleared = sqlx::query("UPDATE community_clips.youtube_connections SET access_token_enc=NULL,refresh_token_enc=NULL,expires_at=NULL,disconnected_at=clock_timestamp(),disconnected_by=$2,disconnect_reason='owner' WHERE connection_id=$1 AND disconnected_at IS NULL")
+        .bind(id)
+        .bind(&actor)
+        .execute(&mut *tx)
+        .await;
+    if cleared.is_err() {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     }
     if set_target(&mut tx, &r.guild, None).await.is_err() || tx.commit().await.is_err() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
@@ -688,13 +750,20 @@ pub fn router(r: Runtime) -> Router {
             post(disconnect),
         )
         .route("/community-clips/owner/youtube/connect.mjs", get(script))
-        .with_state(r.clone())
+        .with_state(r)
         .layer(axum::middleware::from_fn(a::dashboard::verified_guard))
-        .merge(
-            Router::new()
-                .route("/community-clips/owner/youtube/callback", get(callback))
-                .with_state(r),
-        )
+}
+pub fn callback_router(r: Runtime) -> Router {
+    Router::new()
+        .route(CALLBACK_PATH, get(callback))
+        .with_state(r)
+        .layer(axum::middleware::from_fn(a::dashboard::verified_guard))
+}
+pub fn redirect_refusals(r: &Runtime, sessioned: Router) -> Router {
+    sessioned.layer(axum::middleware::from_fn_with_state(
+        r.guild.clone(),
+        redirect_refusal,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -908,6 +977,9 @@ async fn swap_tokens(
 }
 async fn mark_revoked(r: &Runtime, active: &Active) -> Result<bool, sqlx::Error> {
     let mut tx = r.pool.begin().await?;
+    sqlx::query("SELECT community_clips.lock_privacy_fence()")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT guild_id FROM community_clips.guild_settings WHERE guild_id=$1 FOR UPDATE")
         .bind(&r.guild)
         .execute(&mut *tx)

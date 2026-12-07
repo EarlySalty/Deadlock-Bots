@@ -94,7 +94,7 @@ impl OauthSeal<'_> {
     }
 }
 async fn prune_expired(pool: &sqlx::PgPool, guild: &str) {
-    for table in ["admin_oauth", "admin_sessions"] {
+    for table in ["admin_oauth", "admin_sessions", "youtube_oauth_states"] {
         let sql = format!(
             "DELETE FROM community_clips.{table} WHERE guild_id=$1 AND expires_at<=clock_timestamp()"
         );
@@ -1057,14 +1057,95 @@ fn build_with_web(
             .route(h.login_path(), get(login))
             .route(h.callback_path(), get(complete))
     };
-    Ok(entry
-        .with_state(h.clone())
+    let mut open = entry.with_state(h.clone());
+    if h.editorial && runtime.active() {
+        open = open.merge(super::youtube_connect::redirect_refusals(
+            &runtime,
+            super::youtube_connect::callback_router(runtime.clone())
+                .layer(middleware::from_fn_with_state(h.clone(), session)),
+        ));
+    }
+    Ok(open
         .merge(protected.layer(middleware::from_fn_with_state(h.clone(), session)))
         .layer(middleware::from_fn_with_state(
             h.site(),
             navigation::navigate,
         ))
         .layer(middleware::from_fn_with_state(h, host_guard)))
+}
+#[cfg(test)]
+mod youtube_callback_router_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tower::ServiceExt;
+
+    const ORIGIN: &str = "https://deutsche-deadlock-community.de";
+    const CALLBACK: &str = "/community-clips/owner/youtube/callback?state=x&code=y";
+
+    async fn app(pool: sqlx::PgPool, root: &std::path::Path) -> (Router, Host) {
+        let runtime = Runtime::for_router_test(pool, "123", root).unwrap();
+        let host = Host {
+            runtime,
+            relay: dl_webcore::dashboard::DashboardClient::new(ORIGIN.to_owned(), None, None),
+            origin: ORIGIN.to_owned(),
+            editorial: true,
+            oauth_key: oauth_key(),
+        };
+        let signer = Arc::new(e::export::Signer::new(vec![7u8; 32]).unwrap());
+        let router =
+            build_with_web(host.clone(), Some((signer, 1024)), None, None, None, None).unwrap();
+        (router, host)
+    }
+    async fn get(router: Router, cookie: Option<String>) -> Response {
+        let mut req = axum::http::Request::get(CALLBACK)
+            .header(header::HOST, "deutsche-deadlock-community.de")
+            .header(header::ACCEPT, "text/html");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        router
+            .oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+    fn assert_login_redirect(r: &Response) {
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let h = r.headers();
+        assert_eq!(
+            h[header::LOCATION],
+            "/community-clips/studio/login?next=studio"
+        );
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert!(h[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn callback_without_or_with_expired_session_redirects_to_login() {
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool().clone();
+        let root = std::env::temp_dir().join(format!("ccs-yt-{}", Uuid::new_v4()));
+        let (router, host) = app(pool.clone(), &root).await;
+        assert_login_redirect(&get(router.clone(), None).await);
+        sqlx::query("INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42') ON CONFLICT DO NOTHING")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = "ab".repeat(32);
+        sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,expires_at) VALUES('123',$1,'42',$2,clock_timestamp()-interval '1 minute')")
+            .bind(bound_hash(&host, "session", &token))
+            .bind(csrf_hash(&csrf_token(&host, &token)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cookie = format!("{}={token}", host.session_cookie());
+        assert_login_redirect(&get(router, Some(cookie)).await);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 #[cfg(test)]
 mod historical_grant_tests {

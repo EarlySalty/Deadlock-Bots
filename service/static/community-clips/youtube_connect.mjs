@@ -10,6 +10,7 @@ const notices={
  schluessel_fehlt:'Die YouTube-Verbindung ist auf dem Server noch nicht eingerichtet. Bitte gib dem Team Bescheid.',
  berechtigung:'Du darfst die YouTube-Verbindung nicht ändern.',
  fehler:'Die Verbindung mit YouTube ist fehlgeschlagen. Es wurde nichts gespeichert.',
+ fremd:'Nur der Owner oder die Person, die den Kanal verbunden hat, kann ihn ändern.',
  revoked:'Der Zugriff auf den YouTube-Kanal wurde bei Google entzogen. Bitte verbinde den Kanal neu.'
 };
 const section=document.getElementById('youtube');
@@ -36,9 +37,11 @@ function render(v,message){
   catch{status.textContent=notices.fehler;}
   connect.disabled=false;
  });
- connect.disabled=!v.ready;
+ const locked=v.connected&&v.may_change!==true;
+ if(locked)out.push(node('p',notices.fremd));
+ connect.disabled=!v.ready||locked;
  out.push(connect);
- if(v.connected){
+ if(v.connected&&!locked){
   const disconnect=button('Trennen',async()=>{
    if(!confirm('YouTube-Kanal wirklich trennen? Neue Veröffentlichungen auf YouTube sind danach nicht mehr möglich.'))return;
    disconnect.disabled=true;
