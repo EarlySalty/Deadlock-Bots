@@ -8,6 +8,7 @@ mod fanout;
 mod owner;
 mod review;
 mod team;
+mod youtube_connect;
 use dl_community::community_clips_discord as discord_clips;
 use dl_community_clips as a;
 use dl_community_clips_media as e;
@@ -263,6 +264,7 @@ impl Runtime {
             self.authority.clone(),
             self.worker.store.clone(),
         )
+        .merge(youtube_connect::broker_router(self.clone()))
     }
     pub fn register_discord(&self, router: &mut dl_discord::InteractionRouter) {
         if !self.active() {
