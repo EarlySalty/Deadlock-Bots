@@ -26,7 +26,7 @@ pub const REDIRECT_URI: &str =
 pub const BROKER_PATH: &str = "/internal/master/v1/community-clips/publish-credential/youtube";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+const LOGIN_REDIRECT: &str = "/community-clips/studio/login?next=studio";
 const CHANNELS_URL: &str = "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true";
 const UPLOAD_SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
 const READ_SCOPE: &str = "https://www.googleapis.com/auth/youtube.readonly";
@@ -397,20 +397,41 @@ async fn take_state(r: &Runtime, state: &str) -> Result<Option<Pending>, sqlx::E
 }
 async fn callback(
     State(r): State<Runtime>,
-    Extension(s): Extension<VerifiedSession>,
+    session: Option<Extension<VerifiedSession>>,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
-    let outcome = match query {
-        Ok(Query(q)) => connect(&r, &s, q).await,
-        Err(_) => Outcome::Fehler,
+    let Some(Extension(s)) = session else {
+        return see_other(LOGIN_REDIRECT);
+    };
+    let outcome = if !s.actor.member || s.actor.discord_user_id.is_none() {
+        Outcome::Berechtigung
+    } else {
+        match query {
+            Ok(Query(q)) => connect(&r, &s, q).await,
+            Err(_) => Outcome::Fehler,
+        }
     };
     let location = format!(
         "/community-clips/{}/ops.html?youtube={}",
         r.guild,
         outcome.code()
     );
-    match HeaderValue::from_str(&location) {
-        Ok(v) => (StatusCode::SEE_OTHER, [(header::LOCATION, v)]).into_response(),
+    see_other(&location)
+}
+fn see_other(location: &str) -> Response {
+    match HeaderValue::from_str(location) {
+        Ok(v) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, v),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                ),
+            ],
+        )
+            .into_response(),
         Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
 }
@@ -473,11 +494,7 @@ async fn connect(r: &Runtime, s: &VerifiedSession, q: CallbackQuery) -> Outcome 
         Ok(grant) => grant,
         Err(_) => return Outcome::Fehler,
     };
-    let outcome = accept(r, s, &ring, &grant).await;
-    if outcome != Outcome::Verbunden {
-        discard(r, &grant).await;
-    }
-    outcome
+    accept(r, s, &ring, &grant).await
 }
 async fn accept(r: &Runtime, s: &VerifiedSession, ring: &KeyRing, grant: &TokenReply) -> Outcome {
     let scopes = granted_scopes(grant.scope.as_deref());
@@ -513,20 +530,6 @@ fn granted_scopes(scope: Option<&str>) -> Vec<String> {
     scopes.sort();
     scopes.dedup();
     scopes
-}
-async fn discard(r: &Runtime, grant: &TokenReply) {
-    let active = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM community_clips.youtube_connections WHERE guild_id=$1 AND disconnected_at IS NULL)")
-        .bind(&r.guild)
-        .fetch_one(&r.pool)
-        .await;
-    if active.is_ok_and(|v| !v) {
-        let token = grant
-            .refresh_token
-            .as_deref()
-            .filter(|v| usable_token(v))
-            .unwrap_or(&grant.access_token);
-        revoke(token).await;
-    }
 }
 async fn lookup_channel(access: &str) -> Result<(String, String), Outcome> {
     let http = http().ok_or(Outcome::Fehler)?;
@@ -645,14 +648,14 @@ async fn disconnect(
         Ok(tx) => tx,
         Err(status) => return refuse_status(status),
     };
-    let old = sqlx::query_as::<_, (Uuid, i32, Option<Vec<u8>>)>("SELECT connection_id,key_version,refresh_token_enc FROM community_clips.youtube_connections WHERE guild_id=$1 AND disconnected_at IS NULL FOR UPDATE")
+    let old = sqlx::query_scalar::<_, Uuid>("SELECT connection_id FROM community_clips.youtube_connections WHERE guild_id=$1 AND disconnected_at IS NULL FOR UPDATE")
         .bind(&r.guild)
         .fetch_optional(&mut *tx)
         .await;
     let Ok(old) = old else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     };
-    if let Some((id, _, _)) = &old {
+    if let Some(id) = &old {
         let cleared = sqlx::query("UPDATE community_clips.youtube_connections SET access_token_enc=NULL,refresh_token_enc=NULL,expires_at=NULL,disconnected_at=clock_timestamp(),disconnected_by=$2,disconnect_reason='owner' WHERE connection_id=$1 AND disconnected_at IS NULL")
             .bind(id)
             .bind(&actor)
@@ -664,18 +667,6 @@ async fn disconnect(
     }
     if set_target(&mut tx, &r.guild, None).await.is_err() || tx.commit().await.is_err() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
-    }
-    if let (Some((id, version, Some(blob))), Some(ring)) = (old, KeyRing::load()) {
-        let row = id.to_string();
-        let slot = Slot {
-            column: "refresh_token_enc",
-            guild: &r.guild,
-            row: &row,
-            version,
-        };
-        if let Some(token) = slot.open(&ring, &blob) {
-            revoke(&token).await;
-        }
     }
     Json(json!({ "data": { "connected": false } })).into_response()
 }
@@ -692,14 +683,18 @@ pub fn router(r: Runtime) -> Router {
     Router::new()
         .route("/community-clips/owner/youtube/status", get(status))
         .route("/community-clips/owner/youtube/start", post(start))
-        .route("/community-clips/owner/youtube/callback", get(callback))
         .route(
             "/community-clips/owner/youtube/disconnect",
             post(disconnect),
         )
         .route("/community-clips/owner/youtube/connect.mjs", get(script))
-        .with_state(r)
+        .with_state(r.clone())
         .layer(axum::middleware::from_fn(a::dashboard::verified_guard))
+        .merge(
+            Router::new()
+                .route("/community-clips/owner/youtube/callback", get(callback))
+                .with_state(r),
+        )
 }
 
 #[derive(Deserialize)]
@@ -736,11 +731,6 @@ async fn token_request(form: &[(&str, &str)]) -> Result<TokenReply, TokenError> 
         return Err(TokenError::Unavailable);
     }
     Ok(grant)
-}
-async fn revoke(token: &str) {
-    if let Some(http) = http() {
-        let _ = http.post(REVOKE_URL).form(&[("token", token)]).send().await;
-    }
 }
 
 enum Broker {
