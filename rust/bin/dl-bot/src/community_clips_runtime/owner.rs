@@ -291,7 +291,7 @@ async fn retry(
     StatusCode::NO_CONTENT.into_response()
 }
 async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if owner(&r, &s).await.is_none() {
+    if safety_owner(&r, &s).await.is_none() {
         return denied();
     }
     let v=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id') FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await;
