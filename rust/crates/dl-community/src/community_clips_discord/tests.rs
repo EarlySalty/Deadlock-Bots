@@ -288,6 +288,14 @@ async fn explicit_website_cutover_fences_old_modal_without_import() {
         website_panel(&s).unwrap()["components"][0]["components"][0]["url"],
         WEB_SUBMISSION_URL
     );
+    assert_eq!(
+        website_panel(&s).unwrap(),
+        website_panel_body(&s.license_url)
+    );
+    assert_ne!(
+        website_panel(&s).unwrap(),
+        website_panel_body("https://example.org/andere-bedingungen")
+    );
     let ready = Ready(s.clone());
     let a = actor();
     assert_eq!(

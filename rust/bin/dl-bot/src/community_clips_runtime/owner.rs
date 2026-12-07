@@ -361,7 +361,25 @@ async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     }
 }
 async fn config_data(r: &Runtime) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id') FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await
+    let (mut v, state, body, other_pending)=sqlx::query_as::<_,(Value,Option<String>,Option<Value>,bool)>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id'),e.state,e.expected_body,EXISTS(SELECT 1 FROM community_clips.discord_effects o WHERE o.guild_id=g.guild_id AND o.operation LIKE 'panel:%' AND o.operation IS DISTINCT FROM e.operation AND o.state IN ('sending','uncertain')) FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) LEFT JOIN community_clips.discord_effects e ON e.guild_id=g.guild_id AND e.operation='panel:'||p.config_revision WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await?;
+    let current = panel_current(&v, state.as_deref(), body.as_ref(), other_pending);
+    v["panel_current"] = current.map_or(Value::Null, Value::Bool);
+    Ok(v)
+}
+fn panel_current(
+    v: &Value,
+    state: Option<&str>,
+    body: Option<&Value>,
+    other_pending: bool,
+) -> Option<bool> {
+    if other_pending || state != Some("sent") {
+        return None;
+    }
+    let body = body?;
+    let channel = v["panel"]["channel_id"].as_str()?;
+    let license = v["config"]["license_url"].as_str()?;
+    let submit = v["config"]["submit_channel_id"].as_str();
+    Some(submit == Some(channel) && *body == discord_clips::website_panel_body(license))
 }
 async fn uncertain(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
     if let Err(refusal) = safety_owner(&r, &s).await {
@@ -780,4 +798,50 @@ pub fn safety_router(r: Runtime) -> Router {
         .route("/community-clips/owner/dlq/{id}/retry", post(retry))
         .with_state(r)
         .layer(axum::middleware::from_fn(a::dashboard::verified_guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(license: &str, panel_channel: &str) -> Value {
+        json!({"config":{"license_url":license,"submit_channel_id":"11"},"panel":{"channel_id":panel_channel}})
+    }
+
+    #[test]
+    fn panel_current_matrix() {
+        let url = "https://example.org/a";
+        let body = discord_clips::website_panel_body(url);
+        let other = discord_clips::website_panel_body("https://example.org/b");
+        assert_eq!(
+            panel_current(&view(url, "11"), Some("sent"), Some(&body), false),
+            Some(true)
+        );
+        assert_eq!(
+            panel_current(&view(url, "11"), Some("sent"), Some(&other), false),
+            Some(false)
+        );
+        assert_eq!(
+            panel_current(&view(url, "12"), Some("sent"), Some(&body), false),
+            Some(false)
+        );
+        assert_eq!(
+            panel_current(&view(url, "11"), Some("sent"), Some(&body), true),
+            None
+        );
+        assert_eq!(
+            panel_current(&view(url, "11"), Some("uncertain"), Some(&body), false),
+            None
+        );
+        assert_eq!(panel_current(&view(url, "11"), None, None, false), None);
+        assert_eq!(
+            panel_current(
+                &json!({"config":{"license_url":url},"panel":null}),
+                Some("sent"),
+                Some(&body),
+                false
+            ),
+            None
+        );
+    }
 }

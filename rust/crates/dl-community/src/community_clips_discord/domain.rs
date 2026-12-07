@@ -119,14 +119,15 @@ impl Actor {
 
 pub fn website_panel(s: &Settings) -> Result<Value, Error> {
     s.submission_gate(&s.guild_id)?;
-    Ok(
-        json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Manuelle Einreichungen erfolgen ausschließlich auf der Website. Bitte lies dort die Nutzungsbedingungen.",
-        "allowed_mentions":safe_mentions(),
-        "components":[{"type":1,"components":[
-            {"type":2,"style":5,"label":"Clip einsenden","url":WEB_SUBMISSION_URL},
-            {"type":2,"style":5,"label":"Nutzungsbedingungen","url":s.license_url}
-        ]}]}),
-    )
+    Ok(website_panel_body(&s.license_url))
+}
+pub fn website_panel_body(license_url: &str) -> Value {
+    json!({"content":"**Community Clip Studio**\nReiche Deadlock-Clips in nativen mindestens 720p ein. Eigene oder ausdrücklich erlaubte fremde Clips sind möglich. Credits werden berücksichtigt. Manuelle Einreichungen erfolgen ausschließlich auf der Website. Bitte lies dort die Nutzungsbedingungen.",
+    "allowed_mentions":safe_mentions(),
+    "components":[{"type":1,"components":[
+        {"type":2,"style":5,"label":"Clip einsenden","url":WEB_SUBMISSION_URL},
+        {"type":2,"style":5,"label":"Nutzungsbedingungen","url":license_url}
+    ]}]})
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Envelope<T> {
