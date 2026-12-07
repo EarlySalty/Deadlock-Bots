@@ -45,10 +45,16 @@ function actionButton(label, question, run) {
   b.addEventListener('click', async () => {
     if (!confirm(question)) return;
     b.disabled = true;
-    try { await run(); }
-    catch { b.disabled = false; say('Das hat nicht geklappt. Bitte versuche es noch einmal.', 'error'); return; }
-    try { await load(); say('Erledigt. Dein Widerruf ist erfasst.', 'ok'); }
-    catch { say('Dein Widerruf ist erfasst. Die Liste konnte nicht neu geladen werden, bitte lade die Seite neu.', 'ok'); }
+    let done = true;
+    try { await run(); } catch { done = false; }
+    try {
+      await load();
+      if (done) say('Erledigt. Dein Widerruf ist erfasst.', 'ok');
+      else say('Wir konnten den Widerruf nicht bestätigen. Unten siehst du den aktuellen Stand, bei Bedarf kannst du es dort noch einmal versuchen.', 'error');
+    } catch {
+      if (done) say('Dein Widerruf ist erfasst. Die Liste konnte nicht neu geladen werden, bitte lade die Seite neu.', 'ok');
+      else say('Wir konnten den Widerruf nicht bestätigen und den aktuellen Stand nicht laden. Bitte lade die Seite neu und prüfe den Stand.', 'error');
+    }
   });
   return b;
 }
