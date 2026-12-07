@@ -1131,3 +1131,48 @@ mod historical_grant_tests {
         assert!(!historical_grant(pool, "456", "501").await);
     }
 }
+#[cfg(test)]
+mod cache_header_tests {
+    use super::{a, no_store};
+    use axum::{
+        http::{header, HeaderValue},
+        response::{IntoResponse, Response},
+    };
+
+    fn cache_control(r: &Response) -> Option<&HeaderValue> {
+        r.headers().get(header::CACHE_CONTROL)
+    }
+
+    #[test]
+    fn host_guard_keeps_versioned_asset_caching_and_forces_no_store_elsewhere() {
+        let mut marked = (
+            [(
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            )],
+            "x",
+        )
+            .into_response();
+        marked.extensions_mut().insert(a::dashboard::CacheableAsset);
+        let marked = no_store(marked);
+        assert_eq!(
+            cache_control(&marked).and_then(|v| v.to_str().ok()),
+            Some("private, max-age=31536000, immutable")
+        );
+        assert!(marked.headers().get(header::SET_COOKIE).is_none());
+        let plain = no_store(
+            (
+                [(
+                    header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable",
+                )],
+                "x",
+            )
+                .into_response(),
+        );
+        assert_eq!(
+            cache_control(&plain).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+}

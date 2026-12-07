@@ -1,0 +1,89 @@
+# CCS request latency and vanishing permissions: root cause
+
+Worker W2 (performance), branch `feat/ccs-ux-perf`. Brief: `Deadlock-Brain/.tasks/2026-11-25-community-clip-studio/UX-SPLIT-BRIEF.md`.
+
+## Before (live, Caddy `ddc.access.log`, 2026-12-07 10:08 to 10:14, status 200, server time as logged by Caddy)
+
+| Class | n | p50 | p95 | max |
+|---|---|---|---|---|
+| Static `.mjs` / `.css` | 25 | 324 ms | 592 ms | 1026 ms (`delta_web_vote_manage.mjs`) |
+| HTML (`/{guild}/`, `ops.html`) | 5 | 283 ms | 302 ms | 302 ms |
+| API (dashboard, review, owner, contests, clips, projects) | 70 | 351 ms | 1729 ms | 2891 ms (`/dashboard` 10:12:14) |
+
+Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and the axum stack are not the floor.
+
+## Layer 1: mechanism (reproduced)
+
+- The editorial `session` middleware (`rust/bin/dl-bot/src/community_clips_runtime/admin.rs`) calls `Members::fresh` for every request, static files included. `fresh` is a live Discord REST `GET /guilds/{g}/members/{u}`.
+- Measured from this host with the bot token: 240 to 350 ms per call sequentially. Response headers carry `x-ratelimit-limit: 5` and `reset-after: 1.0`. A burst of 8 got five 429s. Plain RTT to discord.com is 160 to 190 ms.
+- Read handlers called `fresh` a second time (`fresh_actor` in review, vote routes, submit and privacy bindings; `permission_tx` in owner). So many API requests paid two Discord round trips.
+- A page load fires 5 to 8 parallel requests. Above 5 per second the bucket queues them in serenity, which produced the 1 to 2.9 s tails.
+- The database is not the floor: the session lookup executes in 0.14 ms, `web_permission_revision` in about 4.5 ms cold.
+
+## Layer 2: why it was possible
+
+- `Members::fresh` was the only membership API. "Fresh" was used for both meanings: "must be live for a write" and "must be the current member for a read". Nothing offered a cheaper verified read.
+- `host_guard` and `verified_guard` forced `no-store` on every response including immutable JS, so the browser re-fetched every module on every load, each paying the Discord call.
+- The precedent `MEMBER_RECHECK_WINDOW = 60s` in `dl-community-clips-media/src/pg.rs` already accepted a 60 s window for media, but the web path never reused it.
+
+## Layer 3: why nobody noticed
+
+- Local and test runs use a stub `Members`, so the Discord round trip never appears in tests.
+- No latency metric exists for the editorial host; Caddy logs durations but nothing reads them.
+- With one user the bucket rarely overflows. The tails appear only when several requests of one page load land in the same second.
+
+## Layer 4: where else the pattern lives
+
+| Site | Status |
+|---|---|
+| `session` middleware (every editorial request) | Fixed: GET/HEAD use the cache, other methods stay live. |
+| `fresh_actor` / `authorized` in review.rs, delta_web_vote_routes.rs, delta_web_submit.rs, delta_web_submission_binding.rs, delta_web_publication_binding.rs, delta_web_privacy_binding.rs | Fixed: `fresh` inside a request returns the member the session middleware verified for the same user in the same request (`task_local` scope). No second Discord call. |
+| `owner.rs` `permission_tx` | Fixed the same way. GET additionally no longer takes `lock_privacy_fence` or `FOR UPDATE`. |
+| `owner.rs` `assign` (looks up another user) | Stays live by design: different user, write path. |
+| `pg.rs` media `member()` | Uses the request scope when called in the request task. The `block_on` receipt write at line 427 stays live by design (write). |
+| `membership_slots` semaphore (16, `try_acquire`) returning 503 Provider | Pressure removed by cache hits; behaviour unchanged. |
+| `dl-discord` adapter `get_member` users elsewhere | Already prefer the serenity cache; not this pattern. |
+
+## Fix
+
+- `member_cache.rs`: per-user cache, single-flight per user, TTL `COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS` (default 60, range 1 to 300), successes only. Provider and Forbidden results are never cached.
+- Invalidation: `Runtime::watch_members` drops the entry on Discord role gained/removed, member remove and ban; a lagged event stream clears all entries. Events are best effort (role events need the old member in the serenity cache). The TTL is the hard bound: a revoked role takes effect at the latest after 60 s on read paths and immediately on every write.
+- Static assets: pages reference `./a/<content-hash>/<asset>`. Those responses carry `Cache-Control: private, max-age=31536000, immutable` and stay behind the same session and guild check. HTML and unversioned paths stay `no-store`. The `CacheableAsset` response marker is the only exemption from the `no-store` guards.
+- One-round loads: `ops.mjs` loads all sections in parallel after the dashboard check. `studio.mjs` starts clips, projects and context together with the dashboard check.
+
+## Vanishing "Explizite Rollenberechtigungen"
+
+### Mechanism (reproduced)
+
+- `ops.mjs` called `reset()` at the start of every `refresh()`, on every `visibilitychange` (tab hidden), and in the outer catch. `reset()` empties every section.
+- `refresh()` then loaded sequentially: dashboard, review, review/web, owner trio, permissions, contests. The permission editor rendered second to last.
+- Live log 10:11:05, 10:11:59 and 10:12:48 shows refreshes without a page load (tab return or mutate). Each time the editor was gone until 10:11:10.6, 10:12:02.2 and 10:12:51.3, that is 3 to 5.3 s.
+- Harness with the real origin/main `ops.html` and modules in Moli, mock endpoints at live latencies, one 300 ms tab switch:
+  - normal: editor visible at 2.7 s, then absent from 2.8 s to 5.7 s;
+  - slow permissions (1.7 s, live tail): absent from 3.8 s to 7.7 s;
+  - contests answering 500 once: editor appears, then disappears for good (outer catch calls `reset()`);
+  - one permission row with `configure`, `roles.manage` or `targets.manage` (actions the server enum has, the page list lacked): the whole owner area never renders, status "Berechtigungsstand ungültig". Live rows today use only known actions, so this was latent.
+
+### Why possible, why unnoticed
+
+- Error handling and refresh were page-global: one failing step or one tab switch wiped all sections.
+- The serial load chain only looked acceptable with fast responses; with Discord-bound handlers each step cost 300 to 1700 ms.
+- No test or check ran the page with a tab switch or a single failing endpoint.
+
+### Fix and after (same harness, new code)
+
+- No wipe on refresh or tab switch (tab hidden only stops preview videos). Each section has its own loading, empty and error state. 401 still clears the page.
+- Permission editor visible at 1.1 s (2.1 s with slow permissions) and never absent afterwards in all four modes, including contests 500 and unknown actions.
+- Empty states: "Keine ungewissen Discord-Effekte. Alle Discord-Aktionen sind bestätigt." and "Die Dead Letter Queue ist leer. Es gibt keine fehlgeschlagenen Vorgänge."
+
+## After: server side
+
+- Local (harness): studio data round 686 ms to 353 ms; ops page first full render 2.7 s to 1.1 s at the same mock latencies.
+- Cached GET path on the server: session lookup (0.14 ms execution) + in-memory member hit + the existing per-route DB queries. The Discord round trip (240 to 350 ms) is gone from every GET after the first per user per minute.
+- Live after-numbers need the deploy, which the integrator does. Same routes, same Caddy log:
+
+```bash
+sudo -n cat /var/log/caddy/ddc.access.log | python3 -c 'import sys,json;[print(int(j["duration"]*1000),j["status"],j["request"]["uri"]) for j in map(json.loads,sys.stdin) if "community-clips" in j["request"]["uri"]]' | tail -80
+```
+
+Targets: static under 50 ms, HTML and API p95 under 300 ms. The first GET per user per minute still pays one Discord call.
