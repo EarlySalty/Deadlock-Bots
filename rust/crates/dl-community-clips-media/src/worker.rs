@@ -417,16 +417,18 @@ impl MediaWorker {
         if t.as_file().metadata()?.len() != bytes {
             return Err(Error::Invalid);
         }
-        self.store.finish_reserved_discord_import(
-            p,
-            operation,
-            &identity,
-            &t,
-            &self.probe,
-            None,
-            gate,
-            None,
-        )
+        self.store
+            .finish_reserved_discord_import(
+                p,
+                operation,
+                &identity,
+                &t,
+                &self.probe,
+                None,
+                gate,
+                None,
+            )?
+            .ok_or(Error::Storage)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn import_claimed(

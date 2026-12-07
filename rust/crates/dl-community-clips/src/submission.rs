@@ -9,10 +9,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
-#[path = "delta_link_queue.rs"]
-pub mod link_queue;
 #[path = "delta_privacy_intent.rs"]
 pub mod intent;
+#[path = "delta_link_queue.rs"]
+pub mod link_queue;
 #[path = "delta_privacy_native.rs"]
 mod native;
 pub use native::{
@@ -256,7 +256,7 @@ pub async fn submit_attested(
             && resolved.source_uri.as_ref() == Some(canonical_uri) => {}
         _ => return Err(Error::Rights),
     }
-    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3)").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips WHERE guild_id=$1 AND provider=$2 AND source_id=$3) OR EXISTS(SELECT 1 FROM community_clips.link_imports WHERE guild_id=$1 AND provider=$2 AND source_id=$3 AND state<>'failed')").bind(g).bind(&resolved.provider).bind(&resolved.source_id).fetch_one(&mut *tx).await.map_err(db)?;
     if exists {
         return Err(Error::DuplicateSource);
     }

@@ -1639,21 +1639,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                                 service.rights_only_router()
                             }
                         }
-                        1 => {
-                            if ccs
-                                .as_ref()
-                                .is_some_and(|r| r.active() && r.guild == guild.as_str())
+                        1 => match ccs.as_ref() {
+                            Some(runtime)
+                                if runtime.active() && runtime.guild == guild.as_str() =>
                             {
-                                match ccs.as_ref() {
-                                    Some(runtime) => {
-                                        service.media_router_with(runtime.link_import_router())
-                                    }
-                                    None => service.media_router(),
-                                }
-                            } else {
-                                axum::Router::new()
+                                service.media_router_with(runtime.link_import_router())
                             }
-                        }
+                            _ => axum::Router::new(),
+                        },
                         _ => match ccs.as_ref() {
                             Some(runtime)
                                 if runtime.active() && runtime.guild == guild.as_str() =>

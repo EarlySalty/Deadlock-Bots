@@ -45,6 +45,12 @@ fn link_provider(canonical_uri: &str) -> Result<(&'static str, String)> {
     };
     Ok((provider, reference.source_id))
 }
+#[derive(Debug)]
+pub enum LinkImport {
+    Imported(Asset),
+    TooLong,
+    Capacity,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub operation: Uuid,
@@ -579,8 +585,9 @@ impl SubmissionApi {
         p: &Principal,
         op: Uuid,
         bytes: u64,
+        max_duration_ms: u64,
         body: &mut dyn std::io::Read,
-    ) -> Result<Asset> {
+    ) -> Result<LinkImport> {
         let i = self.intent(p, op)?;
         let identity = Self::link_identity(&i)?;
         let gate = self.gate(p, &i);
@@ -592,20 +599,31 @@ impl SubmissionApi {
             asset: None,
             lease: None,
         };
-        let _slot = self.worker.store.slot()?;
+        let _slot = match self.worker.store.slot() {
+            Err(Error::Busy) => return Ok(LinkImport::Capacity),
+            slot => slot?,
+        };
         if let Some(asset) = self
             .worker
             .store
             .web_import_receipt(p, op, &identity, i.revision, &gate)?
         {
             self.record(p, &i, &asset)?;
-            return Ok(asset);
+            return Ok(LinkImport::Imported(asset));
         }
         gate.allowed(&check)?;
-        let mut spool = self
+        if bytes == 0 || bytes > self.worker.store.max_upload() {
+            return Err(Error::Limit);
+        }
+        let mut spool = match self
             .worker
             .store
-            .reserve_import(p, op, bytes, &check, &gate)?;
+            .reserve_import(p, op, bytes, &check, &gate)
+        {
+            Err(Error::Limit | Error::Busy) => return Ok(LinkImport::Capacity),
+            spool => spool?,
+        };
+        spool.bound_duration(max_duration_ms);
         let copied = std::io::copy(
             &mut std::io::Read::take(body, bytes.saturating_add(1)),
             spool.as_file_mut(),
@@ -614,7 +632,7 @@ impl SubmissionApi {
         if copied != bytes || spool.as_file().metadata()?.len() != bytes {
             return Err(Error::Invalid);
         }
-        let asset = self.worker.store.finish_reserved_discord_import(
+        let Some(asset) = self.worker.store.finish_reserved_discord_import(
             p,
             op,
             &identity,
@@ -623,9 +641,12 @@ impl SubmissionApi {
             Some(i.revision),
             &gate,
             None,
-        )?;
+        )?
+        else {
+            return Ok(LinkImport::TooLong);
+        };
         self.record(p, &i, &asset)?;
-        Ok(asset)
+        Ok(LinkImport::Imported(asset))
     }
     pub fn reviewed_receipt(&self, p: &Principal, op: Uuid, asset: Uuid) -> Result<String> {
         let i = self.intent(p, op)?;

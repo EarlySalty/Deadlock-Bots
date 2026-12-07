@@ -298,6 +298,11 @@ impl Store {
     pub fn admits_new(&self) -> bool {
         self.new_admission
     }
+    pub fn admit_import(&self, bytes: u64) -> Result<()> {
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        self.require_disk_admission(&s, bytes)
+    }
     fn require_disk(&self, additional: u64) -> Result<()> {
         if !self.new_admission {
             return Err(Error::Storage);
@@ -1077,6 +1082,7 @@ impl Store {
             store: self.clone(),
             file: Some(file),
             id,
+            max_duration_ms: None,
         })
     }
 
@@ -1104,7 +1110,9 @@ impl Store {
             None,
             crate::scan::ScanPolicy::Legacy,
             None,
-        )
+            None,
+        )?
+        .ok_or(Error::Storage)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reserved_discord_import(
@@ -1117,7 +1125,7 @@ impl Store {
         revision: Option<u64>,
         gate: &dyn Gate,
         lease: Option<&str>,
-    ) -> Result<Asset> {
+    ) -> Result<Option<Asset>> {
         if spool.store.root != self.root {
             return Err(Error::Forbidden);
         }
@@ -1133,6 +1141,7 @@ impl Store {
             Some(spool.id),
             crate::scan::ScanPolicy::ReputationRequired,
             None,
+            spool.max_duration_ms,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1166,7 +1175,9 @@ impl Store {
             Some(spool.id),
             policy,
             None,
-        )
+            None,
+        )?
+        .ok_or(Error::Storage)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_reserved_web_import(
@@ -1196,7 +1207,9 @@ impl Store {
             Some(spool.id),
             policy,
             Some(source_created_at),
-        )
+            None,
+        )?
+        .ok_or(Error::Storage)
     }
     #[allow(clippy::too_many_arguments)]
     fn finish_import_inner(
@@ -1212,7 +1225,8 @@ impl Store {
         reservation: Option<Uuid>,
         scan_policy: crate::scan::ScanPolicy,
         source_created_at: Option<String>,
-    ) -> Result<Asset> {
+        max_duration_ms: Option<u64>,
+    ) -> Result<Option<Asset>> {
         let check = Check {
             principal: p,
             action: Action::Import,
@@ -1234,6 +1248,9 @@ impl Store {
         }
         self.scan_file(path, &sha, size, scan_policy)?;
         let native = probe.verify(path, Kind::Original)?;
+        if max_duration_ms.is_some_and(|max| native.duration_ms.is_none_or(|d| d > max)) {
+            return Ok(None);
+        }
         let staged = self.stage(path, &sha, size)?;
         let _lock = self.lock()?;
         let mut s = self.state()?;
@@ -1253,7 +1270,7 @@ impl Store {
                     || v.scan_policy == Some(scan_policy))
                 && v.source_created_at == source_created_at
             {
-                Ok(v.asset.clone())
+                Ok(Some(v.asset.clone()))
             } else {
                 Err(Error::Conflict)
             };
@@ -1298,7 +1315,7 @@ impl Store {
             },
         );
         self.save(&s)?;
-        Ok(a)
+        Ok(Some(a))
     }
     pub fn open(&self, gate: Arc<dyn Gate>, access: Access, expires: u64) -> Result<GuardedReader> {
         if expires <= now() || expires > now() + 300 {
@@ -1840,8 +1857,12 @@ pub(crate) struct ReservedSpool {
     store: Store,
     file: Option<tempfile::NamedTempFile>,
     id: Uuid,
+    max_duration_ms: Option<u64>,
 }
 impl ReservedSpool {
+    pub(crate) fn bound_duration(&mut self, max_ms: u64) {
+        self.max_duration_ms = Some(max_ms);
+    }
     pub(crate) fn as_file_mut(&mut self) -> &mut File {
         self.file
             .as_mut()

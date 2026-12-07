@@ -571,11 +571,21 @@ impl Binding {
     }
 }
 impl Binding {
+    async fn intent_configuration(
+        &self,
+        actor: &Actor,
+        scope: Option<Uuid>,
+    ) -> Result<intent::Configuration, PortError> {
+        Ok(match scope {
+            Some(g) => intent::configuration_reimport(&self.policy.runtime.pool, actor, g).await?,
+            None => intent::configuration(&self.policy.runtime.pool, actor).await?,
+        })
+    }
     fn link_imports(&self, cfg: &intent::Configuration) -> bool {
         cfg.allow_link && cfg.allow_upload && self.policy.runtime.worker.store.admits_new()
     }
     async fn link_status(&self, p: &e::Principal, op: Uuid) -> Result<Status, PortError> {
-        let failure = link_import::ensure(&self.policy.runtime.pool, &p.guild_id, op).await?;
+        let failure = link_import::failure_code(&self.policy.runtime.pool, &p.guild_id, op).await?;
         Ok(Status {
             operation_id: op,
             phase: if failure.is_some() {
@@ -600,10 +610,7 @@ impl SubmissionPort for Binding {
         scope: Option<Uuid>,
     ) -> Result<Configuration, PortError> {
         let actor = self.policy.actor(&principal(actor)).await?;
-        let cfg = match scope {
-            Some(g) => intent::configuration_reimport(&self.policy.runtime.pool, &actor, g).await?,
-            None => intent::configuration(&self.policy.runtime.pool, &actor).await?,
-        };
+        let cfg = self.intent_configuration(&actor, scope).await?;
         let links = self.link_imports(&cfg);
         let url: String = sqlx::query_scalar(
             "SELECT license_url FROM community_clips.discord_config WHERE guild_id=$1",
@@ -638,7 +645,8 @@ impl SubmissionPort for Binding {
                         self.api
                             .providers
                             .supports_creator(e::ingress::Provider::Twitch, id)
-                    }) {
+                    })
+            {
                 vec![web::Provider::Twitch]
             } else {
                 vec![]
@@ -655,6 +663,7 @@ impl SubmissionPort for Binding {
         let actor = self.policy.actor(&principal(actor)).await?;
         let cfg = self.configuration(&actor, scope).await?;
         web::validate(&i, &cfg)?;
+        let links = self.link_imports(&self.intent_configuration(&actor, scope).await?);
         let proof = attestation(&i);
         let op = i.operation_id;
         let source = match i.source {
@@ -664,9 +673,7 @@ impl SubmissionPort for Binding {
                 bytes: size_bytes.parse::<i64>().map_err(|_| Error::Invalid)?,
                 sha256,
             },
-            web::Source::Link { provider, url } if cfg.providers.contains(&web::Provider::Youtube) => {
-                link_import::source(provider, &url)?
-            }
+            web::Source::Link { provider, url } if links => link_import::source(provider, &url)?,
             web::Source::Link {
                 provider: web::Provider::Twitch,
                 url,

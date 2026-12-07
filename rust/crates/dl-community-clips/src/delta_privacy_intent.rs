@@ -268,17 +268,24 @@ async fn require_purpose(
     actor: &str,
     creator: &str,
 ) -> Result<(), Error> {
+    if purpose_denied(tx, guild, actor, creator).await? {
+        return Err(Error::Rights);
+    }
+    Ok(())
+}
+pub async fn purpose_denied(
+    conn: &mut sqlx::PgConnection,
+    guild: &str,
+    actor: &str,
+    creator: &str,
+) -> Result<bool, Error> {
     let id = actor
         .strip_prefix("discord:")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| *n > 0)
         .ok_or(Error::Forbidden)?;
-    let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL)) OR EXISTS(SELECT 1 FROM community_clips.erasure_blocks WHERE guild_id=$2 AND subject_hash IN(community_clips.subject_hash($3),community_clips.subject_hash($4)))")
-      .bind(id).bind(guild).bind(actor).bind(creator).fetch_one(&mut **tx).await.map_err(db)?;
-    if denied {
-        return Err(Error::Rights);
-    }
-    Ok(())
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND (opted_out OR deleted_at IS NOT NULL)) OR EXISTS(SELECT 1 FROM community_clips.erasure_blocks WHERE guild_id=$2 AND subject_hash IN(community_clips.subject_hash($3),community_clips.subject_hash($4)))")
+      .bind(id).bind(guild).bind(actor).bind(creator).fetch_one(conn).await.map_err(db)
 }
 async fn creator_for(
     tx: &mut Transaction<'_, Postgres>,
@@ -549,8 +556,16 @@ async fn begin_scoped(
       actor_key_version,actor_binding,creator_key_version,creator_binding,rights_binding,actor_id,creator_id,input,reimport_generation,created_at)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
 .bind(guild).bind(op).bind(cfg.revision).bind(expires_epoch).bind(av).bind(atag).bind(cv).bind(ctag).bind(rights)
-      .bind(&who).bind(creator).bind(serde_json::to_value(input).map_err(|_|Error::Invalid)?).bind(generation).bind(created_at)
+      .bind(&who).bind(creator).bind(serde_json::to_value(&input).map_err(|_|Error::Invalid)?).bind(generation).bind(created_at)
       .execute(&mut *tx).await.map_err(db)?;
+    if let Source::Link {
+        provider,
+        source_id,
+        canonical_uri,
+    } = &input.source
+    {
+        super::link_queue::create(&mut tx, guild, op, provider, source_id, canonical_uri).await?;
+    }
     let row = read(&mut tx, guild, op).await?.ok_or(Error::NotFound)?;
     let result = status_row(&mut tx, guild, op, &who, row).await?;
     tx.commit().await.map_err(db)?;

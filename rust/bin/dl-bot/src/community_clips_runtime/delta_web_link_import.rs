@@ -1,10 +1,10 @@
-use super::{a, e, intent, me, response, web, Binding, Error, PortError};
+use super::{a, e, intent, me, media, response, web, Binding, Error, PortError};
 use a::submission::link_queue as queue;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, State},
-    http::HeaderMap,
-    response::Response,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{post, put},
     Json, Router,
 };
@@ -30,8 +30,12 @@ pub(super) fn source(provider: web::Provider, url: &str) -> Result<intent::Sourc
     Ok(intent::link_source(name, &reference.source_id)?)
 }
 
-pub(super) async fn ensure(pool: &PgPool, guild: &str, op: Uuid) -> Result<Option<String>, Error> {
-    queue::ensure(pool, guild, op).await
+pub(super) async fn failure_code(
+    pool: &PgPool,
+    guild: &str,
+    op: Uuid,
+) -> Result<Option<String>, Error> {
+    queue::failure(pool, guild, op).await
 }
 
 fn live(b: &Binding) -> Result<(&PgPool, &str), Error> {
@@ -43,6 +47,9 @@ fn live(b: &Binding) -> Result<(&PgPool, &str), Error> {
 
 async fn claim_job(b: &Binding) -> Result<Value, Error> {
     let (pool, guild) = live(b)?;
+    if !b.policy.runtime.worker.store.admits_new() {
+        return Ok(json!({"job":null}));
+    }
     let Some(job) = queue::claim(pool, guild).await? else {
         return Ok(json!({"job":null}));
     };
@@ -108,41 +115,98 @@ async fn spool(b: &Binding, body: Body, length: u64) -> Result<std::fs::File, Er
     Ok(reader)
 }
 
-async fn deliver(b: &Binding, op: Uuid, headers: &HeaderMap, body: Body) -> Result<Value, Error> {
+enum Refusal {
+    Api(Error),
+    TooLarge,
+}
+
+impl From<Error> for Refusal {
+    fn from(e: Error) -> Self {
+        Self::Api(e)
+    }
+}
+
+fn refused(result: Result<Value, Refusal>) -> Response {
+    match result {
+        Ok(v) => response(Ok(v)),
+        Err(Refusal::Api(e)) => response(Err(e)),
+        Err(Refusal::TooLarge) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"code":"too_large","message":"original exceeds the policy limit","request_id":Uuid::new_v4().to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn admitted(b: &Binding, length: u64) -> Result<bool, Error> {
+    let store = b.policy.runtime.worker.store.clone();
+    if !store.admits_new() {
+        return Ok(false);
+    }
+    Ok(
+        tokio::task::spawn_blocking(move || store.admit_import(length))
+            .await
+            .map_err(|_| Error::Storage)?
+            .is_ok(),
+    )
+}
+
+async fn deliver(b: &Binding, op: Uuid, headers: &HeaderMap, body: Body) -> Result<Value, Refusal> {
     let (pool, guild) = live(b)?;
     let token = header(headers, "X-Lease-Token")?;
     queue::lease_hash(token)?;
     let length = header(headers, "Content-Length")?
         .parse::<u64>()
         .ok()
-        .filter(|n| *n > 0 && *n <= b.policy.runtime.worker.store.max_upload())
+        .filter(|n| *n > 0)
         .ok_or(Error::Invalid)?;
-    let actor = queue::leased_actor(pool, guild, op, token).await?;
+    let lease = queue::leased(pool, guild, op, token).await?;
+    let limit = lease
+        .max_upload_bytes
+        .min(b.policy.runtime.worker.store.max_upload());
+    if length > limit {
+        queue::settle(pool, guild, op, token, Some("too_large")).await?;
+        return Err(Refusal::TooLarge);
+    }
+    if !admitted(b, length).await? {
+        queue::release(pool, guild, op, token).await?;
+        return Err(Error::Storage.into());
+    }
     let p = e::Principal {
         guild_id: guild.to_owned(),
-        actor_id: actor,
+        actor_id: lease.actor,
     };
     let mut file = spool(b, body, length).await?;
     let api = b.api.clone();
-    let imported = tokio::task::spawn_blocking(move || api.import_link(&p, op, length, &mut file))
-        .await
-        .map_err(|_| Error::Storage)?;
+    let max_ms = MAX_DURATION_SECONDS * 1000;
+    let imported =
+        tokio::task::spawn_blocking(move || api.import_link(&p, op, length, max_ms, &mut file))
+            .await
+            .map_err(|_| Error::Storage)?;
     match imported {
-        Ok(asset) => {
+        Ok(media::LinkImport::Imported(asset)) => {
             queue::settle(pool, guild, op, token, None).await?;
             Ok(json!({"asset_ref":asset.asset_ref}))
         }
-        Err(err @ (e::Error::Invalid | e::Error::Limit)) => {
+        Ok(media::LinkImport::TooLong) => {
+            queue::settle(pool, guild, op, token, Some("too_long")).await?;
+            Err(Error::Media.into())
+        }
+        Ok(media::LinkImport::Capacity) | Err(e::Error::Busy) => {
+            queue::release(pool, guild, op, token).await?;
+            Err(Error::Storage.into())
+        }
+        Err(e::Error::Invalid | e::Error::Limit) => {
             queue::settle(pool, guild, op, token, Some("media_rejected")).await?;
-            Err(me(err))
+            Err(Error::Media.into())
         }
         Err(err @ (e::Error::Forbidden | e::Error::NotFound | e::Error::Conflict)) => {
             queue::settle(pool, guild, op, token, Some("expired")).await?;
-            Err(me(err))
+            Err(me(err).into())
         }
-        Err(err) => {
+        Err(err @ (e::Error::Storage | e::Error::Provider)) => {
             queue::retry(pool, guild, op, token).await?;
-            Err(me(err))
+            Err(me(err).into())
         }
     }
 }
@@ -153,7 +217,7 @@ async fn original(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    response(deliver(&b, op, &headers, body).await)
+    refused(deliver(&b, op, &headers, body).await)
 }
 
 #[derive(Deserialize)]
