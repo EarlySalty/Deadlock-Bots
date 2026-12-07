@@ -1,6 +1,6 @@
 const status = document.querySelector('#status');
 const rights = {active: ['Freigegeben', 'ok'], pending: ['Wird geprüft', 'wait'], revoked: ['Zurückgezogen', 'off'], blocked: ['Gesperrt', 'off']};
-const grantStates = {active: ['Aktiv', 'ok'], revoked: ['Widerrufen', 'off'], pending: ['Ausstehend', 'wait']};
+const grantStates = {active: ['Aktiv', 'ok'], revoked: ['Widerrufen', 'off']};
 const modes = {manual: 'Freigabe für einzelne Clips', auto: 'Automatische Freigabe'};
 const say = (text, tone = '') => { status.textContent = text; status.dataset.tone = tone; };
 async function request(path, options = {}) {
@@ -44,10 +44,26 @@ function actionButton(label, question, run) {
   b.addEventListener('click', async () => {
     if (!confirm(question)) return;
     b.disabled = true;
-    try { await run(); await load(); say('Erledigt. Dein Widerruf ist erfasst.', 'ok'); }
-    catch { b.disabled = false; say('Das hat nicht geklappt. Bitte lade die Seite neu und prüfe den Stand.', 'error'); }
+    try { await run(); }
+    catch { b.disabled = false; say('Das hat nicht geklappt. Bitte versuche es noch einmal.', 'error'); return; }
+    try { await load(); say('Erledigt. Dein Widerruf ist erfasst.', 'ok'); }
+    catch { say('Dein Widerruf ist erfasst. Die Liste konnte nicht neu geladen werden, bitte lade die Seite neu.', 'ok'); }
   });
   return b;
+}
+function clipTitle(c) {
+  const title = typeof c.title === 'string' ? c.title.trim() : '';
+  if (title) return title;
+  const date = dateText(c.created_at);
+  return date ? 'Clip vom ' + date : 'Clip ohne Titel';
+}
+function clipMeta(c) {
+  const date = typeof c.title === 'string' && c.title.trim() ? dateText(c.created_at) : '';
+  const links = uses(c.uses);
+  if (!date) return links;
+  const meta = links || Object.assign(document.createElement('div'), {className: 'ccs-row-meta'});
+  meta.prepend(date, links ? ' · ' : '');
+  return meta;
 }
 function uses(list) {
   const urls = (Array.isArray(list) ? list : []).filter(u => { try { return new URL(u).protocol === 'https:'; } catch { return false; } });
@@ -70,10 +86,10 @@ async function load() {
   const post = (path, body) => request(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf_token}, body: JSON.stringify({...body, key: crypto.randomUUID()})});
   const clips = Array.isArray(data?.usages) ? data.usages : [];
   const grants = Array.isArray(data?.grants) ? data.grants : [];
-  document.querySelector('#clip-rows').replaceChildren(...clips.map((c, i) => {
+  document.querySelector('#clip-rows').replaceChildren(...clips.map(c => {
     const state = rights[c.rights] || ['Unbekannt', 'off'];
-    const action = c.rights === 'active' ? actionButton('Zurückziehen', 'Diesen Clip wirklich zurückziehen? Er wird danach nicht mehr verwendet.', () => post('self/withdraw/' + encodeURIComponent(c.clip_id), {revision: c.revision})) : null;
-    return row('Clip ' + (i + 1), uses(c.uses), state, action);
+    const action = c.rights === 'active' || c.rights === 'pending' ? actionButton('Zurückziehen', 'Diesen Clip wirklich zurückziehen? Er kommt danach in kein neues Video.', () => post('self/withdraw/' + encodeURIComponent(c.clip_id), {revision: c.revision})) : null;
+    return row(clipTitle(c), clipMeta(c), state, action);
   }));
   document.querySelector('#grant-rows').replaceChildren(...grants.map(g => {
     const state = grantStates[g.status] || ['Unbekannt', 'off'];
@@ -88,7 +104,6 @@ async function load() {
   say('');
 }
 load().catch(e => {
-  if (e.status === 403) { document.querySelector('#empty').hidden = false; say(''); return; }
   if (e.status === 401) { say('Bitte melde dich mit Discord an.'); return; }
   say('Deine Clips konnten gerade nicht geladen werden. Bitte versuche es gleich noch einmal.', 'error');
 });

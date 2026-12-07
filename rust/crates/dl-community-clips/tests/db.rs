@@ -87,6 +87,7 @@ async fn legacy_self_projection_denies_unverified_restore_but_preserves_safety()
     let open = central.self_community(&a).await.unwrap();
     assert_eq!(open["grants"][0]["grant_id"], serde_json::json!(grant));
     assert_eq!(open["usages"][0]["clip_id"], serde_json::json!(clip));
+    assert_eq!(open["usages"][0]["title"], serde_json::json!("synthetic"));
 
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT community_clips.lock_privacy_fence()")
