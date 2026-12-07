@@ -64,8 +64,9 @@ export async function transfer(file, session, port, onProgress=()=>{}) {
 }
 export const EDITORIAL={inbox:'Eingang',saved:'Gemerkt',selected:'Ausgewählt',used:'Verwendet',rejected:'Aussortiert'};
 export const RIGHTS={pending:['Rechte ausstehend','warn'],revoked:['Rechte zurückgezogen','bad'],blocked:['Gesperrt','bad']};
-export const PROJECT_STATE={draft:'Entwurf',preparing:'Vorbereitung',editing:'Schnitt',review:'Prüfung',ready:'Fertig',publishing:'Wird veröffentlicht',published:'Veröffentlicht'};
+export const PROJECT_STATE={draft:'Entwurf',preparing:'Vorbereitung',editing:'Schnitt',review:'Prüfung',ready:'Fertig',publishing:'Wird veröffentlicht',published:'Veröffentlicht',blocked:'Gesperrt'};
 export const PUBLICATION_STATE={queued:'In Warteschlange',uploading:'Wird hochgeladen',processing:'Wird verarbeitet',private:'Privat hochgeladen',ready_to_publish:'Bereit',public:'Öffentlich',failed:'Fehlgeschlagen',uncertain:'Status unklar',cancelled:'Abgebrochen'};
+export const ASSET={metadata:['Wird verarbeitet','warn'],fetching:['Wird verarbeitet','warn'],failed:['Fehlgeschlagen','bad'],archived:['Archiviert'],deleted:['Gelöscht','bad']};
 export const VISIBILITY={private:'Privat',unlisted:'Nicht gelistet',public:'Öffentlich'};
 export function duration(ms){if(!Number.isFinite(ms)||ms<=0)return '';const s=Math.round(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
 export function day(value){const d=new Date(value);return Number.isNaN(d.getTime())?'':d.toLocaleDateString('de-DE');}

@@ -1,7 +1,8 @@
 const $=id=>document.getElementById(id);
 const el=(tag,t,attrs={})=>{const x=document.createElement(tag);if(t!=null)x.textContent=String(t);for(const [k,v] of Object.entries(attrs))x.setAttribute(k,v);return x;};
 const chip=(t,tone)=>el('span',t,tone?{class:'chip','data-tone':tone}:{class:'chip'});
-const ISSUE={dead_letters:'Fehlgeschlagene Aufträge',rights_incidents:'Offene Rechte-Sperren',uncertain:'Unklare Discord-Nachrichten',rights_gate:'Rechteprüfung hängt',visibility:'Sichtbarkeit nicht bestätigt',storage_budget:'Speicher fast voll',storage_unavailable:'Speicher nicht erreichbar',scan_unavailable:'Virenscan nicht verfügbar',unscanned_media:'Dateien noch nicht gescannt',quarantined_media:'Dateien in Quarantäne'};
+const ISSUE={dead_letters:'Fehlgeschlagene Aufträge',rights_incidents:'Offene Rechte-Sperren',uncertain:'Veröffentlichungen mit unklarem Stand',rights_gate:'Rechteprüfung hängt',visibility:'Sichtbarkeit nicht bestätigt',storage_budget:'Speicher fast voll',storage_unavailable:'Speicher nicht erreichbar',scan_unavailable:'Virenscan nicht verfügbar',unscanned_media:'Dateien noch nicht gescannt',quarantined_media:'Dateien in Quarantäne'};
+const KIND={'grant.revoked':'Rechte zurückgezogen','clip.blocked':'Clip gesperrt','project.blocked':'Projekt gesperrt','publication.failed':'Veröffentlichung fehlgeschlagen','publication.uncertain':'Veröffentlichung unklar','rights.incident':'Rechte-Sperre','operations.alert':'Betriebsproblem'};
 const DELIVERY={uncertain:['Zustellung unklar','warn'],dead_letter:['Nicht zugestellt','bad'],pending:['Wird zugestellt',null]};
 const guild=/^[1-9][0-9]{0,19}$/.test($('team').dataset.guild)?$('team').dataset.guild:null;
 let busy=false,epoch=0,timer;
@@ -31,7 +32,7 @@ function renderHealth(data){
  $('state').append(issues.length?chip(issues.length===1?'1 Problem':issues.length+' Probleme','bad'):chip('Alles in Ordnung','ok'));
  if(issues.length){const ul=el('ul',null,{class:'chips'});for(const k of issues){const li=el('li');li.append(chip(ISSUE[k],'bad'));ul.append(li);}$('issues').append(ul);}
  const h=data.health||{},s=data.storage||{};
- $('health').append(fact('In Warteschlange',h.queue_pending??0),fact('Fehlgeschlagen',h.dead_letters??0),fact('Unklar',h.uncertain??0));
+ $('health').append(fact('In Warteschlange',h.queue_pending??0),fact('Fehlgeschlagen',h.dead_letters??0),fact('Veröffentlichung unklar',h.uncertain??0));
  const used=Number(s.guild_reserved_bytes),total=Number(s.guild_budget_bytes);
  if(Number.isFinite(used)&&total>0){
   const share=Math.min(1,used/total),m=el('div',null,{class:'meter','data-tone':share>=0.9?'warn':'ok',role:'img','aria-label':Math.round(share*100)+' Prozent belegt'}),bar=el('span');bar.style.width=(share*100).toFixed(1)+'%';m.append(bar);
@@ -40,11 +41,12 @@ function renderHealth(data){
 }
 function renderAlerts(data,csrf,n){
  const open=data.alerts.filter(a=>!a.acknowledged_at),done=data.alerts.filter(a=>a.acknowledged_at);
- $('count').append(open.length?chip(open.length+' offen','warn'):chip('Keine offen'));
+ const total=Number.isSafeInteger(data.health?.unacknowledged)?data.health.unacknowledged:open.length;
+ $('count').append(total?chip(total+' offen','warn'):chip('Keine offen'));
  if(!data.alerts.length){const li=el('li');li.append(el('p','Keine Meldungen. Neue Meldungen erscheinen hier automatisch.',{class:'hint'}));$('alerts').append(li);return;}
  for(const a of [...open,...done]){
   const li=el('li'),line=el('div',null,{class:'line'}),text=el('span');
-  text.append(el('strong',ISSUE[a.code]||'Team-Meldung'),document.createTextNode(' · '+when(a.created_at)));
+  text.append(el('strong',ISSUE[a.code]||KIND[a.kind]||'Meldung'),document.createTextNode(' · '+when(a.created_at)));
   const right=el('div',null,{class:'row-actions'});
   const d=DELIVERY[a.delivery];if(d)right.append(chip(d[0],d[1]));
   if(a.acknowledged_at)right.append(chip('Gesehen','ok'));
