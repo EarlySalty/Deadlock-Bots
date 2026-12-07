@@ -161,6 +161,12 @@ fn response<T: Serialize>(result: Result<T, PortError>) -> Response {
             .into_response(),
     }
 }
+pub(in crate::community_clips_runtime) fn member_error(err: e::Error) -> Error {
+    match err {
+        e::Error::Provider | e::Error::Storage | e::Error::Busy => Error::Storage,
+        _ => Error::Forbidden,
+    }
+}
 pub(in crate::community_clips_runtime) async fn fresh_actor(
     runtime: &Runtime,
     session: VerifiedSession,
@@ -181,10 +187,7 @@ pub(in crate::community_clips_runtime) async fn fresh_actor(
         .members
         .fresh(&runtime.guild, id)
         .await
-        .map_err(|e| match e {
-            e::Error::Provider | e::Error::Storage | e::Error::Busy => Error::Storage,
-            _ => Error::Forbidden,
-        })?;
+        .map_err(member_error)?;
     actor.roles = m
         .roles
         .into_iter()

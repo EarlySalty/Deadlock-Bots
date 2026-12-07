@@ -92,7 +92,7 @@ function reviewRow(r,canApprove,web){
  meta.append(node('span',facts));
  const chips=node('div',null,{class:'chips'});
  chips.append(r.reviewed?chip('Geprüft','ok'):chip('Offen','warn'));
- if(web&&r.reviewed)chips.append(chip('Wartet auf Einreicher'));
+ if(web&&r.reviewed)chips.append(chip('Wird übernommen'));
  meta.append(chips);li.append(meta);
  const actions=node('div',null,{class:'row-actions'});
  let media=null;

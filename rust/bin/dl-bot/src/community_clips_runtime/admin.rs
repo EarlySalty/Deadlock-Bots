@@ -960,9 +960,10 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
             .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
     let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
         match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
-            Ok(binding) => {
-                binding.map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>)
-            }
+            Ok(binding) => binding.map(|b| {
+                b.spawn_finalizer();
+                Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>
+            }),
             Err(_) => {
                 tracing::warn!("CCS web submission unavailable; safety retained");
                 None

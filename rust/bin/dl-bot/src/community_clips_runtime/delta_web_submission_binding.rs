@@ -570,7 +570,85 @@ impl Binding {
         Self::phase(op, Phase::Accepted, bytes)
     }
 }
+const FINALIZE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const FINALIZE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const FINALIZE_BATCH: i64 = 20;
+type Backoff = std::collections::HashMap<Uuid, (u32, std::time::Instant)>;
 impl Binding {
+    async fn submitter(&self, op: Uuid) -> Result<(Actor, Option<Uuid>), Error> {
+        let runtime = &self.policy.runtime;
+        let row: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT actor_id,reimport_generation FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
+            .bind(&runtime.guild).bind(op).fetch_optional(&runtime.pool).await.map_err(db)?;
+        let (actor_id, generation) = row.ok_or(Error::NotFound)?;
+        let actor_id = actor_id.ok_or(Error::Rights)?;
+        let id = actor_id
+            .strip_prefix("discord:")
+            .filter(|x| e::snowflake(x))
+            .ok_or(Error::Rights)?;
+        let actor = Actor {
+            guild_id: Snowflake::try_from(runtime.guild.clone()).map_err(|_| Error::Storage)?,
+            discord_user_id: Some(Snowflake::try_from(id.to_owned()).map_err(|_| Error::Rights)?),
+            actor_id: CreatorId::try_from(actor_id).map_err(|_| Error::Rights)?,
+            creator_id: None,
+            roles: Vec::new(),
+            member: false,
+            dashboard_read: false,
+            auto_eligible: false,
+        };
+        Ok((actor, generation))
+    }
+    pub(super) async fn finalize_reviewed(&self, op: Uuid) -> Result<Status, PortError> {
+        let (submitter, scope) = self.submitter(op).await?;
+        intent::require_session_scope(&self.policy.runtime.pool, &submitter, op, scope).await?;
+        let actor = self.policy.actor(&principal(&submitter)).await?;
+        match self.snapshot(&principal(&actor), op).await? {
+            (intent::Status::Pending(s), Some((asset, bytes, true))) => {
+                self.finalize(&actor, op, *s, asset, bytes).await
+            }
+            (intent::Status::Pending(_), _) => Err(Error::Rights.into()),
+            (intent::Status::Accepted { .. }, _) => Self::phase(op, Phase::Accepted, 0),
+        }
+    }
+    async fn reviewed_pending(&self, skip: &[Uuid]) -> Result<Vec<Uuid>, Error> {
+        sqlx::query_scalar("SELECT i.operation_id FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND i.revision=w.intent_revision AND w.reviewed_at IS NOT NULL AND w.consumed_at IS NULL AND NOT (i.operation_id=ANY($2)) AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY w.reviewed_at,i.operation_id LIMIT $3")
+            .bind(&self.policy.runtime.guild)
+            .bind(skip)
+            .bind(FINALIZE_BATCH)
+            .fetch_all(&self.policy.runtime.pool)
+            .await
+            .map_err(db)
+    }
+    async fn finalize_round(&self, backoff: &mut Backoff) {
+        let now = std::time::Instant::now();
+        backoff.retain(|_, (_, at)| *at > now);
+        let skip: Vec<Uuid> = backoff.keys().copied().collect();
+        let ops = match self.reviewed_pending(&skip).await {
+            Ok(ops) => ops,
+            Err(_) => {
+                tracing::warn!("CCS reviewed submission sweep unavailable");
+                return;
+            }
+        };
+        for op in ops {
+            if let Err(err) = self.finalize_reviewed(op).await {
+                let attempts = backoff.get(&op).map_or(0, |(n, _)| *n).saturating_add(1);
+                backoff.insert(op, (attempts, now + finalize_delay(attempts)));
+                tracing::warn!(operation = %op, attempts, reason = finalize_reason(&err), "CCS reviewed submission not finalized");
+            }
+        }
+    }
+    pub(super) fn spawn_finalizer(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut clock = tokio::time::interval(FINALIZE_EVERY);
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut backoff = Backoff::new();
+            loop {
+                clock.tick().await;
+                me.finalize_round(&mut backoff).await;
+            }
+        });
+    }
     async fn intent_configuration(
         &self,
         actor: &Actor,
@@ -837,6 +915,20 @@ impl SubmissionPort for Binding {
         self.status(&actor, op, scope).await
     }
 }
+fn finalize_delay(attempts: u32) -> std::time::Duration {
+    FINALIZE_EVERY
+        .saturating_mul(2u32.saturating_pow(attempts.min(6)))
+        .min(FINALIZE_BACKOFF_MAX)
+}
+fn finalize_reason(err: &PortError) -> &'static str {
+    match err {
+        PortError::Busy => "media_busy",
+        PortError::Limit => "limit",
+        PortError::Contract(Error::Storage) => "unavailable",
+        PortError::Contract(Error::Forbidden | Error::Unauthenticated) => "submitter_not_member",
+        PortError::Contract(_) => "refused",
+    }
+}
 fn response(result: Result<Value, Error>) -> Response {
     match result {
         Ok(v) => Json(json!({"data":v})).into_response(),
@@ -970,7 +1062,14 @@ async fn approve(
         tx.commit().await.map_err(db)?;
         let auth=b.authority.clone();
         e::pg::spawn_blocking_scoped(move||auth.approve_review(&p,op,asset)).await.map_err(|_|Error::Storage)?.map_err(me)?;
-        Ok(json!({"reviewed":true,"accepted":false}))
+        let accepted = match b.finalize_reviewed(op).await {
+            Ok(status) => status.phase == Phase::Accepted,
+            Err(err) => {
+                tracing::warn!(operation = %op, reason = finalize_reason(&err), "CCS reviewed submission left for the sweep");
+                false
+            }
+        };
+        Ok(json!({"reviewed":true,"accepted":accepted}))
     }.await;
     response(result)
 }

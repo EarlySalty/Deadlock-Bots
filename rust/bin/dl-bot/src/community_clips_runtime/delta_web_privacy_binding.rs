@@ -118,12 +118,13 @@ impl PrivacyControl for PrivacyBinding {
         let id = self.subject(actor)?;
         let fresh_reimport_member = scope.is_some()
             && self.0.active()
-            && self
-                .0
-                .members
-                .fresh(&self.0.guild, &id.to_string())
-                .await
-                .is_ok();
+            && match self.0.members.fresh(&self.0.guild, &id.to_string()).await {
+                Ok(_) => true,
+                Err(err) => match super::delta_web_submit::member_error(err) {
+                    Error::Storage => return Err(Error::Storage),
+                    _ => false,
+                },
+            };
         let (mut tx, subjects) = self.link_fence(actor).await?;
         sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
             .execute(&mut *tx)
@@ -326,10 +327,7 @@ impl PrivacyControl for PrivacyBinding {
                     .members
                     .fresh(&self.0.guild, &id.to_string())
                     .await
-                    .map_err(|e| match e {
-                        e::Error::Provider => Error::Storage,
-                        _ => Error::Forbidden,
-                    })?;
+                    .map_err(super::delta_web_submit::member_error)?;
                 let (mut tx, subjects) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, None).await?;
                 if subjects.len() != 2 {
@@ -388,10 +386,7 @@ impl PrivacyControl for PrivacyBinding {
                     .members
                     .fresh(&self.0.guild, &id.to_string())
                     .await
-                    .map_err(|e| match e {
-                        e::Error::Provider => Error::Storage,
-                        _ => Error::Forbidden,
-                    })?;
+                    .map_err(super::delta_web_submit::member_error)?;
                 let accepted = dl_central_db::dm_optout::confirm_dm_opt_in(
                     &self.0.pool,
                     id as u64,

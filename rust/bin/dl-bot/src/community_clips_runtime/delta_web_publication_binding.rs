@@ -31,10 +31,7 @@ impl PublicationBinding {
             .members
             .fresh(&self.0.guild, id)
             .await
-            .map_err(|e| match e {
-                e::Error::Provider => Error::Storage,
-                _ => Error::Forbidden,
-            })?;
+            .map_err(super::delta_web_submit::member_error)?;
         Ok((id.to_owned(), m.roles))
     }
 }
