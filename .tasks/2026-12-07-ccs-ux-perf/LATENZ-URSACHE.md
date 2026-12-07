@@ -25,10 +25,12 @@ Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and
 - `Members::fresh` was the only membership API. "Fresh" was used for both meanings: "must be live for a write" and "must be the current member for a read". Nothing offered a cheaper verified read.
 - `host_guard` and `verified_guard` forced `no-store` on every response including immutable JS, so the browser re-fetched every module on every load, each paying the Discord call.
 - The precedent `MEMBER_RECHECK_WINDOW = 60s` in `dl-community-clips-media/src/pg.rs` already accepted a 60 s window for media, but the web path never reused it.
+- A `tokio::task_local` does not cross `spawn_blocking`. The media API and the review previews run their authority checks in `spawn_blocking` plus `Handle::block_on`, so a request scope set only in the async task was invisible there and `fresh` silently fell back to a live Discord call.
 
 ## Layer 3: why nobody noticed
 
 - Local and test runs use a stub `Members`, so the Discord round trip never appears in tests.
+- The first scope test only checked the async path; nothing asserted that a member check inside `spawn_blocking` sees the scope. `request_scope_crosses_spawn_blocking_and_block_on` in `member_cache.rs` now guards that contract.
 - No latency metric exists for the editorial host; Caddy logs durations but nothing reads them.
 - With one user the bucket rarely overflows. The tails appear only when several requests of one page load land in the same second.
 
@@ -37,19 +39,21 @@ Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and
 | Site | Status |
 |---|---|
 | `session` middleware (every editorial request) | Fixed: GET/HEAD use the cache, other methods stay live. |
-| `fresh_actor` / `authorized` in review.rs, delta_web_vote_routes.rs, delta_web_submit.rs, delta_web_submission_binding.rs, delta_web_publication_binding.rs, delta_web_privacy_binding.rs | Fixed: `fresh` inside a request returns the member the session middleware verified for the same user in the same request (`task_local` scope). No second Discord call. |
+| `fresh_actor` / `authorized` in review.rs, delta_web_vote_routes.rs, delta_web_submit.rs, delta_web_submission_binding.rs, delta_web_publication_binding.rs, delta_web_privacy_binding.rs | Fixed: `fresh` inside a request returns the member the session middleware verified for the same guild and user in the same request (`task_local` scope `REQUEST_MEMBER` in `dl-community-clips-media/src/pg.rs`). No second Discord call. |
+| Blocking media paths: `api.rs` `run` (preview, export, upload, sign, redeem), review.rs preview (`ReviewGate::allowed` via `block_on`), review.rs accept (scan proof, `approve_deadlock`, submission receipt), delta_web_submission_binding.rs preview, approve and `media_call`, c_media_wiring.rs submission receipt, team.rs storage health, delta_web_link_import.rs | Fixed: `spawn_blocking` did not carry the task-local, so `pg.rs` `member()` and `ReviewGate::allowed` called Discord live from the blocking thread. All request-path blocking calls now go through `e::pg::spawn_blocking_scoped`, which re-enters the scope with `sync_scope`, so every `block_on` future on that thread sees the request member. Paths without a session member (link import lease, public host) capture nothing and stay live. |
+| Background `spawn_blocking` (a_media_consumer.rs, fanout.rs, mod.rs import and startup) | Not a request path: no scope exists, member checks there stay live. |
 | `owner.rs` `permission_tx` | Fixed the same way. GET additionally no longer takes `lock_privacy_fence` or `FOR UPDATE`. |
 | `owner.rs` `assign` (looks up another user) | Stays live by design: different user, write path. |
-| `pg.rs` media `member()` | Uses the request scope when called in the request task. The `block_on` receipt write at line 427 stays live by design (write). |
+| `pg.rs` media `member()` and the receipt write `fresh` | Use the request scope through `spawn_blocking_scoped`. For POST, PATCH and other writes the scoped member is the live result the middleware fetched in this same request, so writes still get a live check. |
 | `membership_slots` semaphore (16, `try_acquire`) returning 503 Provider | Pressure removed by cache hits; behaviour unchanged. |
 | `dl-discord` adapter `get_member` users elsewhere | Already prefer the serenity cache; not this pattern. |
 
 ## Fix
 
-- `member_cache.rs`: per-user cache, single-flight per user, TTL `COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS` (default 60, range 1 to 300), successes only. Provider and Forbidden results are never cached.
-- Invalidation: `Runtime::watch_members` drops the entry on Discord role gained/removed, member remove and ban; a lagged event stream clears all entries. Events are best effort (role events need the old member in the serenity cache). The TTL is the hard bound: a revoked role takes effect at the latest after 60 s on read paths and immediately on every write.
+- `member_cache.rs`: per-user cache with one leader lookup per user, TTL `COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS` (registered in `CommunityClipsOptions` and the settings catalog, default 60, range 1 to 300, values outside fall back to 60), successes only. Concurrent waiters receive the leader's result, errors included, so a slow Discord costs one lookup timeout per page load, not one per request. The map lock is a short std mutex: `store` and `invalidate` never wait for a remote call. Generations come from one process-wide counter, so a slot recreated after eviction never matches a generation captured before it. Live `fresh` results are stored only for users that already have a slot from an editorial GET, so public-host lookups cannot fill the map and evict editorial entries.
+- Invalidation: `Runtime::watch_members` drops the entry on Discord role gained/removed, member remove and ban; a lagged event stream clears all entries. Events are best effort (role events need the old member in the serenity cache). The configured TTL is the hard bound: a revoked role takes effect on read paths at the latest after that TTL (60 s by default, at most 300 s) and immediately on every write.
 - Static assets: pages reference `./a/<content-hash>/<asset>`. Those responses carry `Cache-Control: private, max-age=31536000, immutable` and stay behind the same session and guild check. HTML and unversioned paths stay `no-store`. The `CacheableAsset` response marker is the only exemption from the `no-store` guards.
-- One-round owner data: `GET /community-clips/owner/overview` (safety router, so it also answers while the studio is disabled) returns `config`, `uncertain`, `dlq` and `permissions`, each as `{state: ok|empty|error|forbidden, data}`. Config, uncertain and dlq need `safety_owner`; permissions needs `roles.manage` via `check_subject`, so a non-owner role manager gets only that section. 403 only when neither applies. The four reads run concurrently inside one request and share the one member check of the session middleware. Measured live DB execution for all four: 0.5 to 3 ms total. `directory` stays a separate request (it lives on W3's branch).
+- One-round owner data: `GET /community-clips/owner/overview` (safety router, so it also answers while the studio is disabled) returns `config`, `uncertain`, `dlq` and `permissions`, each as `{state: ok|empty|error|forbidden, data}`. Config, uncertain and dlq need `safety_owner`; permissions needs `roles.manage` via `check_subject`, so a non-owner role manager gets only that section. A database error in the owner check puts config, uncertain and dlq in `error`, not `forbidden`. A permissions `Storage` error puts that section in `error`; any other permissions refusal (forbidden, unauthenticated, missing settings row) is `forbidden`. Status: a confirmed owner or a permission holder gets 200; a user who is neither gets 403; when the owner check or the permissions check failed transiently and no section is authorized, the endpoint answers 503 instead of guessing 403. The four reads run concurrently inside one request and share the one member check of the session middleware. Measured live DB execution for all four: 0.5 to 3 ms total. `directory` stays a separate request (it lives on W3's branch).
 - Client side (`ops.mjs`, `studio.mjs`) is W3 territory and W3 is still editing those files. The one-round client loading and the vanishing-section fix are commit `fb9baf7d` on branch `feat/ccs-ux-perf-ops` (on top of W3's `91400acc`), handed to W3 to fold in. They are not part of `feat/ccs-ux-perf`.
 
 ## Vanishing "Explizite Rollenberechtigungen"
@@ -84,15 +88,15 @@ Unauthenticated requests on the same host answer in 1 to 3 ms, so Caddy, TLS and
 
 ## After: server side
 
-- Local (harness): studio data round 686 ms to 353 ms; ops page first full render 2.7 s to 1.1 s at the same mock latencies.
+- The client timings from the harness (studio data round 686 ms to 353 ms, ops page first full render 2.7 s to 1.1 s) belong to commit `fb9baf7d` on `feat/ccs-ux-perf-ops`, not to this branch. This branch changes only the server side.
 - Before, live Caddy `ddc.access.log` (all CCS 200s up to 2026-12-07 noon): static p50 298 / p95 590 / max 1026 ms; API p50 349 / p95 1011 / max 2891 ms.
-- After, warm (cache hit, every GET after the first per user per minute): Caddy and axum floor 1 to 3 ms + session SQL 0.14 ms + in-memory hit + handler SQL (overview 0.5 to 3 ms measured live). Expected well under 50 ms for static and under 30 ms for API.
-- After, cold (first GET per user per minute, or after a role event): one Discord call, 240 to 350 ms, shared by all parallel requests of that page load (single flight per user), so a page load pays it once instead of 5 to 8 times and never hits the 5/s bucket. Cold HTML can still be about 300 ms; the p95 target holds because cold requests are one per user per minute.
-- Cached GET path on the server: session lookup (0.14 ms execution) + in-memory member hit + the existing per-route DB queries. The Discord round trip (240 to 350 ms) is gone from every GET after the first per user per minute.
+- After, warm (cache hit, every GET after the first per user per TTL, including media previews and review previews through the scoped blocking calls): Caddy and axum floor 1 to 3 ms + session SQL 0.14 ms + in-memory hit + handler SQL (overview 0.5 to 3 ms measured live). Expected well under 50 ms for static and under 30 ms for API.
+- After, cold (first GET per user per TTL, or after a role event): one Discord call, 240 to 350 ms, shared by all parallel requests of that page load (one leader per user, waiters share its result or error), so a page load pays it once instead of 5 to 8 times. Writes still make one live call each. Cold HTML can still be about 300 ms; the p95 target holds because cold requests are one per user per TTL.
+- Cached GET path on the server: session lookup (0.14 ms execution) + in-memory member hit + the existing per-route DB queries. The Discord round trip (240 to 350 ms) is gone from every editorial GET after the first per user per TTL, media and review previews included.
 - Live after-numbers need the deploy, which the integrator does. Same routes, same Caddy log:
 
 ```bash
 sudo -n cat /var/log/caddy/ddc.access.log | python3 -c 'import sys,json;[print(int(j["duration"]*1000),j["status"],j["request"]["uri"]) for j in map(json.loads,sys.stdin) if "community-clips" in j["request"]["uri"]]' | tail -80
 ```
 
-Targets: static under 50 ms, HTML and API p95 under 300 ms. The first GET per user per minute still pays one Discord call.
+Targets: static under 50 ms, HTML and API p95 under 300 ms. The first GET per user per TTL still pays one Discord call.
