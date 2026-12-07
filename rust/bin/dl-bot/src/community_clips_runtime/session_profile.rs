@@ -294,6 +294,7 @@ mod db_tests {
 
         assert!(sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,display_name) VALUES('123','long','504','sha256:'||repeat('0',64),repeat('x',33))").execute(pool).await.is_err());
         assert!(sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,avatar_hash) VALUES('123','bad','505','sha256:'||repeat('0',64),'../x')").execute(pool).await.is_err());
+        assert!(sqlx::query("INSERT INTO community_clips.admin_sessions(guild_id,session_hash,discord_id,csrf_token,member_roles) VALUES('123','role','506','sha256:'||repeat('0',64),ARRAY['01'])").execute(pool).await.is_err());
 
         let registered: i64 = sqlx::query_scalar("SELECT count(*) FROM core.privacy_field_registry WHERE schema_name='community_clips' AND table_name='admin_sessions' AND column_name IN ('display_name','avatar_hash','member_roles') AND retention_action='expire_with_domain' AND erasure_action='delete_row_on_user_delete'")
             .fetch_one(pool)
