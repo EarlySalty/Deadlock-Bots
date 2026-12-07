@@ -1093,12 +1093,6 @@ mod tests {
         Ok(())
     }
 
-    /// Overwrites haengen nicht nur an Kanaelen: die Plus-Kategorie traegt
-    /// ihren @everyone-Deny selbst. Wurde die Kategorie im selben Lauf erst
-    /// angelegt, muss der Overwrite auf die echte Kategorie-ID umgeschrieben
-    /// werden. Ohne das ginge er an eine synthetische ID, Discord antwortet
-    /// 404, der Lauf meldet `skipped_target_gone` und die Kategorie stuende
-    /// ohne Deny da, also fuer alle sichtbar.
     #[tokio::test]
     #[ignore = "braucht CENTRAL_TEST_DSN/DATABASE_URL/DEADLOCK_CENTRAL_DSN"]
     async fn create_apply_remappt_overwrites_auf_neu_angelegten_kategorien() -> anyhow::Result<()> {

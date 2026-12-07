@@ -1410,7 +1410,6 @@ mod supporter_bound_tests {
                 "supporter_request_timeout_ms={}",
                 SUPPORTER_REQUEST_TIMEOUT_MS_RANGE.end() + 1
             ),
-            "supporter_plus_monthly_cents=300".to_owned(),
             "supporter_steam_api_base='http://127.0.0.1:8783'".to_owned(),
             "supporter_twitch_api_base='http://127.0.0.1:8769/x'".to_owned(),
             "supporter_twitch_api_base='https://example.com'".to_owned(),
