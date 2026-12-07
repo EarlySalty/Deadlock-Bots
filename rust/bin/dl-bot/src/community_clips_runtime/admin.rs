@@ -614,7 +614,7 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         match h
             .runtime
             .members
-            .verified(&h.runtime.guild, &id, req.method())
+            .verified(&h.runtime.guild, &id, needs_live_member(&req))
             .await
         {
             Ok(m) => Some(m),
@@ -658,6 +658,18 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
         Some(m) => super::member_scope(h.runtime.guild.clone(), id, m, next.run(req)).await,
         None => next.run(req).await,
     }
+}
+#[derive(Clone, Copy)]
+struct WritesOnGet;
+async fn writes_on_get(mut req: Request, next: Next) -> Response {
+    req.extensions_mut().insert(WritesOnGet);
+    next.run(req).await
+}
+fn needs_live_member(req: &Request) -> bool {
+    !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) || req.extensions().get::<WritesOnGet>().is_some()
 }
 async fn self_guard(mut req: Request, next: Next) -> Response {
     let Some(mut s) = req.extensions().get::<VerifiedSession>().cloned() else {
@@ -1075,7 +1087,8 @@ fn build_with_web(
         open = open.merge(super::youtube_connect::redirect_refusals(
             &runtime,
             super::youtube_connect::callback_router(runtime.clone())
-                .layer(middleware::from_fn_with_state(h.clone(), session)),
+                .layer(middleware::from_fn_with_state(h.clone(), session))
+                .layer(middleware::from_fn(writes_on_get)),
         ));
     }
     Ok(open
@@ -1155,6 +1168,45 @@ mod youtube_callback_router_tests {
         let cookie = format!("{}={token}", host.session_cookie());
         assert_login_redirect(&get(router, Some(cookie)).await);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+#[cfg(test)]
+mod live_member_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn probe(router: Router, method: axum::http::Method) -> String {
+        let r = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri("/x")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        r.headers()["x-live"].to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn get_routes_that_write_and_all_mutations_need_a_live_member() {
+        let plain = Router::new().route(
+            "/x",
+            axum::routing::any(|req: Request| async move {
+                [("x-live", needs_live_member(&req).to_string())]
+            }),
+        );
+        let marked = plain.clone().layer(middleware::from_fn(writes_on_get));
+        assert_eq!(probe(plain.clone(), axum::http::Method::GET).await, "false");
+        assert_eq!(
+            probe(plain.clone(), axum::http::Method::HEAD).await,
+            "false"
+        );
+        assert_eq!(probe(plain, axum::http::Method::POST).await, "true");
+        assert_eq!(probe(marked.clone(), axum::http::Method::GET).await, "true");
+        assert_eq!(probe(marked, axum::http::Method::POST).await, "true");
     }
 }
 #[cfg(test)]

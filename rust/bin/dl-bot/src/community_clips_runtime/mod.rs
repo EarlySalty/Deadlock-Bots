@@ -39,10 +39,9 @@ impl Members {
         &self,
         guild: &str,
         discord_id: &str,
-        method: &axum::http::Method,
+        live: bool,
     ) -> e::Result<e::pg::Member> {
-        use axum::http::Method;
-        if !matches!(*method, Method::GET | Method::HEAD) {
+        if live {
             return e::pg::Members::fresh(self, guild, discord_id).await;
         }
         if guild != self.guild || !e::snowflake(discord_id) {
@@ -105,13 +104,9 @@ impl e::pg::Members for Members {
                 return Ok(m);
             }
         }
-        let generation = self.cache.generation(discord_id);
-        let started = std::time::Instant::now();
-        let m = self.live(guild, discord_id).await?;
-        if let Some(generation) = generation {
-            self.cache.store(discord_id, generation, started, &m);
-        }
-        Ok(m)
+        self.cache
+            .observe_live(discord_id, || self.live(guild, discord_id))
+            .await
     }
 }
 #[derive(Clone)]

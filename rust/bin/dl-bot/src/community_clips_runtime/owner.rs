@@ -23,12 +23,16 @@ async fn safety_owner_checked(r: &Runtime, s: &VerifiedSession) -> Result<Option
     let allowed=sqlx::query_scalar::<_,bool>("SELECT owner_id=$2 AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash('discord:'||$2)) FROM community_clips.guild_settings WHERE guild_id=$1").bind(&r.guild).bind(id).fetch_optional(&r.pool).await.map_err(|_| ())?;
     Ok(allowed.unwrap_or(false).then(|| id.to_owned()))
 }
-async fn safety_owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
-    safety_owner_checked(r, s).await.ok().flatten()
+async fn safety_owner(r: &Runtime, s: &VerifiedSession) -> Result<String, Response> {
+    match safety_owner_checked(r, s).await {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err(denied()),
+        Err(()) => Err(unavailable()),
+    }
 }
-async fn owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
+async fn owner(r: &Runtime, s: &VerifiedSession) -> Result<String, Response> {
     if !r.active() {
-        return None;
+        return Err(denied());
     }
     let id = safety_owner(r, s).await?;
     let on = sqlx::query_scalar::<_, bool>(
@@ -37,9 +41,15 @@ async fn owner(r: &Runtime, s: &VerifiedSession) -> Option<String> {
     .bind(&r.guild)
     .fetch_optional(&r.pool)
     .await
-    .ok()
-    .flatten()?;
-    on.then_some(id)
+    .map_err(|_| unavailable())?;
+    if on == Some(true) {
+        Ok(id)
+    } else {
+        Err(denied())
+    }
+}
+fn unavailable() -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 fn denied() -> Response {
     StatusCode::FORBIDDEN.into_response()
@@ -62,8 +72,9 @@ async fn configure(
     Extension(s): Extension<VerifiedSession>,
     Json(c): Json<Config>,
 ) -> Response {
-    let Some(owner) = owner(&r, &s).await else {
-        return denied();
+    let owner = match owner(&r, &s).await {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
     };
     let (Ok(guild), Ok(sub), Ok(ann)) = (
         r.guild.parse::<u64>(),
@@ -153,8 +164,9 @@ async fn panel(
     Extension(s): Extension<VerifiedSession>,
     Json(p): Json<Panel>,
 ) -> Response {
-    let Some(owner) = owner(&r, &s).await else {
-        return denied();
+    let owner = match owner(&r, &s).await {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
     };
     let links = Arc::new(discord_clips::pg_authority::PgVerifiedLinks {
         pool: r.pool.clone(),
@@ -200,8 +212,9 @@ async fn confirm(
     Extension(s): Extension<VerifiedSession>,
     Json(c): Json<Confirm>,
 ) -> Response {
-    let Some(owner) = safety_owner(&r, &s).await else {
-        return denied();
+    let owner = match safety_owner(&r, &s).await {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
     };
     let rec = discord_clips::reconcile::Reconciler {
         pool: &r.pool,
@@ -233,8 +246,9 @@ async fn retire_panel(
     State(r): State<Runtime>,
     Extension(s): Extension<VerifiedSession>,
 ) -> Response {
-    let Some(owner) = owner(&r, &s).await else {
-        return denied();
+    let owner = match owner(&r, &s).await {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
     };
     let rec = discord_clips::reconcile::Reconciler {
         pool: &r.pool,
@@ -246,8 +260,8 @@ async fn retire_panel(
     }
 }
 async fn dlq(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if safety_owner(&r, &s).await.is_none() {
-        return denied();
+    if let Err(refusal) = safety_owner(&r, &s).await {
+        return refusal;
     }
     match dlq_items(&r).await {
         Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
@@ -267,8 +281,9 @@ async fn retry(
     Path(id): Path<Uuid>,
     Json(v): Json<Retry>,
 ) -> Response {
-    let Some(owner) = safety_owner(&r, &s).await else {
-        return denied();
+    let owner = match safety_owner(&r, &s).await {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
     };
     let Ok(mut tx) = r.pool.begin().await else {
         return conflict();
@@ -300,8 +315,8 @@ async fn retry(
     StatusCode::NO_CONTENT.into_response()
 }
 async fn config(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if safety_owner(&r, &s).await.is_none() {
-        return denied();
+    if let Err(refusal) = safety_owner(&r, &s).await {
+        return refusal;
     }
     match config_data(&r).await {
         Ok(v) => Json(json!({"data":v})).into_response(),
@@ -312,8 +327,8 @@ async fn config_data(r: &Runtime) -> Result<Value, sqlx::Error> {
     sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('revision',g.revision,'config',to_jsonb(d)-'guild_id','panel',to_jsonb(p)-'guild_id') FROM community_clips.guild_settings g LEFT JOIN community_clips.discord_config d USING(guild_id) LEFT JOIN community_clips.discord_panels p USING(guild_id) WHERE g.guild_id=$1").bind(&r.guild).fetch_one(&r.pool).await
 }
 async fn uncertain(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    if safety_owner(&r, &s).await.is_none() {
-        return denied();
+    if let Err(refusal) = safety_owner(&r, &s).await {
+        return refusal;
     }
     match uncertain_items(&r).await {
         Ok(items) => Json(json!({"data":{"items":items}})).into_response(),
@@ -601,8 +616,8 @@ async fn replace_permissions(
     Json(v): Json<PermissionChange>,
 ) -> Response {
     use a::contract::Error;
-    if safety_owner(&r, &s).await.is_none() {
-        return denied();
+    if let Err(refusal) = safety_owner(&r, &s).await {
+        return refusal;
     }
     if v.revision < 0 || v.permissions.len() > 256 {
         return permission_error(Error::Invalid);

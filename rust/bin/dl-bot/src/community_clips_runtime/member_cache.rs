@@ -169,6 +169,24 @@ impl MemberCache {
             .map(|s| s.generation)
     }
 
+    pub(super) async fn observe_live<F, Fut>(
+        &self,
+        discord_id: &str,
+        fetch: F,
+    ) -> e::Result<e::pg::Member>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = e::Result<e::pg::Member>>,
+    {
+        let generation = self.generation(discord_id);
+        let started = Instant::now();
+        let member = fetch().await?;
+        if let Some(generation) = generation {
+            self.store(discord_id, generation, started, &member);
+        }
+        Ok(member)
+    }
+
     pub(super) fn store(
         &self,
         discord_id: &str,
@@ -486,7 +504,22 @@ mod tests {
     #[tokio::test]
     async fn live_results_for_unknown_users_do_not_take_slots() {
         let cache = MemberCache::new(Duration::from_secs(60));
+        let fetched = cache
+            .observe_live("14", || async { Ok(member("live")) })
+            .await;
+        assert!(fetched.is_ok_and(|m| m.roles == member("live").roles));
         assert!(cache.generation("14").is_none());
         assert!(cache.slots.lock().is_ok_and(|s| s.is_empty()));
+        let _ = cache
+            .get_or_fetch("15", || async { Ok(member("old")) })
+            .await;
+        let _ = cache
+            .observe_live("15", || async { Ok(member("new")) })
+            .await;
+        assert!(matches!(
+            cache.get_or_fetch("15", || async { Err(e::Error::Provider) }).await,
+            Ok(m) if m.roles == member("new").roles
+        ));
+        assert!(cache.slots.lock().is_ok_and(|s| s.len() == 1));
     }
 }
