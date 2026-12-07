@@ -143,13 +143,33 @@ async fn link_snapshot_finalizes_as_upload_through_consume_trigger() {
         &op.to_string(),
         op,
         &input,
-        resolved,
+        resolved.clone(),
         &attestation,
         &Reviewed { asset },
     )
     .await
     .unwrap();
     let clip: Uuid = serde_json::from_value(result["clip_id"].clone()).unwrap();
+    let replay = submission::submit_attested(
+        pool,
+        &a,
+        &op.to_string(),
+        op,
+        &input,
+        resolved,
+        &attestation,
+        &Reviewed { asset },
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay["clip_id"], result["clip_id"]);
+    assert_eq!(replay["grant_id"], result["grant_id"]);
+    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM community_clips.guild_clips WHERE guild_id='123'),(SELECT count(*) FROM community_clips.grant_events WHERE guild_id='123' AND idempotency_key=$1)")
+        .bind(format!("submission:{op}"))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 1));
     let stored: (String, String, String) = sqlx::query_as("SELECT provider,source_id,asset FROM community_clips.guild_clips WHERE guild_id='123' AND clip_id=$1")
         .bind(clip)
         .fetch_one(pool)

@@ -821,7 +821,9 @@ async fn withdraw(
         revision: v.revision,
     };
     match self_command(&h, &s, &v.key, command).await {
-        Ok(result) => Json(serde_json::json!({"data":{"revision":result["revision"]}})).into_response(),
+        Ok(result) => {
+            Json(serde_json::json!({"data":{"revision":result["revision"]}})).into_response()
+        }
         Err(a::contract::Error::Storage) => unavailable(),
         Err(_) => fail(),
     }
@@ -1375,6 +1377,89 @@ mod historical_grant_tests {
         assert!(historical_grant(pool, "123", "501").await.unwrap());
         assert!(!historical_grant(pool, "123", "503").await.unwrap());
         assert!(!historical_grant(pool, "456", "501").await.unwrap());
+    }
+
+    fn session(guild: &str, discord: &str) -> Actor {
+        let id = CreatorId::try_from(format!("discord:{discord}")).unwrap();
+        Actor {
+            guild_id: Snowflake::try_from(guild.to_owned()).unwrap(),
+            actor_id: id.clone(),
+            discord_user_id: Some(Snowflake::try_from(discord.to_owned()).unwrap()),
+            creator_id: Some(id),
+            roles: vec![],
+            member: false,
+            dashboard_read: false,
+            auto_eligible: false,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn self_page_and_revoke_reach_twitch_grants_of_the_verified_link_only() {
+        use super::delta_web_control::{PrivacyCommand, PrivacyControl as _};
+        use super::delta_web_privacy_binding::PrivacyBinding;
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool();
+        setup(pool).await;
+        twitch_grant(pool).await;
+        let grant: uuid::Uuid = sqlx::query_scalar("SELECT grant_id FROM community_clips.effective_grants WHERE guild_id='123' AND creator_id='twitch:9876'").fetch_one(pool).await.unwrap();
+        sqlx::query("INSERT INTO core.discord_platform_connections(discord_id,platform,platform_user_id,platform_login,verified) VALUES(501,'twitch','9876','linked',false)").execute(pool).await.unwrap();
+        let root = std::env::temp_dir().join(format!("ccs-self-{}", uuid::Uuid::new_v4()));
+        let binding =
+            PrivacyBinding(super::Runtime::for_router_test(pool.clone(), "123", &root).unwrap());
+        let central = Central::new(pool.clone());
+        let member = session("123", "501");
+        let revoke = || PrivacyCommand::Revoke { grant_id: grant };
+        let unverified = binding.self_subjects(&member).await.unwrap();
+        assert_eq!(unverified, vec!["discord:501".to_owned()]);
+        assert!(matches!(
+            central.self_community_for(&member, &unverified).await,
+            Err(a::contract::Error::NotFound)
+        ));
+        let key = uuid::Uuid::new_v4();
+        assert!(binding.command(&member, key, revoke(), None).await.is_err());
+        sqlx::query(
+            "UPDATE core.discord_platform_connections SET verified=true WHERE discord_id=501",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let subjects = binding.self_subjects(&member).await.unwrap();
+        assert_eq!(
+            subjects,
+            vec!["discord:501".to_owned(), "twitch:9876".to_owned()]
+        );
+        assert!(matches!(
+            central.self_community(&member).await,
+            Err(a::contract::Error::NotFound)
+        ));
+        let page = central
+            .self_community_for(&member, &subjects)
+            .await
+            .unwrap();
+        assert_eq!(page["eligible"], serde_json::json!(true));
+        assert_eq!(page["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(page["grants"][0]["creator_id"], "twitch:9876");
+        assert!(matches!(
+            central.self_community_for(&member, &subjects[1..]).await,
+            Err(a::contract::Error::Forbidden)
+        ));
+        let stranger = session("123", "503");
+        let alone = binding.self_subjects(&stranger).await.unwrap();
+        assert!(matches!(
+            central.self_community_for(&stranger, &alone).await,
+            Err(a::contract::Error::NotFound)
+        ));
+        assert!(binding
+            .command(&stranger, key, revoke(), None)
+            .await
+            .is_err());
+        assert!(binding.self_subjects(&session("456", "501")).await.is_err());
+        binding.command(&member, key, revoke(), None).await.unwrap();
+        binding.command(&member, key, revoke(), None).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM community_clips.effective_grants WHERE guild_id='123' AND grant_id=$1").bind(grant).fetch_one(pool).await.unwrap();
+        assert_eq!(status, "revoked");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 #[cfg(test)]
