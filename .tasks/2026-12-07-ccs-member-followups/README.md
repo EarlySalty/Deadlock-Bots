@@ -1,0 +1,52 @@
+# CCS member follow-ups (2026-12-07)
+
+Branch `feat/ccs-member-followups-20261207`, base `origin/main` bcf1d5d8 (W4 merged). Worker: worker_gross. Integrator merges and deploys.
+
+## Scope and result
+
+1. Server-side finalize of reviewed stalled submissions: `delta_web_submission_binding.rs` `finalize_reviewed`, `finalize_round`, `spawn_finalizer` (60 s round, batch 20, backoff up to 30 min). Same path as client `/complete` (snapshot, finalize, `submit_attested` with key = operation), so a client completion and the server round replay to the same clip and grant. Guard: `tests/delta_link_submit.rs` replays `submit_attested` and asserts one clip, one grant event.
+2. Thumbnails on "Meine Clips": `GET /community-clips/self/poster/{clip_id}` cuts one JPEG frame (480 px wide, cap 512 KiB, `-ss 1` then `-ss 0`) from the stored original inside the probe sandbox (bwrap, `/input` bind, file protocol only). Served only through `OwnerGate`: Preview action, no lease, no revision, actor = session subject, clip and `sources.blob_ref` match, grant creator in the verified subjects, rights active, asset ready, grant active, not in `media_retired`. The reader checks the gate before and after the cut and keeps the gate error kind (Storage gives 503, negatives give 404). `self_community_for` adds `poster` per usage so the page only asks for posters that can exist. Landing hero: lives in the Website repo, not done here.
+3. self_community subject bug: see four layers below.
+4. Error-to-denial twins: `member_error` maps Provider, Storage and Busy to Storage (503) and everything else to Forbidden (403) in the privacy and publication bindings.
+5. Tests only where they guard a contract: finalize replay (item 1), linked Twitch self access and revoke (item 3), poster owner gate and flag (item 2, DB), poster bounded JPEG behind reader gate (item 2, media contract). Submit client tests belong to the Website repo.
+
+## Item 3: four layers
+
+- Mechanism (reproduced): `self_page_and_revoke_reach_twitch_grants_of_the_verified_link_only` shows `Central::self_community` returning NotFound for a Discord session whose verified Twitch link owns an active grant. The page filtered on `discord:<id>`, the grant is keyed `twitch:<id>`.
+- Why possible: the self routes passed the session creator straight into an exact-match store primitive (`self_community`, `revoke`, `withdraw_clip` compare `creator_id` exactly). Twitch-submitted clips get `twitch:` grants. Only `PrivacyBinding::link_fence` knew how to resolve the verified link.
+- Why nobody noticed: the existing `historical_grant` test used a `twitch:9876` actor that the session middleware never produces, and the owner account has no grants.
+- Where else: self status, self withdraw, self revoke (all now go through `PrivacyBinding` subjects, fixed); `service.rs` builds `twitch:` actors itself (correct); `editorial_api` is not mounted; `historical_grant` has its own verified join (correct); the new poster route uses the same subjects.
+
+Fix: `PrivacyBinding::self_subjects` returns `[discord:id, twitch:verified...]` under the link fence; `Central::self_community_for(actor, subjects)` requires `subjects[0]` = session creator and filters grants, usages and eligibility with `= ANY(subjects)`. Withdraw and revoke run through `PrivacyBinding::command`, which already scopes by subjects and replays by operation key.
+
+Closes `OFFENE-URSACHEN.md` row of 2026-12-07 (Deadlock-Bots, `self_community`) after deploy; the integrator ticks it.
+
+## Item 4 sweep exemptions
+
+- `delta_web_privacy_binding.rs` id parse `.ok()`: a malformed id is a real negative.
+- DM display `.ok()` falls back to the display text "unknown"; display only.
+- `consent_generation` `if let Ok(Some(..))`: display only, no decision.
+
+## Twin found outside the branch scope
+
+- `GuardedReader` `Read`/`Seek` (`dl-community-clips-media/src/store.rs` `ensure_authorized`) turns every gate error, including a Storage error, into `PermissionDenied`. The poster path no longer uses it. Streaming download callers still collapse a DB outage into a denial. Repo-review backlog item.
+
+## Visual check
+
+Local fixture (stubbed status, session and poster, live `ccs.css`/`tokens.css` from the Website repo, production CSP) in Moli 1.1.14 via CDP, screenshots `self-390.png` and `self-1280.png` in this folder. 390 px: thumb 96x54, side wraps under the lead, scrollWidth 390. 1280 px: thumb 112x63, one line per row. Poster 480 px decoded and faded in; 404 poster falls back to the film placeholder; clips without poster show the placeholder.
+
+Moli limit: images with `loading="lazy"` never resolve in Moli; the harness switched them to eager for the shot. Real-browser lazy loading is not proven by Moli.
+
+## Evidence
+
+- `cargo fmt --check -p dl-bot -p dl-community-clips -p dl-community-clips-media`: clean.
+- `clippy -p dl-bot -p dl-community-clips -p dl-community-clips-media --tests`: no warnings in touched code.
+- `test-db-run deadlock_test -- cargo-slot test -p dl-bot community_clips -- --include-ignored`: 43 passed.
+- `test-db-run deadlock_test -- cargo-slot test -p dl-community-clips -- --include-ignored`: all suites passed.
+- `cargo-slot test -p dl-community-clips-media --test contract`: 18 passed.
+
+## Deploy notes
+
+- No migration.
+- dl-bot restart. The finalizer spawns at user host start. The poster needs `/usr/bin/ffmpeg` and bwrap on the dl-bot host, the same as the existing probe.
+- Caddy already routes `/community-clips/self/*` to dl-bot; `self.css` is served by dl-bot under that prefix.
