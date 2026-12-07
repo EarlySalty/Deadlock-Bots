@@ -1,5 +1,5 @@
 import {mountPublicationControl} from './delta_web_control.mjs';
-import {Client,ApiError,guildFromPath,uuid,revision,mayEdit,usable,ordered,reorder,publishBody,description,transfer,EDITORIAL,RIGHTS,PROJECT_STATE,PUBLICATION_STATE,VISIBILITY,duration,day,when,bytes,targetLabel,studioTabs} from './api.mjs';
+import {Client,ApiError,guildFromPath,uuid,revision,mayEdit,usable,ordered,reorder,publishBody,description,transfer,EDITORIAL,RIGHTS,PROJECT_STATE,PUBLICATION_STATE,ASSET,VISIBILITY,duration,day,when,bytes,targetLabel,studioTabs} from './api.mjs';
 
 const $=id=>document.getElementById(id);
 const node=(tag,text,attrs={})=>{const e=document.createElement(tag);if(text!==undefined&&text!==null)e.textContent=String(text);for(const [k,v] of Object.entries(attrs)){if(v!==undefined&&v!==null)e.setAttribute(k,String(v));}return e;};
@@ -21,7 +21,7 @@ function canEdit(){return mayEdit(st.boot?.capabilities)&&!st.busy&&!st.pending&
 function canProject(){return !!st.context&&canEdit()&&mayEdit(st.boot?.capabilities,st.context.project);}
 function canMedia(){return canProject()&&st.boot?.capabilities?.download===true&&st.boot?.media_ready===true;}
 function problem(e){if(e instanceof ApiError){if(e.status===409)return 'Konflikt oder geänderte Rechte. Aktueller Stand geladen; Änderungen erneut prüfen.';if(e.status===401||e.status===403)return 'Zugriff oder Berechtigung fehlt.';if(e.status===404)return 'Objekt nicht verfügbar.';if(e.status===422)return 'Datei oder Eingabe nicht gültig.';return 'Anfrage fehlgeschlagen ('+e.status+').';}return 'Verbindung oder Eingabe prüfen.';}
-function lockOut(){st.epoch++;st.boot=null;api.csrf=null;st.context=null;st.clips=[];st.projects=[];st.selected.clear();st.mediaSessions.clear();st.itemDrafts.clear();st.pending=null;st.recoveredKey=remembered();st.dirty=false;st.stale=false;st.current=null;st.clipPages=1;st.projectPages=1;clear('clips');clear('projects');clear('project');clear('retry');clear('operations');$('content').hidden=true;$('mode').textContent='Kein Zugriff';}
+function lockOut(){st.epoch++;st.boot=null;api.csrf=null;st.context=null;st.clips=[];st.projects=[];st.selected.clear();st.mediaSessions.clear();st.itemDrafts.clear();st.pending=null;st.recoveredKey=remembered();st.dirty=false;st.stale=false;st.current=null;st.clipPages=1;st.projectPages=1;creators.clear();clear('clips');clear('projects');clear('project');clear('retry');clear('operations');$('content').hidden=true;$('mode').textContent='Kein Zugriff';}
 function report(e){status(problem(e));if(e instanceof ApiError&&[401,403].includes(e.status)){lockOut();}}
 async function command(path,method,body,after=()=>{},key=api.key()){
   if(!st.boot?.capabilities?.edit||st.busy||st.pending||st.recoveredKey||st.stale)return false;
@@ -116,6 +116,7 @@ function render(){
   renderClips();renderProjects();renderProject();renderRetry();restoreFocus(key);
 }
 function syncCreators(){
+  creators.clear();
   for(const c of st.clips)if(c.rights==='active'&&c.creator_id&&c.credit?.name&&c.credit.opt_out!==true)creators.set(c.creator_id,c.credit.name);
   const s=$('filters').elements.creator,current=st.filters.creator||'';
   s.replaceChildren(node('option','Alle',{value:''}),...[...creators].sort((a,b)=>a[1].localeCompare(b[1],'de')).map(([id,name])=>node('option',name,{value:id})));
@@ -132,7 +133,7 @@ function clipChips(c){
   const chips=box('div','chips'),active=c.rights==='active';
   chips.append(chip(EDITORIAL[c.editorial]||'Unbekannt',{saved:'ok',selected:'gold',used:'gold'}[c.editorial]));
   if(!active){const [t,tone]=RIGHTS[c.rights]||['Rechte unklar','bad'];chips.append(chip(t,tone));}
-  else if(c.asset!=='ready')chips.append(chip('Wird verarbeitet','warn'));
+  else if(c.asset!=='ready'){const [t,tone]=ASSET[c.asset]||['Medien unklar','bad'];chips.append(chip(t,tone));}
   if(active&&c.project_uses)chips.append(chip(c.project_uses===1?'In 1 Projekt':'In '+c.project_uses+' Projekten','warn'));
   if(active&&c.public_uses)chips.append(chip(c.public_uses+'× veröffentlicht','warn'));
   if(active)for(const t of c.tags||[])chips.append(chip('#'+t));
@@ -249,6 +250,7 @@ function renderProject(){
   for(const pub of x.publications)renderPublication(panel,pub,clips);
 }
 function publishGate(p,allReady){
+  if(p.state==='blocked')return 'Gesperrt. Dieses Projekt kann gerade nicht veröffentlicht werden.';
   if(p.state!=='ready')return 'Möglich, sobald das Projekt auf „Fertig“ steht.';
   if(!allReady)return 'Alle Clips im Video brauchen Rechte und fertige Medien.';
   if(!canMedia())return 'Gerade nicht möglich. Medien oder Berechtigung fehlen.';

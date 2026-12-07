@@ -12,8 +12,8 @@ const guild=location.pathname.match(/^\/community-clips\/([1-9][0-9]{0,19})\/ops
 const ownerMode=new URLSearchParams(location.search).has('owner');
 const ACTIONS=[['read','Ansehen'],['edit','Bearbeiten'],['review','Einreichungen prüfen'],['approve','Freigeben'],['export','Exportieren'],['upload','Hochladen'],['schedule','Planen'],['publish','Veröffentlichen'],['vote.manage','Abstimmungen verwalten'],['incident','Rechte sperren'],['team.read','Team-Meldungen lesen'],['team.ack','Meldungen bestätigen'],['operator.inspect','Betrieb einsehen'],['operator.resolve','Probleme klären'],['operator.retry','Erneut ausführen']];
 const EVENT={'team.alert':'Team-Meldung','discord.announce':'Discord-Ankündigung','creator.notify':'Nachricht an Einreicher','publication.public':'Veröffentlichungshinweis','retention.due':'Aufbewahrungsfrist'};
-const EFFECT={announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel'};
-let api,csrf,busy=false,epoch=0;
+const EFFECT={team:'Team-Meldung',announce:'Ankündigung',poll:'Abstimmung',panel:'Einreichungs-Panel'};
+let api,csrf,busy=false,epoch=0,timer;
 function status(t){$('status').textContent=t;}
 function reset(){for(const v of document.querySelectorAll('video')){v.removeAttribute('src');v.load();}$('content').replaceChildren();}
 async function request(path,body){
@@ -95,7 +95,7 @@ function settingsCard(v,dir){
   mutate('/community-clips/owner/config',body);
  };
  c.append(f);
- const panel=v.panel,current=panel&&panel.revision===v.revision;
+ const panel=v.panel,current=panel&&panel.config_revision===v.revision;
  const line=node('div',null,{class:'line'}),left=node('span');left.append(document.createTextNode('Einreichungs-Panel '),current?chip('Aktuell','ok'):chip(panel?'Veraltet':'Fehlt','warn'));line.append(left);
  if(!current)line.append(button('Panel veröffentlichen',()=>{if(confirm('Panel in Discord aktualisieren?'))mutate('/community-clips/owner/panel',{revision:v.revision});},'b b-go'));
  c.append(line);
@@ -123,6 +123,7 @@ function permissionCard(v,dir){
  add.onchange=()=>{const id=add.value;if(!id)return;const set=new Set(['read']);grants.set(id,set);rows.append(roleBlock(id,set));fillAdd();};
  fillAdd();addRow.append(add);
  if(!grants.size)rows.append(node('p','Noch keine Rolle freigeschaltet.',{class:'hint'}));
+ if(!dir)f.append(node('p','Rollenliste gerade nicht verfügbar. Bitte später neu laden.',{class:'warn'}));
  f.append(rows,addRow,node('button','Rechte speichern',{type:'submit',class:'b b-go'}));
  f.onsubmit=e=>{
   e.preventDefault();
@@ -195,5 +196,7 @@ async function refresh(){
   reset();for(const c of cards)$('content').append(c);
  }catch{if(n===epoch){reset();csrf=null;status('Laden fehlgeschlagen. Seite neu laden.');}}
 }
-if(guild){api=new Client(guild);document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();csrf=null;}else refresh();});await refresh();}
+const engaged=()=>$('content').contains(document.activeElement)||!!document.querySelector('#content video,#content input:checked');
+const poll=async()=>{if(!ownerMode&&!busy&&!document.hidden&&!engaged())await refresh();timer=setTimeout(poll,25000);};
+if(guild){api=new Client(guild);document.addEventListener('visibilitychange',()=>{if(document.hidden){epoch++;reset();csrf=null;}else refresh();});addEventListener('pagehide',()=>{epoch++;clearTimeout(timer);});await refresh();timer=setTimeout(poll,25000);}
 else status('Ungültiger Community-Pfad');

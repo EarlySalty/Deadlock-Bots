@@ -172,7 +172,7 @@ async fn studio_home(
     if !s.actor.member || s.actor.guild_id.as_str() != r.guild {
         return StatusCode::FORBIDDEN.into_response();
     }
-    axum::response::Redirect::to(&format!("/community-clips/{}/", r.guild)).into_response()
+    axum::response::Redirect::to(&super::admin::editorial_home(&r)).into_response()
 }
 async fn script(
     State(r): State<Runtime>,

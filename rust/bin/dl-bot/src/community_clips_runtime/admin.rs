@@ -19,6 +19,14 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
+pub(super) fn editorial_home(runtime: &Runtime) -> String {
+    if runtime.active() {
+        format!("/community-clips/{}/", runtime.guild)
+    } else {
+        "/community-clips/team/".into()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ReimportSession(pub Uuid);
 #[derive(Clone)]
@@ -454,11 +462,7 @@ async fn complete(
         return unavailable();
     }
     let destination = if h.editorial {
-        if h.runtime.active() {
-            format!("/community-clips/{}/", h.runtime.guild)
-        } else {
-            "/community-clips/team/".into()
-        }
+        editorial_home(&h.runtime)
     } else {
         match destination_key {
             "submit" => "/community-clips/submit/",

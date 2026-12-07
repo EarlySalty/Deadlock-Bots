@@ -598,10 +598,7 @@ async fn directory(State(r): State<Runtime>, Extension(s): Extension<VerifiedSes
             })
         })
         .collect();
-    let mut roles: Vec<_> = roles
-        .iter()
-        .filter(|role| role.id.get() != guild)
-        .collect();
+    let mut roles: Vec<_> = roles.iter().filter(|role| role.id.get() != guild).collect();
     roles.sort_by_key(|x| std::cmp::Reverse(x.position));
     let roles: Vec<Value> = roles
         .into_iter()

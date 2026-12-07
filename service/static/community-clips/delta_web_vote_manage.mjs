@@ -13,7 +13,8 @@ export function contestCommand(row,action){
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n;};
 const day=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleDateString('de-DE',{day:'numeric',month:'numeric',year:'numeric'});};
 const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';};
-const span=s=>{const d=Math.round(s/86400),h=Math.round(s/3600);return d>=1&&s%86400===0?d+(d===1?' Tag':' Tage'):h+(h===1?' Stunde':' Stunden');};
+const unit=(n,one,many)=>{const v=Math.round(n*10)/10;return v.toLocaleString('de-DE')+' '+(v===1?one:many);};
+const span=s=>s<3600?unit(Math.max(1,s/60),'Minute','Minuten'):s<86400?unit(s/3600,'Stunde','Stunden'):unit(s/86400,'Tag','Tage');
 const TIE={shared_rank:'Gleichstand teilt Platz',publication_position:'Gleichstand nach Reihenfolge'};
 const STATE={open:'Läuft',finalized:'Ausgewertet',cancelled:'Abgebrochen'};
 export function mountVoteManagement(parent,view,{mutate,confirmAction=globalThis.confirm}={}){
