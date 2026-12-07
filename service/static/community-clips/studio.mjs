@@ -116,7 +116,7 @@ function render(){
   renderClips();renderProjects();renderProject();renderRetry();restoreFocus(key);
 }
 function syncCreators(){
-  creators.clear();
+  if(!st.filters.creator)creators.clear();
   for(const c of st.clips)if(c.rights==='active'&&c.creator_id&&c.credit?.name&&c.credit.opt_out!==true)creators.set(c.creator_id,c.credit.name);
   const s=$('filters').elements.creator,current=st.filters.creator||'';
   s.replaceChildren(node('option','Alle',{value:''}),...[...creators].sort((a,b)=>a[1].localeCompare(b[1],'de')).map(([id,name])=>node('option',name,{value:id})));
