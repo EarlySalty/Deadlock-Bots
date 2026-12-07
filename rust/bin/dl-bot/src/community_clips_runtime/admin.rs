@@ -236,8 +236,13 @@ async fn host_guard(State(h): State<Host>, req: Request, next: Next) -> Response
     no_store(next.run(req).await)
 }
 fn no_store(mut r: Response) -> Response {
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if r.extensions()
+        .get::<a::dashboard::CacheableAsset>()
+        .is_none()
+    {
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     r.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),

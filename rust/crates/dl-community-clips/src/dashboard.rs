@@ -19,10 +19,11 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgListener, PgPool, Row};
 use std::{
     convert::Infallible,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -113,6 +114,10 @@ pub fn router(pool: PgPool, enabled: bool, media_ready: bool) -> Router {
         .route(&format!("{prefix}/receipts/{{key}}"), get(receipt))
         .route("/community-clips/{guild}/", get(page))
         .route("/community-clips/{guild}/{asset}", get(asset))
+        .route(
+            "/community-clips/{guild}/a/{version}/{asset}",
+            get(versioned_asset),
+        )
         .with_state(state);
     views
         .merge(crate::editorial_api::router(pool))
@@ -148,9 +153,14 @@ pub async fn verified_guard(mut req: Request, next: Next) -> Response {
     security(&mut r);
     r
 }
+#[derive(Clone, Copy, Debug)]
+pub struct CacheableAsset;
 fn security(r: &mut Response) {
+    let cacheable = r.extensions().get::<CacheableAsset>().is_some();
     let h = r.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !cacheable {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -339,11 +349,74 @@ async fn allowed(s: &Dashboard, guild: &str, session: &VerifiedSession) -> Resul
     Ok(())
 }
 const HTML: &str = include_str!("../../../../service/static/community-clips/index.html");
-const CSS: &str = include_str!("../../../../service/static/community-clips/studio.css");
-const JS: &str = include_str!("../../../../service/static/community-clips/studio.mjs");
 const OPS_HTML: &str = include_str!("../../../../service/static/community-clips/ops.html");
-const OPS_JS: &str = include_str!("../../../../service/static/community-clips/ops.mjs");
-const API: &str = include_str!("../../../../service/static/community-clips/api.mjs");
+const JS_MIME: &str = "text/javascript; charset=utf-8";
+const ASSETS: [(&str, &str, &str); 7] = [
+    (
+        "studio.css",
+        "text/css; charset=utf-8",
+        include_str!("../../../../service/static/community-clips/studio.css"),
+    ),
+    (
+        "studio.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/studio.mjs"),
+    ),
+    (
+        "ops.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/ops.mjs"),
+    ),
+    (
+        "api.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/api.mjs"),
+    ),
+    (
+        "delta_web_vote_manage.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/delta_web_vote_manage.mjs"),
+    ),
+    (
+        "delta_web_control.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/delta_web_control.mjs"),
+    ),
+    (
+        "delta_web_media_retry.mjs",
+        JS_MIME,
+        include_str!("../../../../service/static/community-clips/delta_web_media_retry.mjs"),
+    ),
+];
+static ASSET_VERSION: LazyLock<String> = LazyLock::new(|| {
+    let mut d = Sha256::new();
+    for (name, _, body) in ASSETS {
+        d.update(name.as_bytes());
+        d.update([0]);
+        d.update(body.as_bytes());
+        d.update([0]);
+    }
+    format!("{:x}", d.finalize())[..16].to_owned()
+});
+static INDEX_PAGE: LazyLock<String> = LazyLock::new(|| versioned_html(HTML));
+static OPS_PAGE: LazyLock<String> = LazyLock::new(|| versioned_html(OPS_HTML));
+fn versioned_html(html: &str) -> String {
+    ASSETS.iter().fold(html.to_owned(), |page, (name, _, _)| {
+        page.replace(
+            &format!("\"./{name}\""),
+            &format!("\"./a/{}/{name}\"", ASSET_VERSION.as_str()),
+        )
+    })
+}
+fn find_asset(name: &str) -> Option<(&'static str, &'static str)> {
+    ASSETS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, mime, body)| (*mime, *body))
+}
+fn html_response(body: &'static str) -> Response {
+    static_response("text/html; charset=utf-8", body)
+}
 fn static_response(mime: &'static str, body: &'static str) -> Response {
     let mut r = ([(header::CONTENT_TYPE, mime)], body).into_response();
     security(&mut r);
@@ -355,7 +428,7 @@ async fn page(
     Extension(session): Extension<VerifiedSession>,
 ) -> Response {
     match allowed(&s, &guild, &session).await {
-        Ok(()) => static_response("text/html; charset=utf-8", HTML),
+        Ok(()) => html_response(INDEX_PAGE.as_str()),
         Err(e) => response(Err(e)),
     }
 }
@@ -368,24 +441,72 @@ async fn asset(
         return response(Err(e));
     }
     match asset.as_str() {
-        "index.html" => static_response("text/html; charset=utf-8", HTML),
-        "studio.css" => static_response("text/css; charset=utf-8", CSS),
-        "studio.mjs" => static_response("text/javascript; charset=utf-8", JS),
-        "ops.html" => static_response("text/html; charset=utf-8", OPS_HTML),
-        "ops.mjs" => static_response("text/javascript; charset=utf-8", OPS_JS),
-        "api.mjs" => static_response("text/javascript; charset=utf-8", API),
-        "delta_web_vote_manage.mjs" => static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("../../../../service/static/community-clips/delta_web_vote_manage.mjs"),
-        ),
-        "delta_web_control.mjs" => static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("../../../../service/static/community-clips/delta_web_control.mjs"),
-        ),
-        "delta_web_media_retry.mjs" => static_response(
-            "text/javascript; charset=utf-8",
-            include_str!("../../../../service/static/community-clips/delta_web_media_retry.mjs"),
-        ),
+        "index.html" => html_response(INDEX_PAGE.as_str()),
+        "ops.html" => html_response(OPS_PAGE.as_str()),
+        name => match find_asset(name) {
+            Some((mime, body)) => static_response(mime, body),
+            None => response(Err(Error::NotFound)),
+        },
+    }
+}
+async fn versioned_asset(
+    State(s): State<Dashboard>,
+    Path((guild, version, asset)): Path<(String, String, String)>,
+    Extension(session): Extension<VerifiedSession>,
+) -> Response {
+    if let Err(e) = allowed(&s, &guild, &session).await {
+        return response(Err(e));
+    }
+    match find_asset(&asset) {
+        Some((mime, body)) if version == ASSET_VERSION.as_str() => cached_response(mime, body),
         _ => response(Err(Error::NotFound)),
+    }
+}
+fn cached_response(mime: &'static str, body: &'static str) -> Response {
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
+        ],
+        body,
+    )
+        .into_response();
+    r.extensions_mut().insert(CacheableAsset);
+    security(&mut r);
+    r
+}
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn relative_refs(text: &str) -> Vec<String> {
+        text.split(['"', '\''])
+            .filter_map(|part| part.strip_prefix("./"))
+            .filter(|p| p.ends_with(".mjs") || p.ends_with(".css"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn every_page_and_module_reference_resolves_under_the_versioned_path() {
+        let prefix = format!("a/{}/", ASSET_VERSION.as_str());
+        for page in [INDEX_PAGE.as_str(), OPS_PAGE.as_str()] {
+            let refs = relative_refs(page);
+            assert!(!refs.is_empty());
+            for r in refs {
+                let name = r
+                    .strip_prefix(&prefix)
+                    .unwrap_or_else(|| panic!("unversioned {r}"));
+                assert!(find_asset(name).is_some(), "{name}");
+            }
+        }
+        for (name, _, body) in ASSETS {
+            for r in relative_refs(body) {
+                assert!(find_asset(&r).is_some(), "{name} imports unregistered {r}");
+            }
+        }
     }
 }
