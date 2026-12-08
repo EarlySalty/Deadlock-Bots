@@ -1575,8 +1575,11 @@ mod historical_grant_tests {
             Some(asset)
         );
         use super::self_poster::owned_clip;
-        let owned = |guild: &'static str, actor: &'static str, asset: uuid::Uuid| {
-            owned_clip(pool, guild, actor, clip, asset)
+        let owned = |guild: &'static str, actor: &'static str, asset: uuid::Uuid| async move {
+            let fenced = owned_clip(pool, guild, actor, clip, asset, true).await?;
+            let snapshot = owned_clip(pool, guild, actor, clip, asset, false).await?;
+            assert_eq!(fenced, snapshot);
+            Ok::<bool, sqlx::Error>(fenced)
         };
         assert!(owned("123", "discord:501", asset).await.unwrap());
         assert!(!owned("123", "discord:502", asset).await.unwrap());

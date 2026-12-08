@@ -68,7 +68,7 @@ struct OwnerGate {
     handle: tokio::runtime::Handle,
 }
 impl OwnerGate {
-    fn decide(&self, c: &e::Check<'_>) -> e::Result<()> {
+    fn decide(&self, c: &e::Check<'_>, fenced: bool) -> e::Result<()> {
         if c.action != e::Action::Preview || c.lease.is_some() || c.revision.is_some() {
             return Err(e::Error::Forbidden);
         }
@@ -81,6 +81,7 @@ impl OwnerGate {
                 &c.principal.actor_id,
                 c.resource,
                 asset,
+                fenced,
             ))
             .map_err(|_| e::Error::Storage)?;
         if owned {
@@ -92,10 +93,10 @@ impl OwnerGate {
 }
 impl e::Gate for OwnerGate {
     fn allowed(&self, c: &e::Check<'_>) -> e::Result<()> {
-        self.decide(c)
+        self.decide(c, true)
     }
     fn recheck(&self, c: &e::Check<'_>) -> e::Result<()> {
-        self.decide(c)
+        self.decide(c, false)
     }
 }
 pub(super) async fn owned_clip(
@@ -104,6 +105,7 @@ pub(super) async fn owned_clip(
     actor: &str,
     clip: Uuid,
     asset: Uuid,
+    fenced: bool,
 ) -> Result<bool, sqlx::Error> {
     let Some(discord) = actor
         .strip_prefix("discord:")
@@ -113,12 +115,18 @@ pub(super) async fn owned_clip(
         return Ok(false);
     };
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
-        .execute(&mut *tx)
-        .await?;
-    let enabled: Option<bool> = sqlx::query_scalar(
-        "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
-    )
+    sqlx::query(if fenced {
+        "SELECT community_clips.lock_privacy_read_fence()"
+    } else {
+        "SET TRANSACTION READ ONLY"
+    })
+    .execute(&mut *tx)
+    .await?;
+    let enabled: Option<bool> = sqlx::query_scalar(if fenced {
+        "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE"
+    } else {
+        "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1"
+    })
     .bind(guild)
     .fetch_optional(&mut *tx)
     .await?;
@@ -211,12 +219,13 @@ pub(super) async fn cut(c: Cut, clip: Uuid) -> Poster {
             .await,
         );
     }
-    let Ok(Ok(_permit)) = tokio::time::timeout(POSTER_WAIT, CUTS.acquire()).await else {
+    let Ok(Ok(permit)) = tokio::time::timeout(POSTER_WAIT, CUTS.acquire()).await else {
         return Poster::Busy;
     };
     let sandbox = c.sandbox;
     let poster = outcome(
         e::pg::spawn_blocking_scoped(move || {
+            let _permit = permit;
             let mut reader = store.open(gate, access, e::store::now() + POSTER_LEASE_SECONDS)?;
             reader.poster(&sandbox).map(Arc::new)
         })
