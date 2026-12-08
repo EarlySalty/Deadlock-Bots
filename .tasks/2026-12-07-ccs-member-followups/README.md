@@ -15,9 +15,9 @@ Branch `feat/ccs-member-followups-20261207`, base `origin/main` bcf1d5d8 (W4 mer
 - Mechanism (reproduced): `self_page_and_revoke_reach_twitch_grants_of_the_verified_link_only` shows `Central::self_community` returning NotFound for a Discord session whose verified Twitch link owns an active grant. The page filtered on `discord:<id>`, the grant is keyed `twitch:<id>`.
 - Why possible: the self routes passed the session creator straight into an exact-match store primitive (`self_community`, `revoke`, `withdraw_clip` compare `creator_id` exactly). Twitch-submitted clips get `twitch:` grants. Only `PrivacyBinding::link_fence` knew how to resolve the verified link.
 - Why nobody noticed: the existing `historical_grant` test used a `twitch:9876` actor that the session middleware never produces, and the owner account has no grants.
-- Where else: self status, self withdraw, self revoke (all now go through `PrivacyBinding` subjects, fixed); `service.rs` builds `twitch:` actors itself (correct); `editorial_api` is not mounted; `historical_grant` has its own verified join (correct); the new poster route uses the same subjects.
+- Where else: self status, self withdraw, self revoke (all now go through `PrivacyBinding` subjects, fixed); `service.rs` builds `twitch:` actors itself (correct); `editorial_api` is not mounted; `historical_grant` has its own verified join (correct); the poster route resolves ownership with its own SQL in `owned_clip` (`discord:id` or a verified Twitch link), not through `linked_subjects`.
 
-Fix: `PrivacyBinding::self_subjects` returns `[discord:id, twitch:verified...]` under the link fence; `Central::self_community_for(actor, subjects)` requires `subjects[0]` = session creator and filters grants, usages and eligibility with `= ANY(subjects)`. Withdraw and revoke run through `PrivacyBinding::command`, which already scopes by subjects and replays by operation key.
+Fix: `PrivacyBinding::self_subjects` returns `[discord:id, twitch:verified...]` from one plain connection, without the link fence or any lock; `Central::self_community_for(actor, subjects)` requires `subjects[0]` = session creator and filters grants, usages and eligibility with `= ANY(subjects)`. Withdraw and revoke run through `PrivacyBinding::command`, which already scopes by subjects and replays by operation key.
 
 Closes `OFFENE-URSACHEN.md` row of 2026-12-07 (Deadlock-Bots, `self_community`) after deploy; the integrator ticks it.
 
@@ -31,7 +31,7 @@ Closes `OFFENE-URSACHEN.md` row of 2026-12-07 (Deadlock-Bots, `self_community`) 
 
 - `GuardedReader` `Read`/`Seek` (`dl-community-clips-media/src/store.rs` `ensure_authorized`) turns every gate error, including a Storage error, into `PermissionDenied`. The poster path no longer uses it. Streaming download callers still collapse a DB outage into a denial. Repo-review backlog item.
 
-- Self status and poster read the subjects through `link_fence`, which maps every DB error to `contract::Error::Storage`; that enum has no Busy or Provider, so Storage gives 503 and the rest is a real negative.
+- `self_subjects` and `link_fence` map every DB error to `contract::Error::Storage`; that enum has no Busy or Provider, so Storage gives 503 and the rest is a real negative. The poster gate maps any `owned_clip` error to `e::Error::Storage`, which the route answers with 503.
 
 ## Visual check
 
@@ -46,8 +46,8 @@ Ops review list (`ops-390.png`, `ops-1280.png`, stubbed dashboard and review lis
 - Finalize resolves a live member actor (`Policy::actor`) before `require_session_scope`. A consumed intent (submitter cleared by `mark_consumed`) answers Accepted only when `accepted_current` (the same receipt, clip, grant and retirement check the member status uses) still holds, otherwise Rights. So a member finalize that wins the race against the sweep or the approve handler is not counted as stalled, and a retired or revoked result is never reported as accepted.
 - Backoff lives on `Binding::stalled`: the counter survives rounds, resets only on success and is forgotten after 2 h. The ops review list marks such items with the chip "Übernahme stockt".
 - Poster load: at most 2 cuts at once, a 32 MiB cache that reruns the gate (`Store::admitted`) on every hit, and a client queue with 2 in flight and two retries after 5 s and 10 s. An `img` error cannot tell 404 from 503, so a missing poster is tried three times, then the placeholder stays.
-- `OwnerGate` takes the privacy read fence and checks guild enabled, restore ready and erased subjects like its sibling gates.
-- `LINK_FENCE` semaphore bounds `link_fence`; `self_subjects` holds no lock while it waits for a second connection.
+- `OwnerGate` checks guild enabled, restore ready and erased subjects. Like `PgAuthority` and `PreviewGate`, only `allowed` (before the store file lock) takes the privacy read fence and `FOR SHARE`; `recheck` runs under the store lock and uses a READ ONLY snapshot without fence or row lock (gate round 3).
+- `LINK_FENCE` semaphore bounds `link_fence` and the privacy `status`; `self_subjects` takes neither.
 - Probe cut `-ss 1` falls back to `-ss 0` for clips shorter than a second; the finalizer spawns after the listener binds.
 - Ledger classification and twin sweep: `TWIN-SWEEP.md`.
 
@@ -58,7 +58,7 @@ Ops review list (`ops-390.png`, `ops-1280.png`, stubbed dashboard and review lis
 - Why nobody noticed: the media contract tests use a fixture authority; no test ran an upload against the PG authority.
 - Where else: all five READ ONLY openers checked (`TWIN-SWEEP.md`); only the intent path took row locks.
 - Fix: `share_lock` in `delta_privacy_intent.rs` drops the lock clause when `transaction_read_only` is on, the same rule as migration 20261206104400. Guard: `server_finalizes_a_reviewed_upload_once_for_a_member_submitter` uploads through the real authority and store; without the fix it fails at `begin_file`.
-- Not covered by tests: the test runs the sweep inside a request member scope. The production sweep has no request member and resolves the submitter through the live Discord member lookup. That branch needs the integrator's live proof (one reviewed web upload finalized by the server round after deploy).
+- Not covered by tests: the tests run the sweep inside a request member scope. Since gate round 3 the production sweep resolves the submitter once through `Members::fresh` (live Discord lookup) and runs the rest of finalize inside `with_request_member`, so the scoped part is the tested part. The single live lookup cannot be faked: `Members::live` calls the Discord REST adapter directly and `MemberCache::observe_live` always fetches, so a test without scope would call real Discord with the test token. That branch needs the integrator's live proof (one reviewed web upload finalized by the server round after deploy).
 - Live impact not checked by this worker: `COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED` (default false) is not readable here.
 
 ## Evidence
