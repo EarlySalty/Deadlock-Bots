@@ -37,11 +37,13 @@ Closes `OFFENE-URSACHEN.md` row of 2026-12-07 (Deadlock-Bots, `self_community`) 
 
 Local fixture (stubbed status, session and poster, live `ccs.css`/`tokens.css` from the Website repo, production CSP) in Moli 1.1.14 via CDP, screenshots `self-390.png` and `self-1280.png` in this folder. 390 px: thumb 96x54, side wraps under the lead, scrollWidth 390. 1280 px: thumb 112x63, one line per row. Poster 480 px decoded and faded in; 404 poster falls back to the film placeholder; clips without poster show the placeholder.
 
-Moli limit: images with `loading="lazy"` never resolve in Moli; the harness switched them to eager for the shot. Real-browser lazy loading is not proven by Moli.
+Rerun on 2026-12-08 after the poster queue change, without touching the page (request listener attached before navigation, 17 s wait): the valid poster loads at once, the 404 poster is requested three times (`?retry=1`, `?retry=2`), then the placeholder stays. Thumbnails do not use `loading="lazy"`.
+
+Ops review list (`ops-390.png`, `ops-1280.png`, stubbed dashboard and review lists): a reviewed web item with `stalled: true` shows "Geprüft" plus "Übernahme stockt" (warn tone); `stalled: false` and a missing flag show "Wird übernommen"; an unreviewed item keeps "Offen" with preview and approve. No horizontal overflow at either width.
 
 ## Gate round 1 fixes (round 2 input)
 
-- Finalize resolves a live member actor (`Policy::actor`) before `require_session_scope`. A consumed intent (submitter cleared by `mark_consumed`) answers Accepted, so a member finalize that wins the race against the sweep is not counted as stalled.
+- Finalize resolves a live member actor (`Policy::actor`) before `require_session_scope`. A consumed intent (submitter cleared by `mark_consumed`) answers Accepted only when `accepted_current` (the same receipt, clip, grant and retirement check the member status uses) still holds, otherwise Rights. So a member finalize that wins the race against the sweep or the approve handler is not counted as stalled, and a retired or revoked result is never reported as accepted.
 - Backoff lives on `Binding::stalled`: the counter survives rounds, resets only on success and is forgotten after 2 h. The ops review list marks such items with the chip "Übernahme stockt".
 - Poster load: at most 2 cuts at once, a 32 MiB cache that reruns the gate (`Store::admitted`) on every hit, and a client queue with 2 in flight and two retries after 5 s and 10 s. An `img` error cannot tell 404 from 503, so a missing poster is tried three times, then the placeholder stays.
 - `OwnerGate` takes the privacy read fence and checks guild enabled, restore ready and erased subjects like its sibling gates.
@@ -55,17 +57,18 @@ Moli limit: images with `loading="lazy"` never resolve in Moli; the harness swit
 - Why possible: 3bca94c3 made rechecks lock-free with READ ONLY snapshots and taught the SQL use-gate functions to skip `FOR UPDATE` in read-only transactions, but the Rust intent helpers shared by the locking and the snapshot path kept their lock clauses.
 - Why nobody noticed: the media contract tests use a fixture authority; no test ran an upload against the PG authority.
 - Where else: all five READ ONLY openers checked (`TWIN-SWEEP.md`); only the intent path took row locks.
-- Fix: `share_lock` in `delta_privacy_intent.rs` drops the lock clause when `transaction_read_only` is on, the same rule as migration 20261206104400. Guard: `server_finalizes_a_reviewed_upload_once_for_a_member_submitter` uploads through the real authority and store.
+- Fix: `share_lock` in `delta_privacy_intent.rs` drops the lock clause when `transaction_read_only` is on, the same rule as migration 20261206104400. Guard: `server_finalizes_a_reviewed_upload_once_for_a_member_submitter` uploads through the real authority and store; without the fix it fails at `begin_file`.
+- Not covered by tests: the test runs the sweep inside a request member scope. The production sweep has no request member and resolves the submitter through the live Discord member lookup. That branch needs the integrator's live proof (one reviewed web upload finalized by the server round after deploy).
 - Live impact not checked by this worker: `COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED` (default false) is not readable here.
 
 ## Evidence
 
 - `rustfmt --check` on every touched Rust file: clean.
 - `cargo-slot clippy -p dl-bot -p dl-community-clips -p dl-community-clips-media --tests`: no warnings in touched lines (old warnings in untouched files remain).
-- `test-db-run deadlock_test -- cargo-slot test -p dl-bot -- --include-ignored`: 573 passed (finalizer e2e, sweep and backoff, delay cap, poster e2e included).
+- `test-db-run deadlock_test -- cargo-slot test -p dl-bot -- --include-ignored`: 573 passed (finalizer e2e, sweep and backoff, delay cap, poster e2e included); after the `accepted_current` change the 46 `community_clips` DB tests passed again, and removing that check makes the e2e test fail.
 - `test-db-run deadlock_test -- cargo-slot test -p dl-community-clips -- --include-ignored`: all suites passed.
 - Same wrapper for `dl-community-clips-media` (28 unit, 18 contract) and `dl-community-clips-publish-bridge`: all passed.
-- Moli 390 and 1280 px rerun on 2026-12-08 after the poster queue change: each poster requested once, screenshots replaced.
+- Moli 390 and 1280 px on 2026-12-08: self page and ops review list, see Visual check.
 
 ## Deploy notes
 

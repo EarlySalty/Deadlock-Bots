@@ -365,6 +365,23 @@ pub(super) struct Binding {
     authority: Arc<media::PgSubmissionAuthority>,
     stalled: Stalled,
 }
+type IntentOwner = (Option<String>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+async fn accepted_current(
+    conn: &mut sqlx::PgConnection,
+    guild: &str,
+    op: Uuid,
+    grant: Uuid,
+    clip: Uuid,
+) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g ON (g.guild_id,g.grant_id)=(c.guild_id,c.grant_id) JOIN community_clips.submission_intents i ON (i.guild_id,i.operation_id)=(w.guild_id,w.operation_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND w.consumed_clip=$3 AND w.consumed_grant=$4 AND i.actor_binding=w.actor_binding AND i.actor_key_version=w.actor_key_version AND i.rights_binding=w.rights_binding AND i.revision=w.intent_revision AND i.consumed_clip=w.consumed_clip AND i.consumed_grant=w.consumed_grant AND w.consumed_at IS NOT NULL AND c.rights='active' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
+        .bind(guild)
+        .bind(op)
+        .bind(clip)
+        .bind(grant)
+        .fetch_one(conn)
+        .await
+        .map_err(db)
+}
 impl Binding {
     pub(super) fn from_config(runtime: Runtime) -> Result<Option<Self>, Error> {
         if !super::super::super::env_bool_default("COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED", false)
@@ -473,9 +490,7 @@ impl Binding {
         let receipt=match &state{
    intent::Status::Pending(s)=>sqlx::query_as("SELECT asset_ref,bytes,reviewed_at IS NOT NULL FROM community_clips.web_media_receipts w WHERE guild_id=$1 AND operation_id=$2 AND actor_binding=$3 AND rights_binding=$4 AND intent_revision=$5 AND consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text)").bind(&p.guild_id).bind(op).bind(&s.actor_binding).bind(&s.rights_binding).bind(s.revision).fetch_optional(&mut *tx).await.map_err(db)?,
    intent::Status::Accepted{grant,clip}=>{
-       let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.web_media_receipts w JOIN community_clips.guild_clips c ON (c.guild_id,c.clip_id,c.grant_id)=(w.guild_id,w.consumed_clip,w.consumed_grant) JOIN community_clips.effective_grants g ON (g.guild_id,g.grant_id)=(c.guild_id,c.grant_id) JOIN community_clips.submission_intents i ON (i.guild_id,i.operation_id)=(w.guild_id,w.operation_id) WHERE w.guild_id=$1 AND w.operation_id=$2 AND w.consumed_clip=$3 AND w.consumed_grant=$4 AND i.actor_binding=w.actor_binding AND i.actor_key_version=w.actor_key_version AND i.rights_binding=w.rights_binding AND i.revision=w.intent_revision AND i.consumed_clip=w.consumed_clip AND i.consumed_grant=w.consumed_grant AND w.consumed_at IS NOT NULL AND c.rights='active' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text))")
-            .bind(&p.guild_id).bind(op).bind(*clip).bind(*grant).fetch_one(&mut *tx).await.map_err(db)?;
-       if !current {return Err(Error::Rights);}
+       if !accepted_current(&mut tx,&p.guild_id,op,*grant,*clip).await? {return Err(Error::Rights);}
        None
    },
   };
@@ -581,12 +596,18 @@ type Stalled = Arc<std::sync::Mutex<Backoff>>;
 impl Binding {
     async fn submitter(&self, op: Uuid) -> Result<Option<(e::Principal, Option<Uuid>)>, Error> {
         let runtime = &self.policy.runtime;
-        let row: Option<(Option<String>, Option<Uuid>, bool)> = sqlx::query_as("SELECT actor_id,reimport_generation,consumed_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
-            .bind(&runtime.guild).bind(op).fetch_optional(&runtime.pool).await.map_err(db)?;
-        let (actor_id, generation, consumed) = row.ok_or(Error::NotFound)?;
-        if consumed {
+        let mut tx = self.policy.snapshot().await?;
+        let row: Option<IntentOwner> = sqlx::query_as("SELECT actor_id,reimport_generation,consumed_grant,consumed_clip FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
+            .bind(&runtime.guild).bind(op).fetch_optional(&mut *tx).await.map_err(db)?;
+        let (actor_id, generation, grant, clip) = row.ok_or(Error::NotFound)?;
+        if let (Some(grant), Some(clip)) = (grant, clip) {
+            if !accepted_current(&mut tx, &runtime.guild, op, grant, clip).await? {
+                return Err(Error::Rights);
+            }
+            tx.commit().await.map_err(db)?;
             return Ok(None);
         }
+        tx.commit().await.map_err(db)?;
         let actor_id = actor_id.ok_or(Error::Rights)?;
         if !actor_id.strip_prefix("discord:").is_some_and(e::snowflake) {
             return Err(Error::Rights);
@@ -1368,6 +1389,14 @@ mod finalizer_tests {
         let replay = as_member("501", b.finalize_reviewed(op)).await.unwrap();
         assert_eq!(replay.phase, Phase::Accepted);
         assert_eq!(counts(pool, op).await, (1, 1, true, true));
+        sqlx::query(
+            "INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES('123',$1)",
+        )
+        .bind(asset.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(b.finalize_reviewed(op).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

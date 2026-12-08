@@ -23,3 +23,15 @@ Found by the new end-to-end test: Postgres 25006 "cannot execute SELECT FOR SHAR
 | `review.rs` `verify(read_only)` | `check_subject` -> `web_permission_revision()` | no row lock |
 | `pg.rs` `PgAuthority::snapshot` | use-gate SQL functions | already branch on `transaction_read_only` (migration 20261206104400) |
 | `pg_http.rs` test | test only | exempt |
+
+Leaves of `intent::current` -> `status_row` checked call-deep, not only by pattern:
+
+| Callee | Chain | Result |
+|---|---|---|
+| `reimport::require_subject_upload` | `receipt_locked` -> `reimport_upload_receipt()` -> `reimport_upload_offer()` -> `reimport_current_generation()` | all `LANGUAGE sql STABLE`, plain SELECTs; no row lock. `state_locked` (`delta_privacy_reimport.rs:136`, read fence plus `FOR SHARE`) is not on this path; its callers (`reimport::state` via `Store::lock`, privacy `status` via `link_fence`, which itself takes `FOR SHARE`) open read-write transactions |
+| `require_not_erased`, `purpose_denied` | plain SELECTs | no row lock |
+| `grant_attestation_ok()` | `LANGUAGE sql STABLE` | no row lock |
+| `attestation::require_grant` -> `evidence::verify_grant` -> `verify_event` | plain SELECTs | no row lock |
+| `pending` -> `configuration_tx`, `creator_for` (Twitch) | `FOR SHARE` | fixed (`share_lock`) |
+
+Consumed intent in the server finalize: the shortcut reuses `accepted_current`, the same check as the Accepted arm of `snapshot`, so the guard is shared, not re-implemented. Callers: `finalize_round` (sweep) and the approve handler; both only map the phase to `accepted` and backoff.
