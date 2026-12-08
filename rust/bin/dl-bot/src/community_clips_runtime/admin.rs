@@ -985,17 +985,17 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
     let voter: Option<Arc<dyn a::store::delta_web_voting::VoterIdentity>> =
         a::delta_qa_runtime_keys::voters()
             .map(|keys| keys as Arc<dyn a::store::delta_web_voting::VoterIdentity>);
-    let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> =
+    let finalizer: Option<delta_web_submission_binding::Binding> =
         match delta_web_submission_binding::Binding::from_config(runtime.clone()) {
-            Ok(binding) => binding.map(|b| {
-                b.spawn_finalizer();
-                Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>
-            }),
+            Ok(binding) => binding,
             Err(_) => {
                 tracing::warn!("CCS web submission unavailable; safety retained");
                 None
             }
         };
+    let submit: Option<Arc<dyn delta_web_submit::SubmissionPort>> = finalizer
+        .clone()
+        .map(|b| Arc::new(b) as Arc<dyn delta_web_submit::SubmissionPort>);
     let publication: Option<Arc<dyn delta_web_control::PublicationControl>> = Some(Arc::new(
         delta_web_publication_binding::PublicationBinding(runtime.clone()),
     ));
@@ -1052,6 +1052,9 @@ pub async fn start(runtime: Runtime) -> Result<(), ()> {
         }
     };
     spawn_prune(&runtime);
+    if let Some(b) = finalizer {
+        b.spawn_finalizer();
+    }
     voting_host_ready.store(voter_available, std::sync::atomic::Ordering::Release);
     tokio::spawn(async move {
         let result = axum::serve(user_listener, app).await;
@@ -1560,7 +1563,6 @@ mod historical_grant_tests {
         sqlx::query("INSERT INTO community_clips.sources(guild_id,provider,source_id,broadcaster_id,created_at,title,game_id,width,height,blob_ref) VALUES('123','twitch','poster-src','123',now(),'fixture','2132205352',1920,1080,$1)").bind(asset.to_string()).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO community_clips.guild_clips(guild_id,clip_id,provider,source_id,grant_id,credit_snapshot,rights,editorial,asset) VALUES('123',$1,'twitch','poster-src',$2,'{}','active','inbox','ready')").bind(clip).bind(grant).execute(pool).await.unwrap();
         let owner = vec!["discord:501".to_owned(), "twitch:9876".to_owned()];
-        let alone = vec!["discord:501".to_owned()];
         let page = Central::new(pool.clone())
             .self_community_for(&session("123", "501"), &owner)
             .await
@@ -1573,13 +1575,17 @@ mod historical_grant_tests {
             Some(asset)
         );
         use super::self_poster::owned_clip;
-        assert!(owned_clip(pool, "123", clip, asset, &owner).await.unwrap());
-        assert!(!owned_clip(pool, "123", clip, asset, &alone).await.unwrap());
-        assert!(!owned_clip(pool, "123", clip, uuid::Uuid::new_v4(), &owner)
+        let owned = |guild: &'static str, actor: &'static str, asset: uuid::Uuid| {
+            owned_clip(pool, guild, actor, clip, asset)
+        };
+        assert!(owned("123", "discord:501", asset).await.unwrap());
+        assert!(!owned("123", "discord:502", asset).await.unwrap());
+        assert!(!owned("123", "twitch:9876", asset).await.unwrap());
+        assert!(!owned("123", "discord:501", uuid::Uuid::new_v4())
             .await
             .unwrap());
-        assert!(!owned_clip(pool, "456", clip, asset, &owner).await.unwrap());
-        let cut = |actor: &str, subjects: &[String]| {
+        assert!(!owned("456", "discord:501", asset).await.unwrap());
+        let cut = |actor: &str| {
             super::self_poster::cut(
                 super::self_poster::Cut {
                     pool: pool.clone(),
@@ -1589,21 +1595,51 @@ mod historical_grant_tests {
                     },
                     guild: "123".to_owned(),
                     actor: actor.to_owned(),
-                    subjects: subjects.to_vec(),
                 },
                 clip,
             )
         };
         use super::self_poster::Poster;
+        assert!(matches!(cut("discord:502").await, Poster::Missing));
         assert!(
-            matches!(cut("discord:501", &owner).await, Poster::Jpeg(j) if j.starts_with(&[0xFF, 0xD8, 0xFF]))
+            matches!(cut("discord:501").await, Poster::Jpeg(j) if j.starts_with(&[0xFF, 0xD8, 0xFF]))
         );
-        assert!(matches!(cut("discord:501", &alone).await, Poster::Missing));
-        assert!(matches!(cut("discord:503", &owner).await, Poster::Missing));
-        assert!(matches!(
-            cut("discord:503", &["discord:503".to_owned()]).await,
-            Poster::Missing
-        ));
+        assert!(matches!(cut("discord:501").await, Poster::Jpeg(_)));
+        assert!(matches!(cut("discord:503").await, Poster::Missing));
+        let fence = |blocked: bool| {
+            sqlx::query(
+                "UPDATE community_clips.privacy_restore_fence SET blocked=$1 WHERE singleton",
+            )
+            .bind(blocked)
+            .execute(pool)
+        };
+        fence(true).await.unwrap();
+        assert!(!owned("123", "discord:501", asset).await.unwrap());
+        assert!(matches!(cut("discord:501").await, Poster::Missing));
+        fence(false).await.unwrap();
+        sqlx::query("UPDATE community_clips.guild_settings SET enabled=false WHERE guild_id='123'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(matches!(cut("discord:501").await, Poster::Missing));
+        sqlx::query("UPDATE community_clips.guild_settings SET enabled=true WHERE guild_id='123'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(matches!(cut("discord:501").await, Poster::Jpeg(_)));
+        sqlx::query(
+            "UPDATE core.discord_platform_connections SET verified=false WHERE discord_id=501",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(matches!(cut("discord:501").await, Poster::Missing));
+        sqlx::query(
+            "UPDATE core.discord_platform_connections SET verified=true WHERE discord_id=501",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO community_clips.media_retired(guild_id,asset_ref) VALUES('123',$1)",
         )
@@ -1611,8 +1647,8 @@ mod historical_grant_tests {
         .execute(pool)
         .await
         .unwrap();
-        assert!(!owned_clip(pool, "123", clip, asset, &owner).await.unwrap());
-        assert!(matches!(cut("discord:501", &owner).await, Poster::Missing));
+        assert!(!owned("123", "discord:501", asset).await.unwrap());
+        assert!(matches!(cut("discord:501").await, Poster::Missing));
         let page = Central::new(pool.clone())
             .self_community_for(&session("123", "501"), &owner)
             .await

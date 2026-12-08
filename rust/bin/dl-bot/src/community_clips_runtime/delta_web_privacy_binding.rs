@@ -10,14 +10,35 @@ use a::{
 };
 use e::pg::Members as _;
 use serde_json::{json, Value};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
+
+static LINK_FENCE: Semaphore = Semaphore::const_new(1);
 
 #[derive(Clone)]
 pub(super) struct PrivacyBinding(pub Runtime);
 
 fn db(_: sqlx::Error) -> Error {
     Error::Storage
+}
+async fn linked_subjects(conn: &mut PgConnection, id: i64) -> Result<Vec<String>, Error> {
+    let linked: Vec<String> = sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id")
+        .bind(id).fetch_all(&mut *conn).await.map_err(db)?;
+    let mut subjects = vec![format!("discord:{id}")];
+    subjects.extend(
+        linked
+            .into_iter()
+            .map(|link| {
+                if dl_central_db::platform_connections::is_valid_twitch_user_id(&link) {
+                    Ok(format!("twitch:{link}"))
+                } else {
+                    Err(Error::Storage)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    Ok(subjects)
 }
 impl PrivacyBinding {
     fn subject(&self, actor: &Actor) -> Result<i64, Error> {
@@ -40,27 +61,27 @@ impl PrivacyBinding {
     async fn link_fence(
         &self,
         actor: &Actor,
-    ) -> Result<(Transaction<'static, Postgres>, Vec<String>), Error> {
+    ) -> Result<
+        (
+            Transaction<'static, Postgres>,
+            Vec<String>,
+            SemaphorePermit<'static>,
+        ),
+        Error,
+    > {
         let id = self.subject(actor)?;
+        let permit = LINK_FENCE.acquire().await.map_err(|_| Error::Storage)?;
         let mut tx = self.0.pool.begin().await.map_err(db)?;
         dl_central_db::platform_connections::lock_twitch_identity(&mut tx)
             .await
             .map_err(db)?;
-        let linked: Vec<String> = sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id")
-            .bind(id).fetch_all(&mut *tx).await.map_err(db)?;
-        let mut subjects = vec![format!("discord:{id}")];
-        for link in linked {
-            if !dl_central_db::platform_connections::is_valid_twitch_user_id(&link) {
-                return Err(Error::Storage);
-            }
-            subjects.push(format!("twitch:{link}"));
-        }
-        Ok((tx, subjects))
+        let subjects = linked_subjects(&mut tx, id).await?;
+        Ok((tx, subjects, permit))
     }
     pub(super) async fn self_subjects(&self, actor: &Actor) -> Result<Vec<String>, Error> {
-        let (tx, subjects) = self.link_fence(actor).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(subjects)
+        let id = self.subject(actor)?;
+        let mut conn = self.0.pool.acquire().await.map_err(db)?;
+        linked_subjects(&mut conn, id).await
     }
     fn scoped(actor: &Actor, creator: &str) -> Result<Actor, Error> {
         let mut actor = actor.clone();
@@ -130,7 +151,7 @@ impl PrivacyControl for PrivacyBinding {
                     _ => false,
                 },
             };
-        let (mut tx, subjects) = self.link_fence(actor).await?;
+        let (mut tx, subjects, _fence) = self.link_fence(actor).await?;
         sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
             .execute(&mut *tx)
             .await
@@ -269,7 +290,7 @@ impl PrivacyControl for PrivacyBinding {
                 Ok(json!({"dm_status":"disabled"}))
             }
             PrivacyCommand::Revoke { grant_id } => {
-                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let (mut tx, subjects, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, scope).await?;
                 let subject_only = vec![actor.actor_id.as_str().to_owned()];
                 let creator = self
@@ -292,7 +313,7 @@ impl PrivacyControl for PrivacyBinding {
                 Ok(result)
             }
             PrivacyCommand::Withdraw { clip_id, revision } => {
-                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let (mut tx, subjects, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, scope).await?;
                 let subject_only = vec![actor.actor_id.as_str().to_owned()];
                 let creator = self
@@ -333,7 +354,7 @@ impl PrivacyControl for PrivacyBinding {
                     .fresh(&self.0.guild, &id.to_string())
                     .await
                     .map_err(super::delta_web_submit::member_error)?;
-                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let (mut tx, subjects, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, None).await?;
                 if subjects.len() != 2 {
                     return Err(Error::Forbidden);
@@ -372,7 +393,7 @@ impl PrivacyControl for PrivacyBinding {
                 Ok(result)
             }
             PrivacyCommand::Erase { confirmed: true } => {
-                let (mut tx, subjects) = self.link_fence(actor).await?;
+                let (mut tx, subjects, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, scope).await?;
                 dl_community::erase_community_clips_subjects(&mut tx, &subjects)
                     .await
@@ -412,7 +433,7 @@ impl PrivacyControl for PrivacyBinding {
                 if scope != Some(generation) {
                     return Err(Error::Forbidden);
                 }
-                let (mut tx, _) = self.link_fence(actor).await?;
+                let (mut tx, _, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, scope).await?;
                 a::submission::intent::reimport::revoke(&self.0.pool, actor, generation, operation)
                     .await?;
@@ -427,7 +448,7 @@ impl PrivacyControl for PrivacyBinding {
                 if !self.0.active() || !actor.member || scope != Some(offer.generation) {
                     return Err(Error::Forbidden);
                 }
-                let (mut tx, _) = self.link_fence(actor).await?;
+                let (mut tx, _, _fence) = self.link_fence(actor).await?;
                 self.scope_locked(&mut tx, actor, scope).await?;
                 a::submission::intent::reimport::confirm(
                     &self.0.pool,

@@ -139,7 +139,12 @@ impl Sandbox {
                     "mjpeg",
                     "-",
                 ],
-            )?;
+            );
+            let out = match out {
+                Ok(out) => out,
+                Err(Error::Invalid) if at == "1" => continue,
+                Err(err) => return Err(err),
+            };
             if out.stdout.len() > POSTER_MAX_BYTES {
                 return Err(Error::Limit);
             }

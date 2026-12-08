@@ -1,5 +1,5 @@
-use super::{a, delta_web_privacy_binding::PrivacyBinding, e, Host};
-use a::{contract::Error, dashboard::VerifiedSession};
+use super::{a, e, Host};
+use a::dashboard::VerifiedSession;
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
@@ -7,35 +7,80 @@ use axum::{
     Extension,
 };
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const POSTER_TIMEOUT_SECONDS: u32 = 20;
-const POSTER_LEASE_SECONDS: u64 = 60;
+const PROBE_KILL_AFTER_SECONDS: u64 = 2;
+const POSTER_LEASE_SECONDS: u64 =
+    2 * (POSTER_TIMEOUT_SECONDS as u64 + PROBE_KILL_AFTER_SECONDS) + 30;
+const POSTER_CUTS: usize = 2;
+const POSTER_WAIT: Duration = Duration::from_secs(5);
+const POSTER_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+static CUTS: Semaphore = Semaphore::const_new(POSTER_CUTS);
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+type Key = (String, Uuid);
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<Key, Arc<Vec<u8>>>,
+    order: VecDeque<Key>,
+    bytes: usize,
+}
+impl Cache {
+    fn get(&self, key: &Key) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(key).cloned()
+    }
+    fn put(&mut self, key: Key, jpeg: Arc<Vec<u8>>) {
+        if jpeg.len() > POSTER_CACHE_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        self.bytes += jpeg.len();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, jpeg);
+        while self.bytes > POSTER_CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(gone) = self.entries.remove(&old) {
+                self.bytes -= gone.len();
+            }
+        }
+    }
+}
+fn cached(key: &Key) -> Option<Arc<Vec<u8>>> {
+    CACHE.lock().ok().and_then(|c| c.get(key))
+}
+fn remember(key: Key, jpeg: Arc<Vec<u8>>) {
+    if let Ok(mut c) = CACHE.lock() {
+        c.put(key, jpeg);
+    }
+}
 
 struct OwnerGate {
     pool: PgPool,
-    subjects: Vec<String>,
     handle: tokio::runtime::Handle,
 }
 impl OwnerGate {
     fn decide(&self, c: &e::Check<'_>) -> e::Result<()> {
-        if c.action != e::Action::Preview
-            || c.lease.is_some()
-            || c.revision.is_some()
-            || self.subjects.first().map(String::as_str) != Some(c.principal.actor_id.as_str())
-        {
+        if c.action != e::Action::Preview || c.lease.is_some() || c.revision.is_some() {
             return Err(e::Error::Forbidden);
         }
         let asset = c.asset.ok_or(e::Error::Forbidden)?;
-        let owned: bool = self
+        let owned = self
             .handle
             .block_on(owned_clip(
                 &self.pool,
                 &c.principal.guild_id,
+                &c.principal.actor_id,
                 c.resource,
                 asset,
-                &self.subjects,
             ))
             .map_err(|_| e::Error::Storage)?;
         if owned {
@@ -56,17 +101,41 @@ impl e::Gate for OwnerGate {
 pub(super) async fn owned_clip(
     pool: &PgPool,
     guild: &str,
+    actor: &str,
     clip: Uuid,
     asset: Uuid,
-    subjects: &[String],
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND s.blob_ref=$3 AND g.creator_id=ANY($4) AND c.rights='active' AND c.asset='ready' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref=s.blob_ref))")
-        .bind(guild)
-        .bind(clip)
-        .bind(asset.to_string())
-        .bind(subjects)
-        .fetch_one(pool)
-        .await
+    let Some(discord) = actor
+        .strip_prefix("discord:")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+    else {
+        return Ok(false);
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT community_clips.lock_privacy_read_fence()")
+        .execute(&mut *tx)
+        .await?;
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT enabled FROM community_clips.guild_settings WHERE guild_id=$1 FOR SHARE",
+    )
+    .bind(guild)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let owned = if enabled == Some(true) {
+        sqlx::query_scalar("SELECT community_clips.privacy_restore_ready() AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects WHERE subject_hash=community_clips.subject_hash($4)) AND EXISTS(SELECT 1 FROM community_clips.guild_clips c JOIN community_clips.sources s USING(guild_id,provider,source_id) JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id=$1 AND c.clip_id=$2 AND s.blob_ref=$3 AND (g.creator_id=$4 OR g.creator_id IN (SELECT 'twitch:'||p.platform_user_id FROM core.discord_platform_connections p WHERE p.discord_id=$5 AND p.platform='twitch' AND p.verified)) AND c.rights='active' AND c.asset='ready' AND g.status='active' AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired t WHERE t.guild_id=c.guild_id AND t.asset_ref=s.blob_ref) AND NOT EXISTS(SELECT 1 FROM community_clips.erased_subjects x WHERE x.subject_hash=community_clips.subject_hash(g.creator_id)))")
+            .bind(guild)
+            .bind(clip)
+            .bind(asset.to_string())
+            .bind(actor)
+            .bind(discord)
+            .fetch_one(&mut *tx)
+            .await?
+    } else {
+        false
+    };
+    tx.commit().await?;
+    Ok(owned)
 }
 pub(super) async fn clip_asset(
     pool: &PgPool,
@@ -91,7 +160,7 @@ fn busy() -> Response {
         .into_response()
 }
 pub(super) enum Poster {
-    Jpeg(Vec<u8>),
+    Jpeg(Arc<Vec<u8>>),
     Missing,
     Busy,
 }
@@ -101,7 +170,13 @@ pub(super) struct Cut {
     pub(super) sandbox: e::probe::Sandbox,
     pub(super) guild: String,
     pub(super) actor: String,
-    pub(super) subjects: Vec<String>,
+}
+fn outcome(result: Result<e::Result<Arc<Vec<u8>>>, tokio::task::JoinError>) -> Poster {
+    match result {
+        Ok(Ok(jpeg)) => Poster::Jpeg(jpeg),
+        Ok(Err(e::Error::Busy | e::Error::Storage | e::Error::Provider)) | Err(_) => Poster::Busy,
+        Ok(Err(_)) => Poster::Missing,
+    }
 }
 pub(super) async fn cut(c: Cut, clip: Uuid) -> Poster {
     let asset = match clip_asset(&c.pool, &c.guild, clip).await {
@@ -109,9 +184,9 @@ pub(super) async fn cut(c: Cut, clip: Uuid) -> Poster {
         Ok(None) => return Poster::Missing,
         Err(_) => return Poster::Busy,
     };
+    let key = (c.guild.clone(), asset);
     let gate = Arc::new(OwnerGate {
         pool: c.pool,
-        subjects: c.subjects,
         handle: tokio::runtime::Handle::current(),
     });
     let access = e::store::Access {
@@ -125,31 +200,41 @@ pub(super) async fn cut(c: Cut, clip: Uuid) -> Poster {
         asset,
         lease: None,
     };
-    let (store, sandbox) = (c.store, c.sandbox);
-    let result = e::pg::spawn_blocking_scoped(move || {
-        let mut reader = store.open(gate, access, e::store::now() + POSTER_LEASE_SECONDS)?;
-        reader.poster(&sandbox)
-    })
-    .await;
-    match result {
-        Ok(Ok(jpeg)) => Poster::Jpeg(jpeg),
-        Ok(Err(e::Error::Busy | e::Error::Storage | e::Error::Provider)) | Err(_) => Poster::Busy,
-        Ok(Err(_)) => Poster::Missing,
+    let store = c.store;
+    if let Some(jpeg) = cached(&key) {
+        let (store, gate) = (store.clone(), gate.clone());
+        let access = access.clone();
+        return outcome(
+            e::pg::spawn_blocking_scoped(move || {
+                store.admitted(gate.as_ref(), &access).map(|()| jpeg)
+            })
+            .await,
+        );
     }
+    let Ok(Ok(_permit)) = tokio::time::timeout(POSTER_WAIT, CUTS.acquire()).await else {
+        return Poster::Busy;
+    };
+    let sandbox = c.sandbox;
+    let poster = outcome(
+        e::pg::spawn_blocking_scoped(move || {
+            let mut reader = store.open(gate, access, e::store::now() + POSTER_LEASE_SECONDS)?;
+            reader.poster(&sandbox).map(Arc::new)
+        })
+        .await,
+    );
+    if let Poster::Jpeg(jpeg) = &poster {
+        remember(key, jpeg.clone());
+    }
+    poster
 }
 pub(super) async fn poster(
     State(h): State<Host>,
     Extension(s): Extension<VerifiedSession>,
     Path(clip): Path<Uuid>,
 ) -> Response {
-    let subjects = match PrivacyBinding(h.runtime.clone())
-        .self_subjects(&s.actor)
-        .await
-    {
-        Ok(subjects) => subjects,
-        Err(Error::Storage) => return busy(),
-        Err(_) => return missing(),
-    };
+    if s.actor.guild_id.as_str() != h.runtime.guild {
+        return missing();
+    }
     let c = Cut {
         pool: h.runtime.pool.clone(),
         store: h.runtime.worker.store.clone(),
@@ -163,7 +248,6 @@ pub(super) async fn poster(
         },
         guild: s.actor.guild_id.as_str().to_owned(),
         actor: s.actor.actor_id.as_str().to_owned(),
-        subjects,
     };
     match cut(c, clip).await {
         Poster::Jpeg(jpeg) => (
@@ -171,7 +255,7 @@ pub(super) async fn poster(
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
-            jpeg,
+            jpeg.as_ref().clone(),
         )
             .into_response(),
         Poster::Missing => missing(),

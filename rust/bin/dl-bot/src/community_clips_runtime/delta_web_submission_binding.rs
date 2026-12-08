@@ -363,6 +363,7 @@ pub(super) struct Binding {
     policy: Policy,
     api: media::SubmissionApi,
     authority: Arc<media::PgSubmissionAuthority>,
+    stalled: Stalled,
 }
 impl Binding {
     pub(super) fn from_config(runtime: Runtime) -> Result<Option<Self>, Error> {
@@ -415,6 +416,7 @@ impl Binding {
             policy,
             api,
             authority,
+            stalled: Stalled::default(),
         })
     }
     async fn media_call<T: Send + 'static>(
@@ -573,35 +575,37 @@ impl Binding {
 const FINALIZE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 const FINALIZE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const FINALIZE_BATCH: i64 = 20;
+const FINALIZE_FORGET: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 type Backoff = std::collections::HashMap<Uuid, (u32, std::time::Instant)>;
+type Stalled = Arc<std::sync::Mutex<Backoff>>;
 impl Binding {
-    async fn submitter(&self, op: Uuid) -> Result<(Actor, Option<Uuid>), Error> {
+    async fn submitter(&self, op: Uuid) -> Result<Option<(e::Principal, Option<Uuid>)>, Error> {
         let runtime = &self.policy.runtime;
-        let row: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as("SELECT actor_id,reimport_generation FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
+        let row: Option<(Option<String>, Option<Uuid>, bool)> = sqlx::query_as("SELECT actor_id,reimport_generation,consumed_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id=$1 AND operation_id=$2")
             .bind(&runtime.guild).bind(op).fetch_optional(&runtime.pool).await.map_err(db)?;
-        let (actor_id, generation) = row.ok_or(Error::NotFound)?;
+        let (actor_id, generation, consumed) = row.ok_or(Error::NotFound)?;
+        if consumed {
+            return Ok(None);
+        }
         let actor_id = actor_id.ok_or(Error::Rights)?;
-        let id = actor_id
-            .strip_prefix("discord:")
-            .filter(|x| e::snowflake(x))
-            .ok_or(Error::Rights)?;
-        let actor = Actor {
-            guild_id: Snowflake::try_from(runtime.guild.clone()).map_err(|_| Error::Storage)?,
-            discord_user_id: Some(Snowflake::try_from(id.to_owned()).map_err(|_| Error::Rights)?),
-            actor_id: CreatorId::try_from(actor_id).map_err(|_| Error::Rights)?,
-            creator_id: None,
-            roles: Vec::new(),
-            member: false,
-            dashboard_read: false,
-            auto_eligible: false,
-        };
-        Ok((actor, generation))
+        if !actor_id.strip_prefix("discord:").is_some_and(e::snowflake) {
+            return Err(Error::Rights);
+        }
+        Ok(Some((
+            e::Principal {
+                guild_id: runtime.guild.clone(),
+                actor_id,
+            },
+            generation,
+        )))
     }
     pub(super) async fn finalize_reviewed(&self, op: Uuid) -> Result<Status, PortError> {
-        let (submitter, scope) = self.submitter(op).await?;
-        intent::require_session_scope(&self.policy.runtime.pool, &submitter, op, scope).await?;
-        let actor = self.policy.actor(&principal(&submitter)).await?;
-        match self.snapshot(&principal(&actor), op).await? {
+        let Some((submitter, scope)) = self.submitter(op).await? else {
+            return Self::phase(op, Phase::Accepted, 0);
+        };
+        let actor = self.policy.actor(&submitter).await?;
+        intent::require_session_scope(&self.policy.runtime.pool, &actor, op, scope).await?;
+        match self.snapshot(&submitter, op).await? {
             (intent::Status::Pending(s), Some((asset, bytes, true))) => {
                 self.finalize(&actor, op, *s, asset, bytes).await
             }
@@ -618,10 +622,35 @@ impl Binding {
             .await
             .map_err(db)
     }
-    async fn finalize_round(&self, backoff: &mut Backoff) {
+    fn due(&self, now: std::time::Instant) -> Vec<Uuid> {
+        let Ok(mut backoff) = self.stalled.lock() else {
+            return Vec::new();
+        };
+        backoff.retain(|_, (_, at)| now.saturating_duration_since(*at) < FINALIZE_FORGET);
+        backoff
+            .iter()
+            .filter(|(_, (_, at))| *at > now)
+            .map(|(op, _)| *op)
+            .collect()
+    }
+    fn record(&self, op: Uuid, failed: bool, now: std::time::Instant) -> u32 {
+        let Ok(mut backoff) = self.stalled.lock() else {
+            return 0;
+        };
+        if !failed {
+            backoff.remove(&op);
+            return 0;
+        }
+        let attempts = backoff.get(&op).map_or(0, |(n, _)| *n).saturating_add(1);
+        backoff.insert(op, (attempts, now + finalize_delay(attempts)));
+        attempts
+    }
+    fn is_stalled(&self, op: Uuid) -> bool {
+        self.stalled.lock().is_ok_and(|b| b.contains_key(&op))
+    }
+    async fn finalize_round(&self) {
         let now = std::time::Instant::now();
-        backoff.retain(|_, (_, at)| *at > now);
-        let skip: Vec<Uuid> = backoff.keys().copied().collect();
+        let skip = self.due(now);
         let ops = match self.reviewed_pending(&skip).await {
             Ok(ops) => ops,
             Err(_) => {
@@ -630,9 +659,9 @@ impl Binding {
             }
         };
         for op in ops {
-            if let Err(err) = self.finalize_reviewed(op).await {
-                let attempts = backoff.get(&op).map_or(0, |(n, _)| *n).saturating_add(1);
-                backoff.insert(op, (attempts, now + finalize_delay(attempts)));
+            let result = self.finalize_reviewed(op).await;
+            let attempts = self.record(op, result.is_err(), now);
+            if let Err(err) = result {
                 tracing::warn!(operation = %op, attempts, reason = finalize_reason(&err), "CCS reviewed submission not finalized");
             }
         }
@@ -642,10 +671,9 @@ impl Binding {
         tokio::spawn(async move {
             let mut clock = tokio::time::interval(FINALIZE_EVERY);
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut backoff = Backoff::new();
             loop {
                 clock.tick().await;
-                me.finalize_round(&mut backoff).await;
+                me.finalize_round().await;
             }
         });
     }
@@ -947,9 +975,16 @@ async fn list_review(
         let p=principal(&s.actor);b.policy.resolve(&p).await?;let mut tx=b.policy.lock().await?;
         let actor=b.policy.member_actor(&p).await?;let roles:Vec<String>=actor.roles.iter().map(|v|v.as_str().to_owned()).collect();
         check_subject(&mut tx,&p.guild_id,p.actor_id.strip_prefix("discord:").ok_or(Error::Forbidden)?,&roles,Action::Review).await?;
-        let items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 101")
+        let mut items:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',i.operation_id,'created_at',i.created_at,'reviewed',w.reviewed_at IS NOT NULL,'size_bytes',w.bytes::text,'duration_ms',w.duration_ms) FROM community_clips.submission_intents i JOIN community_clips.web_media_receipts w USING(guild_id,operation_id) WHERE i.guild_id=$1 AND i.consumed_at IS NULL AND i.cancelled_at IS NULL AND i.expires_epoch>extract(epoch from clock_timestamp()) AND i.actor_binding=w.actor_binding AND i.rights_binding=w.rights_binding AND w.consumed_at IS NULL AND NOT EXISTS(SELECT 1 FROM community_clips.media_retired r WHERE r.guild_id=w.guild_id AND r.asset_ref=w.asset_ref::text) ORDER BY i.created_at LIMIT 101")
             .bind(&p.guild_id).fetch_all(&mut *tx).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;Ok(super::super::owner::Capped::new(items,100).json())
+        tx.commit().await.map_err(db)?;
+        for item in &mut items {
+            let stalled = item.get("operation_id").and_then(Value::as_str).and_then(|v| Uuid::parse_str(v).ok()).is_some_and(|op| b.is_stalled(op));
+            if let Some(o) = item.as_object_mut() {
+                o.insert("stalled".into(), Value::Bool(stalled));
+            }
+        }
+        Ok(super::super::owner::Capped::new(items,100).json())
     }.await;
     response(result)
 }
@@ -1062,7 +1097,9 @@ async fn approve(
         tx.commit().await.map_err(db)?;
         let auth=b.authority.clone();
         e::pg::spawn_blocking_scoped(move||auth.approve_review(&p,op,asset)).await.map_err(|_|Error::Storage)?.map_err(me)?;
-        let accepted = match b.finalize_reviewed(op).await {
+        let result = b.finalize_reviewed(op).await;
+        b.record(op, result.is_err(), std::time::Instant::now());
+        let accepted = match result {
             Ok(status) => status.phase == Phase::Accepted,
             Err(err) => {
                 tracing::warn!(operation = %op, reason = finalize_reason(&err), "CCS reviewed submission left for the sweep");
@@ -1081,25 +1118,57 @@ pub(super) fn reviewer_router(b: Binding) -> Router {
         .with_state(b)
 }
 #[cfg(test)]
+#[cfg(test)]
 mod finalizer_tests {
     #![allow(clippy::unwrap_used)]
-    use super::{media, Backoff, Binding, Runtime};
+    use super::{a, e, finalize_delay, intent, media, Binding, Phase, Runtime, FINALIZE_FORGET};
+    use a::{
+        contract::{CreatorId, Credit, Snowflake},
+        rights::{attestation::RightsAttestation, Actor},
+    };
     use sqlx::PgPool;
-    use std::sync::Arc;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
     use uuid::Uuid;
 
     const BOUND: &str = "abababababababababababababababababababababababababababababababab";
     const OTHER: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
+    struct CleanScan;
+    impl e::scan::Scanner for CleanScan {
+        fn scan(&self, _: &std::path::Path, _: u64) -> e::scan::Verdict {
+            e::scan::Verdict::Clean
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn scan_policy(
+            &self,
+            _: &std::path::Path,
+            _: u64,
+            _: e::scan::ScanPolicy,
+        ) -> e::scan::Verdict {
+            e::scan::Verdict::Clean
+        }
+    }
+
     async fn guild(pool: &PgPool) {
         sqlx::query("UPDATE community_clips.privacy_restore_fence SET blocked=false,verified_at=now(),verified_through=required_through WHERE singleton").execute(pool).await.unwrap();
         sqlx::query(
-            "INSERT INTO community_clips.guild_settings(guild_id,owner_id) VALUES('123','42')",
+            "INSERT INTO community_clips.guild_settings(guild_id,owner_id,enabled) VALUES('123','42',true)",
         )
         .execute(pool)
         .await
         .unwrap();
         sqlx::query("INSERT INTO community_clips.submission_intent_policies(guild_id,revision,approved_at,active,max_upload_bytes,intent_ttl_seconds,allow_upload) VALUES('123',1,now(),true,1000000,3600,true)").execute(pool).await.unwrap();
+    }
+
+    async fn licensed(pool: &PgPool) {
+        sqlx::query("INSERT INTO community_clips.license_versions VALUES('123','fixture','synthetic fixture',sha256(convert_to('synthetic fixture','UTF8')),now())").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO community_clips.grant_attestation_policies(guild_id,license_version,revision,wording_hash,approved_at,active) SELECT guild_id,version,1,wording_hash,now(),true FROM community_clips.license_versions WHERE guild_id='123'").execute(pool).await.unwrap();
+        sqlx::query("UPDATE community_clips.guild_settings SET current_license_version='fixture' WHERE guild_id='123'").execute(pool).await.unwrap();
     }
 
     async fn pending(pool: &PgPool, rights: &str, reviewed: bool) -> (Uuid, Uuid) {
@@ -1110,6 +1179,195 @@ mod finalizer_tests {
         sqlx::query("INSERT INTO community_clips.web_media_receipts(guild_id,operation_id,intent_revision,actor_key_version,actor_binding,rights_binding,provenance,provider,scan_policy,source_id,asset_ref,digest,bytes,duration_ms,width,height,expires_epoch,reviewed_at,reviewer_key_version,reviewer_binding) VALUES('123',$1,1,1,$2,$3,$2,'upload','reputation_required',$4::text,$4,$2,1,1,1280,720,extract(epoch from clock_timestamp())::bigint+3600,CASE WHEN $5 THEN clock_timestamp() END,CASE WHEN $5 THEN 1 END,CASE WHEN $5 THEN $2 END)")
             .bind(op).bind(BOUND).bind(rights).bind(asset).bind(reviewed).execute(pool).await.unwrap();
         (op, asset)
+    }
+
+    fn actor(id: &str) -> Actor {
+        Actor {
+            guild_id: Snowflake::try_from("123".to_owned()).unwrap(),
+            actor_id: CreatorId::try_from(format!("discord:{id}")).unwrap(),
+            discord_user_id: Some(Snowflake::try_from(id.to_owned()).unwrap()),
+            creator_id: None,
+            roles: vec![],
+            member: true,
+            dashboard_read: false,
+            auto_eligible: false,
+        }
+    }
+
+    async fn as_member<F: std::future::Future>(id: &str, f: F) -> F::Output {
+        e::pg::with_request_member(
+            "123".into(),
+            id.into(),
+            e::pg::Member {
+                roles: vec![],
+                dashboard_read: false,
+            },
+            f,
+        )
+        .await
+    }
+
+    fn binding(pool: &PgPool, root: &std::path::Path, store: Option<e::store::Store>) -> Binding {
+        let mut runtime = Runtime::for_router_test(pool.clone(), "123", root).unwrap();
+        if let Some(store) = store {
+            runtime.worker = Arc::new(e::worker::MediaWorker {
+                store,
+                probe: e::probe::Sandbox {
+                    timeout_seconds: 20,
+                },
+            });
+        }
+        Binding::new(
+            runtime,
+            Arc::new(media::ReceiptSigner::new(1, vec![7; 32]).unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn video(root: &std::path::Path) -> Vec<u8> {
+        let path = root.join("fixture.mp4");
+        assert!(std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=1280x720:rate=10:color=blue",
+                "-t",
+                "0.3",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+                "-y"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&path).unwrap()
+    }
+
+    async fn upload(b: &Binding, op: Uuid, bytes: Vec<u8>) -> Uuid {
+        let api = b.api.clone();
+        let p = e::Principal {
+            guild_id: "123".into(),
+            actor_id: "discord:501".into(),
+        };
+        as_member(
+            "501",
+            e::pg::spawn_blocking_scoped(move || {
+                api.begin_file(&p, op)?;
+                api.append_file(&p, op, 0, &bytes)?;
+                api.complete_file(&p, op)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .asset_ref
+    }
+
+    async fn approve(pool: &PgPool, op: Uuid, asset: Uuid) {
+        let (version, binding) = intent::reviewer_binding("123", &actor("42"), op, asset).unwrap();
+        let n = sqlx::query("UPDATE community_clips.web_media_receipts SET reviewed_at=clock_timestamp(),reviewer_key_version=$3,reviewer_binding=$4 WHERE guild_id='123' AND operation_id=$1 AND asset_ref=$2 AND reviewed_at IS NULL")
+            .bind(op)
+            .bind(asset)
+            .bind(version)
+            .bind(binding)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, 1);
+    }
+
+    async fn counts(pool: &PgPool, op: Uuid) -> (i64, i64, bool, bool) {
+        sqlx::query_as("SELECT (SELECT count(*) FROM community_clips.guild_clips WHERE guild_id='123'),(SELECT count(*) FROM community_clips.grant_events WHERE guild_id='123' AND idempotency_key=$2),(SELECT consumed_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1),(SELECT consumed_at IS NOT NULL FROM community_clips.web_media_receipts WHERE guild_id='123' AND operation_id=$1)")
+            .bind(op)
+            .bind(format!("submission:{op}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+    async fn server_finalizes_a_reviewed_upload_once_for_a_member_submitter() {
+        let _ = a::rights::evidence::initialize(
+            &format!("1;1:{}", "12".repeat(32)),
+            &format!("1;1:{}", "34".repeat(32)),
+        );
+        let _ = intent::initialize(&format!("1;1:{}", "56".repeat(32)));
+        let db = dl_central_db::test_pool().await.unwrap();
+        let pool = db.pool();
+        guild(pool).await;
+        licensed(pool).await;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = video(dir.path());
+        let store = e::store::Store::new(dir.path().join("media"), 10_000_000, 50_000_000)
+            .unwrap()
+            .with_scanner(Arc::new(CleanScan));
+        let b = binding(pool, dir.path(), Some(store));
+        let submitter = actor("501");
+        let cfg = intent::configuration(pool, &submitter).await.unwrap();
+        let op = Uuid::new_v4();
+        intent::begin(
+            pool,
+            &submitter,
+            op,
+            intent::Input {
+                source: intent::Source::Upload {
+                    bytes: i64::try_from(bytes.len()).unwrap(),
+                    sha256: e::sha256(&bytes),
+                },
+                credit: Credit::Named {
+                    name: "fixture".into(),
+                    platform: "discord".into(),
+                    profile_url: None,
+                },
+                attestation: RightsAttestation {
+                    license_version: cfg.license_version.clone(),
+                    policy_revision: cfg.license_policy_revision,
+                    wording_hash: cfg.wording_hash.clone(),
+                    adult_confirmed: true,
+                    rights_confirmed: true,
+                    third_party_cleared: true,
+                    music_cleared: true,
+                    scope_confirmed: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let asset = upload(&b, op, bytes).await;
+        assert!(as_member("501", b.finalize_reviewed(op)).await.is_err());
+        assert_eq!(b.reviewed_pending(&[]).await.unwrap(), Vec::<Uuid>::new());
+        approve(pool, op, asset).await;
+        assert_eq!(b.reviewed_pending(&[]).await.unwrap(), vec![op]);
+        as_member("501", b.finalize_round()).await;
+        assert!(!b.is_stalled(op));
+        assert_eq!(counts(pool, op).await, (1, 1, true, true));
+        assert!(b.reviewed_pending(&[]).await.unwrap().is_empty());
+        let stored: (String, String, String, String) = sqlx::query_as("SELECT c.provider,c.source_id,c.asset,g.creator_id FROM community_clips.guild_clips c JOIN community_clips.effective_grants g USING(guild_id,grant_id) WHERE c.guild_id='123'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            (
+                "upload".into(),
+                asset.to_string(),
+                "ready".into(),
+                "discord:501".into()
+            )
+        );
+        let replay = as_member("501", b.finalize_reviewed(op)).await.unwrap();
+        assert_eq!(replay.phase, Phase::Accepted);
+        assert_eq!(counts(pool, op).await, (1, 1, true, true));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1129,26 +1387,42 @@ mod finalizer_tests {
         .execute(pool)
         .await
         .unwrap();
-        let root = std::env::temp_dir().join(format!("ccs-finalizer-{}", Uuid::new_v4()));
-        let runtime = Runtime::for_router_test(pool.clone(), "123", &root).unwrap();
-        let b = Binding::new(
-            runtime,
-            Arc::new(media::ReceiptSigner::new(1, vec![7; 32]).unwrap()),
-        )
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let b = binding(pool, dir.path(), None);
         assert_eq!(b.reviewed_pending(&[]).await.unwrap(), vec![ready]);
         assert!(b.reviewed_pending(&[ready]).await.unwrap().is_empty());
-        let mut backoff = Backoff::new();
-        b.finalize_round(&mut backoff).await;
-        assert_eq!(backoff.get(&ready).map(|x| x.0), Some(1));
-        b.finalize_round(&mut backoff).await;
-        assert_eq!(backoff.get(&ready).map(|x| x.0), Some(1));
+        let entry = |op| b.stalled.lock().unwrap().get(&op).copied();
+        as_member("501", b.finalize_round()).await;
+        let (attempts, first) = entry(ready).unwrap();
+        assert_eq!(attempts, 1);
+        assert!(b.is_stalled(ready));
+        as_member("501", b.finalize_round()).await;
+        assert_eq!(entry(ready), Some((1, first)));
+        b.stalled.lock().unwrap().insert(ready, (1, Instant::now()));
+        let before = Instant::now();
+        as_member("501", b.finalize_round()).await;
+        let (attempts, next) = entry(ready).unwrap();
+        assert_eq!(attempts, 2);
+        assert!(next >= before + finalize_delay(2));
+        assert_eq!(b.due(Instant::now()), vec![ready]);
+        assert!(b.due(next + FINALIZE_FORGET).is_empty());
+        assert!(!b.is_stalled(ready));
+        assert_eq!(b.record(ready, false, Instant::now()), 0);
+        assert!(!b.is_stalled(ready));
         let consumed: bool = sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM community_clips.submission_intents WHERE guild_id='123' AND operation_id=$1")
             .bind(ready)
             .fetch_one(pool)
             .await
             .unwrap();
         assert!(!consumed);
-        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finalize_delay_doubles_up_to_the_cap() {
+        assert_eq!(finalize_delay(1), Duration::from_secs(120));
+        assert_eq!(finalize_delay(2), Duration::from_secs(240));
+        assert_eq!(finalize_delay(4), Duration::from_secs(960));
+        assert_eq!(finalize_delay(5), Duration::from_secs(30 * 60));
+        assert_eq!(finalize_delay(u32::MAX), Duration::from_secs(30 * 60));
     }
 }

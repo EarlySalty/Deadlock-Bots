@@ -61,6 +61,25 @@ function filmIcon() {
   }
   return svg;
 }
+const posterQueue = [];
+let postersLoading = 0;
+function nextPoster() {
+  while (postersLoading < 2 && posterQueue.length) {
+    const job = posterQueue.shift();
+    if (!job.img.isConnected) continue;
+    postersLoading += 1;
+    job.img.src = job.src + (job.tries ? '?retry=' + job.tries : '');
+  }
+}
+function posterDone(job, ok) {
+  postersLoading -= 1;
+  if (ok) job.img.dataset.ready = '';
+  else if (job.tries < 2 && job.img.isConnected) {
+    job.tries += 1;
+    setTimeout(() => { posterQueue.push(job); nextPoster(); }, 5000 * job.tries);
+  } else job.img.remove();
+  nextPoster();
+}
 function thumb(c) {
   const box = document.createElement('div');
   box.className = 'ccs-thumb';
@@ -68,14 +87,15 @@ function thumb(c) {
   if (c.poster !== true || typeof c.clip_id !== 'string') return box;
   const img = document.createElement('img');
   img.alt = '';
-  img.loading = 'lazy';
   img.decoding = 'async';
   img.width = 112;
   img.height = 63;
-  img.addEventListener('load', () => { img.dataset.ready = ''; }, {once: true});
-  img.addEventListener('error', () => img.remove(), {once: true});
-  img.src = '/community-clips/self/poster/' + encodeURIComponent(c.clip_id);
+  const job = {img, src: '/community-clips/self/poster/' + encodeURIComponent(c.clip_id), tries: 0};
+  img.addEventListener('load', () => posterDone(job, true));
+  img.addEventListener('error', () => posterDone(job, false));
   box.append(img);
+  posterQueue.push(job);
+  queueMicrotask(nextPoster);
   return box;
 }
 function actionButton(label, question, run) {

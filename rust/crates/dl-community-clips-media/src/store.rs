@@ -1361,6 +1361,17 @@ impl Store {
             checked_at: None,
         })
     }
+    pub fn admitted(&self, gate: &dyn Gate, access: &Access) -> Result<()> {
+        authorize(gate, &access.check())?;
+        let _lock = self.lock()?;
+        let s = self.state()?;
+        reauthorize(gate, &access.check())?;
+        let r = s.refs.get(&access.asset).ok_or(Error::NotFound)?;
+        if r.guild != access.principal.guild_id {
+            return Err(Error::NotFound);
+        }
+        Self::clean(&s, &r.asset.checksum)
+    }
     pub fn schedule_public_retention(
         &self,
         p: &Principal,
