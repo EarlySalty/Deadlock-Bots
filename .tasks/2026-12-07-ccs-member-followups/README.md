@@ -39,13 +39,33 @@ Local fixture (stubbed status, session and poster, live `ccs.css`/`tokens.css` f
 
 Moli limit: images with `loading="lazy"` never resolve in Moli; the harness switched them to eager for the shot. Real-browser lazy loading is not proven by Moli.
 
+## Gate round 1 fixes (round 2 input)
+
+- Finalize resolves a live member actor (`Policy::actor`) before `require_session_scope`. A consumed intent (submitter cleared by `mark_consumed`) answers Accepted, so a member finalize that wins the race against the sweep is not counted as stalled.
+- Backoff lives on `Binding::stalled`: the counter survives rounds, resets only on success and is forgotten after 2 h. The ops review list marks such items with the chip "Übernahme stockt".
+- Poster load: at most 2 cuts at once, a 32 MiB cache that reruns the gate (`Store::admitted`) on every hit, and a client queue with 2 in flight and two retries after 5 s and 10 s. An `img` error cannot tell 404 from 503, so a missing poster is tried three times, then the placeholder stays.
+- `OwnerGate` takes the privacy read fence and checks guild enabled, restore ready and erased subjects like its sibling gates.
+- `LINK_FENCE` semaphore bounds `link_fence`; `self_subjects` holds no lock while it waits for a second connection.
+- Probe cut `-ss 1` falls back to `-ss 0` for clips shorter than a second; the finalizer spawns after the listener binds.
+- Ledger classification and twin sweep: `TWIN-SWEEP.md`.
+
+## Pre-existing cause found by the new end-to-end test
+
+- Mechanism (reproduced): every web upload gate recheck (`PgSubmissionAuthority::recheck_intent`, used by begin, append and complete) and the reviewer preview recheck run in a `SET TRANSACTION READ ONLY` snapshot and reach `configuration_tx` (`FOR SHARE OF p,a,l`) and, for Twitch sources, the link lookup (`FOR SHARE`). Postgres answers 25006 and the route answers 503. On `origin/main` web file uploads therefore cannot start.
+- Why possible: 3bca94c3 made rechecks lock-free with READ ONLY snapshots and taught the SQL use-gate functions to skip `FOR UPDATE` in read-only transactions, but the Rust intent helpers shared by the locking and the snapshot path kept their lock clauses.
+- Why nobody noticed: the media contract tests use a fixture authority; no test ran an upload against the PG authority.
+- Where else: all five READ ONLY openers checked (`TWIN-SWEEP.md`); only the intent path took row locks.
+- Fix: `share_lock` in `delta_privacy_intent.rs` drops the lock clause when `transaction_read_only` is on, the same rule as migration 20261206104400. Guard: `server_finalizes_a_reviewed_upload_once_for_a_member_submitter` uploads through the real authority and store.
+- Live impact not checked by this worker: `COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED` (default false) is not readable here.
+
 ## Evidence
 
-- `cargo fmt --check -p dl-bot -p dl-community-clips -p dl-community-clips-media`: clean.
-- `clippy -p dl-bot -p dl-community-clips -p dl-community-clips-media --tests`: no warnings in touched code.
-- `test-db-run deadlock_test -- cargo-slot test -p dl-bot community_clips -- --include-ignored`: 44 passed.
+- `rustfmt --check` on every touched Rust file: clean.
+- `cargo-slot clippy -p dl-bot -p dl-community-clips -p dl-community-clips-media --tests`: no warnings in touched lines (old warnings in untouched files remain).
+- `test-db-run deadlock_test -- cargo-slot test -p dl-bot -- --include-ignored`: 573 passed (finalizer e2e, sweep and backoff, delay cap, poster e2e included).
 - `test-db-run deadlock_test -- cargo-slot test -p dl-community-clips -- --include-ignored`: all suites passed.
-- `cargo-slot test -p dl-community-clips-media`: 28 unit and 18 contract passed.
+- Same wrapper for `dl-community-clips-media` (28 unit, 18 contract) and `dl-community-clips-publish-bridge`: all passed.
+- Moli 390 and 1280 px rerun on 2026-12-08 after the poster queue change: each poster requested once, screenshots replaced.
 
 ## Deploy notes
 
