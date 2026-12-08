@@ -70,9 +70,11 @@ fn channel_refusal(code: StatusCode, reason: &'static str) -> Response {
 fn discord_refusal(err: discord_clips::Error) -> Response {
     use discord_clips::Error;
     match err {
-        Error::Backend | Error::Retry => unavailable(),
-        Error::Forbidden | Error::Disabled => denied(),
-        Error::Invalid | Error::StaleLicense | Error::Uncertain => conflict(),
+        Error::Backend | Error::Retry => refuse(StatusCode::SERVICE_UNAVAILABLE, "retry_later"),
+        Error::Forbidden => denied(),
+        Error::Disabled => refuse(StatusCode::FORBIDDEN, "submission_not_ready"),
+        Error::Uncertain => refuse(StatusCode::CONFLICT, "delivery_uncertain"),
+        Error::Invalid | Error::StaleLicense => refuse(StatusCode::CONFLICT, "stale"),
     }
 }
 fn member_refusal(err: e::Error) -> Response {
@@ -246,7 +248,12 @@ async fn panel(
         Ok(discord_clips::Delivery::Skipped) => {
             Json(json!({"data":{"state":"skipped"}})).into_response()
         }
-        Ok(_) => conflict(),
+        Ok(discord_clips::Delivery::Retry) => {
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "retry_later")
+        }
+        Ok(discord_clips::Delivery::NeedsReconcile) => {
+            refuse(StatusCode::CONFLICT, "delivery_uncertain")
+        }
         Err(err) => discord_refusal(err),
     }
 }
@@ -289,7 +296,7 @@ async fn confirm(
         .await
     {
         Ok(true) => Json(json!({"data":{"confirmed":true}})).into_response(),
-        Ok(false) => conflict(),
+        Ok(false) => refuse(StatusCode::CONFLICT, "stale"),
         Err(err) => discord_refusal(err),
     }
 }
@@ -307,7 +314,7 @@ async fn retire_panel(
     };
     match rec.confirm_retired_panel(&r.guild, &owner).await {
         Ok(true) => Json(json!({"data":{"confirmed":true}})).into_response(),
-        Ok(false) => conflict(),
+        Ok(false) => refuse(StatusCode::CONFLICT, "stale"),
         Err(err) => discord_refusal(err),
     }
 }

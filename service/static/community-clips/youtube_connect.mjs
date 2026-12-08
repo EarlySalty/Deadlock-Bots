@@ -20,7 +20,8 @@ let seq=0;
 function node(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;}
 function button(label,action,cls){const b=node('button',label);b.type='button';b.className=cls||'b';b.onclick=action;return b;}
 function chip(text,tone){const n=node('span',text);n.className='chip';n.dataset.tone=tone;return n;}
-function since(value){const d=new Date(value);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';}
+const MONTHS=['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'];
+function since(value){if(typeof value!=='string')return '';const m=/^(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2})$/.exec(value);if(!m)return value;const month=MONTHS[Number(m[2])-1];return month?Number(m[1])+'. '+month+' '+m[3]+', '+m[4]+':'+m[5]+' Uhr':value;}
 function say(status,text){shown=text;status.textContent=text;}
 function notice(code){return Object.prototype.hasOwnProperty.call(notices,code)?notices[code]:'';}
 async function call(path,method){

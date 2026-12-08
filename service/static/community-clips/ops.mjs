@@ -33,7 +33,11 @@ async function request(path,body){
  return r.status===204?null:(await r.json()).data;
 }
 const REASON={
- discord_unavailable:'Discord hat nicht rechtzeitig geantwortet. Deine Änderungen sind noch da, bitte gleich erneut speichern.',
+ discord_unavailable:'Discord hat nicht rechtzeitig geantwortet.',
+ retry_later:'Discord oder die Datenbank hat gerade nicht geantwortet. Bitte gleich erneut versuchen.',
+ submission_not_ready:'Die Einreichung auf der Website ist noch nicht fertig eingerichtet. Bitte unter Einstellungen Einreichungskanal und Lizenzseite prüfen.',
+ delivery_uncertain:'Unklar, ob Discord die Nachricht angenommen hat. Bitte unter Probleme nachsehen und dort bestätigen.',
+ stale:'Der Stand hat sich inzwischen geändert. Bitte erneut versuchen.',
  submit_channel_writable:'Im Einreichungskanal dürfen Mitglieder noch schreiben oder Threads erstellen. Bitte das in Discord sperren oder einen anderen Kanal wählen.',
  submit_channel_missing:'Den Einreichungskanal gibt es nicht mehr oder der Bot sieht ihn nicht.',
  announce_channel_missing:'Den Ankündigungskanal gibt es nicht mehr oder der Bot sieht ihn nicht.',
@@ -44,13 +48,19 @@ const REASON={
  invalid_request:'Eine Rolle gibt es nicht mehr. Bitte die Kanalliste neu laden und erneut speichern.',
  conflict:'Das wurde inzwischen an anderer Stelle geändert. Bitte die Seite neu laden.'
 };
-function failure(e){
- if(e?.code&&Object.prototype.hasOwnProperty.call(REASON,e.code))return REASON[e.code];
- if(e?.status===409)return REASON.conflict;
- if(e?.status===401)return 'Sitzung abgelaufen. Seite neu laden.';
- if(e?.status===403)return 'Dafür fehlt dir gerade die Berechtigung.';
- if(e?.status>=500)return 'Der Server antwortet gerade nicht. Deine Änderungen sind noch da, bitte gleich erneut speichern.';
- return 'Hat nicht geklappt. Deine Änderungen sind noch da, bitte erneut versuchen.';
+const KEPT=' Deine Änderungen sind noch da, bitte gleich erneut speichern.';
+function reason(e){
+ if(e?.code&&Object.prototype.hasOwnProperty.call(REASON,e.code))return {text:REASON[e.code],retry:e.code==='discord_unavailable'||e.code==='retry_later'};
+ if(e?.status===409)return {text:REASON.conflict,retry:false};
+ if(e?.status===401)return {text:'Sitzung abgelaufen. Seite neu laden.',retry:false};
+ if(e?.status===403)return {text:'Dafür fehlt dir gerade die Berechtigung.',retry:false};
+ if(e?.status>=500)return {text:'Der Server antwortet gerade nicht.',retry:true};
+ return {text:'Hat nicht geklappt.',retry:true};
+}
+function failure(e,edits){
+ const r=reason(e);
+ if(edits)return r.text+(r.retry?KEPT:' Deine Änderungen sind noch da.');
+ return r.text;
 }
 function say(key,t){const el=key?document.querySelector('[data-say="'+key+'"]'):null;if(el)el.textContent=t;else status(t);}
 const sayEl=key=>node('p','',{class:'say','data-say':key,role:'status','aria-live':'polite'});
@@ -65,10 +75,10 @@ async function mutate(path,body,opt={}){
  let ok=false,error=null;
  try{await request(path,body);ok=true;}catch(e){error=e;}
  busy=false;
- if(!ok&&key){for(const b of locked)b.disabled=false;say(key,failure(error));return false;}
+ if(!ok&&opt.edits){for(const b of locked)b.disabled=false;say(key,failure(error,true));return false;}
  if(opt.directory)dirCache=null;
  await refresh();
- say(key,ok?(opt.done||'Gespeichert.'):'Hat nicht geklappt. Der Stand wurde neu geladen, bitte prüfen.');
+ say(key,ok?(opt.done||'Gespeichert.'):failure(error,false)+' Der Stand wurde neu geladen.');
  return ok;
 }
 function preview(row,path){
@@ -177,7 +187,7 @@ function settingsCard(v,dir){
   }
   const picked=[body.submit_channel_id,body.announce_channel_id,body.team_channel_id].filter(Boolean);
   if(new Set(picked).size!==picked.length)return say('settings',REASON.same_channel);
-  mutate('/community-clips/owner/config',body,{key:'settings',directory:true});
+  mutate('/community-clips/owner/config',body,{key:'settings',directory:true,edits:true});
  };
  wrap.append(f);
  return wrap;
@@ -223,7 +233,7 @@ function permissionCard(v,dir){
   e.preventDefault();
   let permissions=[];for(const [id,set] of grants){if(gone(id))continue;for(const a of set)permissions=permissions.concat({role_id:id,action:a});}
   if(permissions.length>256)return say('rights','Zu viele Einträge.');
-  mutate('/community-clips/owner/permissions',{revision:v.revision,permissions},{key:'rights',done:'Rechte gespeichert.'});
+  mutate('/community-clips/owner/permissions',{revision:v.revision,permissions},{key:'rights',done:'Rechte gespeichert.',edits:true});
  };
  c.append(f);c.classList.add('wide');return c;
 }
