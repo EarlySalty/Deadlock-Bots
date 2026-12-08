@@ -67,15 +67,24 @@ impl Members {
             .membership_slots
             .try_acquire()
             .map_err(|_| e::Error::Provider)?;
+        let started = std::time::Instant::now();
+        let limit = MEMBERSHIP_LOOKUP_MS
+            .get()
+            .copied()
+            .unwrap_or(MEMBERSHIP_LOOKUP_DEFAULT_MS);
         let reply = tokio::time::timeout(
-            std::time::Duration::from_millis(MEMBERSHIP_LOOKUP_MS.get().copied().unwrap_or(3_000)),
+            std::time::Duration::from_millis(limit),
             self.discord.http.get_member(
                 serenity::all::GuildId::new(g),
                 serenity::all::UserId::new(u),
             ),
         )
-        .await
-        .map_err(|_| e::Error::Provider)?;
+        .await;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let Ok(reply) = reply else {
+            tracing::warn!(elapsed_ms, limit, "CCS membership lookup timed out");
+            return Err(e::Error::Provider);
+        };
         let member = match reply {
             Ok(m) => m,
             Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)))
@@ -83,8 +92,14 @@ impl Members {
             {
                 return Err(e::Error::Forbidden)
             }
-            Err(_) => return Err(e::Error::Provider),
+            Err(err) => {
+                tracing::warn!(elapsed_ms, error = %err, "CCS membership lookup failed");
+                return Err(e::Error::Provider);
+            }
         };
+        if elapsed_ms > 1_000 {
+            tracing::warn!(elapsed_ms, "CCS membership lookup slow");
+        }
         if member.guild_id.get() != g || member.user.id.get() != u {
             return Err(e::Error::Forbidden);
         }
@@ -133,6 +148,7 @@ fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     super::operating_value(name)?.parse().ok()
 }
 static MEMBERSHIP_LOOKUP_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+const MEMBERSHIP_LOOKUP_DEFAULT_MS: u64 = 8_000;
 static MEMBERSHIP_CACHE_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 fn configure_limits() {
     let d = e::limits::Limits::default();
@@ -170,7 +186,10 @@ fn configure_limits() {
         "COMMUNITY_CLIPS_OUTBOX_DELIVERY_TIMEOUT_MS",
         45_000,
     ));
-    let _ = MEMBERSHIP_LOOKUP_MS.set(ms("COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS", 3_000));
+    let _ = MEMBERSHIP_LOOKUP_MS.set(ms(
+        "COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS",
+        MEMBERSHIP_LOOKUP_DEFAULT_MS,
+    ));
     let _ = MEMBERSHIP_CACHE_SECS.set(
         number::<u64>("COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS")
             .filter(|v| (1..=300).contains(v))

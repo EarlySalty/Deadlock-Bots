@@ -648,7 +648,18 @@ async fn session(State(h): State<Host>, mut req: Request, next: Next) -> Respons
             .await
         {
             Ok(m) => Some(m),
-            Err(e::Error::Provider | e::Error::Storage | e::Error::Busy) => return unavailable(),
+            Err(e::Error::Provider | e::Error::Storage | e::Error::Busy) => {
+                tracing::warn!(
+                    path = req.uri().path(),
+                    method = %req.method(),
+                    "CCS editorial request refused: membership check unavailable"
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "discord_unavailable" })),
+                )
+                    .into_response();
+            }
             Err(_) => return fail(),
         }
     } else {

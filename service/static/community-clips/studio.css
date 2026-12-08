@@ -890,3 +890,150 @@ body:not(.ccs) {
   min-height: 34px;
   font-size: 13px;
 }
+
+.tool.owner-page {
+  max-width: 944px;
+  padding-inline: var(--ccs-pad, 16px);
+}
+
+.sheet-grid.owner {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.facts-list {
+  display: grid;
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: minmax(130px, 200px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 16px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-top: 1px solid var(--t-line);
+}
+
+.fact:first-child {
+  border-top: 0;
+}
+
+.fact-label {
+  font-size: 13px;
+  color: var(--t-dim);
+}
+
+.fact-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fact-value > .b {
+  margin-left: auto;
+}
+
+.say {
+  margin: 0;
+  font-size: 13px;
+  color: var(--t-gold);
+}
+
+.say:empty {
+  display: none;
+}
+
+.save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 0;
+  background: var(--t-surface);
+  border-top: 1px solid var(--t-line);
+}
+
+.save-bar .say {
+  flex: 1 1 220px;
+}
+
+.tool details.fold {
+  gap: 0;
+}
+
+.tool details.fold > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  color: var(--t-text);
+}
+
+.tool details.fold > summary::after {
+  content: "Öffnen";
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--t-gold);
+}
+
+.tool details.fold[open] > summary::after {
+  content: "Schließen";
+}
+
+.tool details.fold[open] > summary {
+  margin-bottom: 12px;
+}
+
+.perm-list > .perm:first-child {
+  border-top: 0;
+}
+
+.perm-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 160px) auto;
+}
+
+.perm-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tool .perm-more > summary {
+  min-height: 30px;
+  padding: 0;
+  font-weight: 500;
+  border: 0;
+  color: var(--t-faint);
+}
+
+.tool .perm-more[open] > summary {
+  margin-bottom: 4px;
+  color: var(--t-dim);
+}
+
+@media (max-width: 560px) {
+  .fact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fact-value > .b {
+    margin-left: 0;
+  }
+  .perm-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .perm-head > .perm-name {
+    grid-column: 1 / -1;
+  }
+}

@@ -57,6 +57,16 @@ fn denied() -> Response {
 fn conflict() -> Response {
     StatusCode::CONFLICT.into_response()
 }
+fn refuse(code: StatusCode, reason: &'static str) -> Response {
+    (code, Json(json!({ "error": reason }))).into_response()
+}
+fn channel_refusal(code: StatusCode, reason: &'static str) -> Response {
+    if code == StatusCode::SERVICE_UNAVAILABLE {
+        refuse(code, "discord_unavailable")
+    } else {
+        refuse(code, reason)
+    }
+}
 fn discord_refusal(err: discord_clips::Error) -> Response {
     use discord_clips::Error;
     match err {
@@ -107,53 +117,62 @@ async fn configure(
         c.submit_channel_id.parse::<u64>(),
         c.announce_channel_id.parse::<u64>(),
     ) else {
-        return denied();
+        return refuse(StatusCode::FORBIDDEN, "invalid");
     };
     if sub == 0
         || ann == 0
-        || sub == ann
         || c.max_upload_bytes <= 0
         || !(1..=768).contains(&c.poll_hours)
         || !c.license_url.starts_with("https://")
         || c.license_url.len() > 500
         || c.license_url.chars().any(char::is_control)
     {
-        return denied();
+        return refuse(StatusCode::FORBIDDEN, "invalid");
+    }
+    if sub == ann {
+        return refuse(StatusCode::FORBIDDEN, "same_channel");
     }
     let Some(bot) = r.discord.bot_user_id_cell().get().copied() else {
         return unavailable();
     };
     let sc = match guild_channel(&r, sub).await {
         Ok(c) => c,
-        Err(code) => return code.into_response(),
+        Err(code) => return channel_refusal(code, "submit_channel_missing"),
     };
     let ac = match guild_channel(&r, ann).await {
         Ok(c) => c,
-        Err(code) => return code.into_response(),
+        Err(code) => return channel_refusal(code, "announce_channel_missing"),
     };
-    if sc.guild_id.get() != guild
-        || ac.guild_id.get() != guild
-        || sc.kind != ChannelType::Text
-        || ac.kind != ChannelType::Text
-        || !discord_clips::repo_bridge::panel_readonly(&sc, bot)
-    {
-        return denied();
+    if sc.guild_id.get() != guild || sc.kind != ChannelType::Text {
+        return refuse(StatusCode::FORBIDDEN, "submit_channel_missing");
+    }
+    if ac.guild_id.get() != guild || ac.kind != ChannelType::Text {
+        return refuse(StatusCode::FORBIDDEN, "announce_channel_missing");
+    }
+    if !discord_clips::repo_bridge::panel_readonly(&sc, bot) {
+        return refuse(StatusCode::FORBIDDEN, "submit_channel_writable");
     }
     let team = match c.team_channel_id.as_deref() {
         Some("") => None,
         Some(v) => {
             let Ok(id) = v.parse::<u64>() else {
-                return denied();
+                return refuse(StatusCode::FORBIDDEN, "invalid");
             };
-            if id == 0 || id == sub || id == ann || id.to_string() != v {
-                return denied();
+            if id == 0 || id.to_string() != v {
+                return refuse(StatusCode::FORBIDDEN, "invalid");
+            }
+            if id == sub || id == ann {
+                return refuse(StatusCode::FORBIDDEN, "same_channel");
             }
             let tc = match guild_channel(&r, id).await {
                 Ok(c) => c,
-                Err(code) => return code.into_response(),
+                Err(code) => return channel_refusal(code, "team_channel_missing"),
             };
-            if tc.guild_id.get() != guild || !discord_clips::repo_bridge::team_private(&tc) {
-                return denied();
+            if tc.guild_id.get() != guild {
+                return refuse(StatusCode::FORBIDDEN, "team_channel_missing");
+            }
+            if !discord_clips::repo_bridge::team_private(&tc) {
+                return refuse(StatusCode::FORBIDDEN, "team_channel_public");
             }
             Some(v.to_owned())
         }
@@ -704,13 +723,17 @@ async fn replace_permissions(
     if guild == 0 {
         return denied();
     }
-    let Ok(actual) = r
+    let actual = match r
         .discord
         .http
         .get_guild_roles(serenity::all::GuildId::new(guild))
         .await
-    else {
-        return permission_error(Error::Storage);
+    {
+        Ok(roles) => roles,
+        Err(err) => {
+            tracing::warn!(error = %err, "CCS permission save: guild roles unavailable");
+            return permission_error(Error::Storage);
+        }
     };
     let mut mapping = std::collections::BTreeSet::new();
     for entry in v.permissions {

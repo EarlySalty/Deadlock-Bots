@@ -19,6 +19,8 @@ let shown='';
 let seq=0;
 function node(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;}
 function button(label,action,cls){const b=node('button',label);b.type='button';b.className=cls||'b';b.onclick=action;return b;}
+function chip(text,tone){const n=node('span',text);n.className='chip';n.dataset.tone=tone;return n;}
+function since(value){const d=new Date(value);return Number.isNaN(d.getTime())?'':d.toLocaleString('de-DE',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'})+' Uhr';}
 function say(status,text){shown=text;status.textContent=text;}
 function notice(code){return Object.prototype.hasOwnProperty.call(notices,code)?notices[code]:'';}
 async function call(path,method){
@@ -30,8 +32,10 @@ async function call(path,method){
 }
 function render(v){
  const status=node('p');status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.textContent=shown;
- const state=v.connected?node('p','Verbunden mit '+v.channel_title+' (Kanal-ID '+v.channel_id+'), seit '+v.connected_at+'.'):node('p','Es ist kein YouTube-Kanal verbunden.');
- const out=[node('h2','YouTube-Kanal'),state];
+ const head=node('header');head.append(node('h2','YouTube-Kanal'),chip(v.connected?'Verbunden':'Nicht verbunden',v.connected?'ok':'warn'));
+ const date=v.connected?since(v.connected_at):'';
+ const state=v.connected?node('p','Verbunden mit '+v.channel_title+(date?', seit '+date:'')+'.'):node('p','Es ist kein YouTube-Kanal verbunden. Ohne Verbindung kann das Studio keine Videos auf YouTube veröffentlichen.');
+ const out=[head,state];
  if(!v.connected&&v.notice==='revoked')out.push(node('p',notices.revoked));
  if(!v.ready)out.push(node('p',notices.schluessel_fehlt));
  const connect=button('YouTube-Kanal verbinden',async()=>{
@@ -43,7 +47,7 @@ function render(v){
  const locked=v.connected&&v.may_change!==true;
  if(locked)out.push(node('p',notices.fremd));
  connect.disabled=!v.ready||locked;
- const actions=node('div');actions.className='row-actions';actions.append(connect);out.push(actions);
+ const actions=node('div');actions.className='row-actions';if(!v.connected)actions.append(connect);out.push(actions);
  if(v.connected&&!locked){
   const disconnect=button('Trennen',async()=>{
    if(!confirm('YouTube-Kanal wirklich trennen? Neue Veröffentlichungen auf YouTube sind danach nicht mehr möglich.'))return;
