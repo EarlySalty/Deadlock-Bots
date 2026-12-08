@@ -624,6 +624,35 @@ impl Binding {
         let Some((submitter, scope)) = self.submitter(op).await? else {
             return Self::phase(op, Phase::Accepted, 0);
         };
+        let id = submitter
+            .actor_id
+            .strip_prefix("discord:")
+            .ok_or(Error::Rights)?
+            .to_owned();
+        let member = match e::pg::request_member(&submitter.guild_id, &id) {
+            Some(member) => member,
+            None => self
+                .policy
+                .runtime
+                .members
+                .fresh(&submitter.guild_id, &id)
+                .await
+                .map_err(me)?,
+        };
+        e::pg::with_request_member(
+            submitter.guild_id.clone(),
+            id,
+            member,
+            self.finalize_scoped(op, submitter, scope),
+        )
+        .await
+    }
+    async fn finalize_scoped(
+        &self,
+        op: Uuid,
+        submitter: e::Principal,
+        scope: Option<Uuid>,
+    ) -> Result<Status, PortError> {
         let actor = self.policy.actor(&submitter).await?;
         intent::require_session_scope(&self.policy.runtime.pool, &actor, op, scope).await?;
         match self.snapshot(&submitter, op).await? {
@@ -1118,16 +1147,15 @@ async fn approve(
         tx.commit().await.map_err(db)?;
         let auth=b.authority.clone();
         e::pg::spawn_blocking_scoped(move||auth.approve_review(&p,op,asset)).await.map_err(|_|Error::Storage)?.map_err(me)?;
-        let result = b.finalize_reviewed(op).await;
-        b.record(op, result.is_err(), std::time::Instant::now());
-        let accepted = match result {
-            Ok(status) => status.phase == Phase::Accepted,
-            Err(err) => {
+        let finalizer = b.clone();
+        tokio::spawn(async move {
+            let result = finalizer.finalize_reviewed(op).await;
+            finalizer.record(op, result.is_err(), std::time::Instant::now());
+            if let Err(err) = result {
                 tracing::warn!(operation = %op, reason = finalize_reason(&err), "CCS reviewed submission left for the sweep");
-                false
             }
-        };
-        Ok(json!({"reviewed":true,"accepted":accepted}))
+        });
+        Ok(json!({"reviewed":true}))
     }.await;
     response(result)
 }
@@ -1138,7 +1166,6 @@ pub(super) fn reviewer_router(b: Binding) -> Router {
         .route("/community-clips/review/web/{op}/approve", post(approve))
         .with_state(b)
 }
-#[cfg(test)]
 #[cfg(test)]
 mod finalizer_tests {
     #![allow(clippy::unwrap_used)]
