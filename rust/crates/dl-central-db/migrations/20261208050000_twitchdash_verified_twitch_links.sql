@@ -20,6 +20,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'twitchdash') THEN
         GRANT USAGE ON SCHEMA core TO twitchdash;
         GRANT SELECT ON core.verified_twitch_links TO twitchdash;
+        REVOKE ALL ON core.discord_platform_connections FROM twitchdash;
     END IF;
 END
 $grant$;

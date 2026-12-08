@@ -242,6 +242,14 @@ async fn twitchdash_liest_nur_verifizierte_twitch_verknuepfungen() {
     .execute(pool)
     .await
     .expect("reader role");
+    sqlx::raw_sql(
+        "GRANT USAGE ON SCHEMA core TO twitchdash;
+         GRANT SELECT (platform, platform_user_id, discord_id, verified)
+             ON core.discord_platform_connections TO twitchdash;",
+    )
+    .execute(pool)
+    .await
+    .expect("production grant history");
     sqlx::raw_sql(include_str!(
         "../migrations/20261208050000_twitchdash_verified_twitch_links.sql"
     ))
@@ -291,4 +299,11 @@ async fn twitchdash_liest_nur_verifizierte_twitch_verknuepfungen() {
         .await;
     assert!(base.is_err());
     tx.rollback().await.expect("rollback");
+    let column_access: bool = sqlx::query_scalar(
+        "SELECT has_any_column_privilege('twitchdash', 'core.discord_platform_connections', 'SELECT')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("privilege check");
+    assert!(!column_access);
 }
