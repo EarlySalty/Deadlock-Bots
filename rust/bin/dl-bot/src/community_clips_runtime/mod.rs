@@ -392,6 +392,11 @@ impl Runtime {
     pub fn active(&self) -> bool {
         self.enabled
     }
+    pub fn check_youtube_client(&self) {
+        if self.active() {
+            tokio::spawn(youtube_connect::probe_client());
+        }
+    }
     pub fn watch_members(&self, dispatcher: &dl_discord::Dispatcher) {
         let Ok(guild) = self.guild.parse::<u64>() else {
             return;

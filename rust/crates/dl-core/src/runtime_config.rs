@@ -976,8 +976,8 @@ pub fn secret_value(key: &str) -> Option<String> {
         | "CCS_WEB_RECEIPT_SIGNING_KEY"
         | "CCS_WEB_INTENT_KEYS"
         | "CCS_YOUTUBE_TOKEN_KEYS"
-        | "YOUTUBE_CLIENT_ID"
-        | "YOUTUBE_CLIENT_SECRET"
+        | "GOOGLE_OAUTH_ID"
+        | "GOOGLE_CLIENT_SECRET"
         | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1065,8 +1065,8 @@ mod discord_brain_daily_limit_tests {
             "CCS_WEB_RECEIPT_SIGNING_KEY",
             "CCS_WEB_INTENT_KEYS",
             "CCS_YOUTUBE_TOKEN_KEYS",
-            "YOUTUBE_CLIENT_ID",
-            "YOUTUBE_CLIENT_SECRET",
+            "GOOGLE_OAUTH_ID",
+            "GOOGLE_CLIENT_SECRET",
             "VIRUSTOTAL_API_KEY",
         ] {
             assert_eq!(config.runtime_value(key), None, "{key}");

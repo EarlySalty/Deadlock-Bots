@@ -123,9 +123,80 @@ struct GoogleClient {
 }
 fn google_client() -> Option<GoogleClient> {
     Some(GoogleClient {
-        id: super::super::operating_value("YOUTUBE_CLIENT_ID")?,
-        secret: super::super::operating_value("YOUTUBE_CLIENT_SECRET")?,
+        id: super::super::operating_value("GOOGLE_OAUTH_ID")?,
+        secret: super::super::operating_value("GOOGLE_CLIENT_SECRET")?,
     })
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClientHealth {
+    Live,
+    Rejected,
+}
+static CLIENT_HEALTH: OnceLock<ClientHealth> = OnceLock::new();
+fn client_rejected() -> bool {
+    CLIENT_HEALTH.get() == Some(&ClientHealth::Rejected)
+}
+fn rejected_client_error(error: Option<&str>) -> bool {
+    matches!(
+        error,
+        Some("invalid_client" | "deleted_client" | "unauthorized_client")
+    )
+}
+fn classify_probe(status: StatusCode, error: Option<&str>) -> Option<ClientHealth> {
+    if status == StatusCode::BAD_REQUEST && error == Some("invalid_grant") {
+        Some(ClientHealth::Live)
+    } else if rejected_client_error(error) {
+        Some(ClientHealth::Rejected)
+    } else {
+        None
+    }
+}
+pub(super) async fn probe_client() {
+    let Some(client) = google_client() else {
+        tracing::error!("CCS YouTube OAuth client missing: GOOGLE_OAUTH_ID and GOOGLE_CLIENT_SECRET are required; owner connect unavailable");
+        return;
+    };
+    let Some(http) = http() else {
+        tracing::warn!("CCS YouTube OAuth client check skipped: HTTP client unavailable");
+        return;
+    };
+    let reply = http
+        .post(TOKEN_URL)
+        .form(&[
+            ("client_id", client.id.as_str()),
+            ("client_secret", client.secret.as_str()),
+            ("code", "ccs-client-probe"),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", REDIRECT_URI),
+        ])
+        .send()
+        .await;
+    let Ok(reply) = reply else {
+        tracing::warn!("CCS YouTube OAuth client check inconclusive: Google unreachable");
+        return;
+    };
+    let status = reply.status();
+    let body: Value = reply.json().await.unwrap_or(Value::Null);
+    let error = body.get("error").and_then(Value::as_str);
+    match classify_probe(status, error) {
+        Some(health) => {
+            let _ = CLIENT_HEALTH.set(health);
+            if health == ClientHealth::Live {
+                tracing::info!("CCS YouTube OAuth client accepted by Google");
+            } else {
+                tracing::error!(
+                    status = status.as_u16(),
+                    error = error.unwrap_or_default(),
+                    "CCS YouTube OAuth client rejected by Google; owner connect disabled"
+                );
+            }
+        }
+        None => tracing::warn!(
+            status = status.as_u16(),
+            error = error.unwrap_or_default(),
+            "CCS YouTube OAuth client check inconclusive"
+        ),
+    }
 }
 fn http() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
@@ -313,7 +384,7 @@ async fn status(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
     if tx.commit().await.is_err() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "fehler");
     }
-    let ready = KeyRing::load().is_some() && google_client().is_some();
+    let ready = KeyRing::load().is_some() && google_client().is_some() && !client_rejected();
     let data = match latest {
         Some((channel_id, channel_title, connected_at, None)) => json!({
             "ready": ready,
@@ -337,7 +408,8 @@ async fn status(State(r): State<Runtime>, Extension(s): Extension<VerifiedSessio
 }
 
 async fn start(State(r): State<Runtime>, Extension(s): Extension<VerifiedSession>) -> Response {
-    let (Some(ring), Some(client)) = (KeyRing::load(), google_client()) else {
+    let (Some(ring), Some(client), false) = (KeyRing::load(), google_client(), client_rejected())
+    else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "schluessel_fehlt");
     };
     let Some((version, key)) = ring.active() else {
@@ -792,7 +864,15 @@ async fn token_request(form: &[(&str, &str)]) -> Result<TokenReply, TokenError> 
     let status = reply.status();
     if !status.is_success() {
         let body: Value = reply.json().await.unwrap_or(Value::Null);
-        let invalid_grant = body.get("error").and_then(Value::as_str) == Some("invalid_grant");
+        let error = body.get("error").and_then(Value::as_str);
+        if rejected_client_error(error) {
+            tracing::error!(
+                status = status.as_u16(),
+                error = error.unwrap_or_default(),
+                "CCS YouTube OAuth client rejected by Google"
+            );
+        }
+        let invalid_grant = error == Some("invalid_grant");
         return Err(if status == StatusCode::BAD_REQUEST && invalid_grant {
             TokenError::InvalidGrant
         } else {
@@ -1042,6 +1122,25 @@ pub fn broker_router(r: Runtime) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_or_foreign_client_is_rejected_and_bad_code_proves_a_live_client() {
+        for error in ["deleted_client", "invalid_client", "unauthorized_client"] {
+            assert_eq!(
+                classify_probe(StatusCode::UNAUTHORIZED, Some(error)),
+                Some(ClientHealth::Rejected),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            classify_probe(StatusCode::BAD_REQUEST, Some("invalid_grant")),
+            Some(ClientHealth::Live)
+        );
+        assert_eq!(
+            classify_probe(StatusCode::INTERNAL_SERVER_ERROR, None),
+            None
+        );
+    }
 
     fn ring(raw: &str) -> Option<KeyRing> {
         KeyRing::parse(raw)
