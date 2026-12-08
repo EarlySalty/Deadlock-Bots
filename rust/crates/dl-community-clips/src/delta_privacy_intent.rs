@@ -218,11 +218,23 @@ fn sha(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+async fn share_lock(
+    tx: &mut Transaction<'_, Postgres>,
+    clause: &'static str,
+) -> Result<&'static str, Error> {
+    let read_only: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_read_only')='on'")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    Ok(if read_only { "" } else { clause })
+}
 async fn configuration_tx(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
 ) -> Result<Configuration, Error> {
-    sqlx::query_as("SELECT p.revision,p.max_upload_bytes,p.intent_ttl_seconds,p.allow_upload,p.allow_twitch,p.allow_link,
+    let lock = share_lock(tx, " FOR SHARE OF p,a,l").await?;
+    sqlx::query_as(&format!("SELECT p.revision,p.max_upload_bytes,p.intent_ttl_seconds,p.allow_upload,p.allow_twitch,p.allow_link,
        l.version AS license_version,a.revision AS license_policy_revision,encode(a.wording_hash,'hex') AS wording_hash
        FROM community_clips.submission_intent_policies p
        JOIN community_clips.guild_settings s USING(guild_id)
@@ -230,7 +242,7 @@ async fn configuration_tx(
        JOIN community_clips.grant_attestation_policies a ON (a.guild_id,a.license_version)=(l.guild_id,l.version)
        WHERE p.guild_id=$1 AND p.active AND p.approved_at IS NOT NULL AND s.enabled
        AND a.active AND a.approved_at IS NOT NULL AND a.revoked_at IS NULL
-       AND a.wording_hash=l.wording_hash AND l.approved_at IS NOT NULL AND community_clips.privacy_restore_ready() FOR SHARE OF p,a,l")
+       AND a.wording_hash=l.wording_hash AND l.approved_at IS NOT NULL AND community_clips.privacy_restore_ready(){lock}"))
        .bind(guild).fetch_optional(&mut **tx).await.map_err(db)?.ok_or(Error::Forbidden)
 }
 pub async fn configuration(pool: &PgPool, actor: &Actor) -> Result<Configuration, Error> {
@@ -331,8 +343,9 @@ async fn creator_for(
                 .and_then(|s| s.parse::<i64>().ok())
                 .filter(|n| *n > 0)
                 .ok_or(Error::Forbidden)?;
-            let links:Vec<String>=sqlx::query_scalar("SELECT platform_user_id FROM core.discord_platform_connections
-             WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2 FOR SHARE")
+            let lock = share_lock(tx, " FOR SHARE").await?;
+            let links:Vec<String>=sqlx::query_scalar(&format!("SELECT platform_user_id FROM core.discord_platform_connections
+             WHERE discord_id=$1 AND platform='twitch' AND verified ORDER BY platform_user_id LIMIT 2{lock}"))
               .bind(id).fetch_all(&mut **tx).await.map_err(db)?;
             if links.len() != 1
                 || !links[0]
