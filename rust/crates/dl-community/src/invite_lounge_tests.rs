@@ -1727,17 +1727,32 @@ async fn ohne_sichtbare_antwort_eines_menschen_fragt_der_bot_das_brain_nicht() {
 
 #[tokio::test]
 async fn direkte_bitte_und_unlesbarer_verlauf_fragen_das_brain_nicht() {
-    let lounge = setup();
-    lounge.store.put(pending(true)).await;
-    lounge
-        .port
-        .history
-        .lock()
-        .await
-        .push(from(OTHER, message(2, NOW + 5, "hab dich eingeladen")));
-    lounge.poll(NOW + 10).await;
-    assert!(handled_checks(&lounge.brain).is_empty());
-    assert_eq!(lounge.calls().await, 1);
+    let mut direct = pending(false);
+    if let Some(request) = direct.request.as_mut() {
+        request.direct = true;
+    }
+    let mut invite_now = pending(false);
+    invite_now.status.invite_now = true;
+    for (state, guarded) in [(pending(false), false), (direct, true), (invite_now, true)] {
+        let lounge = setup();
+        lounge.store.put(state).await;
+        let mut answer = from(OTHER, message(2, NOW + 60, "<@7> hab dich eingeladen"));
+        answer.reply_message_id = Some(1);
+        lounge
+            .port
+            .history
+            .lock()
+            .await
+            .extend([message(1, NOW, "Kann mich wer einladen? 123456789"), answer]);
+        lounge
+            .brain
+            .script_handled(vec![judged(InviteHandledOutcome::Invited)]);
+        lounge.poll(NOW + CHECK_IN_SECONDS).await;
+        assert_eq!(handled_checks(&lounge.brain).is_empty(), guarded);
+        let closed_by_chat = lounge.store.state().await.last_result.as_deref()
+            == Some("Laut Chat schon von Hand eingeladen; keine Meldung");
+        assert_eq!(closed_by_chat, !guarded);
+    }
     let lounge = setup();
     let answer = from(OTHER, message(2, NOW + 60, "hab dich eingeladen"));
     request_with_chat(&lounge, vec![answer]).await;

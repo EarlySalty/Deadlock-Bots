@@ -33,3 +33,11 @@ Brain side: Deadlock-Brain main 07666415 (`discord_invite_handled`, reply `judge
 ## Live
 
 Needs Brain release with 07666415 and a dl-bot release with this branch; the integrator deploys. Until the Brain is live the bot gets 400 and keeps today's flow.
+
+## Gate round 1
+
+BLOCK, one medium: the direct half of `direkte_bitte_und_unlesbarer_verlauf_fragen_das_brain_nicht` stopped before any Brain call because the history lacked the request message, so it held even without the guard; `invite_now` had no test. Cause `untested`.
+
+Fix: the test now runs one control and both guarded states (`direct`, `invite_now`) on the same history (request message plus a helper's reply) with a scripted `invited` verdict. The control asks the Brain and closes by chat; the guarded states do neither. Mutation check: dropping `request.direct` or `state.status.invite_now` from the guard turns the test red.
+
+Sweep, class "a negative test of a skip rule must use input that reaches the Brain without that rule": `ohne_sichere_bestaetigung_im_chat_bleibt_die_nachfrage` asserts one Brain call (reaches it); `ohne_sichtbare_antwort_eines_menschen_fragt_der_bot_das_brain_nicht` uses a human reply that would be sent if the author were visible; the unreadable-history half uses the same history as the positive test. `dispatch already started` stays covered by the existing dispatch tests, which stop before the check-in path. LOW findings on reply labels for pre-request messages left as is (conservative direction).
