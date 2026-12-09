@@ -9,7 +9,6 @@ use sqlx::{PgPool, Row as _};
 
 use crate::db::u64_to_i64;
 
-pub const PANEL_CHANNEL_ID: u64 = 1425215762460835931;
 pub const OPEN_CUSTOM_ID: &str = "streamer_suggest_btn_v1";
 pub const MODAL_CUSTOM_ID: &str = "streamer_suggest_modal_v1";
 pub const FIELD_CHANNEL: &str = "twitch_channel";
