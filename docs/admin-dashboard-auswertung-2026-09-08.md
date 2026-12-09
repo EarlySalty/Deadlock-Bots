@@ -48,7 +48,9 @@ erzeugte Snapshots, geprüfte und positive Treffen) und `plan_usage`
 (gesamt/offen/entschieden/kommentiert). Der archivierte Report bekommt seinen
 eigenen Altersstatus. Fehlendes/unlesbares Wiki liefert HTTP 503 statt einer
 leeren Erfolgsantwort. Der bestehende Wiki-Pfad ist ein funktionierender Symlink
-auf `Deadlock-2nd-Brain`, nicht auf das Spielwissen-Repo `Deadlock-Brain`.
+auf `Deadlock-2nd-Brain`, nicht auf das Spielwissen-Repo `Deadlock-Brain`. Seit dem 2026-12-07 ist
+Deadlock-2nd-Brain in Deadlock-Brain `knowledge/` aufgegangen; Wiki-Pfad,
+Wiki-Ansicht und Feeder sind entfernt.
 
 ## Reproduzierbare SQL-Methodik
 
