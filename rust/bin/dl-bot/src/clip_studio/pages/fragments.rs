@@ -73,7 +73,7 @@ pub fn player(clip: &Clip) -> Markup {
                 poster=(api(&format!("/clips/{}/poster", clip.id)))
                 src=(api(&format!("/clips/{}/media", clip.id))) {}
         } @else {
-            div class="ccs-video ccs-video-empty" { (state_label(&clip.state)) }
+            div class="ccs-video ccs-video-empty" { span { (state_label(&clip.state)) } }
         }
     }
 }
