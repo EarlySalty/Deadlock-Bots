@@ -39,10 +39,22 @@ pub fn publication_label(state: &str) -> &'static str {
         Some(PublicationState::Uploading) => "Wird zu YouTube hochgeladen",
         Some(PublicationState::Private) => "Privat auf YouTube, noch nicht geplant",
         Some(PublicationState::Scheduled) => "Geplant",
+        Some(PublicationState::GoingPublic) => "Wird gerade veröffentlicht",
         Some(PublicationState::Public) => "Öffentlich",
         Some(PublicationState::Failed) => "Fehlgeschlagen",
         Some(PublicationState::Cleaned) => "Fehlgeschlagen und aufgeräumt",
         None => "Unbekannt",
+    }
+}
+
+fn failure_text(reason: &str) -> &'static str {
+    match reason {
+        "visibility_failed" => "YouTube hat die Freischaltung nicht bestätigt. Das Video ist weiter privat. Prüfe die YouTube-Verbindung und plane die Veröffentlichung neu.",
+        "upload_rejected" => "YouTube hat den Upload abgelehnt. Prüfe die YouTube-Verbindung und lade das Video erneut hoch.",
+        "upload_timeout" => "Der Upload ist nicht rechtzeitig fertig geworden. Lade das Video erneut hoch.",
+        "final_missing" => "Die Videodatei fehlt auf dem Server. Lade das Video erneut hoch.",
+        "regate_failed" => "Mindestens ein Clip darf nicht mehr verwendet werden. Schneide das Video ohne ihn neu und lade es erneut hoch.",
+        _ => "Die Veröffentlichung ist fehlgeschlagen. Lade das Video erneut hoch.",
     }
 }
 
@@ -83,6 +95,7 @@ pub fn clip_card(clip: &Clip, viewer: &Viewer) -> Markup {
             div class="ccs-card-body" {
                 div class="ccs-card-head" {
                     strong { (clip.credit_name) }
+                    @if clip.credit_hidden { span class="ccs-chip" { "Ohne Namensnennung" } }
                     (badge(&clip.state))
                 }
                 p class="ccs-meta" {
@@ -185,6 +198,9 @@ pub fn publication_status(publication: &Publication) -> Markup {
         section id="publication" class="ccs-panel" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
             h2 { "YouTube" }
             p { strong { (publication_label(&publication.state)) } }
+            @if let Some(reason) = publication.failure_reason.as_deref() {
+                p class="ccs-callout" { (failure_text(reason)) }
+            }
             @if let Some(at) = publication.publish_at {
                 @if state == Some(PublicationState::Scheduled) { p { "Geht online am " (berlin_datetime(at)) "." } }
             }

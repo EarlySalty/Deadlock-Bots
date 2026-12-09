@@ -28,7 +28,7 @@ pub struct ClipFacts {
     pub submitted_at: DateTime<Utc>,
     pub media_delete_after: Option<DateTime<Utc>>,
     pub media_path: Option<String>,
-    pub open_project_edited_at: Option<DateTime<Utc>>,
+    pub active_project_edited_at: Option<DateTime<Utc>>,
     pub pending_publication: bool,
 }
 
@@ -99,7 +99,7 @@ pub fn clip_due(clip: &ClipFacts) -> Option<DateTime<Utc>> {
     }
     let unused = clip.submitted_at + Duration::days(UNUSED_ORIGINAL_DAYS);
     let active = clip
-        .open_project_edited_at
+        .active_project_edited_at
         .map(|edited| edited + Duration::days(ACTIVE_PROJECT_DAYS));
     Some(active.map_or(unused, |active| active.max(unused)))
 }
@@ -206,7 +206,7 @@ mod tests {
             submitted_at: at("2026-01-01T00:00:00Z"),
             media_delete_after: None,
             media_path: Some("clips/1.mp4".into()),
-            open_project_edited_at: None,
+            active_project_edited_at: None,
             pending_publication: false,
         }
     }
@@ -247,10 +247,10 @@ mod tests {
     fn active_project_extends_unused_original() {
         let now = at("2026-04-10T00:00:00Z");
         let mut active = clip("ready");
-        active.open_project_edited_at = Some(at("2026-04-01T00:00:00Z"));
+        active.active_project_edited_at = Some(at("2026-04-01T00:00:00Z"));
         assert_eq!(clip_due(&active), Some(at("2026-05-01T00:00:00Z")));
         let mut stale = clip("ready");
-        stale.open_project_edited_at = Some(at("2026-02-01T00:00:00Z"));
+        stale.active_project_edited_at = Some(at("2026-02-01T00:00:00Z"));
         let snapshot = Snapshot {
             clips: vec![active, stale],
             ..Snapshot::default()

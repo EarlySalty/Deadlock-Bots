@@ -87,6 +87,7 @@ text_enum!(PublicationState {
     Uploading => "uploading",
     Private => "private",
     Scheduled => "scheduled",
+    GoingPublic => "going_public",
     Public => "public",
     Failed => "failed",
     Cleaned => "cleaned",
@@ -151,6 +152,7 @@ pub struct Clip {
     pub creator_discord_id: Option<i64>,
     pub broadcaster_id: Option<String>,
     pub credit_name: String,
+    pub credit_hidden: bool,
     pub profile_url: Option<String>,
     pub consent_id: Option<i64>,
     pub state: String,
@@ -222,6 +224,7 @@ pub struct NewClip {
     pub creator_discord_id: Option<i64>,
     pub broadcaster_id: Option<String>,
     pub credit_name: String,
+    pub credit_hidden: bool,
     pub profile_url: Option<String>,
     pub consent_id: i64,
     pub source_created_at: Option<DateTime<Utc>>,
@@ -289,6 +292,7 @@ pub struct Publication {
     pub ended_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub revision: i64,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -298,7 +302,22 @@ pub struct PublicationItem {
     pub creator_discord_id: Option<i64>,
     pub broadcaster_id: Option<String>,
     pub credit_name: String,
+    pub credit_hidden: bool,
     pub profile_url: Option<String>,
+}
+
+impl PublicationItem {
+    pub fn public_name(&self) -> String {
+        if self.credit_hidden || self.credit_name.trim().is_empty() {
+            format!("Clip {}", self.position)
+        } else {
+            self.credit_name.clone()
+        }
+    }
+
+    pub fn public_credit(&self) -> Option<&str> {
+        (!self.credit_hidden).then_some(self.credit_name.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]

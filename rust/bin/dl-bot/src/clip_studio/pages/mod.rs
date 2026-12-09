@@ -2,7 +2,9 @@ pub mod fragments;
 mod member;
 mod studio;
 
-use axum::http::HeaderMap;
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
@@ -10,6 +12,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Europe::Berlin;
 use dl_clip_studio::model::{Action, Role};
 use maud::{html, Markup, DOCTYPE};
+use serde::de::DeserializeOwned;
 
 use super::auth::{self, Access, Viewer};
 use super::{Shared, Studio, BASE};
@@ -50,7 +53,7 @@ pub fn path(rest: &str) -> String {
     format!("{BASE}{rest}")
 }
 
-fn login_url(next: &str) -> String {
+pub fn login_url(next: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
     format!("/api/auth/discord/login?next={encoded}")
 }
@@ -193,7 +196,10 @@ pub fn gate<'a>(access: &'a Access, action: Action, here: &str) -> Result<&'a Vi
 }
 
 pub fn error_page(studio: &Studio, access: &Access, error: dl_clip_studio::Error) -> Response {
-    let fail = super::Fail::from(error);
+    fail_page(studio, access, super::Fail::from(error))
+}
+
+pub fn fail_page(studio: &Studio, access: &Access, fail: super::Fail) -> Response {
     let body = notice(
         "Das hat nicht geklappt",
         &fail.message,
@@ -204,6 +210,100 @@ pub fn error_page(studio: &Studio, access: &Access, error: dl_clip_studio::Error
         layout(studio, access, "Fehler", Nav::None, &path("/"), body),
     )
         .into_response()
+}
+
+pub fn download_failure(
+    studio: &Studio,
+    access: &Access,
+    here: &str,
+    fail: super::Fail,
+) -> Response {
+    if matches!(access, Access::Anonymous) || fail.status == StatusCode::UNAUTHORIZED {
+        return Redirect::to(&login_url(here)).into_response();
+    }
+    let body = notice(
+        "Download nicht möglich",
+        &fail.message,
+        Some(("Zurück", here.to_string())),
+    );
+    (
+        fail.status,
+        layout(
+            studio,
+            access,
+            "Download nicht möglich",
+            Nav::None,
+            here,
+            body,
+        ),
+    )
+        .into_response()
+}
+
+fn not_found_page(studio: &Studio, access: &Access) -> Response {
+    let body = notice(
+        "Seite nicht gefunden",
+        "Diese Adresse gibt es nicht oder nicht mehr. Vielleicht ist der Link veraltet oder unvollständig.",
+        Some(("Zur Übersicht", path("/"))),
+    );
+    (
+        StatusCode::NOT_FOUND,
+        layout(
+            studio,
+            access,
+            "Nicht gefunden",
+            Nav::None,
+            &path("/"),
+            body,
+        ),
+    )
+        .into_response()
+}
+
+pub async fn fallback(State(studio): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
+    if uri.path().starts_with(&path("/api/")) {
+        return super::Fail::new(StatusCode::NOT_FOUND, "Nicht gefunden.").into_response();
+    }
+    let access = auth::resolve(&studio, &headers).await;
+    not_found_page(&studio, &access)
+}
+
+pub struct PagePath<T>(pub T);
+
+impl<T> FromRequestParts<Shared> for PagePath<T>
+where
+    T: DeserializeOwned + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Response> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(_) => {
+                let access = auth::resolve(state, &parts.headers).await;
+                Err(not_found_page(state, &access))
+            }
+        }
+    }
+}
+
+pub struct PageParams<T>(pub T);
+
+impl<T> FromRequestParts<Shared> for PageParams<T>
+where
+    T: DeserializeOwned + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Response> {
+        match Query::<T>::try_from_uri(&parts.uri) {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(_) => {
+                let access = auth::resolve(state, &parts.headers).await;
+                Err(not_found_page(state, &access))
+            }
+        }
+    }
 }
 
 pub struct Ctx {
@@ -233,6 +333,7 @@ async fn root_redirect() -> Redirect {
 const LEGACY_REDIRECTS: &[(&str, &str)] = &[
     ("/submit", "/einreichen"),
     ("/submit/", "/einreichen"),
+    ("/submit/index.html", "/einreichen"),
     ("/vote", "/abstimmung"),
     ("/vote/", "/abstimmung"),
     ("/vote/{*rest}", "/abstimmung"),
@@ -243,6 +344,8 @@ const LEGACY_REDIRECTS: &[(&str, &str)] = &[
     ("/self/{*rest}", "/meine-clips"),
     ("/login", "/"),
     ("/oauth-complete", "/"),
+    ("/studio/login", "/"),
+    ("/studio/oauth-complete", "/"),
     ("/review", "/studio"),
     ("/review/", "/studio"),
     ("/review/{*rest}", "/studio"),
@@ -252,31 +355,47 @@ const LEGACY_REDIRECTS: &[(&str, &str)] = &[
     ("/owner", "/studio/einstellungen"),
     ("/owner/", "/studio/einstellungen"),
     ("/owner/{*rest}", "/studio/einstellungen"),
-    ("/studio/", "/studio"),
-    ("/{guild}/", "/studio"),
-    ("/{guild}/ops.html", "/studio"),
 ];
 
-fn legacy_redirects(router: Router<Shared>) -> Router<Shared> {
-    LEGACY_REDIRECTS.iter().fold(router, |router, (old, new)| {
+fn legacy_redirects(router: Router<Shared>, guild_id: u64) -> Router<Shared> {
+    let guild_paths = [
+        format!("/{guild_id}"),
+        format!("/{guild_id}/"),
+        format!("/{guild_id}/ops.html"),
+    ];
+    let fixed = LEGACY_REDIRECTS
+        .iter()
+        .map(|(old, new)| ((*old).to_string(), *new));
+    let guild = guild_paths.into_iter().map(|old| (old, "/studio"));
+    fixed.chain(guild).fold(router, |router, (old, new)| {
         let target = path(new);
         router.route(
-            &path(old),
+            &path(&old),
             get(move || async move { Redirect::permanent(&target) }),
         )
     })
 }
 
-pub fn router() -> Router<Shared> {
-    legacy_redirects(Router::new())
+fn page_route<H, T>(router: Router<Shared>, rest: &str, handler: H) -> Router<Shared>
+where
+    H: axum::handler::Handler<T, Shared>,
+    T: 'static,
+{
+    router
+        .route(&path(rest), get(handler.clone()))
+        .route(&path(&format!("{rest}/")), get(handler))
+}
+
+pub fn router(guild_id: u64) -> Router<Shared> {
+    let router = legacy_redirects(Router::new(), guild_id)
         .route(BASE, get(root_redirect))
-        .route(&path("/"), get(member::home))
-        .route(&path("/einreichen"), get(member::submit))
-        .route(&path("/abstimmung"), get(member::votes))
-        .route(&path("/abstimmung/{publication}"), get(member::vote))
-        .route(&path("/meine-clips"), get(member::mine))
-        .route(&path("/studio"), get(studio::pool))
-        .route(&path("/studio/projekte/{id}"), get(studio::project))
-        .route(&path("/studio/veroeffentlichen/{id}"), get(studio::publish))
-        .route(&path("/studio/einstellungen"), get(studio::settings))
+        .route(&path("/"), get(member::home));
+    let router = page_route(router, "/einreichen", member::submit);
+    let router = page_route(router, "/abstimmung", member::votes);
+    let router = page_route(router, "/abstimmung/{publication}", member::vote);
+    let router = page_route(router, "/meine-clips", member::mine);
+    let router = page_route(router, "/studio", studio::pool);
+    let router = page_route(router, "/studio/projekte/{id}", studio::project);
+    let router = page_route(router, "/studio/veroeffentlichen/{id}", studio::publish);
+    page_route(router, "/studio/einstellungen", studio::settings)
 }

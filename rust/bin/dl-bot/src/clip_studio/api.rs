@@ -13,6 +13,7 @@ use dl_clip_studio::model::{
 };
 use dl_clip_studio::store::{clips, projects, publications, settings as settings_store};
 use dl_clip_studio::{consent, export, privacy, voting};
+use futures_util::StreamExt;
 use maud::Markup;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -90,10 +91,8 @@ async fn read_guard(studio: &Studio, headers: &HeaderMap, action: Action) -> Api
         .cloned()
 }
 
-async fn session_guard(studio: &Studio, headers: &HeaderMap, write: bool) -> ApiResult<i64> {
-    if write {
-        auth::check_origin(headers, &studio.cfg.public_origin)?;
-    }
+async fn session_guard(studio: &Studio, headers: &HeaderMap) -> ApiResult<i64> {
+    auth::check_origin(headers, &studio.cfg.public_origin)?;
     let access = auth::resolve(studio, headers).await;
     let session = access.session().ok_or_else(|| {
         Fail::new(
@@ -148,6 +147,8 @@ struct LinkBody {
     url: String,
     #[serde(default)]
     accept: bool,
+    #[serde(default)]
+    hide_credit: bool,
     license_version: String,
 }
 
@@ -180,6 +181,7 @@ async fn submit_link(
             creator_discord_id: Some(viewer.discord_id()),
             broadcaster_id: None,
             credit_name: viewer.session.name(),
+            credit_hidden: body.hide_credit,
             profile_url: None,
             consent_id,
             source_created_at: None,
@@ -199,6 +201,8 @@ struct UploadedClipBody {
     upload_id: String,
     #[serde(default)]
     accept: bool,
+    #[serde(default)]
+    hide_credit: bool,
     license_version: String,
 }
 
@@ -233,6 +237,7 @@ async fn submit_upload(
             creator_discord_id: Some(viewer.discord_id()),
             broadcaster_id: None,
             credit_name: viewer.session.name(),
+            credit_hidden: body.hide_credit,
             profile_url: None,
             consent_id,
             source_created_at: None,
@@ -246,11 +251,16 @@ async fn submit_upload(
             return Err(error.into());
         }
     };
-    if let Err(error) = media::stage_upload(&studio, clip_id, &finished).await {
-        tracing::error!(%error, clip_id, "Clip Studio: Upload nicht übernommen");
-    }
+    let staged = media::stage_upload(&studio, clip_id, &finished).await;
     jobs::enqueue(&studio, Lane::Media, kind::MEDIA_PROCESS, clip_id).await;
     studio.events.publish("clip", clip_id, 0);
+    if let Err(error) = staged {
+        tracing::error!(%error, clip_id, "Clip Studio: Upload nicht übernommen");
+        return Err(Fail::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Die Datei konnte nicht übernommen werden. Bitte lade den Clip erneut hoch.",
+        ));
+    }
     Reply::new()
         .toast("Upload fertig. Dein Clip wird jetzt geprüft.")
         .reset()
@@ -258,7 +268,7 @@ async fn submit_upload(
 }
 
 async fn withdraw(State(studio): State<Shared>, headers: HeaderMap, Path(id): Path<i64>) -> Out {
-    let creator = session_guard(&studio, &headers, true).await?;
+    let creator = session_guard(&studio, &headers).await?;
     let clip = clips::withdraw(&studio.pool, id, creator).await?;
     studio.events.publish("clip", clip.id, clip.revision);
     Reply::new()
@@ -581,21 +591,45 @@ async fn export_zip(
     State(studio): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> ApiResult<Response> {
-    read_guard(&studio, &headers, Action::Export).await?;
+) -> Response {
+    let access = auth::resolve(&studio, &headers).await;
+    let here = pages::path(&format!("/studio/projekte/{id}"));
+    match export_stream(&studio, &access, id).await {
+        Ok(response) => response,
+        Err(fail) => pages::download_failure(&studio, &access, &here, fail),
+    }
+}
+
+async fn export_stream(studio: &Studio, access: &auth::Access, id: i64) -> ApiResult<Response> {
+    access.require(Action::Export)?;
     let bundle = projects::load_export(&studio.pool, id).await?;
+    let root = studio.cfg.storage_root.clone();
+    let missing = missing_media(&bundle, &root).await;
+    if !missing.is_empty() {
+        return Err(dl_clip_studio::Error::Unusable(missing).into());
+    }
     let filename = format!(
         "community-clips-{}-{}.zip",
         id,
         export::slug(&bundle.project.title)
     );
     let (mut writer, reader) = tokio::io::duplex(256 * 1024);
-    let root = studio.cfg.storage_root.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
     tokio::spawn(async move {
-        if let Err(error) = export::write_zip(&mut writer, &bundle, root, None).await {
+        let result = export::write_zip(&mut writer, &bundle, root, None).await;
+        if let Err(error) = &result {
             tracing::warn!(%error, project_id = id, "Clip Studio: Schnittpaket abgebrochen");
         }
+        let _ = done_tx.send(result.is_ok());
     });
+    let tail = futures_util::stream::once(async move {
+        match done_rx.await {
+            Ok(true) => None,
+            _ => Some(Err(std::io::Error::other("Schnittpaket abgebrochen"))),
+        }
+    })
+    .filter_map(std::future::ready);
+    let body = ReaderStream::new(reader).chain(tail);
     Ok((
         [
             (CONTENT_TYPE, "application/zip".to_string()),
@@ -605,9 +639,25 @@ async fn export_zip(
             ),
             (CACHE_CONTROL, "no-store".to_string()),
         ],
-        Body::from_stream(ReaderStream::new(reader)),
+        Body::from_stream(body),
     )
         .into_response())
+}
+
+async fn missing_media(bundle: &export::Bundle, root: &std::path::Path) -> Vec<i64> {
+    let mut missing = Vec::new();
+    for clip in &bundle.clips {
+        let present = match clip.media_path.as_deref() {
+            Some(media) => tokio::fs::metadata(root.join(media))
+                .await
+                .is_ok_and(|meta| meta.is_file()),
+            None => false,
+        };
+        if !present {
+            missing.push(clip.clip_id);
+        }
+    }
+    missing
 }
 
 #[derive(Debug, Deserialize)]
@@ -878,7 +928,7 @@ async fn update_settings(
 }
 
 async fn revoke_consent(State(studio): State<Shared>, headers: HeaderMap) -> Out {
-    let discord_id = session_guard(&studio, &headers, true).await?;
+    let discord_id = session_guard(&studio, &headers).await?;
     let outcome = consent::revoke(
         &studio.pool,
         SubjectKind::Discord,
@@ -903,7 +953,7 @@ async fn erase(
     headers: HeaderMap,
     Json(body): Json<EraseBody>,
 ) -> Out {
-    let discord_id = session_guard(&studio, &headers, true).await?;
+    let discord_id = session_guard(&studio, &headers).await?;
     if body.confirm != "true" {
         return Err(Fail::bad_request("Bitte die Löschung bestätigen."));
     }
@@ -924,8 +974,23 @@ async fn erase(
         .done()
 }
 
-async fn export_me(State(studio): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
-    let discord_id = session_guard(&studio, &headers, false).await?;
+async fn export_me(State(studio): State<Shared>, headers: HeaderMap) -> Response {
+    let access = auth::resolve(&studio, &headers).await;
+    match export_me_body(&studio, &access).await {
+        Ok(response) => response,
+        Err(fail) => pages::download_failure(&studio, &access, &pages::path("/meine-clips"), fail),
+    }
+}
+
+async fn export_me_body(studio: &Studio, access: &auth::Access) -> ApiResult<Response> {
+    let session = access.session().ok_or_else(|| {
+        Fail::new(
+            StatusCode::UNAUTHORIZED,
+            "Bitte zuerst mit Discord anmelden.",
+        )
+    })?;
+    studio.limiter.hit(session.user_id, Bucket::Write)?;
+    let discord_id = i64::try_from(session.user_id).map_err(|_| Fail::forbidden())?;
     let data = privacy::export(&studio.pool, discord_id).await?;
     let body = serde_json::to_vec_pretty(&data).map_err(|_| Fail::internal())?;
     Ok((
@@ -966,7 +1031,7 @@ async fn cast_vote(
     let tally = voting::tally_for(&studio.pool, publication_id, viewer.discord_id()).await?;
     let choices: Vec<(i64, String)> = items
         .into_iter()
-        .map(|item| (item.clip_id, item.credit_name))
+        .map(|item| (item.clip_id, item.public_name()))
         .collect();
     Reply::new()
         .html(fragments::vote_panel(

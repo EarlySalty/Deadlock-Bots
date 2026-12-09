@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use dl_clip_studio::model::{Action, ClipState, PoolFilter, ProjectState, SourceKind};
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
-use super::{berlin_date, gate, path, Ctx, Nav};
+use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::{Shared, Studio};
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,7 +51,7 @@ fn select(name: &str, label: &str, options: &[(&str, &str)], current: &str) -> M
 pub async fn pool(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<PoolQuery>,
+    PageParams(query): PageParams<PoolQuery>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let here = path("/studio");
@@ -171,7 +171,7 @@ fn bulk_bar(
 pub async fn project(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    PagePath(id): PagePath<i64>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let here = path(&format!("/studio/projekte/{id}"));
@@ -225,7 +225,7 @@ pub async fn project(
 pub async fn publish(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    PagePath(id): PagePath<i64>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let here = path(&format!("/studio/veroeffentlichen/{id}"));

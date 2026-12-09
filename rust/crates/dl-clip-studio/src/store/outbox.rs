@@ -12,7 +12,7 @@ pub async fn enqueue<'e>(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO clip_studio.outbox (lane, kind, ref_id, due_at) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (kind, ref_id) DO NOTHING",
+         ON CONFLICT (kind, ref_id) WHERE done_at IS NULL DO NOTHING",
     )
     .bind(lane.as_str())
     .bind(kind)
@@ -43,6 +43,20 @@ pub async fn claim(
     .bind(now + lease)
     .fetch_all(pool)
     .await?)
+}
+
+pub async fn defer(pool: &PgPool, id: i64, reason: &str, retry_at: DateTime<Utc>) -> Result<()> {
+    sqlx::query(
+        "UPDATE clip_studio.outbox SET attempts = GREATEST(attempts - 1, 0), last_error = $2,
+             due_at = $3
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .bind(retry_at)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn complete(pool: &PgPool, id: i64) -> Result<()> {

@@ -35,6 +35,7 @@ const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 20 * 60;
 const DEFAULT_SCAN_TIMEOUT_SECS: u64 = 10 * 60;
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_PUBLISH_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const SESSION_SECRET_NAMES: [&str; 3] = [
     "AUTH_SESSION_SECRET",
     "JWT_SECRET",
@@ -60,6 +61,7 @@ pub struct Config {
     pub download_timeout: Duration,
     pub scan_timeout: Duration,
     pub http_timeout: Duration,
+    pub publish_timeout: Duration,
 }
 
 fn seconds(value: Option<u64>, default: u64) -> Duration {
@@ -123,6 +125,10 @@ impl Config {
             ),
             scan_timeout: seconds(options.scan_timeout_seconds, DEFAULT_SCAN_TIMEOUT_SECS),
             http_timeout: seconds(options.http_timeout_seconds, DEFAULT_HTTP_TIMEOUT_SECS),
+            publish_timeout: seconds(
+                options.publish_timeout_seconds,
+                DEFAULT_PUBLISH_TIMEOUT_SECS,
+            ),
         }))
     }
 
@@ -241,9 +247,10 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
 }
 
 fn public_router(studio: Shared) -> axum::Router {
-    pages::router()
+    pages::router(studio.cfg.guild_id)
         .merge(api::router())
         .merge(assets::router())
+        .fallback(pages::fallback)
         .with_state(studio)
 }
 

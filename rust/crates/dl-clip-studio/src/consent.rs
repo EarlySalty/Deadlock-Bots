@@ -167,7 +167,7 @@ pub async fn revoke(
         "SELECT DISTINCT p.id FROM clip_studio.publications p
            JOIN clip_studio.publication_items i ON i.publication_id = p.id
           WHERE i.consent_id = ANY($1)
-            AND p.state IN ('uploading', 'private', 'scheduled', 'public')
+            AND p.state IN ('uploading', 'private', 'scheduled', 'going_public', 'public')
           ORDER BY p.id",
     )
     .bind(&consent_ids)

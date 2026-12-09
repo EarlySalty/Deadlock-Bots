@@ -102,3 +102,29 @@ Open points:
 - Existing clippy findings outside this package are unchanged: `team_applications.rs`, `gateway.rs:852`, `tempvoice/interface.rs` and `rang_guide_publish.rs`.
 
 Branch `feat/ccs-rebuild`, verified code head `789f2e91`. Checks: `cargo check -p dl-bot` green. clippy (dl-bot, dl-clip-studio, dl-core, dl-discord, all targets) shows only the baseline findings (rang_guide_publish, team_applications, gateway fixture function, tempvoice). `cargo fmt --check` green. Tests not run.
+
+## Gate round 2 fix
+
+Ledger: 34 lines in `~/.claude/gate-learning/ledger.jsonl` (round 2, feat/ccs-rebuild).
+
+- 1, 2 (sichtpruefung): not runnable, blocker. The `ccs-bots` target in `claude-config/tools/sichtpruefung/ziele.json` serves `service/static/community-clips`, which this branch deletes. The new pages are server-rendered by dl-bot (`clip_studio/pages`) and need Postgres (`StudioDeps.pool`, settings, sessions), the serenity HTTP client for membership and a Discord session. There is no DB-free preview mode, so the target cannot be repointed without a fixture backend. Needs a decision: a preview binary with a fixture DB, or a walk against the deployed service. ziele.json left unchanged.
+- 3, 5, 16: `pages::fallback` on the public router renders the styled 404 "Seite nicht gefunden" (JSON 404 under `/community-clips/api/`). `PagePath`/`PageParams` turn path and query rejections into the same page.
+- 4, 9: `export_zip` and `export_me` redirect to login when anonymous or 401, otherwise render "Download nicht möglich" with a way back. No JSON on navigation.
+- 10: legacy redirects list exact old paths only (`/{guild}`, `/{guild}/`, `/{guild}/ops.html` for the configured guild, `/submit/index.html`, `/studio/login`, `/studio/oauth-complete`). Every page registers its trailing-slash variant via `page_route`.
+- 6, 8: `store::usable_clip()` is the one predicate (ready or published, media present, consent valid) for export and publication bindings. `publications::create` refuses an empty project. Retention keeps clips of going_public publications and of completed projects.
+- 7: checkbox "Ohne Namensnennung" on link and upload forms, stored as `clips.credit_hidden` and copied to `publication_items`. Description, announcement, vote choices and results use `public_name()`/`public_credit()` ("Clip N").
+- 11, 13, 14, 15: `docs/community-clips-externe-routen.md` records the Website routes with the live check (re-run 2026-12-09: tokens.css, nav.css, nav.js 200, login 302, /beitreten/ 200). `ccs.css` declares token fallbacks under `:where(:root)` so pages keep their look without `/brand/tokens.css`.
+- 12, 19, 21, 30: upload and visibility steps fail terminally after `publish_timeout_seconds` (runtime config, default 24 h), with `failure_reason` shown in the studio next to the existing retry action. Non-retryable 4xx from TB fail at once. Retries while the studio is disabled use `outbox::defer` and do not count attempts.
+- 20: `tick` CASes scheduled to `going_public`. A separate `publish_visibility` job calls YouTube and `mark_public` finalizes keyed on state. Failures retry and fall back to private with `visibility_failed`.
+- 17: no tombstone store outside the restored DB exists in this repo (dl-community tombstones live in `core.user_privacy`, same DB). The claim in commit 1753e6b ("a restored backup cannot bring erased data back") is wrong: the replay only re-applies erasures whose rows in `clip_studio.erasures` survived the restore. Cause filed in `claude-config/orchestrierung/OFFENE-URSACHEN.md`.
+- 18: `submit_panel` deletes the old `clip_submission_v1` panel message and its `bot.persistent_views` row, then posts the new panel with "Clip einreichen" and `streamer_suggest::panel_button()`.
+- 22, 23, 28, 33: rebuild migration edited in place: `clips_live_source_idx` partial unique over non-terminal states, `outbox_pending_idx` over `done_at IS NULL`. Enqueue uses the matching `ON CONFLICT ... WHERE`. Moderation maps 23505 to `Duplicate`. The DB-D migration has no unique constraint and stays unchanged.
+- 24: media `finish` removes the work dir only after `set_media`; on other errors the file is moved back.
+- 25: the ZIP stream ends with an I/O error when `write_zip` fails, and missing media is checked before the 200.
+- 26: upload answers with an error when staging fails.
+- 29: description truncated to 5000 bytes on a char boundary.
+- 34: CSV fields starting with = + - @ tab CR get a ' prefix.
+- 31: no defect: no deployed `config/bot.toml` under `/opt/deadlock/bots/releases` (current included) contains a `community_clips` section.
+- 27, 32: open (LOW).
+
+Checks: compile check of dl-bot, dl-clip-studio, dl-core with tests clean; rustfmt on touched files; clippy result in the commit. No Moli walk: no server for the new pages (see 1, 2).

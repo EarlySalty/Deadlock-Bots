@@ -320,7 +320,7 @@ async fn record_published_incident(
            JOIN clip_studio.publications p ON p.id = i.publication_id
            LEFT JOIN clip_studio.consents k ON k.id = i.consent_id
           WHERE (i.creator_discord_id = $1 OR i.broadcaster_id = ANY($2))
-            AND p.state IN ('uploading', 'private', 'scheduled', 'public')
+            AND p.state IN ('uploading', 'private', 'scheduled', 'going_public', 'public')
          HAVING count(*) > 0",
     )
     .bind(subjects.discord_id)

@@ -1,4 +1,4 @@
-use super::{audit, cas_miss, outbox, page, USABLE_CONSENT};
+use super::{audit, cas_miss, outbox, page, usable_clip};
 use crate::model::{outbox_kind, Lane, Page, Publication, PublicationItem, PublicationState};
 use crate::{retention, voting, Error, Result, PAGE_SIZE};
 use chrono::{DateTime, Utc};
@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 
 const COLUMNS: &str = "id, project_id, video_id, state, publish_at, public_at, final_path,
-    final_delete_after, vote_closes_at, vote_result_posted_at, ended_at, created_at, revision";
+    final_delete_after, vote_closes_at, vote_result_posted_at, ended_at, created_at, revision,
+    failure_reason";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct Binding {
@@ -16,6 +17,7 @@ struct Binding {
     consent_id: Option<i64>,
     license_version: Option<String>,
     credit_name: String,
+    credit_hidden: bool,
     profile_url: Option<String>,
 }
 
@@ -37,6 +39,7 @@ fn content_hash(rows: &[Binding]) -> Vec<u8> {
             row.license_version.as_deref(),
             Some(row.credit_name.as_str()),
             row.profile_url.as_deref(),
+            Some(if row.credit_hidden { "hidden" } else { "named" }),
         ] {
             let text = text.unwrap_or_default();
             hasher.update(u64::try_from(text.len()).unwrap_or(u64::MAX).to_be_bytes());
@@ -66,6 +69,9 @@ pub async fn create(
         return Err(cas_miss(&mut *tx, "projects", project_id).await?);
     }
     let current = current_bindings(&mut tx, "project_items", "project_id", project_id).await?;
+    if current.is_empty() {
+        return Err(Error::Invalid("project has no clips"));
+    }
     let unusable: Vec<i64> = current
         .iter()
         .filter(|(_, usable)| !usable)
@@ -87,10 +93,10 @@ pub async fn create(
         .await?;
     sqlx::query(
         "INSERT INTO clip_studio.publication_items (publication_id, position, clip_id,
-             creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id,
-             license_version, clip_sha256)
+             creator_discord_id, broadcaster_id, credit_name, credit_hidden, profile_url,
+             consent_id, license_version, clip_sha256)
          SELECT $1, i.position, c.id, c.creator_discord_id, c.broadcaster_id, c.credit_name,
-                c.profile_url, c.consent_id, k.license_version, c.sha256
+                c.credit_hidden, c.profile_url, c.consent_id, k.license_version, c.sha256
            FROM clip_studio.project_items i
            JOIN clip_studio.clips c ON c.id = i.clip_id
            JOIN clip_studio.consents k ON k.id = c.consent_id
@@ -120,13 +126,14 @@ async fn current_bindings(
 ) -> Result<Vec<(Binding, bool)>> {
     let sql = format!(
         "SELECT i.position, i.clip_id, c.sha256 AS clip_sha256, c.consent_id,
-                k.license_version, COALESCE(c.credit_name, '') AS credit_name, c.profile_url,
-                COALESCE(c.state IN ('ready', 'published') AND c.media_path IS NOT NULL
-                         AND {USABLE_CONSENT}, false) AS usable
+                k.license_version, COALESCE(c.credit_name, '') AS credit_name,
+                COALESCE(c.credit_hidden, false) AS credit_hidden, c.profile_url,
+                COALESCE({usable}, false) AS usable
            FROM clip_studio.{table} i
            LEFT JOIN clip_studio.clips c ON c.id = i.clip_id
            LEFT JOIN clip_studio.consents k ON k.id = c.consent_id
-          WHERE i.{key} = $1 ORDER BY i.position"
+          WHERE i.{key} = $1 ORDER BY i.position",
+        usable = usable_clip()
     );
     let rows: Vec<BoundRow> = sqlx::query_as(&sql).bind(id).fetch_all(&mut **tx).await?;
     Ok(rows
@@ -168,12 +175,12 @@ enum PublishAt {
 
 async fn transition(
     pool: &PgPool,
-    id: i64,
-    expected_revision: i64,
+    (id, expected_revision): (i64, i64),
     from: &[PublicationState],
     to: PublicationState,
     video_id: Option<&str>,
     publish_at: PublishAt,
+    failure_reason: Option<&str>,
 ) -> Result<Publication> {
     let from: Vec<&str> = from.iter().map(|state| state.as_str()).collect();
     let (mode, at) = match publish_at {
@@ -184,7 +191,8 @@ async fn transition(
     let sql = format!(
         "UPDATE clip_studio.publications SET state = $4, revision = revision + 1,
              video_id = COALESCE($5, video_id),
-             publish_at = CASE $6 WHEN 0 THEN publish_at WHEN 1 THEN $7 ELSE NULL END
+             publish_at = CASE $6 WHEN 0 THEN publish_at WHEN 1 THEN $7 ELSE NULL END,
+             failure_reason = $8
           WHERE id = $1 AND revision = $2 AND state = ANY($3)
           RETURNING {COLUMNS}"
     );
@@ -196,6 +204,7 @@ async fn transition(
         .bind(video_id)
         .bind(mode)
         .bind(at)
+        .bind(failure_reason)
         .fetch_optional(pool)
         .await?;
     match row {
@@ -208,12 +217,12 @@ pub async fn set_uploaded(pool: &PgPool, id: i64, rev: i64, video_id: &str) -> R
     use PublicationState::{Private, Uploading};
     transition(
         pool,
-        id,
-        rev,
+        (id, rev),
         &[Uploading],
         Private,
         Some(video_id),
         PublishAt::Keep,
+        None,
     )
     .await
 }
@@ -226,41 +235,90 @@ pub async fn schedule(
 ) -> Result<Publication> {
     use PublicationState::{Private, Scheduled};
     let at = PublishAt::Set(publish_at);
-    transition(pool, id, rev, &[Private, Scheduled], Scheduled, None, at).await
+    transition(
+        pool,
+        (id, rev),
+        &[Private, Scheduled],
+        Scheduled,
+        None,
+        at,
+        None,
+    )
+    .await
 }
 
 pub async fn unschedule(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
     use PublicationState::{Private, Scheduled};
-    transition(pool, id, rev, &[Scheduled], Private, None, PublishAt::Clear).await
+    transition(
+        pool,
+        (id, rev),
+        &[Scheduled],
+        Private,
+        None,
+        PublishAt::Clear,
+        None,
+    )
+    .await
 }
 
-pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
-    use PublicationState::{Failed, Private, Scheduled, Uploading};
-    let from = [Uploading, Private, Scheduled];
-    transition(pool, id, rev, &from, Failed, None, PublishAt::Clear).await
+pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64, reason: &str) -> Result<Publication> {
+    use PublicationState::{Failed, GoingPublic, Private, Scheduled, Uploading};
+    let from = [Uploading, Private, Scheduled, GoingPublic];
+    let clear = PublishAt::Clear;
+    transition(pool, (id, rev), &from, Failed, None, clear, Some(reason)).await
+}
+
+pub async fn begin_public(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
+    use PublicationState::{GoingPublic, Scheduled};
+    let keep = PublishAt::Keep;
+    transition(pool, (id, rev), &[Scheduled], GoingPublic, None, keep, None).await
+}
+
+pub async fn back_to_private(
+    pool: &PgPool,
+    id: i64,
+    rev: i64,
+    reason: &str,
+) -> Result<Publication> {
+    use PublicationState::{GoingPublic, Private};
+    let clear = PublishAt::Clear;
+    transition(
+        pool,
+        (id, rev),
+        &[GoingPublic],
+        Private,
+        None,
+        clear,
+        Some(reason),
+    )
+    .await
 }
 
 pub async fn mark_cleaned(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
     use PublicationState::{Cleaned, Failed};
-    transition(pool, id, rev, &[Failed], Cleaned, None, PublishAt::Keep).await
+    transition(
+        pool,
+        (id, rev),
+        &[Failed],
+        Cleaned,
+        None,
+        PublishAt::Keep,
+        None,
+    )
+    .await
 }
 
-pub async fn mark_public(
-    pool: &PgPool,
-    id: i64,
-    expected_revision: i64,
-    public_at: DateTime<Utc>,
-) -> Result<Publication> {
+pub async fn mark_public(pool: &PgPool, id: i64, public_at: DateTime<Utc>) -> Result<Publication> {
     let mut tx = pool.begin().await?;
     let sql = format!(
-        "UPDATE clip_studio.publications SET state = 'public', public_at = $3,
-             vote_closes_at = $4, final_delete_after = $5, revision = revision + 1
-          WHERE id = $1 AND revision = $2 AND state IN ('private', 'scheduled')
+        "UPDATE clip_studio.publications SET state = 'public', public_at = $2,
+             vote_closes_at = $3, final_delete_after = $4, revision = revision + 1,
+             failure_reason = NULL
+          WHERE id = $1 AND state = 'going_public'
           RETURNING {COLUMNS}"
     );
     let row: Option<Publication> = sqlx::query_as(&sql)
         .bind(id)
-        .bind(expected_revision)
         .bind(public_at)
         .bind(voting::closes_at(public_at))
         .bind(retention::final_video_due(public_at))
@@ -340,7 +398,8 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Publication, Vec<Publication
         .await?
         .ok_or(Error::NotFound)?;
     let items = sqlx::query_as(
-        "SELECT position, clip_id, creator_discord_id, broadcaster_id, credit_name, profile_url
+        "SELECT position, clip_id, creator_discord_id, broadcaster_id, credit_name,
+                credit_hidden, profile_url
            FROM clip_studio.publication_items WHERE publication_id = $1 ORDER BY position",
     )
     .bind(id)

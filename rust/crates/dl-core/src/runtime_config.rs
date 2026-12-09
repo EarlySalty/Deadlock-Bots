@@ -386,6 +386,7 @@ section!(ClipStudioOptions {
     download_timeout_seconds: u64 => "CLIP_STUDIO_DOWNLOAD_TIMEOUT_SECONDS",
     scan_timeout_seconds: u64 => "CLIP_STUDIO_SCAN_TIMEOUT_SECONDS",
     http_timeout_seconds: u64 => "CLIP_STUDIO_HTTP_TIMEOUT_SECONDS",
+    publish_timeout_seconds: u64 => "CLIP_STUDIO_PUBLISH_TIMEOUT_SECONDS",
 });
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -834,6 +835,7 @@ impl RuntimeConfig {
                 self.clip_studio.download_timeout_seconds,
                 self.clip_studio.scan_timeout_seconds,
                 self.clip_studio.http_timeout_seconds,
+                self.clip_studio.publish_timeout_seconds,
             ]
             .contains(&Some(0))
         {

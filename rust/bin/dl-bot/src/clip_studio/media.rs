@@ -459,9 +459,9 @@ async fn finish(
         sha256: sha,
         media_path: relative,
     };
-    let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
     match clips::set_media(&studio.pool, clip.id, clip.revision, &facts, state).await {
         Ok(updated) => {
+            let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
             studio.events.publish("clip", updated.id, updated.revision);
             super::jobs::enqueue_team_notify(studio, updated.id).await;
             Ok(Outcome::Done)
@@ -469,8 +469,14 @@ async fn finish(
         Err(dl_clip_studio::Error::Conflict | dl_clip_studio::Error::NotFound) => {
             let _ = tokio::fs::remove_file(&target).await;
             let _ = tokio::fs::remove_file(poster_path(studio, clip.id)).await;
+            let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
             Ok(Outcome::Done)
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => {
+            if let Err(restore) = tokio::fs::rename(&target, source).await {
+                tracing::error!(clip_id = clip.id, %restore, "Clip Studio: Datei nicht zurückgelegt");
+            }
+            Err(error.to_string())
+        }
     }
 }

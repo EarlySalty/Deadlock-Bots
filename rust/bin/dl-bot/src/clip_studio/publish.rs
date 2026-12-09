@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dl_clip_studio::description::{self, Credit};
 use dl_clip_studio::model::{Publication, PublicationState};
 use dl_clip_studio::store::{audit, projects, publications};
@@ -88,6 +88,7 @@ async fn build_request(
     let settings = studio.settings();
     let credits: Vec<Credit<'_>> = items
         .iter()
+        .filter(|item| !item.credit_hidden)
         .map(|item| Credit {
             name: &item.credit_name,
             url: item.profile_url.as_deref(),
@@ -129,11 +130,26 @@ async fn build_request(
     })
 }
 
-pub async fn upload_step(
+fn expired(studio: &Studio, since: DateTime<Utc>) -> bool {
+    let limit = chrono::Duration::from_std(studio.cfg.publish_timeout)
+        .unwrap_or_else(|_| chrono::Duration::days(1));
+    Utc::now() - since > limit
+}
+
+async fn retry_or_fail(
     studio: &Studio,
-    publication_id: i64,
-    attempts: i32,
+    publication: &Publication,
+    reason: String,
+    give_up: &str,
 ) -> Result<Outcome, String> {
+    if expired(studio, publication.created_at) {
+        tracing::warn!(publication_id = publication.id, %reason, "Clip Studio: Upload aufgegeben");
+        return fail_publication(studio, publication, give_up).await;
+    }
+    Ok(Outcome::Retry(reason))
+}
+
+pub async fn upload_step(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
     let (publication, _) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -142,25 +158,20 @@ pub async fn upload_step(
     if publication.state != PublicationState::Uploading.as_str() {
         return Ok(Outcome::Done);
     }
-    let path = format!("/internal/ccs/youtube/uploads/{publication_id}");
+    match poll_upload(studio, &publication).await {
+        Ok(outcome) => Ok(outcome),
+        Err(reason) => retry_or_fail(studio, &publication, reason, "upload_timeout").await,
+    }
+}
+
+async fn poll_upload(studio: &Studio, publication: &Publication) -> Result<Outcome, String> {
+    let path = format!("/internal/ccs/youtube/uploads/{}", publication.id);
     let (status, body) = call(studio, Method::GET, &path, None).await?;
     if status == reqwest::StatusCode::NOT_FOUND {
-        let request = build_request(studio, &publication).await?;
-        let body = serde_json::to_value(&request).map_err(|e| e.to_string())?;
-        let (status, reply) = call(
-            studio,
-            Method::POST,
-            "/internal/ccs/youtube/uploads",
-            Some(body),
-        )
-        .await?;
-        if !status.is_success() {
-            return Ok(Outcome::Retry(format!("tb upload start {status}: {reply}")));
-        }
-        return Ok(Outcome::Retry("Upload gestartet".into()));
+        return start_upload(studio, publication).await;
     }
     if !status.is_success() {
-        return Ok(Outcome::Retry(format!("tb upload status {status}")));
+        return Err(format!("tb upload status {status}"));
     }
     let upload: UploadStatus = serde_json::from_value(body).map_err(|e| e.to_string())?;
     match (upload.state.as_str(), upload.video_id) {
@@ -179,12 +190,52 @@ pub async fn upload_step(
             Ok(Outcome::Done)
         }
         ("failed", _) => {
-            tracing::warn!(publication_id, error = ?upload.error, "Clip Studio: YouTube-Upload fehlgeschlagen");
-            fail_publication(studio, &publication, "upload_failed").await
+            tracing::warn!(publication_id = publication.id, error = ?upload.error, "Clip Studio: YouTube-Upload fehlgeschlagen");
+            fail_publication(studio, publication, "upload_failed").await
         }
-        _ if attempts > 720 => fail_publication(studio, &publication, "upload_timeout").await,
-        _ => Ok(Outcome::Retry(format!("Upload {}", upload.state))),
+        (state, _) => {
+            retry_or_fail(
+                studio,
+                publication,
+                format!("Upload {state}"),
+                "upload_timeout",
+            )
+            .await
+        }
     }
+}
+
+async fn start_upload(studio: &Studio, publication: &Publication) -> Result<Outcome, String> {
+    let request = match build_request(studio, publication).await {
+        Ok(request) => request,
+        Err(reason) => {
+            tracing::warn!(publication_id = publication.id, %reason, "Clip Studio: Upload nicht vorbereitet");
+            return fail_publication(studio, publication, "final_missing").await;
+        }
+    };
+    let body = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    let (status, reply) = call(
+        studio,
+        Method::POST,
+        "/internal/ccs/youtube/uploads",
+        Some(body),
+    )
+    .await?;
+    if status.is_client_error()
+        && !matches!(
+            status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+                | reqwest::StatusCode::CONFLICT
+                | reqwest::StatusCode::REQUEST_TIMEOUT
+        )
+    {
+        tracing::warn!(publication_id = publication.id, %status, %reply, "Clip Studio: Upload abgelehnt");
+        return fail_publication(studio, publication, "upload_rejected").await;
+    }
+    if !status.is_success() {
+        return Err(format!("tb upload start {status}: {reply}"));
+    }
+    Ok(Outcome::Retry("Upload gestartet".into()))
 }
 
 pub async fn fail_publication(
@@ -192,9 +243,10 @@ pub async fn fail_publication(
     publication: &Publication,
     reason: &str,
 ) -> Result<Outcome, String> {
-    let failed = publications::mark_failed(&studio.pool, publication.id, publication.revision)
-        .await
-        .map_err(|e| e.to_string())?;
+    let failed =
+        publications::mark_failed(&studio.pool, publication.id, publication.revision, reason)
+            .await
+            .map_err(|e| e.to_string())?;
     let _ = audit::record(
         &studio.pool,
         None,
@@ -241,38 +293,84 @@ pub async fn tick(studio: &Studio) {
         }
     };
     for publication in due {
-        if let Err(error) = go_public(studio, &publication).await {
-            tracing::warn!(publication_id = publication.id, %error, "Clip Studio: Veröffentlichung verschoben");
+        match publications::begin_public(&studio.pool, publication.id, publication.revision).await {
+            Ok(started) => {
+                studio
+                    .events
+                    .publish("publication", started.id, started.revision);
+                jobs::enqueue(
+                    studio,
+                    jobs::lane_for(kind::PUBLISH_VISIBILITY),
+                    kind::PUBLISH_VISIBILITY,
+                    started.id,
+                )
+                .await;
+            }
+            Err(dl_clip_studio::Error::Conflict) => {}
+            Err(error) => {
+                tracing::warn!(publication_id = publication.id, %error, "Clip Studio: Veröffentlichung nicht gestartet");
+            }
         }
     }
 }
 
-async fn go_public(studio: &Studio, publication: &Publication) -> Result<(), String> {
+pub async fn visibility_step(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+    let (publication, _) = match publications::get(&studio.pool, publication_id).await {
+        Ok(found) => found,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    if publication.state != PublicationState::GoingPublic.as_str() {
+        return Ok(Outcome::Done);
+    }
     match publications::regate(&studio.pool, publication.id).await {
         Ok(()) => {}
         Err(dl_clip_studio::Error::Unusable(_) | dl_clip_studio::Error::Conflict) => {
-            fail_publication(studio, publication, "regate_failed").await?;
-            return Ok(());
+            return fail_publication(studio, &publication, "regate_failed").await;
         }
         Err(error) => return Err(error.to_string()),
     }
-    let video_id = publication.video_id.as_deref().ok_or("Video-ID fehlt")?;
-    if !set_public(studio, video_id).await? {
-        return Err("Sichtbarkeit nicht bestätigt".into());
+    let Some(video_id) = publication.video_id.as_deref() else {
+        return fail_publication(studio, &publication, "video_missing").await;
+    };
+    let confirmed = match set_public(studio, video_id).await {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(reason) => return visibility_retry(studio, &publication, reason).await,
+    };
+    if !confirmed {
+        return visibility_retry(studio, &publication, "Sichtbarkeit nicht bestätigt".into()).await;
     }
-    let updated = publications::mark_public(
-        &studio.pool,
-        publication.id,
-        publication.revision,
-        Utc::now(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let updated = publications::mark_public(&studio.pool, publication.id, Utc::now())
+        .await
+        .map_err(|e| e.to_string())?;
     studio
         .events
         .publish("publication", updated.id, updated.revision);
     studio.fast_wake.notify_one();
-    Ok(())
+    Ok(Outcome::Done)
+}
+
+async fn visibility_retry(
+    studio: &Studio,
+    publication: &Publication,
+    reason: String,
+) -> Result<Outcome, String> {
+    let since = publication.publish_at.unwrap_or(publication.created_at);
+    if !expired(studio, since) {
+        return Ok(Outcome::Retry(reason));
+    }
+    tracing::warn!(publication_id = publication.id, %reason, "Clip Studio: Veröffentlichung aufgegeben");
+    let back = publications::back_to_private(
+        &studio.pool,
+        publication.id,
+        publication.revision,
+        "visibility_failed",
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    studio.events.publish("publication", back.id, back.revision);
+    Ok(Outcome::Done)
 }
 
 pub async fn cleanup_step(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {

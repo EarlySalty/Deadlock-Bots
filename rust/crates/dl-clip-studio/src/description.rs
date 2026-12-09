@@ -1,7 +1,7 @@
 use crate::model::Settings;
 use std::fmt::Write;
 
-pub const MAX_CHARS: usize = 5000;
+pub const MAX_BYTES: usize = 5000;
 pub const VOTE_BASE_URL: &str = "https://deutsche-deadlock-community.de/community-clips/abstimmung";
 
 pub struct Credit<'a> {
@@ -84,5 +84,16 @@ pub fn render(
     if !tags.is_empty() {
         parts.push(tags.join(" "));
     }
-    parts.join("\n\n").chars().take(MAX_CHARS).collect()
+    truncate_bytes(parts.join("\n\n"), MAX_BYTES)
+}
+
+fn truncate_bytes(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }

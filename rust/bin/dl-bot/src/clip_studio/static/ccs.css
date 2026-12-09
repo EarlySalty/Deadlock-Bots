@@ -1,3 +1,22 @@
+:where(:root) {
+  --ink: #0b0b0b;
+  --ink-soft: #121211;
+  --ink-raised: #1a1a18;
+  --bone: #f2eee6;
+  --bone-dim: #b5aea2;
+  --gold: #c8a86b;
+  --gold-bright: #efd49d;
+  --gold-dark: #806534;
+  --rust: #ad4932;
+  --rust-bright: #dd6a4d;
+  --green: #66b39b;
+  --line: rgba(201, 168, 106, 0.24);
+  --line-soft: rgba(201, 168, 106, 0.14);
+  --line-strong: rgba(201, 168, 106, 0.52);
+  --font-display: "Sora", Georgia, serif;
+  --font-body: "Manrope", "Segoe UI", Arial, sans-serif;
+}
+
 .ccs {
   margin: 0;
   min-height: 100dvh;

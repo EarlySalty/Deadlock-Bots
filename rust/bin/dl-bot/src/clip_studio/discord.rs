@@ -5,12 +5,14 @@ use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
 use dl_discord::dm_gate::DmIntent;
 use serde_json::{json, Map, Value};
+use serenity::all::{ChannelId, MessageId};
 
 use super::media::Outcome;
 use super::Studio;
 
 const DM_FEATURE: &str = "clip_studio_creator";
 const CHANNEL_MISSING: &str = "Kanal nicht eingestellt";
+const LEGACY_PANEL_VIEW: &str = "clip_submission_v1";
 
 fn link_button(label: &str, url: &str) -> Value {
     json!({ "type": 2, "style": 5, "label": label, "url": url })
@@ -73,13 +75,19 @@ pub async fn announce(studio: &Studio, publication_id: i64) -> Result<Outcome, S
         .unwrap_or_else(|| "der Community".into());
     let credits = items
         .iter()
-        .map(|item| item.credit_name.as_str())
+        .filter_map(|item| item.public_credit())
+        .filter(|name| !name.trim().is_empty())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>()
         .join(", ");
+    let credit_line = if credits.is_empty() {
+        String::new()
+    } else {
+        format!("\nMit Clips von: {credits}")
+    };
     let content = format!(
-        "Das neue Community-Video von {community} ist online.\nMit Clips von: {credits}\n\nStimm bis {} für deinen Lieblingsclip ab.",
+        "Das neue Community-Video von {community} ist online.{credit_line}\n\nStimm bis {} für deinen Lieblingsclip ab.",
         publication
             .vote_closes_at
             .map(super::pages::berlin_date)
@@ -154,7 +162,7 @@ pub async fn post_result(studio: &Studio, publication_id: i64) -> Result<Outcome
         items
             .iter()
             .find(|item| item.clip_id == clip_id)
-            .map(|item| item.credit_name.clone())
+            .map(|item| item.public_name())
             .unwrap_or_else(|| format!("Clip #{clip_id}"))
     };
     let lines: Vec<String> = ranked
@@ -235,9 +243,57 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
     let pitch = settings.pitch.clone().unwrap_or_else(|| {
         "Reich deine besten Deadlock-Momente für das nächste Community-Video ein.".into()
     });
-    let body = message(
+    retire_legacy_panel(studio).await?;
+    let mut body = message(
         format!("{pitch}\n\nEinreichen geht über die Website. Melde dich dort mit Discord an."),
-        vec![("Clip einreichen", studio.cfg.page_url("/einreichen"))],
+        Vec::new(),
+    );
+    let row = vec![
+        link_button("Clip einreichen", &studio.cfg.page_url("/einreichen")),
+        dl_community::streamer_suggest::panel_button(),
+    ];
+    body.insert(
+        "components".into(),
+        json!([{ "type": 1, "components": row }]),
     );
     post(studio, Some(channel_id), &body).await
+}
+
+async fn retire_legacy_panel(studio: &Studio) -> Result<(), String> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT channel_id, message_id FROM bot.persistent_views
+          WHERE guild_id = $1 AND view_type = $2",
+    )
+    .bind(studio.guild_id())
+    .bind(LEGACY_PANEL_VIEW)
+    .fetch_all(&studio.pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    for (channel_id, message_id) in rows {
+        let (Ok(channel), Ok(message)) = (u64::try_from(channel_id), u64::try_from(message_id))
+        else {
+            continue;
+        };
+        let deleted = studio
+            .adapter
+            .http
+            .delete_message(
+                ChannelId::new(channel),
+                MessageId::new(message),
+                Some("Clip Studio: altes Einreichungs-Panel ersetzt"),
+            )
+            .await;
+        match deleted {
+            Ok(()) => {}
+            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)))
+                if resp.status_code.as_u16() == 404 => {}
+            Err(error) => return Err(format!("altes Panel nicht entfernt: {error}")),
+        }
+        sqlx::query("DELETE FROM bot.persistent_views WHERE message_id = $1")
+            .bind(message_id)
+            .execute(&studio.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }

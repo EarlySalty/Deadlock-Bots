@@ -14,6 +14,7 @@ pub mod kind {
     pub const MEDIA_PROCESS: &str = "media_process";
     pub const PUBLISH_UPLOAD: &str = "publish_upload";
     pub const PUBLISH_CLEANUP: &str = "publish_cleanup";
+    pub const PUBLISH_VISIBILITY: &str = "publish_visibility";
     pub const TEAM_NOTIFY: &str = "team_notify";
     pub const SUBMIT_PANEL: &str = "submit_panel";
 }
@@ -24,6 +25,7 @@ const IDLE: Duration = Duration::from_secs(15);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const SETTINGS_REFRESH: Duration = Duration::from_secs(5 * 60);
 const DISABLED_RETRY_MINUTES: i64 = 15;
+const DISABLED: &str = "Clip Studio deaktiviert";
 
 pub fn lane_for(kind: &str) -> Lane {
     match kind {
@@ -66,12 +68,13 @@ fn backoff(attempts: i32) -> chrono::Duration {
 async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
     let disabled = !studio.settings().enabled;
     if disabled && is_outward(&job.kind) {
-        return Ok(Outcome::Retry("Clip Studio deaktiviert".into()));
+        return Ok(Outcome::Retry(DISABLED.into()));
     }
     match job.kind.as_str() {
         kind::MEDIA_PROCESS => media::process(studio, job.ref_id, job.attempts).await,
-        kind::PUBLISH_UPLOAD => publish::upload_step(studio, job.ref_id, job.attempts).await,
+        kind::PUBLISH_UPLOAD => publish::upload_step(studio, job.ref_id).await,
         kind::PUBLISH_CLEANUP => publish::cleanup_step(studio, job.ref_id).await,
+        kind::PUBLISH_VISIBILITY => publish::visibility_step(studio, job.ref_id).await,
         kind::ANNOUNCE => discord::announce(studio, job.ref_id).await,
         kind::CREATOR_NOTIFY => discord::notify_creators(studio, job.ref_id).await,
         kind::VOTE_CLOSE => discord::post_result(studio, job.ref_id).await,
@@ -87,13 +90,18 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
 async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String>) {
     let stored = match result {
         Ok(Outcome::Done) => outbox::complete(&studio.pool, job.id).await,
+        Ok(Outcome::Retry(reason)) if reason == DISABLED => {
+            let wait = chrono::Duration::minutes(DISABLED_RETRY_MINUTES);
+            outbox::defer(&studio.pool, job.id, &reason, Utc::now() + wait).await
+        }
         Ok(Outcome::Retry(reason)) => {
-            let wait = if reason == "Clip Studio deaktiviert" {
-                chrono::Duration::minutes(DISABLED_RETRY_MINUTES)
-            } else {
-                backoff(job.attempts)
-            };
-            outbox::fail(&studio.pool, job.id, &reason, Utc::now() + wait).await
+            outbox::fail(
+                &studio.pool,
+                job.id,
+                &reason,
+                Utc::now() + backoff(job.attempts),
+            )
+            .await
         }
         Err(error) => {
             tracing::warn!(kind = %job.kind, ref_id = job.ref_id, %error, "Clip Studio: Auftrag fehlgeschlagen");

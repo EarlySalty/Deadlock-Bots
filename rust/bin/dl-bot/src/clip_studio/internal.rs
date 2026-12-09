@@ -146,6 +146,7 @@ async fn import_clip(
             creator_discord_id: None,
             broadcaster_id: Some(broadcaster_id.to_string()),
             credit_name,
+            credit_hidden: false,
             profile_url,
             consent_id,
             source_created_at: Some(request.created_at),

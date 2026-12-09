@@ -7,7 +7,7 @@ use crate::{privacy, Error, Result, PAGE_SIZE};
 use sqlx::PgPool;
 
 const COLUMNS: &str = "id, guild_id, source_kind, source_url, external_id, creator_discord_id,
-    broadcaster_id, credit_name, profile_url, consent_id, state, width, height, duration_ms,
+    broadcaster_id, credit_name, credit_hidden, profile_url, consent_id, state, width, height, duration_ms,
     media_path, note, tags, submitted_at, media_delete_after, revision";
 
 pub const MIN_SHORT_EDGE: i32 = 720;
@@ -31,8 +31,8 @@ pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
     let inserted: std::result::Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "INSERT INTO clip_studio.clips (guild_id, source_kind, source_url, external_id,
              creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, state,
-             source_created_at)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, c.id, 'processing', $10
+             source_created_at, credit_hidden)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, c.id, 'processing', $10, $11
            FROM clip_studio.consents c
           WHERE c.id = $9 AND c.revoked_at IS NULL
             AND ((c.subject_kind = 'discord' AND c.subject_id = $5::text)
@@ -49,6 +49,7 @@ pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
     .bind(&clip.profile_url)
     .bind(clip.consent_id)
     .bind(clip.source_created_at)
+    .bind(clip.credit_hidden)
     .fetch_optional(&mut *tx)
     .await;
     let id = match inserted {
@@ -120,7 +121,11 @@ pub async fn moderate(
         .bind(expected_revision)
         .bind(state.as_str())
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(|err| match err {
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => Error::Duplicate,
+            other => other.into(),
+        })?;
     let Some(clip) = row else {
         return Err(cas_miss(&mut *tx, "clips", id).await?);
     };

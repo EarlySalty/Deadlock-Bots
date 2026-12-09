@@ -42,6 +42,7 @@ async fn ready_clip(pool: &PgPool, creator: i64, name: &str, media_path: &str) -
             creator_discord_id: Some(creator),
             broadcaster_id: None,
             credit_name: name.into(),
+            credit_hidden: false,
             profile_url: Some(format!("https://example.org/{name}")),
             consent_id: grant.id,
             source_created_at: None,
@@ -79,7 +80,13 @@ async fn public_video(pool: &PgPool, clip_ids: &[i64], public_at: DateTime<Utc>)
     let publication = publications::set_uploaded(pool, publication.id, publication.revision, "yt1")
         .await
         .expect("uploaded");
-    publications::mark_public(pool, publication.id, publication.revision, public_at)
+    let publication = publications::schedule(pool, publication.id, publication.revision, public_at)
+        .await
+        .expect("scheduled");
+    let publication = publications::begin_public(pool, publication.id, publication.revision)
+        .await
+        .expect("going public");
+    publications::mark_public(pool, publication.id, public_at)
         .await
         .expect("public")
         .id

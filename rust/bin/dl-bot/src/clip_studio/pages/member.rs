@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::Utc;
@@ -10,7 +10,7 @@ use maud::{html, Markup};
 use serde::Deserialize;
 
 use super::fragments::{self, api};
-use super::{berlin_date, gate, path, Ctx, Nav};
+use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::Shared;
 
 #[derive(Debug, Default, Deserialize)]
@@ -108,6 +108,7 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
                         input type="hidden" name="license_version" value=(version);
                         label for="clip-url" { "Link zum Clip" }
                         input id="clip-url" type="url" name="url" required inputmode="url" placeholder="https://clips.twitch.tv/…" autocomplete="off";
+                        (hide_credit_box("hide-credit-link"))
                         (accept_box(settings.license_checkbox.as_deref(), "accept-link"))
                         button class="ccs-btn ccs-btn-primary" { "Link einreichen" }
                     }
@@ -119,6 +120,7 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
                         input type="hidden" name="license_version" value=(version);
                         label for="clip-file" { "Videodatei" }
                         input id="clip-file" type="file" name="file" required accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mkv";
+                        (hide_credit_box("hide-credit-file"))
                         (accept_box(settings.license_checkbox.as_deref(), "accept-file"))
                         progress class="ccs-progress" max="100" value="0" hidden {}
                         button class="ccs-btn ccs-btn-primary" { "Hochladen und einreichen" }
@@ -130,6 +132,15 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
         }
     };
     ctx.page("Einreichen", Nav::Submit, &here, body)
+}
+
+fn hide_credit_box(id: &str) -> Markup {
+    html! {
+        label class="ccs-check" for=(id) {
+            input id=(id) type="checkbox" name="hide_credit" value="true";
+            span { "Ohne Namensnennung: Mein Name erscheint nicht in der Videobeschreibung und nicht in der Ankündigung." }
+        }
+    }
 }
 
 fn accept_box(text: Option<&str>, id: &str) -> Markup {
@@ -144,7 +155,7 @@ fn accept_box(text: Option<&str>, id: &str) -> Markup {
 pub async fn votes(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
+    PageParams(query): PageParams<PageQuery>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let page = match publications::list_public(&ctx.studio.pool, query.before).await {
@@ -164,7 +175,7 @@ pub async fn votes(
 pub async fn vote(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(publication_id): Path<i64>,
+    PagePath(publication_id): PagePath<i64>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let here = path(&format!("/abstimmung/{publication_id}"));
@@ -190,7 +201,7 @@ pub async fn vote(
                     };
                 let choices: Vec<(i64, String)> = items
                     .iter()
-                    .map(|item| (item.clip_id, item.credit_name.clone()))
+                    .map(|item| (item.clip_id, item.public_name()))
                     .collect();
                 fragments::vote_panel(&publication, tally.as_ref(), &choices, open)
             }
@@ -212,7 +223,7 @@ pub async fn vote(
 pub async fn mine(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
+    PageParams(query): PageParams<PageQuery>,
 ) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let here = path("/meine-clips");

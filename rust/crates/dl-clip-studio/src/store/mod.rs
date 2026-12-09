@@ -30,6 +30,10 @@ pub(crate) async fn cas_miss<'e>(
 pub(crate) const USABLE_CONSENT: &str = "EXISTS (SELECT 1 FROM clip_studio.consents k
      WHERE k.id = c.consent_id AND k.end_reason IS DISTINCT FROM 'revoked')";
 
+pub(crate) fn usable_clip() -> String {
+    format!("(c.state IN ('ready', 'published') AND c.media_path IS NOT NULL AND {USABLE_CONSENT})")
+}
+
 pub(crate) fn page<T>(mut rows: Vec<T>, id_of: impl Fn(&T) -> i64) -> Page<T> {
     let limit = usize::try_from(PAGE_SIZE).unwrap_or(50);
     let next_before_id = if rows.len() > limit {

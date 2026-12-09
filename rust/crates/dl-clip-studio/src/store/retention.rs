@@ -9,11 +9,14 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<Snapshot> {
         "SELECT c.id, c.state, c.submitted_at, c.media_delete_after, c.media_path,
                 (SELECT max(p.updated_at) FROM clip_studio.project_items pi
                    JOIN clip_studio.projects p ON p.id = pi.project_id
-                  WHERE pi.clip_id = c.id AND p.state = 'open') AS open_project_edited_at,
+                  WHERE pi.clip_id = c.id AND p.state = 'open') AS active_project_edited_at,
                 EXISTS(SELECT 1 FROM clip_studio.publication_items i
                          JOIN clip_studio.publications p ON p.id = i.publication_id
                         WHERE i.clip_id = c.id
-                          AND p.state IN ('uploading', 'private', 'scheduled'))
+                          AND p.state IN ('uploading', 'private', 'scheduled', 'going_public'))
+                OR EXISTS(SELECT 1 FROM clip_studio.project_items pi
+                            JOIN clip_studio.projects p ON p.id = pi.project_id
+                           WHERE pi.clip_id = c.id AND p.state = 'completed')
                   AS pending_publication
            FROM clip_studio.clips c ORDER BY c.id",
     )

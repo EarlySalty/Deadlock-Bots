@@ -1,4 +1,4 @@
-use super::{audit, cas_miss, page, settings, USABLE_CONSENT};
+use super::{audit, cas_miss, page, settings, usable_clip, USABLE_CONSENT};
 use crate::export::{Bundle, BundleClip};
 use crate::model::{Page, Project, ProjectItem};
 use crate::{Error, Result, PAGE_SIZE};
@@ -215,11 +215,12 @@ pub async fn load_export(pool: &PgPool, id: i64) -> Result<Bundle> {
                 c.profile_url, c.duration_ms, c.note, c.tags, c.media_path,
                 encode(c.sha256, 'hex') AS sha256_hex,
                 k.license_version,
-                (c.state = 'ready' AND c.media_path IS NOT NULL AND {USABLE_CONSENT}) AS usable
+                {usable} AS usable
            FROM clip_studio.project_items i
            JOIN clip_studio.clips c ON c.id = i.clip_id
            LEFT JOIN clip_studio.consents k ON k.id = c.consent_id
-          WHERE i.project_id = $1 ORDER BY i.position"
+          WHERE i.project_id = $1 ORDER BY i.position",
+        usable = usable_clip()
     ))
     .bind(id)
     .fetch_all(pool)

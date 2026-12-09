@@ -55,6 +55,7 @@ CREATE TABLE clip_studio.clips (
     creator_discord_id bigint CHECK (creator_discord_id > 0),
     broadcaster_id text CHECK (broadcaster_id ~ '^[1-9][0-9]*$'),
     credit_name text NOT NULL,
+    credit_hidden boolean NOT NULL DEFAULT false,
     profile_url text,
     consent_id bigint REFERENCES clip_studio.consents(id),
     state text NOT NULL CHECK (state IN ('processing', 'quarantine', 'ready', 'blocked', 'withdrawn', 'published', 'erased')),
@@ -67,9 +68,11 @@ CREATE TABLE clip_studio.clips (
     tags text[] NOT NULL DEFAULT '{}',
     submitted_at timestamptz NOT NULL DEFAULT now(),
     media_delete_after timestamptz,
-    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
-    UNIQUE (source_kind, external_id)
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0)
 );
+
+CREATE UNIQUE INDEX clips_live_source_idx ON clip_studio.clips (source_kind, external_id)
+    WHERE external_id IS NOT NULL AND state NOT IN ('blocked', 'withdrawn', 'erased');
 
 CREATE INDEX clips_guild_state_idx ON clip_studio.clips (guild_id, state, id DESC);
 CREATE INDEX clips_creator_idx ON clip_studio.clips (creator_discord_id) WHERE creator_discord_id IS NOT NULL;
@@ -106,7 +109,8 @@ CREATE TABLE clip_studio.publications (
     project_id bigint REFERENCES clip_studio.projects(id) ON DELETE SET NULL,
     video_id text,
     state text NOT NULL DEFAULT 'uploading'
-        CHECK (state IN ('uploading', 'private', 'scheduled', 'public', 'failed', 'cleaned')),
+        CHECK (state IN ('uploading', 'private', 'scheduled', 'going_public', 'public', 'failed', 'cleaned')),
+    failure_reason text,
     publish_at timestamptz,
     public_at timestamptz,
     content_hash bytea CHECK (octet_length(content_hash) = 32),
@@ -132,6 +136,7 @@ CREATE TABLE clip_studio.publication_items (
     creator_discord_id bigint CHECK (creator_discord_id > 0),
     broadcaster_id text CHECK (broadcaster_id ~ '^[1-9][0-9]*$'),
     credit_name text NOT NULL,
+    credit_hidden boolean NOT NULL DEFAULT false,
     profile_url text,
     consent_id bigint,
     license_version text NOT NULL REFERENCES clip_studio.license_versions(version),
@@ -164,9 +169,10 @@ CREATE TABLE clip_studio.outbox (
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_error text,
     done_at timestamptz,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (kind, ref_id)
+    created_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE UNIQUE INDEX outbox_pending_idx ON clip_studio.outbox (kind, ref_id) WHERE done_at IS NULL;
 
 CREATE INDEX outbox_due_idx ON clip_studio.outbox (lane, due_at) WHERE done_at IS NULL;
 
