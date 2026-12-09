@@ -128,3 +128,12 @@ Ledger: 34 lines in `~/.claude/gate-learning/ledger.jsonl` (round 2, feat/ccs-re
 - 27, 32: open (LOW).
 
 Checks: compile check of dl-bot, dl-clip-studio, dl-core with tests clean; rustfmt on touched files; clippy result in the commit. No Moli walk: no server for the new pages (see 1, 2).
+
+## Gate round 2b
+
+- Preview: feature `ccs-preview` in dl-bot (`rust/bin/dl-bot/src/clip_studio/preview.rs`), never part of the release build. Build: `cd rust && cargo build -p dl-bot --features ccs-preview`; start: `rust/target/debug/dl-bot ccs-preview --port 47811 --brand /home/nathanael/repos/Website/dl-brand`. Private Postgres 16 (initdb under /tmp, timescaledb, all migrations), seeded clips in every state, two projects, one public publication with votes, serenity cache guild with owner/cutter/moderation/member, fake Discord REST (404 10007 for outsiders, 403 for user …006 = membership unknown), JWT key `ccs-preview-only-key-not-a-secret`, jobs off. Ready in about 5.4 s.
+- ziele.json (claude-config commit 1f53db9): `ccs-bots` now starts the preview from `{repo}`, deckt `^(service/static/community-clips/|rust/bin/dl-bot/src/clip_studio/)`, product walk over 9 pages and 8 states (anonym, aussenstehend, unbekannt, mitglied, moderation, cutter, owner, abgelaufen) with ddc_session cookies, belege on auth.rs and preview.rs, zustandsquelle on `enum Access`. `ccs-live` unchanged (production URLs, old paths until deploy).
+- fuer-kritiker.mjs at HEAD: STATUS geprueft, 12 shots 0 findings, product walk 42 combinations, 0 violations.
+- Moli screenshots 390/1280/2560, 66 shots: /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots (timings.json).
+- Timings: server first byte 2-17 ms per page logged in as owner; DOMContentLoaded in Moli 36-195 ms (Moli reports no paint entries, DCL used as first-paint bound). All under 500 ms; no horizontal overflow at any width.
+- Defects fixed: nav offered Einreichen to outsiders/unknown membership whose page refuses it; content under the brand menu rail at max 640 px; placeholder text of cards without media sat under the selection checkbox.
