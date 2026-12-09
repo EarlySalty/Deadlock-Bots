@@ -92,3 +92,27 @@ Request `{"privacy": "public"}`, response `200 {"video_id": "abc", "privacy": "p
 ### DELETE /internal/ccs/youtube/videos/{video_id}
 
 Called for failed publications. A 2xx or 404 counts as done; anything else is retried.
+
+## C. Additions (orchestrator, 2026-12-09; built in DB-D and TB-B)
+
+### GET /internal/master/v1/ccs/clips?broadcaster_id=12345&before=<cursor>
+
+Own clips of one streamer for the Social Media Studio list, newest first (`created_at desc, id desc`), keyset pages of 50.
+
+```json
+{"ok": true, "clips": [{"clip_id": 42, "url": "https://clips.twitch.tv/Slug", "created_at": "…", "imported_at": "…", "state": "processing|ready|rejected|quarantined|withdrawn", "state_reason": null, "has_poster": true, "usages": [{"publication_id": 7, "title": "…", "state": "private|public|failed", "youtube_url": "https://www.youtube.com/watch?v=abc"}]}], "next": "<cursor>|null"}
+```
+
+States are the real `dl-clip-studio` states, named as they are in the crate; the list above is illustrative.
+
+### GET /internal/master/v1/ccs/clips/{clip_id}/poster?broadcaster_id=12345
+
+Poster image (`image/webp` or `image/jpeg`), only when the clip belongs to that broadcaster, else `404 not_found`. The TB proxies it to the dashboard with a short private cache.
+
+### POST /internal/master/v1/ccs/clips/{clip_id}/withdraw
+
+Request `{"broadcaster_id": "12345"}`. Same rules as the member withdraw in `store::clips::withdraw`, keyed by broadcaster instead of creator. `200 {"ok":true,"state":"withdrawn"}`, `404 not_found` for a foreign or unknown clip, `409 <code>` where the crate refuses.
+
+### Thumbnail for YouTube uploads
+
+`POST /internal/ccs/youtube/uploads` gets an optional `thumbnail_url` (`http://127.0.0.1:<broker port>/internal/master/v1/ccs/media/{publication_id}/thumbnail`, same token, served under the same state rule as the video). When present, the TB sets it as the video thumbnail after the upload and before reporting `done`; a thumbnail failure is reported as `failed` with `error: "thumbnail"`. The owner uploads the thumbnail with the final MP4 in the Clip Studio (PLAN section 3 `upload.rs`).
