@@ -1,0 +1,437 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use axum::http::StatusCode;
+use axum::response::Redirect;
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind};
+use dl_clip_studio::store::{clips, projects, publications, settings};
+use dl_clip_studio::{consent, voting};
+use dl_discord::DiscordAdapter;
+use serde_json::json;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::PgPool;
+use tokio::sync::Notify;
+use tower_http::services::ServeDir;
+
+use super::{assets, auth, events, public_router, Config, Studio, BASE};
+
+const GUILD: u64 = 100_000_000_000_000_001;
+const OWNER: u64 = 900_000_000_000_000_001;
+const CUTTER: u64 = 900_000_000_000_000_002;
+const MODERATOR: u64 = 900_000_000_000_000_003;
+const MEMBER: u64 = 900_000_000_000_000_004;
+const UNREACHABLE: u64 = 900_000_000_000_000_006;
+const CUTTER_ROLE: u64 = 800_000_000_000_000_001;
+const MOD_ROLE: u64 = 800_000_000_000_000_002;
+const SESSION_KEY: &[u8] = b"ccs-preview-only-key-not-a-secret";
+
+struct Options {
+    port: u16,
+    brand: PathBuf,
+    pg_bin: PathBuf,
+}
+
+fn options() -> anyhow::Result<Options> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    Ok(Options {
+        port: value("--port")
+            .context("--port fehlt")?
+            .parse()
+            .context("--port ungültig")?,
+        brand: value("--brand").context("--brand fehlt")?.into(),
+        pg_bin: value("--pg-bin")
+            .unwrap_or_else(|| "/usr/lib/postgresql/16/bin".into())
+            .into(),
+    })
+}
+
+struct Cluster {
+    dir: PathBuf,
+    bin: PathBuf,
+}
+
+impl Cluster {
+    fn start(bin: &Path) -> anyhow::Result<Self> {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let dir = PathBuf::from(format!("/tmp/ccsp-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir_all(&dir).context("Vorschau-Verzeichnis anlegen")?;
+        let cluster = Self {
+            dir,
+            bin: bin.to_path_buf(),
+        };
+        cluster.run(
+            "initdb",
+            &[
+                "-U",
+                "deadlock",
+                "--auth=trust",
+                "-E",
+                "UTF8",
+                "--no-sync",
+                "-D",
+            ],
+            &[cluster.data()],
+        )?;
+        let settings = format!(
+            "-k {} -c listen_addresses='' -c shared_preload_libraries=timescaledb -c fsync=off -c max_connections=50",
+            cluster.dir.display()
+        );
+        let log = cluster.dir.join("postgres.log");
+        cluster.run(
+            "pg_ctl",
+            &["-w", "-o", &settings, "-l"],
+            &[
+                log,
+                PathBuf::from("-D"),
+                cluster.data(),
+                PathBuf::from("start"),
+            ],
+        )?;
+        Ok(cluster)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    fn run(&self, tool: &str, args: &[&str], paths: &[PathBuf]) -> anyhow::Result<()> {
+        let status = Command::new(self.bin.join(tool))
+            .args(args)
+            .args(paths)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("{tool} starten"))?;
+        if !status.success() {
+            bail!("{tool} fehlgeschlagen: {status}");
+        }
+        Ok(())
+    }
+
+    fn options(&self) -> PgConnectOptions {
+        PgConnectOptions::new()
+            .socket(&self.dir)
+            .username("deadlock")
+            .database("postgres")
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = self.run(
+            "pg_ctl",
+            &["-m", "immediate", "-D"],
+            &[self.data(), PathBuf::from("stop")],
+        );
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn guild_json() -> serde_json::Value {
+    let role = |id: u64, name: &str, position: u64| {
+        json!({"id": id.to_string(), "name": name, "color": 0, "colors": {"primary_color": 0}, "hoist": false, "position": position,
+               "permissions": "0", "managed": false, "mentionable": false, "flags": 0})
+    };
+    let member = |id: u64, name: &str, roles: &[u64]| {
+        json!({"user": {"id": id.to_string(), "username": name, "discriminator": "0", "avatar": null},
+               "roles": roles.iter().map(u64::to_string).collect::<Vec<_>>(),
+               "joined_at": "2025-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0})
+    };
+    let channel = |id: u64, name: &str, position: u64| {
+        json!({"id": id.to_string(), "type": 0, "name": name, "position": position,
+               "permission_overwrites": []})
+    };
+    json!({
+        "id": GUILD.to_string(), "name": "Deutsche Deadlock Community", "icon": null, "owner_id": OWNER.to_string(),
+        "verification_level": 0, "default_message_notifications": 0, "explicit_content_filter": 0,
+        "roles": [role(GUILD, "@everyone", 0), role(CUTTER_ROLE, "Cutter", 2), role(MOD_ROLE, "Moderation", 1)],
+        "emojis": [], "features": [], "mfa_level": 0, "system_channel_flags": 0, "premium_tier": 0,
+        "preferred_locale": "de", "nsfw_level": 0, "stickers": [], "premium_progress_bar_enabled": false,
+        "joined_at": "2025-01-01T00:00:00Z", "large": false, "member_count": 4, "voice_states": [],
+        "members": [
+            member(OWNER, "Owner", &[]),
+            member(CUTTER, "Cutterin", &[CUTTER_ROLE]),
+            member(MODERATOR, "Moderator", &[MOD_ROLE]),
+            member(MEMBER, "Mitglied", &[]),
+        ],
+        "channels": [channel(700_000_000_000_000_001, "clip-einreichungen", 0),
+                     channel(700_000_000_000_000_002, "ankündigungen", 1),
+                     channel(700_000_000_000_000_003, "team-clips", 2)],
+        "threads": [], "presences": [], "stage_instances": [], "guild_scheduled_events": []
+    })
+}
+
+async fn fake_discord() -> anyhow::Result<SocketAddr> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("Discord-Attrappe binden")?;
+    let addr = listener.local_addr()?;
+    let app = Router::new().fallback(|uri: axum::http::Uri| async move {
+        if uri.path().ends_with(&UNREACHABLE.to_string()) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message": "Missing Access", "code": 50001})),
+            );
+        }
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "Unknown Member", "code": 10007})),
+        )
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(addr)
+}
+
+async fn adapter() -> anyhow::Result<Arc<DiscordAdapter>> {
+    let adapter = DiscordAdapter::local_simulator(fake_discord().await?);
+    let cache = Arc::new(serenity::cache::Cache::new());
+    let mut event: serenity::model::event::GuildCreateEvent =
+        serde_json::from_value(guild_json()).context("Vorschau-Guild")?;
+    cache.update(&mut event);
+    adapter.link_cache(cache);
+    Ok(adapter)
+}
+
+fn id(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or_default()
+}
+
+async fn clip(
+    pool: &PgPool,
+    creator: u64,
+    name: &str,
+    state: ClipState,
+    license: &str,
+) -> anyhow::Result<i64> {
+    let grant = consent::grant_manual(pool, id(creator), license).await?;
+    let clip_id = clips::insert(
+        pool,
+        &NewClip {
+            guild_id: id(GUILD),
+            source_kind: SourceKind::Twitch,
+            source_url: Some(format!("https://clips.twitch.tv/{name}")),
+            external_id: Some(name.to_string()),
+            creator_discord_id: Some(id(creator)),
+            broadcaster_id: None,
+            credit_name: name.to_string(),
+            credit_hidden: false,
+            profile_url: None,
+            consent_id: grant.id,
+            source_created_at: Some(Utc::now() - chrono::Duration::days(2)),
+        },
+    )
+    .await?;
+    if state != ClipState::Processing {
+        let facts = MediaFacts {
+            width: 1920,
+            height: 1080,
+            duration_ms: 14_500,
+            sha256: [u8::try_from(clip_id % 250).unwrap_or_default(); 32],
+            media_path: format!("{clip_id}.mp4"),
+        };
+        clips::set_media(pool, clip_id, 1, &facts, state).await?;
+    }
+    Ok(clip_id)
+}
+
+async fn seed(pool: &PgPool) -> anyhow::Result<()> {
+    let guild = id(GUILD);
+    let current = settings::ensure(pool, guild).await?;
+    let license = current
+        .license_version
+        .clone()
+        .context("Lizenzversion fehlt")?;
+    let patch = SettingsPatch {
+        cutter_role_id: Some(id(CUTTER_ROLE)),
+        mod_role_id: Some(id(MOD_ROLE)),
+        submit_channel_id: Some(700_000_000_000_000_001),
+        announce_channel_id: Some(700_000_000_000_000_002),
+        team_channel_id: Some(700_000_000_000_000_003),
+        community_name: Some("Deutsche Deadlock Community".into()),
+        pitch: Some("Die besten Momente der Woche aus der Community.".into()),
+        invite_url: Some("https://discord.gg/deadlock-de".into()),
+        hashtags: vec!["Deadlock".into(), "Clips".into()],
+        license_version: Some(license.clone()),
+        enabled: true,
+    };
+    settings::update(pool, guild, current.revision, &patch, id(OWNER)).await?;
+    let mut voted = Vec::new();
+    for (creator, name) in [
+        (MEMBER, "hakenwurf-mitte"),
+        (CUTTER, "ult-über-drei"),
+        (MODERATOR, "seelen-klau"),
+    ] {
+        voted.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+    }
+    let mut open = Vec::new();
+    for (creator, name) in [(MEMBER, "verteidigung-patron"), (CUTTER, "flanke-links")] {
+        open.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+    }
+    clip(
+        pool,
+        MEMBER,
+        "riskanter-sprung",
+        ClipState::Quarantine,
+        &license,
+    )
+    .await?;
+    clip(
+        pool,
+        MEMBER,
+        "neuer-upload",
+        ClipState::Processing,
+        &license,
+    )
+    .await?;
+    let owner = id(OWNER);
+    let project =
+        projects::create(pool, guild, "Woche 49", Some("Top-Clips der Woche"), owner).await?;
+    let project = projects::set_items(pool, project.id, project.revision, &voted).await?;
+    let project = projects::complete(pool, project.id, project.revision, owner).await?;
+    let publication =
+        publications::create(pool, project.id, project.revision, "final/49.mp4", owner).await?;
+    let publication =
+        publications::set_uploaded(pool, publication.id, publication.revision, "preview49").await?;
+    let public_at = Utc::now() - chrono::Duration::days(1);
+    let publication =
+        publications::schedule(pool, publication.id, publication.revision, public_at).await?;
+    let publication =
+        publications::begin_public(pool, publication.id, publication.revision).await?;
+    let publication = publications::mark_public(pool, publication.id, public_at).await?;
+    for (voter, choice) in [
+        (MEMBER, voted[1]),
+        (CUTTER, voted[0]),
+        (MODERATOR, voted[1]),
+    ] {
+        voting::cast(pool, publication.id, id(voter), choice, Utc::now()).await?;
+    }
+    let next = projects::create(pool, guild, "Woche 50", Some("Entwurf"), owner).await?;
+    projects::set_items(pool, next.id, next.revision, &open).await?;
+    Ok(())
+}
+
+fn config(port: u16, storage_root: PathBuf) -> Config {
+    Config {
+        guild_id: GUILD,
+        bind: SocketAddr::from(([127, 0, 0, 1], port)),
+        public_origin: format!("http://127.0.0.1:{port}"),
+        storage_root,
+        max_upload_bytes: 2 * 1024 * 1024 * 1024,
+        disk_reserve_bytes: 0,
+        clamd_socket: PathBuf::from("/nonexistent/clamd.ctl"),
+        ytdlp_path: PathBuf::from("/nonexistent/yt-dlp"),
+        ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
+        ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
+        tb_api_base: None,
+        tb_dashboard_url: None,
+        broker_base: "http://127.0.0.1:9".into(),
+        probe_timeout: Duration::from_secs(5),
+        download_timeout: Duration::from_secs(5),
+        scan_timeout: Duration::from_secs(5),
+        http_timeout: Duration::from_secs(5),
+        publish_timeout: Duration::from_secs(5),
+    }
+}
+
+async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
+    let guild = i64::try_from(cfg.guild_id)?;
+    let current = settings::ensure(&pool, guild).await?;
+    for dir in ["clips", "posters", "finals", "incoming", "work"] {
+        tokio::fs::create_dir_all(cfg.storage_root.join(dir)).await?;
+    }
+    let media: Vec<String> =
+        sqlx::query_scalar("SELECT media_path FROM clip_studio.clips WHERE media_path IS NOT NULL")
+            .fetch_all(&pool)
+            .await?;
+    for path in media {
+        tokio::fs::write(cfg.storage_root.join(path), b"ccs-preview").await?;
+    }
+    Ok(Studio {
+        pool,
+        adapter: adapter().await?,
+        cfg,
+        settings: RwLock::new(current),
+        events: events::Bus::new(),
+        limiter: auth::Limiter::default(),
+        http: reqwest::Client::new(),
+        session_secret: Some(SESSION_KEY.to_vec()),
+        internal_token: "ccs-preview".into(),
+        vt_key: None,
+        assets: assets::Assets::new(),
+        media_wake: Notify::new(),
+        fast_wake: Notify::new(),
+    })
+}
+
+async fn shutdown() {
+    let term = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    tokio::select! {
+        _ = term => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    let cluster = Cluster::start(&options.pg_bin)?;
+    let _ =
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)));
+    let db = dl_central_db::testing::test_pool_with_options(cluster.options())
+        .await
+        .context("Vorschau-Datenbank")?;
+    seed(db.pool()).await.context("Vorschau-Daten")?;
+    let cfg = config(options.port, cluster.dir.join("storage"));
+    let shared = Arc::new(studio(db.pool().clone(), cfg).await?);
+    let landing = format!("{BASE}/");
+    let app = public_router(shared)
+        .route(
+            "/",
+            get(move || async move { Redirect::temporary(&landing) }),
+        )
+        .nest_service("/brand", ServeDir::new(&options.brand))
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tracing::info!(port = options.port, "Clip-Studio-Vorschau bereit");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .context("Vorschau-Server")?;
+    drop(db);
+    drop(cluster);
+    Ok(())
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    dl_core::observability::init_tracing("warn");
+    let options = options()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", options.port))
+        .await
+        .context("Vorschau-Port binden")?;
+    tokio::select! {
+        result = serve(options, listener) => result,
+        () = shutdown() => Ok(()),
+    }
+}
+
+pub fn requested() -> bool {
+    std::env::args().nth(1).as_deref() == Some("ccs-preview")
+}

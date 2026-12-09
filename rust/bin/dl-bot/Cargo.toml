@@ -54,6 +54,9 @@ futures-util = "0.3"
 fs2 = "0.4.3"
 url.workspace = true
 
+[features]
+ccs-preview = ["dl-discord/testing"]
+
 [lints]
 workspace = true
 

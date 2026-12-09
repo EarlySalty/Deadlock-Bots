@@ -570,6 +570,12 @@ impl dl_discord::InteractionHandler for ChangelogPostCommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<std::process::ExitCode> {
+    #[cfg(feature = "ccs-preview")]
+    if clip_studio::preview::requested() {
+        return clip_studio::preview::run()
+            .await
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
     let cfg = dl_core::Config::from_env().context("Konfiguration laden")?;
     let repository_root = runtime_assets::validated_release_root()?;
     let operating = dl_core::config::process_bot_config()?.snapshot();

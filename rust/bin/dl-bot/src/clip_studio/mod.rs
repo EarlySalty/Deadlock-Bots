@@ -7,6 +7,8 @@ pub mod internal;
 pub mod jobs;
 pub mod media;
 pub mod pages;
+#[cfg(feature = "ccs-preview")]
+pub mod preview;
 pub mod publish;
 pub mod upload;
 
