@@ -208,3 +208,19 @@ Checks: cargo check and lint for dl-bot (with ccs-preview) and dl-clip-studio cl
 - AUDIT Ursache: header to round 6, external-routes row rewritten for the ownership decision and the monitoring-only probe.
 - Ledger: 3 lines (spec, instance, regression).
 - Checks: clippy dl-bot all targets and `--features ccs-preview` no warnings in clip_studio; rustfmt --check clean on touched files; fuer-kritiker.mjs STATUS geprueft, PRODUKT-OK 42 combinations. Moli shots 390/1280 anonymous home and owner settings, no horizontal overflow, login link present: scratchpad/shots-r6.
+
+## Gate round 7 fix
+
+Brief: FIX-GATE-R7.md (manager round 2 of 4). Ursache blocks with twin sweep per class: AUDIT-2026-12-09.md, section "Ursache (gate round 7 fix, manager round 2)".
+
+Commits: 72fb29ac (consent reconcile against membership, gateway READY/guild_delete), 70fa77fb (explicit export field lists), 8b6ca4b5 (mark_public source states, list_public order), 707dcfeb (erase purge job, shared erased guard, retention re-check in SQL, ApiPath and Accept-aware API 404, position fix), ffa9bdc9 (permissions doc, catalog rows, dead constant), plus the audit commit.
+
+- 1 Consent/membership: `clip_studio/membership.rs` reconciles at start, after lag, after a failed end, hourly; only with a complete member list and REST-confirmed NotMember for every linked ID. Unlinked Twitch auto consents are not ended (no membership to compare; my choice). Manual consents and already imported clips stay usable per O12; the import path requires an active consent, so no new clip of a left member is imported.
+- 2 Export: six relations with explicit fields; broadcaster-only rows carry no data of other people.
+- 3 Erased files: `clip_files` guard for media and poster, `no-cache`; `media_purge` job from all erase paths, runs also while the studio is disabled; owner failure panel has a label and next step for it.
+- 4 State updates: `mark_public` moves only ready/published clips, audit incident `publication_public_with_unusable_clips` otherwise; project update needs `completed`.
+- 5 Retention: clip and final deletions lock, re-check in SQL, remove files, then commit; row deletes in `apply_rows` re-check with `now`.
+- 6 Browser routes: `ApiPath` on all 15 API path extractors; API fallback HTML for `Accept: text/html`, JSON otherwise.
+- 7 `+ 1` removed, `list_public` by `public_at DESC, id DESC` with keyset cursor, permissions doc rewritten. LOWs: catalog rows, dead PANEL_CHANNEL_ID. Double result post left (needs a claim column).
+
+Checks: cargo check dl-bot with ccs-preview clean; clippy for dl-bot (ccs-preview), dl-clip-studio, dl-discord, dl-core, dl-community with --tests: no warning in touched code (remaining warnings are pre-existing, e.g. gateway.rs:881 from eb3c40370); rustfmt --check on all touched files; runtime queries only, no .sqlx change. New SQL run against the preview Postgres in a rolled-back transaction (`/tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/r7-sql.sql`, output `r7-sql.out`): due/not-due cases for quarantine, open project, completed project, withdrawn and published clips; withdrawn clip stays withdrawn in mark_public and is reported; list_public order and cursor; purge enqueue idempotent; auto-holder queries. HTTP on the preview: browser 404 HTML, JSON 404 for API Accept, export.zip/abc styled 404, erased clip media 200 then 404, /me/export runs. fuer-kritiker.mjs at HEAD: STATUS geprueft, product walk 42 combinations, 0 violations. Moli 390/1280: API 404 in the browser, export.zip with bad id, publish page with a blocked clip at position 2 ("2. flanke-links"), overview anonymous and member (09.12 above 30.11): `/tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots-r7`, no horizontal overflow.
