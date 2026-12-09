@@ -1,120 +1,127 @@
-# CCS rebuild: lean plan (draft v1, pre-critic)
+# CCS rebuild: lean plan v2 (critic findings folded in)
 
-Inputs: BRIEFING.md, AUDIT-2026-12-09.md, DECISIONS-2026-12-09.md (user decisions 1-21), DESIGN v1 and owner decisions O1-O19 where not overridden.
+Inputs: BRIEFING.md, AUDIT-2026-12-09.md, DECISIONS-2026-12-09.md (user decisions 1-22), DESIGN v1 and owner decisions O1-O19 where not overridden. Critic review 2026-12-09: findings H1-H7, M1-M10 and lows are resolved below.
 
 ## 1. Shape
 
-- One process owns CCS: `dl-bot` (Deadlock-Bots). It serves all CCS pages server-rendered, owns the DB schema, media, YouTube publishing, voting, retention and Discord effects.
-- `tb-bot` / `tb-dashboard` (Twitch-Bot) only do the streamer side: opt-in UI in the Social Media Studio, clip discovery via Helix, and a push of clip metadata to dl-bot over the existing internal broker. tb-bot never touches media bytes or the CCS schema (separate DB).
-- Website repo: old CCS pages, `ccs.css`, `ccs-header.mjs`, `ccs-chevron.svg` go. CCS pages reuse `/brand/tokens.css` and `/brand/nav.css` (served by Caddy from Website/dl-brand) and the site nav.
-- Caddy: one matcher `/community-clips*` to the dl-bot CCS listener; legacy `/clips` contest routes go. Only https://deutsche-deadlock-community.de, never the admin host.
+- `dl-bot` (Deadlock-Bots) owns CCS: schema, pages (server-rendered), media, voting, retention, privacy hooks, Discord effects, and every gate decision.
+- `tb-bot` / `tb-dashboard` (Twitch-Bot, separate DB) own only what already lives there: streamer opt-in UI in the Social Media Studio, Helix clip discovery, and the YouTube uploader plus the CCS YouTube connection (tb-crypto token storage per docs/token-storage-db.md). tb-bot acts only on explicit jobs from dl-bot.
+- Website repo: old CCS pages and `ccs.*` brand files go; CCS pages use `/brand/tokens.css`, `/brand/nav.css`.
+- Caddy: one matcher `/community-clips*` to the dl-bot CCS listener on deutsche-deadlock-community.de; legacy `/clips` routes go. Never the admin host. The repo Caddyfile is reconciled with the live one first (live has CCS blocks at :577-607 that the repo lacks).
 
-## 2. Reused building blocks (no new layers)
+## 2. Reused building blocks
 
 | Need | Reuse | Where |
 |---|---|---|
-| Login | site session cookie `ddc_session` (HS256 JWT, aud `ddc-web`, iss `ddc-auth`, path `/`, domain-wide), validated locally in dl-bot with the shared JWT secret from Infisical; login link = `/api/auth/discord/login?next=<path>` | Website builds/backend-rust auth.rs, app.rs:230-253 |
-| Membership and roles | serenity gateway cache, GUILD_MEMBERS intent; add one `chunk_guild` request at ready so a cache miss means "not a member"; no REST on the request path | dl-discord gateway.rs:813, adapter.rs:150 |
-| DM suppression (O4.5) | existing `core.dm_suppression` HMAC gate, `dm_gate` on every DM | dl-central-db dm_optout.rs, dl-discord dm_gate.rs |
-| Token storage | tb-crypto field encryption per docs/token-storage-db.md, via dl-token-secrets | dl-token-secrets |
-| Twitch clip discovery, date range | `HelixClient::get_clips_by_broadcaster_range`, `HelixClipSource::fetch_historical_page`, `eligible()` Deadlock filter | tb-transport-twitch clips.rs:75, tb-social-media clip/helix.rs:93, clip_pool/filter.rs |
-| tb-bot to dl-bot push | existing internal broker auth (the route `/internal/master/v1/clips/submit` slot freed by the contest removal is reused as `/internal/master/v1/ccs/clips`) | dl-broker |
-| Media download for links | yt-dlp (already used by tb-social-media), sandboxed, size and duration capped; Twitch, Medal, YouTube (decision 20) | new small module |
-| Probe, AV | ffprobe; ClamAV `clamscan` with signature freshness check, VirusTotal hash lookup for non-Twitch sources (O14), port the ~150 useful lines from old scan.rs | dl-bot CCS media |
-| Brand | /brand/tokens.css, nav.css, owner concept structure (community-clips-redesign.html: header, sub-nav, hero, cards, steps, privacy strip) | Website dl-brand |
+| Login | site cookie `ddc_session` (HS256 JWT, path `/`, domain-wide). dl-bot validates strictly: HS256, `aud=ddc-web`, `iss=ddc-auth`, no `kind` claim (rejects pre_auth tokens), numeric `sub`, exp; no loose fallback. Secret name added to the dl-bot secret allowlist (runtime_config.rs secret_value) and Infisical profile; smoke test with a real cookie. Login link `/api/auth/discord/login?next=<path>`. No server revocation exists, so role and membership are re-derived on every request | Website builds/backend-rust auth.rs, app.rs:230-253 |
+| Membership, roles | serenity gateway cache. New: request member chunks on every READY and GUILD_CREATE, `members_complete` flag set by the last chunk. While incomplete: single-member REST lookup (adapter.rs:1120 path) as fallback, never "not a member" from a miss | dl-discord gateway.rs:812, adapter.rs:150,210 |
+| Leave trigger (O12) | `guild_member_removal` event | gateway.rs:584 |
+| DM suppression (O4.5) | existing `core.dm_suppression` HMAC gate on every DM; key stays (name `CCS_DM_SUPPRESSION_KEYS` kept, it is shared) | dm_optout.rs, dm_gate.rs |
+| Twitch discovery | tb polls opted-in broadcaster ids from dl-bot, then `get_clips_by_broadcaster_range`, `fetch_historical_page`, `eligible()` (game 2132205352); pushes only eligible clip metadata | tb-transport-twitch clips.rs:75, tb-social-media clip/helix.rs:93, clip_pool/filter.rs:105 |
+| YouTube upload | tb-social-media `uploaders/youtube.rs` resumable upload; thumbnail and post-upload privacy change moved out of the CCS `#[path]` include into the uploader proper | Twitch-Bot |
+| Link and Twitch media | yt-dlp, installed system-wide and version-pinned so `deadlock-svc` can run it (today only in /home/nathanael/.local/bin) | ops step + dl-bot media.rs |
+| AV | clamd (enable `clamav-daemon`, scan via socket) in a single-worker media lane; VirusTotal hash lookup for non-Twitch sources; unknown hash = quarantine + Mod review, never auto-pass (O14) | dl-bot media.rs |
+| Templates | maud (auto-escaping, compile-time), nav rendered server-side; `nav.js` keeps skipping `/community-clips` | new dependency |
 
 ## 3. Deadlock-Bots modules
 
-New crate `rust/crates/dl-clip-studio` (domain + sqlx repository, no HTTP) and module `rust/bin/dl-bot/src/clip_studio/` (axum router, pages, jobs, Discord wiring).
+New crate `rust/crates/dl-clip-studio` (domain + sqlx, no HTTP), module `rust/bin/dl-bot/src/clip_studio/` (axum router on its own listener like the other dl-bot routers, pages, jobs, Discord wiring).
 
 | Module | Content | Lines |
 |---|---|---|
-| crate `model.rs` | Clip, Source, Consent, Project, Publication, VoteRound, Role enum (Owner, Cutter, Mod, Member) | 300 |
-| crate `store/*.rs` | sqlx queries, one function per use case, joins instead of N+1, CAS on `revision` | 1,300 |
-| crate `consent.rs` | one checkbox, versioned license text hash, manual and auto grants (incl. historical range), revoke, O12 leave/rejoin | 250 |
-| crate `voting.rs` | open on public, 7 days, one ballot per member (upsert, changeable), live tally after own vote, Top 3 with shared ranks, own clip allowed | 250 |
-| crate `retention.rs` | daily sweep for all O4 periods (decision 11/19), active project = open and edited within 30 days, erasure, re-import blocks, deletion receipts, restore replay from erasure log | 500 |
-| crate `export.rs` | ZIP stream: clips/NNN, credits.csv, manifest.json, schnittnotizen, beschreibungsvorlage, branding/pitch, logo, checkliste | 350 |
-| crate `description.rs` | YouTube description from stable data, mandatory blocks, voting link, hashtags | 120 |
-| bin `auth.rs` | ddc_session JWT check, role from gateway cache, Origin check for writes | 200 |
-| bin `pages/*.rs` | server-rendered HTML (maud or format templates, decided by existing repo convention), one request per page, data inlined | 1,800 |
-| bin `api.rs` | JSON writes (submit, vote, bulk actions, project edits, publish), mutations return the changed row fragment | 700 |
-| bin `upload.rs` | resumable upload (create/offset/chunk/complete) for clips and final MP4/thumbnail, checksum, size cap | 300 |
-| bin `media.rs` | yt-dlp import, ffprobe (Deadlock-only can't be probed, so: Twitch via game_id, others by attestation + cutter check), min 720p, ClamAV + VT hash, quarantine dir | 450 |
-| bin `youtube.rs` | OAuth connect (owner), resumable upload private, thumbnail, `publishAt` schedule, status poll, public confirm, O10 cleanup of own private failed uploads | 650 |
-| bin `jobs.rs` | one outbox loop: scan, import, publish tick, vote close, announce, creator DM, team notify, retention | 350 |
-| bin `discord.rs` | submit panel button linking to the site, announce post, result post, DMs through dm_gate | 250 |
-| bin `events.rs` | one SSE stream for the studio, pushes `{kind,id,revision}`; client refetches only that row fragment | 120 |
-| static `ccs.css`, `ccs.js` | fluid layout (clamp, %, fr), no framework, < 25 KB gz total | 1,400 |
-| migration | one new migration: drop schema `community_clips` cascade, drop 10 contest tables in `clips`, create schema `clip_studio` | 450 |
-| tests | contract tests only where they guard a checkable rule: voting rules, retention dates, CAS conflict, auth/role matrix, export layout | 1,200 |
-| **Deadlock-Bots total** | | **~11,000** |
+| crate `model.rs` | types, Role enum Owner/Cutter/Mod/Member | 300 |
+| crate `store/*.rs` | one function per use case, joins, keyset pagination, CAS on `revision` | 1,300 |
+| crate `consent.rs` | one checkbox incl. "18+" and rights wording (O1/O2), license version hash, manual and auto grants with historical range, revoke (O3: unpublished blocked at once, published -> incident in audit), leave/rejoin (O12) | 280 |
+| crate `voting.rs` | round on public, 7 days, upsert ballot, live tally after own vote, Top 3 shared ranks, own clip allowed | 250 |
+| crate `retention.rs` | daily sweep for all O4 periods with confirmed start points; active project rule; erasure; re-import blocks; deletion receipts; restore replay from `erasures` | 500 |
+| crate `privacy.rs` | export and erase for every user-id column (creator_discord_id, broadcaster_id, voter_id, actor_id, assignee_id, subject_id, connected_by), registered in `privacy.rs` `handled_columns` in the same change | 250 |
+| crate `export.rs` | streamed ZIP (no stored file): clips/NNN, credits.csv, manifest.json, schnittnotizen, beschreibungsvorlage, branding/pitch, logo, checkliste | 330 |
+| crate `description.rs` | YouTube description from frozen publication data, mandatory blocks, voting link, hashtags | 120 |
+| bin `auth.rs` | strict JWT check, role from cache, exact Origin check on every write, no writes on GET | 220 |
+| bin `pages/*.rs` | maud pages, one request per page, data inlined | 1,800 |
+| bin `api.rs` | JSON writes; mutations return the changed row fragment; per-user rate limits; per-guild kill switch | 750 |
+| bin `upload.rs` | resumable upload for clips and final MP4/thumbnail, checksum, size cap, disk guard | 320 |
+| bin `media.rs` | yt-dlp import (Twitch, Medal, YouTube), ffprobe min 720p, clamd, VT hash, quarantine | 450 |
+| bin `publish.rs` | job API to tb-bot: upload private, poll status, local `due_at` re-gate (consents, blocks, O19 content hash) then set public via tb, confirm public, O10 cleanup of own private failed uploads | 400 |
+| bin `jobs.rs` | outbox with two lanes: fast (vote close, announce, DMs, team notify, publish tick) and media (scan, import, upload hand-off); retention daily | 380 |
+| bin `discord.rs` | submit panel button to the site, announce, result post, creator DM via dm_gate | 250 |
+| bin `events.rs` | one SSE stream, pushes `{kind,id,revision}`, client refetches that row fragment | 120 |
+| static `ccs.css`, `ccs.js` | fluid layout (clamp, %, fr), max content width and column cap at 2560, up/down reorder buttons (touch), one sticky filter+bulk bar at 390, video `preload="none"` + poster, < 25 KB gz | 1,500 |
+| scout privacy decoupling (H1) | see section 6 | 300 |
+| migration | see section 6 | 350 |
+| tests | only checkable contracts: voting, retention dates, CAS conflict, auth/role matrix incl. strict JWT, export layout, privacy handled_columns | 1,300 |
+| **Deadlock-Bots total** | | **~11,900** |
 
-Data model (schema `clip_studio`):
-- `settings` (guild_id PK, cutter_role_id, mod_role_id, submit/announce/team channel ids, community_name, pitch, invite_url, hashtags[], license_version, revision)
-- `youtube_connection` (guild_id PK, channel_id, title, tokens tb-crypto encrypted, scopes, connected_by, connected_at)
-- `license_versions` (version PK, text_hash, text, created_at)
+Data model, schema `clip_studio` (14 tables):
+- `settings` (guild_id PK, cutter_role_id, mod_role_id, submit/announce/team channel ids, community_name, pitch, invite_url, hashtags[], license_version, enabled kill switch, revision)
+- `license_versions` (version PK, text, text_hash, created_at)
 - `consents` (id, subject_kind discord|twitch, subject_id, mode manual|auto, license_version, range_from, range_to, granted_at, revoked_at, keep_until)
-- `clips` (id, guild_id, source_kind file|twitch|medal|youtube, source_url, external_id unique per source, creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, state, width, height, duration_ms, sha256, media_path, note, tags[], submitted_at, used_public_at, media_delete_after, revision)
+- `clips` (id, guild_id, source_kind file|twitch|medal|youtube, source_url, external_id unique per source, creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, state, width, height, duration_ms, sha256, media_path, note, tags[], submitted_at, media_delete_after, revision)
 - `projects` (id, guild_id, title, intro, state open|completed|published, assignee_id, updated_at, completed_at, revision)
-- `project_items` (project_id, clip_id, position, PK project_id+clip_id)
-- `exports` (id, project_id, path, created_at, expires_at)
-- `publications` (id, project_id, video_id, state uploading|private|scheduled|public|failed|cleaned, publish_at, public_at, final_path, final_delete_after, revision)
-- `vote_rounds` (publication_id PK, opens_at, closes_at, result_posted_at), `ballots` (round_id, voter_id, clip_id, updated_at, PK round_id+voter_id)
-- `outbox` (id, kind, ref_id, due_at, attempts, last_error, done_at, unique kind+ref_id)
-- `erasures` (id, subject_tag HMAC, scope, completed_at, keep_until) as deletion receipts and restore replay source
+- `project_items` (project_id, clip_id, position)
+- `publications` (id, project_id, video_id, state uploading|private|scheduled|public|failed|cleaned, publish_at, public_at, content_hash, final_path, final_delete_after, vote_closes_at, vote_result_posted_at, revision)
+- `publication_items` (publication_id, position, clip_id, creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, license_version, clip_sha256; frozen at upload, O19 + O4.6 evidence)
+- `ballots` (publication_id, voter_id, clip_id, updated_at, PK publication_id+voter_id)
+- `outbox` (id, lane, kind, ref_id, due_at, attempts, last_error, done_at, unique kind+ref_id)
+- `erasures` (id, subject_tag HMAC, scope, completed_at, keep_until)
 - `import_blocks` (subject_tag HMAC, kind, created_at, lifted_at)
-- `audit` (id, actor_id, action, target, at)
-About 14 tables instead of 90. No global advisory lock, no privacy fence; concurrency by `revision` CAS per row.
+- `audit` (id, actor_id, action, target, detail, at)
+- `opt_in_sync` is not needed: tb polls `consents` via the internal API.
+No advisory lock, no privacy fence; CAS per row.
 
-## 4. Routes (all under https://deutsche-deadlock-community.de/community-clips)
+## 4. Routes (https://deutsche-deadlock-community.de/community-clips)
 
-Member: `/` overview, `/einreichen`, `/abstimmung` (open rounds) and `/abstimmung/{publication}`, `/meine-clips` (status, withdraw, erasure request, consent revoke).
-Team: `/studio` (pool + filters + bulk, Mod sees only moderation actions), `/studio/projekte/{id}` (order, notes, export ZIP), `/studio/veroeffentlichen/{id}` (final upload, description preview, schedule), `/studio/einstellungen` (Owner: roles, channels, YouTube connect, community texts, license version).
-API: `/community-clips/api/*` same host, JSON, Origin check, SameSite=Lax cookie.
-Internal: `/internal/master/v1/ccs/clips` (tb-bot push, broker auth), `/internal/master/v1/ccs/consents` (tb-bot consent sync).
-Twitch-Bot dashboard: section "Community-Clips" in Social Media Studio: opt-in manual/auto, historical range picker, own clips list with select/withdraw, status and usages.
+Member: `/`, `/einreichen`, `/abstimmung`, `/abstimmung/{publication}`, `/meine-clips` (status, withdraw, erasure request, consent revoke).
+Team: `/studio` (pool, filters, bulk; Mod sees moderation only), `/studio/projekte/{id}` (order, notes, ZIP download), `/studio/veroeffentlichen/{id}` (final upload, description preview, schedule, cancel), `/studio/einstellungen` (Owner: roles, channels, texts, license version, YouTube connect link to tb-dashboard owner flow, kill switch).
+API: `/community-clips/api/*`.
+Internal dl-bot (broker auth): `GET /internal/master/v1/ccs/opt-ins`, `POST /internal/master/v1/ccs/clips`, `POST /internal/master/v1/ccs/consents`, `GET /internal/master/v1/ccs/media/{id}` (tb pulls the final MP4 over loopback).
+Internal tb-bot: `POST /internal/ccs/youtube/uploads`, `GET .../uploads/{id}`, `POST .../videos/{id}/visibility`, `DELETE .../videos/{id}` (own private only).
+Twitch-Bot dashboard: "Community-Clips" section in Social Media Studio: opt-in manual/auto, historical range, own clips list with select/withdraw, status and usages; owner YouTube connect.
 
 ## 5. Twitch-Bot
 
-| Part | Lines |
+Removal (complete list from critic M3 plus decision 22): `community_publish/*`, `community_link_import.rs`, `clip_pool/community_capture.rs`, tb-dashboard-api `community_promotion*.rs` + contract test, CCS return paths in `auth_login.rs` (128-165, 389, 830-834), tb-bot `main.rs` 1962/2070/2330, tb-dashboard `main.rs` 509-521, `COMMUNITY_CAPTURE` feature env, `tests/community_clips_margin.rs`, tb-chat `clip_contest_submit.rs`, `chat_wiring.rs:373-412,956`, relay route, `test-support/ccs_pg_fixture.rs`, dashboard_v2 CommunityPromotion/CommunityClips pages, API and loaders; monthly contest: `handlers/clip_contest.rs`, `clip_contest/contest.rs`, `social_media_clip_contest.rs`, tb-internal-api part, `lib.rs:2465-2480`, a new migration dropping the 6 `twitch_clip_contest_*` tables. Keep `tb-discord-hub` `delta_privacy_dm_keys.rs` and `tb-scout` community_privacy (Scout feature).
+
+| New part | Lines |
 |---|---|
-| remove `community_publish/`, `community_link_import.rs`, `clip_pool/community_capture.rs`, `community_promotion*`, 5 CCS migrations stay applied (files kept), `tb-chat/clip_contest_submit.rs`, relay route; move thumbnail + post-upload privacy out of the `#[path]` CCS include only if Social Media Studio uses them, else drop | removal |
-| handler `community_clips.rs`: consent, range import job (reuse `clip_pool` import worker), new-clip push for opted-in channels, withdraw | 700 |
-| React section `CommunityClips.tsx` + api | 600 |
-| one migration for tb-side opt-in state if dl-bot is not the source of truth (prefer: dl-bot is the source, tb only caches nothing) | 0-80 |
+| `community_clips.rs` in tb-social-media: poll opt-ins, discovery for new and historical ranges, push metadata | 450 |
+| CCS YouTube job endpoints over the existing uploader + connection table (tb-crypto) + migration | 500 |
+| dashboard handler + React section | 750 |
 | tests | 300 |
-| **Twitch-Bot total** | **~1,700** |
+| **Twitch-Bot total** | **~2,000** |
 
-## 6. Website
+## 6. Migrations and deletions (Deadlock-Bots)
 
-Remove dl-landing/community-clips/**, src/community-clips.css, src/delta-web-*.mjs, vite entries, dl-brand ccs.*, nav.js skip; add nav link "Clip Studio". About 50 new lines.
+Order inside one new migration, no `CASCADE` where anything outside CCS depends:
+1. Create schema `clip_studio` and tables.
+2. Carry over config: `INSERT INTO clip_studio.settings SELECT ...` from `community_clips.guild_settings` + `discord_config` (channel ids, role ids, community texts, current license version and its text into `license_versions`); assert exactly one row.
+3. Scout privacy decoupling (H1): move the scout journal and fence into schema `community` (or delete replay if proven dead in the code step, decided by the DB-A worker with evidence), drop the three triggers on `community.scout_privacy_*` explicitly, re-create the guard on a `community` function, replace `public.ccs_scout_restore_in_progress()` with a `community` equivalent and update tb-scout in the Twitch-Bot branch.
+4. Drop `clips` contest tables explicitly (clip_votings, clip_voting_entries, clip_votes, clip_submission_replays, clip_contest_results, clip_windows, clip_submissions, clip_window_submissions, clip_contests, clip_contest_submissions) and the clips-local function `clips.protect_twitch_submitter_privacy`; keep `core.lock_invite_privacy_statement`.
+5. Drop schema `community_clips` (after 2 and 3 nothing outside depends; verify with a `pg_depend` query in the worker's proof).
+Old applied migration files stay (sqlx rejects missing applied versions) and are not counted.
+
+Code removal list (DB-A): rust/crates/dl-community-clips*, community_clips_runtime/, service/static/community-clips/, `dl-community/src/community_clips_discord/`, `community_clips_privacy.rs`, `clip_contest*.rs`, `clips.rs`, `scout_privacy.rs` CCS imports, `privacy.rs` CCS hooks (replaced by clip_studio privacy), `dl-broker/src/clips.rs`, `modglue.rs` ClipGlue/ClipSubmitGlue, `community_points.rs` clip import + points-sync call, `dl-central-etl` clips.toml, `main.rs` CCS key setup/backfill/runtime/routers (keep DM suppression authority :610-655), `dl-dashboard/web.rs:348-355,1098-1114,1185-1194`, rename intent `ccs_creator_notify` in retired_buttons.rs, 35 `settings_catalog.tsv` rows and runtime_config keys, tests `fresh_migrations_schema.rs` and `community_points_roundtrip.rs` refs, workspace members.
 
 ## 7. Budget
 
-Deadlock-Bots ~11,000 + Twitch-Bot ~1,700 + Website ~50 = ~12,800 new lines, under the 20k cap. Old applied migration files stay (sqlx refuses missing applied versions) and are not counted.
+Deadlock-Bots ~11,900 + Twitch-Bot ~2,000 + Website ~50 = ~14,000 new lines (cap 20k).
 
-## 8. Performance budget per page (logged in, measured through Caddy)
+## 8. Performance budget (logged in, through Caddy)
 
-- Every page: one HTML response with all data inlined, TTFB < 150 ms, usable < 500 ms at 390/1280/2560 px; CSS+JS cached immutable with hashed names, < 25 KB gz.
-- No remote call on the request path: session = local JWT check, membership/roles = gateway cache, DB only. At most 3 queries per page (settings cached in memory, refreshed on write).
-- Studio pool: one query with joins and LIMIT/keyset pagination, 50 rows; SSE pushes deltas only.
-- Media: dl-bot streams files with HTTP Range support after the role check; previews play the stored file directly.
-- Measure: curl -w timings with a real member session and Moli load time at 390/1280/2560.
+- Each page: one HTML response with data inlined, TTFB < 150 ms, usable < 500 ms at 390/1280/2560; static assets hashed, immutable, < 25 KB gz.
+- Request path: local JWT check, cache membership, at most 3 DB queries, settings cached in memory and refreshed on write.
+- Studio pool: one joined query, keyset pagination 50 rows, SSE deltas only.
+- Media via tower-http ServeFile with Range after the role check; `preload="none"` + poster.
+- Measured with curl -w and a real member session, and Moli at 390/1280/2560.
 
-## 9. Build order and packages
+## 9. Packages and order
 
-All Deadlock-Bots work on `feat/ccs-rebuild` (this worktree), one gate at the end per repo; Twitch-Bot and Website in sibling worktrees `feat/ccs-rebuild`.
-1. DB-A: removal of old CCS and contest code (incl. untangling `scout_privacy`, `privacy.rs` CCS hooks, points sync clip import, runtime_config keys, retired_buttons, dl-dashboard CCS OAuth special cases, fresh_migrations test refs) + drop/create migration + crate skeleton. Builds green.
-2. DB-B: domain crate (store, consent, voting, retention, export, description) + tests.
-3. DB-C: dl-bot module (auth, pages, api, upload, media, youtube, jobs, discord, events) + static.
-4. TB: removal + streamer section, against the DB-C internal contract.
-5. WEB + Caddy: removal, nav link, route switch.
-6. Gate per repo, Moli check 390/1280/2560 logged in with timings, merge, deploy, live proof, owner reconnects YouTube and sets role IDs.
-Workers: worker_gross (Opus 5.5, medium) per package, sequential on the same branch; critic review_1 (Opus 5.5, high).
-
-## 10. Open for the critic
-
-- Server-rendered pages vs. small SPA: chosen SSR for the 1 s budget.
-- yt-dlp for Twitch inside dl-bot (tb-bot sends only metadata) vs. tb-bot downloading.
-- Whether Deadlock-only can be enforced for file/Medal/YouTube sources beyond attestation + cutter review (no game id available).
+Deadlock-Bots on `feat/ccs-rebuild` (this worktree); Twitch-Bot and Website in sibling worktrees `feat/ccs-rebuild`; Caddy in the Caddy repo.
+1. DB-A: deletions + migration + scout decoupling + crate skeleton; workspace builds, affected tests green.
+2. DB-B: domain crate + privacy + tests.
+3. DB-C: dl-bot module + static + gateway chunking.
+4. TB: deletions + discovery + YouTube job API + dashboard section, against the internal contract in section 4.
+5. WEB + Caddy: removals, nav link, route switch.
+6. Gate per repo, Moli 390/1280/2560 logged in with timings.
+7. Deploy order: ops prep (yt-dlp system install, clamd enable) -> Twitch-Bot via deploy queue -> stop dl-bot, migrate, start dl-bot, restart dl-web and dl-community-points-sync -> Caddy reload (targeted) -> Website. Owner then sets role ids if missing, connects YouTube, old Google grant revoked by the owner.
+Workers: worker_gross (Opus 5.5, medium), one package at a time per repo; critic for the combined state review_1 (Opus 5.5, high).
