@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use dl_clip_studio::model::{ClipState, PublicationState};
+use dl_clip_studio::model::{shown_credit_name, ClipState, PublicationState};
 use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
 use dl_discord::dm_gate::DmIntent;
@@ -13,6 +13,7 @@ use super::Studio;
 const DM_FEATURE: &str = "clip_studio_creator";
 const CHANNEL_MISSING: &str = "Kanal nicht eingestellt";
 const LEGACY_PANEL_VIEW: &str = "clip_submission_v1";
+const PANEL_VIEW: &str = "clip_studio_submit_panel";
 
 fn link_button(label: &str, url: &str) -> Value {
     json!({ "type": 2, "style": 5, "label": label, "url": url })
@@ -220,11 +221,12 @@ pub async fn team_notify(studio: &Studio, clip_id: i64) -> Result<Outcome, Strin
     let text = match ClipState::parse(&clip.state) {
         Some(ClipState::Ready) => format!(
             "Neuer Clip von {} ist bereit für das Studio.",
-            clip.credit_name
+            shown_credit_name(&clip.credit_name, clip.credit_hidden)
         ),
         Some(ClipState::Quarantine) => format!(
             "Clip #{} von {} wartet auf Prüfung durch die Moderation.",
-            clip.id, clip.credit_name
+            clip.id,
+            shown_credit_name(&clip.credit_name, clip.credit_hidden)
         ),
         _ => return Ok(Outcome::Done),
     };
@@ -243,7 +245,7 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
     let pitch = settings.pitch.clone().unwrap_or_else(|| {
         "Reich deine besten Deadlock-Momente für das nächste Community-Video ein.".into()
     });
-    retire_legacy_panel(studio).await?;
+    retire_panels(studio).await?;
     let mut body = message(
         format!("{pitch}\n\nEinreichen geht über die Website. Melde dich dort mit Discord an."),
         Vec::new(),
@@ -256,16 +258,46 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
         "components".into(),
         json!([{ "type": 1, "components": row }]),
     );
-    post(studio, Some(channel_id), &body).await
+    let Some(target) = channel(Some(channel_id)) else {
+        return Ok(Outcome::Done);
+    };
+    let message_id = studio.adapter.send_raw_public(target, &body).await?;
+    sqlx::query(
+        "INSERT INTO bot.persistent_views (message_id, channel_id, guild_id, view_type)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (message_id) DO NOTHING",
+    )
+    .bind(i64::try_from(message_id).map_err(|error| error.to_string())?)
+    .bind(channel_id)
+    .bind(studio.guild_id())
+    .bind(PANEL_VIEW)
+    .execute(&studio.pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(Outcome::Done)
 }
 
-async fn retire_legacy_panel(studio: &Studio) -> Result<(), String> {
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT channel_id, message_id FROM bot.persistent_views
-          WHERE guild_id = $1 AND view_type = $2",
+pub async fn panel_outdated(studio: &Studio, channel_id: i64) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bot.persistent_views WHERE guild_id = $1 AND view_type = $2)
+             OR NOT EXISTS(SELECT 1 FROM bot.persistent_views
+                            WHERE guild_id = $1 AND view_type = $3 AND channel_id = $4)",
     )
     .bind(studio.guild_id())
     .bind(LEGACY_PANEL_VIEW)
+    .bind(PANEL_VIEW)
+    .bind(channel_id)
+    .fetch_one(&studio.pool)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn retire_panels(studio: &Studio) -> Result<(), String> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT channel_id, message_id FROM bot.persistent_views
+          WHERE guild_id = $1 AND view_type = ANY($2)",
+    )
+    .bind(studio.guild_id())
+    .bind([LEGACY_PANEL_VIEW, PANEL_VIEW])
     .fetch_all(&studio.pool)
     .await
     .map_err(|error| error.to_string())?;
@@ -280,7 +312,7 @@ async fn retire_legacy_panel(studio: &Studio) -> Result<(), String> {
             .delete_message(
                 ChannelId::new(channel),
                 MessageId::new(message),
-                Some("Clip Studio: altes Einreichungs-Panel ersetzt"),
+                Some("Clip Studio: Einreichungs-Panel ersetzt"),
             )
             .await;
         match deleted {

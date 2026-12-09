@@ -2,7 +2,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use chrono::Utc;
-use dl_clip_studio::model::{Lane, OutboxJob};
+use dl_clip_studio::model::{outbox_kind, Lane, OutboxJob};
 use dl_clip_studio::store::{clips, outbox, retention as retention_store};
 use dl_clip_studio::{privacy, retention};
 
@@ -10,14 +10,13 @@ use super::media::{self, Outcome};
 use super::{discord, publish, upload, Shared, Studio};
 
 pub mod kind {
-    pub use dl_clip_studio::model::outbox_kind::{ANNOUNCE, CREATOR_NOTIFY, VOTE_CLOSE};
-    pub const MEDIA_PROCESS: &str = "media_process";
-    pub const PUBLISH_UPLOAD: &str = "publish_upload";
-    pub const PUBLISH_CLEANUP: &str = "publish_cleanup";
-    pub const PUBLISH_VISIBILITY: &str = "publish_visibility";
-    pub const TEAM_NOTIFY: &str = "team_notify";
-    pub const SUBMIT_PANEL: &str = "submit_panel";
+    pub use dl_clip_studio::model::outbox_kind::{
+        ANNOUNCE, CREATOR_NOTIFY, MEDIA_PROCESS, PUBLISH_CLEANUP, PUBLISH_UPLOAD,
+        PUBLISH_VISIBILITY, SUBMIT_PANEL, TEAM_NOTIFY, VOTE_CLOSE,
+    };
 }
+
+pub use dl_clip_studio::model::outbox_kind::lane_for;
 
 const MEDIA_LEASE_MINUTES: i64 = 45;
 const FAST_LEASE_MINUTES: i64 = 5;
@@ -27,30 +26,57 @@ const SETTINGS_REFRESH: Duration = Duration::from_secs(5 * 60);
 const DISABLED_RETRY_MINUTES: i64 = 15;
 const DISABLED: &str = "Clip Studio deaktiviert";
 
-pub fn lane_for(kind: &str) -> Lane {
-    match kind {
-        kind::MEDIA_PROCESS | kind::PUBLISH_UPLOAD => Lane::Media,
-        _ => Lane::Fast,
-    }
-}
-
 fn is_outward(kind: &str) -> bool {
     kind != kind::MEDIA_PROCESS
 }
 
-pub async fn enqueue(studio: &Studio, lane: Lane, kind: &str, ref_id: i64) {
-    if let Err(error) = outbox::enqueue(&studio.pool, lane, kind, ref_id, Utc::now()).await {
-        tracing::error!(%error, kind, ref_id, "Clip Studio: Auftrag nicht eingereiht");
-        return;
-    }
-    match lane {
+pub fn wake(studio: &Studio, kind: &str) {
+    match lane_for(kind) {
         Lane::Media => studio.media_wake.notify_one(),
         Lane::Fast => studio.fast_wake.notify_one(),
     }
 }
 
-pub async fn enqueue_team_notify(studio: &Studio, clip_id: i64) {
-    enqueue(studio, Lane::Fast, kind::TEAM_NOTIFY, clip_id).await;
+pub async fn enqueue(studio: &Studio, kind: &str, ref_id: i64) -> Result<(), String> {
+    outbox::enqueue_now(&studio.pool, kind, ref_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    wake(studio, kind);
+    Ok(())
+}
+
+fn expiry(studio: &Studio, job: &OutboxJob) -> Option<&'static str> {
+    let age = (Utc::now() - job.first_due_at).to_std().unwrap_or_default();
+    if outbox_kind::is_discord_post(&job.kind) && age > studio.cfg.post_max_age {
+        return Some("Nachricht veraltet, nicht mehr gesendet");
+    }
+    if age > studio.cfg.job_max_age {
+        return Some("Auftrag zu alt");
+    }
+    (u64::try_from(job.attempts).unwrap_or_default() > studio.cfg.job_max_attempts)
+        .then_some("zu viele Versuche")
+}
+
+async fn finalize_expired(studio: &Studio, job: &OutboxJob) -> Result<(), String> {
+    match job.kind.as_str() {
+        kind::MEDIA_PROCESS => media::give_up(studio, job.ref_id).await,
+        kind::PUBLISH_UPLOAD | kind::PUBLISH_VISIBILITY => {
+            publish::give_up(studio, &job.kind, job.ref_id).await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn expire(studio: &Studio, job: &OutboxJob, reason: &str) {
+    if let Err(error) = finalize_expired(studio, job).await {
+        tracing::error!(kind = %job.kind, ref_id = job.ref_id, %error, "Clip Studio: abgelaufener Auftrag nicht abgeschlossen");
+        settle(studio, job, Err(error)).await;
+        return;
+    }
+    tracing::warn!(kind = %job.kind, ref_id = job.ref_id, attempts = job.attempts, reason, "Clip Studio: Auftrag endgültig fehlgeschlagen");
+    if let Err(error) = outbox::give_up(&studio.pool, job.id, reason).await {
+        tracing::error!(%error, job_id = job.id, "Clip Studio: Auftragsstatus nicht gespeichert");
+    }
 }
 
 pub fn spawn(studio: Shared) {
@@ -136,6 +162,10 @@ async fn lane_loop(studio: Shared, lane: Lane) {
             });
         let idle = jobs.is_empty();
         for job in jobs {
+            if let Some(reason) = expiry(&studio, &job) {
+                expire(&studio, &job, reason).await;
+                continue;
+            }
             let result = run_job(&studio, &job).await;
             settle(&studio, &job, result).await;
         }
@@ -162,16 +192,37 @@ async fn recover_processing(studio: &Studio) {
     match clips::processing_ids(&studio.pool).await {
         Ok(ids) => {
             for (id, _) in ids {
-                enqueue(studio, Lane::Media, kind::MEDIA_PROCESS, id).await;
+                if let Err(error) = enqueue(studio, kind::MEDIA_PROCESS, id).await {
+                    tracing::error!(%error, clip_id = id, "Clip Studio: Auftrag nicht eingereiht");
+                }
             }
         }
         Err(error) => tracing::warn!(%error, "Clip Studio: offene Clips nicht lesbar"),
     }
 }
 
+async fn refresh_submit_panel(studio: &Studio) {
+    let Some(channel_id) = studio.settings().submit_channel_id else {
+        return;
+    };
+    let outdated = match discord::panel_outdated(studio, channel_id).await {
+        Ok(outdated) => outdated,
+        Err(error) => {
+            tracing::warn!(%error, "Clip Studio: Einreichungs-Panel nicht prüfbar");
+            return;
+        }
+    };
+    if outdated {
+        if let Err(error) = enqueue(studio, kind::SUBMIT_PANEL, channel_id).await {
+            tracing::error!(%error, "Clip Studio: Einreichungs-Panel nicht eingereiht");
+        }
+    }
+}
+
 async fn daily_loop(studio: Shared) {
     recover_processing(&studio).await;
     loop {
+        refresh_submit_panel(&studio).await;
         replay(&studio).await;
         sweep(&studio).await;
         upload::sweep_stale(&studio, 24 * 60 * 60).await;

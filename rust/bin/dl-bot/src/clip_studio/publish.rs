@@ -71,7 +71,14 @@ async fn call(
 }
 
 pub fn title_for(project_title: &str) -> String {
-    project_title.trim().chars().take(MAX_TITLE).collect()
+    project_title
+        .chars()
+        .filter(|c| *c != '<' && *c != '>')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_TITLE)
+        .collect()
 }
 
 async fn build_request(
@@ -88,10 +95,11 @@ async fn build_request(
     let settings = studio.settings();
     let credits: Vec<Credit<'_>> = items
         .iter()
-        .filter(|item| !item.credit_hidden)
-        .map(|item| Credit {
-            name: &item.credit_name,
-            url: item.profile_url.as_deref(),
+        .filter_map(|item| {
+            item.public_credit().map(|name| Credit {
+                name,
+                url: item.profile_url.as_deref(),
+            })
         })
         .collect();
     let path = publication
@@ -120,7 +128,11 @@ async fn build_request(
             project.intro.as_deref(),
             &settings,
             &credits,
-            Some(publication.id),
+            Some(
+                &studio
+                    .cfg
+                    .page_url(&format!("/abstimmung/{}", publication.id)),
+            ),
         ),
         tags: settings.hashtags.clone(),
         category_id: YOUTUBE_CATEGORY_GAMING,
@@ -174,6 +186,11 @@ async fn poll_upload(studio: &Studio, publication: &Publication) -> Result<Outco
         return Err(format!("tb upload status {status}"));
     }
     let upload: UploadStatus = serde_json::from_value(body).map_err(|e| e.to_string())?;
+    if let (Some(video_id), false) = (upload.video_id.as_deref(), upload.state == "done") {
+        publications::note_video_id(&studio.pool, publication.id, video_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     match (upload.state.as_str(), upload.video_id) {
         ("done", Some(video_id)) => {
             let updated = publications::set_uploaded(
@@ -247,6 +264,7 @@ pub async fn fail_publication(
         publications::mark_failed(&studio.pool, publication.id, publication.revision, reason)
             .await
             .map_err(|e| e.to_string())?;
+    jobs::wake(studio, kind::PUBLISH_CLEANUP);
     let _ = audit::record(
         &studio.pool,
         None,
@@ -258,13 +276,6 @@ pub async fn fail_publication(
     studio
         .events
         .publish("publication", failed.id, failed.revision);
-    jobs::enqueue(
-        studio,
-        jobs::lane_for(kind::PUBLISH_CLEANUP),
-        kind::PUBLISH_CLEANUP,
-        failed.id,
-    )
-    .await;
     Ok(Outcome::Done)
 }
 
@@ -298,13 +309,7 @@ pub async fn tick(studio: &Studio) {
                 studio
                     .events
                     .publish("publication", started.id, started.revision);
-                jobs::enqueue(
-                    studio,
-                    jobs::lane_for(kind::PUBLISH_VISIBILITY),
-                    kind::PUBLISH_VISIBILITY,
-                    started.id,
-                )
-                .await;
+                jobs::wake(studio, kind::PUBLISH_VISIBILITY);
             }
             Err(dl_clip_studio::Error::Conflict) => {}
             Err(error) => {
@@ -361,6 +366,10 @@ async fn visibility_retry(
         return Ok(Outcome::Retry(reason));
     }
     tracing::warn!(publication_id = publication.id, %reason, "Clip Studio: Veröffentlichung aufgegeben");
+    to_private(studio, publication).await
+}
+
+async fn to_private(studio: &Studio, publication: &Publication) -> Result<Outcome, String> {
     let back = publications::back_to_private(
         &studio.pool,
         publication.id,
@@ -382,12 +391,13 @@ pub async fn cleanup_step(studio: &Studio, publication_id: i64) -> Result<Outcom
     if publication.state != PublicationState::Failed.as_str() {
         return Ok(Outcome::Done);
     }
-    if let Some(video_id) = publication.video_id.as_deref() {
-        let path = format!("/internal/ccs/youtube/videos/{video_id}");
-        let (status, _) = call(studio, Method::DELETE, &path, None).await?;
-        if !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND) {
-            return Ok(Outcome::Retry(format!("tb delete {status}")));
-        }
+    let path = match publication.video_id.as_deref() {
+        Some(video_id) => format!("/internal/ccs/youtube/videos/{video_id}"),
+        None => format!("/internal/ccs/youtube/uploads/{}", publication.id),
+    };
+    let (status, _) = call(studio, Method::DELETE, &path, None).await?;
+    if !(status.is_success() || status == reqwest::StatusCode::NOT_FOUND) {
+        return Ok(Outcome::Retry(format!("tb delete {status}")));
     }
     let cleaned = publications::mark_cleaned(&studio.pool, publication.id, publication.revision)
         .await
@@ -398,12 +408,20 @@ pub async fn cleanup_step(studio: &Studio, publication_id: i64) -> Result<Outcom
     Ok(Outcome::Done)
 }
 
-pub async fn enqueue_upload(studio: &Studio, publication_id: i64) {
-    jobs::enqueue(
-        studio,
-        jobs::lane_for(kind::PUBLISH_UPLOAD),
-        kind::PUBLISH_UPLOAD,
-        publication_id,
-    )
-    .await;
+pub async fn give_up(studio: &Studio, job_kind: &str, publication_id: i64) -> Result<(), String> {
+    let (publication, _) = match publications::get(&studio.pool, publication_id).await {
+        Ok(found) => found,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let outcome = match (job_kind, PublicationState::parse(&publication.state)) {
+        (kind::PUBLISH_UPLOAD, Some(PublicationState::Uploading)) => {
+            fail_publication(studio, &publication, "upload_timeout").await
+        }
+        (kind::PUBLISH_VISIBILITY, Some(PublicationState::GoingPublic)) => {
+            to_private(studio, &publication).await
+        }
+        _ => Ok(Outcome::Done),
+    };
+    outcome.map(|_| ())
 }

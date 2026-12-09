@@ -1,5 +1,5 @@
 use crate::description::{self, Credit};
-use crate::model::{Project, Settings};
+use crate::model::{public_credit_name, shown_credit_name, Project, Settings};
 use crate::{Error, Result};
 use serde::Serialize;
 use std::io::{self, Write};
@@ -26,6 +26,7 @@ pub struct BundleClip {
     pub source_kind: String,
     pub source_url: Option<String>,
     pub credit_name: String,
+    pub credit_hidden: bool,
     pub profile_url: Option<String>,
     pub duration_ms: Option<i32>,
     pub note: Option<String>,
@@ -34,6 +35,16 @@ pub struct BundleClip {
     pub sha256_hex: Option<String>,
     pub license_version: Option<String>,
     pub usable: bool,
+}
+
+impl BundleClip {
+    pub fn shown_name(&self) -> &str {
+        shown_credit_name(&self.credit_name, self.credit_hidden)
+    }
+
+    pub fn public_profile_url(&self) -> Option<&str> {
+        public_credit_name(&self.credit_name, self.credit_hidden).and(self.profile_url.as_deref())
+    }
 }
 
 pub fn slug(text: &str) -> String {
@@ -72,7 +83,7 @@ pub fn clip_file_name(clip: &BundleClip) -> String {
     format!(
         "clips/{:03}_{}.{ext}",
         clip.position,
-        slug(&clip.credit_name)
+        slug(clip.shown_name())
     )
 }
 
@@ -97,8 +108,8 @@ pub fn credits_csv(bundle: &Bundle) -> String {
         let row = [
             clip.position.to_string(),
             clip.clip_id.to_string(),
-            clip.credit_name.clone(),
-            clip.profile_url.clone().unwrap_or_default(),
+            clip.shown_name().to_string(),
+            clip.public_profile_url().unwrap_or_default().to_string(),
             clip.source_kind.clone(),
             clip.source_url.clone().unwrap_or_default(),
             clip.license_version.clone().unwrap_or_default(),
@@ -120,8 +131,9 @@ pub fn manifest(bundle: &Bundle) -> Result<String> {
                 "position": clip.position,
                 "clip_id": clip.clip_id,
                 "file": clip_file_name(clip),
-                "credit_name": clip.credit_name,
-                "profile_url": clip.profile_url,
+                "credit_name": clip.shown_name(),
+                "credit_hidden": clip.credit_hidden,
+                "profile_url": clip.public_profile_url(),
                 "duration_ms": clip.duration_ms,
                 "sha256": clip.sha256_hex,
                 "license_version": clip.license_version,
@@ -153,7 +165,7 @@ pub fn cut_notes(bundle: &Bundle) -> String {
         out.push_str(&format!(
             "{:03} {} ({} s)\n",
             clip.position,
-            clip.credit_name,
+            clip.shown_name(),
             seconds(clip.duration_ms)
         ));
         if let Some(note) = clip.note.as_deref().filter(|note| !note.trim().is_empty()) {
@@ -170,9 +182,11 @@ pub fn description_template(bundle: &Bundle) -> String {
     let credits: Vec<Credit<'_>> = bundle
         .clips
         .iter()
-        .map(|clip| Credit {
-            name: &clip.credit_name,
-            url: clip.profile_url.as_deref(),
+        .filter_map(|clip| {
+            public_credit_name(&clip.credit_name, clip.credit_hidden).map(|name| Credit {
+                name,
+                url: clip.profile_url.as_deref(),
+            })
         })
         .collect();
     description::render(
@@ -185,7 +199,8 @@ pub fn description_template(bundle: &Bundle) -> String {
 
 pub const CHECKLIST: &str = "Checkliste vor dem Upload
 [ ] Alle Clips aus dem Ordner clips sind im Video, in der Reihenfolge der Nummern.
-[ ] Jede Person aus credits.csv steht in der Beschreibung.
+[ ] Jede namentlich genannte Person aus credits.csv steht in der Beschreibung.
+[ ] Einträge mit „Ohne Namensnennung“ werden nirgends genannt, weder im Video noch in der Beschreibung.
 [ ] Keine Clips außerhalb dieses Pakets verwendet.
 [ ] Musik und Sounds sind frei nutzbar.
 [ ] Das fertige Video im Studio hochladen, nicht direkt auf YouTube.

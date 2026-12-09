@@ -88,20 +88,21 @@ impl Plan {
 }
 
 pub fn clip_due(clip: &ClipFacts) -> Option<DateTime<Utc>> {
-    if let Some(due) = clip.media_delete_after {
-        return Some(due);
-    }
     if matches!(clip.state.as_str(), "withdrawn" | "erased") {
         return Some(clip.submitted_at);
     }
-    if clip.pending_publication || clip.state == "published" {
+    if clip.pending_publication {
         return None;
     }
-    let unused = clip.submitted_at + Duration::days(UNUSED_ORIGINAL_DAYS);
     let active = clip
         .active_project_edited_at
         .map(|edited| edited + Duration::days(ACTIVE_PROJECT_DAYS));
-    Some(active.map_or(unused, |active| active.max(unused)))
+    let base = match clip.media_delete_after {
+        Some(due) => due,
+        None if clip.state == "published" => return active,
+        None => clip.submitted_at + Duration::days(UNUSED_ORIGINAL_DAYS),
+    };
+    Some(active.map_or(base, |active| active.max(base)))
 }
 
 pub fn final_video_due_for(publication: &PublicationFacts) -> Option<DateTime<Utc>> {
@@ -272,6 +273,8 @@ mod tests {
         let mut used = clip("published");
         used.media_delete_after = Some(at("2026-05-15T12:00:00Z"));
         assert_eq!(clip_due(&used), Some(at("2026-05-15T12:00:00Z")));
+        used.pending_publication = true;
+        assert_eq!(clip_due(&used), None);
         assert_eq!(
             clip_due(&clip("withdrawn")),
             Some(at("2026-01-01T00:00:00Z"))

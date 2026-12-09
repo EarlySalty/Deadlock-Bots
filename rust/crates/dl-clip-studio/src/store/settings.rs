@@ -1,5 +1,5 @@
-use super::audit;
-use crate::model::{Settings, SettingsPatch};
+use super::{audit, outbox};
+use crate::model::{outbox_kind, Settings, SettingsPatch};
 use crate::{Error, Result};
 use sqlx::PgPool;
 
@@ -40,6 +40,12 @@ pub async fn update(
     actor_id: i64,
 ) -> Result<Settings> {
     let mut tx = pool.begin().await?;
+    let before: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT submit_channel_id FROM clip_studio.settings WHERE guild_id = $1 FOR UPDATE",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let sql = format!(
         "WITH s AS (
            UPDATE clip_studio.settings SET
@@ -88,6 +94,12 @@ pub async fn update(
         &serde_json::json!({ "revision": settings.revision }),
     )
     .await?;
+    if let Some(channel) = settings
+        .submit_channel_id
+        .filter(|channel| before.flatten() != Some(*channel))
+    {
+        outbox::enqueue_now(&mut *tx, outbox_kind::SUBMIT_PANEL, channel).await?;
+    }
     tx.commit().await?;
     Ok(settings)
 }

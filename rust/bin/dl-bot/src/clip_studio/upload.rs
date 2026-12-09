@@ -183,7 +183,12 @@ pub async fn start(
         })
     })?;
     let limit = size_limit(&studio, request.kind);
-    if request.size == 0 || request.size > limit {
+    if request.size == 0 {
+        return Err(Fail::bad_request(
+            "Die Datei ist leer. Bitte eine Datei mit Inhalt wählen.",
+        ));
+    }
+    if request.size > limit {
         return Err(Fail::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -235,6 +240,7 @@ pub async fn status(
         "ok": true,
         "received": received(&studio, &id).await,
         "size": sidecar.size,
+        "chunk": CHUNK_MAX,
     })))
 }
 
@@ -384,7 +390,8 @@ pub async fn existing_thumbnail(studio: &Studio, final_relative: &str) -> Option
 }
 
 pub async fn sweep_stale(studio: &Studio, max_age_secs: i64) {
-    let Ok(mut entries) = tokio::fs::read_dir(incoming(studio)).await else {
+    let dir = incoming(studio);
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return;
     };
     let cutoff = std::time::SystemTime::now()
@@ -393,13 +400,27 @@ pub async fn sweep_stale(studio: &Studio, max_age_secs: i64) {
         ))
         .unwrap_or(std::time::UNIX_EPOCH);
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let stale = entry
-            .metadata()
+        let path = entry.path();
+        if last_activity(&dir, &path)
             .await
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| modified < cutoff);
-        if stale {
-            let _ = tokio::fs::remove_file(entry.path()).await;
+            .is_some_and(|at| at < cutoff)
+        {
+            let _ = tokio::fs::remove_file(&path).await;
         }
     }
+}
+
+async fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(path).await.ok()?.modified().ok()
+}
+
+async fn last_activity(dir: &Path, path: &Path) -> Option<std::time::SystemTime> {
+    let own = modified(path).await?;
+    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+    let sibling = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("json") => dir.join(format!("{stem}.part")),
+        Some("part") => dir.join(format!("{stem}.json")),
+        _ => return Some(own),
+    };
+    Some(modified(&sibling).await.map_or(own, |other| own.max(other)))
 }

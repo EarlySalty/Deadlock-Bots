@@ -96,8 +96,8 @@ pub async fn my_vote(pool: &PgPool, publication_id: i64, voter_id: i64) -> Resul
 async fn counts(pool: &PgPool, publication_id: i64) -> Result<Vec<ClipVotes>> {
     Ok(sqlx::query_as(
         "SELECT i.position, i.clip_id,
-                CASE WHEN i.credit_hidden OR i.credit_name = '' THEN 'Clip ' || i.position
-                     ELSE i.credit_name END AS credit_name,
+                CASE WHEN i.credit_hidden OR btrim(i.credit_name) = '' THEN 'Clip ' || i.position
+                     ELSE btrim(i.credit_name) END AS credit_name,
                 count(b.voter_id) AS votes
            FROM clip_studio.publication_items i
            LEFT JOIN clip_studio.ballots b

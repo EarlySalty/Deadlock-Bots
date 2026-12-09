@@ -103,9 +103,28 @@ text_enum!(EndReason {
 });
 
 pub mod outbox_kind {
+    use super::Lane;
+
     pub const ANNOUNCE: &str = "announce";
     pub const VOTE_CLOSE: &str = "vote_close";
     pub const CREATOR_NOTIFY: &str = "creator_notify";
+    pub const MEDIA_PROCESS: &str = "media_process";
+    pub const PUBLISH_UPLOAD: &str = "publish_upload";
+    pub const PUBLISH_CLEANUP: &str = "publish_cleanup";
+    pub const PUBLISH_VISIBILITY: &str = "publish_visibility";
+    pub const TEAM_NOTIFY: &str = "team_notify";
+    pub const SUBMIT_PANEL: &str = "submit_panel";
+
+    pub fn lane_for(kind: &str) -> Lane {
+        match kind {
+            MEDIA_PROCESS | PUBLISH_UPLOAD => Lane::Media,
+            _ => Lane::Fast,
+        }
+    }
+
+    pub fn is_discord_post(kind: &str) -> bool {
+        matches!(kind, ANNOUNCE | VOTE_CLOSE | CREATOR_NOTIFY | TEAM_NOTIFY)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -271,10 +290,18 @@ pub struct ProjectItem {
     pub position: i32,
     pub clip_id: i64,
     pub credit_name: String,
+    pub credit_hidden: bool,
     pub state: String,
     pub duration_ms: Option<i32>,
     pub note: Option<String>,
     pub consent_active: bool,
+    pub usable: bool,
+}
+
+impl ProjectItem {
+    pub fn shown_name(&self) -> &str {
+        shown_credit_name(&self.credit_name, self.credit_hidden)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -308,15 +335,12 @@ pub struct PublicationItem {
 
 impl PublicationItem {
     pub fn public_name(&self) -> String {
-        if self.credit_hidden || self.credit_name.trim().is_empty() {
-            format!("Clip {}", self.position)
-        } else {
-            self.credit_name.clone()
-        }
+        public_credit_name(&self.credit_name, self.credit_hidden)
+            .map_or_else(|| format!("Clip {}", self.position), str::to_string)
     }
 
     pub fn public_credit(&self) -> Option<&str> {
-        (!self.credit_hidden).then_some(self.credit_name.as_str())
+        public_credit_name(&self.credit_name, self.credit_hidden)
     }
 }
 
@@ -340,6 +364,28 @@ pub struct OutboxJob {
     pub kind: String,
     pub ref_id: i64,
     pub attempts: i32,
+    pub first_due_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct FailedJob {
+    pub id: i64,
+    pub kind: String,
+    pub ref_id: i64,
+    pub attempts: i32,
+    pub last_error: Option<String>,
+    pub failed_at: DateTime<Utc>,
+}
+
+pub const HIDDEN_CREDIT: &str = "Ohne Namensnennung";
+
+pub fn public_credit_name(name: &str, hidden: bool) -> Option<&str> {
+    let name = name.trim();
+    (!hidden && !name.is_empty()).then_some(name)
+}
+
+pub fn shown_credit_name(name: &str, hidden: bool) -> &str {
+    public_credit_name(name, hidden).unwrap_or(HIDDEN_CREDIT)
 }
 
 pub fn subject_key(kind: SubjectKind, id: &str) -> String {

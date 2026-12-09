@@ -114,6 +114,7 @@ pub async fn create(
         &serde_json::json!({ "project_id": project_id }),
     )
     .await?;
+    outbox::enqueue_now(&mut *tx, outbox_kind::PUBLISH_UPLOAD, publication.id).await?;
     tx.commit().await?;
     Ok(publication)
 }
@@ -173,58 +174,91 @@ enum PublishAt {
     Clear,
 }
 
+enum Failure<'a> {
+    Keep,
+    Set(&'a str),
+    Clear,
+}
+
+struct Change<'a> {
+    from: &'a [PublicationState],
+    to: PublicationState,
+    video_id: Option<&'a str>,
+    publish_at: PublishAt,
+    failure: Failure<'a>,
+    follow_up: Option<&'static str>,
+}
+
 async fn transition(
     pool: &PgPool,
     (id, expected_revision): (i64, i64),
-    from: &[PublicationState],
-    to: PublicationState,
-    video_id: Option<&str>,
-    publish_at: PublishAt,
-    failure_reason: Option<&str>,
+    change: Change<'_>,
 ) -> Result<Publication> {
-    let from: Vec<&str> = from.iter().map(|state| state.as_str()).collect();
-    let (mode, at) = match publish_at {
+    let from: Vec<&str> = change.from.iter().map(|state| state.as_str()).collect();
+    let (mode, at) = match change.publish_at {
         PublishAt::Keep => (0_i32, None),
         PublishAt::Set(at) => (1, Some(at)),
         PublishAt::Clear => (2, None),
+    };
+    let (failure_mode, reason) = match change.failure {
+        Failure::Keep => (0_i32, None),
+        Failure::Set(reason) => (1, Some(reason)),
+        Failure::Clear => (2, None),
     };
     let sql = format!(
         "UPDATE clip_studio.publications SET state = $4, revision = revision + 1,
              video_id = COALESCE($5, video_id),
              publish_at = CASE $6 WHEN 0 THEN publish_at WHEN 1 THEN $7 ELSE NULL END,
-             failure_reason = $8
+             failure_reason = CASE $8 WHEN 0 THEN failure_reason WHEN 1 THEN $9 ELSE NULL END
           WHERE id = $1 AND revision = $2 AND state = ANY($3)
           RETURNING {COLUMNS}"
     );
-    let row = sqlx::query_as(&sql)
+    let mut tx = pool.begin().await?;
+    let row: Option<Publication> = sqlx::query_as(&sql)
         .bind(id)
         .bind(expected_revision)
         .bind(&from)
-        .bind(to.as_str())
-        .bind(video_id)
+        .bind(change.to.as_str())
+        .bind(change.video_id)
         .bind(mode)
         .bind(at)
-        .bind(failure_reason)
-        .fetch_optional(pool)
+        .bind(failure_mode)
+        .bind(reason)
+        .fetch_optional(&mut *tx)
         .await?;
-    match row {
-        Some(publication) => Ok(publication),
-        None => Err(cas_miss(pool, "publications", id).await?),
+    let Some(publication) = row else {
+        return Err(cas_miss(&mut *tx, "publications", id).await?);
+    };
+    if let Some(kind) = change.follow_up {
+        outbox::enqueue_now(&mut *tx, kind, id).await?;
     }
+    tx.commit().await?;
+    Ok(publication)
 }
 
 pub async fn set_uploaded(pool: &PgPool, id: i64, rev: i64, video_id: &str) -> Result<Publication> {
     use PublicationState::{Private, Uploading};
-    transition(
-        pool,
-        (id, rev),
-        &[Uploading],
-        Private,
-        Some(video_id),
-        PublishAt::Keep,
-        None,
+    let change = Change {
+        from: &[Uploading],
+        to: Private,
+        video_id: Some(video_id),
+        publish_at: PublishAt::Keep,
+        failure: Failure::Clear,
+        follow_up: None,
+    };
+    transition(pool, (id, rev), change).await
+}
+
+pub async fn note_video_id(pool: &PgPool, id: i64, video_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE clip_studio.publications SET video_id = $2
+          WHERE id = $1 AND video_id IS NULL AND state IN ('uploading', 'failed')",
     )
-    .await
+    .bind(id)
+    .bind(video_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn schedule(
@@ -234,44 +268,54 @@ pub async fn schedule(
     publish_at: DateTime<Utc>,
 ) -> Result<Publication> {
     use PublicationState::{Private, Scheduled};
-    let at = PublishAt::Set(publish_at);
-    transition(
-        pool,
-        (id, rev),
-        &[Private, Scheduled],
-        Scheduled,
-        None,
-        at,
-        None,
-    )
-    .await
+    let change = Change {
+        from: &[Private, Scheduled],
+        to: Scheduled,
+        video_id: None,
+        publish_at: PublishAt::Set(publish_at),
+        failure: Failure::Clear,
+        follow_up: None,
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn unschedule(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
     use PublicationState::{Private, Scheduled};
-    transition(
-        pool,
-        (id, rev),
-        &[Scheduled],
-        Private,
-        None,
-        PublishAt::Clear,
-        None,
-    )
-    .await
+    let change = Change {
+        from: &[Scheduled],
+        to: Private,
+        video_id: None,
+        publish_at: PublishAt::Clear,
+        failure: Failure::Clear,
+        follow_up: None,
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64, reason: &str) -> Result<Publication> {
     use PublicationState::{Failed, GoingPublic, Private, Scheduled, Uploading};
-    let from = [Uploading, Private, Scheduled, GoingPublic];
-    let clear = PublishAt::Clear;
-    transition(pool, (id, rev), &from, Failed, None, clear, Some(reason)).await
+    let change = Change {
+        from: &[Uploading, Private, Scheduled, GoingPublic],
+        to: Failed,
+        video_id: None,
+        publish_at: PublishAt::Clear,
+        failure: Failure::Set(reason),
+        follow_up: Some(outbox_kind::PUBLISH_CLEANUP),
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn begin_public(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
     use PublicationState::{GoingPublic, Scheduled};
-    let keep = PublishAt::Keep;
-    transition(pool, (id, rev), &[Scheduled], GoingPublic, None, keep, None).await
+    let change = Change {
+        from: &[Scheduled],
+        to: GoingPublic,
+        video_id: None,
+        publish_at: PublishAt::Keep,
+        failure: Failure::Clear,
+        follow_up: Some(outbox_kind::PUBLISH_VISIBILITY),
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn back_to_private(
@@ -281,31 +325,28 @@ pub async fn back_to_private(
     reason: &str,
 ) -> Result<Publication> {
     use PublicationState::{GoingPublic, Private};
-    let clear = PublishAt::Clear;
-    transition(
-        pool,
-        (id, rev),
-        &[GoingPublic],
-        Private,
-        None,
-        clear,
-        Some(reason),
-    )
-    .await
+    let change = Change {
+        from: &[GoingPublic],
+        to: Private,
+        video_id: None,
+        publish_at: PublishAt::Clear,
+        failure: Failure::Set(reason),
+        follow_up: None,
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn mark_cleaned(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
     use PublicationState::{Cleaned, Failed};
-    transition(
-        pool,
-        (id, rev),
-        &[Failed],
-        Cleaned,
-        None,
-        PublishAt::Keep,
-        None,
-    )
-    .await
+    let change = Change {
+        from: &[Failed],
+        to: Cleaned,
+        video_id: None,
+        publish_at: PublishAt::Keep,
+        failure: Failure::Keep,
+        follow_up: None,
+    };
+    transition(pool, (id, rev), change).await
 }
 
 pub async fn mark_public(pool: &PgPool, id: i64, public_at: DateTime<Utc>) -> Result<Publication> {

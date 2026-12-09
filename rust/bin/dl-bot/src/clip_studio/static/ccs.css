@@ -492,6 +492,22 @@
   flex-basis: 0;
 }
 
+.ccs-thumb {
+  flex: none;
+  width: 7.5rem;
+  aspect-ratio: 16 / 9;
+  height: auto;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--line-soft);
+}
+
+@media (max-width: 480px) {
+  .ccs-thumb {
+    width: 5rem;
+  }
+}
+
 .ccs-row:first-child {
   border-top: 0;
 }

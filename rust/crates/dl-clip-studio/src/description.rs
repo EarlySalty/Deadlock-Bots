@@ -2,15 +2,10 @@ use crate::model::Settings;
 use std::fmt::Write;
 
 pub const MAX_BYTES: usize = 5000;
-pub const VOTE_BASE_URL: &str = "https://deutsche-deadlock-community.de/community-clips/abstimmung";
 
 pub struct Credit<'a> {
     pub name: &'a str,
     pub url: Option<&'a str>,
-}
-
-pub fn vote_url(publication_id: i64) -> String {
-    format!("{VOTE_BASE_URL}/{publication_id}")
 }
 
 fn clean(text: &str) -> String {
@@ -39,7 +34,7 @@ pub fn render(
     intro: Option<&str>,
     settings: &Settings,
     credits: &[Credit<'_>],
-    publication_id: Option<i64>,
+    vote_url: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
     if let Some(intro) = intro.map(clean).filter(|text| !text.is_empty()) {
@@ -49,10 +44,9 @@ pub fn render(
     if !lines.is_empty() {
         parts.push(format!("Clips in diesem Video:\n{}", lines.trim_end()));
     }
-    match publication_id {
-        Some(id) => parts.push(format!(
-            "Stimm für deinen Lieblingsclip ab (7 Tage offen):\n{}",
-            vote_url(id)
+    match vote_url {
+        Some(url) => parts.push(format!(
+            "Stimm für deinen Lieblingsclip ab (7 Tage offen):\n{url}"
         )),
         None => parts.push(
             "Stimm für deinen Lieblingsclip ab (7 Tage offen). Der Link folgt nach dem Upload."

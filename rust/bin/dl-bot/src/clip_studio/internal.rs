@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use dl_clip_studio::consent;
 use dl_clip_studio::model::{
-    BroadcasterClip, ClipCursor, ClipState, ClipUsage, Lane, NewClip, PublicationState, SourceKind,
+    BroadcasterClip, ClipCursor, ClipState, ClipUsage, NewClip, PublicationState, SourceKind,
 };
 use dl_clip_studio::store::{clips, publications};
 use serde::Deserialize;
@@ -154,7 +154,7 @@ async fn import_clip(
     )
     .await
     .map_err(store_error)?;
-    jobs::enqueue(&studio, Lane::Media, kind::MEDIA_PROCESS, clip_id).await;
+    jobs::wake(&studio, kind::MEDIA_PROCESS);
     studio.events.publish("clip", clip_id, 0);
     Ok(Json(json!({ "ok": true, "clip_id": clip_id })))
 }

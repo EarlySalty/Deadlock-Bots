@@ -10,7 +10,8 @@ use maud::{html, Markup};
 use serde::Deserialize;
 
 use super::fragments::{self, api};
-use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
+use super::{berlin_date, gate, login_url, path, Ctx, Nav, PageParams, PagePath};
+use crate::clip_studio::auth::Access;
 use crate::clip_studio::Shared;
 
 #[derive(Debug, Default, Deserialize)]
@@ -50,6 +51,19 @@ fn more_link(next: Option<i64>, base: &str) -> Markup {
     }
 }
 
+fn hero_action(access: &Access) -> Markup {
+    let (label, href) = match access {
+        Access::Member(viewer) if viewer.can(Action::Submit) => {
+            ("Clip einreichen", path("/einreichen"))
+        }
+        Access::Member(_) => ("Meine Clips", path("/meine-clips")),
+        Access::Anonymous => ("Mit Discord anmelden", login_url(&path("/einreichen"))),
+        Access::Outsider(_) => ("Server beitreten", "/beitreten/".into()),
+        Access::Unknown(_) => ("Seite neu laden", path("/")),
+    };
+    html! { a class="ccs-btn ccs-btn-primary" href=(href) { (label) } }
+}
+
 pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response {
     let ctx = Ctx::load(studio, &headers).await;
     let latest = match publications::list_public(&ctx.studio.pool, None).await {
@@ -65,7 +79,7 @@ pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response 
             }
             @if !settings.enabled { p class="ccs-callout" { "Einreichungen sind gerade pausiert." } }
             div class="ccs-inline" {
-                a class="ccs-btn ccs-btn-primary" href=(path("/einreichen")) { "Clip einreichen" }
+                (hero_action(&ctx.access))
                 a class="ccs-btn" href=(path("/abstimmung")) { "Zur Abstimmung" }
             }
         }
@@ -287,7 +301,7 @@ pub async fn mine(
             h2 { "Deine Daten" }
             p { "Lade alle gespeicherten Daten zu deinem Konto herunter oder lösche sie vollständig." }
             div class="ccs-inline" {
-                a class="ccs-btn" href=(api("/me/export")) download="community-clips-daten.json" { "Daten herunterladen" }
+                a class="ccs-btn" href=(api("/me/export")) { "Daten herunterladen" }
                 form data-api=(format!("POST {}", api("/me/erase"))) data-confirm="Alle deine Clip-Studio-Daten endgültig löschen? Das lässt sich nicht rückgängig machen." {
                     input type="hidden" name="confirm" value="true";
                     button class="ccs-btn ccs-btn-danger" { "Alles löschen" }

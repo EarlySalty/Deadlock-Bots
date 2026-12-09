@@ -53,7 +53,7 @@ fn failure_text(reason: &str) -> &'static str {
         "upload_rejected" => "YouTube hat den Upload abgelehnt. Prüfe die YouTube-Verbindung und lade das Video erneut hoch.",
         "upload_timeout" => "Der Upload ist nicht rechtzeitig fertig geworden. Lade das Video erneut hoch.",
         "final_missing" => "Die Videodatei fehlt auf dem Server. Lade das Video erneut hoch.",
-        "regate_failed" => "Mindestens ein Clip darf nicht mehr verwendet werden. Schneide das Video ohne ihn neu und lade es erneut hoch.",
+        "regate_failed" => "Mindestens ein Clip darf nicht mehr verwendet werden. Öffne das Projekt über „Projekt wieder öffnen“, entferne den Clip, schließe es erneut ab und lade das neu geschnittene Video hoch.",
         _ => "Die Veröffentlichung ist fehlgeschlagen. Lade das Video erneut hoch.",
     }
 }
@@ -173,12 +173,23 @@ pub fn my_clip_row(clip: &Clip) -> Markup {
     );
     html! {
         li class="ccs-row ccs-row-tight" id={ "mine-" (id) } {
+            @if has_media(clip) {
+                img class="ccs-thumb" src=(api(&format!("/clips/{id}/poster"))) alt="" loading="lazy" width="160" height="90";
+            } @else {
+                div class="ccs-thumb ccs-thumb-empty" aria-hidden="true" {}
+            }
             div class="ccs-grow" {
                 div class="ccs-card-head" {
-                    strong { (source_label(&clip.source_kind)) }
+                    @match clip.source_url.as_deref() {
+                        Some(url) => { a href=(url) rel="noopener noreferrer" target="_blank" { strong { (source_label(&clip.source_kind)) } } }
+                        None => { strong { (source_label(&clip.source_kind)) } }
+                    }
                     (badge(&clip.state))
                 }
-                p class="ccs-meta" { "#" (id) " · " (berlin_date(clip.submitted_at)) " · " (duration_label(clip.duration_ms)) }
+                @if let Some(note) = clip.note.as_deref().filter(|note| !note.trim().is_empty()) {
+                    p { (note) }
+                }
+                p class="ccs-meta" { (berlin_date(clip.submitted_at)) " · " (duration_label(clip.duration_ms)) }
             }
             @if withdrawable {
                 form data-api=(format!("POST {}", api(&format!("/clips/{id}/withdraw")))) data-confirm="Clip wirklich zurückziehen? Er wird nicht mehr verwendet." {
@@ -202,7 +213,7 @@ pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -
                         li class="ccs-row" data-clip=(item.clip_id) {
                             span class="ccs-pos" { (index + 1) }
                             div class="ccs-grow" {
-                                strong { (item.credit_name) }
+                                strong { (item.shown_name()) }
                                 p class="ccs-meta" {
                                     "#" (item.clip_id) " · " (duration_label(item.duration_ms)) " · " (state_label(&item.state))
                                     @if !item.consent_active { " · Zustimmung beendet" }

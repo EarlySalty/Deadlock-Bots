@@ -1,8 +1,10 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use dl_clip_studio::model::{Action, ClipState, PoolFilter, ProjectState, SourceKind};
-use dl_clip_studio::store::{clips, projects, publications};
+use dl_clip_studio::model::{
+    outbox_kind, Action, ClipState, FailedJob, PoolFilter, ProjectState, SourceKind,
+};
+use dl_clip_studio::store::{clips, outbox, projects, publications};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serenity::all::{ChannelType, GuildId};
@@ -243,21 +245,27 @@ pub async fn publish(
     let retry = latest
         .as_ref()
         .is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
-    let blocked: Vec<i64> = items
+    let blocked: Vec<String> = items
         .iter()
-        .filter(|item| !item.consent_active)
-        .map(|item| item.clip_id)
+        .filter(|item| !item.usable)
+        .map(|item| format!("{}. {}", item.position + 1, item.shown_name()))
         .collect();
     let body = html! {
         p { a href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
         h1 { "Veröffentlichen: " (project.title) }
         @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
-        @if project.state == ProjectState::Completed.as_str() && retry {
+        @if project.state == ProjectState::Completed.as_str() && retry && !blocked.is_empty() {
+            section class="ccs-panel" {
+                h2 { "Projekt wieder öffnen" }
+                p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Öffne das Projekt wieder, entferne sie, schließe es erneut ab und lade dann das neu geschnittene Video hoch." }
+                form data-api=(format!("POST {}", api(&format!("/projects/{id}/reopen")))) data-confirm="Projekt wieder öffnen? Danach kannst du die Reihenfolge ändern." {
+                    input type="hidden" name="rev" value=(project.revision) data-int;
+                    button class="ccs-btn ccs-btn-primary" { "Projekt wieder öffnen" }
+                }
+            }
+        } @else if project.state == ProjectState::Completed.as_str() && retry {
             section class="ccs-panel" {
                 h2 { "Fertiges Video hochladen" }
-                @if !blocked.is_empty() {
-                    p class="ccs-callout" { "Für diese Clips gibt es keine gültige Zustimmung mehr: " (blocked.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ")) ". Bitte das Video ohne sie neu schneiden." }
-                }
                 p class="ccs-meta" { "MP4-Datei. Das Video geht zuerst privat zu YouTube und wird erst zum geplanten Zeitpunkt öffentlich." }
                 form class="ccs-stack" data-upload="final" data-finish=(api("/publications")) {
                     input type="hidden" name="project_id" value=(project.id) data-int;
@@ -285,7 +293,49 @@ pub async fn publish(
     ctx.page("Veröffentlichen", Nav::Studio, &here, body)
 }
 
+fn job_label(kind: &str) -> &'static str {
+    match kind {
+        outbox_kind::MEDIA_PROCESS => "Clip verarbeiten",
+        outbox_kind::PUBLISH_UPLOAD => "Video an YouTube übergeben",
+        outbox_kind::PUBLISH_CLEANUP => "Fehlgeschlagene Veröffentlichung aufräumen",
+        outbox_kind::PUBLISH_VISIBILITY => "Video öffentlich schalten",
+        outbox_kind::TEAM_NOTIFY => "Team über neuen Clip informieren",
+        outbox_kind::SUBMIT_PANEL => "Einreichen-Panel aktualisieren",
+        outbox_kind::ANNOUNCE => "Ankündigung posten",
+        outbox_kind::VOTE_CLOSE => "Abstimmungsergebnis posten",
+        outbox_kind::CREATOR_NOTIFY => "Einreicher benachrichtigen",
+        _ => "Sonstige Aufgabe",
+    }
+}
+
+fn failed_jobs(failures: &[FailedJob]) -> Markup {
+    html! {
+        section class="ccs-panel" {
+            h2 { "Abgebrochene Hintergrundaufgaben" }
+            p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die ihr Zeit- oder Versuchslimit überschritten haben und nicht mehr wiederholt werden." }
+            @if failures.is_empty() {
+                p class="ccs-empty" { "Keine abgebrochenen Aufgaben." }
+            } @else {
+                ul class="ccs-list" {
+                    @for job in failures {
+                        li class="ccs-row" {
+                            div class="ccs-grow" {
+                                strong { (job_label(&job.kind)) }
+                                p class="ccs-meta" { (berlin_date(job.failed_at)) " · Bezug " (job.ref_id) " · " (job.attempts) " Versuche" }
+                                @if let Some(error) = job.last_error.as_deref() {
+                                    p class="ccs-meta" { (error.chars().take(200).collect::<String>()) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct GuildChoices {
+    cached: bool,
     roles: Vec<(i64, String)>,
     channels: Vec<(i64, String)>,
 }
@@ -297,6 +347,7 @@ fn guild_choices(studio: &Studio) -> GuildChoices {
         .guild(GuildId::new(studio.cfg.guild_id.max(1)))
     else {
         return GuildChoices {
+            cached: false,
             roles: Vec::new(),
             channels: Vec::new(),
         };
@@ -323,7 +374,11 @@ fn guild_choices(studio: &Studio) -> GuildChoices {
         })
         .collect();
     channels.sort_by(|a, b| a.1.cmp(&b.1));
-    GuildChoices { roles, channels }
+    GuildChoices {
+        cached: true,
+        roles,
+        channels,
+    }
 }
 
 fn id_select(name: &str, label: &str, options: &[(i64, String)], current: Option<i64>) -> Markup {
@@ -332,6 +387,9 @@ fn id_select(name: &str, label: &str, options: &[(i64, String)], current: Option
             span { (label) }
             select name=(name) data-id {
                 option value="" { "Nicht gesetzt" }
+                @if let Some(stored) = current.filter(|stored| !options.iter().any(|(id, _)| id == stored)) {
+                    option value=(stored) selected { "Gespeichert, gerade nicht in Discord gefunden (" (stored) ")" }
+                }
                 @for (id, text) in options {
                     option value=(id) selected[current == Some(*id)] { (text) }
                 }
@@ -348,8 +406,16 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
     }
     let settings = ctx.studio.settings();
     let choices = guild_choices(&ctx.studio);
+    let since = chrono::Utc::now() - chrono::Duration::days(30);
+    let failures = match outbox::recent_failures(&ctx.studio.pool, since, 20).await {
+        Ok(rows) => rows,
+        Err(error) => return ctx.fail(error),
+    };
     let body = html! {
         h1 { "Einstellungen" }
+        @if !choices.cached {
+            p class="ccs-callout" role="alert" { "Der Bot hat den Discord-Server gerade nicht geladen. Rollen und Kanäle lassen sich nicht prüfen, deshalb ist Speichern gesperrt. Lade die Seite in ein paar Minuten neu." }
+        }
         form class="ccs-stack ccs-panel" data-api=(format!("POST {}", api("/settings"))) {
             input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
             label class="ccs-check" {
@@ -374,8 +440,9 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
             input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
             p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
             input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
-            button class="ccs-btn ccs-btn-primary" { "Speichern" }
+            button class="ccs-btn ccs-btn-primary" disabled[!choices.cached] { "Speichern" }
         }
+        (failed_jobs(&failures))
     };
     ctx.page("Einstellungen", Nav::Settings, &here, body)
 }

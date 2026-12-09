@@ -38,6 +38,9 @@ const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 20 * 60;
 const DEFAULT_SCAN_TIMEOUT_SECS: u64 = 10 * 60;
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_PUBLISH_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const DEFAULT_JOB_MAX_ATTEMPTS: u64 = 1000;
+const DEFAULT_JOB_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const DEFAULT_POST_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 const SESSION_SECRET_NAMES: [&str; 3] = [
     "AUTH_SESSION_SECRET",
     "JWT_SECRET",
@@ -64,6 +67,9 @@ pub struct Config {
     pub scan_timeout: Duration,
     pub http_timeout: Duration,
     pub publish_timeout: Duration,
+    pub job_max_attempts: u64,
+    pub job_max_age: Duration,
+    pub post_max_age: Duration,
 }
 
 fn seconds(value: Option<u64>, default: u64) -> Duration {
@@ -131,6 +137,12 @@ impl Config {
                 options.publish_timeout_seconds,
                 DEFAULT_PUBLISH_TIMEOUT_SECS,
             ),
+            job_max_attempts: options
+                .job_max_attempts
+                .filter(|max| *max > 0)
+                .unwrap_or(DEFAULT_JOB_MAX_ATTEMPTS),
+            job_max_age: seconds(options.job_max_age_seconds, DEFAULT_JOB_MAX_AGE_SECS),
+            post_max_age: seconds(options.post_max_age_seconds, DEFAULT_POST_MAX_AGE_SECS),
         }))
     }
 
@@ -158,6 +170,13 @@ pub struct Studio {
 pub type Shared = Arc<Studio>;
 
 impl Studio {
+    pub fn guild_cached(&self) -> bool {
+        self.adapter
+            .cache()
+            .guild(serenity::all::GuildId::new(self.cfg.guild_id.max(1)))
+            .is_some()
+    }
+
     pub fn settings(&self) -> Settings {
         self.settings
             .read()
@@ -214,10 +233,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
     if session_secret.is_none() {
         tracing::error!("Clip Studio: kein Session-Secret, Anmeldung bleibt gesperrt");
     }
-    let http = reqwest::Client::builder()
-        .timeout(cfg.http_timeout)
-        .build()
-        .context("HTTP-Client für Clip Studio")?;
+    let http = http_client(cfg.http_timeout)?;
     let listener = tokio::net::TcpListener::bind(cfg.bind)
         .await
         .with_context(|| format!("Clip-Studio-Port binden: {}", cfg.bind))?;
@@ -376,3 +392,10 @@ impl IntoResponse for Fail {
 }
 
 pub type ApiResult<T> = Result<T, Fail>;
+
+fn http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .context("HTTP-Client für Clip Studio")
+}

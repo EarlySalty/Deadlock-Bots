@@ -131,7 +131,7 @@
     const known = storeGet(key)
     if (known) {
       const status = await call('GET', `${base}/api/uploads/${known}`)
-      if (status.ok) return { id: known, received: status.received, key }
+      if (status.ok) return { id: known, received: status.received, key, chunk: status.chunk }
       storeSet(key, null)
     }
     const started = await call('POST', `${base}/api/uploads`, { kind, size: file.size, name: file.name })
@@ -141,7 +141,8 @@
   }
 
   async function sendChunks(file, state, progress) {
-    const size = 8 * 1024 * 1024
+    const size = state.chunk
+    if (!Number.isInteger(size) || size <= 0) throw new Error('Upload konnte nicht starten.')
     let offset = state.received
     let failures = 0
     while (offset < file.size) {

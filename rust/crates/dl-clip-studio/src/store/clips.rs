@@ -1,7 +1,7 @@
-use super::{audit, cas_miss, page};
+use super::{audit, cas_miss, outbox, page};
 use crate::model::{
-    BroadcasterClip, BroadcasterPage, Clip, ClipCursor, ClipState, ClipUsage, MediaFacts, NewClip,
-    Page, PoolFilter, SubjectKind,
+    outbox_kind, BroadcasterClip, BroadcasterPage, Clip, ClipCursor, ClipState, ClipUsage,
+    MediaFacts, NewClip, Page, PoolFilter, SubjectKind,
 };
 use crate::{privacy, Error, Result, PAGE_SIZE};
 use sqlx::PgPool;
@@ -17,6 +17,14 @@ pub fn meets_minimum(facts: &MediaFacts) -> bool {
 }
 
 pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
+    insert_with(pool, clip, |_| async { Ok(()) }).await
+}
+
+pub async fn insert_with<F, Fut>(pool: &PgPool, clip: &NewClip, stage: F) -> Result<i64>
+where
+    F: FnOnce(i64) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
     let mut subjects = Vec::new();
     if let Some(id) = clip.creator_discord_id {
         subjects.push((SubjectKind::Discord, id.to_string()));
@@ -60,6 +68,8 @@ pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
         }
         Err(err) => return Err(err.into()),
     };
+    stage(id).await?;
+    outbox::enqueue_now(&mut *tx, outbox_kind::MEDIA_PROCESS, id).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -83,7 +93,8 @@ pub async fn set_media(
           WHERE id = $1 AND revision = $2 AND state = 'processing'
           RETURNING {COLUMNS}"
     );
-    let row = sqlx::query_as(&sql)
+    let mut tx = pool.begin().await?;
+    let row: Option<Clip> = sqlx::query_as(&sql)
         .bind(id)
         .bind(expected_revision)
         .bind(facts.width)
@@ -92,12 +103,14 @@ pub async fn set_media(
         .bind(facts.sha256.as_slice())
         .bind(&facts.media_path)
         .bind(state.as_str())
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-    match row {
-        Some(clip) => Ok(clip),
-        None => Err(cas_miss(pool, "clips", id).await?),
-    }
+    let Some(clip) = row else {
+        return Err(cas_miss(&mut *tx, "clips", id).await?);
+    };
+    outbox::enqueue_now(&mut *tx, outbox_kind::TEAM_NOTIFY, id).await?;
+    tx.commit().await?;
+    Ok(clip)
 }
 
 pub async fn moderate(

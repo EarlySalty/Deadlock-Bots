@@ -83,7 +83,12 @@ dl-bot calls these routes from the publish jobs. The upload id is the publicatio
 
 - `404` means unknown: dl-bot then sends the POST above.
 - `200 {"state": "pending" | "uploading" | "done" | "failed", "video_id": "abc" | null, "error": "…" | null}`.
-- `done` requires a `video_id`. dl-bot polls with backoff and marks the publication failed after 720 attempts.
+- `done` requires a `video_id`. dl-bot polls with backoff and stores `video_id` as soon as any answer carries one, also before `done`.
+- Give-up is time-based: when the publication is older than `CLIP_STUDIO_PUBLISH_TIMEOUT_SECONDS` (default 24 h) dl-bot marks it failed with `upload_timeout`. Independently every outbox job ends terminally (`failed_at` set, shown to the owner in the studio settings) after `CLIP_STUDIO_JOB_MAX_ATTEMPTS` attempts (default 1000) or `CLIP_STUDIO_JOB_MAX_AGE_SECONDS` since it first became due (default 7 days); an upload or visibility job that ends this way also marks the publication failed.
+
+### DELETE /internal/ccs/youtube/uploads/{publication_id}
+
+Called during cleanup of a failed publication that has no `video_id` yet. The TB cancels a pending or running upload for that publication and deletes the private video if the upload already produced one. A 2xx or 404 counts as done; anything else is retried within the outbox bounds above. Added in gate round 3 (finding 33) because section B had no cancel call.
 
 ### POST /internal/ccs/youtube/videos/{video_id}/visibility
 
@@ -91,7 +96,7 @@ Request `{"privacy": "public"}`, response `200 {"video_id": "abc", "privacy": "p
 
 ### DELETE /internal/ccs/youtube/videos/{video_id}
 
-Called for failed publications. A 2xx or 404 counts as done; anything else is retried.
+Called for failed publications that have a `video_id`. A 2xx or 404 counts as done; anything else is retried within the outbox bounds above.
 
 ## C. Additions (orchestrator, 2026-12-09; built in DB-D and TB-B)
 
@@ -123,11 +128,11 @@ Request `{"broadcaster_id": "12345"}`. Same rules as the member withdraw in `sto
   - `created_at` is the Twitch clip creation time sent with `POST /clips` (new column `clips.source_created_at`). For clips imported before that column existed it falls back to the import time.
   - `imported_at` is the import time.
   - Real clip states: `processing`, `quarantine`, `ready`, `blocked`, `withdrawn`, `published`. Erased clips are not listed.
-  - `state_reason` is set only for `blocked` clips the pipeline rejected: `download_failed`, `file_missing`, `probe_failed`, `below_720p`, `malware`, `malware_reputation`. Otherwise it is `null`, including for clips a moderator blocked.
+  - `state_reason` is set only for `blocked` clips the pipeline rejected: `download_failed`, `file_missing`, `probe_failed`, `below_720p`, `malware`, `malware_reputation`, `processing_failed` (the media job hit its outbox bound). Otherwise it is `null`, including for clips a moderator blocked.
   - `url` can be `null`.
 - `next` is an opaque string (`<micros>_<id>`). Pass it back unchanged as `before`. A malformed `before` gets `400 before`. A missing or non-digit `broadcaster_id` gets `400 broadcaster_id`.
 - Usages:
-  - Real publication states: `uploading`, `private`, `scheduled`, `public`, `failed`, `cleaned`.
+  - Real publication states: `uploading`, `private`, `scheduled`, `going_public`, `public`, `failed`, `cleaned`.
   - `title` is the project title and is `null` once the project row is gone.
   - `youtube_url` is set only for `public` usages, otherwise `null`.
   - Usages are ordered newest publication first.

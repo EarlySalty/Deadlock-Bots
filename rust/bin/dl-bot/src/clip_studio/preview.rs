@@ -20,8 +20,9 @@ use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
 use super::{
-    assets, auth, events, public_router, seconds, Config, Studio, BASE,
-    DEFAULT_DOWNLOAD_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_PROBE_TIMEOUT_SECS,
+    assets, auth, events, http_client, public_router, seconds, Config, Studio, BASE,
+    DEFAULT_DOWNLOAD_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_JOB_MAX_AGE_SECS,
+    DEFAULT_JOB_MAX_ATTEMPTS, DEFAULT_POST_MAX_AGE_SECS, DEFAULT_PROBE_TIMEOUT_SECS,
     DEFAULT_PUBLISH_TIMEOUT_SECS, DEFAULT_SCAN_TIMEOUT_SECS,
 };
 
@@ -374,12 +375,16 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
         scan_timeout: seconds(None, DEFAULT_SCAN_TIMEOUT_SECS),
         http_timeout: seconds(None, DEFAULT_HTTP_TIMEOUT_SECS),
         publish_timeout: seconds(None, DEFAULT_PUBLISH_TIMEOUT_SECS),
+        job_max_attempts: DEFAULT_JOB_MAX_ATTEMPTS,
+        job_max_age: seconds(None, DEFAULT_JOB_MAX_AGE_SECS),
+        post_max_age: seconds(None, DEFAULT_POST_MAX_AGE_SECS),
     }
 }
 
 async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
     let guild = i64::try_from(cfg.guild_id)?;
     let current = settings::ensure(&pool, guild).await?;
+    let http = http_client(cfg.http_timeout)?;
     for dir in ["clips", "posters", "finals", "incoming", "work"] {
         tokio::fs::create_dir_all(cfg.storage_root.join(dir)).await?;
     }
@@ -397,7 +402,7 @@ async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
         settings: RwLock::new(current),
         events: events::Bus::new(),
         limiter: auth::Limiter::default(),
-        http: reqwest::Client::new(),
+        http,
         session_secret: Some(SESSION_KEY.to_vec()),
         internal_token: "ccs-preview".into(),
         vt_key: None,

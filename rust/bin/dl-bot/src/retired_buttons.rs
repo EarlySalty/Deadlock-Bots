@@ -140,7 +140,7 @@ mod tests {
                 check_dm_allowed(
                     Some(pool),
                     user_id,
-                    DmIntent::Proactive("clip_studio_creator_notify")
+                    DmIntent::Proactive("clip_studio_creator")
                 )
                 .await,
                 Err(DmError::OptedOut)

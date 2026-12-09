@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dl_clip_studio::model::{
-    Action, ClipState, ConsentMode, Lane, NewClip, SettingsPatch, SourceKind, SubjectKind,
+    Action, ClipState, ConsentMode, NewClip, SettingsPatch, SourceKind, SubjectKind,
 };
 use dl_clip_studio::store::{clips, projects, publications, settings as settings_store};
 use dl_clip_studio::{consent, export, privacy, voting};
@@ -25,7 +25,7 @@ use super::auth::{self, Bucket, Viewer};
 use super::jobs::{self, kind};
 use super::pages::{self, fragments};
 use super::upload::{self, UploadKind};
-use super::{events, media, publish, ApiResult, Fail, Shared, Studio, BASE};
+use super::{events, media, ApiResult, Fail, Shared, Studio, BASE};
 
 type Out = ApiResult<Json<Value>>;
 
@@ -188,7 +188,7 @@ async fn submit_link(
         },
     )
     .await?;
-    jobs::enqueue(&studio, Lane::Media, kind::MEDIA_PROCESS, clip_id).await;
+    jobs::wake(&studio, kind::MEDIA_PROCESS);
     studio.events.publish("clip", clip_id, 0);
     Reply::new()
         .toast("Danke. Dein Clip wird jetzt geprüft. Den Stand siehst du unter „Meine Clips“.")
@@ -227,7 +227,7 @@ async fn submit_upload(
         UploadKind::Clip,
     )
     .await?;
-    let inserted = clips::insert(
+    let inserted = clips::insert_with(
         &studio.pool,
         &NewClip {
             guild_id: studio.guild_id(),
@@ -242,25 +242,26 @@ async fn submit_upload(
             consent_id,
             source_created_at: None,
         },
+        |clip_id| media::stage_upload(&studio, clip_id, &finished),
     )
     .await;
     let clip_id = match inserted {
         Ok(id) => id,
+        Err(dl_clip_studio::Error::Io(error)) => {
+            tracing::error!(%error, "Clip Studio: Upload nicht übernommen");
+            let _ = tokio::fs::remove_file(&finished.path).await;
+            return Err(Fail::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Die Datei konnte nicht übernommen werden. Bitte lade den Clip erneut hoch.",
+            ));
+        }
         Err(error) => {
             let _ = tokio::fs::remove_file(&finished.path).await;
             return Err(error.into());
         }
     };
-    let staged = media::stage_upload(&studio, clip_id, &finished).await;
-    jobs::enqueue(&studio, Lane::Media, kind::MEDIA_PROCESS, clip_id).await;
+    jobs::wake(&studio, kind::MEDIA_PROCESS);
     studio.events.publish("clip", clip_id, 0);
-    if let Err(error) = staged {
-        tracing::error!(%error, clip_id, "Clip Studio: Upload nicht übernommen");
-        return Err(Fail::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Die Datei konnte nicht übernommen werden. Bitte lade den Clip erneut hoch.",
-        ));
-    }
     Reply::new()
         .toast("Upload fertig. Dein Clip wird jetzt geprüft.")
         .reset()
@@ -587,6 +588,23 @@ async fn complete_project(
     Reply::new().toast("Projekt abgeschlossen.").reload().done()
 }
 
+async fn reopen_project(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<RevBody>,
+) -> Out {
+    let viewer = write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
+    let project = projects::reopen(&studio.pool, id, body.rev, viewer.discord_id()).await?;
+    studio
+        .events
+        .publish("project", project.id, project.revision);
+    Reply::new()
+        .toast("Projekt wieder geöffnet. Entferne die gesperrten Clips und schließe es erneut ab.")
+        .redirect(pages::path(&format!("/studio/projekte/{id}")))
+        .done()
+}
+
 async fn export_zip(
     State(studio): State<Shared>,
     headers: HeaderMap,
@@ -723,7 +741,7 @@ async fn create_publication(
             return Err(error.into());
         }
     };
-    publish::enqueue_upload(&studio, publication.id).await;
+    jobs::wake(&studio, kind::PUBLISH_UPLOAD);
     studio
         .events
         .publish("publication", publication.id, publication.revision);
@@ -879,6 +897,12 @@ async fn update_settings(
     Json(body): Json<SettingsBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Configure, Bucket::Write).await?;
+    if !studio.guild_cached() {
+        return Err(Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Der Bot hat den Discord-Server gerade nicht geladen. Bitte in ein paar Minuten erneut speichern.",
+        ));
+    }
     let invite_url = optional_text(&body.invite_url, 200);
     if invite_url
         .as_deref()
@@ -915,12 +939,7 @@ async fn update_settings(
     )
     .await?;
     studio.store_settings(saved.clone());
-    if let Some(channel) = saved
-        .submit_channel_id
-        .filter(|id| before.submit_channel_id != Some(*id))
-    {
-        jobs::enqueue(&studio, Lane::Fast, kind::SUBMIT_PANEL, channel).await;
-    }
+    jobs::wake(&studio, kind::SUBMIT_PANEL);
     Reply::new()
         .toast("Einstellungen gespeichert.")
         .rev(saved.revision)
@@ -1072,6 +1091,7 @@ pub fn router() -> Router<Shared> {
         .route(&api_path("/projects/{id}"), post(update_project))
         .route(&api_path("/projects/{id}/items"), post(set_items))
         .route(&api_path("/projects/{id}/complete"), post(complete_project))
+        .route(&api_path("/projects/{id}/reopen"), post(reopen_project))
         .route(&api_path("/projects/{id}/export.zip"), get(export_zip))
         .route(&api_path("/publications"), post(create_publication))
         .route(&api_path("/publications/{id}/row"), get(publication_row))

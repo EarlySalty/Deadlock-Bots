@@ -83,7 +83,8 @@ pub async fn set_items(
     let unusable: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT wanted.id FROM unnest($1::bigint[]) AS wanted(id)
            LEFT JOIN clip_studio.clips c ON c.id = wanted.id AND c.guild_id = $2
-          WHERE c.id IS NULL OR c.state <> 'ready' OR NOT {USABLE_CONSENT}"
+          WHERE c.id IS NULL OR NOT {usable}",
+        usable = usable_clip()
     ))
     .bind(clip_ids)
     .bind(project.guild_id)
@@ -170,6 +171,41 @@ pub async fn complete(
     Ok(project)
 }
 
+pub async fn reopen(
+    pool: &PgPool,
+    id: i64,
+    expected_revision: i64,
+    actor_id: i64,
+) -> Result<Project> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE clip_studio.projects SET state = 'open', completed_at = NULL,
+             updated_at = now(), revision = revision + 1
+          WHERE id = $1 AND revision = $2 AND state = 'completed'
+            AND NOT EXISTS (SELECT 1 FROM clip_studio.publications p
+                             WHERE p.project_id = $1 AND p.state NOT IN ('failed', 'cleaned'))
+          RETURNING {COLUMNS}"
+    );
+    let row: Option<Project> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(project) = row else {
+        return Err(cas_miss(&mut *tx, "projects", id).await?);
+    };
+    audit::record(
+        &mut *tx,
+        Some(actor_id),
+        "project_reopened",
+        &format!("project:{id}"),
+        &serde_json::json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
 pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> {
     let sql = format!("SELECT {COLUMNS} FROM clip_studio.projects WHERE id = $1");
     let project: Project = sqlx::query_as(&sql)
@@ -178,11 +214,12 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
         .await?
         .ok_or(Error::NotFound)?;
     let items = sqlx::query_as(&format!(
-        "SELECT i.position, c.id AS clip_id, c.credit_name, c.state, c.duration_ms, c.note,
-                {USABLE_CONSENT} AS consent_active
+        "SELECT i.position, c.id AS clip_id, c.credit_name, c.credit_hidden, c.state, c.duration_ms, c.note,
+                {USABLE_CONSENT} AS consent_active, {usable} AS usable
            FROM clip_studio.project_items i
            JOIN clip_studio.clips c ON c.id = i.clip_id
-          WHERE i.project_id = $1 ORDER BY i.position"
+          WHERE i.project_id = $1 ORDER BY i.position",
+        usable = usable_clip()
     ))
     .bind(id)
     .fetch_all(pool)
@@ -212,7 +249,7 @@ pub async fn load_export(pool: &PgPool, id: i64) -> Result<Bundle> {
         .ok_or(Error::NotFound)?;
     let clips: Vec<BundleClip> = sqlx::query_as(&format!(
         "SELECT i.position, c.id AS clip_id, c.source_kind, c.source_url, c.credit_name,
-                c.profile_url, c.duration_ms, c.note, c.tags, c.media_path,
+                c.credit_hidden, c.profile_url, c.duration_ms, c.note, c.tags, c.media_path,
                 encode(c.sha256, 'hex') AS sha256_hex,
                 k.license_version,
                 {usable} AS usable

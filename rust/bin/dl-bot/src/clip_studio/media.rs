@@ -314,9 +314,7 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
     if !upload::disk_has_room(studio, studio.cfg.max_upload_bytes) {
         return Err("Speicher voll".to_string());
     }
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|error| error.to_string())?;
+    clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
         .args(["--no-playlist", "--no-progress", "--no-config", "--quiet"])
@@ -332,13 +330,31 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
     run(command, studio.cfg.download_timeout).await.map(|_| ())
 }
 
+async fn clear_dir(dir: &Path) -> Result<(), String> {
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn is_final_output(name: &str) -> bool {
+    name.strip_prefix("media.")
+        .is_some_and(|ext| ["mp4", "mov", "webm", "mkv"].contains(&ext))
+}
+
 async fn staged_file(dir: &Path) -> Option<PathBuf> {
     let mut entries = tokio::fs::read_dir(dir).await.ok()?;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        let name = path.file_name()?.to_str()?;
-        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        if name.starts_with("media.") && ["mp4", "mov", "webm", "mkv"].contains(&ext) {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_final_output)
+        {
             return Some(path);
         }
     }
@@ -375,6 +391,18 @@ fn verdict_state(kind: SourceKind, reputation: Reputation) -> Option<ClipState> 
         (SourceKind::Twitch, _) | (_, Reputation::Clean) => Some(ClipState::Ready),
         (_, Reputation::Unknown) => Some(ClipState::Quarantine),
     }
+}
+
+pub async fn give_up(studio: &Studio, clip_id: i64) -> Result<(), String> {
+    let clip = match clips::get(&studio.pool, clip_id).await {
+        Ok(clip) => clip,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if clip.state != ClipState::Processing.as_str() {
+        return Ok(());
+    }
+    reject(studio, &clip, "processing_failed").await.map(|_| ())
 }
 
 pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Outcome, String> {
@@ -463,7 +491,7 @@ async fn finish(
         Ok(updated) => {
             let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
             studio.events.publish("clip", updated.id, updated.revision);
-            super::jobs::enqueue_team_notify(studio, updated.id).await;
+            super::jobs::wake(studio, super::jobs::kind::TEAM_NOTIFY);
             Ok(Outcome::Done)
         }
         Err(dl_clip_studio::Error::Conflict | dl_clip_studio::Error::NotFound) => {

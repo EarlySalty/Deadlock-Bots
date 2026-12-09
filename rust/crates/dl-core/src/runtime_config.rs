@@ -387,6 +387,9 @@ section!(ClipStudioOptions {
     scan_timeout_seconds: u64 => "CLIP_STUDIO_SCAN_TIMEOUT_SECONDS",
     http_timeout_seconds: u64 => "CLIP_STUDIO_HTTP_TIMEOUT_SECONDS",
     publish_timeout_seconds: u64 => "CLIP_STUDIO_PUBLISH_TIMEOUT_SECONDS",
+    job_max_attempts: u64 => "CLIP_STUDIO_JOB_MAX_ATTEMPTS",
+    job_max_age_seconds: u64 => "CLIP_STUDIO_JOB_MAX_AGE_SECONDS",
+    post_max_age_seconds: u64 => "CLIP_STUDIO_POST_MAX_AGE_SECONDS",
 });
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -836,6 +839,9 @@ impl RuntimeConfig {
                 self.clip_studio.scan_timeout_seconds,
                 self.clip_studio.http_timeout_seconds,
                 self.clip_studio.publish_timeout_seconds,
+                self.clip_studio.job_max_attempts,
+                self.clip_studio.job_max_age_seconds,
+                self.clip_studio.post_max_age_seconds,
             ]
             .contains(&Some(0))
         {

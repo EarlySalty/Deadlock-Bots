@@ -97,7 +97,7 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
                         (nav_link("Einreichen", path("/einreichen"), active == Nav::Submit))
                     }
                     (nav_link("Abstimmung", path("/abstimmung"), active == Nav::Vote))
-                    @if viewer.is_some() {
+                    @if access.session().is_some() {
                         (nav_link("Meine Clips", path("/meine-clips"), active == Nav::Mine))
                     }
                     @if can(Action::ViewPool) {
