@@ -63,6 +63,12 @@ impl BrainReplyOwners {
         self.owner(event).await == Some(replier)
     }
 
+    pub fn is_registered(&self, replier: BrainReplier) -> bool {
+        self.owners
+            .get()
+            .is_some_and(|owners| owners.iter().any(|owner| owner.replier() == replier))
+    }
+
     pub async fn owned_by_other(&self, replier: BrainReplier, event: &MessageEvent) -> bool {
         self.owner(event)
             .await
