@@ -199,3 +199,12 @@ Checks: cargo check and lint for dl-bot (with ccs-preview) and dl-clip-studio cl
 - Item 2: AUDIT Ursache rows rewritten (give-up clock row, external routes row, outbox exit row).
 - Checks: clippy dl-bot + dl-clip-studio (all targets) and dl-bot `--features ccs-preview` clean, rustfmt check on touched files clean, runtime `sqlx::query` only (no offline data change). fuer-kritiker.mjs: STATUS geprueft, 42 combinations, 0 violations. Moli shots of degraded state (anonymous, outsider, owner) at 390/1280, no horizontal overflow: scratchpad/shots-r5.
 - Open: the Website's `/brand/nav.js` menu itself renders a "beitreten" link that dl-bot does not control; it stays even when `/beitreten/` fails the probe (Website-owned).
+
+## Gate round 6 fix
+
+- Decision 25 (user option A) recorded in DECISIONS-2026-12-09.md: Website and Caddy own login, join, `/brand/*` and the `/community-clips` mount; gate counts the Caddy site block on origin/master as served (gate change #39).
+- `route_probe.rs` is monitoring only: up to 3 tries per pass (5 s, 10 s backoff), a route counts as missing after 3 consecutive failed passes, one success resets; one error log line at the threshold. `login_available`/`join_available`/`checked` removed; header, `gate`, `hero_action`, `download_failure` render the normal links unconditionally; `LOGIN_DOWN*`/`JOIN_DOWN` notices removed; health always 200 with `missing_routes`. Owner panel "Fehlende Website-Adressen" kept, text adjusted. Preview flag `--routen-pruefen` removed (the threshold makes it useless for preview).
+- docs/community-clips-externe-routen.md: decision 25, Caddy lines per route (origin/master c5c7603: 566-578 proxy, 586/607 beitreten, 1014 brand, 1203 api/auth), live curl proof round 6 (login 302 to Discord, others 200).
+- AUDIT Ursache: header to round 6, external-routes row rewritten for the ownership decision and the monitoring-only probe.
+- Ledger: 3 lines (spec, instance, regression).
+- Checks: clippy dl-bot all targets and `--features ccs-preview` no warnings in clip_studio; rustfmt --check clean on touched files; fuer-kritiker.mjs STATUS geprueft, PRODUKT-OK 42 combinations. Moli shots 390/1280 anonymous home and owner settings, no horizontal overflow, login link present: scratchpad/shots-r6.
