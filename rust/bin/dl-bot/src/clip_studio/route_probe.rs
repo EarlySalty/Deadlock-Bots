@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
@@ -11,9 +11,9 @@ pub const BRAND_NAV_CSS: &str = "/brand/nav.css";
 pub const BRAND_NAV_JS: &str = "/brand/nav.js";
 
 const INTERVAL: Duration = Duration::from_secs(10 * 60);
-const UNKNOWN: u8 = 0;
-const PRESENT: u8 = 1;
-const MISSING: u8 = 2;
+const ATTEMPTS: u32 = 3;
+const BACKOFF: Duration = Duration::from_secs(5);
+const FAILED_PASSES: u32 = 3;
 
 #[derive(Clone, Copy)]
 enum Expect {
@@ -55,12 +55,12 @@ const ROUTES: [Route; 5] = [
     },
 ];
 
-static STATE: [AtomicU8; 5] = [
-    AtomicU8::new(UNKNOWN),
-    AtomicU8::new(UNKNOWN),
-    AtomicU8::new(UNKNOWN),
-    AtomicU8::new(UNKNOWN),
-    AtomicU8::new(UNKNOWN),
+static FAILURES: [AtomicU32; 5] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
 
 pub struct MissingRoute {
@@ -68,33 +68,11 @@ pub struct MissingRoute {
     pub label: &'static str,
 }
 
-fn index_of(path: &str) -> Option<usize> {
-    ROUTES.iter().position(|route| route.path == path)
-}
-
-pub fn failed(path: &str) -> bool {
-    index_of(path).is_some_and(|index| STATE[index].load(Ordering::Relaxed) == MISSING)
-}
-
-pub fn login_available() -> bool {
-    !failed(LOGIN)
-}
-
-pub fn join_available() -> bool {
-    !failed(JOIN)
-}
-
-pub fn checked() -> bool {
-    STATE
-        .iter()
-        .all(|state| state.load(Ordering::Relaxed) != UNKNOWN)
-}
-
 pub fn missing() -> Vec<MissingRoute> {
     ROUTES
         .iter()
-        .zip(STATE.iter())
-        .filter(|(_, state)| state.load(Ordering::Relaxed) == MISSING)
+        .zip(FAILURES.iter())
+        .filter(|(_, failures)| failures.load(Ordering::Relaxed) >= FAILED_PASSES)
         .map(|(route, _)| MissingRoute {
             path: route.path,
             label: route.label,
@@ -123,13 +101,43 @@ pub fn spawn(origin: String, timeout: Duration) {
             }
         };
         loop {
-            for (route, state) in ROUTES.iter().zip(STATE.iter()) {
-                let present = probe(&client, &origin, route).await;
-                state.store(if present { PRESENT } else { MISSING }, Ordering::Relaxed);
+            for (route, failures) in ROUTES.iter().zip(FAILURES.iter()) {
+                record(
+                    route,
+                    failures,
+                    probe_with_retries(&client, &origin, route).await,
+                );
             }
             tokio::time::sleep(INTERVAL).await;
         }
     });
+}
+
+fn record(route: &Route, failures: &AtomicU32, present: bool) {
+    if present {
+        failures.store(0, Ordering::Relaxed);
+        return;
+    }
+    let count = failures.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if count == FAILED_PASSES {
+        tracing::error!(
+            route = route.path,
+            passes = count,
+            "Clip Studio: externe Route fehlt dauerhaft"
+        );
+    }
+}
+
+async fn probe_with_retries(client: &reqwest::Client, origin: &str, route: &Route) -> bool {
+    for attempt in 1..=ATTEMPTS {
+        if probe(client, origin, route).await {
+            return true;
+        }
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(BACKOFF * attempt).await;
+        }
+    }
+    false
 }
 
 async fn probe(client: &reqwest::Client, origin: &str, route: &Route) -> bool {
@@ -137,11 +145,11 @@ async fn probe(client: &reqwest::Client, origin: &str, route: &Route) -> bool {
     match client.get(&url).send().await {
         Ok(response) if matches(route.expect, response.status()) => true,
         Ok(response) => {
-            tracing::error!(route = route.path, status = %response.status(), "Clip Studio: externe Route fehlt");
+            tracing::warn!(route = route.path, status = %response.status(), "Clip Studio: externe Route antwortet falsch");
             false
         }
         Err(error) => {
-            tracing::error!(route = route.path, %error, "Clip Studio: externe Route nicht erreichbar");
+            tracing::warn!(route = route.path, %error, "Clip Studio: externe Route nicht erreichbar");
             false
         }
     }

@@ -1070,22 +1070,12 @@ async fn cast_vote(
         .done()
 }
 
-async fn health() -> Response {
+async fn health() -> Json<Value> {
     let missing: Vec<&str> = route_probe::missing()
         .iter()
         .map(|route| route.path)
         .collect();
-    let status = if missing.is_empty() {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    let body = json!({
-        "ready": missing.is_empty(),
-        "routes_checked": route_probe::checked(),
-        "missing_routes": missing,
-    });
-    (status, Json(body)).into_response()
+    Json(json!({ "ready": true, "missing_routes": missing }))
 }
 
 fn api_path(rest: &str) -> String {

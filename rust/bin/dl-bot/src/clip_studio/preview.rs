@@ -42,7 +42,6 @@ struct Options {
     port: u16,
     brand: PathBuf,
     pg_bin: PathBuf,
-    probe_routes: bool,
 }
 
 fn options() -> anyhow::Result<Options> {
@@ -62,7 +61,6 @@ fn options() -> anyhow::Result<Options> {
         pg_bin: value("--pg-bin")
             .unwrap_or_else(|| "/usr/lib/postgresql/16/bin".into())
             .into(),
-        probe_routes: args.iter().any(|arg| arg == "--routen-pruefen"),
     })
 }
 
@@ -475,9 +473,6 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
         .context("Vorschau-Datenbank")?;
     seed(db.pool()).await.context("Vorschau-Daten")?;
     let cfg = config(options.port, cluster.dir.join("storage"));
-    if options.probe_routes {
-        super::route_probe::spawn(cfg.public_origin.clone(), cfg.http_timeout);
-    }
     let shared = Arc::new(studio(db.pool().clone(), cfg).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)

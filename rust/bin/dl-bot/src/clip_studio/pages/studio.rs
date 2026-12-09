@@ -539,7 +539,7 @@ fn missing_routes() -> Markup {
         @if !missing.is_empty() {
             section class="ccs-panel ccs-stack" role="alert" {
                 h2 { "Fehlende Website-Adressen" }
-                p { "Diese Adressen der Website antworten gerade nicht. Betroffene Knöpfe zeigen Mitgliedern stattdessen einen Hinweis." }
+                p { "Diese Adressen der Website haben bei mehreren Prüfungen hintereinander nicht geantwortet. Die Knöpfe dorthin bleiben sichtbar, bitte prüf die Website." }
                 ul {
                     @for route in &missing {
                         li { (route.label) ": " code { (route.path) } }

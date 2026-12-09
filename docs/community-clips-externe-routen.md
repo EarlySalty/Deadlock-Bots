@@ -19,17 +19,28 @@ Degradation: `static/ccs.css` declares the same token values under `:where(:root
 - Website: branch `feat/ccs-rebuild`, commit `66127cf`, `docs/internal/deployment.md` section "Externer Routenvertrag: Community-Clips": the Website serves nothing under `/community-clips*`, keeps `/brand/*`, `/api/auth/discord/login` and `/beitreten/`, and its preview proxies `/community-clips*` to `CLIP_STUDIO_ORIGIN` (default `http://127.0.0.1:8809`).
 - dl-bot binds the port from `CLIP_STUDIO_BIND` (`rust/bin/dl-bot/src/clip_studio/mod.rs`) and serves every page under the `BASE` prefix `/community-clips`.
 
-## Enforced probe in dl-bot
+## Decision 25 (user, 2026-12-09, option A)
 
-All five paths are defined once, as constants in `rust/bin/dl-bot/src/clip_studio/route_probe.rs` (`LOGIN`, `JOIN`, `BRAND_TOKENS_CSS`, `BRAND_NAV_CSS`, `BRAND_NAV_JS`); `pages/` only references those constants. dl-bot probes them against `public_origin` at startup and every ten minutes (2xx expected, a redirect for the login, redirects not followed) and keeps the result in memory. A failed probe changes behaviour:
+Login, join, the brand assets and the `/community-clips` proxy mount stay owned by the Website repo and the Caddy repo. dl-bot does not serve or duplicate them. The merge gate counts every path served by the Caddy repo's site block `deutsche-deadlock-community.de` on `origin/master` as served (gate change #39); the Caddy branch is merged before this branch. Recorded as decision 25 in `.tasks/2026-12-09-ccs-rebuild/DECISIONS-2026-12-09.md`.
 
-- `GET /community-clips/api/health` answers 503 with `"ready": false` and `missing_routes` listing the failed paths (200 and `"ready": true` otherwise; `routes_checked` is false until the first full pass).
-- The owner settings page `/community-clips/studio/einstellungen` shows the block "Fehlende Website-Adressen" with a German label and the path of each failed route.
-- Member pages drop a button whose route failed: the login button in the header becomes "Anmeldung gerade nicht erreichbar", gate notices and the home hero show a German notice instead of "Mit Discord anmelden" or "Server beitreten", and downloads no longer redirect to a dead login.
+## Caddy location (Caddy repo `origin/master` c5c7603, `hosts/v50671/Caddyfile`, site `deutsche-deadlock-community.de`)
 
-Before the first probe finishes every route counts as present, so a slow startup never hides the buttons.
+| Route | Caddy location | Backend |
+|---|---|---|
+| `/community-clips*` | lines 566 to 578: `@legacy_clips` 308 redirects, `@clip_studio path /community-clips*`, `reverse_proxy 127.0.0.1:8809` | dl-bot Clip Studio |
+| `/beitreten/` | line 586 in matcher `@landing`, served by `handle @landing` (line 607) | Website static build |
+| `/brand/tokens.css`, `/brand/nav.css`, `/brand/nav.js` | line 1014 `handle_path /brand/*`, root `Website/dl-brand` | Website brand package |
+| `/api/auth/discord/login` | line 1203 `handle /api/auth/*`, `reverse_proxy 127.0.0.1:8772` | Website auth backend |
 
-## Live proof 2026-12-09 (round 5)
+## Monitoring probe in dl-bot
+
+All five paths are constants in `rust/bin/dl-bot/src/clip_studio/route_probe.rs` (`LOGIN`, `JOIN`, `BRAND_TOKENS_CSS`, `BRAND_NAV_CSS`, `BRAND_NAV_JS`); `pages/` only references those constants. The probe is monitoring only: pages always render the normal login and join links, and health never answers 503.
+
+- Every ten minutes dl-bot requests each route against `public_origin` (2xx expected, a redirect for the login, redirects not followed). One pass tries a route up to three times with a 5 s and 10 s backoff.
+- A route counts as missing only after three consecutive failed passes (about 30 minutes). One success resets the count, so a single blip shows nothing.
+- When a route reaches the threshold, dl-bot logs `Clip Studio: externe Route fehlt dauerhaft` once, the owner settings page `/community-clips/studio/einstellungen` shows the block "Fehlende Website-Adressen" with label and path, and `GET /community-clips/api/health` lists it under `missing_routes` (always 200).
+
+## Live proof 2026-12-09 (round 6)
 
 `curl` against `https://deutsche-deadlock-community.de`, redirects not followed:
 
@@ -41,7 +52,3 @@ Before the first probe finishes every route counts as present, so a slow startup
 | `/brand/nav.css` | 200 |
 | `/brand/nav.js` | 200 |
 | `/community-clips/` | 200 |
-
-Proxy location: Caddy repo `/home/nathanael/repos/Caddy`, branch `feat/ccs-rebuild`, `hosts/v50671/Caddyfile` lines 567 to 574 (`@legacy_clips` 308 redirects, `@clip_studio path /community-clips*`, `reverse_proxy 127.0.0.1:8809`); `/brand/*` at line 1014 (`handle_path /brand/*`), `/beitreten` at line 586.
-
-Serving these routes from dl-bot or moving the proxy rule into this repository is an architecture decision for the user and is not part of this change.
