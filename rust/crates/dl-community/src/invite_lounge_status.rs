@@ -407,6 +407,7 @@ pub(super) fn after_progress(wait: SteamWait, progress: SteamProgress, now: i64)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ManualInvite {
     Invited,
+    SaidInChat,
     InFlight,
     None,
 }

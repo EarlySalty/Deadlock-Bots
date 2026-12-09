@@ -14,7 +14,10 @@ use brain_contracts::bot_tasks::{
     MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
-use brain_contracts::invite::{InviteChatLine, InviteTurn, InviteTurnAction, InviteTurnDecision};
+use brain_contracts::invite::{
+    HandledChatLine, InviteChatLine, InviteHandledCheck, InviteTurn, InviteTurnAction,
+    InviteTurnDecision,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -272,6 +275,25 @@ pub fn bounded_turn(turn: &InviteTurn) -> InviteTurn {
     }
 }
 
+pub fn bounded_handled(check: &InviteHandledCheck) -> InviteHandledCheck {
+    let mut after: Vec<HandledChatLine> = check
+        .after
+        .iter()
+        .filter_map(|line| {
+            let text: String = line.text.chars().take(MAX_CHAT_LINE_CHARS).collect();
+            (!text.trim().is_empty()).then_some(HandledChatLine {
+                speaker: line.speaker,
+                text,
+            })
+        })
+        .collect();
+    after.drain(..after.len().saturating_sub(MAX_CHAT_LINES));
+    InviteHandledCheck {
+        request: check.request.chars().take(MAX_TASK_TEXT_CHARS).collect(),
+        after,
+    }
+}
+
 fn follows_up(task: &DiscordConversation) -> bool {
     match task {
         DiscordConversation::Concierge { history, .. }
@@ -287,6 +309,7 @@ fn conversation_text(task: &DiscordConversation) -> &str {
         DiscordConversation::PassiveHelp { message, .. }
         | DiscordConversation::VoiceHint { message } => message,
         DiscordConversation::InviteTurn { turn } => &turn.message,
+        DiscordConversation::InviteHandled { check } => &check.request,
         DiscordConversation::InviteNotice { .. } => "",
     }
 }
@@ -301,6 +324,7 @@ fn conversation_task(
             DiscordConversation::VoiceHint { .. }
                 | DiscordConversation::InviteNotice { .. }
                 | DiscordConversation::InviteTurn { .. }
+                | DiscordConversation::InviteHandled { .. }
         )
     {
         return Err(classified_backend_error("anfrage"));
@@ -343,6 +367,9 @@ fn conversation_task(
         DiscordConversation::InviteTurn { turn } => ConversationTask::DiscordInviteTurn {
             turn: bounded_turn(turn),
         },
+        DiscordConversation::InviteHandled { check } => ConversationTask::DiscordInviteHandled {
+            check: bounded_handled(check),
+        },
     })
 }
 
@@ -367,6 +394,10 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
             reply: BotReply::Decided { decision },
             ..
         } => Ok(decided_reply(decision)),
+        BotTaskResult::Conversation {
+            reply: BotReply::Judged { outcome },
+            ..
+        } => Ok(ConversationReply::Judged { outcome }),
         BotTaskResult::Conversation { .. } => Ok(ConversationReply::Silent),
         BotTaskResult::Failed {
             failure: TaskFailure::DeliveryRejected,
