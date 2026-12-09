@@ -94,7 +94,7 @@ Removal (complete list from critic M3 plus decision 22): `community_publish/*`, 
 
 Order inside one new migration, no `CASCADE` where anything outside CCS depends:
 1. Create schema `clip_studio` and tables.
-2. Carry over config: `INSERT INTO clip_studio.settings SELECT ...` from `community_clips.guild_settings` + `discord_config` (channel ids, role ids, community texts, current license version and its text into `license_versions`); assert exactly one row.
+2. Carry over config: `INSERT INTO clip_studio.settings SELECT ...` from `community_clips.guild_settings` + `discord_config`, channel ids only (decisions 14, 21), `enabled = false`; no role ids, texts or license text (DB-B seeds the new one-checkbox license); assert exactly one row.
 3. Scout privacy decoupling (H1): move the scout journal and fence into schema `community` (or delete replay if proven dead in the code step, decided by the DB-A worker with evidence), drop the three triggers on `community.scout_privacy_*` explicitly, re-create the guard on a `community` function, replace `public.ccs_scout_restore_in_progress()` with a `community` equivalent and update tb-scout in the Twitch-Bot branch.
 4. Drop `clips` contest tables explicitly (clip_votings, clip_voting_entries, clip_votes, clip_submission_replays, clip_contest_results, clip_windows, clip_submissions, clip_window_submissions, clip_contests, clip_contest_submissions) and the clips-local function `clips.protect_twitch_submitter_privacy`; keep `core.lock_invite_privacy_statement`.
 5. Drop schema `community_clips` (after 2 and 3 nothing outside depends; verify with a `pg_depend` query in the worker's proof).
