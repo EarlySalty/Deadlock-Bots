@@ -19,8 +19,9 @@ pub use brain_contracts::bot_conversation::{
     MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
 pub use brain_contracts::invite::{
-    InviteChatLine, InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice,
-    InviteProblem, InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
+    HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
+    InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
+    InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
     InviteTurnDecision, NoticeTarget,
 };
 pub use dialog::UserDialog;
@@ -80,6 +81,9 @@ pub enum DiscordConversation {
     InviteTurn {
         turn: InviteTurn,
     },
+    InviteHandled {
+        check: InviteHandledCheck,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +108,9 @@ pub enum ConversationReply {
     },
     Decided {
         decision: InviteTurnDecision,
+    },
+    Judged {
+        outcome: InviteHandledOutcome,
     },
     Rejected,
 }

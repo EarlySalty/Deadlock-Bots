@@ -2,7 +2,8 @@ use super::status::{SteamOutcome, CHECK_IN_SECONDS, NOTICE_MAX_AGE_MILLIS, RETRY
 use super::*;
 use crate::answer_support::test_brain::{decided, ScriptedBrain, ScriptedReply};
 use dl_brain::{
-    BrainError, ConversationReply, InviteIntent, InviteLoungeUpdate, InviteNotice, InviteStatus,
+    BrainError, ConversationReply, HandledChatLine, HandledSpeaker, InviteHandledCheck,
+    InviteHandledOutcome, InviteIntent, InviteLoungeUpdate, InviteNotice, InviteStatus,
     NoticeTarget, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -1615,6 +1616,135 @@ async fn von_hand_erledigte_bitte_schliesst_ohne_nachfrage() {
         state.request.map(|request| request.phase),
         Some(Phase::Attempted)
     );
+}
+
+fn handled_checks(brain: &ScriptedBrain) -> Vec<InviteHandledCheck> {
+    brain
+        .requests
+        .lock()
+        .expect("Brain-Anfragen lesbar")
+        .iter()
+        .filter_map(|request| match &request.task {
+            dl_brain::DiscordConversation::InviteHandled { check } => Some(check.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn judged(outcome: InviteHandledOutcome) -> ScriptedReply {
+    Ok(ConversationReply::Judged { outcome })
+}
+
+async fn request_with_chat(lounge: &Lounge, lines: Vec<LoungeMessage>) {
+    lounge.decide(vec![wants(InviteTurnAction::WaitForCommunity, None)]);
+    lounge
+        .post(message(1, NOW, "Kann mich wer einladen? 123456789"), NOW)
+        .await;
+    lounge.port.history.lock().await.extend(lines);
+}
+
+#[tokio::test]
+async fn im_chat_bestaetigte_einladung_schliesst_ohne_nachfrage() {
+    let lounge = setup();
+    let mut answer = from(OTHER, message(2, NOW + 60, "<@7> hab dich eingeladen"));
+    answer.reply_message_id = Some(1);
+    let thanks = message(3, NOW + 90, "danke, ist angekommen");
+    let unrelated = from(9, message(4, NOW + 100, "<@10> FA ist raus"));
+    let mut aside = from(9, message(5, NOW + 110, "gg"));
+    aside.reply_message_id = Some(4);
+    request_with_chat(&lounge, vec![answer, thanks, unrelated, aside]).await;
+    lounge
+        .brain
+        .script_handled(vec![judged(InviteHandledOutcome::Invited)]);
+    lounge.poll(NOW + CHECK_IN_SECONDS).await;
+    assert!(notices(&lounge.brain).is_empty());
+    assert_eq!(lounge.calls().await, 0);
+    assert_eq!(
+        handled_checks(&lounge.brain),
+        vec![InviteHandledCheck {
+            request: "Kann mich wer einladen? 123456789".into(),
+            after: vec![
+                HandledChatLine {
+                    speaker: HandledSpeaker::OtherToMember,
+                    text: "@Mitglied hab dich eingeladen".into(),
+                },
+                HandledChatLine {
+                    speaker: HandledSpeaker::Member,
+                    text: "danke, ist angekommen".into(),
+                },
+                HandledChatLine {
+                    speaker: HandledSpeaker::OtherToSomeone,
+                    text: "@jemand FA ist raus".into(),
+                },
+                HandledChatLine {
+                    speaker: HandledSpeaker::OtherToSomeone,
+                    text: "gg".into(),
+                },
+            ],
+        }]
+    );
+    let state = lounge.store.state().await;
+    assert_eq!(
+        state.request.map(|request| request.phase),
+        Some(Phase::Attempted)
+    );
+    assert_eq!(
+        state.last_result.as_deref(),
+        Some("Laut Chat schon von Hand eingeladen; keine Meldung")
+    );
+}
+
+#[tokio::test]
+async fn ohne_sichere_bestaetigung_im_chat_bleibt_die_nachfrage() {
+    for reply in [
+        judged(InviteHandledOutcome::NotInvited),
+        judged(InviteHandledOutcome::Unclear),
+        Ok(ConversationReply::Silent),
+        Ok(ConversationReply::Rejected),
+        Err(BrainError::Backend("scripted".into())),
+    ] {
+        let lounge = setup();
+        let answer = from(OTHER, message(2, NOW + 60, "ich lad dich gleich ein"));
+        request_with_chat(&lounge, vec![answer]).await;
+        lounge.brain.script_handled(vec![reply]);
+        lounge.poll(NOW + CHECK_IN_SECONDS).await;
+        assert_eq!(handled_checks(&lounge.brain).len(), 1);
+        assert_eq!(updates(&lounge.brain), vec![InviteLoungeUpdate::CheckIn {}]);
+    }
+}
+
+#[tokio::test]
+async fn ohne_sichtbare_antwort_eines_menschen_fragt_der_bot_das_brain_nicht() {
+    let lounge = setup();
+    lounge.store.hidden.lock().await.insert(OTHER);
+    let hidden = from(OTHER, message(2, NOW + 60, "hab dich eingeladen"));
+    let own = from(BOT, message(3, NOW + 70, "Ich schau gleich nach"));
+    request_with_chat(&lounge, vec![hidden, own]).await;
+    lounge.poll(NOW + CHECK_IN_SECONDS).await;
+    assert!(handled_checks(&lounge.brain).is_empty());
+    assert_eq!(updates(&lounge.brain), vec![InviteLoungeUpdate::CheckIn {}]);
+}
+
+#[tokio::test]
+async fn direkte_bitte_und_unlesbarer_verlauf_fragen_das_brain_nicht() {
+    let lounge = setup();
+    lounge.store.put(pending(true)).await;
+    lounge
+        .port
+        .history
+        .lock()
+        .await
+        .push(from(OTHER, message(2, NOW + 5, "hab dich eingeladen")));
+    lounge.poll(NOW + 10).await;
+    assert!(handled_checks(&lounge.brain).is_empty());
+    assert_eq!(lounge.calls().await, 1);
+    let lounge = setup();
+    let answer = from(OTHER, message(2, NOW + 60, "hab dich eingeladen"));
+    request_with_chat(&lounge, vec![answer]).await;
+    lounge.port.history_fails.store(true, Ordering::SeqCst);
+    lounge.poll(NOW + CHECK_IN_SECONDS).await;
+    assert!(handled_checks(&lounge.brain).is_empty());
+    assert_eq!(updates(&lounge.brain), vec![InviteLoungeUpdate::CheckIn {}]);
 }
 
 #[tokio::test]

@@ -285,6 +285,7 @@ pub(crate) mod test_brain {
         replies: Mutex<VecDeque<ScriptedReply>>,
         turns: Mutex<VecDeque<ScriptedReply>>,
         notices: Mutex<VecDeque<ScriptedReply>>,
+        handled: Mutex<VecDeque<ScriptedReply>>,
         default_reply: Option<ConversationReply>,
         gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
         pub(crate) calls: Arc<AtomicUsize>,
@@ -330,6 +331,10 @@ pub(crate) mod test_brain {
             self.notices.lock().expect("notices").extend(replies);
         }
 
+        pub(crate) fn script_handled(&self, replies: Vec<ScriptedReply>) {
+            self.handled.lock().expect("handled").extend(replies);
+        }
+
         pub(crate) fn call_count(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
@@ -366,6 +371,7 @@ pub(crate) mod test_brain {
             DiscordConversation::PassiveHelp { message, .. }
             | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
             DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),
+            DiscordConversation::InviteHandled { check } => (&check.request, [].as_slice()),
             DiscordConversation::InviteNotice { notice } => {
                 return serde_json::to_string(&notice.update).unwrap_or_default();
             }
@@ -446,6 +452,10 @@ pub(crate) mod test_brain {
             if let DiscordConversation::InviteNotice { notice } = &request.task {
                 let scripted = self.notices.lock().expect("notices").pop_front();
                 return scripted.unwrap_or_else(|| Ok(delivered(&notice.target)));
+            }
+            if matches!(request.task, DiscordConversation::InviteHandled { .. }) {
+                let scripted = self.handled.lock().expect("handled").pop_front();
+                return scripted.unwrap_or(Ok(ConversationReply::Silent));
             }
             if matches!(request.task, DiscordConversation::InviteTurn { .. }) {
                 let scripted = self.turns.lock().expect("turns").pop_front();

@@ -1564,8 +1564,20 @@ impl InviteLoungeWatcher {
         if !check_in_now && !is_due(request, &previous.status) {
             return Ok(());
         }
-        match self.manual_state(&previous, request, &code).await? {
-            ManualInvite::Invited => return self.close_handled(user_id, &previous).await,
+        match self
+            .manual_state(user_id, &previous, request, &code)
+            .await?
+        {
+            ManualInvite::Invited => {
+                return self
+                    .close_handled(user_id, &previous, Handled::Recorded)
+                    .await
+            }
+            ManualInvite::SaidInChat => {
+                return self
+                    .close_handled(user_id, &previous, Handled::SaidInChat)
+                    .await
+            }
             ManualInvite::InFlight => {
                 tracing::debug!(
                     user_id,
@@ -1589,6 +1601,7 @@ impl InviteLoungeWatcher {
 
     async fn manual_state(
         &self,
+        user_id: u64,
         state: &LoungeState,
         request: &Request,
         code: &str,
@@ -1599,7 +1612,58 @@ impl InviteLoungeWatcher {
         if request.direct || state.status.invite_now || dispatched_here {
             return Ok(ManualInvite::None);
         }
-        self.store.manual_invite(code, request.created_at).await
+        let recorded = self.store.manual_invite(code, request.created_at).await?;
+        if recorded != ManualInvite::None {
+            return Ok(recorded);
+        }
+        let Some(channel_id) = state.status.channel_id else {
+            return Ok(ManualInvite::None);
+        };
+        if self.chat_says_invited(user_id, channel_id, request).await {
+            return Ok(ManualInvite::SaidInChat);
+        }
+        Ok(ManualInvite::None)
+    }
+
+    async fn chat_says_invited(&self, user_id: u64, channel_id: u64, request: &Request) -> bool {
+        let check = match self.handled_check(user_id, channel_id, request).await {
+            Ok(Some(check)) => check,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, user_id, "Invite-Lounge: Chat nach der Bitte nicht lesbar, die Nachfrage bleibt");
+                return false;
+            }
+        };
+        let task = dl_brain::DiscordConversation::InviteHandled { check };
+        let outcome = match self.converse(user_id, channel_id, task).await {
+            Some(ConversationReply::Judged { outcome }) => outcome,
+            _ => return false,
+        };
+        tracing::info!(
+            user_id,
+            outcome = outcome.as_str(),
+            "Invite-Lounge: Brain hat den Chat nach der Bitte bewertet"
+        );
+        outcome == dl_brain::InviteHandledOutcome::Invited
+    }
+
+    async fn handled_check(
+        &self,
+        user_id: u64,
+        channel_id: u64,
+        request: &Request,
+    ) -> Result<Option<dl_brain::InviteHandledCheck>, String> {
+        let Some(bot_id) = self.port.bot_id() else {
+            return Ok(None);
+        };
+        let mut history = self
+            .recent_history(channel_id, request.created_at, request.message_id)
+            .await?;
+        history.retain(|message| !message.system && message.message_id >= request.message_id);
+        history.sort_by_key(|message| message.message_id);
+        history.dedup_by_key(|message| message.message_id);
+        let history = self.visible(history, user_id).await?;
+        Ok(handled_check(&history, request.message_id, user_id, bot_id))
     }
 
     async fn recover_dispatch(
@@ -1638,14 +1702,19 @@ impl InviteLoungeWatcher {
         Ok(())
     }
 
-    async fn close_handled(&self, user_id: u64, previous: &LoungeState) -> Result<(), String> {
+    async fn close_handled(
+        &self,
+        user_id: u64,
+        previous: &LoungeState,
+        handled: Handled,
+    ) -> Result<(), String> {
         let mut next = previous.clone();
         if let Some(request) = previous.request.as_ref() {
             next.outbox
                 .retain(|entry| !entry.belongs_to(request.message_id));
         }
         apply_step(&mut next, Step::Finish(None));
-        next.last_result = Some("Schon von Hand erledigt; keine Meldung".into());
+        next.last_result = Some(handled.result().into());
         if self
             .store
             .compare_exchange(user_id, Some(previous), &next)
@@ -1654,6 +1723,7 @@ impl InviteLoungeWatcher {
         {
             tracing::info!(
                 user_id,
+                source = handled.source(),
                 "Invite-Lounge schließt von Hand erledigte Bitte ohne Meldung"
             );
         }
@@ -2060,6 +2130,91 @@ fn build_turn(
         reply_to,
         recent,
         member,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    Recorded,
+    SaidInChat,
+}
+
+impl Handled {
+    fn result(self) -> &'static str {
+        match self {
+            Self::Recorded => "Schon von Hand erledigt; keine Meldung",
+            Self::SaidInChat => "Laut Chat schon von Hand eingeladen; keine Meldung",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Recorded => "steam",
+            Self::SaidInChat => "chat",
+        }
+    }
+}
+
+fn handled_check(
+    history: &[LoungeMessage],
+    request_id: u64,
+    member_id: u64,
+    bot_id: u64,
+) -> Option<dl_brain::InviteHandledCheck> {
+    let request = history
+        .iter()
+        .find(|message| message.message_id == request_id && message.author_id == member_id)
+        .and_then(|message| turn_text(&message.content, member_id, bot_id))?;
+    let after: Vec<dl_brain::HandledChatLine> = history
+        .iter()
+        .filter(|message| message.message_id > request_id)
+        .filter_map(|message| {
+            turn_text(&message.content, member_id, bot_id).map(|text| dl_brain::HandledChatLine {
+                speaker: handled_speaker(message, history, member_id, bot_id),
+                text,
+            })
+        })
+        .collect();
+    let check =
+        dl_brain::brain_api::bounded_handled(&dl_brain::InviteHandledCheck { request, after });
+    check.has_human_reply().then_some(check)
+}
+
+fn handled_speaker(
+    message: &LoungeMessage,
+    history: &[LoungeMessage],
+    member_id: u64,
+    bot_id: u64,
+) -> dl_brain::HandledSpeaker {
+    if message.author_id == member_id {
+        return dl_brain::HandledSpeaker::Member;
+    }
+    if message.author_id == bot_id {
+        return dl_brain::HandledSpeaker::Bot;
+    }
+    let replied_to = message.reply_message_id.and_then(|id| {
+        history
+            .iter()
+            .find(|earlier| earlier.message_id == id)
+            .map(|earlier| earlier.author_id)
+    });
+    let mentioned = mentioned_users(&message.content);
+    if replied_to == Some(member_id) || mentioned.contains(&member_id) {
+        dl_brain::HandledSpeaker::OtherToMember
+    } else if replied_to.is_some() || message.reply_message_id.is_some() || !mentioned.is_empty() {
+        dl_brain::HandledSpeaker::OtherToSomeone
+    } else {
+        dl_brain::HandledSpeaker::Other
+    }
+}
+
+fn mentioned_users(content: &str) -> Vec<u64> {
+    MENTION_RE.as_ref().map_or_else(Vec::new, |regex| {
+        regex
+            .captures_iter(content)
+            .filter(|caps| caps[1].starts_with('@') && &caps[1] != "@&")
+            .filter_map(|caps| caps[2].parse::<u64>().ok())
+            .collect()
     })
 }
 
