@@ -733,10 +733,15 @@ struct SettingsBody {
     rev: i64,
     #[serde(default)]
     enabled: bool,
+    #[serde(default, deserialize_with = "snowflake")]
     cutter_role_id: Option<i64>,
+    #[serde(default, deserialize_with = "snowflake")]
     mod_role_id: Option<i64>,
+    #[serde(default, deserialize_with = "snowflake")]
     submit_channel_id: Option<i64>,
+    #[serde(default, deserialize_with = "snowflake")]
     announce_channel_id: Option<i64>,
+    #[serde(default, deserialize_with = "snowflake")]
     team_channel_id: Option<i64>,
     #[serde(default)]
     community_name: String,
@@ -748,6 +753,17 @@ struct SettingsBody {
     hashtags: String,
     #[serde(default)]
     license_version: String,
+}
+
+fn snowflake<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => text.parse().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 fn optional_text(raw: &str, max: usize) -> Option<String> {

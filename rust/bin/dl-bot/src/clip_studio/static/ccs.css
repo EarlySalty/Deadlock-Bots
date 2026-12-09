@@ -72,8 +72,7 @@
 }
 
 .ccs-top {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 30;
   background: var(--panel-solid, var(--ink-raised));
   border-bottom: 1px solid var(--line);
@@ -611,6 +610,11 @@
 }
 
 @media (min-width: 760px) {
+  .ccs-top {
+    position: sticky;
+    top: 0;
+  }
+
   .ccs-nav {
     order: 0;
     width: auto;

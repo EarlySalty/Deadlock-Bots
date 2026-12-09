@@ -60,7 +60,10 @@
       return null
     }
     if (typeof data.rev === 'number') {
-      document.querySelectorAll('input[data-rev]').forEach((el) => { el.value = String(data.rev) })
+      document.querySelectorAll('[data-rev]').forEach((el) => {
+        if (el.tagName === 'INPUT') el.value = String(data.rev)
+        else el.dataset.rev = String(data.rev)
+      })
     }
     const swapped = data.html ? swap(data.html) : null
     if (data.reset && form) form.reset()
@@ -84,6 +87,7 @@
       let value = el.value
       if (el.type === 'checkbox' && !list && value === 'true') value = true
       else if ('int' in el.dataset) value = value === '' ? null : Number(value)
+      else if ('id' in el.dataset) value = value === '' ? null : value
       if (list) (out[key] = out[key] || []).push(value)
       else out[key] = value
     }
@@ -223,7 +227,7 @@
     const fresh = apply(data)
     if (fresh) {
       const again = fresh.querySelector(`[data-clip="${item.dataset.clip}"] [data-move="${move}"]:not([disabled])`)
-      ;(again || fresh.querySelector('h2')).focus({ preventScroll: true })
+      ;(again || fresh).focus({ preventScroll: true })
     }
   })
 

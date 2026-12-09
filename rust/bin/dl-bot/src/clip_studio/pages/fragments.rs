@@ -147,7 +147,7 @@ pub fn my_clip_row(clip: &Clip) -> Markup {
 pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -> Markup {
     let last = items.len().saturating_sub(1);
     html! {
-        section id="project-items" class="ccs-panel" data-rev=(project.revision) {
+        section id="project-items" class="ccs-panel" data-rev=(project.revision) tabindex="-1" {
             h2 { "Reihenfolge" }
             @if items.is_empty() {
                 p class="ccs-empty" { "Noch keine Clips. Wähle im Studio Clips aus und füge sie über die Leiste unten hinzu." }

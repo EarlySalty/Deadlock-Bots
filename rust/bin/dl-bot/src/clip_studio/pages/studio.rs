@@ -323,7 +323,7 @@ fn id_select(name: &str, label: &str, options: &[(i64, String)], current: Option
     html! {
         label class="ccs-field" {
             span { (label) }
-            select name=(name) data-int {
+            select name=(name) data-id {
                 option value="" { "Nicht gesetzt" }
                 @for (id, text) in options {
                     option value=(id) selected[current == Some(*id)] { (text) }
