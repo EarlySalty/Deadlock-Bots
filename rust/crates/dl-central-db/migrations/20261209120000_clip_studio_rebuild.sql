@@ -208,26 +208,14 @@ BEGIN
         RAISE EXCEPTION 'clip_studio carry-over expects at most one guild, found %', source_rows;
     END IF;
 
-    INSERT INTO clip_studio.license_versions (version, text, text_hash, created_at)
-    SELECT lv.version, lv.wording, lv.wording_hash, COALESCE(lv.approved_at, now())
-      FROM community_clips.guild_settings gs
-      JOIN community_clips.license_versions lv
-        ON lv.guild_id = gs.guild_id AND lv.version = gs.current_license_version;
-
     INSERT INTO clip_studio.settings (
-        guild_id, submit_channel_id, announce_channel_id,
-        team_channel_id, community_name, pitch, invite_url, hashtags, license_version, enabled
+        guild_id, submit_channel_id, announce_channel_id, team_channel_id, enabled
     )
     SELECT gs.guild_id::bigint,
            NULLIF(dc.submit_channel_id, '')::bigint,
            NULLIF(dc.announce_channel_id, '')::bigint,
            NULLIF(dc.team_channel_id, '')::bigint,
-           gs.community_name,
-           gs.community_pitch,
-           gs.invite_url,
-           gs.standard_hashtags,
-           (SELECT lv.version FROM clip_studio.license_versions lv WHERE lv.version = gs.current_license_version),
-           gs.enabled
+           false
       FROM community_clips.guild_settings gs
       LEFT JOIN community_clips.discord_config dc ON dc.guild_id = gs.guild_id;
 
