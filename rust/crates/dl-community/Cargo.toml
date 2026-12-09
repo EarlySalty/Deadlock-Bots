@@ -26,6 +26,7 @@ dl-ai.workspace = true
 dl-activity.workspace = true
 dl-bridges.workspace = true
 dl-central-db.workspace = true
+dl-clip-studio.workspace = true
 dl-discord.workspace = true
 dl-squads.workspace = true
 sqlx.workspace = true

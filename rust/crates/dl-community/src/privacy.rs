@@ -1899,6 +1899,11 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
                 .iter()
                 .map(|(relation, _)| *relation),
         )
+        .chain(
+            dl_clip_studio::privacy::HANDLED_COLUMNS
+                .iter()
+                .map(|(relation, _)| *relation),
+        )
         .chain([
             "activity.twitch_invite_member_privacy",
             "community.scout_privacy_epochs",
@@ -4007,6 +4012,9 @@ pub async fn delete_user_data(
         counts.insert("user_privacy_updated".to_string(), 1);
     }
 
+    if relations.contains("clip_studio.clips") {
+        counts.extend(dl_clip_studio::privacy::erase(&mut tx, user_id).await?);
+    }
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
 
     for (key, value) in
@@ -4262,6 +4270,9 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
     let mut tbl = serde_json::Map::new();
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
+    if relations.contains("clip_studio.clips") {
+        tbl.extend(dl_clip_studio::privacy::export(pool, user_id).await?);
+    }
 
     if relations.contains("community.scout_privacy_epochs") {
         let epochs: Vec<Value> = sqlx::query_scalar(
@@ -4630,6 +4641,11 @@ mod privacy_contract_tests {
         // Eigene Export-/Erasurebehandlung mit DB-Regressionen in invite_privacy.
         out.extend(
             crate::invite_privacy::HANDLED_COLUMNS
+                .iter()
+                .map(|(relation, column)| (relation.to_string(), column.to_string())),
+        );
+        out.extend(
+            dl_clip_studio::privacy::HANDLED_COLUMNS
                 .iter()
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
         );
@@ -5116,7 +5132,6 @@ mod privacy_contract_tests {
         [
             ("bot.customgames_tournament_teams", "created_by"),
             ("bot.tournament_periods", "created_by"),
-            ("clip_studio.audit", "actor_id"),
             ("clips.clip_templates_global", "created_by"),
             ("coaching.coach_applications", "reviewed_by"),
             ("core.user_mod_tags", "set_by"),
@@ -5149,6 +5164,34 @@ mod privacy_contract_tests {
             })
             .collect::<Vec<_>>();
         assert!(stale.is_empty(), "Backlog-Einträge veraltet: {stale:?}");
+    }
+
+    #[test]
+    fn clip_studio_columns_are_fully_classified() {
+        let classified = dl_clip_studio::privacy::HANDLED_COLUMNS
+            .iter()
+            .chain(dl_clip_studio::privacy::PERSONAL_COLUMNS)
+            .chain(dl_clip_studio::privacy::NON_IDENTITY_COLUMNS)
+            .map(|(relation, column)| (relation.to_string(), column.to_string()))
+            .collect::<BTreeSet<_>>();
+        let schema = migration_columns()
+            .into_iter()
+            .filter(|(relation, _)| relation.starts_with("clip_studio."))
+            .collect::<BTreeSet<_>>();
+        assert!(
+            !schema.is_empty(),
+            "clip_studio schema not found in migrations"
+        );
+        let missing = schema.difference(&classified).collect::<Vec<_>>();
+        assert!(
+            missing.is_empty(),
+            "clip_studio columns without privacy class: {missing:?}"
+        );
+        let stale = classified.difference(&schema).collect::<Vec<_>>();
+        assert!(
+            stale.is_empty(),
+            "clip_studio privacy classes without column: {stale:?}"
+        );
     }
 
     #[test]

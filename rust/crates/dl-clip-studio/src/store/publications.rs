@@ -1,0 +1,372 @@
+use super::{audit, cas_miss, outbox, page, USABLE_CONSENT};
+use crate::model::{outbox_kind, Lane, Page, Publication, PublicationItem, PublicationState};
+use crate::{retention, voting, Error, Result, PAGE_SIZE};
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
+
+const COLUMNS: &str = "id, project_id, video_id, state, publish_at, public_at, final_path,
+    final_delete_after, vote_closes_at, vote_result_posted_at, ended_at, created_at, revision";
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Binding {
+    position: i32,
+    clip_id: i64,
+    clip_sha256: Option<Vec<u8>>,
+    consent_id: Option<i64>,
+    license_version: Option<String>,
+    credit_name: String,
+    profile_url: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BoundRow {
+    #[sqlx(flatten)]
+    binding: Binding,
+    usable: bool,
+}
+
+fn content_hash(rows: &[Binding]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    for row in rows {
+        hasher.update(row.position.to_be_bytes());
+        hasher.update(row.clip_id.to_be_bytes());
+        hasher.update(row.clip_sha256.as_deref().unwrap_or_default());
+        hasher.update(row.consent_id.unwrap_or_default().to_be_bytes());
+        for text in [
+            row.license_version.as_deref(),
+            Some(row.credit_name.as_str()),
+            row.profile_url.as_deref(),
+        ] {
+            let text = text.unwrap_or_default();
+            hasher.update(u64::try_from(text.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(text.as_bytes());
+        }
+    }
+    hasher.finalize().to_vec()
+}
+
+pub async fn create(
+    pool: &PgPool,
+    project_id: i64,
+    expected_project_revision: i64,
+    final_path: &str,
+    actor_id: i64,
+) -> Result<Publication> {
+    let mut tx = pool.begin().await?;
+    let touched = sqlx::query(
+        "UPDATE clip_studio.projects SET revision = revision + 1, updated_at = now()
+          WHERE id = $1 AND revision = $2 AND state = 'completed'",
+    )
+    .bind(project_id)
+    .bind(expected_project_revision)
+    .execute(&mut *tx)
+    .await?;
+    if touched.rows_affected() == 0 {
+        return Err(cas_miss(&mut *tx, "projects", project_id).await?);
+    }
+    let current = current_bindings(&mut tx, "project_items", "project_id", project_id).await?;
+    let unusable: Vec<i64> = current
+        .iter()
+        .filter(|(_, usable)| !usable)
+        .map(|(row, _)| row.clip_id)
+        .collect();
+    if !unusable.is_empty() {
+        return Err(Error::Unusable(unusable));
+    }
+    let bindings: Vec<Binding> = current.into_iter().map(|(row, _)| row).collect();
+    let sql = format!(
+        "INSERT INTO clip_studio.publications (project_id, final_path, content_hash)
+         VALUES ($1, $2, $3) RETURNING {COLUMNS}"
+    );
+    let publication: Publication = sqlx::query_as(&sql)
+        .bind(project_id)
+        .bind(final_path)
+        .bind(content_hash(&bindings))
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO clip_studio.publication_items (publication_id, position, clip_id,
+             creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id,
+             license_version, clip_sha256)
+         SELECT $1, i.position, c.id, c.creator_discord_id, c.broadcaster_id, c.credit_name,
+                c.profile_url, c.consent_id, k.license_version, c.sha256
+           FROM clip_studio.project_items i
+           JOIN clip_studio.clips c ON c.id = i.clip_id
+           JOIN clip_studio.consents k ON k.id = c.consent_id
+          WHERE i.project_id = $2",
+    )
+    .bind(publication.id)
+    .bind(project_id)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        Some(actor_id),
+        "publication_created",
+        &format!("publication:{}", publication.id),
+        &serde_json::json!({ "project_id": project_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(publication)
+}
+
+async fn current_bindings(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &str,
+    key: &str,
+    id: i64,
+) -> Result<Vec<(Binding, bool)>> {
+    let sql = format!(
+        "SELECT i.position, i.clip_id, c.sha256 AS clip_sha256, c.consent_id,
+                k.license_version, COALESCE(c.credit_name, '') AS credit_name, c.profile_url,
+                COALESCE(c.state IN ('ready', 'published') AND c.media_path IS NOT NULL
+                         AND {USABLE_CONSENT}, false) AS usable
+           FROM clip_studio.{table} i
+           LEFT JOIN clip_studio.clips c ON c.id = i.clip_id
+           LEFT JOIN clip_studio.consents k ON k.id = c.consent_id
+          WHERE i.{key} = $1 ORDER BY i.position"
+    );
+    let rows: Vec<BoundRow> = sqlx::query_as(&sql).bind(id).fetch_all(&mut **tx).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.binding, row.usable))
+        .collect())
+}
+
+pub async fn regate(pool: &PgPool, id: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT content_hash FROM clip_studio.publications WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+    let current = current_bindings(&mut tx, "publication_items", "publication_id", id).await?;
+    let unusable: Vec<i64> = current
+        .iter()
+        .filter(|(_, usable)| !usable)
+        .map(|(row, _)| row.clip_id)
+        .collect();
+    if !unusable.is_empty() {
+        return Err(Error::Unusable(unusable));
+    }
+    let bindings: Vec<Binding> = current.into_iter().map(|(row, _)| row).collect();
+    if stored.as_deref() != Some(content_hash(&bindings).as_slice()) {
+        return Err(Error::Conflict);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+enum PublishAt {
+    Keep,
+    Set(DateTime<Utc>),
+    Clear,
+}
+
+async fn transition(
+    pool: &PgPool,
+    id: i64,
+    expected_revision: i64,
+    from: &[PublicationState],
+    to: PublicationState,
+    video_id: Option<&str>,
+    publish_at: PublishAt,
+) -> Result<Publication> {
+    let from: Vec<&str> = from.iter().map(|state| state.as_str()).collect();
+    let (mode, at) = match publish_at {
+        PublishAt::Keep => (0_i32, None),
+        PublishAt::Set(at) => (1, Some(at)),
+        PublishAt::Clear => (2, None),
+    };
+    let sql = format!(
+        "UPDATE clip_studio.publications SET state = $4, revision = revision + 1,
+             video_id = COALESCE($5, video_id),
+             publish_at = CASE $6 WHEN 0 THEN publish_at WHEN 1 THEN $7 ELSE NULL END
+          WHERE id = $1 AND revision = $2 AND state = ANY($3)
+          RETURNING {COLUMNS}"
+    );
+    let row = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(expected_revision)
+        .bind(&from)
+        .bind(to.as_str())
+        .bind(video_id)
+        .bind(mode)
+        .bind(at)
+        .fetch_optional(pool)
+        .await?;
+    match row {
+        Some(publication) => Ok(publication),
+        None => Err(cas_miss(pool, "publications", id).await?),
+    }
+}
+
+pub async fn set_uploaded(pool: &PgPool, id: i64, rev: i64, video_id: &str) -> Result<Publication> {
+    use PublicationState::{Private, Uploading};
+    transition(
+        pool,
+        id,
+        rev,
+        &[Uploading],
+        Private,
+        Some(video_id),
+        PublishAt::Keep,
+    )
+    .await
+}
+
+pub async fn schedule(
+    pool: &PgPool,
+    id: i64,
+    rev: i64,
+    publish_at: DateTime<Utc>,
+) -> Result<Publication> {
+    use PublicationState::{Private, Scheduled};
+    let at = PublishAt::Set(publish_at);
+    transition(pool, id, rev, &[Private, Scheduled], Scheduled, None, at).await
+}
+
+pub async fn unschedule(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
+    use PublicationState::{Private, Scheduled};
+    transition(pool, id, rev, &[Scheduled], Private, None, PublishAt::Clear).await
+}
+
+pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
+    use PublicationState::{Failed, Private, Scheduled, Uploading};
+    let from = [Uploading, Private, Scheduled];
+    transition(pool, id, rev, &from, Failed, None, PublishAt::Clear).await
+}
+
+pub async fn mark_cleaned(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
+    use PublicationState::{Cleaned, Failed};
+    transition(pool, id, rev, &[Failed], Cleaned, None, PublishAt::Keep).await
+}
+
+pub async fn mark_public(
+    pool: &PgPool,
+    id: i64,
+    expected_revision: i64,
+    public_at: DateTime<Utc>,
+) -> Result<Publication> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE clip_studio.publications SET state = 'public', public_at = $3,
+             vote_closes_at = $4, final_delete_after = $5, revision = revision + 1
+          WHERE id = $1 AND revision = $2 AND state IN ('private', 'scheduled')
+          RETURNING {COLUMNS}"
+    );
+    let row: Option<Publication> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(expected_revision)
+        .bind(public_at)
+        .bind(voting::closes_at(public_at))
+        .bind(retention::final_video_due(public_at))
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(publication) = row else {
+        return Err(cas_miss(&mut *tx, "publications", id).await?);
+    };
+    sqlx::query(
+        "UPDATE clip_studio.clips c SET state = 'published', media_delete_after = $2,
+             revision = c.revision + 1
+           FROM clip_studio.publication_items i
+          WHERE i.publication_id = $1 AND i.clip_id = c.id AND c.state <> 'erased'",
+    )
+    .bind(id)
+    .bind(retention::used_original_due(public_at))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE clip_studio.projects SET state = 'published', revision = revision + 1
+          WHERE id = $1",
+    )
+    .bind(publication.project_id)
+    .execute(&mut *tx)
+    .await?;
+    outbox::enqueue(&mut *tx, Lane::Fast, outbox_kind::ANNOUNCE, id, public_at).await?;
+    outbox::enqueue(
+        &mut *tx,
+        Lane::Fast,
+        outbox_kind::CREATOR_NOTIFY,
+        id,
+        public_at,
+    )
+    .await?;
+    if let Some(closes_at) = publication.vote_closes_at {
+        outbox::enqueue(&mut *tx, Lane::Fast, outbox_kind::VOTE_CLOSE, id, closes_at).await?;
+    }
+    tx.commit().await?;
+    Ok(publication)
+}
+
+pub async fn end(
+    pool: &PgPool,
+    id: i64,
+    ended_at: DateTime<Utc>,
+    actor_id: i64,
+) -> Result<Publication> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE clip_studio.publications SET ended_at = $2, revision = revision + 1
+          WHERE id = $1 AND state = 'public' AND ended_at IS NULL
+          RETURNING {COLUMNS}"
+    );
+    let publication: Publication = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(ended_at)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    audit::record(
+        &mut *tx,
+        Some(actor_id),
+        "publication_ended",
+        &format!("publication:{id}"),
+        &serde_json::json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(publication)
+}
+
+pub async fn get(pool: &PgPool, id: i64) -> Result<(Publication, Vec<PublicationItem>)> {
+    let sql = format!("SELECT {COLUMNS} FROM clip_studio.publications WHERE id = $1");
+    let publication = sqlx::query_as(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let items = sqlx::query_as(
+        "SELECT position, clip_id, creator_discord_id, broadcaster_id, credit_name, profile_url
+           FROM clip_studio.publication_items WHERE publication_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok((publication, items))
+}
+
+pub async fn due_scheduled(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Publication>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM clip_studio.publications
+          WHERE state = 'scheduled' AND publish_at <= $1 ORDER BY publish_at, id"
+    );
+    Ok(sqlx::query_as(&sql).bind(now).fetch_all(pool).await?)
+}
+
+pub async fn list_public(pool: &PgPool, before_id: Option<i64>) -> Result<Page<Publication>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM clip_studio.publications
+          WHERE state = 'public' AND ($1::bigint IS NULL OR id < $1)
+          ORDER BY id DESC LIMIT $2"
+    );
+    let rows = sqlx::query_as(&sql)
+        .bind(before_id)
+        .bind(PAGE_SIZE + 1)
+        .fetch_all(pool)
+        .await?;
+    Ok(page(rows, |publication: &Publication| publication.id))
+}

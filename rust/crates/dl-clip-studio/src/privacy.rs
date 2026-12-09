@@ -1,0 +1,438 @@
+use crate::model::{subject_key, SubjectKind};
+use crate::retention::evidence_until;
+use crate::store::audit;
+use crate::Result;
+use chrono::Utc;
+use dl_central_db::dm_optout::scoped_tags;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::BTreeMap;
+
+pub const SUBJECT_SCOPE: &str = "clip-studio-subject:v1";
+pub const ERASURE_SCOPE: &str = "clip_studio";
+pub const IMPORT_BLOCK_KIND: &str = "clip_import";
+
+pub const HANDLED_COLUMNS: &[(&str, &str)] = &[
+    ("clip_studio.clips", "creator_discord_id"),
+    ("clip_studio.clips", "broadcaster_id"),
+    ("clip_studio.consents", "subject_id"),
+    ("clip_studio.publication_items", "creator_discord_id"),
+    ("clip_studio.publication_items", "broadcaster_id"),
+    ("clip_studio.ballots", "voter_id"),
+    ("clip_studio.projects", "assignee_id"),
+    ("clip_studio.audit", "actor_id"),
+];
+
+pub const PERSONAL_COLUMNS: &[(&str, &str)] = &[
+    ("clip_studio.clips", "source_url"),
+    ("clip_studio.clips", "external_id"),
+    ("clip_studio.clips", "credit_name"),
+    ("clip_studio.clips", "profile_url"),
+    ("clip_studio.clips", "consent_id"),
+    ("clip_studio.clips", "note"),
+    ("clip_studio.clips", "tags"),
+    ("clip_studio.clips", "media_path"),
+    ("clip_studio.publication_items", "credit_name"),
+    ("clip_studio.publication_items", "profile_url"),
+    ("clip_studio.erasures", "subject_tag"),
+    ("clip_studio.import_blocks", "subject_tag"),
+];
+
+pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
+    ("clip_studio.license_versions", "version"),
+    ("clip_studio.license_versions", "text"),
+    ("clip_studio.license_versions", "checkbox"),
+    ("clip_studio.license_versions", "text_hash"),
+    ("clip_studio.license_versions", "created_at"),
+    ("clip_studio.settings", "guild_id"),
+    ("clip_studio.settings", "cutter_role_id"),
+    ("clip_studio.settings", "mod_role_id"),
+    ("clip_studio.settings", "submit_channel_id"),
+    ("clip_studio.settings", "announce_channel_id"),
+    ("clip_studio.settings", "team_channel_id"),
+    ("clip_studio.settings", "community_name"),
+    ("clip_studio.settings", "pitch"),
+    ("clip_studio.settings", "invite_url"),
+    ("clip_studio.settings", "hashtags"),
+    ("clip_studio.settings", "license_version"),
+    ("clip_studio.settings", "enabled"),
+    ("clip_studio.settings", "revision"),
+    ("clip_studio.settings", "updated_at"),
+    ("clip_studio.consents", "id"),
+    ("clip_studio.consents", "subject_kind"),
+    ("clip_studio.consents", "mode"),
+    ("clip_studio.consents", "license_version"),
+    ("clip_studio.consents", "range_from"),
+    ("clip_studio.consents", "range_to"),
+    ("clip_studio.consents", "granted_at"),
+    ("clip_studio.consents", "revoked_at"),
+    ("clip_studio.consents", "end_reason"),
+    ("clip_studio.consents", "keep_until"),
+    ("clip_studio.clips", "id"),
+    ("clip_studio.clips", "guild_id"),
+    ("clip_studio.clips", "source_kind"),
+    ("clip_studio.clips", "state"),
+    ("clip_studio.clips", "width"),
+    ("clip_studio.clips", "height"),
+    ("clip_studio.clips", "duration_ms"),
+    ("clip_studio.clips", "sha256"),
+    ("clip_studio.clips", "submitted_at"),
+    ("clip_studio.clips", "media_delete_after"),
+    ("clip_studio.clips", "revision"),
+    ("clip_studio.projects", "id"),
+    ("clip_studio.projects", "guild_id"),
+    ("clip_studio.projects", "title"),
+    ("clip_studio.projects", "intro"),
+    ("clip_studio.projects", "state"),
+    ("clip_studio.projects", "created_at"),
+    ("clip_studio.projects", "updated_at"),
+    ("clip_studio.projects", "completed_at"),
+    ("clip_studio.projects", "revision"),
+    ("clip_studio.project_items", "project_id"),
+    ("clip_studio.project_items", "clip_id"),
+    ("clip_studio.project_items", "position"),
+    ("clip_studio.publications", "id"),
+    ("clip_studio.publications", "project_id"),
+    ("clip_studio.publications", "video_id"),
+    ("clip_studio.publications", "state"),
+    ("clip_studio.publications", "publish_at"),
+    ("clip_studio.publications", "public_at"),
+    ("clip_studio.publications", "content_hash"),
+    ("clip_studio.publications", "final_path"),
+    ("clip_studio.publications", "final_delete_after"),
+    ("clip_studio.publications", "vote_closes_at"),
+    ("clip_studio.publications", "vote_result_posted_at"),
+    ("clip_studio.publications", "ended_at"),
+    ("clip_studio.publications", "created_at"),
+    ("clip_studio.publications", "revision"),
+    ("clip_studio.publication_items", "publication_id"),
+    ("clip_studio.publication_items", "position"),
+    ("clip_studio.publication_items", "clip_id"),
+    ("clip_studio.publication_items", "consent_id"),
+    ("clip_studio.publication_items", "license_version"),
+    ("clip_studio.publication_items", "clip_sha256"),
+    ("clip_studio.ballots", "publication_id"),
+    ("clip_studio.ballots", "clip_id"),
+    ("clip_studio.ballots", "updated_at"),
+    ("clip_studio.outbox", "id"),
+    ("clip_studio.outbox", "lane"),
+    ("clip_studio.outbox", "kind"),
+    ("clip_studio.outbox", "ref_id"),
+    ("clip_studio.outbox", "due_at"),
+    ("clip_studio.outbox", "attempts"),
+    ("clip_studio.outbox", "last_error"),
+    ("clip_studio.outbox", "done_at"),
+    ("clip_studio.outbox", "created_at"),
+    ("clip_studio.erasures", "id"),
+    ("clip_studio.erasures", "scope"),
+    ("clip_studio.erasures", "requested_at"),
+    ("clip_studio.erasures", "completed_at"),
+    ("clip_studio.erasures", "keep_until"),
+    ("clip_studio.import_blocks", "id"),
+    ("clip_studio.import_blocks", "kind"),
+    ("clip_studio.import_blocks", "created_at"),
+    ("clip_studio.import_blocks", "lifted_at"),
+    ("clip_studio.audit", "id"),
+    ("clip_studio.audit", "action"),
+    ("clip_studio.audit", "target"),
+    ("clip_studio.audit", "detail"),
+    ("clip_studio.audit", "at"),
+];
+
+struct Subjects {
+    discord_id: i64,
+    discord: String,
+    twitch: Vec<String>,
+}
+
+impl Subjects {
+    fn keys(&self) -> Vec<String> {
+        std::iter::once(subject_key(SubjectKind::Discord, &self.discord))
+            .chain(
+                self.twitch
+                    .iter()
+                    .map(|id| subject_key(SubjectKind::Twitch, id)),
+            )
+            .collect()
+    }
+}
+
+pub async fn linked_twitch_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    discord_id: i64,
+) -> Result<Vec<String>> {
+    let present: bool =
+        sqlx::query_scalar("SELECT to_regclass('core.discord_platform_connections') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !present {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT platform_user_id FROM core.discord_platform_connections
+          WHERE discord_id = $1 AND platform = 'twitch' AND verified
+          ORDER BY platform_user_id",
+    )
+    .bind(discord_id)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+async fn subjects(tx: &mut Transaction<'_, Postgres>, discord_id: i64) -> Result<Subjects> {
+    Ok(Subjects {
+        discord_id,
+        discord: discord_id.to_string(),
+        twitch: linked_twitch_ids(tx, discord_id).await?,
+    })
+}
+
+fn all_tags(keys: &[String]) -> Result<Vec<Vec<u8>>> {
+    let mut tags = Vec::new();
+    for key in keys {
+        tags.extend(scoped_tags(SUBJECT_SCOPE, key)?.all);
+    }
+    Ok(tags)
+}
+
+async fn any_active_block(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clip_studio.import_blocks WHERE lifted_at IS NULL)",
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+pub async fn import_blocked(
+    tx: &mut Transaction<'_, Postgres>,
+    subjects: &[(SubjectKind, String)],
+) -> Result<bool> {
+    if subjects.is_empty() || !any_active_block(tx).await? {
+        return Ok(false);
+    }
+    let keys: Vec<String> = subjects
+        .iter()
+        .map(|(kind, id)| subject_key(*kind, id))
+        .collect();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clip_studio.import_blocks
+          WHERE subject_tag = ANY($1) AND kind = $2 AND lifted_at IS NULL)",
+    )
+    .bind(all_tags(&keys)?)
+    .bind(IMPORT_BLOCK_KIND)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+pub async fn lift_import_block(tx: &mut Transaction<'_, Postgres>, subject: &str) -> Result<u64> {
+    if !any_active_block(tx).await? {
+        return Ok(0);
+    }
+    let done = sqlx::query(
+        "UPDATE clip_studio.import_blocks SET lifted_at = now()
+          WHERE subject_tag = ANY($1) AND kind = $2 AND lifted_at IS NULL",
+    )
+    .bind(all_tags(&[subject.to_string()])?)
+    .bind(IMPORT_BLOCK_KIND)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+async fn has_rows(tx: &mut Transaction<'_, Postgres>, subjects: &Subjects) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clip_studio.clips
+                        WHERE creator_discord_id = $1 OR broadcaster_id = ANY($2))
+             OR EXISTS(SELECT 1 FROM clip_studio.consents
+                        WHERE (subject_kind = 'discord' AND subject_id = $3)
+                           OR (subject_kind = 'twitch' AND subject_id = ANY($2)))
+             OR EXISTS(SELECT 1 FROM clip_studio.publication_items
+                        WHERE creator_discord_id = $1 OR broadcaster_id = ANY($2))
+             OR EXISTS(SELECT 1 FROM clip_studio.ballots WHERE voter_id = $1)
+             OR EXISTS(SELECT 1 FROM clip_studio.projects WHERE assignee_id = $1)
+             OR EXISTS(SELECT 1 FROM clip_studio.audit WHERE actor_id = $1)",
+    )
+    .bind(subjects.discord_id)
+    .bind(&subjects.twitch)
+    .bind(&subjects.discord)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn count(tx: &mut Transaction<'_, Postgres>, sql: &str, subjects: &Subjects) -> Result<i64> {
+    let done = sqlx::query(sql)
+        .bind(subjects.discord_id)
+        .bind(&subjects.twitch)
+        .bind(&subjects.discord)
+        .execute(&mut **tx)
+        .await?;
+    Ok(i64::try_from(done.rows_affected()).unwrap_or(i64::MAX))
+}
+
+const ERASE_STEPS: &[(&str, &str)] = &[
+    (
+        "clip_studio.clips.erased",
+        "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
+             broadcaster_id = NULL, source_url = NULL, external_id = NULL, credit_name = '',
+             profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
+             media_delete_after = now(), revision = revision + 1
+          WHERE (creator_discord_id = $1 OR broadcaster_id = ANY($2))",
+    ),
+    (
+        "clip_studio.publication_items.redacted",
+        "UPDATE clip_studio.publication_items SET creator_discord_id = NULL,
+             broadcaster_id = NULL, credit_name = '', profile_url = NULL
+          WHERE (creator_discord_id = $1 OR broadcaster_id = ANY($2))",
+    ),
+    (
+        "clip_studio.consents.deleted",
+        "DELETE FROM clip_studio.consents
+          WHERE ((subject_kind = 'discord' AND subject_id = $3)
+              OR (subject_kind = 'twitch' AND subject_id = ANY($2)))",
+    ),
+    (
+        "clip_studio.ballots.deleted",
+        "DELETE FROM clip_studio.ballots WHERE voter_id = $1",
+    ),
+    (
+        "clip_studio.projects.unassigned",
+        "UPDATE clip_studio.projects SET assignee_id = NULL
+          WHERE assignee_id = $1",
+    ),
+    (
+        "clip_studio.audit.pseudonymized",
+        "UPDATE clip_studio.audit SET actor_id = NULL
+          WHERE actor_id = $1",
+    ),
+];
+
+async fn record_published_incident(
+    tx: &mut Transaction<'_, Postgres>,
+    subjects: &Subjects,
+) -> Result<()> {
+    let evidence: Option<String> = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+                  'publication_ids', jsonb_agg(DISTINCT i.publication_id),
+                  'consents', jsonb_agg(DISTINCT jsonb_build_object(
+                      'consent_id', k.id, 'mode', k.mode,
+                      'license_version', k.license_version, 'granted_at', k.granted_at)))::text
+           FROM clip_studio.publication_items i
+           JOIN clip_studio.publications p ON p.id = i.publication_id
+           LEFT JOIN clip_studio.consents k ON k.id = i.consent_id
+          WHERE (i.creator_discord_id = $1 OR i.broadcaster_id = ANY($2))
+            AND p.state IN ('uploading', 'private', 'scheduled', 'public')
+         HAVING count(*) > 0",
+    )
+    .bind(subjects.discord_id)
+    .bind(&subjects.twitch)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(evidence) = evidence {
+        let detail: Value = serde_json::from_str(&evidence)?;
+        audit::record(&mut **tx, None, "erasure_published", "erasure", &detail).await?;
+    }
+    Ok(())
+}
+
+async fn write_tombstones(tx: &mut Transaction<'_, Postgres>, keys: &[String]) -> Result<()> {
+    let keep_until = evidence_until(Utc::now());
+    for key in keys {
+        let active = scoped_tags(SUBJECT_SCOPE, key)?.active;
+        sqlx::query(
+            "INSERT INTO clip_studio.erasures (subject_tag, scope, completed_at, keep_until)
+             VALUES ($1, $2, now(), $3)",
+        )
+        .bind(&active)
+        .bind(ERASURE_SCOPE)
+        .bind(keep_until)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO clip_studio.import_blocks (subject_tag, kind) VALUES ($1, $2)
+             ON CONFLICT (subject_tag, kind) WHERE lifted_at IS NULL DO NOTHING",
+        )
+        .bind(&active)
+        .bind(IMPORT_BLOCK_KIND)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn erase(
+    tx: &mut Transaction<'_, Postgres>,
+    discord_id: i64,
+) -> Result<BTreeMap<String, i64>> {
+    let subjects = subjects(tx, discord_id).await?;
+    let mut counts = BTreeMap::new();
+    if !has_rows(tx, &subjects).await? {
+        return Ok(counts);
+    }
+    let keys = subjects.keys();
+    record_published_incident(tx, &subjects).await?;
+    for (label, sql) in ERASE_STEPS {
+        counts.insert((*label).to_string(), count(tx, sql, &subjects).await?);
+    }
+    write_tombstones(tx, &keys).await?;
+    counts.insert(
+        "clip_studio.erasures.written".into(),
+        i64::try_from(keys.len()).unwrap_or(i64::MAX),
+    );
+    Ok(counts)
+}
+
+const EXPORT_QUERIES: &[(&str, &str)] = &[
+    (
+        "clip_studio.clips",
+        "SELECT to_jsonb(c)::text FROM clip_studio.clips c
+          WHERE c.creator_discord_id = $1 OR c.broadcaster_id = ANY($2) ORDER BY c.id",
+    ),
+    (
+        "clip_studio.consents",
+        "SELECT to_jsonb(k)::text FROM clip_studio.consents k
+          WHERE (k.subject_kind = 'discord' AND k.subject_id = $1::text)
+             OR (k.subject_kind = 'twitch' AND k.subject_id = ANY($2)) ORDER BY k.id",
+    ),
+    (
+        "clip_studio.publication_items",
+        "SELECT to_jsonb(i)::text FROM clip_studio.publication_items i
+          WHERE i.creator_discord_id = $1 OR i.broadcaster_id = ANY($2)
+          ORDER BY i.publication_id, i.position",
+    ),
+    (
+        "clip_studio.ballots",
+        "SELECT to_jsonb(b)::text FROM clip_studio.ballots b
+          WHERE b.voter_id = $1 ORDER BY b.publication_id",
+    ),
+    (
+        "clip_studio.projects",
+        "SELECT jsonb_build_object('id', p.id, 'title', p.title, 'state', p.state,
+                  'created_at', p.created_at)::text FROM clip_studio.projects p
+          WHERE p.assignee_id = $1 ORDER BY p.id",
+    ),
+    (
+        "clip_studio.audit",
+        "SELECT jsonb_build_object('id', a.id, 'action', a.action, 'target', a.target,
+                  'at', a.at)::text FROM clip_studio.audit a
+          WHERE a.actor_id = $1 ORDER BY a.id",
+    ),
+];
+
+pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, Value>> {
+    let mut tx = pool.begin().await?;
+    let subjects = subjects(&mut tx, discord_id).await?;
+    let mut out = BTreeMap::new();
+    for (label, sql) in EXPORT_QUERIES {
+        let rows: Vec<String> = sqlx::query_scalar(sql)
+            .bind(subjects.discord_id)
+            .bind(&subjects.twitch)
+            .fetch_all(&mut *tx)
+            .await?;
+        let rows = rows
+            .iter()
+            .map(|row| serde_json::from_str(row))
+            .collect::<std::result::Result<Vec<Value>, _>>()?;
+        out.insert((*label).to_string(), Value::Array(rows));
+    }
+    tx.commit().await?;
+    Ok(out)
+}

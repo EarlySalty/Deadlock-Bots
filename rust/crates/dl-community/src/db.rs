@@ -11,6 +11,8 @@ pub enum CommunityDbError {
     Central(#[from] dl_central_db::CentralDbError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    ClipStudio(#[from] dl_clip_studio::Error),
     #[error("Discord-ID {field}={value} passt nicht in PostgreSQL BIGINT")]
     DiscordIdOutOfRange {
         field: &'static str,

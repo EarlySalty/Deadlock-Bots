@@ -1575,6 +1575,19 @@ dependencies = [
 [[package]]
 name = "dl-clip-studio"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dl-central-db",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "zip",
+]
 
 [[package]]
 name = "dl-community"
@@ -1590,6 +1603,7 @@ dependencies = [
  "dl-brain",
  "dl-bridges",
  "dl-central-db",
+ "dl-clip-studio",
  "dl-discord",
  "dl-squads",
  "hmac",

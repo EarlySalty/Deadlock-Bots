@@ -66,6 +66,34 @@ impl SuppressionKeys {
             })
             .unzip()
     }
+    fn scoped(&self, scope: &str, subject: &str) -> ScopedTags {
+        let mut active = Vec::new();
+        let mut all = Vec::with_capacity(self.keys.len());
+        for (&version, template) in &self.keys {
+            let mut mac = template.clone();
+            mac.update(b"deadlock:");
+            mac.update(scope.as_bytes());
+            mac.update(b"\0");
+            mac.update(&version.to_be_bytes());
+            mac.update(subject.as_bytes());
+            let tag = mac.finalize().into_bytes().to_vec();
+            if version == self.active {
+                active.clone_from(&tag);
+            }
+            all.push(tag);
+        }
+        ScopedTags { active, all }
+    }
+}
+pub struct ScopedTags {
+    pub active: Vec<u8>,
+    pub all: Vec<Vec<u8>>,
+}
+pub fn scoped_tags(scope: &str, subject: &str) -> Result<ScopedTags, CentralDbError> {
+    if scope.is_empty() || scope.contains('\0') || subject.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(KEYS.get().ok_or_else(unavailable)?.scoped(scope, subject))
 }
 pub fn initialize_suppression_keys(protected_snapshot: &str) -> Result<(), CentralDbError> {
     KEYS.set(SuppressionKeys::from_protected_snapshot(

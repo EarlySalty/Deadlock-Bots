@@ -3,6 +3,7 @@ CREATE SCHEMA clip_studio;
 CREATE TABLE clip_studio.license_versions (
     version text PRIMARY KEY CHECK (version <> ''),
     text text NOT NULL CHECK (text <> ''),
+    checkbox text NOT NULL CHECK (checkbox <> ''),
     text_hash bytea NOT NULL CHECK (octet_length(text_hash) = 32),
     created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -34,9 +35,11 @@ CREATE TABLE clip_studio.consents (
     range_to timestamptz,
     granted_at timestamptz NOT NULL DEFAULT now(),
     revoked_at timestamptz,
+    end_reason text CHECK (end_reason IN ('revoked', 'superseded', 'left', 'opted_out')),
     keep_until timestamptz,
     CHECK (range_to IS NULL OR range_from IS NULL OR range_from <= range_to),
-    CHECK (revoked_at IS NULL OR revoked_at >= granted_at)
+    CHECK (revoked_at IS NULL OR revoked_at >= granted_at),
+    CHECK ((revoked_at IS NULL) = (end_reason IS NULL))
 );
 
 CREATE UNIQUE INDEX consents_one_active_idx
@@ -54,7 +57,7 @@ CREATE TABLE clip_studio.clips (
     credit_name text NOT NULL,
     profile_url text,
     consent_id bigint REFERENCES clip_studio.consents(id),
-    state text NOT NULL,
+    state text NOT NULL CHECK (state IN ('processing', 'quarantine', 'ready', 'blocked', 'withdrawn', 'published', 'erased')),
     width integer CHECK (width > 0),
     height integer CHECK (height > 0),
     duration_ms integer CHECK (duration_ms > 0),
@@ -90,7 +93,7 @@ CREATE INDEX projects_guild_state_idx ON clip_studio.projects (guild_id, state, 
 
 CREATE TABLE clip_studio.project_items (
     project_id bigint NOT NULL REFERENCES clip_studio.projects(id) ON DELETE CASCADE,
-    clip_id bigint NOT NULL REFERENCES clip_studio.clips(id),
+    clip_id bigint NOT NULL REFERENCES clip_studio.clips(id) ON DELETE CASCADE,
     position integer NOT NULL CHECK (position > 0),
     PRIMARY KEY (project_id, clip_id),
     UNIQUE (project_id, position) DEFERRABLE INITIALLY DEFERRED
@@ -100,7 +103,7 @@ CREATE INDEX project_items_clip_idx ON clip_studio.project_items (clip_id);
 
 CREATE TABLE clip_studio.publications (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    project_id bigint NOT NULL REFERENCES clip_studio.projects(id),
+    project_id bigint REFERENCES clip_studio.projects(id) ON DELETE SET NULL,
     video_id text,
     state text NOT NULL DEFAULT 'uploading'
         CHECK (state IN ('uploading', 'private', 'scheduled', 'public', 'failed', 'cleaned')),
@@ -111,12 +114,16 @@ CREATE TABLE clip_studio.publications (
     final_delete_after timestamptz,
     vote_closes_at timestamptz,
     vote_result_posted_at timestamptz,
+    ended_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0)
 );
 
 CREATE UNIQUE INDEX publications_video_idx ON clip_studio.publications (video_id) WHERE video_id IS NOT NULL;
 CREATE INDEX publications_project_idx ON clip_studio.publications (project_id);
+CREATE INDEX consents_subject_idx ON clip_studio.consents (subject_kind, subject_id);
+CREATE INDEX clips_consent_idx ON clip_studio.clips (consent_id) WHERE consent_id IS NOT NULL;
+CREATE INDEX projects_assignee_idx ON clip_studio.projects (assignee_id) WHERE assignee_id IS NOT NULL;
 
 CREATE TABLE clip_studio.publication_items (
     publication_id bigint NOT NULL REFERENCES clip_studio.publications(id) ON DELETE CASCADE,
@@ -132,6 +139,10 @@ CREATE TABLE clip_studio.publication_items (
     PRIMARY KEY (publication_id, position),
     UNIQUE (publication_id, clip_id)
 );
+
+CREATE INDEX publication_items_creator_idx ON clip_studio.publication_items (creator_discord_id) WHERE creator_discord_id IS NOT NULL;
+CREATE INDEX publication_items_broadcaster_idx ON clip_studio.publication_items (broadcaster_id) WHERE broadcaster_id IS NOT NULL;
+CREATE INDEX publication_items_consent_idx ON clip_studio.publication_items (consent_id) WHERE consent_id IS NOT NULL;
 
 CREATE TABLE clip_studio.ballots (
     publication_id bigint NOT NULL REFERENCES clip_studio.publications(id) ON DELETE CASCADE,
@@ -225,6 +236,22 @@ BEGIN
     END IF;
 END
 $carry$;
+
+INSERT INTO clip_studio.license_versions (version, text, checkbox, text_hash)
+SELECT 'ddc-v1', seed.text, seed.checkbox,
+       sha256(convert_to(seed.text || E'\n\n' || seed.checkbox, 'UTF8'))
+  FROM (VALUES ($license$Nutzungsfreigabe für eingereichte Clips (Version 1)
+
+Mit dem Absenden deiner Einreichung erteilst du der Deutschen Deadlock Community eine Nutzungsfreigabe für den eingereichten Clip. Du bestätigst dabei Folgendes:
+
+1. Umfang. Du erlaubst uns, deinen Clip zu schneiden, zu bearbeiten, mit anderen Clips zusammenzustellen und als Teil von Community-Videos zu veröffentlichen, insbesondere auf unserem YouTube-Kanal und in unseren Community-Kanälen. Die Freigabe ist nicht ausschließlich: Du darfst deinen Clip weiterhin selbst nutzen und anderen Freigaben erteilen.
+2. Monetarisierung. Community-Videos mit deinem Clip dürfen monetarisiert werden. Ein Anspruch auf Vergütung entsteht dadurch nicht.
+3. Namensnennung. Wir nennen dich als Creator mit dem Namen, den du bei der Einreichung angibst. Wenn du keine Nennung möchtest, gib das bei der Einreichung an.
+4. Rechte am Material. Du bestätigst, dass der Clip von dir stammt oder dass du alle nötigen Rechte daran hast, auch an Musik, Stimmen und erkennbaren Personen im Clip. Ist das nicht klar, sperren wir den Clip, bis es geklärt ist.
+5. Mindestalter. Du bestätigst, dass du mindestens 18 Jahre alt bist. Einreichungen von Minderjährigen nehmen wir nicht an.
+6. Keine Pflicht zur Veröffentlichung. Wir entscheiden redaktionell, ob und wie ein Clip verwendet wird.$license$, $checkbox$Ich bin mindestens 18 Jahre alt, habe die Rechte an diesem Clip und erteile die Nutzungsfreigabe (Version 1) für Community-Videos der Deutschen Deadlock Community.$checkbox$)) AS seed(text, checkbox);
+
+UPDATE clip_studio.settings SET license_version = 'ddc-v1';
 
 DROP TRIGGER scout_recovery_epoch ON community.scout_privacy_epochs;
 DROP TRIGGER scout_recovery_pending ON community.scout_privacy_outbox;

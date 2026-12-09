@@ -1,0 +1,283 @@
+use chrono::{DateTime, Duration, Utc};
+use dl_central_db::testing::{test_pool, TestDb};
+use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind};
+use dl_clip_studio::store::{clips, projects, publications, settings};
+use dl_clip_studio::{consent, export, privacy, voting, Error};
+use sqlx::PgPool;
+use std::io::Read;
+
+const GUILD: i64 = 4242;
+const OWNER: i64 = 1;
+
+fn init_keys() {
+    let _ =
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)));
+}
+
+async fn db() -> TestDb {
+    init_keys();
+    let db = test_pool()
+        .await
+        .expect("scratch database from CENTRAL_TEST_DSN");
+    settings::ensure(db.pool(), GUILD).await.expect("settings");
+    db
+}
+
+async fn ready_clip(pool: &PgPool, creator: i64, name: &str, media_path: &str) -> i64 {
+    let license = settings::load(pool, GUILD)
+        .await
+        .expect("settings")
+        .and_then(|s| s.license_version)
+        .expect("seeded license");
+    let grant = consent::grant_manual(pool, creator, &license)
+        .await
+        .expect("consent");
+    let id = clips::insert(
+        pool,
+        &NewClip {
+            guild_id: GUILD,
+            source_kind: SourceKind::File,
+            source_url: None,
+            external_id: Some(format!("{creator}-{name}")),
+            creator_discord_id: Some(creator),
+            broadcaster_id: None,
+            credit_name: name.into(),
+            profile_url: Some(format!("https://example.org/{name}")),
+            consent_id: grant.id,
+        },
+    )
+    .await
+    .expect("clip insert");
+    let facts = MediaFacts {
+        width: 1920,
+        height: 1080,
+        duration_ms: 12_300,
+        sha256: [u8::try_from(id % 200).expect("byte"); 32],
+        media_path: media_path.into(),
+    };
+    clips::set_media(pool, id, 1, &facts, ClipState::Ready)
+        .await
+        .expect("media");
+    id
+}
+
+async fn public_video(pool: &PgPool, clip_ids: &[i64], public_at: DateTime<Utc>) -> i64 {
+    let project = projects::create(pool, GUILD, "Woche 1", Some("Die besten Clips"), OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, clip_ids)
+        .await
+        .expect("items");
+    let project = projects::complete(pool, project.id, project.revision, OWNER)
+        .await
+        .expect("complete");
+    let publication =
+        publications::create(pool, project.id, project.revision, "final/1.mp4", OWNER)
+            .await
+            .expect("publication");
+    let publication = publications::set_uploaded(pool, publication.id, publication.revision, "yt1")
+        .await
+        .expect("uploaded");
+    publications::mark_public(pool, publication.id, publication.revision, public_at)
+        .await
+        .expect("public")
+        .id
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn voting_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let public_at = Utc::now() - Duration::days(1);
+    let video = public_video(pool, &[a, b], public_at).await;
+    let now = Utc::now();
+
+    assert!(voting::tally_for(pool, video, 101)
+        .await
+        .expect("tally")
+        .is_none());
+    voting::cast(pool, video, 101, a, now)
+        .await
+        .expect("own clip vote");
+    voting::cast(pool, video, 101, b, now)
+        .await
+        .expect("changed vote");
+    voting::cast(pool, video, 103, b, now).await.expect("vote");
+    let tally = voting::tally_for(pool, video, 101)
+        .await
+        .expect("tally")
+        .expect("visible after own vote");
+    assert_eq!(tally.my_clip_id, b);
+    assert_eq!(tally.top.len(), 1);
+    assert_eq!((tally.top[0].clip_id, tally.top[0].votes), (b, 2));
+    assert!(voting::tally_for(pool, video, 104)
+        .await
+        .expect("tally")
+        .is_none());
+
+    let closed = public_at + Duration::days(voting::VOTE_DAYS);
+    assert!(matches!(
+        voting::cast(pool, video, 105, a, closed).await,
+        Err(Error::VotingClosed)
+    ));
+    assert!(
+        voting::cast(pool, video, 105, a, closed - Duration::seconds(1))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        voting::due_results(pool, closed).await.expect("due"),
+        vec![video]
+    );
+    assert!(voting::due_results(pool, now)
+        .await
+        .expect("due")
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn cas_conflict_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let current = settings::load(pool, GUILD)
+        .await
+        .expect("load")
+        .expect("row");
+    let patch = SettingsPatch {
+        community_name: Some("DDC".into()),
+        license_version: current.license_version.clone(),
+        ..SettingsPatch::default()
+    };
+    let updated = settings::update(pool, GUILD, current.revision, &patch, OWNER)
+        .await
+        .expect("first write");
+    assert_eq!(updated.revision, current.revision + 1);
+    assert!(matches!(
+        settings::update(pool, GUILD, current.revision, &patch, OWNER).await,
+        Err(Error::Conflict)
+    ));
+    let clip = ready_clip(pool, 201, "cara", "c.mp4").await;
+    assert!(matches!(
+        clips::update_notes(pool, clip, 1, Some("stale"), &[]).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        clips::update_notes(pool, i64::MAX, 1, None, &[]).await,
+        Err(Error::NotFound)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn export_layout_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let media = tempfile::tempdir().expect("tempdir");
+    std::fs::write(media.path().join("one.mp4"), b"first-clip").expect("write");
+    std::fs::write(media.path().join("two.MOV"), b"second-clip").expect("write");
+    let logo = media.path().join("logo.png");
+    std::fs::write(&logo, b"png").expect("write");
+    let one = ready_clip(pool, 301, "Jörg Müller", "one.mp4").await;
+    let two = ready_clip(pool, 302, "x", "two.MOV").await;
+    let project = projects::create(pool, GUILD, "Export", None, OWNER)
+        .await
+        .expect("project");
+    projects::set_items(pool, project.id, project.revision, &[two, one])
+        .await
+        .expect("items");
+    let bundle = projects::load_export(pool, project.id)
+        .await
+        .expect("bundle");
+
+    let mut out = Vec::new();
+    export::write_zip(&mut out, &bundle, media.path().to_path_buf(), Some(logo))
+        .await
+        .expect("zip");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(out)).expect("archive");
+    let names: Vec<String> = archive
+        .file_names()
+        .map(|name| name.expect("entry name").to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "clips/001_x.mov",
+            "clips/002_joerg-mueller.mp4",
+            "credits.csv",
+            "manifest.json",
+            "schnittnotizen.txt",
+            "beschreibungsvorlage.txt",
+            "branding/pitch.txt",
+            "branding/logo.png",
+            "checkliste.txt",
+        ]
+    );
+    let mut first = String::new();
+    archive
+        .by_name("clips/002_joerg-mueller.mp4")
+        .expect("clip")
+        .read_to_string(&mut first)
+        .expect("read");
+    assert_eq!(first, "first-clip");
+    let mut credits = String::new();
+    archive
+        .by_name("credits.csv")
+        .expect("credits")
+        .read_to_string(&mut credits)
+        .expect("read");
+    assert_eq!(credits.lines().count(), 3);
+    assert!(credits.contains("Jörg Müller,https://example.org/Jörg Müller,file,,ddc-v1,"));
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn erasure_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip = ready_clip(pool, 401, "dora", "d.mp4").await;
+    let mut tx = pool.begin().await.expect("tx");
+    let counts = privacy::erase(&mut tx, 401).await.expect("erase");
+    tx.commit().await.expect("commit");
+    assert_eq!(counts.get("clip_studio.clips.erased"), Some(&1));
+    let erased = clips::get(pool, clip).await.expect("tombstone");
+    assert_eq!(erased.state, "erased");
+    assert_eq!(erased.creator_discord_id, None);
+    let exported = privacy::export(pool, 401).await.expect("export");
+    assert!(exported
+        .values()
+        .all(|rows| rows.as_array().is_some_and(Vec::is_empty)));
+
+    let license = settings::load(pool, GUILD)
+        .await
+        .expect("settings")
+        .and_then(|s| s.license_version)
+        .expect("license");
+    let mut tx = pool.begin().await.expect("tx");
+    let blocked = privacy::import_blocked(
+        &mut tx,
+        &[(dl_clip_studio::model::SubjectKind::Discord, "401".into())],
+    )
+    .await
+    .expect("lookup");
+    tx.rollback().await.expect("rollback");
+    assert!(blocked);
+    consent::grant_manual(pool, 401, &license)
+        .await
+        .expect("renewed consent");
+    let mut tx = pool.begin().await.expect("tx");
+    let blocked = privacy::import_blocked(
+        &mut tx,
+        &[(dl_clip_studio::model::SubjectKind::Discord, "401".into())],
+    )
+    .await
+    .expect("lookup");
+    tx.rollback().await.expect("rollback");
+    assert!(!blocked);
+
+    let mut tx = pool.begin().await.expect("tx");
+    assert!(privacy::erase(&mut tx, 499).await.expect("noop").is_empty());
+}
