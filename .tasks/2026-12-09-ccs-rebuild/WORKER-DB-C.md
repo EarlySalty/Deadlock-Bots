@@ -178,3 +178,16 @@ Brief: FIX-GATE-R3.md. Ledger: 72 lines (round 3) in ~/.claude/gate-learning/led
 Checks: cargo check and clippy (dl-bot with ccs-preview, dl-clip-studio, dl-core, with tests) clean; rustfmt on touched files; no sqlx macros, so no offline data change.
 - Visual: fuer-kritiker.mjs on a clean detached worktree of HEAD (the branch worktree carries a foreign uncommitted WORKER-TB-B.md): STATUS geprueft, product walk 42 combinations, 0 violations (one 390 px overlap on Meine Clips found and fixed in fbcf54a3). Moli shots 390/1280/2560, 21 page/state combinations, 63 shots, no horizontal overflow: /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots-r3 (timings.json).
 - Note: a cold dl-bot build in a fresh worktree takes about 11 min, longer than the 600 s start window; the gate runs warm in the branch worktree.
+
+## Gate round 4 fix
+
+Brief: FIX-GATE-R4.md. Ledger: 5 lines (round 4). Commit 7cfe8db9, claude-config c7777b4.
+
+- Finding 1 (Ursache block): the gate-server row cited an uncommitted claude-config change. `fuer-kritiker.mjs` (600 s start window, stderr tail) is now committed as claude-config `c7777b4`; the AUDIT Ursache block names it and adds rows for the paused clock, the failure panel and the route probe.
+- Finding 2 and every failure text: `fragments::failure_text` is the one mapping for publication `failure_reason` (now also `upload_failed`, `video_missing`) and outbox failure codes (`model::failure_code`: `post_stale`, `job_too_old`, `too_many_attempts`, written by `jobs::expiry`). The settings panel shows task, clip or video title with link (clip: pool with state filter and `#clip-<id>`, publication: `/studio/veroeffentlichen/<project>`, submit panel: settings), date, plain reason and a next step per job kind. No ids, attempts or raw error; legacy raw rows fall back to a neutral text. Raw errors stay in the logs.
+- #36: the stored-id fallback option no longer prints the snowflake.
+- #58: one clock. `outbox::pause` shifts `first_due_at` by every disabled window; `jobs::paused` runs before `expiry`; upload and visibility give-ups take the job's `first_due_at` instead of `created_at`/`publish_at`. CONTRACT-TB updated.
+- #62, #72: `clip_studio/route_probe.rs` probes `/brand/tokens.css`, `/brand/nav.css`, `/brand/nav.js`, `/beitreten/` (2xx) and `/api/auth/discord/login` (redirect, not followed) against `public_origin` at startup with `http_timeout`, one error per missing route. Documented in docs/community-clips-externe-routen.md, live-proof item 10. Live today: 200, 200, 200, 302, 200.
+- Preview seeds three failed jobs (one with a raw legacy error) so the panel is visible.
+
+Checks: cargo check and lint for dl-bot (with ccs-preview) and dl-clip-studio clean, rustfmt on touched files. fuer-kritiker.mjs on HEAD: STATUS geprueft, product walk 42 combinations, 0 violations. Moli owner shots of settings and publish (stage 1 notice "Veröffentlichung folgt") at 390/1280/2560, no horizontal overflow: /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots-r4.
