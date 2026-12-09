@@ -1,5 +1,6 @@
 use dl_clip_studio::model::{
-    Action, Clip, ClipState, Project, ProjectItem, Publication, PublicationState, SourceKind,
+    failure_code, Action, Clip, ClipState, Project, ProjectItem, Publication, PublicationState,
+    SourceKind,
 };
 use dl_clip_studio::voting::{Ranked, Tally};
 use maud::{html, Markup};
@@ -47,14 +48,19 @@ pub fn publication_label(state: &str) -> &'static str {
     }
 }
 
-fn failure_text(reason: &str) -> &'static str {
+pub fn failure_text(reason: &str) -> &'static str {
     match reason {
+        failure_code::POST_STALE => "Die Nachricht war zu alt und wurde nicht mehr gesendet.",
+        failure_code::JOB_TOO_OLD => "Die Aufgabe hat zu lange gedauert und wurde beendet.",
+        failure_code::TOO_MANY_ATTEMPTS => "Die Aufgabe ist mehrmals hintereinander fehlgeschlagen und wurde beendet.",
+        "upload_failed" => "YouTube hat den Upload nicht abgeschlossen. Prüfe die YouTube-Verbindung und lade das Video erneut hoch.",
+        "video_missing" => "Zu dieser Veröffentlichung gibt es kein YouTube-Video mehr. Lade das Video erneut hoch.",
         "visibility_failed" => "YouTube hat die Freischaltung nicht bestätigt. Das Video ist weiter privat. Prüfe die YouTube-Verbindung und plane die Veröffentlichung neu.",
         "upload_rejected" => "YouTube hat den Upload abgelehnt. Prüfe die YouTube-Verbindung und lade das Video erneut hoch.",
         "upload_timeout" => "Der Upload ist nicht rechtzeitig fertig geworden. Lade das Video erneut hoch.",
         "final_missing" => "Die Videodatei fehlt auf dem Server. Lade das Video erneut hoch.",
         "regate_failed" => "Mindestens ein Clip darf nicht mehr verwendet werden. Öffne das Projekt über „Projekt wieder öffnen“, entferne den Clip, schließe es erneut ab und lade das neu geschnittene Video hoch.",
-        _ => "Die Veröffentlichung ist fehlgeschlagen. Lade das Video erneut hoch.",
+        _ => "Der Vorgang ist fehlgeschlagen. Die Einzelheiten stehen im Protokoll des Bots.",
     }
 }
 

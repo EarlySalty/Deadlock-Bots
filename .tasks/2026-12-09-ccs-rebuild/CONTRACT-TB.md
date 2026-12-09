@@ -84,7 +84,7 @@ dl-bot calls these routes from the publish jobs. The upload id is the publicatio
 - `404` means unknown: dl-bot then sends the POST above.
 - `200 {"state": "pending" | "uploading" | "done" | "failed", "video_id": "abc" | null, "error": "…" | null}`.
 - `done` requires a `video_id`. dl-bot polls with backoff and stores `video_id` as soon as any answer carries one, also before `done`.
-- Give-up is time-based: when the publication is older than `CLIP_STUDIO_PUBLISH_TIMEOUT_SECONDS` (default 24 h) dl-bot marks it failed with `upload_timeout`. Independently every outbox job ends terminally (`failed_at` set, shown to the owner in the studio settings) after `CLIP_STUDIO_JOB_MAX_ATTEMPTS` attempts (default 1000) or `CLIP_STUDIO_JOB_MAX_AGE_SECONDS` since it first became due (default 7 days); an upload or visibility job that ends this way also marks the publication failed.
+- Give-up is time-based: when the upload job has been due for longer than `CLIP_STUDIO_PUBLISH_TIMEOUT_SECONDS` (default 24 h) dl-bot marks the publication failed with `upload_timeout`. Time while the studio is disabled does not count for this or any other job bound. Independently every outbox job ends terminally (`failed_at` set, shown to the owner in the studio settings) after `CLIP_STUDIO_JOB_MAX_ATTEMPTS` attempts (default 1000) or `CLIP_STUDIO_JOB_MAX_AGE_SECONDS` since it first became due (default 7 days); an upload or visibility job that ends this way also marks the publication failed.
 
 ### DELETE /internal/ccs/youtube/uploads/{publication_id}
 

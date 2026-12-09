@@ -10,6 +10,7 @@ pub mod pages;
 #[cfg(feature = "ccs-preview")]
 pub mod preview;
 pub mod publish;
+pub mod route_probe;
 pub mod upload;
 
 use std::net::SocketAddr;
@@ -264,6 +265,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
         }
     });
     jobs::spawn(studio.clone());
+    route_probe::spawn(studio.cfg.public_origin.clone(), studio.cfg.http_timeout);
     spawn_member_listener(studio.clone(), dispatcher);
     Ok(Some(internal::router(studio)))
 }

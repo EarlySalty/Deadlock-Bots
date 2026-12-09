@@ -72,6 +72,7 @@ Without a session secret, login stays locked and an error is logged.
 7. In the browser, load `/community-clips/` at 390, 1280 and 2560 px. Check the login, submitting a link and a file (upload resume after an abort), the pool filters, the bulk bar at 390, the project reorder (up and down buttons), the export ZIP, the publication and the vote.
 8. Check the TB side against CONTRACT-TB.md: a private upload, the switch to public, then the announcement, the creator DMs and the vote close with the Top 3 post.
 9. Leave a member from the server and check that `consent::member_left` fires (gateway listener).
+10. After the restart the dl-bot log shows five lines `Clip Studio: externe Route erreichbar` (`route_probe.rs`, see docs/community-clips-externe-routen.md); any `externe Route fehlt` or `nicht erreichbar` line names the missing route.
 
 ## Open points and my own decisions
 

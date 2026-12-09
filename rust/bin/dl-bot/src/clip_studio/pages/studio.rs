@@ -313,23 +313,102 @@ fn job_label(kind: &str) -> &'static str {
     }
 }
 
-fn failed_jobs(failures: &[FailedJob]) -> Markup {
+fn job_next_step(kind: &str) -> &'static str {
+    match kind {
+        outbox_kind::MEDIA_PROCESS => "Bitte die einreichende Person, den Clip noch einmal einzureichen.",
+        outbox_kind::PUBLISH_UPLOAD => "Öffne die Veröffentlichung und lade das Video erneut hoch.",
+        outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung und plane sie neu.",
+        outbox_kind::PUBLISH_CLEANUP => "Prüfe im YouTube-Studio, ob ein privates Video übrig ist, und lösche es dort.",
+        outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit in der Clip-Übersicht.",
+        outbox_kind::SUBMIT_PANEL => "Prüfe den Kanal für das Einreichen-Panel und die Rechte des Bots und speichere die Einstellungen erneut.",
+        outbox_kind::ANNOUNCE | outbox_kind::VOTE_CLOSE => "Prüfe den Ankündigungskanal und die Rechte des Bots. Die Nachricht wird nicht nachgeholt.",
+        outbox_kind::CREATOR_NOTIFY => "Die Einreichenden wurden nicht benachrichtigt. Das wird nicht nachgeholt.",
+        _ => "Melde dich beim Bot-Team, wenn das öfter passiert.",
+    }
+}
+
+struct FailureEntry {
+    task: &'static str,
+    subject: String,
+    href: String,
+    failed_at: chrono::DateTime<chrono::Utc>,
+    reason: &'static str,
+    next: &'static str,
+}
+
+async fn clip_subject(studio: &Studio, clip_id: i64) -> (String, String) {
+    match clips::get(&studio.pool, clip_id).await {
+        Ok(clip) => (
+            format!("Clip von {}", clip.credit_name),
+            path(&format!("/studio?state={}#clip-{}", clip.state, clip.id)),
+        ),
+        Err(_) => ("Gelöschter Clip".into(), path("/studio")),
+    }
+}
+
+async fn publication_subject(studio: &Studio, publication_id: i64) -> (String, String) {
+    let project_id = match publications::get(&studio.pool, publication_id).await {
+        Ok((publication, _)) => publication.project_id,
+        Err(_) => None,
+    };
+    let Some(project_id) = project_id else {
+        return ("Gelöschte Veröffentlichung".into(), path("/studio"));
+    };
+    let title = match projects::get(&studio.pool, project_id).await {
+        Ok((project, _)) => format!("Video „{}“", project.title),
+        Err(_) => "Gelöschtes Video".into(),
+    };
+    (
+        title,
+        path(&format!("/studio/veroeffentlichen/{project_id}")),
+    )
+}
+
+async fn failure_subject(studio: &Studio, job: &FailedJob) -> (String, String) {
+    match job.kind.as_str() {
+        outbox_kind::MEDIA_PROCESS | outbox_kind::TEAM_NOTIFY => {
+            clip_subject(studio, job.ref_id).await
+        }
+        outbox_kind::SUBMIT_PANEL => (
+            "Einreichen-Panel in Discord".into(),
+            path("/studio/einstellungen"),
+        ),
+        _ => publication_subject(studio, job.ref_id).await,
+    }
+}
+
+async fn failure_entries(studio: &Studio, failures: &[FailedJob]) -> Vec<FailureEntry> {
+    let mut entries = Vec::with_capacity(failures.len());
+    for job in failures {
+        let (subject, href) = failure_subject(studio, job).await;
+        entries.push(FailureEntry {
+            task: job_label(&job.kind),
+            subject,
+            href,
+            failed_at: job.failed_at,
+            reason: fragments::failure_text(job.last_error.as_deref().unwrap_or_default()),
+            next: job_next_step(&job.kind),
+        });
+    }
+    entries
+}
+
+fn failed_jobs(failures: &[FailureEntry]) -> Markup {
     html! {
         section class="ccs-panel" {
             h2 { "Abgebrochene Hintergrundaufgaben" }
-            p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die ihr Zeit- oder Versuchslimit überschritten haben und nicht mehr wiederholt werden." }
+            p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die nicht mehr wiederholt werden." }
             @if failures.is_empty() {
                 p class="ccs-empty" { "Keine abgebrochenen Aufgaben." }
             } @else {
                 ul class="ccs-list" {
-                    @for job in failures {
+                    @for entry in failures {
                         li class="ccs-row" {
                             div class="ccs-grow" {
-                                strong { (job_label(&job.kind)) }
-                                p class="ccs-meta" { (berlin_date(job.failed_at)) " · Bezug " (job.ref_id) " · " (job.attempts) " Versuche" }
-                                @if let Some(error) = job.last_error.as_deref() {
-                                    p class="ccs-meta" { (error.chars().take(200).collect::<String>()) }
-                                }
+                                strong { (entry.task) ": " a href=(entry.href) { (entry.subject) } }
+                                p class="ccs-meta" { (berlin_date(entry.failed_at)) }
+                                p { (entry.reason) }
+                                p class="ccs-meta" { "Nächster Schritt: " (entry.next) }
                             }
                         }
                     }
@@ -393,7 +472,7 @@ fn id_select(name: &str, label: &str, options: &[(i64, String)], current: Option
             select name=(name) data-id {
                 option value="" { "Nicht gesetzt" }
                 @if let Some(stored) = current.filter(|stored| !options.iter().any(|(id, _)| id == stored)) {
-                    option value=(stored) selected { "Gespeichert, gerade nicht in Discord gefunden (" (stored) ")" }
+                    option value=(stored) selected { "Gespeichert, gerade nicht in Discord gefunden" }
                 }
                 @for (id, text) in options {
                     option value=(id) selected[current == Some(*id)] { (text) }
@@ -416,6 +495,7 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
         Ok(rows) => rows,
         Err(error) => return ctx.fail(error),
     };
+    let failures = failure_entries(&ctx.studio, &failures).await;
     let body = html! {
         h1 { "Einstellungen" }
         @if !choices.cached {

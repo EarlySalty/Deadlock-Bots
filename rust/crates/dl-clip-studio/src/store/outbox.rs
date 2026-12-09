@@ -56,10 +56,10 @@ pub async fn claim(
     .await?)
 }
 
-pub async fn defer(pool: &PgPool, id: i64, reason: &str, retry_at: DateTime<Utc>) -> Result<()> {
+pub async fn pause(pool: &PgPool, id: i64, reason: &str, retry_at: DateTime<Utc>) -> Result<()> {
     sqlx::query(
         "UPDATE clip_studio.outbox SET attempts = GREATEST(attempts - 1, 0), last_error = $2,
-             due_at = $3
+             first_due_at = first_due_at + GREATEST($3 - now(), interval '0'), due_at = $3
           WHERE id = $1",
     )
     .bind(id)

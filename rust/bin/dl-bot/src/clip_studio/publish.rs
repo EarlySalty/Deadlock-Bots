@@ -151,17 +151,21 @@ fn expired(studio: &Studio, since: DateTime<Utc>) -> bool {
 async fn retry_or_fail(
     studio: &Studio,
     publication: &Publication,
+    since: DateTime<Utc>,
     reason: String,
-    give_up: &str,
 ) -> Result<Outcome, String> {
-    if expired(studio, publication.created_at) {
+    if expired(studio, since) {
         tracing::warn!(publication_id = publication.id, %reason, "Clip Studio: Upload aufgegeben");
-        return fail_publication(studio, publication, give_up).await;
+        return fail_publication(studio, publication, "upload_timeout").await;
     }
     Ok(Outcome::Retry(reason))
 }
 
-pub async fn upload_step(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+pub async fn upload_step(
+    studio: &Studio,
+    publication_id: i64,
+    since: DateTime<Utc>,
+) -> Result<Outcome, String> {
     let (publication, _) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -170,13 +174,17 @@ pub async fn upload_step(studio: &Studio, publication_id: i64) -> Result<Outcome
     if publication.state != PublicationState::Uploading.as_str() {
         return Ok(Outcome::Done);
     }
-    match poll_upload(studio, &publication).await {
+    match poll_upload(studio, &publication, since).await {
         Ok(outcome) => Ok(outcome),
-        Err(reason) => retry_or_fail(studio, &publication, reason, "upload_timeout").await,
+        Err(reason) => retry_or_fail(studio, &publication, since, reason).await,
     }
 }
 
-async fn poll_upload(studio: &Studio, publication: &Publication) -> Result<Outcome, String> {
+async fn poll_upload(
+    studio: &Studio,
+    publication: &Publication,
+    since: DateTime<Utc>,
+) -> Result<Outcome, String> {
     let path = format!("/internal/ccs/youtube/uploads/{}", publication.id);
     let (status, body) = call(studio, Method::GET, &path, None).await?;
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -210,15 +218,7 @@ async fn poll_upload(studio: &Studio, publication: &Publication) -> Result<Outco
             tracing::warn!(publication_id = publication.id, error = ?upload.error, "Clip Studio: YouTube-Upload fehlgeschlagen");
             fail_publication(studio, publication, "upload_failed").await
         }
-        (state, _) => {
-            retry_or_fail(
-                studio,
-                publication,
-                format!("Upload {state}"),
-                "upload_timeout",
-            )
-            .await
-        }
+        (state, _) => retry_or_fail(studio, publication, since, format!("Upload {state}")).await,
     }
 }
 
@@ -319,7 +319,11 @@ pub async fn tick(studio: &Studio) {
     }
 }
 
-pub async fn visibility_step(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+pub async fn visibility_step(
+    studio: &Studio,
+    publication_id: i64,
+    since: DateTime<Utc>,
+) -> Result<Outcome, String> {
     let (publication, _) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -341,10 +345,16 @@ pub async fn visibility_step(studio: &Studio, publication_id: i64) -> Result<Out
     let confirmed = match set_public(studio, video_id).await {
         Ok(true) => true,
         Ok(false) => false,
-        Err(reason) => return visibility_retry(studio, &publication, reason).await,
+        Err(reason) => return visibility_retry(studio, &publication, since, reason).await,
     };
     if !confirmed {
-        return visibility_retry(studio, &publication, "Sichtbarkeit nicht bestätigt".into()).await;
+        return visibility_retry(
+            studio,
+            &publication,
+            since,
+            "Sichtbarkeit nicht bestätigt".into(),
+        )
+        .await;
     }
     let updated = publications::mark_public(&studio.pool, publication.id, Utc::now())
         .await
@@ -359,9 +369,9 @@ pub async fn visibility_step(studio: &Studio, publication_id: i64) -> Result<Out
 async fn visibility_retry(
     studio: &Studio,
     publication: &Publication,
+    since: DateTime<Utc>,
     reason: String,
 ) -> Result<Outcome, String> {
-    let since = publication.publish_at.unwrap_or(publication.created_at);
     if !expired(studio, since) {
         return Ok(Outcome::Retry(reason));
     }

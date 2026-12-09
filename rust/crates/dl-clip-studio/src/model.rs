@@ -102,6 +102,12 @@ text_enum!(EndReason {
     OptedOut => "opted_out",
 });
 
+pub mod failure_code {
+    pub const POST_STALE: &str = "post_stale";
+    pub const JOB_TOO_OLD: &str = "job_too_old";
+    pub const TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+}
+
 pub mod outbox_kind {
     use super::Lane;
 

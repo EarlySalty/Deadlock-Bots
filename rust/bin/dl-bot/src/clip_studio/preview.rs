@@ -9,7 +9,9 @@ use axum::response::Redirect;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
-use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind};
+use dl_clip_studio::model::{
+    failure_code, outbox_kind, ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind,
+};
 use dl_clip_studio::store::{clips, projects, publications, settings};
 use dl_clip_studio::{consent, voting};
 use dl_discord::DiscordAdapter;
@@ -326,7 +328,43 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
     }
     let next = projects::create(pool, guild, "Woche 50", Some("Entwurf"), owner).await?;
     projects::set_items(pool, next.id, next.revision, &open).await?;
+    failed_jobs(pool, publication.id, open[0]).await?;
     closed_vote(pool, &license).await
+}
+
+async fn failed_jobs(pool: &PgPool, publication_id: i64, clip_id: i64) -> anyhow::Result<()> {
+    for (lane, kind, ref_id, error) in [
+        (
+            "fast",
+            outbox_kind::ANNOUNCE,
+            publication_id,
+            failure_code::POST_STALE,
+        ),
+        (
+            "media",
+            outbox_kind::MEDIA_PROCESS,
+            clip_id,
+            "ffprobe exited with status 1",
+        ),
+        (
+            "fast",
+            outbox_kind::SUBMIT_PANEL,
+            700_000_000_000_000_001,
+            failure_code::TOO_MANY_ATTEMPTS,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO clip_studio.outbox (lane, kind, ref_id, due_at, first_due_at, attempts, last_error, done_at, failed_at)
+             VALUES ($1, $2, $3, now(), now() - interval '2 days', 7, $4, now(), now())",
+        )
+        .bind(lane)
+        .bind(kind)
+        .bind(ref_id)
+        .bind(error)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn closed_vote(pool: &PgPool, license: &str) -> anyhow::Result<()> {

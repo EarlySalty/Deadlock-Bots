@@ -2,7 +2,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use chrono::Utc;
-use dl_clip_studio::model::{outbox_kind, Lane, OutboxJob};
+use dl_clip_studio::model::{failure_code, outbox_kind, Lane, OutboxJob};
 use dl_clip_studio::store::{clips, outbox, retention as retention_store};
 use dl_clip_studio::{privacy, retention};
 
@@ -48,13 +48,24 @@ pub async fn enqueue(studio: &Studio, kind: &str, ref_id: i64) -> Result<(), Str
 fn expiry(studio: &Studio, job: &OutboxJob) -> Option<&'static str> {
     let age = (Utc::now() - job.first_due_at).to_std().unwrap_or_default();
     if outbox_kind::is_discord_post(&job.kind) && age > studio.cfg.post_max_age {
-        return Some("Nachricht veraltet, nicht mehr gesendet");
+        return Some(failure_code::POST_STALE);
     }
     if age > studio.cfg.job_max_age {
-        return Some("Auftrag zu alt");
+        return Some(failure_code::JOB_TOO_OLD);
     }
     (u64::try_from(job.attempts).unwrap_or_default() > studio.cfg.job_max_attempts)
-        .then_some("zu viele Versuche")
+        .then_some(failure_code::TOO_MANY_ATTEMPTS)
+}
+
+fn paused(studio: &Studio, job: &OutboxJob) -> bool {
+    !studio.settings().enabled && is_outward(&job.kind)
+}
+
+async fn pause(studio: &Studio, job: &OutboxJob) {
+    let until = Utc::now() + chrono::Duration::minutes(DISABLED_RETRY_MINUTES);
+    if let Err(error) = outbox::pause(&studio.pool, job.id, DISABLED, until).await {
+        tracing::error!(%error, job_id = job.id, "Clip Studio: Auftragsstatus nicht gespeichert");
+    }
 }
 
 async fn finalize_expired(studio: &Studio, job: &OutboxJob) -> Result<(), String> {
@@ -92,15 +103,13 @@ fn backoff(attempts: i32) -> chrono::Duration {
 }
 
 async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
-    let disabled = !studio.settings().enabled;
-    if disabled && is_outward(&job.kind) {
-        return Ok(Outcome::Retry(DISABLED.into()));
-    }
     match job.kind.as_str() {
         kind::MEDIA_PROCESS => media::process(studio, job.ref_id, job.attempts).await,
-        kind::PUBLISH_UPLOAD => publish::upload_step(studio, job.ref_id).await,
+        kind::PUBLISH_UPLOAD => publish::upload_step(studio, job.ref_id, job.first_due_at).await,
         kind::PUBLISH_CLEANUP => publish::cleanup_step(studio, job.ref_id).await,
-        kind::PUBLISH_VISIBILITY => publish::visibility_step(studio, job.ref_id).await,
+        kind::PUBLISH_VISIBILITY => {
+            publish::visibility_step(studio, job.ref_id, job.first_due_at).await
+        }
         kind::ANNOUNCE => discord::announce(studio, job.ref_id).await,
         kind::CREATOR_NOTIFY => discord::notify_creators(studio, job.ref_id).await,
         kind::VOTE_CLOSE => discord::post_result(studio, job.ref_id).await,
@@ -116,10 +125,6 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
 async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String>) {
     let stored = match result {
         Ok(Outcome::Done) => outbox::complete(&studio.pool, job.id).await,
-        Ok(Outcome::Retry(reason)) if reason == DISABLED => {
-            let wait = chrono::Duration::minutes(DISABLED_RETRY_MINUTES);
-            outbox::defer(&studio.pool, job.id, &reason, Utc::now() + wait).await
-        }
         Ok(Outcome::Retry(reason)) => {
             outbox::fail(
                 &studio.pool,
@@ -162,6 +167,10 @@ async fn lane_loop(studio: Shared, lane: Lane) {
             });
         let idle = jobs.is_empty();
         for job in jobs {
+            if paused(&studio, &job) {
+                pause(&studio, &job).await;
+                continue;
+            }
             if let Some(reason) = expiry(&studio, &job) {
                 expire(&studio, &job, reason).await;
                 continue;
