@@ -47,6 +47,7 @@ These come from the runtime section `clip_studio` in `settings_catalog.tsv` and 
 - `CLIP_STUDIO_CLAMD_SOCKET`
 - `CLIP_STUDIO_YTDLP_PATH`, `CLIP_STUDIO_FFPROBE_PATH`, `CLIP_STUDIO_FFMPEG_PATH` (the ffmpeg key is new)
 - `CLIP_STUDIO_TB_API_BASE`, `CLIP_STUDIO_TB_DASHBOARD_URL`
+- `CLIP_STUDIO_PROBE_TIMEOUT_SECONDS` (default 60), `CLIP_STUDIO_DOWNLOAD_TIMEOUT_SECONDS` (default 1200), `CLIP_STUDIO_SCAN_TIMEOUT_SECONDS` (default 600), `CLIP_STUDIO_HTTP_TIMEOUT_SECONDS` (default 30); 0 is rejected by config validation
 
 Secrets are read by name only, from the Infisical snapshot:
 

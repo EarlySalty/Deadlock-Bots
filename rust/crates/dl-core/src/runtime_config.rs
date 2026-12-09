@@ -382,6 +382,10 @@ section!(ClipStudioOptions {
     ffmpeg_path: PathBuf => "CLIP_STUDIO_FFMPEG_PATH",
     tb_api_base: String => "CLIP_STUDIO_TB_API_BASE",
     tb_dashboard_url: String => "CLIP_STUDIO_TB_DASHBOARD_URL",
+    probe_timeout_seconds: u64 => "CLIP_STUDIO_PROBE_TIMEOUT_SECONDS",
+    download_timeout_seconds: u64 => "CLIP_STUDIO_DOWNLOAD_TIMEOUT_SECONDS",
+    scan_timeout_seconds: u64 => "CLIP_STUDIO_SCAN_TIMEOUT_SECONDS",
+    http_timeout_seconds: u64 => "CLIP_STUDIO_HTTP_TIMEOUT_SECONDS",
 });
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -825,6 +829,13 @@ impl RuntimeConfig {
             .as_deref()
             .is_some_and(|bind| bind.parse::<std::net::SocketAddr>().is_err())
             || self.clip_studio.max_upload_bytes == Some(0)
+            || [
+                self.clip_studio.probe_timeout_seconds,
+                self.clip_studio.download_timeout_seconds,
+                self.clip_studio.scan_timeout_seconds,
+                self.clip_studio.http_timeout_seconds,
+            ]
+            .contains(&Some(0))
         {
             return Err(invalid());
         }

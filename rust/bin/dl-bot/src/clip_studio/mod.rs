@@ -13,6 +13,7 @@ pub mod upload;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::http::StatusCode;
@@ -30,6 +31,10 @@ const DEFAULT_BIND: &str = "127.0.0.1:8809";
 const DEFAULT_ORIGIN: &str = "https://deutsche-deadlock-community.de";
 const DEFAULT_MAX_UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_DISK_RESERVE: u64 = 5 * 1024 * 1024 * 1024;
+const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 20 * 60;
+const DEFAULT_SCAN_TIMEOUT_SECS: u64 = 10 * 60;
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 const SESSION_SECRET_NAMES: [&str; 3] = [
     "AUTH_SESSION_SECRET",
     "JWT_SECRET",
@@ -51,6 +56,14 @@ pub struct Config {
     pub tb_api_base: Option<String>,
     pub tb_dashboard_url: Option<String>,
     pub broker_base: String,
+    pub probe_timeout: Duration,
+    pub download_timeout: Duration,
+    pub scan_timeout: Duration,
+    pub http_timeout: Duration,
+}
+
+fn seconds(value: Option<u64>, default: u64) -> Duration {
+    Duration::from_secs(value.filter(|secs| *secs > 0).unwrap_or(default))
 }
 
 impl Config {
@@ -103,6 +116,13 @@ impl Config {
                 .map(|base| base.trim_end_matches('/').to_string()),
             tb_dashboard_url: options.tb_dashboard_url.clone(),
             broker_base,
+            probe_timeout: seconds(options.probe_timeout_seconds, DEFAULT_PROBE_TIMEOUT_SECS),
+            download_timeout: seconds(
+                options.download_timeout_seconds,
+                DEFAULT_DOWNLOAD_TIMEOUT_SECS,
+            ),
+            scan_timeout: seconds(options.scan_timeout_seconds, DEFAULT_SCAN_TIMEOUT_SECS),
+            http_timeout: seconds(options.http_timeout_seconds, DEFAULT_HTTP_TIMEOUT_SECS),
         }))
     }
 
@@ -187,7 +207,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
         tracing::error!("Clip Studio: kein Session-Secret, Anmeldung bleibt gesperrt");
     }
     let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(cfg.http_timeout)
         .build()
         .context("HTTP-Client für Clip Studio")?;
     let listener = tokio::net::TcpListener::bind(cfg.bind)

@@ -13,9 +13,6 @@ use url::Url;
 
 use super::{upload, Studio};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const SCAN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
 
@@ -192,7 +189,7 @@ pub async fn probe(studio: &Studio, path: &Path) -> Result<Probe, String> {
         .args(["-show_entries", "stream=width,height:format=duration"])
         .args(["-of", "json", "--"])
         .arg(path);
-    let raw = run(command, PROBE_TIMEOUT).await?;
+    let raw = run(command, studio.cfg.probe_timeout).await?;
     parse_probe(&raw).ok_or_else(|| "keine Videospur".to_string())
 }
 
@@ -251,10 +248,13 @@ pub fn parse_clamd(reply: &str) -> Result<Scan, String> {
 }
 
 pub async fn clamd_scan(studio: &Studio, path: &Path) -> Result<Scan, String> {
-    let reply = tokio::time::timeout(SCAN_TIMEOUT, clamd_stream(&studio.cfg.clamd_socket, path))
-        .await
-        .map_err(|_| "clamd: timeout".to_string())?
-        .map_err(|error| format!("clamd: {error}"))?;
+    let reply = tokio::time::timeout(
+        studio.cfg.scan_timeout,
+        clamd_stream(&studio.cfg.clamd_socket, path),
+    )
+    .await
+    .map_err(|_| "clamd: timeout".to_string())?
+    .map_err(|error| format!("clamd: {error}"))?;
     parse_clamd(&reply)
 }
 
@@ -329,7 +329,7 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
         .arg(dir.join("media.%(ext)s"))
         .arg("--")
         .arg(&link.url);
-    run(command, DOWNLOAD_TIMEOUT).await.map(|_| ())
+    run(command, studio.cfg.download_timeout).await.map(|_| ())
 }
 
 async fn staged_file(dir: &Path) -> Option<PathBuf> {
@@ -352,7 +352,7 @@ async fn make_poster(studio: &Studio, source: &Path, clip_id: i64) {
         .arg(source)
         .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5"])
         .arg(poster_path(studio, clip_id));
-    if let Err(error) = run(command, PROBE_TIMEOUT).await {
+    if let Err(error) = run(command, studio.cfg.probe_timeout).await {
         tracing::warn!(clip_id, %error, "Clip Studio: Vorschaubild fehlt");
     }
 }
