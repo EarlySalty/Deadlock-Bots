@@ -86,7 +86,7 @@ Removal (complete list from critic M3 plus decision 22): `community_publish/*`, 
 |---|---|
 | `community_clips.rs` in tb-social-media: poll opt-ins, discovery for new and historical ranges, push metadata | 450 |
 | CCS YouTube job endpoints over the existing uploader + connection table (tb-crypto) + migration | 500 |
-| dashboard handler + React section | 750 |
+| dashboard handler + React section (replaces the live /twitch/social-media/community-clips page seen by the user 2026-12-09: five checkboxes, unstyled controls, unsorted list without thumbnails. New: one consent checkbox incl. 18+, styled with dashboard_v2 components, clips newest first with thumbnail, paginated, clear status per clip) | 750 |
 | tests | 300 |
 | **Twitch-Bot total** | **~2,000** |
 
