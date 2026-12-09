@@ -53,13 +53,14 @@ Everything else is internal to the dropped set:
 
 No outside view, FK, default or policy references either set. No default ACLs exist on `community_clips`.
 
+The function bodies were also checked with a regex on `pg_proc.prosrc` against the 10 contest table names: 0 functions outside `pg_catalog`. The view definitions were checked against the contest tables and `community_clips.`. The only hit is `community_clips.visibility_monitor_subjects`, which lives inside the dropped schema.
+
 ## Settings carried over
 
 | Source | Target |
 |---|---|
 | `guild_settings.guild_id::bigint` | `settings.guild_id` |
-| `NULLIF(cutter_role_id,'')::bigint` | `cutter_role_id` |
-| `NULLIF(moderator_role_id,'')::bigint` | `mod_role_id` |
+| not carried (decision 14: the owner sets role ids anew) | `cutter_role_id`, `mod_role_id` stay NULL |
 | `discord_config` submit/announce/team channel ids (LEFT JOIN) | `submit_channel_id`, `announce_channel_id`, `team_channel_id` |
 | `community_name` | `community_name` |
 | `community_pitch` | `pitch` |
@@ -98,19 +99,28 @@ All test runs used `--features testing -- --include-ignored` against the scratch
 | dl-bot (incl. retired_buttons) | 527 / 0 | n/a | |
 | dl-broker lib | 50 / 0 | n/a | 1 skipped: `coaching_nudge_live_ueber_privaten_launcher`, which needs the real secret snapshot and the live broker. Not run, by rule. |
 | dl-central-db (all targets) | all green except scrim_db_foundation 6 / 2 | scrim_db_foundation 6 / 2 | Same message on both: registry labels for `bot.twitch_streamer_invites` and `core.dm_optout`. Passing on the branch: `fresh_migrations_schema` 4/0, `community_points_roundtrip` 3/0, `core_users_roundtrip` 5/0, `integration_core` 1/0 (after the scratch DB was migrated). |
-| dl-central-etl | lib 18/0, verify_teeth 28/0, etl_engine 7/2, etl_deadlock_sqlite3 0/1, etl_tournament 0/1, etl_barrier 0/3 | etl_engine 7/2, etl_deadlock_sqlite3 0/1, etl_tournament 0/1 | Same failures on both: a scrim delete trigger, an FK truncate, a missing `/home/naniadm` source path, and a tournament count. The real sqlite ETL run stops before verify on both, so the `clips.toml` "dropped" marking is covered only by the unit and verify_teeth tests. |
-| dl-core lib | 61 / 2 | n/a | The 2 failures are private Infisical snapshot tests, which need secrets. Not run on purpose. |
+| dl-central-etl | lib 18/0, verify_teeth 28/0, etl_engine 7/2, etl_deadlock_sqlite3 0/1, etl_tournament 0/1, etl_barrier 0/3 | etl_engine 7/2, etl_deadlock_sqlite3 0/1, etl_tournament 0/1, etl_barrier not run | etl_engine, etl_deadlock_sqlite3 and etl_tournament fail identically on both: a scrim delete trigger, an FK truncate, a missing `/home/naniadm` source path, and a tournament count. All 3 etl_barrier tests panic at etl_barrier.rs:264 because `/home/naniadm/Documents/Website/builds/backend/deadlock.db` is missing; that is the environment, before any ledger is read. No main baseline was run for etl_barrier. The real sqlite ETL run stops before verify. The fully dropped tables in `clips.toml` follow the engine's dropped-only path (engine.rs:235 `validate_dropped_only_table`), which has a precedent in `tournament/turnier.toml` `_sqlx_migrations`. |
+| dl-core lib | 61 / 2 | n/a | The 2 failures are private Infisical snapshot tests. They need the secret snapshot and cannot run here. |
 | dl-community-points-sync | 13 / 0 | n/a | |
 | dl-clip-studio | 0 / 0 | n/a | Empty crate. |
 
 `sqlx migrate run` of all migrations, including the new one, on the empty scratch DB: rc 0.
+
+Carry-over test on a scratch DB, migrated up to 20261208050000 and then seeded:
+
+- Seed data: one guild with role ids, license versions v0 and v1 (current v1), and a discord_config row.
+- Applying the new migration gives rc 0.
+- `clip_studio.settings` has the guild, NULL role ids, the three channel ids, name, pitch, invite, hashtags, `license_version` v1 and enabled true.
+- `clip_studio.license_versions` holds only v1, with its text and a 32-byte hash.
+- Schema `community_clips` is gone.
 
 ## Open risks
 
 - The Twitch-Bot must deploy its removals first, because the broker `/clips/submit` route is gone.
 - After the deploy, the streamer-suggest panel button has no refreshing clip panel until DB-C.
 - `clip_studio.audit.actor_id` is in the privacy backlog. The privacy scanner does not match `creator_discord_id` and `broadcaster_id`, so DB-B must register them.
-- The role ids are carried over from the old settings. If decisions 14/21 intend the role ids to be set fresh, DB-B or the integrator must clear them.
+- The role ids are not carried over (decision 14). The owner must set the cutter and mod roles once before the studio works.
+- The brief asks to carry over the settings and the license text, while decision 21 reads "channel IDs only". I followed the brief for name, pitch, invite, hashtags and license, and the decision for the role ids. That split is my own choice.
 - `enabled` is copied as is, and it is `true` live. The new studio is switched on as soon as code reads it; decide before DB-B wiring.
 - The scout replay journal was deleted as dead code. The Twitch-Bot keeps calling `public.ccs_scout_restore_in_progress()` in its own DB.
 - The migration is proven on scratch only, not on a copy of live data.
@@ -118,6 +128,8 @@ All test runs used `--features testing -- --include-ignored` against the scratch
 
 ## Line delta
 
-`git diff --stat origin/main` at the code commit `ad4756d1` shows 157 files changed, 981 insertions(+) and 53788 deletions(-). That total also includes the task docs already on the branch. The code commit alone changes 152 files, with 610 insertions(+) and 53788 deletions(-).
+`git diff --shortstat origin/main` at code head `798d8d0b`: 158 files changed, 1111 insertions(+), 53788 deletions(-). This includes the task docs on the branch. The code changes alone are about 610 insertions and 53788 deletions.
 
-branch feat/ccs-rebuild, head ad4756d1, checks check/tests green except failures matching the origin/main baseline and env/secret-bound tests; clippy -D red only on existing dl-discord gateway.rs:852; fmt clean in touched files
+TESTNACHWEIS[TW-1]: dl-community 704 passed, 4 failed against a baseline of 736 passed, 8 failed; dl-dashboard 178 passed, 14 failed against a baseline of 178 passed, 14 failed. The failures are a subset of, or identical to, the origin/main baseline. Other targets are in the table above.
+
+branch feat/ccs-rebuild, head 798d8d0b (report committed on top), checks: check (excl. dl-knowledge) green, fmt clean in touched files, clippy -D red only on existing dl-discord gateway.rs:852, tests green or matching the origin/main baseline, with env- and secret-bound tests not runnable here
