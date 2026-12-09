@@ -77,6 +77,7 @@ pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.clips", "duration_ms"),
     ("clip_studio.clips", "sha256"),
     ("clip_studio.clips", "submitted_at"),
+    ("clip_studio.clips", "source_created_at"),
     ("clip_studio.clips", "media_delete_after"),
     ("clip_studio.clips", "revision"),
     ("clip_studio.projects", "id"),

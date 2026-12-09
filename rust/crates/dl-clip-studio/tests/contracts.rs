@@ -44,6 +44,7 @@ async fn ready_clip(pool: &PgPool, creator: i64, name: &str, media_path: &str) -
             credit_name: name.into(),
             profile_url: Some(format!("https://example.org/{name}")),
             consent_id: grant.id,
+            source_created_at: None,
         },
     )
     .await

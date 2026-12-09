@@ -230,8 +230,45 @@ async fn root_redirect() -> Redirect {
     Redirect::permanent(&path("/"))
 }
 
+const LEGACY_REDIRECTS: &[(&str, &str)] = &[
+    ("/submit", "/einreichen"),
+    ("/submit/", "/einreichen"),
+    ("/vote", "/abstimmung"),
+    ("/vote/", "/abstimmung"),
+    ("/vote/{*rest}", "/abstimmung"),
+    ("/privacy", "/meine-clips"),
+    ("/privacy/", "/meine-clips"),
+    ("/self", "/meine-clips"),
+    ("/self/", "/meine-clips"),
+    ("/self/{*rest}", "/meine-clips"),
+    ("/login", "/"),
+    ("/oauth-complete", "/"),
+    ("/review", "/studio"),
+    ("/review/", "/studio"),
+    ("/review/{*rest}", "/studio"),
+    ("/team", "/studio"),
+    ("/team/", "/studio"),
+    ("/team/{*rest}", "/studio"),
+    ("/owner", "/studio/einstellungen"),
+    ("/owner/", "/studio/einstellungen"),
+    ("/owner/{*rest}", "/studio/einstellungen"),
+    ("/studio/", "/studio"),
+    ("/{guild}/", "/studio"),
+    ("/{guild}/ops.html", "/studio"),
+];
+
+fn legacy_redirects(router: Router<Shared>) -> Router<Shared> {
+    LEGACY_REDIRECTS.iter().fold(router, |router, (old, new)| {
+        let target = path(new);
+        router.route(
+            &path(old),
+            get(move || async move { Redirect::permanent(&target) }),
+        )
+    })
+}
+
 pub fn router() -> Router<Shared> {
-    Router::new()
+    legacy_redirects(Router::new())
         .route(BASE, get(root_redirect))
         .route(&path("/"), get(member::home))
         .route(&path("/einreichen"), get(member::submit))

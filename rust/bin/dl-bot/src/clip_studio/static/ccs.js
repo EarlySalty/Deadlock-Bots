@@ -172,7 +172,7 @@
   }
 
   async function submitUpload(form) {
-    const input = form.querySelector('input[type=file]')
+    const input = form.querySelector('input[type=file]:not([data-extra-upload])')
     const file = input && input.files && input.files[0]
     if (!file) return
     const button = form.querySelector('button')
@@ -181,12 +181,23 @@
     progress.hidden = false
     progress.value = 0
     try {
+      const body = collect(form)
+      const keys = []
+      for (const extra of form.querySelectorAll('input[type=file][data-extra-upload]')) {
+        const extraFile = extra.files && extra.files[0]
+        if (!extraFile) continue
+        const extraState = await startUpload(extra.dataset.extraUpload, extraFile)
+        await sendChunks(extraFile, extraState, progress)
+        body[extra.dataset.field] = extraState.id
+        keys.push(extraState.key)
+      }
+      progress.value = 0
       const state = await startUpload(form.dataset.upload, file)
       await sendChunks(file, state, progress)
-      const body = collect(form)
       body.upload_id = state.id
+      keys.push(state.key)
       const data = await call('POST', form.dataset.finish, body)
-      if (data.ok) storeSet(state.key, null)
+      if (data.ok) keys.forEach((key) => storeSet(key, null))
       apply(data, form)
     } catch (error) {
       toast(error.message, true)

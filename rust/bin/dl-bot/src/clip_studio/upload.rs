@@ -18,12 +18,16 @@ use super::{ApiResult, Fail, Shared, Studio};
 pub const CHUNK_MAX: usize = 8 * 1024 * 1024;
 const CHUNK_HASH_HEADER: &str = "x-chunk-sha256";
 const CLIP_EXTENSIONS: [&str; 4] = ["mp4", "mov", "webm", "mkv"];
+const THUMBNAIL_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
+const THUMBNAIL_STORED: [&str; 2] = ["jpg", "png"];
+pub const THUMBNAIL_MAX: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UploadKind {
     Clip,
     Final,
+    Thumbnail,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +106,7 @@ fn extension(kind: UploadKind, name: &str) -> Option<String> {
     match kind {
         UploadKind::Clip if CLIP_EXTENSIONS.contains(&ext.as_str()) => Some(ext),
         UploadKind::Final if ext == "mp4" => Some(ext),
+        UploadKind::Thumbnail if THUMBNAIL_EXTENSIONS.contains(&ext.as_str()) => Some(ext),
         _ => None,
     }
 }
@@ -140,7 +145,14 @@ async fn owned(studio: &Studio, id: &str, owner: u64) -> ApiResult<Sidecar> {
 fn required_action(kind: UploadKind) -> Action {
     match kind {
         UploadKind::Clip => Action::Submit,
-        UploadKind::Final => Action::Publish,
+        UploadKind::Final | UploadKind::Thumbnail => Action::Publish,
+    }
+}
+
+fn size_limit(studio: &Studio, kind: UploadKind) -> u64 {
+    match kind {
+        UploadKind::Thumbnail => THUMBNAIL_MAX.min(studio.cfg.max_upload_bytes),
+        UploadKind::Clip | UploadKind::Final => studio.cfg.max_upload_bytes,
     }
 }
 
@@ -167,14 +179,16 @@ pub async fn start(
         Fail::bad_request(match request.kind {
             UploadKind::Clip => "Bitte eine Videodatei im Format MP4, MOV, WebM oder MKV wählen.",
             UploadKind::Final => "Das fertige Video muss eine MP4-Datei sein.",
+            UploadKind::Thumbnail => "Das Vorschaubild muss eine JPG- oder PNG-Datei sein.",
         })
     })?;
-    if request.size == 0 || request.size > studio.cfg.max_upload_bytes {
+    let limit = size_limit(&studio, request.kind);
+    if request.size == 0 || request.size > limit {
         return Err(Fail::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
                 "Die Datei ist zu groß. Erlaubt sind bis zu {} MB.",
-                studio.cfg.max_upload_bytes / (1024 * 1024)
+                limit / (1024 * 1024)
             ),
         ));
     }
@@ -307,6 +321,66 @@ pub async fn finish(
         path: data_path(studio, id),
         ext: sidecar.ext,
     })
+}
+
+fn image_extension(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else {
+        None
+    }
+}
+
+async fn file_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::with_capacity(8);
+    tokio::fs::File::open(path)
+        .await?
+        .take(8)
+        .read_to_end(&mut head)
+        .await?;
+    Ok(head)
+}
+
+pub async fn finish_thumbnail(studio: &Studio, id: &str, owner: u64) -> ApiResult<Finished> {
+    let finished = finish(studio, id, owner, UploadKind::Thumbnail).await?;
+    let head = file_head(&finished.path)
+        .await
+        .map_err(|_| Fail::internal())?;
+    let Some(ext) = image_extension(&head) else {
+        let _ = tokio::fs::remove_file(&finished.path).await;
+        return Err(Fail::bad_request(
+            "Das Vorschaubild ist kein gültiges JPG- oder PNG-Bild.",
+        ));
+    };
+    Ok(Finished {
+        path: finished.path,
+        ext: ext.to_string(),
+    })
+}
+
+pub fn thumbnail_relative(final_relative: &str, ext: &str) -> String {
+    let stem = Path::new(final_relative).with_extension("");
+    format!("{}.thumb.{ext}", stem.display())
+}
+
+pub fn thumbnail_candidates(final_relative: &str) -> Vec<String> {
+    THUMBNAIL_STORED
+        .iter()
+        .map(|ext| thumbnail_relative(final_relative, ext))
+        .collect()
+}
+
+pub async fn existing_thumbnail(studio: &Studio, final_relative: &str) -> Option<PathBuf> {
+    for relative in thumbnail_candidates(final_relative) {
+        let path = studio.cfg.storage_root.join(relative);
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub async fn sweep_stale(studio: &Studio, max_age_secs: i64) {

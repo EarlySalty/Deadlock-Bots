@@ -116,3 +116,28 @@ Request `{"broadcaster_id": "12345"}`. Same rules as the member withdraw in `sto
 ### Thumbnail for YouTube uploads
 
 `POST /internal/ccs/youtube/uploads` gets an optional `thumbnail_url` (`http://127.0.0.1:<broker port>/internal/master/v1/ccs/media/{publication_id}/thumbnail`, same token, served under the same state rule as the video). When present, the TB sets it as the video thumbnail after the upload and before reporting `done`; a thumbnail failure is reported as `failed` with `error: "thumbnail"`. The owner uploads the thumbnail with the final MP4 in the Clip Studio (PLAN section 3 `upload.rs`).
+
+### C. Implementation notes from DB-D (binding for TB-B)
+
+- Clip list:
+  - `created_at` is the Twitch clip creation time sent with `POST /clips` (new column `clips.source_created_at`). For clips imported before that column existed it falls back to the import time.
+  - `imported_at` is the import time.
+  - Real clip states: `processing`, `quarantine`, `ready`, `blocked`, `withdrawn`, `published`. Erased clips are not listed.
+  - `state_reason` is set only for `blocked` clips the pipeline rejected: `download_failed`, `file_missing`, `probe_failed`, `below_720p`, `malware`, `malware_reputation`. Otherwise it is `null`, including for clips a moderator blocked.
+  - `url` can be `null`.
+- `next` is an opaque string (`<micros>_<id>`). Pass it back unchanged as `before`. A malformed `before` gets `400 before`. A missing or non-digit `broadcaster_id` gets `400 broadcaster_id`.
+- Usages:
+  - Real publication states: `uploading`, `private`, `scheduled`, `public`, `failed`, `cleaned`.
+  - `title` is the project title and is `null` once the project row is gone.
+  - `youtube_url` is set only for `public` usages, otherwise `null`.
+  - Usages are ordered newest publication first.
+- Poster: always `image/jpeg`, `Cache-Control: private, max-age=300`. `404 not_found` when the clip is foreign, unknown or erased, or no poster file exists.
+- Withdraw:
+  - Allowed from `processing`, `quarantine`, `ready` and `blocked`.
+  - An already withdrawn clip of that broadcaster answers `200 {"ok":true,"state":"withdrawn"}` (idempotent).
+  - A `published` clip answers `409 not_withdrawable`.
+- None of the three routes are gated by the kill switch.
+- Thumbnail:
+  - `thumbnail_url` is present only when the owner uploaded one (JPEG or PNG, at most 2 MB, magic bytes checked).
+  - The route serves `image/jpeg` or `image/png` and answers `404 not_found` outside `uploading` and `private`.
+  - The thumbnail is deleted together with the final MP4 by the retention sweep.

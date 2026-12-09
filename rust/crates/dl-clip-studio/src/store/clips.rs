@@ -1,5 +1,8 @@
 use super::{audit, cas_miss, page};
-use crate::model::{Clip, ClipState, MediaFacts, NewClip, Page, PoolFilter, SubjectKind};
+use crate::model::{
+    BroadcasterClip, BroadcasterPage, Clip, ClipCursor, ClipState, ClipUsage, MediaFacts, NewClip,
+    Page, PoolFilter, SubjectKind,
+};
 use crate::{privacy, Error, Result, PAGE_SIZE};
 use sqlx::PgPool;
 
@@ -27,8 +30,9 @@ pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
     }
     let inserted: std::result::Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "INSERT INTO clip_studio.clips (guild_id, source_kind, source_url, external_id,
-             creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, state)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, c.id, 'processing'
+             creator_discord_id, broadcaster_id, credit_name, profile_url, consent_id, state,
+             source_created_at)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, c.id, 'processing', $10
            FROM clip_studio.consents c
           WHERE c.id = $9 AND c.revoked_at IS NULL
             AND ((c.subject_kind = 'discord' AND c.subject_id = $5::text)
@@ -44,6 +48,7 @@ pub async fn insert(pool: &PgPool, clip: &NewClip) -> Result<i64> {
     .bind(&clip.credit_name)
     .bind(&clip.profile_url)
     .bind(clip.consent_id)
+    .bind(clip.source_created_at)
     .fetch_optional(&mut *tx)
     .await;
     let id = match inserted {
@@ -171,6 +176,35 @@ pub async fn withdraw(pool: &PgPool, id: i64, creator_discord_id: i64) -> Result
         .ok_or(Error::NotFound)
 }
 
+pub async fn withdraw_by_broadcaster(pool: &PgPool, id: i64, broadcaster_id: &str) -> Result<Clip> {
+    let sql = format!(
+        "UPDATE clip_studio.clips SET state = 'withdrawn', revision = revision + 1
+          WHERE id = $1 AND broadcaster_id = $2
+            AND state IN ('processing', 'quarantine', 'ready', 'blocked')
+          RETURNING {COLUMNS}"
+    );
+    let updated: Option<Clip> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(broadcaster_id)
+        .fetch_optional(pool)
+        .await?;
+    if let Some(clip) = updated {
+        return Ok(clip);
+    }
+    let sql =
+        format!("SELECT {COLUMNS} FROM clip_studio.clips WHERE id = $1 AND broadcaster_id = $2");
+    let current: Option<Clip> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(broadcaster_id)
+        .fetch_optional(pool)
+        .await?;
+    match current {
+        None => Err(Error::NotFound),
+        Some(clip) if clip.state == ClipState::Withdrawn.as_str() => Ok(clip),
+        Some(_) => Err(Error::Conflict),
+    }
+}
+
 pub async fn get(pool: &PgPool, id: i64) -> Result<Clip> {
     let sql = format!("SELECT {COLUMNS} FROM clip_studio.clips WHERE id = $1");
     sqlx::query_as(&sql)
@@ -217,6 +251,63 @@ pub async fn list_by_creator(
         .fetch_all(pool)
         .await?;
     Ok(page(rows, |clip: &Clip| clip.id))
+}
+
+pub async fn list_by_broadcaster(
+    pool: &PgPool,
+    broadcaster_id: &str,
+    before: Option<ClipCursor>,
+) -> Result<BroadcasterPage> {
+    let mut rows: Vec<BroadcasterClip> = sqlx::query_as(
+        "SELECT c.id, c.source_url,
+                COALESCE(c.source_created_at, c.submitted_at) AS created_at,
+                c.submitted_at AS imported_at, c.state,
+                CASE WHEN c.state = 'blocked' THEN
+                    (SELECT a.detail->>'reason' FROM clip_studio.audit a
+                      WHERE a.action = 'clip_rejected' AND a.target = 'clip:' || c.id
+                      ORDER BY a.id DESC LIMIT 1)
+                END AS state_reason
+           FROM clip_studio.clips c
+          WHERE c.broadcaster_id = $1 AND c.state <> 'erased'
+            AND ($2::timestamptz IS NULL
+              OR (COALESCE(c.source_created_at, c.submitted_at), c.id) < ($2, $3))
+          ORDER BY COALESCE(c.source_created_at, c.submitted_at) DESC, c.id DESC
+          LIMIT $4",
+    )
+    .bind(broadcaster_id)
+    .bind(before.map(|cursor| cursor.created_at))
+    .bind(before.map_or(0, |cursor| cursor.id))
+    .bind(PAGE_SIZE + 1)
+    .fetch_all(pool)
+    .await?;
+    let limit = usize::try_from(PAGE_SIZE).unwrap_or(50);
+    let next = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last().map(|clip| ClipCursor {
+            created_at: clip.created_at,
+            id: clip.id,
+        })
+    } else {
+        None
+    };
+    let ids: Vec<i64> = rows.iter().map(|clip| clip.id).collect();
+    let usages: Vec<ClipUsage> = sqlx::query_as(
+        "SELECT i.clip_id, p.id AS publication_id, pr.title, p.state, p.video_id
+           FROM clip_studio.publication_items i
+           JOIN clip_studio.publications p ON p.id = i.publication_id
+           LEFT JOIN clip_studio.projects pr ON pr.id = p.project_id
+          WHERE i.clip_id = ANY($1)
+          ORDER BY p.id DESC",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    for usage in usages {
+        if let Some(clip) = rows.iter_mut().find(|clip| clip.id == usage.clip_id) {
+            clip.usages.push(usage);
+        }
+    }
+    Ok(BroadcasterPage { clips: rows, next })
 }
 
 pub async fn reject_processing(

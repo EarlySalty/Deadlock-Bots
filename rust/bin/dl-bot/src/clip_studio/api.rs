@@ -182,6 +182,7 @@ async fn submit_link(
             credit_name: viewer.session.name(),
             profile_url: None,
             consent_id,
+            source_created_at: None,
         },
     )
     .await?;
@@ -234,6 +235,7 @@ async fn submit_upload(
             credit_name: viewer.session.name(),
             profile_url: None,
             consent_id,
+            source_created_at: None,
         },
     )
     .await;
@@ -613,6 +615,8 @@ struct PublicationBody {
     project_id: i64,
     project_rev: i64,
     upload_id: String,
+    #[serde(default)]
+    thumbnail_upload_id: Option<String>,
 }
 
 async fn create_publication(
@@ -621,20 +625,38 @@ async fn create_publication(
     Json(body): Json<PublicationBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Publish, Bucket::Write).await?;
-    let finished = upload::finish(
-        &studio,
-        &body.upload_id,
-        viewer.session.user_id,
-        UploadKind::Final,
-    )
-    .await?;
+    let owner = viewer.session.user_id;
+    let thumbnail = match body
+        .thumbnail_upload_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => Some(upload::finish_thumbnail(&studio, id, owner).await?),
+        None => None,
+    };
+    let finished = match upload::finish(&studio, &body.upload_id, owner, UploadKind::Final).await {
+        Ok(finished) => finished,
+        Err(fail) => {
+            discard(thumbnail.as_ref().map(|thumb| thumb.path.clone())).await;
+            return Err(fail);
+        }
+    };
     let relative = format!("finals/{}.mp4", body.upload_id);
-    tokio::fs::rename(&finished.path, studio.cfg.storage_root.join(&relative))
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "Clip Studio: finales Video nicht übernommen");
-            Fail::internal()
-        })?;
+    let thumbnail_relative = thumbnail
+        .as_ref()
+        .map(|thumb| upload::thumbnail_relative(&relative, &thumb.ext));
+    let stored = adopt_final(
+        &studio,
+        &finished,
+        &relative,
+        thumbnail.as_ref().zip(thumbnail_relative.as_deref()),
+    )
+    .await;
+    if let Err(fail) = stored {
+        discard(thumbnail.as_ref().map(|thumb| thumb.path.clone())).await;
+        discard(Some(finished.path.clone())).await;
+        return Err(fail);
+    }
     let created = publications::create(
         &studio.pool,
         body.project_id,
@@ -646,7 +668,8 @@ async fn create_publication(
     let publication = match created {
         Ok(publication) => publication,
         Err(error) => {
-            let _ = tokio::fs::remove_file(studio.cfg.storage_root.join(&relative)).await;
+            discard(Some(studio.cfg.storage_root.join(&relative))).await;
+            discard(thumbnail_relative.map(|path| studio.cfg.storage_root.join(path))).await;
             return Err(error.into());
         }
     };
@@ -658,6 +681,35 @@ async fn create_publication(
         .toast("Video übernommen. Der Upload zu YouTube läuft.")
         .reload()
         .done()
+}
+
+async fn discard(path: Option<std::path::PathBuf>) {
+    if let Some(path) = path {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+async fn adopt_final(
+    studio: &Studio,
+    finished: &upload::Finished,
+    relative: &str,
+    thumbnail: Option<(&upload::Finished, &str)>,
+) -> ApiResult<()> {
+    let root = &studio.cfg.storage_root;
+    tokio::fs::rename(&finished.path, root.join(relative))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Clip Studio: finales Video nicht übernommen");
+            Fail::internal()
+        })?;
+    if let Some((thumb, thumb_relative)) = thumbnail {
+        if let Err(error) = tokio::fs::rename(&thumb.path, root.join(thumb_relative)).await {
+            tracing::error!(%error, "Clip Studio: Vorschaubild nicht übernommen");
+            discard(Some(root.join(relative))).await;
+            return Err(Fail::internal());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

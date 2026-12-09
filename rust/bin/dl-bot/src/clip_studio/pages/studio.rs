@@ -264,6 +264,9 @@ pub async fn publish(
                     input type="hidden" name="project_rev" value=(project.revision) data-int;
                     label for="final-file" { "Fertiges Video" }
                     input id="final-file" type="file" name="file" required accept="video/mp4";
+                    label for="final-thumbnail" { "Vorschaubild (optional)" }
+                    input id="final-thumbnail" type="file" name="thumbnail" accept="image/jpeg,image/png" data-extra-upload="thumbnail" data-field="thumbnail_upload_id" aria-describedby="final-thumbnail-hint";
+                    p id="final-thumbnail-hint" class="ccs-meta" { "JPG oder PNG, höchstens 2 MB. Ideal sind 1280 × 720 Pixel. YouTube zeigt es als Titelbild des Videos." }
                     progress class="ccs-progress" max="100" value="0" hidden {}
                     button class="ccs-btn ccs-btn-primary" { "Hochladen und an YouTube übergeben" }
                 }

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::jobs::{self, kind};
 use super::media::Outcome;
-use super::Studio;
+use super::{upload, Studio};
 
 const TOKEN_HEADER: &str = "X-Internal-Token";
 const YOUTUBE_CATEGORY_GAMING: &str = "20";
@@ -25,6 +25,8 @@ pub struct UploadRequest {
     pub category_id: &'static str,
     pub privacy: &'static str,
     pub made_for_kids: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,12 @@ async fn build_request(
         .await
         .map_err(|e| e.to_string())?
         .len();
+    let thumbnail_url = upload::existing_thumbnail(studio, path).await.map(|_| {
+        format!(
+            "{}/internal/master/v1/ccs/media/{}/thumbnail",
+            studio.cfg.broker_base, publication.id
+        )
+    });
     Ok(UploadRequest {
         publication_id: publication.id,
         media_url: format!(
@@ -117,6 +125,7 @@ async fn build_request(
         category_id: YOUTUBE_CATEGORY_GAMING,
         privacy: "private",
         made_for_kids: false,
+        thumbnail_url,
     })
 }
 

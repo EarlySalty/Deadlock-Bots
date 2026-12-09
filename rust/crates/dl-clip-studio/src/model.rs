@@ -165,6 +165,54 @@ pub struct Clip {
     pub revision: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: i64,
+}
+
+impl ClipCursor {
+    pub fn encode(&self) -> String {
+        format!("{}_{}", self.created_at.timestamp_micros(), self.id)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (micros, id) = raw.split_once('_')?;
+        Some(Self {
+            created_at: DateTime::from_timestamp_micros(micros.parse().ok()?)?,
+            id: id.parse().ok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ClipUsage {
+    #[serde(skip)]
+    pub clip_id: i64,
+    pub publication_id: i64,
+    pub title: Option<String>,
+    pub state: String,
+    pub video_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct BroadcasterClip {
+    pub id: i64,
+    pub source_url: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub imported_at: DateTime<Utc>,
+    pub state: String,
+    pub state_reason: Option<String>,
+    #[sqlx(skip)]
+    pub usages: Vec<ClipUsage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BroadcasterPage {
+    pub clips: Vec<BroadcasterClip>,
+    pub next: Option<ClipCursor>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewClip {
     pub guild_id: i64,
@@ -176,6 +224,7 @@ pub struct NewClip {
     pub credit_name: String,
     pub profile_url: Option<String>,
     pub consent_id: i64,
+    pub source_created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]

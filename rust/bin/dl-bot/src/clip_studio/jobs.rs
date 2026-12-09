@@ -207,6 +207,17 @@ async fn remove(path: Option<std::path::PathBuf>) -> bool {
     }
 }
 
+async fn remove_thumbnails(studio: &Studio, final_relative: Option<&str>) -> bool {
+    let Some(final_relative) = final_relative else {
+        return true;
+    };
+    let mut all = true;
+    for relative in upload::thumbnail_candidates(final_relative) {
+        all &= remove(stored_path(studio, &relative)).await;
+    }
+    all
+}
+
 async fn sweep(studio: &Studio) {
     let now = Utc::now();
     let snapshot = match retention_store::load_snapshot(&studio.pool).await {
@@ -239,7 +250,7 @@ async fn sweep(studio: &Studio) {
         if file.as_ref().is_some_and(Option::is_none) {
             continue;
         }
-        if remove(file.flatten()).await {
+        if remove_thumbnails(studio, due.path.as_deref()).await && remove(file.flatten()).await {
             if let Err(error) = retention_store::confirm_final_deleted(&studio.pool, due.id).await {
                 tracing::error!(%error, publication_id = due.id, "Clip Studio: Löschung nicht bestätigt");
             }
