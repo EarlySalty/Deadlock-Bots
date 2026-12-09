@@ -1,0 +1,374 @@
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use dl_clip_studio::model::{Action, ClipState, PoolFilter, ProjectState, SourceKind};
+use dl_clip_studio::store::{clips, projects, publications};
+use maud::{html, Markup};
+use serde::Deserialize;
+use serenity::all::{ChannelType, GuildId};
+
+use super::fragments::{self, api};
+use super::{berlin_date, gate, path, Ctx, Nav};
+use crate::clip_studio::{Shared, Studio};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PoolQuery {
+    pub state: Option<String>,
+    pub source: Option<String>,
+    pub before: Option<i64>,
+}
+
+const STATE_FILTERS: [(&str, &str); 6] = [
+    ("", "Alle"),
+    ("quarantine", "Wartet auf Moderation"),
+    ("ready", "Bereit"),
+    ("processing", "Wird geprüft"),
+    ("blocked", "Abgelehnt"),
+    ("published", "Im Video"),
+];
+
+const SOURCE_FILTERS: [(&str, &str); 5] = [
+    ("", "Alle Quellen"),
+    ("file", "Upload"),
+    ("twitch", "Twitch"),
+    ("medal", "Medal"),
+    ("youtube", "YouTube"),
+];
+
+fn select(name: &str, label: &str, options: &[(&str, &str)], current: &str) -> Markup {
+    html! {
+        label class="ccs-field" {
+            span { (label) }
+            select name=(name) {
+                @for (value, text) in options {
+                    option value=(value) selected[*value == current] { (text) }
+                }
+            }
+        }
+    }
+}
+
+pub async fn pool(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<PoolQuery>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path("/studio");
+    let viewer = match gate(&ctx.access, Action::ViewPool, &here) {
+        Ok(viewer) => viewer.clone(),
+        Err(markup) => return ctx.page("Studio", Nav::Studio, &here, markup),
+    };
+    let state = query.state.clone().unwrap_or_default();
+    let source = query.source.clone().unwrap_or_default();
+    let filter = PoolFilter {
+        state: ClipState::parse(&state),
+        source_kind: SourceKind::parse(&source),
+        before_id: query.before,
+    };
+    let page = match clips::list_pool(&ctx.studio.pool, ctx.studio.guild_id(), &filter).await {
+        Ok(page) => page,
+        Err(error) => return ctx.fail(error),
+    };
+    let open_projects = if viewer.can(Action::BuildProject) {
+        match projects::list(&ctx.studio.pool, ctx.studio.guild_id(), None).await {
+            Ok(page) => page.rows,
+            Err(error) => return ctx.fail(error),
+        }
+    } else {
+        Vec::new()
+    };
+    let next = page.next_before_id.map(|before| {
+        let mut params = url::form_urlencoded::Serializer::new(String::new());
+        if !state.is_empty() {
+            params.append_pair("state", &state);
+        }
+        if !source.is_empty() {
+            params.append_pair("source", &source);
+        }
+        params.append_pair("before", &before.to_string());
+        format!("{here}?{}", params.finish())
+    });
+    let body = html! {
+        div class="ccs-head" {
+            h1 { "Studio" }
+            @if viewer.can(Action::BuildProject) {
+                form class="ccs-inline" data-api=(format!("POST {}", api("/projects"))) {
+                    label class="ccs-sr" for="new-project" { "Titel für neues Projekt" }
+                    input id="new-project" name="title" required maxlength="100" placeholder="Titel für neues Projekt";
+                    button class="ccs-btn ccs-btn-primary" { "Projekt anlegen" }
+                }
+            }
+        }
+        @if !open_projects.is_empty() {
+            section class="ccs-panel" {
+                h2 { "Projekte" }
+                ul class="ccs-list" {
+                    @for project in &open_projects {
+                        li class="ccs-row" {
+                            a class="ccs-grow" href=(path(&format!("/studio/projekte/{}", project.id))) { strong { (project.title) } }
+                            span class="ccs-meta" { (project_state(&project.state)) " · " (berlin_date(project.updated_at)) }
+                        }
+                    }
+                }
+            }
+        }
+        form class="ccs-filters" method="get" action=(here) {
+            (select("state", "Status", &STATE_FILTERS, &state))
+            (select("source", "Quelle", &SOURCE_FILTERS, &source))
+            button class="ccs-btn" { "Filtern" }
+        }
+        @if page.rows.is_empty() {
+            p class="ccs-empty" { "Keine Clips für diesen Filter." }
+        } @else {
+            div class="ccs-grid" data-live="clip" {
+                @for clip in &page.rows { (fragments::clip_card(clip, &viewer)) }
+            }
+            @if let Some(next) = next {
+                p { a class="ccs-btn ccs-btn-quiet" href=(next) { "Ältere Clips" } }
+            }
+        }
+        (bulk_bar(&viewer, &open_projects))
+    };
+    ctx.page("Studio", Nav::Studio, &here, body)
+}
+
+fn project_state(state: &str) -> &'static str {
+    match ProjectState::parse(state) {
+        Some(ProjectState::Open) => "In Arbeit",
+        Some(ProjectState::Completed) => "Fertig zum Veröffentlichen",
+        Some(ProjectState::Published) => "Veröffentlicht",
+        None => "Unbekannt",
+    }
+}
+
+fn bulk_bar(
+    viewer: &super::super::auth::Viewer,
+    open_projects: &[dl_clip_studio::model::Project],
+) -> Markup {
+    let editable: Vec<_> = open_projects
+        .iter()
+        .filter(|project| project.state == ProjectState::Open.as_str())
+        .collect();
+    html! {
+        form id="ccs-bulk" class="ccs-bulk" data-api=(format!("POST {}", api("/clips/bulk"))) data-bulk {
+            span class="ccs-bulk-count" aria-live="polite" { "0 ausgewählt" }
+            @if viewer.can(Action::Moderate) {
+                button class="ccs-btn" name="action" value="ready" { "Freigeben" }
+                button class="ccs-btn ccs-btn-danger" name="action" value="blocked" { "Ablehnen" }
+            }
+            @if viewer.can(Action::BuildProject) && !editable.is_empty() {
+                label class="ccs-sr" for="bulk-project" { "Projekt" }
+                select id="bulk-project" name="project_id" data-int {
+                    @for project in &editable { option value=(project.id) { (project.title) } }
+                }
+                button class="ccs-btn ccs-btn-primary" name="action" value="add" { "Zum Projekt" }
+            }
+        }
+    }
+}
+
+pub async fn project(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/projekte/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::BuildProject, &here) {
+        return ctx.page("Projekt", Nav::Studio, &here, markup);
+    }
+    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
+        Ok(found) => found,
+        Err(error) => return ctx.fail(error),
+    };
+    let open = project.state == ProjectState::Open.as_str();
+    let body = html! {
+        p { a href=(path("/studio")) { "Zurück zum Studio" } }
+        h1 { (project.title) }
+        p class="ccs-meta" { (project_state(&project.state)) }
+        @if open {
+            section class="ccs-panel" {
+                h2 { "Projekt bearbeiten" }
+                form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/projects/{id}")))) {
+                    input type="hidden" name="rev" value=(project.revision) data-int data-rev;
+                    label for="project-title" { "Titel" }
+                    input id="project-title" name="title" required maxlength="100" value=(project.title);
+                    label for="project-intro" { "Einleitung für die Videobeschreibung" }
+                    textarea id="project-intro" name="intro" rows="3" maxlength="1000" { (project.intro.as_deref().unwrap_or_default()) }
+                    button class="ccs-btn" { "Speichern" }
+                }
+            }
+        }
+        (fragments::project_items(&project, &items, open))
+        section class="ccs-panel" {
+            h2 { "Weiter" }
+            div class="ccs-inline" {
+                @if !items.is_empty() {
+                    a class="ccs-btn" href=(api(&format!("/projects/{id}/export.zip"))) { "Schnittpaket herunterladen" }
+                }
+                @if open && !items.is_empty() {
+                    form data-api=(format!("POST {}", api(&format!("/projects/{id}/complete")))) data-confirm="Projekt abschließen? Danach ist die Reihenfolge fest." {
+                        input type="hidden" name="rev" value=(project.revision) data-int data-rev;
+                        button class="ccs-btn ccs-btn-primary" { "Projekt abschließen" }
+                    }
+                }
+                @if !open {
+                    a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/veroeffentlichen/{id}"))) { "Veröffentlichen" }
+                }
+            }
+        }
+    };
+    ctx.page(&project.title, Nav::Studio, &here, body)
+}
+
+pub async fn publish(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/veroeffentlichen/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::Publish, &here) {
+        return ctx.page("Veröffentlichen", Nav::Studio, &here, markup);
+    }
+    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
+        Ok(found) => found,
+        Err(error) => return ctx.fail(error),
+    };
+    let latest = match publications::latest_for_project(&ctx.studio.pool, id).await {
+        Ok(latest) => latest,
+        Err(error) => return ctx.fail(error),
+    };
+    let retry = latest
+        .as_ref()
+        .is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
+    let blocked: Vec<i64> = items
+        .iter()
+        .filter(|item| !item.consent_active)
+        .map(|item| item.clip_id)
+        .collect();
+    let body = html! {
+        p { a href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
+        h1 { "Veröffentlichen: " (project.title) }
+        @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
+        @if project.state == ProjectState::Completed.as_str() && retry {
+            section class="ccs-panel" {
+                h2 { "Fertiges Video hochladen" }
+                @if !blocked.is_empty() {
+                    p class="ccs-callout" { "Für diese Clips gibt es keine gültige Zustimmung mehr: " (blocked.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ")) ". Bitte das Video ohne sie neu schneiden." }
+                }
+                p class="ccs-meta" { "MP4-Datei. Das Video geht zuerst privat zu YouTube und wird erst zum geplanten Zeitpunkt öffentlich." }
+                form class="ccs-stack" data-upload="final" data-finish=(api("/publications")) {
+                    input type="hidden" name="project_id" value=(project.id) data-int;
+                    input type="hidden" name="project_rev" value=(project.revision) data-int;
+                    label for="final-file" { "Fertiges Video" }
+                    input id="final-file" type="file" name="file" required accept="video/mp4";
+                    progress class="ccs-progress" max="100" value="0" hidden {}
+                    button class="ccs-btn ccs-btn-primary" { "Hochladen und an YouTube übergeben" }
+                }
+            }
+        } @else if project.state == ProjectState::Open.as_str() {
+            p class="ccs-callout" { "Schließe das Projekt zuerst ab." }
+        }
+        @if let Some(url) = &ctx.studio.cfg.tb_dashboard_url {
+            p class="ccs-meta" { "YouTube-Konto und Kanal verwaltest du im " a href=(url) { "Partner-Dashboard" } "." }
+        }
+    };
+    ctx.page("Veröffentlichen", Nav::Studio, &here, body)
+}
+
+struct GuildChoices {
+    roles: Vec<(i64, String)>,
+    channels: Vec<(i64, String)>,
+}
+
+fn guild_choices(studio: &Studio) -> GuildChoices {
+    let Some(guild) = studio
+        .adapter
+        .cache()
+        .guild(GuildId::new(studio.cfg.guild_id.max(1)))
+    else {
+        return GuildChoices {
+            roles: Vec::new(),
+            channels: Vec::new(),
+        };
+    };
+    let mut roles: Vec<(i64, String)> = guild
+        .roles
+        .values()
+        .filter(|role| !role.managed && role.id.get() != studio.cfg.guild_id)
+        .filter_map(|role| {
+            i64::try_from(role.id.get())
+                .ok()
+                .map(|id| (id, role.name.clone()))
+        })
+        .collect();
+    roles.sort_by_key(|role| role.1.to_lowercase());
+    let mut channels: Vec<(i64, String)> = guild
+        .channels
+        .values()
+        .filter(|channel| matches!(channel.kind, ChannelType::Text | ChannelType::News))
+        .filter_map(|channel| {
+            i64::try_from(channel.id.get())
+                .ok()
+                .map(|id| (id, format!("#{}", channel.name)))
+        })
+        .collect();
+    channels.sort_by(|a, b| a.1.cmp(&b.1));
+    GuildChoices { roles, channels }
+}
+
+fn id_select(name: &str, label: &str, options: &[(i64, String)], current: Option<i64>) -> Markup {
+    html! {
+        label class="ccs-field" {
+            span { (label) }
+            select name=(name) data-int {
+                option value="" { "Nicht gesetzt" }
+                @for (id, text) in options {
+                    option value=(id) selected[current == Some(*id)] { (text) }
+                }
+            }
+        }
+    }
+}
+
+pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path("/studio/einstellungen");
+    if let Err(markup) = gate(&ctx.access, Action::Configure, &here) {
+        return ctx.page("Einstellungen", Nav::Settings, &here, markup);
+    }
+    let settings = ctx.studio.settings();
+    let choices = guild_choices(&ctx.studio);
+    let body = html! {
+        h1 { "Einstellungen" }
+        form class="ccs-stack ccs-panel" data-api=(format!("POST {}", api("/settings"))) {
+            input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
+            label class="ccs-check" {
+                input type="checkbox" name="enabled" value="true" checked[settings.enabled];
+                span { "Clip Studio aktiv (Einreichungen, Discord-Posts und Veröffentlichungen)" }
+            }
+            h2 { "Rollen" }
+            (id_select("cutter_role_id", "Cutter-Rolle", &choices.roles, settings.cutter_role_id))
+            (id_select("mod_role_id", "Moderationsrolle", &choices.roles, settings.mod_role_id))
+            h2 { "Kanäle" }
+            (id_select("submit_channel_id", "Kanal für das Einreichen-Panel", &choices.channels, settings.submit_channel_id))
+            (id_select("announce_channel_id", "Kanal für Ankündigungen und Ergebnisse", &choices.channels, settings.announce_channel_id))
+            (id_select("team_channel_id", "Team-Kanal für neue Clips", &choices.channels, settings.team_channel_id))
+            h2 { "Texte" }
+            label for="community-name" { "Name der Community" }
+            input id="community-name" name="community_name" maxlength="80" value=(settings.community_name.clone().unwrap_or_default());
+            label for="pitch" { "Kurzer Aufruf zum Einreichen" }
+            textarea id="pitch" name="pitch" rows="3" maxlength="500" { (settings.pitch.clone().unwrap_or_default()) }
+            label for="invite-url" { "Einladungslink für die Videobeschreibung" }
+            input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
+            label for="hashtags" { "Hashtags, durch Komma getrennt" }
+            input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
+            p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
+            input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
+            button class="ccs-btn ccs-btn-primary" { "Speichern" }
+        }
+    };
+    ctx.page("Einstellungen", Nav::Settings, &here, body)
+}

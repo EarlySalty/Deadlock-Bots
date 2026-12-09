@@ -1,0 +1,243 @@
+use std::collections::BTreeSet;
+
+use dl_clip_studio::model::{ClipState, PublicationState};
+use dl_clip_studio::store::{clips, publications};
+use dl_clip_studio::voting;
+use dl_discord::dm_gate::DmIntent;
+use serde_json::{json, Map, Value};
+
+use super::media::Outcome;
+use super::Studio;
+
+const DM_FEATURE: &str = "clip_studio_creator";
+const CHANNEL_MISSING: &str = "Kanal nicht eingestellt";
+
+fn link_button(label: &str, url: &str) -> Value {
+    json!({ "type": 2, "style": 5, "label": label, "url": url })
+}
+
+fn message(content: String, buttons: Vec<(&str, String)>) -> Map<String, Value> {
+    let mut body = Map::new();
+    body.insert("content".into(), Value::String(content));
+    body.insert("allowed_mentions".into(), json!({ "parse": [] }));
+    if !buttons.is_empty() {
+        let row: Vec<Value> = buttons
+            .iter()
+            .map(|(label, url)| link_button(label, url))
+            .collect();
+        body.insert(
+            "components".into(),
+            json!([{ "type": 1, "components": row }]),
+        );
+    }
+    body
+}
+
+fn channel(id: Option<i64>) -> Option<u64> {
+    id.and_then(|id| u64::try_from(id).ok())
+        .filter(|id| *id > 0)
+}
+
+fn youtube_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+async fn post(
+    studio: &Studio,
+    channel_id: Option<i64>,
+    body: &Map<String, Value>,
+) -> Result<Outcome, String> {
+    let Some(channel_id) = channel(channel_id) else {
+        return Ok(Outcome::Retry(CHANNEL_MISSING.into()));
+    };
+    studio.adapter.send_raw_public(channel_id, body).await?;
+    Ok(Outcome::Done)
+}
+
+pub async fn announce(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+    let (publication, items) = match publications::get(&studio.pool, publication_id).await {
+        Ok(found) => found,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    if publication.state != PublicationState::Public.as_str() {
+        return Ok(Outcome::Done);
+    }
+    let Some(video_id) = publication.video_id.as_deref() else {
+        return Ok(Outcome::Done);
+    };
+    let settings = studio.settings();
+    let community = settings
+        .community_name
+        .clone()
+        .unwrap_or_else(|| "der Community".into());
+    let credits = items
+        .iter()
+        .map(|item| item.credit_name.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let content = format!(
+        "Das neue Community-Video von {community} ist online.\nMit Clips von: {credits}\n\nStimm bis {} für deinen Lieblingsclip ab.",
+        publication
+            .vote_closes_at
+            .map(super::pages::berlin_date)
+            .unwrap_or_default()
+    );
+    let body = message(
+        content,
+        vec![
+            ("Video ansehen", youtube_url(video_id)),
+            (
+                "Jetzt abstimmen",
+                studio
+                    .cfg
+                    .page_url(&format!("/abstimmung/{publication_id}")),
+            ),
+        ],
+    );
+    post(studio, settings.announce_channel_id, &body).await
+}
+
+pub async fn notify_creators(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+    let (publication, items) = match publications::get(&studio.pool, publication_id).await {
+        Ok(found) => found,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(video_id) = publication.video_id.as_deref() else {
+        return Ok(Outcome::Done);
+    };
+    let recipients: BTreeSet<i64> = items
+        .iter()
+        .filter_map(|item| item.creator_discord_id)
+        .collect();
+    for recipient in recipients {
+        let body = message(
+            "Dein Clip ist im neuen Community-Video gelandet. Danke fürs Einreichen.".to_string(),
+            vec![
+                ("Video ansehen", youtube_url(video_id)),
+                ("Meine Clips", studio.cfg.page_url("/meine-clips")),
+            ],
+        );
+        if let Err(error) = studio
+            .adapter
+            .send_raw_dm_public(
+                &recipient.to_string(),
+                DmIntent::Proactive(DM_FEATURE),
+                &body,
+            )
+            .await
+        {
+            tracing::info!(%error, publication_id, "Clip Studio: Creator-DM nicht zugestellt");
+        }
+    }
+    Ok(Outcome::Done)
+}
+
+pub async fn post_result(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+    let (publication, items) = match publications::get(&studio.pool, publication_id).await {
+        Ok(found) => found,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    if publication.vote_result_posted_at.is_some()
+        || publication.state != PublicationState::Public.as_str()
+    {
+        return Ok(Outcome::Done);
+    }
+    let ranked = voting::result(&studio.pool, publication_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let name_of = |clip_id: i64| {
+        items
+            .iter()
+            .find(|item| item.clip_id == clip_id)
+            .map(|item| item.credit_name.clone())
+            .unwrap_or_else(|| format!("Clip #{clip_id}"))
+    };
+    let lines: Vec<String> = ranked
+        .iter()
+        .map(|entry| {
+            let votes = if entry.votes == 1 {
+                "Stimme"
+            } else {
+                "Stimmen"
+            };
+            format!(
+                "{}. {} ({} {votes})",
+                entry.rank,
+                name_of(entry.clip_id),
+                entry.votes
+            )
+        })
+        .collect();
+    let content = if lines.is_empty() {
+        "Die Abstimmung zum Community-Video ist beendet. Diesmal wurde keine Stimme abgegeben."
+            .to_string()
+    } else {
+        format!(
+            "Die Abstimmung zum Community-Video ist beendet. Die Top 3:\n{}",
+            lines.join("\n")
+        )
+    };
+    let body = message(
+        content,
+        vec![(
+            "Ergebnis ansehen",
+            studio
+                .cfg
+                .page_url(&format!("/abstimmung/{publication_id}")),
+        )],
+    );
+    let outcome = post(studio, studio.settings().announce_channel_id, &body).await?;
+    if matches!(outcome, Outcome::Done) {
+        voting::mark_result_posted(&studio.pool, publication_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        studio
+            .events
+            .publish("publication", publication_id, publication.revision);
+    }
+    Ok(outcome)
+}
+
+pub async fn team_notify(studio: &Studio, clip_id: i64) -> Result<Outcome, String> {
+    let clip = match clips::get(&studio.pool, clip_id).await {
+        Ok(clip) => clip,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    let text = match ClipState::parse(&clip.state) {
+        Some(ClipState::Ready) => format!(
+            "Neuer Clip von {} ist bereit für das Studio.",
+            clip.credit_name
+        ),
+        Some(ClipState::Quarantine) => format!(
+            "Clip #{} von {} wartet auf Prüfung durch die Moderation.",
+            clip.id, clip.credit_name
+        ),
+        _ => return Ok(Outcome::Done),
+    };
+    let body = message(
+        text,
+        vec![("Im Studio öffnen", studio.cfg.page_url("/studio"))],
+    );
+    post(studio, studio.settings().team_channel_id, &body).await
+}
+
+pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, String> {
+    let settings = studio.settings();
+    if settings.submit_channel_id != Some(channel_id) {
+        return Ok(Outcome::Done);
+    }
+    let pitch = settings.pitch.clone().unwrap_or_else(|| {
+        "Reich deine besten Deadlock-Momente für das nächste Community-Video ein.".into()
+    });
+    let body = message(
+        format!("{pitch}\n\nEinreichen geht über die Website. Melde dich dort mit Discord an."),
+        vec![("Clip einreichen", studio.cfg.page_url("/einreichen"))],
+    );
+    post(studio, Some(channel_id), &body).await
+}

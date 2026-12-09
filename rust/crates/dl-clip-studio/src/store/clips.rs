@@ -218,3 +218,44 @@ pub async fn list_by_creator(
         .await?;
     Ok(page(rows, |clip: &Clip| clip.id))
 }
+
+pub async fn reject_processing(
+    pool: &PgPool,
+    id: i64,
+    expected_revision: i64,
+    reason: &str,
+) -> Result<Clip> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE clip_studio.clips SET state = 'blocked', media_delete_after = now(),
+             revision = revision + 1
+          WHERE id = $1 AND revision = $2 AND state = 'processing'
+          RETURNING {COLUMNS}"
+    );
+    let row: Option<Clip> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(clip) = row else {
+        return Err(cas_miss(&mut *tx, "clips", id).await?);
+    };
+    audit::record(
+        &mut *tx,
+        None,
+        "clip_rejected",
+        &format!("clip:{id}"),
+        &serde_json::json!({ "reason": reason }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(clip)
+}
+
+pub async fn processing_ids(pool: &PgPool) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, source_kind FROM clip_studio.clips WHERE state = 'processing' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?)
+}

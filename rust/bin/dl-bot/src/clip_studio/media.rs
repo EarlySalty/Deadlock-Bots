@@ -1,0 +1,476 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use dl_clip_studio::model::{Clip, ClipState, MediaFacts, SourceKind};
+use dl_clip_studio::store::clips;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use url::Url;
+
+use super::{upload, Studio};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
+pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
+
+#[derive(Debug)]
+pub enum Outcome {
+    Done,
+    Retry(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub kind: SourceKind,
+    pub external_id: String,
+    pub url: String,
+}
+
+fn twitch_clip(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match (host, segments.as_slice()) {
+        ("clips.twitch.tv", [slug]) => Some((*slug).to_string()),
+        ("www.twitch.tv" | "twitch.tv" | "m.twitch.tv", [_, "clip", slug]) => {
+            Some((*slug).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn medal_clip(url: &Url) -> Option<String> {
+    if !matches!(url.host_str()?, "medal.tv" | "www.medal.tv") {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let index = segments.iter().position(|segment| *segment == "clips")?;
+    segments.get(index + 1).map(|id| (*id).to_string())
+}
+
+fn youtube_video(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match (host, segments.as_slice()) {
+        ("youtu.be", [id]) => Some((*id).to_string()),
+        ("www.youtube.com" | "youtube.com" | "m.youtube.com", ["watch"]) => url
+            .query_pairs()
+            .find(|(key, _)| key == "v")
+            .map(|(_, value)| value.into_owned()),
+        ("www.youtube.com" | "youtube.com" | "m.youtube.com", ["shorts", id]) => {
+            Some((*id).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn parse_link(raw: &str) -> Option<Link> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.port().is_some() {
+        return None;
+    }
+    let (kind, id) = if let Some(id) = twitch_clip(&url) {
+        (SourceKind::Twitch, id)
+    } else if let Some(id) = medal_clip(&url) {
+        (SourceKind::Medal, id)
+    } else {
+        (SourceKind::Youtube, youtube_video(&url)?)
+    };
+    safe_id(&id).then(|| Link {
+        kind,
+        url: canonical_url(kind, &id),
+        external_id: id,
+    })
+}
+
+fn canonical_url(kind: SourceKind, id: &str) -> String {
+    match kind {
+        SourceKind::Twitch => format!("https://clips.twitch.tv/{id}"),
+        SourceKind::Medal => format!("https://medal.tv/clips/{id}"),
+        SourceKind::Youtube => format!("https://www.youtube.com/watch?v={id}"),
+        SourceKind::File => String::new(),
+    }
+}
+
+pub fn work_dir(studio: &Studio, clip_id: i64) -> PathBuf {
+    studio
+        .cfg
+        .storage_root
+        .join("work")
+        .join(clip_id.to_string())
+}
+
+pub fn poster_path(studio: &Studio, clip_id: i64) -> PathBuf {
+    studio
+        .cfg
+        .storage_root
+        .join("posters")
+        .join(format!("{clip_id}.jpg"))
+}
+
+pub async fn stage_upload(
+    studio: &Studio,
+    clip_id: i64,
+    finished: &upload::Finished,
+) -> std::io::Result<()> {
+    let dir = work_dir(studio, clip_id);
+    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::rename(&finished.path, dir.join(format!("media.{}", finished.ext))).await
+}
+
+async fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| "timeout".to_string())?
+        .map_err(|error| format!("start: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr
+            .lines()
+            .last()
+            .unwrap_or("failed")
+            .chars()
+            .take(300)
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Probe {
+    pub width: i32,
+    pub height: i32,
+    pub duration_ms: i32,
+}
+
+fn parse_probe(raw: &[u8]) -> Option<Probe> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let stream = value.get("streams")?.as_array()?.first()?;
+    let width = i32::try_from(stream.get("width")?.as_i64()?).ok()?;
+    let height = i32::try_from(stream.get("height")?.as_i64()?).ok()?;
+    let seconds: f64 = value
+        .get("format")?
+        .get("duration")?
+        .as_str()?
+        .parse()
+        .ok()?;
+    let millis = (seconds * 1000.0).round();
+    if !(1.0..=f64::from(i32::MAX)).contains(&millis) {
+        return None;
+    }
+    let duration_ms = format!("{millis:.0}").parse().ok()?;
+    Some(Probe {
+        width,
+        height,
+        duration_ms,
+    })
+}
+
+pub async fn probe(studio: &Studio, path: &Path) -> Result<Probe, String> {
+    let mut command = Command::new(&studio.cfg.ffprobe_path);
+    command
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=width,height:format=duration"])
+        .args(["-of", "json", "--"])
+        .arg(path);
+    let raw = run(command, PROBE_TIMEOUT).await?;
+    parse_probe(&raw).ok_or_else(|| "keine Videospur".to_string())
+}
+
+async fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 256 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Scan {
+    Clean,
+    Infected(String),
+}
+
+async fn clamd_stream(socket: &Path, path: &Path) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(socket).await?;
+    stream.write_all(b"zINSTREAM\0").await?;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let len = u32::try_from(read).map_err(std::io::Error::other)?;
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(&buffer[..read]).await?;
+    }
+    stream.write_all(&0_u32.to_be_bytes()).await?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await?;
+    Ok(String::from_utf8_lossy(&reply)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string())
+}
+
+pub fn parse_clamd(reply: &str) -> Result<Scan, String> {
+    let verdict = reply.strip_prefix("stream:").unwrap_or(reply).trim();
+    if verdict == "OK" {
+        Ok(Scan::Clean)
+    } else if let Some(name) = verdict.strip_suffix("FOUND") {
+        Ok(Scan::Infected(name.trim().to_string()))
+    } else {
+        Err(format!("clamd: {verdict}"))
+    }
+}
+
+pub async fn clamd_scan(studio: &Studio, path: &Path) -> Result<Scan, String> {
+    let reply = tokio::time::timeout(SCAN_TIMEOUT, clamd_stream(&studio.cfg.clamd_socket, path))
+        .await
+        .map_err(|_| "clamd: timeout".to_string())?
+        .map_err(|error| format!("clamd: {error}"))?;
+    parse_clamd(&reply)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reputation {
+    Clean,
+    Malicious,
+    Unknown,
+}
+
+pub async fn virustotal(studio: &Studio, sha256: &[u8; 32]) -> Reputation {
+    let Some(key) = studio.vt_key.as_deref() else {
+        return Reputation::Unknown;
+    };
+    let response = studio
+        .http
+        .get(format!("{VT_BASE}/{}", hex::encode(sha256)))
+        .header("x-apikey", key)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            tracing::info!(status = %response.status(), "Clip Studio: VirusTotal kennt den Hash nicht");
+            return Reputation::Unknown;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Clip Studio: VirusTotal nicht erreichbar");
+            return Reputation::Unknown;
+        }
+    };
+    let Ok(body) = response.json::<Value>().await else {
+        return Reputation::Unknown;
+    };
+    let stats = body.pointer("/data/attributes/last_analysis_stats");
+    let count = |key: &str| {
+        stats
+            .and_then(|stats| stats.get(key))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    if count("malicious") > 0 || count("suspicious") > 0 {
+        Reputation::Malicious
+    } else if count("harmless") + count("undetected") > 0 {
+        Reputation::Clean
+    } else {
+        Reputation::Unknown
+    }
+}
+
+async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String> {
+    let link = clip
+        .source_url
+        .as_deref()
+        .and_then(parse_link)
+        .ok_or_else(|| "Quelle nicht erlaubt".to_string())?;
+    if !upload::disk_has_room(studio, studio.cfg.max_upload_bytes) {
+        return Err("Speicher voll".to_string());
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut command = Command::new(&studio.cfg.ytdlp_path);
+    command
+        .args(["--no-playlist", "--no-progress", "--no-config", "--quiet"])
+        .args(["--max-filesize", &studio.cfg.max_upload_bytes.to_string()])
+        .args(["-f", "bv*[height>=720]+ba/b[height>=720]"])
+        .args(["--merge-output-format", "mp4"])
+        .arg("--ffmpeg-location")
+        .arg(&studio.cfg.ffmpeg_path)
+        .arg("-o")
+        .arg(dir.join("media.%(ext)s"))
+        .arg("--")
+        .arg(&link.url);
+    run(command, DOWNLOAD_TIMEOUT).await.map(|_| ())
+}
+
+async fn staged_file(dir: &Path) -> Option<PathBuf> {
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if name.starts_with("media.") && ["mp4", "mov", "webm", "mkv"].contains(&ext) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn make_poster(studio: &Studio, source: &Path, clip_id: i64) {
+    let mut command = Command::new(&studio.cfg.ffmpeg_path);
+    command
+        .args(["-y", "-v", "error", "-ss", "1", "-i"])
+        .arg(source)
+        .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5"])
+        .arg(poster_path(studio, clip_id));
+    if let Err(error) = run(command, PROBE_TIMEOUT).await {
+        tracing::warn!(clip_id, %error, "Clip Studio: Vorschaubild fehlt");
+    }
+}
+
+async fn reject(studio: &Studio, clip: &Clip, reason: &str) -> Result<Outcome, String> {
+    let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
+    match clips::reject_processing(&studio.pool, clip.id, clip.revision, reason).await {
+        Ok(updated) => {
+            studio.events.publish("clip", updated.id, updated.revision);
+            Ok(Outcome::Done)
+        }
+        Err(dl_clip_studio::Error::Conflict | dl_clip_studio::Error::NotFound) => Ok(Outcome::Done),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn verdict_state(kind: SourceKind, reputation: Reputation) -> Option<ClipState> {
+    match (kind, reputation) {
+        (_, Reputation::Malicious) => None,
+        (SourceKind::Twitch, _) | (_, Reputation::Clean) => Some(ClipState::Ready),
+        (_, Reputation::Unknown) => Some(ClipState::Quarantine),
+    }
+}
+
+pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Outcome, String> {
+    let clip = match clips::get(&studio.pool, clip_id).await {
+        Ok(clip) => clip,
+        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(error) => return Err(error.to_string()),
+    };
+    if clip.state != ClipState::Processing.as_str() {
+        return Ok(Outcome::Done);
+    }
+    let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);
+    let dir = work_dir(studio, clip.id);
+    if kind != SourceKind::File && staged_file(&dir).await.is_none() {
+        if let Err(error) = download(studio, &clip, &dir).await {
+            tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
+            if attempts >= 3 {
+                return reject(studio, &clip, "download_failed").await;
+            }
+            return Ok(Outcome::Retry(error));
+        }
+    }
+    let Some(source) = staged_file(&dir).await else {
+        return reject(studio, &clip, "file_missing").await;
+    };
+    let probe = match probe(studio, &source).await {
+        Ok(probe) => probe,
+        Err(error) => {
+            tracing::info!(clip_id, %error, "Clip Studio: Datei nicht lesbar");
+            return reject(studio, &clip, "probe_failed").await;
+        }
+    };
+    if probe.width.min(probe.height) < clips::MIN_SHORT_EDGE {
+        return reject(studio, &clip, "below_720p").await;
+    }
+    let sha = sha256_file(&source).await.map_err(|e| e.to_string())?;
+    let scan = match clamd_scan(studio, &source).await {
+        Ok(scan) => scan,
+        Err(error) if attempts < MAX_TRANSIENT_ATTEMPTS => return Ok(Outcome::Retry(error)),
+        Err(error) => {
+            tracing::error!(clip_id, %error, "Clip Studio: Virenscan dauerhaft nicht möglich");
+            return finish(studio, &clip, &source, (probe, sha), ClipState::Quarantine).await;
+        }
+    };
+    if let Scan::Infected(signature) = scan {
+        tracing::warn!(clip_id, %signature, "Clip Studio: Schadsoftware erkannt");
+        return reject(studio, &clip, "malware").await;
+    }
+    let reputation = if kind == SourceKind::Twitch {
+        Reputation::Clean
+    } else {
+        virustotal(studio, &sha).await
+    };
+    match verdict_state(kind, reputation) {
+        Some(state) => finish(studio, &clip, &source, (probe, sha), state).await,
+        None => reject(studio, &clip, "malware_reputation").await,
+    }
+}
+
+async fn finish(
+    studio: &Studio,
+    clip: &Clip,
+    source: &Path,
+    (probe, sha): (Probe, [u8; 32]),
+    state: ClipState,
+) -> Result<Outcome, String> {
+    let ext = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4")
+        .to_string();
+    let relative = format!("clips/{}.{ext}", clip.id);
+    let target = studio.cfg.storage_root.join(&relative);
+    tokio::fs::rename(source, &target)
+        .await
+        .map_err(|error| error.to_string())?;
+    make_poster(studio, &target, clip.id).await;
+    let facts = MediaFacts {
+        width: probe.width,
+        height: probe.height,
+        duration_ms: probe.duration_ms,
+        sha256: sha,
+        media_path: relative,
+    };
+    let _ = tokio::fs::remove_dir_all(work_dir(studio, clip.id)).await;
+    match clips::set_media(&studio.pool, clip.id, clip.revision, &facts, state).await {
+        Ok(updated) => {
+            studio.events.publish("clip", updated.id, updated.revision);
+            super::jobs::enqueue_team_notify(studio, updated.id).await;
+            Ok(Outcome::Done)
+        }
+        Err(dl_clip_studio::Error::Conflict | dl_clip_studio::Error::NotFound) => {
+            let _ = tokio::fs::remove_file(&target).await;
+            let _ = tokio::fs::remove_file(poster_path(studio, clip.id)).await;
+            Ok(Outcome::Done)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}

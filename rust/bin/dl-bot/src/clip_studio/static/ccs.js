@@ -1,0 +1,269 @@
+(() => {
+  'use strict'
+  const base = document.body.dataset.base || '/community-clips'
+  const toastBox = document.getElementById('ccs-toast')
+  let toastTimer = null
+
+  function toast(text, bad) {
+    if (!toastBox || !text) return
+    toastBox.textContent = text
+    toastBox.classList.toggle('is-bad', !!bad)
+    toastBox.classList.add('is-on')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => toastBox.classList.remove('is-on'), 5000)
+  }
+
+  function swap(html) {
+    const tpl = document.createElement('template')
+    tpl.innerHTML = html.trim()
+    const next = tpl.content.firstElementChild
+    if (!next || !next.id) return null
+    const current = document.getElementById(next.id)
+    if (!current) return null
+    current.replaceWith(next)
+    return next
+  }
+
+  async function call(method, url, body) {
+    const init = { method, credentials: 'same-origin', headers: { Accept: 'application/json' } }
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify(body)
+    }
+    let res
+    try {
+      res = await fetch(url, init)
+    } catch (_) {
+      return { ok: false, error: 'Keine Verbindung. Bitte erneut versuchen.' }
+    }
+    try {
+      return await res.json()
+    } catch (_) {
+      return { ok: false, error: 'Unerwartete Antwort vom Server. Bitte Seite neu laden.' }
+    }
+  }
+
+  function apply(data, form) {
+    if (!data || !data.ok) {
+      toast((data && data.error) || 'Das hat nicht geklappt.', true)
+      return null
+    }
+    if (data.redirect) {
+      location.href = data.redirect
+      return null
+    }
+    if (data.reload) {
+      if (data.toast) {
+        try { sessionStorage.setItem('ccs-toast', data.toast) } catch (_) {}
+      }
+      location.reload()
+      return null
+    }
+    if (typeof data.rev === 'number') {
+      document.querySelectorAll('input[data-rev]').forEach((el) => { el.value = String(data.rev) })
+    }
+    const swapped = data.html ? swap(data.html) : null
+    if (data.reset && form) form.reset()
+    toast(data.toast)
+    updateBulk()
+    return swapped
+  }
+
+  function collect(form, submitter) {
+    const out = {}
+    for (const el of form.elements) {
+      if (!el.name || el.disabled || el.type === 'file') continue
+      if ((el.type === 'submit' || el.tagName === 'BUTTON') && el !== submitter) continue
+      const list = el.name.endsWith('[]')
+      const key = list ? el.name.slice(0, -2) : el.name
+      if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) {
+        if (list && !(key in out)) out[key] = []
+        if (el.type === 'checkbox' && !list && !(key in out)) out[key] = false
+        continue
+      }
+      let value = el.value
+      if (el.type === 'checkbox' && !list && value === 'true') value = true
+      else if ('int' in el.dataset) value = value === '' ? null : Number(value)
+      if (list) (out[key] = out[key] || []).push(value)
+      else out[key] = value
+    }
+    return out
+  }
+
+  async function submitApi(form, submitter) {
+    if (form.dataset.confirm && !confirm(form.dataset.confirm)) return
+    const [method, url] = form.dataset.api.split(' ')
+    const body = collect(form, submitter)
+    if (form.hasAttribute('data-bulk') && !(body.ids || []).length) {
+      toast('Bitte zuerst Clips auswählen.', true)
+      return
+    }
+    form.setAttribute('aria-busy', 'true')
+    const data = await call(method, url, body)
+    form.removeAttribute('aria-busy')
+    apply(data, form)
+  }
+
+  async function sha256Hex(buffer) {
+    const digest = await crypto.subtle.digest('SHA-256', buffer)
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  function storeGet(key) {
+    try { return localStorage.getItem(key) } catch (_) { return null }
+  }
+
+  function storeSet(key, value) {
+    try {
+      if (value === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, value)
+    } catch (_) {}
+  }
+
+  async function startUpload(kind, file) {
+    const key = `ccs-up:${kind}:${file.name}:${file.size}:${file.lastModified}`
+    const known = storeGet(key)
+    if (known) {
+      const status = await call('GET', `${base}/api/uploads/${known}`)
+      if (status.ok) return { id: known, received: status.received, key }
+      storeSet(key, null)
+    }
+    const started = await call('POST', `${base}/api/uploads`, { kind, size: file.size, name: file.name })
+    if (!started.ok) throw new Error(started.error || 'Upload konnte nicht starten.')
+    storeSet(key, started.id)
+    return { id: started.id, received: 0, key, chunk: started.chunk }
+  }
+
+  async function sendChunks(file, state, progress) {
+    const size = 8 * 1024 * 1024
+    let offset = state.received
+    let failures = 0
+    while (offset < file.size) {
+      const slice = await file.slice(offset, Math.min(offset + size, file.size)).arrayBuffer()
+      const hash = await sha256Hex(slice)
+      let data
+      try {
+        const res = await fetch(`${base}/api/uploads/${state.id}?offset=${offset}`, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/octet-stream', 'x-chunk-sha256': hash },
+          body: slice,
+        })
+        data = await res.json()
+      } catch (_) {
+        data = null
+      }
+      if (data && typeof data.received === 'number') {
+        offset = data.received
+        failures = 0
+      } else {
+        failures += 1
+        if (failures > 5) throw new Error((data && data.error) || 'Upload unterbrochen. Erneut auswählen, er setzt dann fort.')
+        await wait(1000 * failures)
+      }
+      progress.value = Math.round((offset / file.size) * 100)
+    }
+  }
+
+  async function submitUpload(form) {
+    const input = form.querySelector('input[type=file]')
+    const file = input && input.files && input.files[0]
+    if (!file) return
+    const button = form.querySelector('button')
+    const progress = form.querySelector('progress')
+    button.disabled = true
+    progress.hidden = false
+    progress.value = 0
+    try {
+      const state = await startUpload(form.dataset.upload, file)
+      await sendChunks(file, state, progress)
+      const body = collect(form)
+      body.upload_id = state.id
+      const data = await call('POST', form.dataset.finish, body)
+      if (data.ok) storeSet(state.key, null)
+      apply(data, form)
+    } catch (error) {
+      toast(error.message, true)
+    } finally {
+      button.disabled = false
+      progress.hidden = true
+    }
+  }
+
+  document.addEventListener('submit', (event) => {
+    const form = event.target
+    if (form.dataset.api) {
+      event.preventDefault()
+      submitApi(form, event.submitter)
+    } else if (form.dataset.upload) {
+      event.preventDefault()
+      submitUpload(form)
+    }
+  })
+
+  document.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-move]')
+    if (!button) return
+    const list = button.closest('[data-order-form]')
+    const section = button.closest('[data-rev]')
+    const item = button.closest('[data-clip]')
+    if (!list || !section || !item) return
+    const ids = Array.from(list.querySelectorAll('[data-clip]'), (li) => Number(li.dataset.clip))
+    const index = ids.indexOf(Number(item.dataset.clip))
+    const move = button.dataset.move
+    if (move === 'remove') ids.splice(index, 1)
+    else {
+      const target = move === 'up' ? index - 1 : index + 1
+      if (target < 0 || target >= ids.length) return
+      ;[ids[index], ids[target]] = [ids[target], ids[index]]
+    }
+    const data = await call('POST', list.dataset.orderForm, { rev: Number(section.dataset.rev), clip_ids: ids })
+    const fresh = apply(data)
+    if (fresh) {
+      const again = fresh.querySelector(`[data-clip="${item.dataset.clip}"] [data-move="${move}"]:not([disabled])`)
+      ;(again || fresh.querySelector('h2')).focus({ preventScroll: true })
+    }
+  })
+
+  const bulk = document.getElementById('ccs-bulk')
+
+  function updateBulk() {
+    if (!bulk) return
+    const count = document.querySelectorAll('input[name="ids[]"]:checked').length
+    bulk.classList.toggle('is-active', count > 0)
+    const label = bulk.querySelector('.ccs-bulk-count')
+    if (label) label.textContent = `${count} ausgewählt`
+  }
+
+  document.addEventListener('change', (event) => {
+    if (event.target.name === 'ids[]') updateBulk()
+  })
+
+  async function refresh(el) {
+    if (!el || el.contains(document.activeElement)) return
+    const data = await call('GET', el.dataset.row)
+    if (data.ok && data.html) swap(data.html)
+  }
+
+  if (document.querySelector('[data-live], #publication') && 'EventSource' in window) {
+    const source = new EventSource(`${base}/api/events`)
+    source.addEventListener('row', (event) => {
+      let row
+      try { row = JSON.parse(event.data) } catch (_) { return }
+      const id = row.kind === 'clip' ? `clip-${row.id}` : row.kind === 'publication' ? 'publication' : null
+      const el = id && document.getElementById(id)
+      if (el && el.dataset.id === String(row.id)) refresh(el)
+    })
+  }
+
+  try {
+    const pending = sessionStorage.getItem('ccs-toast')
+    if (pending) {
+      sessionStorage.removeItem('ccs-toast')
+      toast(pending)
+    }
+  } catch (_) {}
+  updateBulk()
+})()

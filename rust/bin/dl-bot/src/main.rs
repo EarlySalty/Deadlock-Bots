@@ -8,6 +8,7 @@
 
 mod aiglue;
 mod build_publisher;
+mod clip_studio;
 mod coaching_launch;
 mod coaching_seam;
 mod discord_pages;
@@ -1547,6 +1548,23 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 pool: central_pool.clone(),
             },
         ));
+    }
+    match clip_studio::start(
+        clip_studio::Deps {
+            pool: central_pool.clone(),
+            adapter: adapter.clone(),
+            options: operating.runtime.clip_studio.clone(),
+            default_guild: our_guild_id,
+            broker_base: format!("http://{broker_addr}"),
+            internal_token: broker_token.clone(),
+        },
+        &dispatcher,
+    )
+    .await
+    {
+        Ok(Some(router)) => broker_app = broker_app.merge(router),
+        Ok(None) => {}
+        Err(error) => tracing::error!(error = %format!("{error:#}"), "Clip Studio nicht gestartet"),
     }
     let broker_server = axum::serve(
         broker_listener,

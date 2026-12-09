@@ -379,6 +379,7 @@ section!(ClipStudioOptions {
     clamd_socket: PathBuf => "CLIP_STUDIO_CLAMD_SOCKET",
     ytdlp_path: PathBuf => "CLIP_STUDIO_YTDLP_PATH",
     ffprobe_path: PathBuf => "CLIP_STUDIO_FFPROBE_PATH",
+    ffmpeg_path: PathBuf => "CLIP_STUDIO_FFMPEG_PATH",
     tb_api_base: String => "CLIP_STUDIO_TB_API_BASE",
     tb_dashboard_url: String => "CLIP_STUDIO_TB_DASHBOARD_URL",
 });
@@ -425,6 +426,7 @@ impl RuntimeConfig {
             &mut self.clip_studio.clamd_socket,
             &mut self.clip_studio.ytdlp_path,
             &mut self.clip_studio.ffprobe_path,
+            &mut self.clip_studio.ffmpeg_path,
         ]
         .into_iter()
         .flatten()

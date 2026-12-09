@@ -1,0 +1,264 @@
+use dl_clip_studio::model::{
+    Action, Clip, ClipState, Project, ProjectItem, Publication, PublicationState, SourceKind,
+};
+use dl_clip_studio::voting::Tally;
+use maud::{html, Markup};
+
+use super::super::auth::Viewer;
+use super::{berlin_date, berlin_datetime, duration_label, path};
+
+pub fn api(rest: &str) -> String {
+    path(&format!("/api{rest}"))
+}
+
+pub fn state_label(state: &str) -> &'static str {
+    match ClipState::parse(state) {
+        Some(ClipState::Processing) => "Wird geprüft",
+        Some(ClipState::Quarantine) => "Wartet auf Moderation",
+        Some(ClipState::Ready) => "Bereit",
+        Some(ClipState::Blocked) => "Abgelehnt",
+        Some(ClipState::Withdrawn) => "Zurückgezogen",
+        Some(ClipState::Published) => "Im Video",
+        Some(ClipState::Erased) => "Gelöscht",
+        None => "Unbekannt",
+    }
+}
+
+pub fn source_label(kind: &str) -> &'static str {
+    match SourceKind::parse(kind) {
+        Some(SourceKind::File) => "Upload",
+        Some(SourceKind::Twitch) => "Twitch",
+        Some(SourceKind::Medal) => "Medal",
+        Some(SourceKind::Youtube) => "YouTube",
+        None => "Quelle",
+    }
+}
+
+pub fn publication_label(state: &str) -> &'static str {
+    match PublicationState::parse(state) {
+        Some(PublicationState::Uploading) => "Wird zu YouTube hochgeladen",
+        Some(PublicationState::Private) => "Privat auf YouTube, noch nicht geplant",
+        Some(PublicationState::Scheduled) => "Geplant",
+        Some(PublicationState::Public) => "Öffentlich",
+        Some(PublicationState::Failed) => "Fehlgeschlagen",
+        Some(PublicationState::Cleaned) => "Fehlgeschlagen und aufgeräumt",
+        None => "Unbekannt",
+    }
+}
+
+fn has_media(clip: &Clip) -> bool {
+    clip.media_path.is_some()
+        && matches!(
+            ClipState::parse(&clip.state),
+            Some(ClipState::Ready | ClipState::Quarantine | ClipState::Published)
+        )
+}
+
+pub fn player(clip: &Clip) -> Markup {
+    html! {
+        @if has_media(clip) {
+            video class="ccs-video" controls preload="none"
+                poster=(api(&format!("/clips/{}/poster", clip.id)))
+                src=(api(&format!("/clips/{}/media", clip.id))) {}
+        } @else {
+            div class="ccs-video ccs-video-empty" { (state_label(&clip.state)) }
+        }
+    }
+}
+
+fn badge(state: &str) -> Markup {
+    html! { span class={ "ccs-badge ccs-badge-" (state) } { (state_label(state)) } }
+}
+
+pub fn clip_card(clip: &Clip, viewer: &Viewer) -> Markup {
+    let id = clip.id;
+    let state = ClipState::parse(&clip.state);
+    html! {
+        article class="ccs-card" id={ "clip-" (id) } data-row=(api(&format!("/clips/{id}/row"))) data-kind="clip" data-id=(id) {
+            label class="ccs-pick" {
+                input type="checkbox" name="ids[]" value=(id) form="ccs-bulk" data-int;
+                span class="ccs-sr" { "Clip " (id) " auswählen" }
+            }
+            (player(clip))
+            div class="ccs-card-body" {
+                div class="ccs-card-head" {
+                    strong { (clip.credit_name) }
+                    (badge(&clip.state))
+                }
+                p class="ccs-meta" {
+                    "#" (id) " · " (source_label(&clip.source_kind)) " · " (duration_label(clip.duration_ms))
+                    @if let (Some(w), Some(h)) = (clip.width, clip.height) { " · " (w) "×" (h) }
+                    " · " (berlin_date(clip.submitted_at))
+                }
+                @if let Some(url) = &clip.source_url {
+                    p class="ccs-meta" { a href=(url) rel="noopener noreferrer" target="_blank" { "Original öffnen" } }
+                }
+                @if viewer.can(Action::Moderate) && matches!(state, Some(ClipState::Quarantine | ClipState::Ready | ClipState::Blocked)) {
+                    form class="ccs-inline" data-api=(format!("POST {}", api(&format!("/clips/{id}/moderate")))) {
+                        input type="hidden" name="rev" value=(clip.revision) data-int;
+                        @if state != Some(ClipState::Ready) {
+                            button class="ccs-btn" name="state" value="ready" { "Freigeben" }
+                        }
+                        @if state != Some(ClipState::Blocked) {
+                            button class="ccs-btn ccs-btn-danger" name="state" value="blocked" { "Ablehnen" }
+                        }
+                    }
+                }
+                @if viewer.can(Action::BuildProject) {
+                    details class="ccs-notes" {
+                        summary { "Notiz und Tags" }
+                        form data-api=(format!("POST {}", api(&format!("/clips/{id}/notes")))) {
+                            input type="hidden" name="rev" value=(clip.revision) data-int;
+                            label for={ "note-" (id) } { "Notiz" }
+                            textarea id={ "note-" (id) } name="note" rows="2" maxlength="500" { (clip.note.as_deref().unwrap_or_default()) }
+                            label for={ "tags-" (id) } { "Tags, durch Komma getrennt" }
+                            input id={ "tags-" (id) } name="tags" value=(clip.tags.join(", ")) maxlength="200";
+                            button class="ccs-btn" { "Speichern" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn my_clip_row(clip: &Clip) -> Markup {
+    let id = clip.id;
+    let withdrawable = matches!(
+        ClipState::parse(&clip.state),
+        Some(ClipState::Processing | ClipState::Quarantine | ClipState::Ready | ClipState::Blocked)
+    );
+    html! {
+        li class="ccs-row" id={ "mine-" (id) } {
+            div {
+                strong { (source_label(&clip.source_kind)) " · " (berlin_date(clip.submitted_at)) }
+                p class="ccs-meta" { "#" (id) " · " (duration_label(clip.duration_ms)) }
+            }
+            (badge(&clip.state))
+            @if withdrawable {
+                form data-api=(format!("POST {}", api(&format!("/clips/{id}/withdraw")))) data-confirm="Clip wirklich zurückziehen? Er wird nicht mehr verwendet." {
+                    button class="ccs-btn ccs-btn-quiet" { "Zurückziehen" }
+                }
+            }
+        }
+    }
+}
+
+pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -> Markup {
+    let last = items.len().saturating_sub(1);
+    html! {
+        section id="project-items" class="ccs-panel" data-rev=(project.revision) {
+            h2 { "Reihenfolge" }
+            @if items.is_empty() {
+                p class="ccs-empty" { "Noch keine Clips. Wähle im Studio Clips aus und füge sie über die Leiste unten hinzu." }
+            } @else {
+                ol class="ccs-order" data-order-form=(api(&format!("/projects/{}/items", project.id))) {
+                    @for (index, item) in items.iter().enumerate() {
+                        li class="ccs-row" data-clip=(item.clip_id) {
+                            span class="ccs-pos" { (index + 1) }
+                            div class="ccs-grow" {
+                                strong { (item.credit_name) }
+                                p class="ccs-meta" {
+                                    "#" (item.clip_id) " · " (duration_label(item.duration_ms)) " · " (state_label(&item.state))
+                                    @if !item.consent_active { " · Zustimmung beendet" }
+                                }
+                                @if let Some(note) = &item.note { p class="ccs-meta" { (note) } }
+                            }
+                            @if editable {
+                                div class="ccs-move" {
+                                    button class="ccs-btn ccs-btn-small" type="button" data-move="up" disabled[index == 0] aria-label={ "Clip " (item.clip_id) " nach oben" } { "Hoch" }
+                                    button class="ccs-btn ccs-btn-small" type="button" data-move="down" disabled[index == last] aria-label={ "Clip " (item.clip_id) " nach unten" } { "Runter" }
+                                    button class="ccs-btn ccs-btn-small" type="button" data-move="remove" aria-label={ "Clip " (item.clip_id) " entfernen" } { "Entfernen" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn publication_status(publication: &Publication) -> Markup {
+    let state = PublicationState::parse(&publication.state);
+    html! {
+        section id="publication" class="ccs-panel" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+            h2 { "YouTube" }
+            p { strong { (publication_label(&publication.state)) } }
+            @if let Some(at) = publication.publish_at {
+                @if state == Some(PublicationState::Scheduled) { p { "Geht online am " (berlin_datetime(at)) "." } }
+            }
+            @if let Some(video_id) = &publication.video_id {
+                p { a href={ "https://www.youtube.com/watch?v=" (video_id) } rel="noopener noreferrer" target="_blank" { "Auf YouTube ansehen" } }
+            }
+            @if matches!(state, Some(PublicationState::Private | PublicationState::Scheduled)) {
+                form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/publications/{}/schedule", publication.id)))) {
+                    input type="hidden" name="rev" value=(publication.revision) data-int;
+                    label for="publish-at" { "Veröffentlichen am (deutsche Zeit)" }
+                    input id="publish-at" type="datetime-local" name="at" required value=[publication.publish_at.map(super::berlin_input)];
+                    div class="ccs-inline" {
+                        button class="ccs-btn ccs-btn-primary" { "Planen" }
+                        button class="ccs-btn" name="now" value="true" formnovalidate { "Sofort veröffentlichen" }
+                    }
+                }
+            }
+            @if state == Some(PublicationState::Scheduled) {
+                form data-api=(format!("POST {}", api(&format!("/publications/{}/cancel", publication.id)))) {
+                    input type="hidden" name="rev" value=(publication.revision) data-int;
+                    button class="ccs-btn ccs-btn-quiet" { "Planung aufheben" }
+                }
+            }
+            @if state == Some(PublicationState::Public) {
+                p { a href=(path(&format!("/abstimmung/{}", publication.id))) { "Zur Abstimmung" } }
+            }
+        }
+    }
+}
+
+pub fn vote_panel(
+    publication: &Publication,
+    tally: Option<&Tally>,
+    choices: &[(i64, String)],
+    open: bool,
+) -> Markup {
+    html! {
+        section id="vote" class="ccs-panel" {
+            @if open {
+                form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/votes/{}", publication.id)))) {
+                    fieldset {
+                        legend { "Dein Lieblingsclip" }
+                        @for (clip_id, name) in choices {
+                            label class="ccs-choice" {
+                                input type="radio" name="clip_id" value=(clip_id) data-int required checked[tally.is_some_and(|t| t.my_clip_id == *clip_id)];
+                                span { (name) }
+                            }
+                        }
+                    }
+                    button class="ccs-btn ccs-btn-primary" {
+                        @if tally.is_some() { "Stimme ändern" } @else { "Abstimmen" }
+                    }
+                }
+            } @else {
+                p { "Die Abstimmung ist beendet." }
+            }
+            @match tally {
+                Some(tally) => {
+                    h2 { "Zwischenstand" }
+                    ol class="ccs-tally" {
+                        @for clip in &tally.clips {
+                            @let rank = tally.top.iter().find(|r| r.clip_id == clip.clip_id).map(|r| r.rank);
+                            li class=[rank.map(|_| "ccs-top3")] {
+                                span class="ccs-grow" { (clip.credit_name) @if clip.clip_id == tally.my_clip_id { " (deine Stimme)" } }
+                                @if let Some(rank) = rank { span class="ccs-chip" { "Platz " (rank) } }
+                                span class="ccs-num" { (clip.votes) }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    @if open { p class="ccs-meta" { "Den Zwischenstand siehst du nach deiner Stimme." } }
+                }
+            }
+        }
+    }
+}

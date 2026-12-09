@@ -370,3 +370,14 @@ pub async fn list_public(pool: &PgPool, before_id: Option<i64>) -> Result<Page<P
         .await?;
     Ok(page(rows, |publication: &Publication| publication.id))
 }
+
+pub async fn latest_for_project(pool: &PgPool, project_id: i64) -> Result<Option<Publication>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM clip_studio.publications
+          WHERE project_id = $1 ORDER BY id DESC LIMIT 1"
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?)
+}

@@ -1,0 +1,349 @@
+pub mod api;
+pub mod assets;
+pub mod auth;
+pub mod discord;
+pub mod events;
+pub mod internal;
+pub mod jobs;
+pub mod media;
+pub mod pages;
+pub mod publish;
+pub mod upload;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use anyhow::Context;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use dl_clip_studio::model::Settings;
+use dl_core::runtime_config::ClipStudioOptions;
+use dl_discord::{DiscordAdapter, Dispatcher, MemberEvent};
+use serde_json::json;
+use sqlx::PgPool;
+use tokio::sync::Notify;
+
+pub const BASE: &str = "/community-clips";
+const DEFAULT_BIND: &str = "127.0.0.1:8809";
+const DEFAULT_ORIGIN: &str = "https://deutsche-deadlock-community.de";
+const DEFAULT_MAX_UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_DISK_RESERVE: u64 = 5 * 1024 * 1024 * 1024;
+const SESSION_SECRET_NAMES: [&str; 3] = [
+    "AUTH_SESSION_SECRET",
+    "JWT_SECRET",
+    "SESSIONS_ENCRYPTION_KEY",
+];
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub guild_id: u64,
+    pub bind: SocketAddr,
+    pub public_origin: String,
+    pub storage_root: PathBuf,
+    pub max_upload_bytes: u64,
+    pub disk_reserve_bytes: u64,
+    pub clamd_socket: PathBuf,
+    pub ytdlp_path: PathBuf,
+    pub ffprobe_path: PathBuf,
+    pub ffmpeg_path: PathBuf,
+    pub tb_api_base: Option<String>,
+    pub tb_dashboard_url: Option<String>,
+    pub broker_base: String,
+}
+
+impl Config {
+    pub fn from_options(
+        options: &ClipStudioOptions,
+        default_guild: u64,
+        broker_base: String,
+    ) -> anyhow::Result<Option<Self>> {
+        if options.enabled != Some(true) {
+            return Ok(None);
+        }
+        let bind = options.bind.as_deref().unwrap_or(DEFAULT_BIND);
+        let storage_root = options
+            .storage_root
+            .clone()
+            .context("CLIP_STUDIO_STORAGE_ROOT fehlt")?;
+        Ok(Some(Self {
+            guild_id: options.guild_id.unwrap_or(default_guild),
+            bind: bind
+                .parse()
+                .with_context(|| format!("CLIP_STUDIO_BIND ungültig: {bind}"))?,
+            public_origin: options
+                .public_origin
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ORIGIN.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            storage_root,
+            max_upload_bytes: options.max_upload_bytes.unwrap_or(DEFAULT_MAX_UPLOAD),
+            disk_reserve_bytes: options.disk_reserve_bytes.unwrap_or(DEFAULT_DISK_RESERVE),
+            clamd_socket: options
+                .clamd_socket
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/var/run/clamav/clamd.ctl")),
+            ytdlp_path: options
+                .ytdlp_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/yt-dlp")),
+            ffprobe_path: options
+                .ffprobe_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/ffprobe")),
+            ffmpeg_path: options
+                .ffmpeg_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/ffmpeg")),
+            tb_api_base: options
+                .tb_api_base
+                .as_deref()
+                .map(|base| base.trim_end_matches('/').to_string()),
+            tb_dashboard_url: options.tb_dashboard_url.clone(),
+            broker_base,
+        }))
+    }
+
+    pub fn page_url(&self, path: &str) -> String {
+        format!("{}{BASE}{path}", self.public_origin)
+    }
+}
+
+pub struct Studio {
+    pub pool: PgPool,
+    pub adapter: Arc<DiscordAdapter>,
+    pub cfg: Config,
+    settings: RwLock<Settings>,
+    pub events: events::Bus,
+    pub limiter: auth::Limiter,
+    pub http: reqwest::Client,
+    pub session_secret: Option<Vec<u8>>,
+    pub internal_token: String,
+    pub vt_key: Option<String>,
+    pub assets: assets::Assets,
+    pub media_wake: Notify,
+    pub fast_wake: Notify,
+}
+
+pub type Shared = Arc<Studio>;
+
+impl Studio {
+    pub fn settings(&self) -> Settings {
+        self.settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn store_settings(&self, settings: Settings) {
+        *self
+            .settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+    }
+
+    pub fn guild_id(&self) -> i64 {
+        i64::try_from(self.cfg.guild_id).unwrap_or_default()
+    }
+
+    pub async fn refresh_settings(&self) -> dl_clip_studio::Result<()> {
+        let settings = dl_clip_studio::store::settings::ensure(&self.pool, self.guild_id()).await?;
+        self.store_settings(settings);
+        Ok(())
+    }
+}
+
+pub struct Deps {
+    pub pool: PgPool,
+    pub adapter: Arc<DiscordAdapter>,
+    pub options: ClipStudioOptions,
+    pub default_guild: u64,
+    pub broker_base: String,
+    pub internal_token: String,
+}
+
+pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option<axum::Router>> {
+    let Some(cfg) = Config::from_options(&deps.options, deps.default_guild, deps.broker_base)?
+    else {
+        tracing::info!("Clip Studio deaktiviert (CLIP_STUDIO_ENABLED)");
+        return Ok(None);
+    };
+    for dir in ["clips", "posters", "finals", "incoming", "work"] {
+        tokio::fs::create_dir_all(cfg.storage_root.join(dir))
+            .await
+            .with_context(|| format!("Clip-Studio-Verzeichnis {dir} anlegen"))?;
+    }
+    let guild = i64::try_from(cfg.guild_id).context("Clip-Studio-Guild-ID")?;
+    let settings = dl_clip_studio::store::settings::ensure(&deps.pool, guild)
+        .await
+        .context("Clip-Studio-Einstellungen laden")?;
+    let session_secret = SESSION_SECRET_NAMES
+        .iter()
+        .find_map(|name| dl_core::runtime_config::secret_value(name))
+        .map(String::into_bytes);
+    if session_secret.is_none() {
+        tracing::error!("Clip Studio: kein Session-Secret, Anmeldung bleibt gesperrt");
+    }
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("HTTP-Client für Clip Studio")?;
+    let listener = tokio::net::TcpListener::bind(cfg.bind)
+        .await
+        .with_context(|| format!("Clip-Studio-Port binden: {}", cfg.bind))?;
+    tracing::info!(addr = %cfg.bind, "Clip Studio gebunden");
+    let studio: Shared = Arc::new(Studio {
+        pool: deps.pool,
+        adapter: deps.adapter,
+        cfg,
+        settings: RwLock::new(settings),
+        events: events::Bus::new(),
+        limiter: auth::Limiter::default(),
+        http,
+        session_secret,
+        internal_token: deps.internal_token,
+        vt_key: dl_core::runtime_config::secret_value("VIRUSTOTAL_API_KEY"),
+        assets: assets::Assets::new(),
+        media_wake: Notify::new(),
+        fast_wake: Notify::new(),
+    });
+    let app = public_router(studio.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::error!(%error, "Clip-Studio-Server beendet");
+        }
+    });
+    jobs::spawn(studio.clone());
+    spawn_member_listener(studio.clone(), dispatcher);
+    Ok(Some(internal::router(studio)))
+}
+
+fn public_router(studio: Shared) -> axum::Router {
+    pages::router()
+        .merge(api::router())
+        .merge(assets::router())
+        .with_state(studio)
+}
+
+fn spawn_member_listener(studio: Shared, dispatcher: &Dispatcher) {
+    let mut events = dispatcher.subscribe_members();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(MemberEvent::Remove {
+                    guild_id, user_id, ..
+                }) if guild_id == studio.cfg.guild_id => member_left(&studio, user_id).await,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "Clip Studio: Member-Events verpasst");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+async fn member_left(studio: &Studio, user_id: u64) {
+    let Ok(discord_id) = i64::try_from(user_id) else {
+        return;
+    };
+    match dl_clip_studio::consent::member_left(&studio.pool, discord_id).await {
+        Ok(ended) if !ended.is_empty() => {
+            tracing::info!(
+                ended = ended.len(),
+                "Clip Studio: Einwilligungen nach Austritt beendet"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "Clip Studio: Austritt nicht verarbeitet"),
+    }
+}
+
+#[derive(Debug)]
+pub struct Fail {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl Fail {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn forbidden() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "Dafür fehlt dir die Berechtigung.")
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn internal() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Interner Fehler. Bitte später erneut versuchen.",
+        )
+    }
+}
+
+impl From<dl_clip_studio::Error> for Fail {
+    fn from(error: dl_clip_studio::Error) -> Self {
+        use dl_clip_studio::Error as E;
+        match error {
+            E::NotFound => Self::new(StatusCode::NOT_FOUND, "Nicht gefunden."),
+            E::Conflict => Self::new(
+                StatusCode::CONFLICT,
+                "Das wurde gerade schon geändert. Seite neu laden und erneut versuchen.",
+            ),
+            E::Invalid(reason) => {
+                tracing::debug!(reason, "Clip Studio: ungültige Aktion");
+                Self::bad_request("Das ist im aktuellen Zustand nicht möglich.")
+            }
+            E::Duplicate => Self::new(StatusCode::CONFLICT, "Dieser Clip wurde schon eingereicht."),
+            E::ImportBlocked => Self::new(
+                StatusCode::FORBIDDEN,
+                "Für dieses Konto sind Einreichungen gesperrt, bis du erneut zustimmst.",
+            ),
+            E::NoConsent => Self::new(
+                StatusCode::FORBIDDEN,
+                "Ohne gültige Zustimmung kann der Clip nicht verwendet werden.",
+            ),
+            E::VotingClosed => Self::new(StatusCode::CONFLICT, "Die Abstimmung ist beendet."),
+            E::Unusable(ids) => Self::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "Diese Clips sind nicht mehr verwendbar: {}",
+                    ids.iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            E::Keys => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Datenschutzschlüssel nicht verfügbar. Bitte später erneut versuchen.",
+            ),
+            other => {
+                tracing::error!(error = %other, "Clip Studio: Speicherfehler");
+                Self::internal()
+            }
+        }
+    }
+}
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "ok": false, "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+pub type ApiResult<T> = Result<T, Fail>;
