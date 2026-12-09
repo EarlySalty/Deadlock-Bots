@@ -502,9 +502,21 @@
   background: var(--line-soft);
 }
 
-@media (max-width: 480px) {
+@media (max-width: 640px) {
   .ccs-thumb {
     width: 5rem;
+  }
+
+  .ccs-row-tight {
+    flex-wrap: wrap;
+  }
+
+  .ccs-row-tight .ccs-grow {
+    flex: 1 1 10rem;
+  }
+
+  .ccs-row-tight > form {
+    margin-left: auto;
   }
 }
 
