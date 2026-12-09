@@ -8,6 +8,11 @@ Package: dl-bot `clip_studio` module, internal broker API, gateway membership, s
 - `307ca2f1` adds gateway member chunking, `members_complete`, the REST fallback and the tri-state `membership`.
 - `1753e6ba` adds the erasure replay and registers the personal columns in the privacy registry (the DB-B gaps).
 - `b275b5f4` adds the dl-bot `clip_studio` module (web, API, jobs, media, publish, Discord, internal API) and wires it into `main.rs`.
+- `789f2e91` fixes three self-review findings:
+  - Discord IDs in the settings selects are sent as strings (`Number()` lost precision above 2^53).
+  - The project revision is synced to the reorder section.
+  - The reorder focus has a fallback.
+  - The header is sticky only from 760 px, so phones keep exactly one sticky bar (bulk).
 
 ## Routes and ports
 
@@ -87,8 +92,12 @@ Decisions I made myself, not taken from the brief:
 
 Open points:
 
+- PLAN section 4 names four internal dl-bot routes. The TB dashboard wish "own clips list with select/withdraw" (PLAN line 79) would need more: `GET /clips?broadcaster_id=` and `POST /clips/{id}/withdraw`. I did not build them; TB-B has to ask for them.
+- The contract has no thumbnail upload. PLAN mentions a thumbnail, but the brief does not.
+- The brand elevator rail (`nav.js`, fixed at the left edge) sits over the content gutter, as on the other brand pages. Check this in the browser pass.
+
 - The vote page needs up to 4 queries (publication, items, tally, my vote). This is acceptable at the current size.
 - Nothing has been checked live yet: no browser pass, no Caddy route, no TB counterpart. Per the user decision, no test suites were run. The auth/role matrix tests in `auth.rs` only compile.
 - Existing clippy findings outside this package are unchanged: `team_applications.rs`, `gateway.rs:852`, `tempvoice/interface.rs` and `rang_guide_publish.rs`.
 
-Branch `feat/ccs-rebuild`, head see the commit that adds this file, checks: `cargo check -p dl-bot` green, clippy (dl-bot, dl-clip-studio, dl-core, dl-discord, all targets) with no new warnings versus the baseline, `cargo fmt --check` green.
+Branch `feat/ccs-rebuild`, verified code head `789f2e91`. Checks: `cargo check -p dl-bot` green. clippy (dl-bot, dl-clip-studio, dl-core, dl-discord, all targets) shows only the baseline findings (rang_guide_publish, team_applications, gateway fixture function, tempvoice). `cargo fmt --check` green. Tests not run.
