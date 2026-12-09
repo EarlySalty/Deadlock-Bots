@@ -368,6 +368,21 @@ section!(AiOptions {
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 });
 
+section!(ClipStudioOptions {
+    enabled: bool => "CLIP_STUDIO_ENABLED",
+    guild_id: u64 => "CLIP_STUDIO_GUILD_ID",
+    bind: String => "CLIP_STUDIO_BIND",
+    public_origin: String => "CLIP_STUDIO_PUBLIC_ORIGIN",
+    storage_root: PathBuf => "CLIP_STUDIO_STORAGE_ROOT",
+    max_upload_bytes: u64 => "CLIP_STUDIO_MAX_UPLOAD_BYTES",
+    disk_reserve_bytes: u64 => "CLIP_STUDIO_DISK_RESERVE_BYTES",
+    clamd_socket: PathBuf => "CLIP_STUDIO_CLAMD_SOCKET",
+    ytdlp_path: PathBuf => "CLIP_STUDIO_YTDLP_PATH",
+    ffprobe_path: PathBuf => "CLIP_STUDIO_FFPROBE_PATH",
+    tb_api_base: String => "CLIP_STUDIO_TB_API_BASE",
+    tb_dashboard_url: String => "CLIP_STUDIO_TB_DASHBOARD_URL",
+});
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -378,6 +393,7 @@ pub struct RuntimeConfig {
     pub community: CommunityOptions,
     pub moderation: ModerationOptions,
     pub ai: AiOptions,
+    pub clip_studio: ClipStudioOptions,
 }
 
 impl RuntimeConfig {
@@ -390,6 +406,7 @@ impl RuntimeConfig {
             .or_else(|| self.community.lookup(key))
             .or_else(|| self.moderation.lookup(key))
             .or_else(|| self.ai.lookup(key))
+            .or_else(|| self.clip_studio.lookup(key))
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
@@ -404,6 +421,10 @@ impl RuntimeConfig {
             &mut self.community.recording_state_dir,
             &mut self.community.recording_rclone_path,
             &mut self.ai.brain_bin,
+            &mut self.clip_studio.storage_root,
+            &mut self.clip_studio.clamd_socket,
+            &mut self.clip_studio.ytdlp_path,
+            &mut self.clip_studio.ffprobe_path,
         ]
         .into_iter()
         .flatten()
@@ -775,6 +796,9 @@ impl RuntimeConfig {
             (&self.web.callback_url, false),
             (&self.ai.openai_base_url, false),
             (&self.ai.fireworks_base_url, false),
+            (&self.clip_studio.public_origin, false),
+            (&self.clip_studio.tb_api_base, true),
+            (&self.clip_studio.tb_dashboard_url, false),
         ] {
             if let Some(address) = address {
                 validate_url(address, local)?;
@@ -792,6 +816,15 @@ impl RuntimeConfig {
             for origin in origins {
                 validate_url(origin, false)?;
             }
+        }
+        if self
+            .clip_studio
+            .bind
+            .as_deref()
+            .is_some_and(|bind| bind.parse::<std::net::SocketAddr>().is_err())
+            || self.clip_studio.max_upload_bytes == Some(0)
+        {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -949,6 +982,8 @@ pub fn secret_value(key: &str) -> Option<String> {
         | "DISCORD_OAUTH_CLIENT_SECRET"
         | "PUBLIC_STATS_SESSION_SECRET"
         | "SESSIONS_ENCRYPTION_KEY"
+        | "AUTH_SESSION_SECRET"
+        | "JWT_SECRET"
         | "DISCORD_INSIGHTS_USER_TOKEN"
         | "OPENAI_API_KEY"
         | "DEADLOCK_OPENAI_KEY"
