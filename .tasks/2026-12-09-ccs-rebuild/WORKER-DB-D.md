@@ -95,4 +95,4 @@ These are written into CONTRACT-TB.md under "C. Implementation notes from DB-D":
 - `clippy -- -D warnings` on dl-bot fails only on pre-existing findings in untouched crates (`dl-changelog`, `dl-brain`, `dl-broker`, `dl-voice`, `dl-community`, `serversync.rs`, `modglue.rs`, mostly `double_must_use`). There are no findings in `clip_studio` or `dl-clip-studio`.
 - The scanner test `clip_studio_columns_are_fully_classified` was not run for the new column. It is classified in `NON_IDENTITY_COLUMNS`.
 
-Branch `feat/ccs-rebuild`, head SHA: see the commit "feat(ccs): broadcaster clip list, poster, withdraw, publish thumbnail, legacy redirects". Checks: `cargo check` (dl-bot, dl-clip-studio, all targets) green. clippy: no findings in the touched code, only the baseline. `cargo fmt --check` green.
+Branch `feat/ccs-rebuild`, code head `3a66fe78`. Checks: `cargo check` (dl-bot, dl-clip-studio, all targets) green. clippy: no findings in the touched code, only the baseline. `cargo fmt --check` green.
