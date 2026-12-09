@@ -387,49 +387,96 @@ pub async fn erase(
     Ok(counts)
 }
 
-const EXPORT_QUERIES: &[(&str, &str)] = &[
-    (
-        "clip_studio.clips",
-        "SELECT to_jsonb(c)::text FROM clip_studio.clips c
-          WHERE c.creator_discord_id = $1 OR c.broadcaster_id = ANY($2) ORDER BY c.id",
-    ),
-    (
-        "clip_studio.consents",
-        "SELECT to_jsonb(k)::text FROM clip_studio.consents k
-          WHERE (k.subject_kind = 'discord' AND k.subject_id = $1::text)
-             OR (k.subject_kind = 'twitch' AND k.subject_id = ANY($2)) ORDER BY k.id",
-    ),
-    (
-        "clip_studio.publication_items",
-        "SELECT to_jsonb(i)::text FROM clip_studio.publication_items i
-          WHERE i.creator_discord_id = $1 OR i.broadcaster_id = ANY($2)
-          ORDER BY i.publication_id, i.position",
-    ),
-    (
-        "clip_studio.ballots",
-        "SELECT to_jsonb(b)::text FROM clip_studio.ballots b
-          WHERE b.voter_id = $1 ORDER BY b.publication_id",
-    ),
-    (
-        "clip_studio.projects",
-        "SELECT jsonb_build_object('id', p.id, 'title', p.title, 'state', p.state,
-                  'created_at', p.created_at)::text FROM clip_studio.projects p
-          WHERE p.assignee_id = $1 ORDER BY p.id",
-    ),
-    (
-        "clip_studio.audit",
-        "SELECT jsonb_build_object('id', a.id, 'action', a.action, 'target', a.target,
-                  'at', a.at)::text FROM clip_studio.audit a
-          WHERE a.actor_id = $1 ORDER BY a.id",
-    ),
-];
+const OWN_CLIP: &str = "(c.creator_discord_id = $1
+    OR (c.creator_discord_id IS NULL AND c.broadcaster_id = ANY($2)))";
+
+const OWN_ITEM: &str = "(i.creator_discord_id = $1
+    OR (i.creator_discord_id IS NULL AND i.broadcaster_id = ANY($2)))";
+
+fn export_queries() -> [(&'static str, String); 6] {
+    [
+        (
+            "clip_studio.clips",
+            format!(
+                "SELECT (jsonb_build_object('id', c.id, 'source_kind', c.source_kind,
+                      'broadcaster_id', c.broadcaster_id, 'state', c.state,
+                      'submitted_at', c.submitted_at, 'source_created_at', c.source_created_at,
+                      'duration_ms', c.duration_ms, 'media_delete_after', c.media_delete_after)
+                  || CASE WHEN {OWN_CLIP} THEN jsonb_build_object('relation', 'own',
+                          'creator_discord_id', c.creator_discord_id,
+                          'source_url', c.source_url, 'external_id', c.external_id,
+                          'credit_name', c.credit_name, 'credit_hidden', c.credit_hidden,
+                          'profile_url', c.profile_url, 'consent_id', c.consent_id,
+                          'note', c.note, 'tags', c.tags)
+                     WHEN c.source_kind = 'twitch' THEN jsonb_build_object(
+                          'relation', 'broadcaster', 'source_url', c.source_url,
+                          'external_id', c.external_id)
+                     ELSE jsonb_build_object('relation', 'broadcaster') END)::text
+                   FROM clip_studio.clips c
+                  WHERE c.creator_discord_id = $1 OR c.broadcaster_id = ANY($2) ORDER BY c.id"
+            ),
+        ),
+        (
+            "clip_studio.consents",
+            "SELECT jsonb_build_object('id', k.id, 'subject_kind', k.subject_kind,
+                      'subject_id', k.subject_id, 'mode', k.mode,
+                      'license_version', k.license_version, 'range_from', k.range_from,
+                      'range_to', k.range_to, 'granted_at', k.granted_at,
+                      'revoked_at', k.revoked_at, 'end_reason', k.end_reason,
+                      'keep_until', k.keep_until)::text
+               FROM clip_studio.consents k
+              WHERE (k.subject_kind = 'discord' AND k.subject_id = $1::text)
+                 OR (k.subject_kind = 'twitch' AND k.subject_id = ANY($2)) ORDER BY k.id"
+                .to_string(),
+        ),
+        (
+            "clip_studio.publication_items",
+            format!(
+                "SELECT (jsonb_build_object('publication_id', i.publication_id,
+                      'position', i.position, 'clip_id', i.clip_id,
+                      'broadcaster_id', i.broadcaster_id)
+                  || CASE WHEN {OWN_ITEM} THEN jsonb_build_object('relation', 'own',
+                          'creator_discord_id', i.creator_discord_id,
+                          'credit_name', i.credit_name, 'credit_hidden', i.credit_hidden,
+                          'profile_url', i.profile_url, 'consent_id', i.consent_id,
+                          'license_version', i.license_version)
+                     ELSE jsonb_build_object('relation', 'broadcaster') END)::text
+                   FROM clip_studio.publication_items i
+                  WHERE i.creator_discord_id = $1 OR i.broadcaster_id = ANY($2)
+                  ORDER BY i.publication_id, i.position"
+            ),
+        ),
+        (
+            "clip_studio.ballots",
+            "SELECT jsonb_build_object('publication_id', b.publication_id,
+                      'clip_id', b.clip_id, 'updated_at', b.updated_at)::text
+               FROM clip_studio.ballots b
+              WHERE b.voter_id = $1 ORDER BY b.publication_id"
+                .to_string(),
+        ),
+        (
+            "clip_studio.projects",
+            "SELECT jsonb_build_object('id', p.id, 'title', p.title, 'state', p.state,
+                      'created_at', p.created_at)::text FROM clip_studio.projects p
+              WHERE p.assignee_id = $1 ORDER BY p.id"
+                .to_string(),
+        ),
+        (
+            "clip_studio.audit",
+            "SELECT jsonb_build_object('id', a.id, 'action', a.action, 'target', a.target,
+                      'at', a.at)::text FROM clip_studio.audit a
+              WHERE a.actor_id = $1 ORDER BY a.id"
+                .to_string(),
+        ),
+    ]
+}
 
 pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, Value>> {
     let mut tx = pool.begin().await?;
     let subjects = subjects(&mut tx, discord_id).await?;
     let mut out = BTreeMap::new();
-    for (label, sql) in EXPORT_QUERIES {
-        let rows: Vec<String> = sqlx::query_scalar(sql)
+    for (label, sql) in export_queries() {
+        let rows: Vec<String> = sqlx::query_scalar(&sql)
             .bind(subjects.discord_id)
             .bind(&subjects.twitch)
             .fetch_all(&mut *tx)
@@ -438,7 +485,7 @@ pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, V
             .iter()
             .map(|row| serde_json::from_str(row))
             .collect::<std::result::Result<Vec<Value>, _>>()?;
-        out.insert((*label).to_string(), Value::Array(rows));
+        out.insert(label.to_string(), Value::Array(rows));
     }
     tx.commit().await?;
     Ok(out)
