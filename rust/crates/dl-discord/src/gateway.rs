@@ -256,6 +256,17 @@ impl Handler {
     }
 }
 
+fn request_member_chunks(ctx: &Context, adapter: &DiscordAdapter, guild_id: u64) {
+    let nonce = adapter.member_chunks.begin(guild_id);
+    ctx.shard.chunk_guild(
+        GuildId::new(guild_id),
+        None,
+        false,
+        serenity::all::ChunkGuildFilter::None,
+        Some(nonce),
+    );
+}
+
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
@@ -278,10 +289,12 @@ impl EventHandler for Handler {
             })
             .map(|guild| guild.id.get())
             .collect();
+        self.adapter.member_chunks.invalidate_all();
         for &guild_id in &fresh_guilds {
             self.adapter
                 .voice_cache_health
                 .guild_loaded(ctx.shard_id.0, guild_id);
+            request_member_chunks(&ctx, &self.adapter, guild_id);
         }
         self.adapter.gateway_ready.store(true, Ordering::Relaxed);
         self.adapter.community_gateway.ready(
@@ -314,6 +327,9 @@ impl EventHandler for Handler {
         self.adapter.invite_snapshot_health().invalidate_all().await;
         self.adapter.community_gateway.resume(ctx.shard_id.0);
         let guild_ids = self.adapter.voice_cache_health.resumed(ctx.shard_id.0);
+        for &guild_id in &guild_ids {
+            request_member_chunks(&ctx, &self.adapter, guild_id);
+        }
         self.dispatcher
             .publish_gateway(GatewayEvent::CacheReady { guild_ids });
     }
@@ -328,6 +344,7 @@ impl EventHandler for Handler {
             event.new == serenity::gateway::ConnectionStage::Connected,
         );
         if event.new != serenity::gateway::ConnectionStage::Connected {
+            self.adapter.member_chunks.invalidate_all();
             self.adapter.invite_snapshot_health().invalidate_all().await;
             self.adapter
                 .voice_cache_health
@@ -340,10 +357,24 @@ impl EventHandler for Handler {
             self.adapter
                 .voice_cache_health
                 .guild_loaded(ctx.shard_id.0, guild.id.get());
+            request_member_chunks(&ctx, &self.adapter, guild.id.get());
             self.dispatcher.publish_gateway(GatewayEvent::CacheReady {
                 guild_ids: vec![guild.id.get()],
             });
         }
+    }
+
+    async fn guild_members_chunk(
+        &self,
+        _ctx: Context,
+        chunk: serenity::all::GuildMembersChunkEvent,
+    ) {
+        self.adapter.member_chunks.received(
+            chunk.guild_id.get(),
+            chunk.nonce.as_deref(),
+            chunk.chunk_index,
+            chunk.chunk_count,
+        );
     }
 
     async fn guild_delete(

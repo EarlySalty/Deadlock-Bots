@@ -47,6 +47,7 @@ pub struct DiscordAdapter {
     invite_snapshot_health: Arc<InviteSnapshotHealth>,
     invite_tracker: OnceLock<Arc<InviteTracker>>,
     pub(crate) dm_gate: OnceLock<sqlx::PgPool>,
+    pub(crate) member_chunks: crate::member_chunks::MemberChunks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +85,7 @@ impl DiscordAdapter {
             invite_snapshot_health: Arc::new(InviteSnapshotHealth::default()),
             invite_tracker: OnceLock::new(),
             dm_gate: OnceLock::new(),
+            member_chunks: crate::member_chunks::MemberChunks::default(),
         })
     }
 
