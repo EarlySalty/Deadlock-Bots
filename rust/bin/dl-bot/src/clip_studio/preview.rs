@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use anyhow::{bail, Context};
 use axum::http::StatusCode;
@@ -20,7 +19,11 @@ use sqlx::PgPool;
 use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
-use super::{assets, auth, events, public_router, Config, Studio, BASE};
+use super::{
+    assets, auth, events, public_router, seconds, Config, Studio, BASE,
+    DEFAULT_DOWNLOAD_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_PROBE_TIMEOUT_SECS,
+    DEFAULT_PUBLISH_TIMEOUT_SECS, DEFAULT_SCAN_TIMEOUT_SECS,
+};
 
 const GUILD: u64 = 100_000_000_000_000_001;
 const OWNER: u64 = 900_000_000_000_000_001;
@@ -366,11 +369,11 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
         tb_api_base: None,
         tb_dashboard_url: None,
         broker_base: "http://127.0.0.1:9".into(),
-        probe_timeout: Duration::from_secs(5),
-        download_timeout: Duration::from_secs(5),
-        scan_timeout: Duration::from_secs(5),
-        http_timeout: Duration::from_secs(5),
-        publish_timeout: Duration::from_secs(5),
+        probe_timeout: seconds(None, DEFAULT_PROBE_TIMEOUT_SECS),
+        download_timeout: seconds(None, DEFAULT_DOWNLOAD_TIMEOUT_SECS),
+        scan_timeout: seconds(None, DEFAULT_SCAN_TIMEOUT_SECS),
+        http_timeout: seconds(None, DEFAULT_HTTP_TIMEOUT_SECS),
+        publish_timeout: seconds(None, DEFAULT_PUBLISH_TIMEOUT_SECS),
     }
 }
 
