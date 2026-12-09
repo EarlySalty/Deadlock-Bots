@@ -436,3 +436,136 @@ pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, V
     tx.commit().await?;
     Ok(out)
 }
+
+const REPLAY_STEPS: &[(&str, &str)] = &[
+    (
+        "clip_studio.clips.erased",
+        "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
+             broadcaster_id = NULL, source_url = NULL, external_id = NULL, credit_name = '',
+             profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
+             media_delete_after = now(), revision = revision + 1
+          WHERE (creator_discord_id = $1 OR broadcaster_id = $2) AND submitted_at <= $4",
+    ),
+    (
+        "clip_studio.publication_items.redacted",
+        "UPDATE clip_studio.publication_items i SET creator_discord_id = NULL,
+             broadcaster_id = NULL, credit_name = '', profile_url = NULL
+          FROM clip_studio.publications p
+          WHERE p.id = i.publication_id AND p.created_at <= $4
+            AND (i.creator_discord_id = $1 OR i.broadcaster_id = $2)",
+    ),
+    (
+        "clip_studio.consents.deleted",
+        "DELETE FROM clip_studio.consents
+          WHERE granted_at <= $4
+            AND ((subject_kind = 'discord' AND subject_id = $3)
+              OR (subject_kind = 'twitch' AND subject_id = $2))",
+    ),
+    (
+        "clip_studio.ballots.deleted",
+        "DELETE FROM clip_studio.ballots WHERE voter_id = $1 AND updated_at <= $4",
+    ),
+    (
+        "clip_studio.projects.unassigned",
+        "UPDATE clip_studio.projects SET assignee_id = NULL
+          WHERE assignee_id = $1 AND updated_at <= $4",
+    ),
+    (
+        "clip_studio.audit.pseudonymized",
+        "UPDATE clip_studio.audit SET actor_id = NULL WHERE actor_id = $1 AND at <= $4",
+    ),
+];
+
+const REPLAY_SUBJECTS: &str = "
+    SELECT 'discord', creator_discord_id::text FROM clip_studio.clips WHERE creator_discord_id IS NOT NULL
+    UNION SELECT 'twitch', broadcaster_id FROM clip_studio.clips WHERE broadcaster_id IS NOT NULL
+    UNION SELECT 'discord', creator_discord_id::text FROM clip_studio.publication_items WHERE creator_discord_id IS NOT NULL
+    UNION SELECT 'twitch', broadcaster_id FROM clip_studio.publication_items WHERE broadcaster_id IS NOT NULL
+    UNION SELECT subject_kind, subject_id FROM clip_studio.consents
+    UNION SELECT 'discord', voter_id::text FROM clip_studio.ballots
+    UNION SELECT 'discord', assignee_id::text FROM clip_studio.projects WHERE assignee_id IS NOT NULL
+    UNION SELECT 'discord', actor_id::text FROM clip_studio.audit WHERE actor_id IS NOT NULL";
+
+struct ReplaySubject {
+    discord_id: Option<i64>,
+    twitch_id: Option<String>,
+    discord: Option<String>,
+    cutoff: chrono::DateTime<Utc>,
+}
+
+async fn erasure_cutoffs(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<BTreeMap<Vec<u8>, chrono::DateTime<Utc>>> {
+    let rows: Vec<(Vec<u8>, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT subject_tag, max(completed_at) FROM clip_studio.erasures
+          WHERE scope = $1 AND completed_at IS NOT NULL
+            AND (keep_until IS NULL OR keep_until > now())
+          GROUP BY subject_tag",
+    )
+    .bind(ERASURE_SCOPE)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+fn replay_subject(
+    kind: &str,
+    id: String,
+    cutoffs: &BTreeMap<Vec<u8>, chrono::DateTime<Utc>>,
+) -> Result<Option<ReplaySubject>> {
+    let Some(kind) = SubjectKind::parse(kind) else {
+        return Ok(None);
+    };
+    let tags = scoped_tags(SUBJECT_SCOPE, &subject_key(kind, &id))?.all;
+    let Some(cutoff) = tags
+        .iter()
+        .filter_map(|tag| cutoffs.get(tag))
+        .max()
+        .copied()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(match kind {
+        SubjectKind::Discord => ReplaySubject {
+            discord_id: id.parse().ok(),
+            twitch_id: None,
+            discord: Some(id),
+            cutoff,
+        },
+        SubjectKind::Twitch => ReplaySubject {
+            discord_id: None,
+            twitch_id: Some(id),
+            discord: None,
+            cutoff,
+        },
+    }))
+}
+
+pub async fn replay_erasures(pool: &PgPool) -> Result<BTreeMap<String, i64>> {
+    let mut tx = pool.begin().await?;
+    let mut counts = BTreeMap::new();
+    let cutoffs = erasure_cutoffs(&mut tx).await?;
+    if cutoffs.is_empty() {
+        return Ok(counts);
+    }
+    let candidates: Vec<(String, String)> =
+        sqlx::query_as(REPLAY_SUBJECTS).fetch_all(&mut *tx).await?;
+    for (kind, id) in candidates {
+        let Some(subject) = replay_subject(&kind, id, &cutoffs)? else {
+            continue;
+        };
+        for (label, sql) in REPLAY_STEPS {
+            let done = sqlx::query(sql)
+                .bind(subject.discord_id)
+                .bind(&subject.twitch_id)
+                .bind(&subject.discord)
+                .bind(subject.cutoff)
+                .execute(&mut *tx)
+                .await?;
+            let affected = i64::try_from(done.rows_affected()).unwrap_or(i64::MAX);
+            *counts.entry((*label).to_string()).or_insert(0) += affected;
+        }
+    }
+    tx.commit().await?;
+    Ok(counts)
+}
