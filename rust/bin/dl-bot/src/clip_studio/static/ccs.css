@@ -628,6 +628,12 @@
   pointer-events: none;
 }
 
+@media (max-width: 640px) {
+  .ccs-main {
+    padding-inline-start: max(var(--gutter, 1rem), 3.5rem);
+  }
+}
+
 @media (min-width: 760px) {
   .ccs-top {
     position: sticky;

@@ -93,7 +93,9 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
                 a class="ccs-brand" href=(path("/")) { "Community-Clips" }
                 nav class="ccs-nav" aria-label="Clip Studio" {
                     (nav_link("Übersicht", path("/"), active == Nav::Home))
-                    (nav_link("Einreichen", path("/einreichen"), active == Nav::Submit))
+                    @if matches!(access, Access::Anonymous) || viewer.is_some() {
+                        (nav_link("Einreichen", path("/einreichen"), active == Nav::Submit))
+                    }
                     (nav_link("Abstimmung", path("/abstimmung"), active == Nav::Vote))
                     @if viewer.is_some() {
                         (nav_link("Meine Clips", path("/meine-clips"), active == Nav::Mine))
