@@ -371,6 +371,7 @@ pub struct OutboxJob {
     pub ref_id: i64,
     pub attempts: i32,
     pub first_due_at: DateTime<Utc>,
+    pub scheduled_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]

@@ -46,10 +46,10 @@ pub async fn enqueue(studio: &Studio, kind: &str, ref_id: i64) -> Result<(), Str
 }
 
 fn expiry(studio: &Studio, job: &OutboxJob) -> Option<&'static str> {
-    let age = (Utc::now() - job.first_due_at).to_std().unwrap_or_default();
-    if outbox_kind::is_discord_post(&job.kind) && age > studio.cfg.post_max_age {
+    if outbox_kind::is_discord_post(&job.kind) && discord::stale(studio, job.scheduled_at) {
         return Some(failure_code::POST_STALE);
     }
+    let age = (Utc::now() - job.first_due_at).to_std().unwrap_or_default();
     if age > studio.cfg.job_max_age {
         return Some(failure_code::JOB_TOO_OLD);
     }
@@ -110,10 +110,12 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
         kind::PUBLISH_VISIBILITY => {
             publish::visibility_step(studio, job.ref_id, job.first_due_at).await
         }
-        kind::ANNOUNCE => discord::announce(studio, job.ref_id).await,
-        kind::CREATOR_NOTIFY => discord::notify_creators(studio, job.ref_id).await,
-        kind::VOTE_CLOSE => discord::post_result(studio, job.ref_id).await,
-        kind::TEAM_NOTIFY => discord::team_notify(studio, job.ref_id).await,
+        kind::ANNOUNCE => discord::announce(studio, job.ref_id, job.scheduled_at).await,
+        kind::CREATOR_NOTIFY => {
+            discord::notify_creators(studio, job.ref_id, job.scheduled_at).await
+        }
+        kind::VOTE_CLOSE => discord::post_result(studio, job.ref_id, job.scheduled_at).await,
+        kind::TEAM_NOTIFY => discord::team_notify(studio, job.ref_id, job.scheduled_at).await,
         kind::SUBMIT_PANEL => discord::submit_panel(studio, job.ref_id).await,
         other => {
             tracing::error!(kind = other, "Clip Studio: unbekannter Auftrag");

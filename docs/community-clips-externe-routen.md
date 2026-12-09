@@ -19,8 +19,29 @@ Degradation: `static/ccs.css` declares the same token values under `:where(:root
 - Website: branch `feat/ccs-rebuild`, commit `66127cf`, `docs/internal/deployment.md` section "Externer Routenvertrag: Community-Clips": the Website serves nothing under `/community-clips*`, keeps `/brand/*`, `/api/auth/discord/login` and `/beitreten/`, and its preview proxies `/community-clips*` to `CLIP_STUDIO_ORIGIN` (default `http://127.0.0.1:8809`).
 - dl-bot binds the port from `CLIP_STUDIO_BIND` (`rust/bin/dl-bot/src/clip_studio/mod.rs`) and serves every page under the `BASE` prefix `/community-clips`.
 
-## Startup probe in dl-bot
+## Enforced probe in dl-bot
 
-`rust/bin/dl-bot/src/clip_studio/route_probe.rs` checks this contract from this repository. At Clip Studio startup it requests `/brand/tokens.css`, `/brand/nav.css`, `/brand/nav.js` and `/beitreten/` (expects 2xx) and `/api/auth/discord/login` (expects a redirect, redirects are not followed) against `public_origin`, in the background with the configured `http_timeout`. Each missing or unreachable route logs one error `Clip Studio: externe Route fehlt` or `... nicht erreichbar` with the URL; a reachable one logs `externe Route erreichbar`. The pages keep working either way. Live proof: `journalctl --user -u <dl-bot unit> | grep "externe Route"` after a restart shows five `erreichbar` lines.
+All five paths are defined once, as constants in `rust/bin/dl-bot/src/clip_studio/route_probe.rs` (`LOGIN`, `JOIN`, `BRAND_TOKENS_CSS`, `BRAND_NAV_CSS`, `BRAND_NAV_JS`); `pages/` only references those constants. dl-bot probes them against `public_origin` at startup and every ten minutes (2xx expected, a redirect for the login, redirects not followed) and keeps the result in memory. A failed probe changes behaviour:
 
-The owners' gates and live checks remain responsible for serving these routes. A route change lands in Caddy or the Website first and in `pages/mod.rs` and this file in the same release.
+- `GET /community-clips/api/health` answers 503 with `"ready": false` and `missing_routes` listing the failed paths (200 and `"ready": true` otherwise; `routes_checked` is false until the first full pass).
+- The owner settings page `/community-clips/studio/einstellungen` shows the block "Fehlende Website-Adressen" with a German label and the path of each failed route.
+- Member pages drop a button whose route failed: the login button in the header becomes "Anmeldung gerade nicht erreichbar", gate notices and the home hero show a German notice instead of "Mit Discord anmelden" or "Server beitreten", and downloads no longer redirect to a dead login.
+
+Before the first probe finishes every route counts as present, so a slow startup never hides the buttons.
+
+## Live proof 2026-12-09 (round 5)
+
+`curl` against `https://deutsche-deadlock-community.de`, redirects not followed:
+
+| Route | Status |
+|---|---|
+| `/api/auth/discord/login` | 302 to `discord.com/api/v10/oauth2/authorize` |
+| `/beitreten/` | 200 |
+| `/brand/tokens.css` | 200 |
+| `/brand/nav.css` | 200 |
+| `/brand/nav.js` | 200 |
+| `/community-clips/` | 200 |
+
+Proxy location: Caddy repo `/home/nathanael/repos/Caddy`, branch `feat/ccs-rebuild`, `hosts/v50671/Caddyfile` lines 567 to 574 (`@legacy_clips` 308 redirects, `@clip_studio path /community-clips*`, `reverse_proxy 127.0.0.1:8809`); `/brand/*` at line 1014 (`handle_path /brand/*`), `/beitreten` at line 586.
+
+Serving these routes from dl-bot or moving the proxy rule into this repository is an architecture decision for the user and is not part of this change.

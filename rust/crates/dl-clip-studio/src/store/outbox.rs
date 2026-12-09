@@ -11,8 +11,8 @@ pub async fn enqueue<'e>(
     due_at: DateTime<Utc>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO clip_studio.outbox (lane, kind, ref_id, due_at, first_due_at)
-         VALUES ($1, $2, $3, $4, $4)
+        "INSERT INTO clip_studio.outbox (lane, kind, ref_id, due_at, first_due_at, scheduled_at)
+         VALUES ($1, $2, $3, $4, $4, $4)
          ON CONFLICT (kind, ref_id) WHERE done_at IS NULL DO NOTHING",
     )
     .bind(lane.as_str())
@@ -46,7 +46,7 @@ pub async fn claim(
           WHERE id IN (SELECT id FROM clip_studio.outbox
                         WHERE lane = $1 AND done_at IS NULL AND due_at <= $2
                         ORDER BY due_at, id LIMIT $3 FOR UPDATE SKIP LOCKED)
-          RETURNING id, kind, ref_id, attempts, first_due_at",
+          RETURNING id, kind, ref_id, attempts, first_due_at, scheduled_at",
     )
     .bind(lane.as_str())
     .bind(now)

@@ -25,7 +25,7 @@ use super::auth::{self, Bucket, Viewer};
 use super::jobs::{self, kind};
 use super::pages::{self, fragments};
 use super::upload::{self, UploadKind};
-use super::{events, media, ApiResult, Fail, Shared, Studio, BASE};
+use super::{events, media, route_probe, ApiResult, Fail, Shared, Studio, BASE};
 
 type Out = ApiResult<Json<Value>>;
 
@@ -1070,12 +1070,31 @@ async fn cast_vote(
         .done()
 }
 
+async fn health() -> Response {
+    let missing: Vec<&str> = route_probe::missing()
+        .iter()
+        .map(|route| route.path)
+        .collect();
+    let status = if missing.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({
+        "ready": missing.is_empty(),
+        "routes_checked": route_probe::checked(),
+        "missing_routes": missing,
+    });
+    (status, Json(body)).into_response()
+}
+
 fn api_path(rest: &str) -> String {
     format!("{BASE}/api{rest}")
 }
 
 pub fn router() -> Router<Shared> {
     Router::new()
+        .route(&api_path("/health"), get(health))
         .route(&api_path("/events"), get(events::stream))
         .route(&api_path("/uploads"), post(upload::start))
         .route(

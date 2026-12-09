@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use dl_clip_studio::model::{shown_credit_name, ClipState, PublicationState};
+use chrono::{DateTime, Utc};
+use dl_clip_studio::model::{failure_code, shown_credit_name, ClipState, PublicationState};
 use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
 use dl_discord::dm_gate::DmIntent;
@@ -45,6 +46,19 @@ fn youtube_url(video_id: &str) -> String {
     format!("https://www.youtube.com/watch?v={video_id}")
 }
 
+pub fn stale(studio: &Studio, scheduled_at: DateTime<Utc>) -> bool {
+    (Utc::now() - scheduled_at)
+        .to_std()
+        .is_ok_and(|age| age > studio.cfg.post_max_age)
+}
+
+fn ensure_fresh(studio: &Studio, scheduled_at: DateTime<Utc>) -> Result<(), String> {
+    if stale(studio, scheduled_at) {
+        return Err(failure_code::POST_STALE.to_string());
+    }
+    Ok(())
+}
+
 async fn post(
     studio: &Studio,
     channel_id: Option<i64>,
@@ -57,7 +71,12 @@ async fn post(
     Ok(Outcome::Done)
 }
 
-pub async fn announce(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+pub async fn announce(
+    studio: &Studio,
+    publication_id: i64,
+    scheduled_at: DateTime<Utc>,
+) -> Result<Outcome, String> {
+    ensure_fresh(studio, scheduled_at)?;
     let (publication, items) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -109,7 +128,12 @@ pub async fn announce(studio: &Studio, publication_id: i64) -> Result<Outcome, S
     post(studio, settings.announce_channel_id, &body).await
 }
 
-pub async fn notify_creators(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+pub async fn notify_creators(
+    studio: &Studio,
+    publication_id: i64,
+    scheduled_at: DateTime<Utc>,
+) -> Result<Outcome, String> {
+    ensure_fresh(studio, scheduled_at)?;
     let (publication, items) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -145,7 +169,12 @@ pub async fn notify_creators(studio: &Studio, publication_id: i64) -> Result<Out
     Ok(Outcome::Done)
 }
 
-pub async fn post_result(studio: &Studio, publication_id: i64) -> Result<Outcome, String> {
+pub async fn post_result(
+    studio: &Studio,
+    publication_id: i64,
+    scheduled_at: DateTime<Utc>,
+) -> Result<Outcome, String> {
+    ensure_fresh(studio, scheduled_at)?;
     let (publication, items) = match publications::get(&studio.pool, publication_id).await {
         Ok(found) => found,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
@@ -212,7 +241,12 @@ pub async fn post_result(studio: &Studio, publication_id: i64) -> Result<Outcome
     Ok(outcome)
 }
 
-pub async fn team_notify(studio: &Studio, clip_id: i64) -> Result<Outcome, String> {
+pub async fn team_notify(
+    studio: &Studio,
+    clip_id: i64,
+    scheduled_at: DateTime<Utc>,
+) -> Result<Outcome, String> {
+    ensure_fresh(studio, scheduled_at)?;
     let clip = match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => clip,
         Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),

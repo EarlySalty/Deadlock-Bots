@@ -11,7 +11,7 @@ use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
-use crate::clip_studio::{Shared, Studio};
+use crate::clip_studio::{route_probe, Shared, Studio};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PoolQuery {
@@ -527,7 +527,25 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
             input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
             button class="ccs-btn ccs-btn-primary" disabled[!choices.cached] { "Speichern" }
         }
+        (missing_routes())
         (failed_jobs(&failures))
     };
     ctx.page("Einstellungen", Nav::Settings, &here, body)
+}
+
+fn missing_routes() -> Markup {
+    let missing = route_probe::missing();
+    html! {
+        @if !missing.is_empty() {
+            section class="ccs-panel ccs-stack" role="alert" {
+                h2 { "Fehlende Website-Adressen" }
+                p { "Diese Adressen der Website antworten gerade nicht. Betroffene Knöpfe zeigen Mitgliedern stattdessen einen Hinweis." }
+                ul {
+                    @for route in &missing {
+                        li { (route.label) ": " code { (route.path) } }
+                    }
+                }
+            }
+        }
+    }
 }

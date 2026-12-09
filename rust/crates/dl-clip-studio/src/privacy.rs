@@ -129,6 +129,7 @@ pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.outbox", "created_at"),
     ("clip_studio.outbox", "first_due_at"),
     ("clip_studio.outbox", "failed_at"),
+    ("clip_studio.outbox", "scheduled_at"),
     ("clip_studio.erasures", "id"),
     ("clip_studio.erasures", "scope"),
     ("clip_studio.erasures", "requested_at"),

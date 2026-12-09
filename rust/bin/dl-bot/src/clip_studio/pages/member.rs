@@ -10,8 +10,11 @@ use maud::{html, Markup};
 use serde::Deserialize;
 
 use super::fragments::{self, api};
-use super::{berlin_date, gate, login_url, path, Ctx, Nav, PageParams, PagePath};
+use super::{
+    berlin_date, gate, login_url, path, Ctx, Nav, PageParams, PagePath, JOIN_DOWN, LOGIN_DOWN,
+};
 use crate::clip_studio::auth::Access;
+use crate::clip_studio::route_probe;
 use crate::clip_studio::Shared;
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,8 +60,14 @@ fn hero_action(access: &Access) -> Markup {
             ("Clip einreichen", path("/einreichen"))
         }
         Access::Member(_) => ("Meine Clips", path("/meine-clips")),
-        Access::Anonymous => ("Mit Discord anmelden", login_url(&path("/einreichen"))),
-        Access::Outsider(_) => ("Server beitreten", "/beitreten/".into()),
+        Access::Anonymous if route_probe::login_available() => {
+            ("Mit Discord anmelden", login_url(&path("/einreichen")))
+        }
+        Access::Anonymous => return html! { p class="ccs-callout" { (LOGIN_DOWN) } },
+        Access::Outsider(_) if route_probe::join_available() => {
+            ("Server beitreten", route_probe::JOIN.into())
+        }
+        Access::Outsider(_) => return html! { p class="ccs-callout" { (JOIN_DOWN) } },
         Access::Unknown(_) => ("Seite neu laden", path("/")),
     };
     html! { a class="ccs-btn ccs-btn-primary" href=(href) { (label) } }

@@ -15,7 +15,7 @@ use maud::{html, Markup, DOCTYPE};
 use serde::de::DeserializeOwned;
 
 use super::auth::{self, Access, Viewer};
-use super::{Shared, Studio, BASE};
+use super::{route_probe, Shared, Studio, BASE};
 
 pub fn berlin_date(at: DateTime<Utc>) -> String {
     at.with_timezone(&Berlin).format("%d.%m.%Y").to_string()
@@ -53,9 +53,14 @@ pub fn path(rest: &str) -> String {
     format!("{BASE}{rest}")
 }
 
+pub const LOGIN_DOWN: &str =
+    "Die Anmeldung mit Discord ist gerade nicht erreichbar. Bitte versuch es später noch einmal.";
+pub const LOGIN_DOWN_SHORT: &str = "Anmeldung gerade nicht erreichbar";
+pub const JOIN_DOWN: &str = "Dieser Bereich ist Mitgliedern der Deutschen Deadlock Community vorbehalten. Die Beitrittsseite ist gerade nicht erreichbar, bitte versuch es später noch einmal.";
+
 pub fn login_url(next: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
-    format!("/api/auth/discord/login?next={encoded}")
+    format!("{}?next={encoded}", route_probe::LOGIN)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,7 +115,11 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
                 div class="ccs-who" {
                     @match access {
                         Access::Anonymous => {
-                            a class="ccs-btn ccs-btn-primary" href=(login_url(here)) { span class="ccs-long" { "Mit Discord anmelden" } span class="ccs-short" { "Anmelden" } }
+                            @if route_probe::login_available() {
+                                a class="ccs-btn ccs-btn-primary" href=(login_url(here)) { span class="ccs-long" { "Mit Discord anmelden" } span class="ccs-short" { "Anmelden" } }
+                            } @else {
+                                span class="ccs-meta" { (LOGIN_DOWN_SHORT) }
+                            }
                         }
                         _ => {
                             @if let Some(session) = access.session() {
@@ -143,10 +152,10 @@ pub fn layout(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="robots" content="noindex";
                 title { (title) " · Community-Clips" }
-                link rel="stylesheet" href="/brand/tokens.css";
-                link rel="stylesheet" href="/brand/nav.css";
+                link rel="stylesheet" href=(route_probe::BRAND_TOKENS_CSS);
+                link rel="stylesheet" href=(route_probe::BRAND_NAV_CSS);
                 link rel="stylesheet" href=(studio.assets.css_url());
-                script src="/brand/nav.js" defer data-footer="false" {}
+                script src=(route_probe::BRAND_NAV_JS) defer data-footer="false" {}
                 script src=(studio.assets.js_url()) defer {}
             }
             body class="brand-body ccs" data-base=(BASE) {
@@ -173,16 +182,18 @@ pub fn notice(title: &str, text: &str, action: Option<(&str, String)>) -> Markup
 
 pub fn gate<'a>(access: &'a Access, action: Action, here: &str) -> Result<&'a Viewer, Markup> {
     match access {
-        Access::Anonymous => Err(notice(
+        Access::Anonymous if route_probe::login_available() => Err(notice(
             "Anmeldung nötig",
             "Melde dich mit deinem Discord-Konto an, um diesen Bereich zu nutzen.",
             Some(("Mit Discord anmelden", login_url(here))),
         )),
-        Access::Outsider(_) => Err(notice(
+        Access::Anonymous => Err(notice("Anmeldung nötig", LOGIN_DOWN, None)),
+        Access::Outsider(_) if route_probe::join_available() => Err(notice(
             "Nur für Mitglieder",
             "Dieser Bereich ist Mitgliedern der Deutschen Deadlock Community vorbehalten.",
-            Some(("Server beitreten", "/beitreten/".into())),
+            Some(("Server beitreten", route_probe::JOIN.into())),
         )),
+        Access::Outsider(_) => Err(notice("Nur für Mitglieder", JOIN_DOWN, None)),
         Access::Unknown(_) => Err(notice(
             "Mitgliedschaft nicht prüfbar",
             "Discord antwortet gerade nicht. Bitte lade die Seite gleich neu.",
@@ -220,7 +231,9 @@ pub fn download_failure(
     here: &str,
     fail: super::Fail,
 ) -> Response {
-    if matches!(access, Access::Anonymous) || fail.status == StatusCode::UNAUTHORIZED {
+    if route_probe::login_available()
+        && (matches!(access, Access::Anonymous) || fail.status == StatusCode::UNAUTHORIZED)
+    {
         return Redirect::to(&login_url(here)).into_response();
     }
     let body = notice(
