@@ -58,3 +58,16 @@ Backend handlers: the Website `builds/backend-rust` has no CCS handler. The only
 ## Branches
 - Caddy (EarlySalty/caddy-config) `feat/ccs-rebuild` head 5b9efc2c5d53fec924cddc0d1c733df7172d553f, pushed. Checks: adapt and validate green, public-routes and turnier-cache green, dead-lock-alias red as on the baseline.
 - Website (EarlySalty/Website) `feat/ccs-rebuild` head 5eaec7e5fd425e59b79e7752366fb7e7ebec1e37, pushed. Checks: Vite build green, nav.js syntax ok, Moli nav screenshot ok.
+
+## Gate round 1 fix
+
+Website commit 66127cf (pushed), claude-config commit 42e6ca2 (local, main, not pushed).
+
+- 2, 3, 4: `docs/internal/deployment.md` has a new section "Externer Routenvertrag: Community-Clips" (owner dl-bot behind Caddy on 127.0.0.1:8809, `/clips*` 308, legacy map via `LEGACY_REDIRECTS`, deploy order Caddy and dl-bot first, nothing under `/community-clips*` from this repo). `dl-landing/vite.config.js` proxies `/community-clips` and `^/clips(/|$)` to `CLIP_STUDIO_ORIGIN` (default http://127.0.0.1:8809) in dev and preview; without a studio the proxy errors instead of serving the homepage. `web.config` has no SPA fallback rule, so IIS returns 404.
+- 5: prefetch rule in `dl-brand/speculation.json` now also excludes `/community-clips*`.
+- 1: cause was a stale `website-mitglieder` target in `claude-config/tools/sichtpruefung/ziele.json` (old pages, belege on deleted website files and the old community_clips_runtime). It now walks `/` and `/community-clips/` in states anonym and mitglied; its server builds dl-landing, starts `dl-bot ccs-preview` on port+1 from `CCS_DLBOT_REPO` (default /home/nathanael/repos/Deadlock-Bots) and runs vite preview with the proxy; SIGTERM ends both (checked). Session belege point at `rust/bin/dl-bot/src/clip_studio/{auth,preview}.rs` on Deadlock-Bots origin/main, so the walk is only green once the dl-bot branch is merged (matches the deploy order).
+- 6, 7: left as pre-existing LOW.
+
+Proof: `npm run build` in dl-landing ok. Preview 5174 with ccs-preview 8809: `/community-clips/` 200 title "Übersicht · Community-Clips", `/community-clips/submit/` 308 to `/community-clips/einreichen`, with the mitglied cookie the page shows "Lena" and no sign-in button. `produkt.mjs website-mitglieder` with belege temporarily on `feat/ccs-rebuild`: 8 of 8 OK (2 pages x 2 states x 390/1280), RESULT walked 0 missing; with origin/main it reports the belege missing as expected. Moli screenshots at 390 and 1280 in the scratchpad `webshots/`, scrollWidth equals viewport.
+
+Open: website nav itself is only visible through the gate config (plain `vite preview` does not serve `/brand/`); claude-config commit not pushed.
