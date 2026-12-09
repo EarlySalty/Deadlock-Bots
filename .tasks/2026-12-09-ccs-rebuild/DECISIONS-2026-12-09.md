@@ -27,6 +27,7 @@ Clarified in this thread:
 18. Voting for one's own clip is allowed.
 19. O4 start points confirmed: unpublished clips 90 days from submission; ZIP 7 days from creation; local final video 30 days from public; project info 180 days from project completion; backups 30 days from backup. Active project (extends the 90 days) = not completed and edited within the last 30 days.
 20. Medal and YouTube links are downloaded automatically with yt-dlp. Owner decision overriding the O8 fail-closed rule, made knowing that YouTube's terms forbid tool downloads and Medal documents no download path. All downloaded bytes go through the same AV/media check; per O14 VirusTotal hash lookup applies to non-Twitch sources.
+21. YouTube connection is not carried over (old encryption violates docs/token-storage-db.md). The owner reconnects YouTube once after deploy. Item 14 is reduced to: carry over channel IDs only.
 
 Own choices (not asked, technical): all pages under https://deutsche-deadlock-community.de (O6, admin host taboo); owner = Discord guild owner; DM suppression per O4.5 as keyed HMAC tags shared with tb-bot; historical import range free, imported clips start their 90 days at import.
 
