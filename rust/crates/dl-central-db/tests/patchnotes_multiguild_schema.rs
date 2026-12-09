@@ -2192,6 +2192,7 @@ async fn patchnotes_identity_truncate_includes_fk_dependent_dispatch(
     Ok(())
 }
 
+#[cfg(feature = "testing")]
 async fn expire_send_lease(
     pool: &sqlx::PgPool,
     guild_id: i64,
@@ -2217,6 +2218,7 @@ async fn expire_send_lease(
     tx.commit().await
 }
 
+#[cfg(feature = "testing")]
 fn error_code(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use dl_community::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
 use dl_discord::dm_gate::{attach_optout_button, optout_action_row, DmError, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
@@ -251,25 +252,46 @@ pub struct BrainHandler {
     pub emoji_index: Arc<BrainEmojiIndex>,
     pub guide_pending: tokio::sync::Mutex<Option<(u64, u64)>>,
     pub conversations: Mutex<BrainConversations>,
-    pub message_owners: std::sync::OnceLock<Vec<Arc<dyn BrainMessageOwner>>>,
+    pub reply_owners: Arc<BrainReplyOwners>,
 }
 
-#[async_trait::async_trait]
-pub trait BrainMessageOwner: Send + Sync {
-    async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool;
+pub struct MentionOwner {
+    handler: Weak<BrainHandler>,
+    replies: Arc<dyn BrainDirectReplyPort>,
 }
 
-#[async_trait::async_trait]
-impl BrainMessageOwner for dl_community::concierge::Concierge {
-    async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool {
-        self.owns_message(event).await
+impl MentionOwner {
+    pub fn new(handler: &Arc<BrainHandler>) -> Arc<Self> {
+        Self::with_replies(handler, handler.adapter.clone())
+    }
+
+    fn with_replies(
+        handler: &Arc<BrainHandler>,
+        replies: Arc<dyn BrainDirectReplyPort>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handler: Arc::downgrade(handler),
+            replies,
+        })
     }
 }
 
 #[async_trait::async_trait]
-impl BrainMessageOwner for dl_community::faq::FaqChat {
+impl BrainMessageOwner for MentionOwner {
+    fn replier(&self) -> BrainReplier {
+        BrainReplier::Mention
+    }
+
     async fn claims_message(&self, event: &dl_discord::MessageEvent) -> bool {
-        self.owns_message(event).await
+        let Some(handler) = self.handler.upgrade() else {
+            return false;
+        };
+        let Some(bot_id) = handler.adapter.bot_user_id_cell().get().copied() else {
+            return false;
+        };
+        handler
+            .will_answer(event, bot_id, self.replies.as_ref())
+            .await
     }
 }
 
@@ -279,8 +301,14 @@ pub struct BrainConversations {
     pending: HashMap<(u64, u64, u64), Weak<()>>,
 }
 
+struct BrainTurn {
+    reply_id: u64,
+    question: String,
+    answer: String,
+}
+
 struct BrainConversation {
-    turns: Vec<(u64, String)>,
+    turns: Vec<BrainTurn>,
     last_reply: Instant,
 }
 
@@ -314,7 +342,11 @@ impl BrainConversations {
         Some(pending)
     }
 
-    fn history(&mut self, event: &dl_discord::MessageEvent, now: Instant) -> Option<Vec<String>> {
+    fn history(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        now: Instant,
+    ) -> Option<Vec<(String, String)>> {
         self.prune(now);
         let guild_id = event.guild_id?;
         let conversation = self
@@ -334,7 +366,7 @@ impl BrainConversations {
             conversation
                 .turns
                 .iter()
-                .position(|(message_id, _)| *message_id == reply)?
+                .position(|turn| turn.reply_id == reply)?
                 + 1
         } else {
             conversation.turns.len()
@@ -342,7 +374,7 @@ impl BrainConversations {
         Some(
             conversation.turns[..end]
                 .iter()
-                .map(|(_, question)| question.clone())
+                .map(|turn| (turn.question.clone(), turn.answer.clone()))
                 .collect(),
         )
     }
@@ -366,7 +398,7 @@ impl BrainConversations {
             if event
                 .reply_channel_id
                 .is_some_and(|id| id != event.channel_id)
-                || !conversation.turns.iter().any(|(id, _)| *id == reply)
+                || !conversation.turns.iter().any(|turn| turn.reply_id == reply)
             {
                 return None;
             }
@@ -379,11 +411,11 @@ impl BrainConversations {
         if text.is_empty() {
             return None;
         }
-        let (previous_reply_id, previous_question) = conversation.turns.last()?;
+        let previous = conversation.turns.last()?;
         Some(ConversationQuestion::Unaddressed {
             text: text.to_owned(),
-            previous_question: previous_question.clone(),
-            previous_reply_id: *previous_reply_id,
+            previous_question: previous.question.clone(),
+            previous_reply_id: previous.reply_id,
         })
     }
 
@@ -392,6 +424,7 @@ impl BrainConversations {
         event: &dl_discord::MessageEvent,
         message_id: u64,
         question: &str,
+        answer: &str,
         now: Instant,
     ) {
         self.prune(now);
@@ -410,14 +443,20 @@ impl BrainConversations {
             } else {
                 conversation.turns.clear();
             }
-            conversation.turns.push((message_id, question.to_owned()));
+            conversation.turns.push(BrainTurn {
+                reply_id: message_id,
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+            });
             let mut characters: usize = conversation
                 .turns
                 .iter()
-                .map(|(_, question)| question.chars().count())
+                .map(|turn| turn.question.chars().count())
                 .sum();
-            while conversation.turns.len() > 4 || characters > 4000 {
-                characters -= conversation.turns.remove(0).1.chars().count();
+            while conversation.turns.len() > dl_brain::dialog::MAX_DISCORD_USER_QUESTIONS
+                || characters > dl_brain::dialog::MAX_DISCORD_QUESTION_CHARS
+            {
+                characters -= conversation.turns.remove(0).question.chars().count();
             }
             conversation.last_reply = now;
             self.entries.insert(key, conversation);
@@ -937,6 +976,48 @@ impl BrainHandler {
             .question(event, Instant::now())
     }
 
+    async fn will_answer(
+        &self,
+        event: &dl_discord::MessageEvent,
+        bot_id: u64,
+        replies: &dyn BrainDirectReplyPort,
+    ) -> bool {
+        if event.author_id == bot_id {
+            return false;
+        }
+        let proactive =
+            guide_channel(event) && guide_question(event, bot_id) && replies.is_human(event).await;
+        if proactive {
+            return true;
+        }
+        match self.conversation_question(event, bot_id).await {
+            Some(ConversationQuestion::Directed(_)) => true,
+            Some(ConversationQuestion::Unaddressed {
+                text,
+                previous_question,
+                previous_reply_id,
+            }) => {
+                self.followup_is_for_brain(
+                    event,
+                    replies,
+                    &text,
+                    &previous_question,
+                    previous_reply_id,
+                )
+                .await
+            }
+            None => self.is_brain_command(event),
+        }
+    }
+
+    async fn answers_unprompted_path(&self, event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
+        self.conversation_question(event, bot_id).await.is_some() || self.is_brain_command(event)
+    }
+
+    fn is_brain_command(&self, event: &dl_discord::MessageEvent) -> bool {
+        self.channel_allowed(event.channel_id) && parse_brain_question(&event.content).is_some()
+    }
+
     fn channel_allowed(&self, channel_id: u64) -> bool {
         self.all_guild_channels
             || self
@@ -1120,7 +1201,8 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        if self.claimed_by_other_owner(event).await {
+        let owner = self.reply_owners.owner(event).await;
+        if owner.is_some_and(|owner| owner != BrainReplier::Mention) {
             tracing::debug!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1130,7 +1212,7 @@ impl BrainHandler {
             return;
         }
         if self
-            .handle_direct_message_event(event, bot_id, replies)
+            .handle_direct_message_event(event, bot_id, replies, owner)
             .await
         {
             return;
@@ -1170,23 +1252,12 @@ impl BrainHandler {
             .await;
     }
 
-    async fn claimed_by_other_owner(&self, event: &dl_discord::MessageEvent) -> bool {
-        let Some(owners) = self.message_owners.get() else {
-            return false;
-        };
-        for owner in owners {
-            if owner.claims_message(event).await {
-                return true;
-            }
-        }
-        false
-    }
-
     async fn handle_direct_message_event(
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
+        owner: Option<BrainReplier>,
     ) -> bool {
         let Some(question) = self.conversation_question(event, bot_id).await else {
             return false;
@@ -1201,8 +1272,11 @@ impl BrainHandler {
                 previous_question,
                 previous_reply_id,
             } => {
-                if !self
-                    .followup_is_for_brain(
+                // A registered Mention owner already made the addressee decision.
+                let addressed = if self.reply_owners.is_registered(BrainReplier::Mention) {
+                    owner == Some(BrainReplier::Mention)
+                } else {
+                    self.followup_is_for_brain(
                         event,
                         replies,
                         &text,
@@ -1210,7 +1284,8 @@ impl BrainHandler {
                         previous_reply_id,
                     )
                     .await
-                {
+                };
+                if !addressed {
                     return true;
                 }
                 (text, event_images(event))
@@ -1335,7 +1410,7 @@ impl BrainHandler {
         }
         let outcome = match reservation {
             dl_brain::DiscordReservation::Accepted => {
-                let mut history = if proactive {
+                let history = if proactive {
                     Vec::new()
                 } else {
                     self.conversations
@@ -1344,14 +1419,13 @@ impl BrainHandler {
                         .history(event, Instant::now())
                         .unwrap_or_default()
                 };
-                history.retain(|question| !question.is_empty());
-                let history = dl_brain::bounded_user_questions(&history, question);
+                let dialog = dl_brain::UserDialog::bounded(&history, question);
                 dl_brain::answer_discord_query_with_history(
                     question,
                     self.config.max_question_len,
                     self.answerer.as_ref(),
                     &context,
-                    &history,
+                    &dialog,
                 )
                 .await
             }
@@ -1418,6 +1492,7 @@ impl BrainHandler {
                         event,
                         message_id,
                         &question,
+                        &text,
                         Instant::now(),
                     );
                 }
@@ -1756,10 +1831,7 @@ fn spawn_brain_command_with_replies(
                         let Some(proactive) = prepared else {
                             continue;
                         };
-                        if !proactive
-                            && handler.conversation_question(&event, bot_id).await.is_none()
-                            && !(handler.channel_allowed(event.channel_id) && parse_brain_question(&event.content).is_some())
-                        {
+                        if !proactive && !handler.answers_unprompted_path(&event, bot_id).await {
                             continue;
                         }
                         while let Some(result) = answers.try_join_next() {
@@ -2759,6 +2831,7 @@ impl dl_moderation::behavior_detector::BehaviorDetectorPort for BehaviorDetector
 pub struct CoachingGlue {
     pub adapter: Arc<DiscordAdapter>,
     pub guild_id: u64,
+    pub recipients: crate::coaching_seam::RecipientPolicy,
 }
 
 fn coach_member_tuple(member: &serenity::all::Member) -> (u64, String, String, String) {
@@ -2832,6 +2905,13 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
     }
 
     async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+        if !self.recipients.dm_allowed(user_id) {
+            tracing::warn!(
+                user_id,
+                "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
+            );
+            return Ok(false);
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         match self
@@ -2931,6 +3011,15 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
         attach_optout_button(&mut body);
+        let _claim = match self
+            .adapter
+            .claim_dm_dispatch(user_id, DmIntent::Proactive("leave_survey"))
+            .await
+        {
+            Ok(claim) => claim,
+            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
+            Err(_) => return SurveyDmDelivery::Failed("DM suppression unavailable".into()),
+        };
         match self
             .adapter
             .send_raw_public_typed(channel.get(), &body)
@@ -3012,11 +3101,20 @@ impl dl_community::clips::ClipPort for ClipGlue {
     ) {
         let attachment = serenity::all::CreateAttachment::bytes(content.into_bytes(), filename);
         let dm = async {
-            let channel = self
+            let channel = match self
                 .adapter
                 .open_dm_channel(user_id, DmIntent::Proactive("clip_dump"))
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(channel) => channel,
+                Err(DmError::Discord(err)) => return Err(Some(err.to_string())),
+                Err(_) => return Err(None),
+            };
+            let _claim = self
+                .adapter
+                .claim_dm_dispatch(user_id, DmIntent::Proactive("clip_dump"))
+                .await
+                .map_err(|_| None)?;
             channel
                 .send_files(
                     &self.adapter.http,
@@ -3026,18 +3124,24 @@ impl dl_community::clips::ClipPort for ClipGlue {
                         .components(vec![optout_action_row()]),
                 )
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| Some(e.to_string()))
         }
         .await;
-        if let Err(err) = dm {
-            tracing::warn!(%err, "Clip-Dump-DM fehlgeschlagen — Fallback in den Submit-Kanal");
-            let _ = ChannelId::new(fallback_channel_id)
-                .send_files(
-                    &self.adapter.http,
-                    vec![attachment],
-                    serenity::all::CreateMessage::new().content("📦 **Wochen-Dump (Clips)**"),
-                )
-                .await;
+        match dm {
+            Ok(_) => {}
+            Err(None) => {
+                tracing::warn!("Clip-Dump-DM durch DM-Gate verweigert; kein Kanal-Fallback");
+            }
+            Err(Some(err)) => {
+                tracing::warn!(%err, "Clip-Dump-DM fehlgeschlagen — Fallback in den Submit-Kanal");
+                let _ = ChannelId::new(fallback_channel_id)
+                    .send_files(
+                        &self.adapter.http,
+                        vec![attachment],
+                        serenity::all::CreateMessage::new().content("📦 **Wochen-Dump (Clips)**"),
+                    )
+                    .await;
+            }
         }
     }
 
@@ -3529,6 +3633,15 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         };
         let mut body = body;
         attach_optout_button(&mut body);
+        let _claim = match self
+            .adapter
+            .claim_dm_dispatch(user_id, DmIntent::Proactive("concierge"))
+            .await
+        {
+            Ok(claim) => claim,
+            Err(DmError::OptedOut) => return ConciergeDmDelivery::OptedOut,
+            Err(_) => return ConciergeDmDelivery::Failed("DM suppression unavailable".into()),
+        };
         match self
             .adapter
             .send_raw_public_typed(channel.get(), &body)
@@ -4607,19 +4720,55 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     }
 }
 
-// ── Coaching-Anfragen-Anbindung ────────────────────────────────────────────
+fn coach_ids_of<'a>(members: impl Iterator<Item = &'a serenity::all::Member>) -> Vec<u64> {
+    use dl_community::coaching_requests::{COACH_ROLE_ID, OWNER_EXCLUDE_ID};
+    members
+        .filter(|m| {
+            !m.user.bot
+                && m.user.id.get() != OWNER_EXCLUDE_ID
+                && m.roles.iter().any(|r| r.get() == COACH_ROLE_ID)
+        })
+        .map(|m| m.user.id.get())
+        .collect()
+}
+
+fn member_cache_complete(cached: usize, member_count: u64) -> bool {
+    member_count > 0 && u64::try_from(cached).is_ok_and(|cached| cached >= member_count)
+}
+
+fn unknown_member_as_done(err: serenity::Error) -> Result<(), String> {
+    if crate::coaching_seam::discord_code(&err) == Some(crate::coaching_seam::UNKNOWN_MEMBER) {
+        return Ok(());
+    }
+    Err(err.to_string())
+}
 
 pub struct CoachingReqGlue {
     pub adapter: Arc<DiscordAdapter>,
+    pub uploader: crate::coaching_seam::CardUploader,
+    pub recipients: crate::coaching_seam::RecipientPolicy,
+    pub website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+    pub precheck_timeout: Duration,
+    pub takeaway_reminder_enabled: bool,
+    pub future_only_delivery_required: bool,
 }
 
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
+    fn takeaway_reminder_enabled(&self) -> bool {
+        self.takeaway_reminder_enabled
+    }
+
+    fn future_only_delivery_required(&self) -> bool {
+        self.future_only_delivery_required
+    }
+
     async fn post_panel(
         &self,
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
+        self.recipients.posts_allowed()?;
         self.adapter.send_raw_public(channel_id, &body).await
     }
 
@@ -4629,6 +4778,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.adapter
             .http
             .edit_message(
@@ -4642,35 +4792,47 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .map_err(|err| err.to_string())
     }
 
-    async fn coach_member_ids(&self, guild_id: u64) -> Vec<u64> {
-        use dl_community::coaching_requests::{COACH_ROLE_ID, OWNER_EXCLUDE_ID};
-        self.adapter
+    async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String> {
+        let cached: Option<Vec<u64>> = self
+            .adapter
             .cache()
             .guild(GuildId::new(guild_id))
-            .map(|g| {
-                g.members
-                    .values()
-                    .filter(|m| {
-                        !m.user.bot
-                            && m.user.id.get() != OWNER_EXCLUDE_ID
-                            && m.roles.iter().any(|r| r.get() == COACH_ROLE_ID)
-                    })
-                    .map(|m| m.user.id.get())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .filter(|g| member_cache_complete(g.members.len(), g.member_count))
+            .map(|g| coach_ids_of(g.members.values()));
+        if let Some(ids) = cached {
+            return Ok(ids);
+        }
+        let members = crate::discord_pages::fetch_all_guild_members(
+            &self.adapter.http,
+            GuildId::new(guild_id),
+            crate::discord_pages::discord_call_timeout(),
+        )
+        .await?;
+        Ok(coach_ids_of(members.iter()))
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
-        self.adapter
-            .cache()
-            .guild(GuildId::new(guild_id))
-            .and_then(|g| {
-                g.members
-                    .get(&UserId::new(user_id))
-                    .map(|m| m.roles.iter().map(|r| r.get()).collect())
-            })
-            .unwrap_or_default()
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
+        let cached: Option<Vec<u64>> =
+            self.adapter
+                .cache()
+                .guild(GuildId::new(guild_id))
+                .and_then(|g| {
+                    g.members
+                        .get(&UserId::new(user_id))
+                        .map(|m| m.roles.iter().map(|r| r.get()).collect())
+                });
+        if let Some(roles) = cached {
+            return Ok(roles);
+        }
+        match self
+            .adapter
+            .http
+            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .await
+        {
+            Ok(member) => Ok(member.roles.iter().map(|r| r.get()).collect()),
+            Err(err) => unknown_member_as_done(err).map(|()| Vec::new()),
+        }
     }
 
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String {
@@ -4708,114 +4870,43 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .unwrap_or(false)
     }
 
-    async fn send_request_message(
-        &self,
-        channel_id: u64,
-        body: serde_json::Map<String, serde_json::Value>,
-        files: Vec<dl_community::coaching_requests::RequestAttachment>,
-    ) -> Result<u64, String> {
-        // Multipart statt serenity: der Body trägt attachment://-Referenzen
-        // (Banner + Logo), die nur als files[N]-Parts mitgeschickt werden.
-        let payload_text =
-            serde_json::to_string(&body).map_err(|err| format!("Coaching-Body: {err}"))?;
-        let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
-        for (id, file) in files.into_iter().enumerate() {
-            let part = reqwest::multipart::Part::bytes(file.bytes)
-                .file_name(file.filename)
-                .mime_str("image/png")
-                .map_err(|err| err.to_string())?;
-            form = form.part(format!("files[{id}]"), part);
-        }
-        let response = reqwest::Client::new()
-            .post(format!(
-                "https://discord.com/api/v10/channels/{channel_id}/messages"
-            ))
-            .header(reqwest::header::AUTHORIZATION, self.adapter.http.token())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "Coaching-Anfrage POST fehlgeschlagen: HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(300).collect::<String>()
-            ));
-        }
-        let parsed: Value =
-            serde_json::from_str(&text).map_err(|err| format!("Antwort kein JSON: {err}"))?;
-        parsed["id"]
-            .as_str()
-            .and_then(|id| id.parse::<u64>().ok())
-            .ok_or_else(|| "Antwort ohne Message-ID".to_string())
-    }
-
     async fn edit_request_message(
         &self,
         channel_id: u64,
         message_id: u64,
-        body: serde_json::Map<String, serde_json::Value>,
+        mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
     ) {
-        // Edit ersetzt alle Attachments: Banner + Logo müssen bei jedem
-        // PATCH neu hoch, sonst wirft Discord die attachment://-Referenzen
-        // aus den Komponenten und die Karte verliert Bilder.
-        let payload_text = match serde_json::to_string(&body) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(%err, "Coaching: Anfrage-Body nicht serialisierbar");
-                return;
-            }
-        };
-        let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
-        for (id, file) in files.into_iter().enumerate() {
-            let Ok(part) = reqwest::multipart::Part::bytes(file.bytes)
-                .file_name(file.filename)
-                .mime_str("image/png")
-            else {
-                tracing::warn!("Coaching: MIME für Anhang konnte nicht gesetzt werden");
-                return;
-            };
-            form = form.part(format!("files[{id}]"), part);
+        if let Err(err) = self.recipients.posts_allowed() {
+            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht nicht aktualisiert");
+            return;
         }
-        let response = match reqwest::Client::new()
-            .patch(format!(
-                "https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
-            ))
-            .header(reqwest::header::AUTHORIZATION, self.adapter.http.token())
-            .multipart(form)
-            .send()
+        self.recipients.restrict_legacy(&mut body);
+        if let Err(err) = self
+            .uploader
+            .edit(channel_id, message_id, &body, files)
             .await
         {
-            Ok(response) => response,
-            Err(err) => {
-                tracing::warn!(%err, channel_id, message_id, "Coaching: Edit-Request fehlgeschlagen");
-                return;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            tracing::warn!(
-                status = status.as_u16(),
-                body = %text.chars().take(300).collect::<String>(),
-                channel_id,
-                message_id,
-                "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden"
-            );
+            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden");
         }
     }
 
     async fn send_channel_text(&self, channel_id: u64, content: &str) {
+        if let Err(err) = self.recipients.posts_allowed() {
+            tracing::warn!(%err, channel_id, "Coaching: Kanaltext nicht gesendet");
+            return;
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
+        self.recipients.restrict_legacy(&mut body);
         let _ = self.adapter.send_raw_public(channel_id, &body).await;
     }
 
     async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+        if !self.recipients.dm_allowed(user_id) {
+            return false;
+        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         self.adapter
@@ -4824,8 +4915,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .is_ok()
     }
 
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        let _ = self
+    async fn add_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self
             .adapter
             .http
             .add_member_role(
@@ -4834,11 +4931,21 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 serenity::all::RoleId::new(role_id),
                 Some(reason),
             )
-            .await;
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => unknown_member_as_done(err),
+        }
     }
 
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        let _ = self
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self
             .adapter
             .http
             .remove_member_role(
@@ -4847,7 +4954,15 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 serenity::all::RoleId::new(role_id),
                 Some(reason),
             )
-            .await;
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => unknown_member_as_done(err),
+        }
+    }
+
+    async fn voice_state_known(&self, guild_id: u64) -> bool {
+        self.adapter.voice_cache_snapshot(guild_id).is_some()
     }
 
     async fn member_voice_channel_in_category(
@@ -4862,13 +4977,234 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         (parent.get() == category_id).then(|| channel_id.get())
     }
 
-    async fn send_dm_embed(&self, user_id: u64, embed: serde_json::Value) -> bool {
+    async fn send_dm_embed(
+        &self,
+        user_id: u64,
+        embed: serde_json::Value,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
+        if !self.recipients.dm_allowed(user_id) {
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
+        }
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        self.adapter
-            .deliver_dm(user_id, DmIntent::Proactive("coaching_survey"), &body)
+        crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, DmIntent::Proactive("coaching_survey"), &body)
+                .await,
+        )
+    }
+
+    async fn post_card(
+        &self,
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String> {
+        self.recipients.posts_allowed()?;
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        let body = crate::coaching_seam::with_card_nonce(
+            body,
+            crate::coaching_seam::card_nonce(request_id, cycle),
+        );
+        let message_id = self.uploader.post(channel_id, &body, files).await?;
+        Ok((channel_id, message_id))
+    }
+
+    async fn edit_card(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
+    ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
+        self.recipients.apply_mentions(&mut body, &[]);
+        self.uploader
+            .edit(channel_id, message_id, &body, files)
             .await
-            .is_ok()
+    }
+
+    async fn post_message(
+        &self,
+        channel_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String> {
+        self.recipients.posts_allowed()?;
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
+        Ok((channel_id, message_id))
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        mut body: serde_json::Map<String, serde_json::Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
+        self.recipients.apply_mentions(&mut body, &mention_users);
+        self.adapter
+            .http
+            .edit_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                &body,
+                Vec::new(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+        match self
+            .adapter
+            .http
+            .delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    crate::coaching_seam::discord_code(&err),
+                    Some(
+                        crate::coaching_seam::UNKNOWN_MESSAGE
+                            | crate::coaching_seam::UNKNOWN_CHANNEL
+                    )
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+        self.recipients.posts_allowed()?;
+        let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
+        self.adapter
+            .http
+            .create_thread(ChannelId::new(channel_id), &body, None)
+            .await
+            .map(|thread| thread.id.get())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
+        match self
+            .adapter
+            .http
+            .get_channel(ChannelId::new(thread_id))
+            .await
+        {
+            Ok(serenity::all::Channel::Guild(channel)) => Ok(channel.thread_metadata.is_some()),
+            Ok(_) => Ok(false),
+            Err(err)
+                if crate::coaching_seam::discord_code(&err)
+                    == Some(crate::coaching_seam::UNKNOWN_CHANNEL) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+        match self
+            .adapter
+            .http
+            .edit_thread(
+                ChannelId::new(thread_id),
+                &json!({ "archived": true, "locked": true }),
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err)
+                if crate::coaching_seam::discord_code(&err)
+                    == Some(crate::coaching_seam::UNKNOWN_CHANNEL) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+        self.adapter
+            .http
+            .edit_thread(
+                ChannelId::new(thread_id),
+                &json!({ "archived": false, "locked": false }),
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn send_dm_message(
+        &self,
+        user_id: u64,
+        intent: dl_community::coaching_requests::CoachingDmIntent,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
+        if !self.recipients.dm_allowed(user_id) {
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
+        }
+        crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, crate::coaching_seam::gate_intent(intent), &body)
+                .await,
+        )
+    }
+
+    async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String> {
+        let cached = self
+            .adapter
+            .cache()
+            .guild(GuildId::new(guild_id))
+            .and_then(|g| {
+                g.members
+                    .get(&UserId::new(user_id))
+                    .map(|m| m.display_name().to_string())
+            });
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        match self
+            .adapter
+            .http
+            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .await
+        {
+            Ok(member) => Ok(Some(member.display_name().to_string())),
+            Err(err)
+                if matches!(
+                    crate::coaching_seam::discord_code(&err),
+                    Some(crate::coaching_seam::UNKNOWN_MEMBER | crate::coaching_seam::UNKNOWN_USER)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn precheck(
+        &self,
+        bot_request_id: i32,
+    ) -> Option<dl_community::coaching_requests::PrecheckSummary> {
+        self.website
+            .as_ref()?
+            .precheck(bot_request_id, self.precheck_timeout)
+            .await
     }
 }
 
@@ -5016,6 +5352,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    #[test]
+    fn coach_member_cache_counts_only_when_complete() {
+        assert!(member_cache_complete(10, 10));
+        assert!(!member_cache_complete(3, 10));
+        assert!(!member_cache_complete(0, 0));
+    }
 
     #[test]
     fn np_lane_in_chill_wird_als_new_player_gelabelt() {
@@ -5278,7 +5621,7 @@ mod tests {
             emoji_index: Arc::new(BrainEmojiIndex::default()),
             guide_pending: Default::default(),
             conversations: Default::default(),
-            message_owners: Default::default(),
+            reply_owners: BrainReplyOwners::new(),
         }
     }
 
@@ -5362,6 +5705,7 @@ mod tests {
     struct RecordingDiscordAnswerer {
         calls: Mutex<Vec<(String, u64)>>,
         histories: Mutex<Vec<Vec<String>>>,
+        dialog_answers: Mutex<Vec<Vec<String>>>,
         read_access: Mutex<Vec<bool>>,
         legacy_calls: AtomicUsize,
         outcome: Option<dl_brain::BrainOutcome>,
@@ -5373,9 +5717,16 @@ mod tests {
             &self,
             question: &str,
             context: &dl_brain::DiscordQueryContext,
-            history: &[String],
+            dialog: &dl_brain::UserDialog,
         ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
-            self.histories.lock().await.push(history.to_vec());
+            self.histories
+                .lock()
+                .await
+                .push(dialog.questions().to_vec());
+            self.dialog_answers
+                .lock()
+                .await
+                .push(dialog.answers().to_vec());
             self.answer_for_discord_with_context(question, context)
                 .await
         }
@@ -5539,6 +5890,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BrainMessageOwner for ClaimingOwner {
+        fn replier(&self) -> BrainReplier {
+            BrainReplier::Concierge
+        }
+
         async fn claims_message(&self, _event: &dl_discord::MessageEvent) -> bool {
             true
         }
@@ -5548,7 +5903,7 @@ mod tests {
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
         let (handler, answerer) = direct_test_handler();
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
-        assert!(handler.message_owners.set(owners).is_ok());
+        assert!(handler.reply_owners.install(owners).is_ok());
         let replies = RecordingBrainReplies {
             private: true,
             ..Default::default()
@@ -5565,6 +5920,109 @@ mod tests {
         assert!(replies.reactions.lock().await.is_empty());
         assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 0);
         assert!(answerer.calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invite_lounge_beansprucht_nur_ihren_kanal() {
+        let (handler, answerer) = direct_test_handler();
+        let guild_id = crate::onboardglue::MAIN_GUILD_ID;
+        let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(
+            dl_community::invite_lounge::InviteLoungeOwner::new(guild_id),
+        )];
+        assert!(handler.reply_owners.install(owners).is_ok());
+        let replies = RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        };
+        let mut lounge = test_message_event(Some(guild_id), "<@42> Wie lange dauert ein Invite?");
+        lounge.channel_id = dl_community::invite_lounge::CHECK_IN_CHANNEL_ID;
+        handler
+            .handle_message_event_with_replies(&lounge, 42, &replies)
+            .await;
+        assert!(answerer.calls.lock().await.is_empty());
+        assert!(replies.sent.lock().await.is_empty());
+        let mut elsewhere = lounge.clone();
+        elsewhere.channel_id = 1;
+        elsewhere.message_id += 1;
+        handler
+            .handle_message_event_with_replies(&elsewhere, 42, &replies)
+            .await;
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+    }
+
+    #[derive(Default)]
+    struct VoiceHintBrain {
+        conversations: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_brain::AiAnswerer for VoiceHintBrain {
+        async fn converse(
+            &self,
+            _request: &dl_brain::DiscordConversationRequest,
+        ) -> Result<dl_brain::ConversationReply, dl_brain::BrainError> {
+            self.conversations.fetch_add(1, Ordering::Relaxed);
+            Ok(dl_brain::ConversationReply::answered(
+                "Die Sprachkanäle findest du im Router.",
+            ))
+        }
+
+        async fn answer(
+            &self,
+            _question: &str,
+        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
+            Err(dl_brain::BrainError::Backend("nicht im Test".into()))
+        }
+    }
+
+    #[derive(Default)]
+    struct VoiceHintReplies {
+        sent: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_community::voice_change_hint::VoiceHintReplyPort for VoiceHintReplies {
+        async fn reply_text(&self, _: u64, _: u64, _: &str) -> Result<u64, String> {
+            Ok(self.sent.fetch_add(1, Ordering::Relaxed) as u64 + 1)
+        }
+    }
+
+    #[tokio::test]
+    async fn erwaehnung_im_kanal_eines_anderen_brain_wegs_bekommt_genau_eine_antwort() {
+        let (handler, answerer) = direct_test_handler();
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        });
+        let voice_brain = Arc::new(VoiceHintBrain::default());
+        let voice_replies = Arc::new(VoiceHintReplies::default());
+        let voice = dl_community::voice_change_hint::VoiceChangeHintResponder::new(
+            true,
+            voice_brain.clone(),
+            voice_replies.clone(),
+            handler.reply_owners.clone(),
+        );
+        let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![
+            voice.owner(),
+            MentionOwner::with_replies(&handler, replies.clone()),
+        ];
+        assert!(handler.reply_owners.install(owners).is_ok());
+        let event = test_message_event(Some(1), "<@42> wo sind die voice channels hin?");
+        assert!(dl_community::voice_change_hint::passes_voice_change_prefilter(&event.content));
+
+        tokio::join!(
+            voice.handle_message(&event),
+            handler.handle_message_event_with_replies(&event, 42, replies.as_ref()),
+        );
+
+        let mention_replies = replies.sent.lock().await.len();
+        let voice_hints = voice_replies.sent.load(Ordering::Relaxed);
+        assert_eq!(mention_replies + voice_hints, 1);
+        assert_eq!(mention_replies, 1);
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+        assert_eq!(voice_brain.conversations.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -5924,6 +6382,7 @@ mod tests {
                     &event,
                     999,
                     &event.content,
+                    "Antwort",
                     Instant::now(),
                 );
                 if reply {
@@ -6093,6 +6552,13 @@ mod tests {
                     vec!["Welche Lanes gibt es?".to_owned()]
                 ]
             );
+            assert_eq!(
+                *answerer.dialog_answers.lock().await,
+                vec![
+                    Vec::<String>::new(),
+                    vec!["Antwort: Welche Lanes gibt es?".to_owned()]
+                ]
+            );
             let sent = replies.sent.lock().await;
             assert_eq!(sent.len(), 2);
             assert_eq!(sent[1].2["message_reference"]["message_id"], "4");
@@ -6105,7 +6571,7 @@ mod tests {
                     .turns
                     .last()
                     .expect("Letzter Gesprächszug")
-                    .0,
+                    .reply_id,
                 1002
             );
         }
@@ -6132,29 +6598,37 @@ mod tests {
             ..Default::default()
         });
         handler.followup_classifier = Some(classifier.clone());
-        let mut replies = RecordingBrainReplies::default();
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies {
+            recent_chat: vec![Line {
+                speaker: Speaker::OtherMember,
+                reply_to: Some(Speaker::Requester),
+                text: "Game ID? Also Steam Name oder wie? https://tracklock.gg/players/123".into(),
+            }],
+            ..Default::default()
+        });
+        assert!(handler
+            .reply_owners
+            .install(vec![MentionOwner::with_replies(&handler, replies.clone())])
+            .is_ok());
         let first = test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
         handler
-            .handle_message_event_with_replies(&first, 42, &replies)
+            .handle_message_event_with_replies(&first, 42, replies.as_ref())
             .await;
         let mut event = test_message_event(Some(1), "Und ab Minute 10");
         event.message_id = 3;
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
 
         event.message_id = 4;
         event.content = "Kannst du mir die Match-ID schicken?".into();
         event.reply_message_id = Some(900);
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         event.reply_message_id = None;
-        replies.recent_chat = vec![Line {
-            speaker: Speaker::OtherMember,
-            reply_to: Some(Speaker::Requester),
-            text: "Game ID? Also Steam Name oder wie? https://tracklock.gg/players/123".into(),
-        }];
         for (id, text) in [
             (5, "Dann kann ich dir das zeigen"),
             (6, "Ne warte"),
@@ -6171,8 +6645,9 @@ mod tests {
                 Vec::new()
             };
             handler
-                .handle_message_event_with_replies(&event, 42, &replies)
+                .handle_message_event_with_replies(&event, 42, replies.as_ref())
                 .await;
+            assert_eq!(handler.reply_owners.owner(&event).await, None);
         }
         assert_eq!(answerer.calls.lock().await.len(), 2);
         assert_eq!(replies.sent.lock().await.len(), 2);
@@ -6180,13 +6655,13 @@ mod tests {
         event.message_id = 11;
         event.content = "Und bei Minute 20".into();
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         event.message_id = 12;
         event.reply_message_id = Some(1003);
         event.content = "Und pro Trooper?".into();
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         assert_eq!(
             answerer
@@ -6337,14 +6812,23 @@ mod tests {
         let mut event = test_message_event(Some(1), "");
         for index in 0..6 {
             event.content = format!("Frage {index} {}", "ä".repeat(900));
-            conversations.record(&event, 1000 + index, &event.content, now);
+            conversations.record(
+                &event,
+                1000 + index,
+                &event.content,
+                &format!("Antwort {index}"),
+                now,
+            );
         }
         let history = conversations.history(&event, now).expect("Eigener Verlauf");
         assert_eq!(history.len(), 4);
+        assert!(history
+            .iter()
+            .all(|(question, answer)| question.split(' ').nth(1) == answer.split(' ').nth(1)));
         assert!(
             history
                 .iter()
-                .map(|question| question.chars().count())
+                .map(|(question, _)| question.chars().count())
                 .sum::<usize>()
                 <= 4000
         );
@@ -6355,12 +6839,12 @@ mod tests {
             .expect("Eigene frühere Botantwort");
         assert_eq!(branch, history[..2]);
         event.content = "Neuer Gesprächszweig".into();
-        conversations.record(&event, 1010, &event.content, now);
+        conversations.record(&event, 1010, &event.content, "Antwort", now);
         event.is_reply = false;
         event.reply_message_id = None;
         assert_eq!(
             conversations.history(&event, now).expect("Eigener Zweig"),
-            [branch, vec![event.content.clone()]].concat()
+            [branch, vec![(event.content.clone(), "Antwort".to_owned())]].concat()
         );
         event.author_id = 99;
         assert!(conversations.history(&event, now).is_none());
@@ -6378,7 +6862,7 @@ mod tests {
         let now = Instant::now();
         let event = test_message_event(Some(1), "Und wie geht das?");
         let mut conversations = BrainConversations::default();
-        conversations.record(&event, 1001, &event.content, now);
+        conversations.record(&event, 1001, &event.content, "Antwort", now);
         assert_eq!(
             conversations.question(&event, now + Duration::from_secs(599)),
             Some(ConversationQuestion::Unaddressed {
@@ -6387,7 +6871,13 @@ mod tests {
                 previous_reply_id: 1001,
             })
         );
-        conversations.record(&event, 1002, &event.content, now + Duration::from_secs(599));
+        conversations.record(
+            &event,
+            1002,
+            &event.content,
+            "Antwort",
+            now + Duration::from_secs(599),
+        );
         assert!(conversations
             .question(&event, now + Duration::from_secs(600))
             .is_some());
@@ -6399,7 +6889,7 @@ mod tests {
             .is_some());
         assert_eq!(
             conversations.history(&reply, now + Duration::from_secs(600)),
-            Some(vec!["Und wie geht das?".to_owned()])
+            Some(vec![("Und wie geht das?".to_owned(), "Antwort".to_owned())])
         );
         reply.reply_message_id = Some(1002);
         assert!(conversations
@@ -6424,6 +6914,7 @@ mod tests {
                 &event,
                 1001,
                 &event.content,
+                "Antwort",
                 Instant::now() - BRAIN_CONVERSATION_TTL,
             );
             if reply {
@@ -6468,7 +6959,7 @@ mod tests {
                 .conversations
                 .lock()
                 .await
-                .record(&event, 999, &event.content, last);
+                .record(&event, 999, &event.content, "Antwort", last);
             let replies = RecordingBrainReplies {
                 fail,
                 deny,
@@ -6487,7 +6978,7 @@ mod tests {
                     .turns
                     .last()
                     .expect("Vorhandener Gesprächszug")
-                    .0,
+                    .reply_id,
                 999
             );
         }
@@ -6502,11 +6993,13 @@ mod tests {
             .await;
         assert!(handler.conversations.lock().await.entries.is_empty());
         let event = test_message_event(Some(1), "!brain Folgefrage");
-        handler
-            .conversations
-            .lock()
-            .await
-            .record(&event, 1001, &event.content, Instant::now());
+        handler.conversations.lock().await.record(
+            &event,
+            1001,
+            &event.content,
+            "Antwort",
+            Instant::now(),
+        );
         assert!(handler.conversation_question(&event, 42).await.is_none());
         let (handler, _) = direct_test_handler();
         handler
@@ -6539,11 +7032,13 @@ mod tests {
                 let replies = RecordingBrainReplies::default();
                 let mut event = test_message_event(Some(1), "Wie geht das ohne Belege?");
                 let last = Instant::now() - Duration::from_secs(120);
-                handler
-                    .conversations
-                    .lock()
-                    .await
-                    .record(&event, 999, &event.content, last);
+                handler.conversations.lock().await.record(
+                    &event,
+                    999,
+                    &event.content,
+                    "Antwort",
+                    last,
+                );
                 if reply {
                     event.is_reply = true;
                     event.reply_message_id = Some(999);
@@ -6578,7 +7073,11 @@ mod tests {
                 let conversation = &conversations.entries[&(1, 1, 3)];
                 assert_eq!(conversation.last_reply, last);
                 assert_eq!(
-                    conversation.turns.last().expect("Letzter Gesprächszug").0,
+                    conversation
+                        .turns
+                        .last()
+                        .expect("Letzter Gesprächszug")
+                        .reply_id,
                     999
                 );
             }
@@ -6604,11 +7103,13 @@ mod tests {
             let event = guide_test_event(content);
             assert!(!guide_question(&event, 42));
             // Selbst ein vorhandener Eintrag darf den Lounge-Weg nicht überlagern.
-            handler
-                .conversations
-                .lock()
-                .await
-                .record(&event, 1001, &event.content, Instant::now());
+            handler.conversations.lock().await.record(
+                &event,
+                1001,
+                &event.content,
+                "Antwort",
+                Instant::now(),
+            );
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
                 .await;
@@ -6623,11 +7124,13 @@ mod tests {
         let (handler, answerer) = direct_test_handler();
         handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
         let event = test_message_event(Some(1), "Und für neue Spieler?");
-        handler
-            .conversations
-            .lock()
-            .await
-            .record(&event, 1001, &event.content, Instant::now());
+        handler.conversations.lock().await.record(
+            &event,
+            1001,
+            &event.content,
+            "Antwort",
+            Instant::now(),
+        );
         let handler = Arc::new(handler);
         let replies = Arc::new(RecordingBrainReplies::default());
         let dispatcher = dl_discord::Dispatcher::new();

@@ -11,6 +11,7 @@ Units are user units of the host user (`systemctl --user`, unit files under `~/.
 | `deadlock-bot-rust.service` | `dl-bot` | Discord bot, started through the `dl-infisical-env` launcher from `/opt/deadlock/bots/current` |
 | `deadlock-web-rust.service` | `dl-web` | Web services (dashboard, public stats, tierlist, changelog, master broker) |
 | `dl-ai-gateway.service` | `dl-ai-gateway` | Central AI provider gateway for the bots |
+| `dl-ai-provider-check.timer` | `dl-ai-gateway --check-providers` | Fails, and so alerts through `unit-failure-notify@`, when a provider had no success in 24 hours; install and enable it in `~/.config/systemd/user` by hand |
 | `dl-community-points-sync.timer` | `dl-community-points-sync` | Community points sync |
 | `dl-insights-sync.timer` | `dl-insights-sync` | Discord insights sync |
 | `dl-repostats.timer` | `dl-repostats` | Repository statistics |
@@ -51,7 +52,7 @@ The live release path must equal the deployed `origin/main` SHA.
 
 ## Features and operations (October 2026)
 
-- Global DM opt-out: the `core.dm_optout` table in the central Postgres DB holds opted-out users. Only DMs with the `DmIntent::Proactive` intent are checked against it; replies, moderation, security, cleanup and internal DMs bypass the gate. Without a database pool, proactive DMs are refused (`GateUnavailable`). Code: `rust/crates/dl-discord/src/dm_gate.rs`, `rust/crates/dl-central-db/src/dm_optout.rs`.
+- Global DM opt-out: the `core.dm_optout` table in the central Postgres DB holds opted-out users. Only DMs with the `DmIntent::Proactive` intent are checked against it; replies, moderation, security, cleanup and internal DMs bypass the gate. Lookups go through `core.dm_suppression_lookup`, which needs the keyed suppression policy: dl-bot loads `CCS_DM_SUPPRESSION_KEYS` from the private Infisical snapshot and registers its active and lookup key versions through `core.dm_suppression_register_keys` once before the DM gate is linked (`start_suppression_authority`), then re-registers every 60 seconds. A failed startup registration is logged as an error. Until that registration succeeds, and without a database pool, proactive DMs are refused (`GateUnavailable`). Code: `rust/crates/dl-discord/src/dm_gate.rs`, `rust/crates/dl-central-db/src/dm_optout.rs`.
 - Paten program: the onboarding offer and the Paten panel. Channel IDs are set in `runtime.community` (`concierge_pate_panel_channel_id`, `concierge_pate_help_channel_id`).
 - Rank panel (`deadlock-rang`): published by `rust/bin/dl-bot/src/serversync/rang_guide_publish.rs` through `POST /serversync/rang-guide-apply` (requires `confirm`). Restore after an overwrite: clear the stored `rang_guide_payload_hash` serversync value, then call the apply endpoint again.
 - Scrim lobby automation runs on the Steam-Bot side in its own repository; this repo does not contain it.

@@ -8,12 +8,16 @@
 
 mod aiglue;
 mod build_publisher;
+mod coaching_launch;
+mod coaching_seam;
+mod community_clips_runtime;
 mod discord_pages;
 mod journeyglue;
 mod master;
 mod mcp;
 mod modglue;
 mod onboardglue;
+mod pugglue;
 mod retired_buttons;
 mod runtime_assets;
 mod scrim_adapter;
@@ -21,6 +25,7 @@ mod scrimglue;
 mod serversync;
 mod supporter;
 mod turnierglue;
+mod turnierlobby;
 mod twitch_invite_sync;
 mod twitch_invites;
 mod vanity;
@@ -582,6 +587,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         config_fingerprint = dl_core::config::process_bot_config()?.fingerprint(),
         "Betriebskonfiguration geladen"
     );
+    if let Some(command) = coaching_launch::requested(std::env::args().skip(1)) {
+        return coaching_launch::run(command, &operating.runtime.community).await;
+    }
     let _pid_lock = master::PidLock::acquire_default().context("Single-Instance-PID-Lock")?;
     let startup_text = master::startup_text_now();
 
@@ -599,6 +607,70 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
     };
     let adapter = dl_discord::DiscordAdapter::new(&discord_token);
+    match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
+        Some(value) => {
+            if let Err(error) =
+                dl_central_db::dm_optout::start_suppression_authority(&central_pool, value).await
+            {
+                tracing::error!(%error, "DM suppression authority not registered; proactive DMs denied until registration succeeds");
+            }
+        }
+        None => tracing::error!("CCS_DM_SUPPRESSION_KEYS missing; proactive DMs denied"),
+    }
+    if let (Some(actor), Some(creator)) = (
+        dl_core::token_snapshot::value("CCS_GRANT_ACTOR_KEYS"),
+        dl_core::token_snapshot::value("CCS_GRANT_CREATOR_KEYS"),
+    ) {
+        if dl_community_clips::rights::evidence::initialize(actor, creator).is_err() {
+            tracing::warn!("CCS grant evidence authority unavailable");
+        }
+    } else {
+        tracing::warn!("CCS grant evidence authority unavailable");
+    }
+    match dl_core::token_snapshot::value("CCS_VOTER_KEYS") {
+        Some(value)
+            if dl_community_clips::delta_qa_runtime_keys::initialize_voters(value).is_ok() => {}
+        _ => tracing::warn!("CCS voter identity authority unavailable"),
+    }
+    match dl_core::token_snapshot::value("CCS_WEB_INTENT_KEYS") {
+        Some(value) if dl_community_clips::submission::intent::initialize(value).is_ok() => {}
+        _ => tracing::warn!("CCS web intent authority unavailable; new submission denied"),
+    }
+    let privacy_backfill_pool = central_pool.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if dl_central_db::dm_optout::register_suppression_policy(&privacy_backfill_pool)
+                .await
+                .is_err()
+            {
+                tracing::warn!("DM suppression policy registration pending");
+            }
+            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100)
+                .await
+                .is_err()
+            {
+                tracing::warn!("DM suppression backfill pending");
+            }
+            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Grant evidence backfill pending");
+            }
+            if dl_community_clips::rights::evidence::minimize_erased_batch(
+                &privacy_backfill_pool,
+                50,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("Grant evidence minimization pending");
+            }
+        }
+    });
     adapter.link_dm_gate(central_pool.clone());
     // Application-ID auf dem REST-Http-Client setzen — sonst scheitern
     // Interaction-Followups nach einem Defer (POST /webhooks/{app_id}/{token})
@@ -662,6 +734,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
     let mut router = dl_discord::InteractionRouter::new();
+    let ccs =
+        community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
+    if let Some(runtime) = ccs.as_ref() {
+        runtime.register_discord(&mut router);
+        runtime.watch_members(&dispatcher);
+        runtime.check_youtube_client();
+    }
     dl_discord::dm_gate::register(&mut router, central_pool.clone());
     // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
     // ueber das Compliance-Gate statt am Gate vorbei.
@@ -674,6 +753,17 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         operating_value,
     ));
     turnierglue::register(&mut router, turnier_proposals.clone());
+    turnierlobby::register(
+        &mut router,
+        Arc::new(turnierlobby::TurnierLobbyHandler::from_env(operating_value)),
+    );
+    match pugglue::PugService::from_env(operating_value) {
+        Ok(pug) => {
+            pug.register(&mut router);
+            pug.spawn_sync(adapter.clone());
+        }
+        Err(error) => tracing::error!(%error, "PUG-Bedienung nicht gestartet"),
+    }
     let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
     dl_bridges::steam::register_with_db(&mut router, steam_client.clone(), central_pool.clone());
     router.on_command(
@@ -1103,6 +1193,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
     });
 
+    let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1136,7 +1227,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
                 guide_pending: Default::default(),
                 conversations: Default::default(),
-                message_owners: Default::default(),
+                reply_owners: brain_reply_owners.clone(),
             }))
         }
     };
@@ -1154,11 +1245,21 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Der Website-Client wird weiter für CoachingSync (Roster/Termin-DMs)
     // geteilt. None = kein interner Token → Sync inaktiv.
     let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
+    let coaching_options = &operating.runtime.community;
+    let coaching_future_only = dl_community::coaching_requests::future_only_active(&central_pool)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
         central_pool.clone(),
-        Arc::new(modglue::CoachingReqGlue {
-            adapter: adapter.clone(),
-        }),
+        Arc::new(
+            coaching_seam::coaching_glue(
+                adapter.clone(),
+                coaching_options,
+                coaching_website.clone(),
+                coaching_future_only,
+            )
+            .context("HTTP-Client für Coaching-Karten")?,
+        ),
         chat_text_generator(dl_ai::LlmUseCase::CoachingAnfrage, false),
         1289721245281292288,
         coaching_website
@@ -1166,6 +1267,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .map(|client| client as Arc<dyn dl_community::coaching::CoachingWebsiteSyncClient>),
     );
     dl_community::coaching_requests::register(&mut router, coaching_requests.clone());
+    coaching_seam::spawn_coach_role_hook(coaching_requests.clone(), &dispatcher);
     coaching_requests.ensure_panel().await;
 
     // Team-Bewerbungen: öffentliches Components-V2-Panel, Modal-Aufnahme und
@@ -1201,15 +1303,51 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         concierge_config.clone(),
         community_brain.clone(),
     );
-    // Concierge-Knopf "Twitch verknüpfen": derselbe persönliche Link wie im
-    // Verify-Panel (Dashboard, /internal/v1/discord/twitch-link/initiate).
     concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
     dl_community::concierge::register(&mut router, concierge.clone());
-    if let Some(handler) = &brain_handler {
-        let owners: Vec<Arc<dyn modglue::BrainMessageOwner>> = vec![concierge.clone(), faq.clone()];
-        if handler.message_owners.set(owners).is_err() {
-            tracing::warn!("Brain-Nachrichtenzuständigkeit war bereits gesetzt");
-        }
+    let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .map(|channel_id| {
+            Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
+                channel_id,
+                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
+                community_brain.clone(),
+                adapter.clone(),
+                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
+                brain_reply_owners.clone(),
+            ))
+        });
+    let voice_hint_responder = Arc::new(
+        dl_community::voice_change_hint::VoiceChangeHintResponder::new(
+            dl_community::voice_change_hint::enabled_from_lookup(operating_value),
+            community_brain.clone(),
+            adapter.clone(),
+            brain_reply_owners.clone(),
+        ),
+    );
+    {
+        let mut owners: Vec<Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>> = vec![
+            Arc::new(dl_community::invite_lounge::InviteLoungeOwner::new(
+                onboardglue::MAIN_GUILD_ID,
+            )),
+            faq.clone(),
+            concierge.clone(),
+            voice_hint_responder.owner(),
+        ];
+        owners.extend(brain_handler.as_ref().map(|handler| {
+            modglue::MentionOwner::new(handler)
+                as Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>
+        }));
+        owners.extend(
+            passive_help_responder
+                .as_ref()
+                .map(|responder| responder.owner()),
+        );
+        brain_reply_owners
+            .install(owners)
+            .map_err(anyhow::Error::msg)
+            .context("Brain-Antwortzuständigkeit festlegen")?;
     }
     if concierge.enabled() {
         concierge
@@ -1224,7 +1362,27 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
-    dl_community::privacy_ui::register_with_scout(
+    if !dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_SEAL_KEYS")
+        .zip(dl_core::token_snapshot::value(
+            "CCS_PRIVACY_JOURNAL_HMAC_VERSION",
+        ))
+        .and_then(|(keys, version)| version.parse::<i32>().ok().map(|v| (keys, v)))
+        .is_some_and(|(keys, version)| {
+            dl_community_clips::rights::restore::scout_journal::initialize_capture(keys, version)
+                .is_ok()
+        })
+    {
+        tracing::warn!("Privacy journal sealing unavailable; recovery coverage is incomplete");
+    }
+    let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
+        .and_then(|value| {
+            dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
+        })
+        .map(Arc::new);
+    if scout_receipt_keys.is_none() {
+        tracing::warn!("Scout receipt key unavailable; pending delivery retained");
+    }
+    dl_community::privacy_ui::register_with_scout_receipts(
         &mut router,
         central_pool.clone(),
         {
@@ -1232,6 +1390,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             Arc::new(move |user_id| concierge.clear_user_runtime(user_id))
         },
         twitch_client.clone(),
+        scout_receipt_keys.clone(),
     );
 
     // Anonymes Feedback (6) — Button + Modal; DM an den Empfänger.
@@ -1448,8 +1607,72 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         ))
         .merge(turnierglue::publisher_router(
             turnier_proposals,
-            broker_token,
+            broker_token.clone(),
         ));
+    if let Some(guild) = operating_value("COMMUNITY_CLIPS_GUILD_ID")
+        .and_then(|id| dl_community_clips::contract::Snowflake::try_from(id).ok())
+    {
+        let tokens = [
+            env("COMMUNITY_CLIPS_SOURCE_SERVICE_TOKEN"),
+            env("COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN"),
+            env("COMMUNITY_CLIPS_PUBLISH_SERVICE_TOKEN"),
+        ];
+        for (index, token) in tokens.iter().enumerate() {
+            let Some(token) = token else { continue };
+            if token == &broker_token
+                || tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != index && other.as_ref() == Some(token))
+            {
+                tracing::warn!("Community Clip Studio: service credential reuse refused");
+                continue;
+            }
+            match dl_community_clips::service::Service::new(
+                dl_community_clips::central::Central::new(central_pool.clone()),
+                guild.clone(),
+                token,
+            ) {
+                Ok(service) => {
+                    broker_app = broker_app.merge(match index {
+                        0 => {
+                            if ccs
+                                .as_ref()
+                                .is_some_and(|r| r.active() && r.guild == guild.as_str())
+                            {
+                                service.router()
+                            } else {
+                                service.rights_only_router()
+                            }
+                        }
+                        1 => match ccs.as_ref() {
+                            Some(runtime)
+                                if runtime.active() && runtime.guild == guild.as_str() =>
+                            {
+                                service.media_router_with(runtime.link_import_router())
+                            }
+                            _ => axum::Router::new(),
+                        },
+                        _ => match ccs.as_ref() {
+                            Some(runtime)
+                                if runtime.active() && runtime.guild == guild.as_str() =>
+                            {
+                                service
+                                    .with_visibility_members(runtime.publisher_members())
+                                    .publisher_router_with_assets(runtime.publisher_assets())
+                            }
+                            _ => service.publisher_privacy_router(),
+                        },
+                    })
+                }
+                Err(_) => tracing::warn!("Community Clip Studio: invalid service configuration"),
+            }
+        }
+    }
+    if let Some(runtime) = ccs.as_ref() {
+        runtime.start_background();
+        runtime.start_admin().await;
+    }
     if scrim_lagebild_enabled {
         broker_app = broker_app.merge(scrim_adapter::lagebild_router(
             scrim_adapter::LagebildApiState {
@@ -1528,8 +1751,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         tempvoice.clone(),
         scrim_voice_config,
         scrim_runtime_gate,
-        scrim_lagebild_enabled,
-        scrim_lagebild_ai,
+        scrimglue::ScrimLagebildSettings {
+            enabled: scrim_lagebild_enabled,
+            ai: scrim_lagebild_ai,
+        },
+        scrimglue::scrim_lobby_timeouts(operating_value),
     );
 
     // Gateway: user-gated — Python hält die Session bis zum Cutover
@@ -1748,6 +1974,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     port: Arc::new(modglue::CoachingGlue {
                         adapter: adapter.clone(),
                         guild_id: 1289721245281292288,
+                        recipients: coaching_seam::RecipientPolicy::for_launch(
+                            if coaching_future_only {
+                                None
+                            } else {
+                                coaching_options.coaching_recipient_allowlist.clone()
+                            },
+                            false,
+                        ),
                     }),
                     request_sink: Some(coaching_requests.clone()),
                 });
@@ -1807,7 +2041,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             &dispatcher,
             onboardglue::MAIN_GUILD_ID,
         );
-        let _concierge_tasks = dl_community::concierge::spawn(concierge.clone(), &dispatcher);
+        let _concierge_tasks = dl_community::concierge::spawn(
+            concierge.clone(),
+            &dispatcher,
+            brain_reply_owners.clone(),
+        );
         let _journey_tag_events = journeyglue::spawn_tag_events(
             central_pool.clone(),
             tag_service.clone(),
@@ -1846,32 +2084,18 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         );
         dl_community::leave_survey::spawn(leave_survey.clone(), &dispatcher);
         dl_community::clips::spawn(clips.clone());
-        let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy(
+        let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy_receipts(
             streamer_suggestions.clone(),
             twitch_client.clone(),
+            scout_receipt_keys.clone(),
         );
-        dl_community::faq::spawn(faq.clone(), &dispatcher);
-        let brain_help_channel_id = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|id| *id > 0);
-        let brain_help_active_channel = if let Some(channel_id) = brain_help_channel_id {
-            let responder = Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
-                channel_id,
-                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
-                community_brain.clone(),
-                adapter.clone(),
-                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
-            ));
+        dl_community::faq::spawn(faq.clone(), &dispatcher, brain_reply_owners.clone());
+        if let Some(responder) = passive_help_responder.clone() {
             let _passive_help = dl_community::passive_help::spawn(responder, &dispatcher);
-            tracing::info!(
-                channel_id,
-                "Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert"
-            );
-            Some(channel_id)
+            tracing::info!("Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert");
         } else {
             tracing::info!("Automatische Brain-Hilfe inaktiv: Zielkanal fehlt");
-            None
-        };
+        }
         let _invite_lounge_watcher = dl_community::invite_lounge::spawn(
             central_pool.clone(),
             adapter.clone(),
@@ -1879,22 +2103,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             community_brain.clone(),
             onboardglue::MAIN_GUILD_ID,
             &dispatcher,
-        );
-        let voice_hint_enabled =
-            dl_community::voice_change_hint::enabled_from_lookup(operating_value);
-        let voice_hint_responder = Arc::new(
-            dl_community::voice_change_hint::VoiceChangeHintResponder::new(
-                voice_hint_enabled,
-                community_brain.clone(),
-                adapter.clone(),
-            )
-            .excluding_channel(brain_help_active_channel),
+            brain_reply_owners.clone(),
         );
         let _voice_change_hint_responder =
-            dl_community::voice_change_hint::spawn(voice_hint_responder, &dispatcher);
-        // Freitext-DMs beantwortet der Concierge. Der frühere KI-DM-Assistent
-        // startete nur, wenn der Concierge nicht für alle offen war, und ist
-        // seit DL_CONCIERGE_ENABLED=1 mit leerer Allowlist toter Code gewesen.
+            dl_community::voice_change_hint::spawn(voice_hint_responder.clone(), &dispatcher);
         // Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt
         // website-driven (#17/#18), aber abgeschlossene Sessions muessen wie in
         // Python Reward-Rolle + Feedback-DM bekommen.
@@ -1964,7 +2176,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 ),
             }
         } else {
-            tracing::info!("Startup app-command sync disabled via DL_BOT_COMMAND_SYNC.");
+            tracing::info!(
+                scope = command_sync_config.scope.as_str(),
+                "Startup app-command sync disabled via DL_BOT_COMMAND_SYNC; registering missing commands only."
+            );
+            let missing_sync = command_sync.clone();
+            let scope = command_sync_config.scope;
+            tokio::spawn(async move { missing_sync.register_missing(scope).await });
         }
         let mut client = dl_discord::gateway::build_client(
             &discord_token,

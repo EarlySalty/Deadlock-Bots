@@ -20,6 +20,9 @@ members = [
     "crates/dl-moderation",
     "crates/dl-squads",
     "crates/dl-community",
+    "crates/dl-community-clips",
+    "crates/dl-community-clips-media",
+    "crates/dl-community-clips-publish-bridge",
     "crates/dl-dashboard",
     "crates/dl-central-db",
     "crates/dl-token-secrets",
@@ -71,6 +74,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 tower = "0.5"
 # HTTP-Client (Dashboard-Relay, deadlock-api.com)
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+http = "1"
 # Serde
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -117,6 +121,8 @@ dl-brain = { path = "crates/dl-brain" }
 dl-moderation = { path = "crates/dl-moderation" }
 dl-squads = { path = "crates/dl-squads" }
 dl-community = { path = "crates/dl-community" }
+dl-community-clips = { path = "crates/dl-community-clips" }
+uuid = { version = "1", features = ["serde", "v4"] }
 dl-dashboard = { path = "crates/dl-dashboard" }
 dl-central-db = { path = "crates/dl-central-db" }
 dl-central-etl = { path = "crates/dl-central-etl" }
@@ -124,3 +130,4 @@ dl-server-as-code = { path = "crates/dl-server-as-code" }
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+

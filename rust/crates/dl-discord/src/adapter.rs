@@ -23,6 +23,12 @@ use serenity::all::{
 };
 use serenity::builder::CreateAttachment;
 
+const INVALID_FORM_BODY_CODE: isize = 50035;
+const UNKNOWN_REPLY_TARGET_CODES: [&str; 2] = [
+    "MESSAGE_REFERENCE_UNKNOWN_MESSAGE",
+    "REPLIES_UNKNOWN_MESSAGE",
+];
+
 pub struct DiscordAdapter {
     pub http: Arc<Http>,
     /// Gateway-Cache. WICHTIG: serenity erlaubt keine Cache-Injektion und legt
@@ -51,8 +57,24 @@ pub struct ReactedUser {
 
 impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
+        Self::with_http(Http::new(token))
+    }
+    #[cfg(feature = "testing")]
+    pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
+        assert!(
+            addr.ip().is_loopback(),
+            "fixture HTTP must stay on loopback"
+        );
+        Self::with_http(
+            serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+                .proxy(format!("http://{addr}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        )
+    }
+    fn with_http(http: Http) -> Arc<Self> {
         Arc::new(Self {
-            http: Arc::new(Http::new(token)),
+            http: Arc::new(http),
             cache: OnceLock::new(),
             bot_user_id: Arc::new(OnceLock::new()),
             gateway_ready: Arc::new(AtomicBool::new(false)),
@@ -291,7 +313,7 @@ impl DiscordAdapter {
             json!({
                 "message_id": reply.message_id.to_string(),
                 "channel_id": channel_id.to_string(),
-                "fail_if_not_exists": false,
+                "fail_if_not_exists": true,
             }),
         );
         body.insert(
@@ -362,6 +384,10 @@ impl DiscordAdapter {
         body: &Map<String, Value>,
     ) -> Result<(ChannelId, u64), PortError> {
         let dm_channel = self.open_dm(user_id, intent).await?;
+        let _claim = self
+            .claim_dm_dispatch(user_id, intent)
+            .await
+            .map_err(Self::gate_port_error)?;
         let mut body = body.clone();
         if intent.is_gated() {
             crate::dm_gate::attach_optout_button(&mut body);
@@ -511,6 +537,21 @@ impl DiscordAdapter {
         ReactionType::Unicode(emoji.to_string())
     }
 
+    fn is_unknown_reply_target(err: &serenity::Error) -> bool {
+        let serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) = err
+        else {
+            return false;
+        };
+        let errors = &resp.error.errors;
+        resp.status_code.as_u16() == 400
+            && resp.error.code == INVALID_FORM_BODY_CODE
+            && !errors.is_empty()
+            && errors.iter().all(|error| {
+                (error.path == "message_reference" || error.path.starts_with("message_reference."))
+                    && UNKNOWN_REPLY_TARGET_CODES.contains(&error.code.as_str())
+            })
+    }
+
     fn is_unknown_channel(err: &serenity::Error) -> bool {
         // Discord-Fehlercode 10003 = Unknown Channel; 404 generell als
         // "nicht gefunden" werten (wie Pythons get/fetch-Fallbacks).
@@ -575,6 +616,8 @@ impl DiscordPort for DiscordAdapter {
         self.send_raw(channel_id, &body).await.map_err(|err| {
             if Self::is_unknown_channel(&err) {
                 PortError::ChannelNotFound
+            } else if Self::is_unknown_reply_target(&err) {
+                PortError::MessageNotFound
             } else {
                 PortError::Discord(err.to_string())
             }
@@ -1435,6 +1478,89 @@ fn serialize_message_py(message: &serenity::all::Message) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_antwort_ohne_zielnachricht_wird_nicht_ohne_bezug_gepostet() {
+        let reply = ChannelReply {
+            message_id: 55,
+            allowed_user_ids: vec![7],
+        };
+        let body = DiscordAdapter::reply_body(42, &reply, "<@7> Einladung ist raus.");
+        assert_eq!(
+            body["message_reference"],
+            json!({"message_id": "55", "channel_id": "42", "fail_if_not_exists": true})
+        );
+    }
+
+    async fn discord_error(status: u16, body: &str) -> serenity::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(status)
+                .body(body.to_string())
+                .expect("HTTP-Antwort"),
+        );
+        let error =
+            serenity::http::ErrorResponse::from_response(response, reqwest::Method::POST).await;
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(error))
+    }
+
+    fn invalid_form(errors: &str) -> String {
+        format!(r#"{{"code": 50035, "message": "Invalid Form Body", "errors": {errors}}}"#)
+    }
+
+    #[tokio::test]
+    async fn nur_ein_fehlendes_antwortziel_gilt_als_geloeschte_nachricht() {
+        let current = discord_error(
+            400,
+            &invalid_form(
+                r#"{"message_reference": {"_errors": [{"code": "MESSAGE_REFERENCE_UNKNOWN_MESSAGE", "message": "Unknown message"}]}}"#,
+            ),
+        )
+        .await;
+        assert!(DiscordAdapter::is_unknown_reply_target(&current));
+        let other_reference_error = discord_error(
+            400,
+            &invalid_form(
+                r#"{"message_reference": {"_errors": [{"code": "MESSAGE_REFERENCE_INVALID_CHANNEL", "message": "Invalid channel"}]}}"#,
+            ),
+        )
+        .await;
+        assert!(!DiscordAdapter::is_unknown_reply_target(
+            &other_reference_error
+        ));
+        let mixed = discord_error(
+            400,
+            &invalid_form(
+                r#"{"message_reference": {"_errors": [{"code": "REPLIES_UNKNOWN_MESSAGE", "message": "Unknown message"}]}, "content": {"_errors": [{"code": "BASE_TYPE_MAX_LENGTH", "message": "Must be 2000 or fewer in length."}]}}"#,
+            ),
+        )
+        .await;
+        assert!(!DiscordAdapter::is_unknown_reply_target(&mixed));
+        let wrong_status = discord_error(
+            403,
+            &invalid_form(
+                r#"{"message_reference": {"_errors": [{"code": "REPLIES_UNKNOWN_MESSAGE", "message": "Unknown message"}]}}"#,
+            ),
+        )
+        .await;
+        assert!(!DiscordAdapter::is_unknown_reply_target(&wrong_status));
+        let unknown_target = discord_error(
+            400,
+            r#"{"code": 50035, "message": "Invalid Form Body", "errors": {"message_reference": {"_errors": [{"code": "REPLIES_UNKNOWN_MESSAGE", "message": "Unknown message"}]}}}"#,
+        )
+        .await;
+        assert!(DiscordAdapter::is_unknown_reply_target(&unknown_target));
+        let too_long = discord_error(
+            400,
+            r#"{"code": 50035, "message": "Invalid Form Body", "errors": {"content": {"_errors": [{"code": "BASE_TYPE_MAX_LENGTH", "message": "Must be 2000 or fewer in length."}]}}}"#,
+        )
+        .await;
+        assert!(!DiscordAdapter::is_unknown_reply_target(&too_long));
+        let unknown_channel =
+            discord_error(404, r#"{"code": 10003, "message": "Unknown Channel"}"#).await;
+        assert!(!DiscordAdapter::is_unknown_reply_target(&unknown_channel));
+        assert!(DiscordAdapter::is_unknown_channel(&unknown_channel));
+    }
 
     #[test]
     fn bot_id_wird_aus_ready_geteilt_und_bleibt_prozessstabil() {

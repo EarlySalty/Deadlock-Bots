@@ -85,7 +85,7 @@ pub const T0_BUTTON_LATER: &str = "Später";
 pub const LATER_TEXT: &str =
     "Alles gut, lass dir Zeit. Wenn du mich brauchst, schreib mir einfach, ich bin immer da.";
 
-pub const TOUR_TEXT: &str = "Gern, hier die kleine Roomtour. Das sind die Ecken, die sich am Anfang lohnen.\n\n<#1326973956825284628>\nHier landen alle Patchnotes auf Deutsch, direkt aufbereitet. Ein Blick vor der ersten Runde lohnt sich.\n\n<#1304169815505637458>\nSag doch mal hallo oder lurk bei unseren Streamer-Partnern rein. Da ist eigentlich immer wer live.\n\n<#1491953161747955853>\nHier fragst du alles über den Server, Bots und mich als Concierge.\n\n<#1426220702054355077>\nHier stellst du offene Fragen an die Community. Und wenn du das Spiel noch gar nicht hast, fragst du hier nett nach einem Invite.\n\n<#1494373349944459355>\nDu willst, dass dir jemand beim Einstieg hilft? Dann stell hier deine Coaching-Anfrage, unsere Coaches machen das gern.\n\n<#1513468476365209670>\nHier stellst du dein Preset ein, also was und wie du gern spielen willst.\n\n<#1513468587195633674>\nDanach joinst du einfach diesen Voice-Kanal, den Deadlock Router. Der verteilt dich automatisch in eine passende Lane oder macht dir eine eigene auf.";
+pub const TOUR_TEXT: &str = "Gern, hier die kleine Roomtour. Das sind die Ecken, die sich am Anfang lohnen.\n\n<#1326973956825284628>\nHier landen alle Patchnotes auf Deutsch, direkt aufbereitet. Ein Blick vor der ersten Runde lohnt sich.\n\n<#1304169815505637458>\nSag doch mal hallo oder lurk bei unseren Streamer-Partnern rein. Da ist eigentlich immer wer live.\n\n<#1491953161747955853>\nHier fragst du alles über den Server, Bots und mich als Concierge.\n\n<#1426220702054355077>\nHier stellst du offene Fragen an die Community.\n\n<#1464736918951432222>\nWenn du das Spiel noch gar nicht hast, fragst du hier nett nach einem Invite. Pack am besten gleich deinen Steam-Freundescode dazu.\n\n<#1494373349944459355>\nDu willst, dass dir jemand beim Einstieg hilft? Dann stell hier deine Coaching-Anfrage, unsere Coaches machen das gern.\n\n<#1513468476365209670>\nHier stellst du dein Preset ein, also was und wie du gern spielen willst.\n\n<#1513468587195633674>\nDanach joinst du einfach diesen Voice-Kanal, den Deadlock Router. Der verteilt dich automatisch in eine passende Lane oder macht dir eine eigene auf.";
 pub const TOUR_CLOSING_TEXT: &str = "Das war die Tour. Wenn du magst, stell ich dich den anderen kurz vor, dann musst du nicht den ersten Schritt machen. Ich schreib dir was vor, du änderst es wie du willst, und gepostet wird nur, wenn du es freigibst.";
 pub const TOUR_BUTTON_DRAFT: &str = "Ja, schreib was vor";
 pub const TOUR_BUTTON_SKIP: &str = "Lieber nicht";
@@ -98,6 +98,7 @@ pub const STECKBRIEF_BUTTON_EDIT: &str = "Anpassen";
 pub const STECKBRIEF_BUTTON_NO: &str = "Lieber nicht";
 pub const STECKBRIEF_ROUTE_HELP: &str =
     "Der Post geht in <#1426220702054355077>, da schauen die richtigen Leute rein.";
+pub const STECKBRIEF_ROUTE_INVITE: &str = "Der Post geht in <#1426220702054355077>, da schauen die richtigen Leute rein. Für den Invite schreib selbst in <#1464736918951432222> und pack deinen Steam-Freundescode dazu, dort kümmert sich der Bot um deine Anfrage.";
 pub const STECKBRIEF_ROUTE_CASUAL: &str =
     "Der Post geht in <#1289721245281292291>, mitten ins Geschehen.";
 pub const STECKBRIEF_HOLD_TEXT: &str = "Gerade ist hier wenig los. Ich poste deine Vorstellung, sobald wieder Leute unterwegs sind, dann geht sie nicht unter. Du musst nichts weiter tun.";
@@ -311,21 +312,23 @@ impl ConciergeIntent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteckbriefRoute {
-    HelpOrInvite,
+    Help,
+    Invite,
     Casual,
 }
 
 impl SteckbriefRoute {
     pub const fn channel_id(self) -> u64 {
         match self {
-            Self::HelpOrInvite => FRAG_DIE_COMMUNITY_CHANNEL_ID,
+            Self::Help | Self::Invite => FRAG_DIE_COMMUNITY_CHANNEL_ID,
             Self::Casual => ALLGEMEIN_CHANNEL_ID,
         }
     }
 
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::HelpOrInvite => STECKBRIEF_ROUTE_HELP,
+            Self::Help => STECKBRIEF_ROUTE_HELP,
+            Self::Invite => STECKBRIEF_ROUTE_INVITE,
             Self::Casual => STECKBRIEF_ROUTE_CASUAL,
         }
     }
@@ -1132,13 +1135,12 @@ fn forget_core_matches(tokens: &[&str]) -> bool {
 
 pub fn steckbrief_route(text: &str, intent: Option<ConciergeIntent>) -> SteckbriefRoute {
     let lower = text.to_ascii_lowercase();
-    if matches!(intent, Some(ConciergeIntent::Learn))
-        || contains_any(
-            &lower,
-            &["hilfe", "helfen", "coach", "invite", "mitnehmen", "lernen"],
-        )
+    if lower.contains("invite") {
+        SteckbriefRoute::Invite
+    } else if matches!(intent, Some(ConciergeIntent::Learn))
+        || contains_any(&lower, &["hilfe", "helfen", "coach", "mitnehmen", "lernen"])
     {
-        SteckbriefRoute::HelpOrInvite
+        SteckbriefRoute::Help
     } else {
         SteckbriefRoute::Casual
     }
@@ -4503,7 +4505,14 @@ impl Concierge {
         handled
     }
 
-    pub async fn handle_routed_message(&self, event: &dl_discord::MessageEvent) -> bool {
+    pub async fn note_foreign_message(&self, event: &dl_discord::MessageEvent) {
+        self.touch_patenschaft_activity(event).await;
+        if let Some(guild_id) = event.guild_id {
+            self.mark_first_message(guild_id, event.author_id).await;
+        }
+    }
+
+    async fn touch_patenschaft_activity(&self, event: &dl_discord::MessageEvent) {
         if event.guild_id == Some(self.config.main_guild_id) {
             if let Err(err) = self
                 .store
@@ -4513,6 +4522,10 @@ impl Concierge {
                 tracing::warn!(%err, channel_id = event.channel_id, "Concierge: Aktivität im Patenkanal konnte nicht gespeichert werden");
             }
         }
+    }
+
+    pub async fn handle_routed_message(&self, event: &dl_discord::MessageEvent) -> bool {
+        self.touch_patenschaft_activity(event).await;
         let handled = self
             .handle_user_message_locked(
                 event.channel_id,
@@ -8107,25 +8120,22 @@ pub fn register(router: &mut InteractionRouter, concierge: Arc<Concierge>) {
 pub fn spawn(
     concierge: Arc<Concierge>,
     dispatcher: &Dispatcher,
+    owners: Arc<crate::brain_reply_owner::BrainReplyOwners>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    spawn_with_message_loop(concierge, dispatcher, true)
+    spawn_with_message_loop(concierge, dispatcher, Some(owners))
 }
 
-/// Startet alle Concierge-Hintergrundaufgaben außer dem Message-Subscriber.
-///
-/// Der Tour-Router bleibt damit der einzige Owner direkter Nachrichten und
-/// leitet nicht zur Tour gehörende Nachrichten explizit an den Concierge weiter.
 pub fn spawn_without_message_loop(
     concierge: Arc<Concierge>,
     dispatcher: &Dispatcher,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    spawn_with_message_loop(concierge, dispatcher, false)
+    spawn_with_message_loop(concierge, dispatcher, None)
 }
 
 fn spawn_with_message_loop(
     concierge: Arc<Concierge>,
     dispatcher: &Dispatcher,
-    message_loop: bool,
+    message_loop: Option<Arc<crate::brain_reply_owner::BrainReplyOwners>>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     if !concierge.enabled() {
         return Vec::new();
@@ -8150,14 +8160,21 @@ fn spawn_with_message_loop(
         }
     }));
 
-    if message_loop {
+    if let Some(owners) = message_loop {
         let mut messages = dispatcher.subscribe_messages();
         let message_concierge = concierge.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 match messages.recv().await {
                     Ok(event) => {
-                        message_concierge.handle_routed_message(&event).await;
+                        if owners
+                            .may_reply(crate::brain_reply_owner::BrainReplier::Concierge, &event)
+                            .await
+                        {
+                            message_concierge.handle_routed_message(&event).await;
+                        } else {
+                            message_concierge.note_foreign_message(&event).await;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "Concierge: Message-Events verpasst");
@@ -9572,11 +9589,29 @@ mod tests {
     }
 
     #[test]
-    fn steckbrief_routing_hilfe_invite_zu_frag_die_community_sonst_allgemein() {
+    fn steckbrief_routing_hilfe_zu_frag_die_community_invite_in_die_lounge() {
         assert_eq!(
             steckbrief_route("ich brauche hilfe beim Einstieg", None),
-            SteckbriefRoute::HelpOrInvite
+            SteckbriefRoute::Help
         );
+        assert_eq!(
+            steckbrief_route("Hi, ich suche noch einen Invite, Hilfe wäre super", None),
+            SteckbriefRoute::Invite
+        );
+        assert_ne!(
+            SteckbriefRoute::Invite.channel_id(),
+            crate::invite_lounge::CHECK_IN_CHANNEL_ID
+        );
+        assert!(SteckbriefRoute::Invite
+            .hint()
+            .contains(&format!("<#{}>", crate::invite_lounge::CHECK_IN_CHANNEL_ID)));
+        for route in [
+            SteckbriefRoute::Help,
+            SteckbriefRoute::Invite,
+            SteckbriefRoute::Casual,
+        ] {
+            assert!(route.hint().contains(&format!("<#{}>", route.channel_id())));
+        }
         assert_eq!(
             steckbrief_route(
                 "hi, ich stelle mich nur locker vor",
@@ -9586,7 +9621,7 @@ mod tests {
         );
         assert_eq!(
             steckbrief_route("hi", Some(ConciergeIntent::Learn)),
-            SteckbriefRoute::HelpOrInvite
+            SteckbriefRoute::Help
         );
     }
 
@@ -9629,7 +9664,11 @@ mod tests {
         .sum();
         assert!(visible <= 4000, "Components-V2-Textbudget: {visible}");
         let fallback = tour_fallback_text();
-        assert!(fallback.encode_utf16().count() <= 4000);
+        assert!(
+            fallback.chars().count() <= 2000,
+            "{}",
+            fallback.chars().count()
+        );
         assert!(fallback.contains("Community und Streamer"));
         assert!(fallback.ends_with(TOUR_CLOSING_TEXT));
     }

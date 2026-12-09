@@ -1,0 +1,891 @@
+{
+  "note": "Mock only. Proposed unspecified upload/self/reorder paths are examples, not normative.",
+  "grant": {
+    "grant_id": "00000000-0000-4000-8000-000000000001",
+    "guild_id": "1289721245281292288",
+    "creator_id": "twitch:123",
+    "mode": "auto",
+    "license_version": "fixture-v1",
+    "effective_from": "2026-11-25T12:00:00Z",
+    "history_from": null,
+    "status": "active",
+    "revision": 1
+  },
+  "source": {
+    "provider": "twitch",
+    "source_id": "fixture-clip",
+    "broadcaster_id": "123",
+    "game_id": "2132205352",
+    "created_at": "2026-11-25T12:00:00Z",
+    "title": "Fixture",
+    "duration_ms": 30000,
+    "width": 1920,
+    "height": 1080,
+    "source_uri": "https://example.invalid/clip",
+    "media_ref": null
+  },
+  "clip": {
+    "clip_id": "00000000-0000-4000-8000-000000000002",
+    "guild_id": "1289721245281292288",
+    "source_id": "fixture-clip",
+    "grant_id": "00000000-0000-4000-8000-000000000001",
+    "credit": {
+      "name": "Fixture Creator",
+      "platform": "twitch",
+      "profile_url": "https://example.invalid/creator"
+    },
+    "rights": "active",
+    "editorial": "inbox",
+    "asset": "ready",
+    "revision": 1
+  },
+  "project": {
+    "project_id": "00000000-0000-4000-8000-000000000004",
+    "guild_id": "1289721245281292288",
+    "title": "Fixture",
+    "state": "draft",
+    "revision": 1,
+    "items": [
+      {
+        "item_id": "00000000-0000-4000-8000-000000000003",
+        "clip_id": "00000000-0000-4000-8000-000000000002",
+        "position": 1,
+        "included": true,
+        "note": ""
+      }
+    ]
+  },
+  "publication": {
+    "publication_id": "00000000-0000-4000-8000-000000000005",
+    "guild_id": "1289721245281292288",
+    "project_id": "00000000-0000-4000-8000-000000000004",
+    "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target_channel_ref": "fixture-channel",
+    "state": "queued",
+    "video_id": null,
+    "public_url": null
+  },
+  "events": {
+    "source.upserted": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000100",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "provider": "twitch",
+        "source_id": "fixture-clip",
+        "broadcaster_id": "123",
+        "game_id": "2132205352",
+        "created_at": "2026-11-25T12:00:00Z",
+        "title": "Fixture",
+        "duration_ms": 30000,
+        "width": 1920,
+        "height": 1080,
+        "source_uri": "https://example.invalid/clip",
+        "media_ref": null
+      }
+    },
+    "grant.changed": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000101",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "grant_id": "00000000-0000-4000-8000-000000000001",
+        "mode": "auto",
+        "status": "active",
+        "revision": 1
+      }
+    },
+    "clip.blocked": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000102",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "clip_id": "00000000-0000-4000-8000-000000000002",
+        "reason_code": "grant_revoked",
+        "revision": 2
+      }
+    },
+    "project.changed": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000103",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "project_id": "00000000-0000-4000-8000-000000000004",
+        "revision": 2
+      }
+    },
+    "export.ready": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000104",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "export_id": "00000000-0000-4000-8000-000000000006",
+        "project_id": "00000000-0000-4000-8000-000000000004",
+        "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "publication.processing": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000105",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "video_id": "fixture-video",
+        "visibility": "private",
+        "processing_status": "processing",
+        "lease_generation": 1
+      }
+    },
+    "publication.public": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000106",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "video_id": "fixture-video",
+        "visibility": "public",
+        "processing_status": "succeeded",
+        "lease_generation": 1
+      }
+    },
+    "publication.failed": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000107",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "visibility": "private",
+        "processing_status": "failed",
+        "reason_code": "fixture_failure",
+        "lease_generation": 1
+      }
+    },
+    "publication.uncertain": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000108",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "visibility": "private",
+        "processing_status": "unknown",
+        "lease_generation": 1
+      }
+    },
+    "creator.notify": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000109",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "creator_id": "twitch:123",
+        "public_url": "https://example.invalid/video",
+        "clip_numbers": [
+          1
+        ]
+      }
+    },
+    "discord.announce": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000110",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "publication_id": "00000000-0000-4000-8000-000000000005",
+        "public_url": "https://example.invalid/video",
+        "poll_candidates": [
+          "00000000-0000-4000-8000-000000000002"
+        ]
+      }
+    },
+    "retention.due": {
+      "version": 1,
+      "event_id": "00000000-0000-4000-8000-000000000111",
+      "request_id": "fixture-request",
+      "guild_id": "1289721245281292288",
+      "occurred_at": "2026-11-25T12:00:00Z",
+      "payload": {
+        "asset_ref": "fixture-asset",
+        "not_before": "2026-11-25T12:00:00Z",
+        "reason": "published_ttl"
+      }
+    }
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/settings",
+      "request": null,
+      "response": {
+        "data": {
+          "enabled": false
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/clips",
+      "request": null,
+      "response": {
+        "data": {
+          "items": [
+            {
+              "clip_id": "00000000-0000-4000-8000-000000000002",
+              "guild_id": "1289721245281292288",
+              "source_id": "fixture-clip",
+              "grant_id": "00000000-0000-4000-8000-000000000001",
+              "credit": {
+                "name": "Fixture Creator",
+                "platform": "twitch",
+                "profile_url": "https://example.invalid/creator"
+              },
+              "rights": "active",
+              "editorial": "inbox",
+              "asset": "ready",
+              "revision": 1
+            }
+          ],
+          "next_cursor": null
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/clips/00000000-0000-4000-8000-000000000002",
+      "request": null,
+      "response": {
+        "data": {
+          "clip_id": "00000000-0000-4000-8000-000000000002",
+          "guild_id": "1289721245281292288",
+          "source_id": "fixture-clip",
+          "grant_id": "00000000-0000-4000-8000-000000000001",
+          "credit": {
+            "name": "Fixture Creator",
+            "platform": "twitch",
+            "profile_url": "https://example.invalid/creator"
+          },
+          "rights": "active",
+          "editorial": "inbox",
+          "asset": "ready",
+          "revision": 1
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects",
+      "request": null,
+      "response": {
+        "data": {
+          "items": [
+            {
+              "project_id": "00000000-0000-4000-8000-000000000004",
+              "guild_id": "1289721245281292288",
+              "title": "Fixture",
+              "state": "draft",
+              "revision": 1,
+              "items": [
+                {
+                  "item_id": "00000000-0000-4000-8000-000000000003",
+                  "clip_id": "00000000-0000-4000-8000-000000000002",
+                  "position": 1,
+                  "included": true,
+                  "note": ""
+                }
+              ]
+            }
+          ],
+          "next_cursor": null
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004",
+      "request": null,
+      "response": {
+        "data": {
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "guild_id": "1289721245281292288",
+          "title": "Fixture",
+          "state": "draft",
+          "revision": 1,
+          "items": [
+            {
+              "item_id": "00000000-0000-4000-8000-000000000003",
+              "clip_id": "00000000-0000-4000-8000-000000000002",
+              "position": 1,
+              "included": true,
+              "note": ""
+            }
+          ]
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/publications/00000000-0000-4000-8000-000000000005",
+      "request": null,
+      "response": {
+        "data": {
+          "publication_id": "00000000-0000-4000-8000-000000000005",
+          "guild_id": "1289721245281292288",
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "target_channel_ref": "fixture-channel",
+          "state": "queued",
+          "video_id": null,
+          "public_url": null
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/grants/self",
+      "request": null,
+      "response": {
+        "data": [
+          {
+            "grant_id": "00000000-0000-4000-8000-000000000001",
+            "guild_id": "1289721245281292288",
+            "creator_id": "twitch:123",
+            "mode": "auto",
+            "license_version": "fixture-v1",
+            "effective_from": "2026-11-25T12:00:00Z",
+            "history_from": null,
+            "status": "active",
+            "revision": 1
+          }
+        ],
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/grants",
+      "request": {
+        "mode": "auto",
+        "license_version": "fixture-v1",
+        "accept": true
+      },
+      "response": {
+        "data": {
+          "grant_id": "00000000-0000-4000-8000-000000000001",
+          "guild_id": "1289721245281292288",
+          "creator_id": "twitch:123",
+          "mode": "auto",
+          "license_version": "fixture-v1",
+          "effective_from": "2026-11-25T12:00:00Z",
+          "history_from": null,
+          "status": "active",
+          "revision": 1
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/grants/00000000-0000-4000-8000-000000000001/revoke",
+      "request": {},
+      "response": {
+        "data": {
+          "grant_id": "00000000-0000-4000-8000-000000000001",
+          "guild_id": "1289721245281292288",
+          "creator_id": "twitch:123",
+          "mode": "auto",
+          "license_version": "fixture-v1",
+          "effective_from": "2026-11-25T12:00:00Z",
+          "history_from": null,
+          "status": "revoked",
+          "revision": 2
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/submissions",
+      "request": {
+        "source": {
+          "provider": "twitch",
+          "source_id": "fixture-clip"
+        },
+        "credit": {
+          "name": "Fixture Creator",
+          "platform": "twitch",
+          "profile_url": "https://example.invalid/creator"
+        },
+        "rights_confirmation": true,
+        "license_version": "fixture-v1"
+      },
+      "response": {
+        "data": {
+          "clip_id": "00000000-0000-4000-8000-000000000002",
+          "guild_id": "1289721245281292288",
+          "source_id": "fixture-clip",
+          "grant_id": "00000000-0000-4000-8000-000000000001",
+          "credit": {
+            "name": "Fixture Creator",
+            "platform": "twitch",
+            "profile_url": "https://example.invalid/creator"
+          },
+          "rights": "active",
+          "editorial": "inbox",
+          "asset": "ready",
+          "revision": 1
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/clips/00000000-0000-4000-8000-000000000002/actions",
+      "request": {
+        "action": "save",
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "clip_id": "00000000-0000-4000-8000-000000000002",
+          "guild_id": "1289721245281292288",
+          "source_id": "fixture-clip",
+          "grant_id": "00000000-0000-4000-8000-000000000001",
+          "credit": {
+            "name": "Fixture Creator",
+            "platform": "twitch",
+            "profile_url": "https://example.invalid/creator"
+          },
+          "rights": "active",
+          "editorial": "saved",
+          "asset": "ready",
+          "revision": 2
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects",
+      "request": {
+        "title": "Fixture"
+      },
+      "response": {
+        "data": {
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "guild_id": "1289721245281292288",
+          "title": "Fixture",
+          "state": "draft",
+          "revision": 1,
+          "items": [
+            {
+              "item_id": "00000000-0000-4000-8000-000000000003",
+              "clip_id": "00000000-0000-4000-8000-000000000002",
+              "position": 1,
+              "included": true,
+              "note": ""
+            }
+          ]
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004",
+      "request": {
+        "title": "Fixture 2",
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "guild_id": "1289721245281292288",
+          "title": "Fixture 2",
+          "state": "draft",
+          "revision": 2,
+          "items": [
+            {
+              "item_id": "00000000-0000-4000-8000-000000000003",
+              "clip_id": "00000000-0000-4000-8000-000000000002",
+              "position": 1,
+              "included": true,
+              "note": ""
+            }
+          ]
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004/items",
+      "request": {
+        "clip_id": "00000000-0000-4000-8000-000000000002",
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "item_id": "00000000-0000-4000-8000-000000000003",
+          "clip_id": "00000000-0000-4000-8000-000000000002",
+          "position": 1,
+          "included": true,
+          "note": ""
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/project-items/00000000-0000-4000-8000-000000000003",
+      "request": {
+        "note": "note",
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "item_id": "00000000-0000-4000-8000-000000000003",
+          "clip_id": "00000000-0000-4000-8000-000000000002",
+          "position": 1,
+          "included": true,
+          "note": "note",
+          "revision": 2
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/project-items/00000000-0000-4000-8000-000000000003",
+      "request": {
+        "revision": 1
+      },
+      "response": {
+        "data": null,
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004/items/reorder",
+      "request": {
+        "item_ids": [
+          "00000000-0000-4000-8000-000000000003"
+        ],
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "guild_id": "1289721245281292288",
+          "title": "Fixture",
+          "state": "draft",
+          "revision": 2,
+          "items": [
+            {
+              "item_id": "00000000-0000-4000-8000-000000000003",
+              "clip_id": "00000000-0000-4000-8000-000000000002",
+              "position": 1,
+              "included": true,
+              "note": ""
+            }
+          ]
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004/exports",
+      "request": {
+        "revision": 1
+      },
+      "response": {
+        "data": {
+          "export_id": "00000000-0000-4000-8000-000000000006",
+          "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires_at": "2026-11-25T12:00:00Z"
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004/uploads",
+      "request": {
+        "kind": "final_video",
+        "filename": "fixture.mp4",
+        "size_bytes": "100"
+      },
+      "response": {
+        "data": {
+          "upload_id": "00000000-0000-4000-8000-000000000007",
+          "offset": "0",
+          "limits": {
+            "max_bytes": "1000"
+          }
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/uploads/00000000-0000-4000-8000-000000000007",
+      "request": null,
+      "response": {
+        "data": {
+          "offset": "0"
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "HEAD",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/uploads/00000000-0000-4000-8000-000000000007",
+      "request": null,
+      "response": {
+        "data": {
+          "offset": "0"
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/uploads/00000000-0000-4000-8000-000000000007",
+      "request": {
+        "offset": "0",
+        "fixture_bytes": "mock-only"
+      },
+      "response": {
+        "data": {
+          "offset": "100"
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/uploads/00000000-0000-4000-8000-000000000007/complete",
+      "request": {},
+      "response": {
+        "data": {
+          "upload_id": "00000000-0000-4000-8000-000000000007",
+          "offset": "100"
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/projects/00000000-0000-4000-8000-000000000004/publish",
+      "request": {
+        "revision": 1,
+        "upload_id": "00000000-0000-4000-8000-000000000007",
+        "title": "Fixture",
+        "confirmed_item_ids": [
+          "00000000-0000-4000-8000-000000000003"
+        ],
+        "target_channel_ref": "fixture-channel",
+        "visibility": "public",
+        "checklist": {
+          "credits": true,
+          "pitch": true,
+          "content_review": true
+        }
+      },
+      "response": {
+        "data": {
+          "publication_id": "00000000-0000-4000-8000-000000000005",
+          "guild_id": "1289721245281292288",
+          "project_id": "00000000-0000-4000-8000-000000000004",
+          "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "target_channel_ref": "fixture-channel",
+          "state": "queued",
+          "video_id": null,
+          "public_url": null
+        },
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/community-clips/v1/guilds/1289721245281292288/publications/00000000-0000-4000-8000-000000000005/vote-results",
+      "request": {
+        "revision": 1,
+        "places": [
+          {
+            "position": 1,
+            "clip_id": "00000000-0000-4000-8000-000000000002"
+          }
+        ]
+      },
+      "response": {
+        "data": {
+          "revision": 2
+        },
+        "request_id": "fixture-request"
+      }
+    }
+  ],
+  "internal": [
+    {
+      "method": "GET",
+      "path": "/internal/master/v1/community-clips/sources",
+      "response": [
+        {
+          "provider": "twitch",
+          "source_id": "fixture-clip",
+          "broadcaster_id": "123",
+          "game_id": "2132205352",
+          "created_at": "2026-11-25T12:00:00Z",
+          "title": "Fixture",
+          "duration_ms": 30000,
+          "width": 1920,
+          "height": 1080,
+          "source_uri": "https://example.invalid/clip",
+          "media_ref": null
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/internal/master/v1/community-clips/publish-jobs",
+      "response": [
+        {
+          "publication_id": "00000000-0000-4000-8000-000000000005",
+          "guild_id": "1289721245281292288",
+          "target_channel_ref": "fixture-channel",
+          "asset_ref": "fixture-asset",
+          "manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "metadata": {
+            "title": "Fixture",
+            "description": "Fixture",
+            "tags": [],
+            "thumbnail_ref": null,
+            "visibility": "private"
+          },
+          "lease_token": "fixture-lease"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/internal/master/v1/community-clips/source-events",
+      "request": {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000100",
+        "request_id": "fixture-request",
+        "guild_id": "1289721245281292288",
+        "occurred_at": "2026-11-25T12:00:00Z",
+        "payload": {
+          "provider": "twitch",
+          "source_id": "fixture-clip",
+          "broadcaster_id": "123",
+          "game_id": "2132205352",
+          "created_at": "2026-11-25T12:00:00Z",
+          "title": "Fixture",
+          "duration_ms": 30000,
+          "width": 1920,
+          "height": 1080,
+          "source_uri": "https://example.invalid/clip",
+          "media_ref": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/internal/master/v1/community-clips/publish-results",
+      "request": {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000105",
+        "request_id": "fixture-request",
+        "guild_id": "1289721245281292288",
+        "occurred_at": "2026-11-25T12:00:00Z",
+        "payload": {
+          "publication_id": "00000000-0000-4000-8000-000000000005",
+          "video_id": "fixture-video",
+          "visibility": "private",
+          "processing_status": "processing",
+          "lease_generation": 1
+        }
+      }
+    }
+  ],
+  "errors": [
+    {
+      "status": 401,
+      "body": {
+        "code": "unauthenticated",
+        "message": "Fixture error",
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "code": "forbidden",
+        "message": "Fixture error",
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "status": 404,
+      "body": {
+        "code": "not_found",
+        "message": "Fixture error",
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "code": "conflict",
+        "message": "Fixture error",
+        "request_id": "fixture-request",
+        "current_revision": 2
+      }
+    },
+    {
+      "status": 422,
+      "body": {
+        "code": "invalid_media",
+        "message": "Fixture error",
+        "request_id": "fixture-request"
+      }
+    },
+    {
+      "status": 429,
+      "body": {
+        "code": "rate_limited",
+        "message": "Fixture error",
+        "request_id": "fixture-request"
+      }
+    }
+  ]
+}

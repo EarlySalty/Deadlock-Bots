@@ -39,6 +39,7 @@ struct PrivacyHandler {
     action: Action,
     clear_runtime_state: RuntimePrivacyCleanup,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
+    receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
 }
 
 #[async_trait::async_trait]
@@ -88,7 +89,7 @@ impl InteractionHandler for PrivacyHandler {
                         return BridgeReply::ephemeral_text(OPTIN_SUCCESS_TEXT);
                     }
                     match &self.scout_client {
-                        Some(client) if crate::scout_privacy::deliver_user(&self.pool, client, uid).await.is_ok() =>
+                        Some(client) if crate::scout_privacy::deliver_user_with_receipts(&self.pool, client, uid, self.receipt_keys.as_deref()).await.is_ok() =>
                             BridgeReply::ephemeral_text(OPTIN_SUCCESS_TEXT),
                         Some(_) => BridgeReply::ephemeral_text("Deine erneute Einwilligung ist lokal gespeichert. Die Twitch-Community-Brücke hat sie noch nicht bestätigt; der gespeicherte Auftrag wird erneut versucht. Verknüpfe dein Twitchkonto selbst erneut, damit neue Zuschaueraktivität erfasst werden kann."),
                         None => BridgeReply::ephemeral_text("Deine erneute Einwilligung ist lokal gespeichert, aber noch nicht an die Twitch-Community-Brücke zugestellt. Die Brücke ist hier nicht eingerichtet; der gespeicherte Auftrag bleibt offen, bis sie wieder verfügbar ist. Bitte dem Team melden. Verknüpfe dein Twitchkonto selbst erneut, damit neue Zuschaueraktivität erfasst werden kann."),
@@ -115,7 +116,7 @@ impl InteractionHandler for PrivacyHandler {
                             }
                         }
                         let remote_done = match &self.scout_client {
-                            Some(client) => crate::scout_privacy::deliver_user(&self.pool, client, uid).await.is_ok(),
+                            Some(client) => crate::scout_privacy::deliver_user_with_receipts(&self.pool, client, uid, self.receipt_keys.as_deref()).await.is_ok(),
                             None => false,
                         };
                         if !remote_done {
@@ -215,6 +216,16 @@ pub fn register_with_scout(
     clear_runtime_state: RuntimePrivacyCleanup,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
 ) {
+    register_with_scout_receipts(router, pool, clear_runtime_state, scout_client, None);
+}
+
+pub fn register_with_scout_receipts(
+    router: &mut InteractionRouter,
+    pool: PgPool,
+    clear_runtime_state: RuntimePrivacyCleanup,
+    scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
+    receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
+) {
     router.on_command(
         "datenschutz",
         command_spec(
@@ -224,6 +235,7 @@ pub fn register_with_scout(
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
+            receipt_keys: receipt_keys.clone(),
             action: Action::Datenschutz,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
@@ -237,6 +249,7 @@ pub fn register_with_scout(
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
+            receipt_keys: receipt_keys.clone(),
             action: Action::OptIn,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
@@ -246,6 +259,7 @@ pub fn register_with_scout(
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
+            receipt_keys: receipt_keys.clone(),
             action: Action::Confirm,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
@@ -255,6 +269,7 @@ pub fn register_with_scout(
         Arc::new(PrivacyHandler {
             pool,
             scout_client: scout_client.clone(),
+            receipt_keys: receipt_keys.clone(),
             action: Action::Export,
             clear_runtime_state,
         }),
@@ -327,6 +342,7 @@ mod tests {
                 action: Action::Export,
                 clear_runtime_state: Arc::new(|_| {}),
                 scout_client,
+                receipt_keys: None,
             };
             let reply = handler
                 .handle(BridgeInteraction {
@@ -356,6 +372,7 @@ mod tests {
     async fn optin_db_fehler_bestaetigt_keinen_erfolg() {
         let handler = PrivacyHandler {
             scout_client: None,
+            receipt_keys: None,
             pool: unavailable_pool(),
             action: Action::OptIn,
             clear_runtime_state: Arc::new(|_| {}),
@@ -388,6 +405,7 @@ mod tests {
         .expect("privacy tombstone");
         let handler = PrivacyHandler {
             scout_client: None,
+            receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::OptIn,
             clear_runtime_state: Arc::new(|_| {}),
@@ -416,6 +434,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let handler = PrivacyHandler {
             scout_client: None,
+            receipt_keys: None,
             pool: unavailable_pool(),
             action: Action::Confirm,
             clear_runtime_state: {
@@ -450,6 +469,7 @@ mod tests {
         let cleared_user = Arc::new(AtomicU64::new(0));
         let handler = PrivacyHandler {
             scout_client: None,
+            receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::Confirm,
             clear_runtime_state: {

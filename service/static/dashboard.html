@@ -1484,6 +1484,7 @@ tbody tr:hover { background: #ffffff03; }
 .scrim-match-controls { min-width: 110px; }
 .scrim-match-controls .scrim-actions { width: 260px; display: grid; grid-template-columns: 100px 1fr; margin-top: 12px; gap: 8px; }
 .scrim-lobby-code,.scrim-match-id-input { width: 100% !important; }
+.scrim-match-controls .scrim-actions .scrim-lobby-request { grid-column: 1 / -1; }
 .scrim-matches-card .scrim-message { color: #c5bda8; font-size: 12px; max-width: 880px; }
 .scrim-runtime-control { margin-top: 24px; background: #111216; border-color: #34353b; }
 .scrim-runtime-values { margin-top: 20px; }
@@ -3695,6 +3696,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             ['Original team query missing', 'Die ursprüngliche Terminabfrage wurde nicht gefunden.'],
             ['Original team query channel mismatch', 'Die Terminabfrage liegt nicht mehr im aktuell hinterlegten Teamkanal. Prüfe die Kanalzuordnung, bevor du erinnerst.'],
             ['Team channel missing', 'Für dieses Team ist kein Teamkanal hinterlegt.'],
+            ['Lobby cannot be requested in state', 'Für dieses Match kann gerade keine Lobby erstellt werden.'],
+            ['Lobby button cannot be posted in state', 'Für dieses Match kann gerade kein Lobby-Knopf gepostet werden.'],
         ].find(([needle]) => raw.includes(needle));
         if (known) return known[1];
         return raw ? `${fallback}: ${raw}` : fallback;
@@ -3716,12 +3719,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         open: 'Offen',
         closed: 'Abgeschlossen',
         cancelled: 'Abgebrochen',
+        card_requested: 'Lobby-Knopf angefordert',
+        card_posting: 'Lobby-Knopf wird gepostet',
+        card_posted: 'Lobby-Knopf in Discord',
+        card_post_failed: 'Lobby-Knopf fehlgeschlagen',
         lobby_open: 'Lobbycode wird gepostet',
         lobby_posting: 'Lobbycode wird gepostet',
         lobby_posted: 'Lobbycode gepostet',
         lobby_post_failed: 'Lobbycode fehlgeschlagen',
-        start_requested: 'Start angefordert',
+        start_requested: 'Lobby angefordert',
         starting: 'Start läuft',
+        lobby_created: 'Lobby wird erstellt',
+        invited: 'Spieler werden eingeladen',
         start_failed: 'Start fehlgeschlagen',
         in_progress: 'Läuft',
         result_requested: 'Ergebnis angefordert',
@@ -4277,8 +4286,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             scrimMatchRows.appendChild(tr);
             return;
         }
-        const botStates = new Set(['start_requested', 'lobby_open', 'lobby_posting', 'starting', 'start_failed', 'in_progress', 'result_requested', 'result_fetching']);
-        const resultBusyStates = new Set(['start_requested', 'lobby_open', 'lobby_posting', 'starting', 'start_failed', 'result_requested', 'result_fetching']);
+        const lobbyRequestStates = new Set(['', 'draft', 'card_posted', 'card_post_failed', 'start_failed']);
+        const botStates = new Set(['card_requested', 'card_posting', 'start_requested', 'lobby_open', 'lobby_posting', 'starting', 'lobby_created', 'invited', 'start_failed', 'in_progress', 'result_requested', 'result_fetching']);
+        const resultBusyStates = new Set(['card_requested', 'card_posting', 'start_requested', 'lobby_open', 'lobby_posting', 'starting', 'lobby_created', 'invited', 'start_failed', 'result_requested', 'result_fetching']);
         rows.forEach((match) => {
             const tr = document.createElement('tr');
             const refs = scrimResultRefs(match);
@@ -4322,6 +4332,21 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             lobbyBtn.textContent = match.join_code ? 'Lobbycode aktualisieren' : 'Lobby ist offen';
             lobbyBtn.disabled = botStates.has(state);
             lobbyBtn.addEventListener('click', () => setScrimLobbyCode(match.id, codeInput.value, lobbyBtn));
+            const canRequestLobby = lobbyRequestStates.has(state) && !match.join_code;
+            const createLobbyBtn = document.createElement('button');
+            createLobbyBtn.type = 'button';
+            createLobbyBtn.className = 'load scrim-lobby-request';
+            createLobbyBtn.textContent = 'Lobby erstellen';
+            createLobbyBtn.title = 'Erstellt die Steam-Lobby über den Bot und postet den Code in die Teamkanäle.';
+            createLobbyBtn.disabled = !canRequestLobby;
+            createLobbyBtn.addEventListener('click', () => createScrimLobby(match.id, createLobbyBtn));
+            const lobbyCardBtn = document.createElement('button');
+            lobbyCardBtn.type = 'button';
+            lobbyCardBtn.className = 'namespace scrim-lobby-request';
+            lobbyCardBtn.textContent = 'Lobby-Knopf in Discord posten';
+            lobbyCardBtn.title = 'Postet in beide Teamkanäle eine Nachricht mit dem Knopf „Lobby erstellen“.';
+            lobbyCardBtn.disabled = !canRequestLobby;
+            lobbyCardBtn.addEventListener('click', () => postScrimLobbyCard(match.id, lobbyCardBtn));
             const matchIdInput = document.createElement('input');
             matchIdInput.type = 'text';
             matchIdInput.className = 'scrim-match-id-input';
@@ -4345,6 +4370,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             resultBtn.textContent = 'Ergebnis holen';
             resultBtn.disabled = resultBusyStates.has(state);
             resultBtn.addEventListener('click', () => requestScrimState(match.id, 'result', resultBtn));
+            actions.appendChild(createLobbyBtn);
+            actions.appendChild(lobbyCardBtn);
             actions.appendChild(codeInput);
             actions.appendChild(lobbyBtn);
             actions.appendChild(matchIdInput);
@@ -4970,6 +4997,43 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setScrimMessage(scrimErrorMessage(err, 'Aktion fehlgeschlagen.'), 'error');
         } finally {
             if (button) button.disabled = wasDisabled;
+        }
+    }
+
+    async function createScrimLobby(matchId, button) {
+        if (button) button.disabled = true;
+        try {
+            const res = await fetchJSON(`/api/scrims/matches/${matchId}/start`, {
+                method: 'POST',
+                body: JSON.stringify({}),
+            });
+            const result = res && res.result;
+            if (result === 'open') {
+                setScrimMessage(`Die Lobby steht schon. Lobbycode: ${res.join_code}`, 'success');
+            } else if (result === 'in_progress') {
+                setScrimMessage('Die Lobby wird gerade schon erstellt. Der Code kommt gleich.', 'success');
+            } else {
+                setScrimMessage('Die Lobby wird erstellt. Der Lobbycode erscheint gleich in den Teamkanälen.', 'success');
+            }
+            await loadScrims();
+        } catch (err) {
+            setScrimMessage(scrimErrorMessage(err, 'Lobby konnte nicht angefordert werden.'), 'error');
+            if (button) button.disabled = false;
+        }
+    }
+
+    async function postScrimLobbyCard(matchId, button) {
+        if (button) button.disabled = true;
+        try {
+            await fetchJSON(`/api/scrims/matches/${matchId}/lobby-card`, {
+                method: 'POST',
+                body: JSON.stringify({}),
+            });
+            setScrimMessage('Der Lobby-Knopf wird gleich in beiden Teamkanälen gepostet.', 'success');
+            await loadScrims();
+        } catch (err) {
+            setScrimMessage(scrimErrorMessage(err, 'Lobby-Knopf konnte nicht angefordert werden.'), 'error');
+            if (button) button.disabled = false;
         }
     }
 

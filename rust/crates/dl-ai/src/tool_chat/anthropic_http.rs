@@ -15,33 +15,19 @@ pub struct AnthropicHttpBackend {
     http: reqwest::Client,
     messages_url: String,
     api_key: Option<HeaderValue>,
-    workspace_id: Option<HeaderValue>,
 }
 
 impl AnthropicHttpBackend {
     pub fn new(base_url: &str, timeout: Duration) -> Self {
-        Self::build(base_url, timeout, None, None)
+        Self::build(base_url, timeout, None)
     }
 
-    pub fn with_api_key(
-        base_url: &str,
-        timeout: Duration,
-        key: &str,
-        workspace_id: Option<&str>,
-    ) -> Result<Self, ConfigError> {
+    pub fn with_api_key(base_url: &str, timeout: Duration, key: &str) -> Result<Self, ConfigError> {
         let api_key = sensitive_header(key, "API key")?;
-        let workspace_id = workspace_id
-            .map(|id| sensitive_header(id, "workspace id"))
-            .transpose()?;
-        Ok(Self::build(base_url, timeout, Some(api_key), workspace_id))
+        Ok(Self::build(base_url, timeout, Some(api_key)))
     }
 
-    fn build(
-        base_url: &str,
-        timeout: Duration,
-        api_key: Option<HeaderValue>,
-        workspace_id: Option<HeaderValue>,
-    ) -> Self {
+    fn build(base_url: &str, timeout: Duration, api_key: Option<HeaderValue>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -51,7 +37,6 @@ impl AnthropicHttpBackend {
             http,
             messages_url: format!("{}/messages", base_url.trim_end_matches('/')),
             api_key,
-            workspace_id,
         }
     }
 
@@ -61,12 +46,8 @@ impl AnthropicHttpBackend {
             .post(&self.messages_url)
             .header("anthropic-version", "2023-06-01")
             .json(&wire_request(request, target));
-        let builder = match &self.api_key {
+        match &self.api_key {
             Some(key) => builder.header("x-api-key", key.clone()),
-            None => builder,
-        };
-        match &self.workspace_id {
-            Some(id) => builder.header("anthropic-workspace-id", id.clone()),
             None => builder,
         }
     }
@@ -85,8 +66,8 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
         "max_tokens": target.max_tokens,
         "messages": request.messages,
     });
-    if !request.system.is_empty() {
-        body["system"] = json!(request.system);
+    if let Some(system) = request.system.wire() {
+        body["system"] = system;
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools);
@@ -110,10 +91,19 @@ pub fn parse_response(body: &Value) -> Result<ToolChatResponse, BackendError> {
     {
         match block["type"].as_str() {
             Some("thinking" | "redacted_thinking") => {}
-            Some("text" | "tool_use") => content.push(
-                serde_json::from_value::<ContentBlock>(block.clone())
-                    .map_err(|_| invalid("content_block"))?,
-            ),
+            Some("text") => content.push(ContentBlock::Text {
+                text: text_field(block, "text").ok_or_else(|| invalid("content_block"))?,
+                cache_control: None,
+            }),
+            Some("tool_use") => content.push(ContentBlock::ToolUse {
+                id: text_field(block, "id").ok_or_else(|| invalid("content_block"))?,
+                name: text_field(block, "name").ok_or_else(|| invalid("content_block"))?,
+                input: block
+                    .get("input")
+                    .cloned()
+                    .ok_or_else(|| invalid("content_block"))?,
+                cache_control: None,
+            }),
             _ => return Err(invalid("unknown_block")),
         }
     }
@@ -133,12 +123,16 @@ pub fn parse_response(body: &Value) -> Result<ToolChatResponse, BackendError> {
     })
 }
 
+fn text_field(block: &Value, field: &str) -> Option<String> {
+    block[field].as_str().map(str::to_owned)
+}
+
 fn status_error(status: reqwest::StatusCode, body: &[u8]) -> BackendError {
     match status.as_u16() {
         429 => BackendError::new(FailureKind::Limit, "http_429"),
         529 => BackendError::new(FailureKind::Unavailable, "http_529"),
         400 | 402 | 403 if is_billing_error(body) => {
-            BackendError::new(FailureKind::Limit, "billing")
+            BackendError::new(FailureKind::Billing, "billing")
         }
         400 | 404 | 413 | 422 => BackendError::new(FailureKind::InvalidRequest, "http_4xx"),
         _ => BackendError::new(FailureKind::Unavailable, "http_status"),
@@ -193,6 +187,9 @@ impl ToolBackend for AnthropicHttpBackend {
         request: &ToolChatRequest,
         target: &CallTarget,
     ) -> Result<ToolChatResponse, BackendError> {
+        request
+            .check_cache_markers()
+            .map_err(|reason| BackendError::new(FailureKind::InvalidRequest, reason))?;
         let response = self
             .request(request, target)
             .send()
@@ -224,12 +221,16 @@ mod tests {
     fn messages_response_maps_blocks_stop_reason_and_usage() {
         let parsed = parse_response(&json!({
             "id": "msg_1", "model": "m", "stop_reason": "tool_use",
-            "content": [{"type": "thinking", "thinking": "x", "signature": "s"}, {"type": "tool_use", "id": "t1", "name": "n", "input": {}}],
+            "content": [
+                {"type": "thinking", "thinking": "x", "signature": "s"},
+                {"type": "text", "text": "a", "citations": null},
+                {"type": "tool_use", "id": "t1", "name": "n", "input": {}, "caller": {"type": "direct"}}
+            ],
             "usage": {"input_tokens": 3, "output_tokens": 4}
         }))
         .expect("parsed");
         assert_eq!(parsed.stop_reason, StopReason::ToolUse);
-        assert_eq!(parsed.content.len(), 1);
+        assert_eq!(parsed.content.len(), 2);
         assert_eq!(parsed.usage.map(|u| u.output_tokens), Some(4));
     }
 
@@ -257,6 +258,22 @@ mod tests {
             status_error(reqwest::StatusCode::BAD_REQUEST, invalid).kind,
             FailureKind::InvalidRequest
         );
+        for (status, body, code) in [
+            (400, &billing[..], "billing"),
+            (
+                402,
+                br#"{"error":{"type":"billing_error","message":"x"}}"#,
+                "billing",
+            ),
+            (429, b"", "rate_limited"),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).expect("status");
+            assert_eq!(
+                status_error(status, body).kind.ledger_code(),
+                code,
+                "{status}"
+            );
+        }
     }
 
     fn plain_request(output_schema: Option<Value>) -> ToolChatRequest {
@@ -290,11 +307,10 @@ mod tests {
             "https://api.example/v1/",
             Duration::from_secs(5),
             "sk-test",
-            None,
         )
         .expect("backend");
         let request = ToolChatRequest {
-            system: String::new(),
+            system: "".into(),
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
@@ -312,31 +328,5 @@ mod tests {
         assert!(key.is_sensitive());
         assert!(!format!("{:?}", built.headers()).contains("sk-test"));
         assert!(built.headers().get("anthropic-workspace-id").is_none());
-    }
-
-    #[test]
-    fn api_key_backend_sends_workspace_header_when_configured() {
-        let backend = AnthropicHttpBackend::with_api_key(
-            "https://api.example/v1",
-            Duration::from_secs(5),
-            "sk-test",
-            Some("wrkspc_test"),
-        )
-        .expect("backend");
-        let request = ToolChatRequest {
-            system: String::new(),
-            messages: Vec::new(),
-            tools: Vec::new(),
-            max_tokens: None,
-            output_schema: None,
-        };
-        let target = CallTarget {
-            model: "m".into(),
-            max_tokens: 1,
-        };
-        let built = backend.request(&request, &target).build().expect("request");
-        let workspace = &built.headers()["anthropic-workspace-id"];
-        assert_eq!(workspace, "wrkspc_test");
-        assert!(workspace.is_sensitive());
     }
 }

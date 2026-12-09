@@ -335,6 +335,60 @@ impl DiscordCommandSync {
         }
     }
 
+    fn registration_targets(&self, scope: CommandSyncScope) -> Vec<Option<u64>> {
+        let mut targets = Vec::new();
+        if scope.includes_global() {
+            targets.push(None);
+        }
+        if scope.includes_guild() {
+            match self.guild_id {
+                Some(guild_id) => targets.push(Some(guild_id)),
+                None => tracing::warn!(
+                    "Keine Guild-ID konfiguriert (DL_BOT_COMMAND_GUILD_ID), fehlende Guild-Commands übersprungen."
+                ),
+            }
+        }
+        targets
+    }
+
+    pub async fn register_missing(&self, scope: CommandSyncScope) {
+        for guild_id in self.registration_targets(scope) {
+            let target = guild_id.map_or_else(|| "global".to_string(), |id| format!("guild:{id}"));
+            match dl_discord::dispatch::register_missing_commands(
+                &self.adapter.http,
+                &self.router,
+                guild_id,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    for (name, err) in &outcome.failed {
+                        tracing::error!(%target, command = %name, %err, "Slash-Command-Registrierung fehlgeschlagen");
+                    }
+                    if !outcome.drifted.is_empty() {
+                        tracing::warn!(
+                            %target,
+                            drifted = ?outcome.drifted,
+                            "Registrierte Slash-Commands weichen vom Code ab, `!master sync` nötig"
+                        );
+                    }
+                    tracing::info!(
+                        %target,
+                        created = ?outcome.created,
+                        failed = outcome.failed.len(),
+                        drifted = outcome.drifted.len(),
+                        "Fehlende Slash-Commands registriert"
+                    );
+                }
+                Err(err) => tracing::error!(
+                    %target,
+                    %err,
+                    "Registrierte Slash-Commands konnten nicht gelesen werden"
+                ),
+            }
+        }
+    }
+
     pub async fn sync_scope(&self, scope: CommandSyncScope) -> SyncSummary {
         let mut summary = SyncSummary::new(scope);
         let mut successes = 0usize;

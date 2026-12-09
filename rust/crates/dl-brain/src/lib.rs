@@ -9,16 +9,22 @@ use tokio::sync::Mutex;
 
 pub mod api_ingest;
 pub mod brain_api;
+pub mod dialog;
 pub mod images;
-pub use brain_client::bounded_user_questions;
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
 };
-pub use brain_contracts::invite::{
-    InviteCheckInOutcome, InviteLoungeUpdate, InviteNotice, InviteProblem, InviteStatus,
-    NoticeTarget,
+pub use brain_contracts::bot_conversation::{
+    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
+pub use brain_contracts::invite::{
+    HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
+    InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
+    InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
+    InviteTurnDecision, NoticeTarget,
+};
+pub use dialog::UserDialog;
 pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
@@ -69,14 +75,14 @@ pub enum DiscordConversation {
     VoiceHint {
         message: String,
     },
-    InviteLounge {
-        message: String,
-    },
     InviteNotice {
         notice: InviteNotice,
     },
-    InviteCheckIn {
-        message: String,
+    InviteTurn {
+        turn: InviteTurn,
+    },
+    InviteHandled {
+        check: InviteHandledCheck,
     },
 }
 
@@ -100,8 +106,11 @@ pub enum ConversationReply {
         content: String,
         message_id: Option<u64>,
     },
+    Decided {
+        decision: InviteTurnDecision,
+    },
     Judged {
-        outcome: InviteCheckInOutcome,
+        outcome: InviteHandledOutcome,
     },
     Rejected,
 }
@@ -242,9 +251,9 @@ pub trait AiAnswerer: Send + Sync {
         question: &str,
         user_id: u64,
         task: &DiscordAnswerTask,
-        user_questions: &[String],
+        dialog: &UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
-        if !user_questions.is_empty() {
+        if !dialog.is_empty() {
             return Err(BrainError::Backend(
                 "Lokaler Gesprächsbezug nicht verfügbar".into(),
             ));
@@ -277,9 +286,9 @@ pub trait AiAnswerer: Send + Sync {
         &self,
         question: &str,
         context: &DiscordQueryContext,
-        user_questions: &[String],
+        dialog: &UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
-        if !user_questions.is_empty() {
+        if !dialog.is_empty() {
             return Err(BrainError::Backend(
                 "Lokaler Gesprächsbezug nicht verfügbar".into(),
             ));
@@ -424,7 +433,14 @@ pub async fn answer_discord_query_with_context(
     answerer: &dyn AiAnswerer,
     context: &DiscordQueryContext,
 ) -> BrainOutcome {
-    answer_discord_query_with_history(question, max_question_len, answerer, context, &[]).await
+    answer_discord_query_with_history(
+        question,
+        max_question_len,
+        answerer,
+        context,
+        &UserDialog::default(),
+    )
+    .await
 }
 
 pub async fn answer_discord_query_with_history(
@@ -432,7 +448,7 @@ pub async fn answer_discord_query_with_history(
     max_question_len: usize,
     answerer: &dyn AiAnswerer,
     context: &DiscordQueryContext,
-    user_questions: &[String],
+    dialog: &UserDialog,
 ) -> BrainOutcome {
     let Some(question) = question_or_image_default(question, !context.images.is_empty()) else {
         return BrainOutcome::Usage;
@@ -442,7 +458,7 @@ pub async fn answer_discord_query_with_history(
         return BrainOutcome::TooLong { len };
     }
     match answerer
-        .answer_for_discord_with_history(&question, context, user_questions)
+        .answer_for_discord_with_history(&question, context, dialog)
         .await
     {
         Ok(outcome) => outcome,

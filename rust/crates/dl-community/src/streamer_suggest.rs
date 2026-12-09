@@ -724,12 +724,20 @@ pub fn spawn_with_privacy(
     service: Arc<StreamerSuggestions>,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_with_privacy_receipts(service, scout_client, None)
+}
+
+pub fn spawn_with_privacy_receipts(
+    service: Arc<StreamerSuggestions>,
+    scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
+    receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(RETRY_TICK).await;
             if let Some(client) = &scout_client {
                 if let Err(error) =
-                    crate::scout_privacy::deliver_pending(&service.pool, client).await
+                    crate::scout_privacy::deliver_pending_with_receipts(&service.pool, client, receipt_keys.as_deref()).await
                 {
                     tracing::warn!(%error, "Scout-Datenschutzweitergabe bleibt zur Wiederholung gespeichert");
                 }

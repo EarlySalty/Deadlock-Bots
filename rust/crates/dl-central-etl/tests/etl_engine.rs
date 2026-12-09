@@ -386,6 +386,7 @@ async fn clean_targets(pool: &PgPool) {
         r#"
         TRUNCATE TABLE
             activity.member_events,
+            coaching.request_opt_outs,
             coaching.requests,
             core.user_data,
             voice.voice_channel_settings

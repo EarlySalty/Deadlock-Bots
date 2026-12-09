@@ -345,6 +345,16 @@ impl DashboardApp {
 
 // ── Router ──────────────────────────────────────────────────────────────────
 
+pub use dl_community_clips::dashboard::VerifiedSession as CommunityClipSession;
+
+pub fn community_clip_router(
+    pool: sqlx::PgPool,
+    explicitly_enabled: bool,
+    media_ready: bool,
+) -> Router {
+    dl_community_clips::dashboard::router(pool, explicitly_enabled, media_ready)
+}
+
 pub fn router(app: DashboardApp) -> Router {
     Router::new()
         .route(
@@ -567,6 +577,10 @@ fn scrim_router(app: DashboardApp) -> Router<DashboardApp> {
         .route(
             "/api/scrims/matches/{match_id}/start",
             post(crate::scrims::scrims_start_match),
+        )
+        .route(
+            "/api/scrims/matches/{match_id}/lobby-card",
+            post(crate::scrims::scrims_post_lobby_card),
         )
         .route(
             "/api/scrims/matches/{match_id}/lobby-code",
@@ -1081,6 +1095,24 @@ async fn initiate(
         .cloned()
         .unwrap_or_default();
 
+    let ccs_callback = match requesting_service.as_str() {
+        "community-clips:self" => {
+            Some("https://deutsche-deadlock-community.de/community-clips/oauth-complete")
+        }
+        "community-clips:editorial" => {
+            Some("https://deutsche-deadlock-community.de/community-clips/studio/oauth-complete")
+        }
+        _ => None,
+    };
+    if let Some(expected) = ccs_callback {
+        if redirect_after != expected || scope != "identify" || !service_metadata.is_empty() {
+            return err_json(400, "invalid_ccs_oauth_binding");
+        }
+    } else if requesting_service.starts_with("community-clips")
+        || redirect_after.contains("/community-clips/")
+    {
+        return err_json(400, "invalid_ccs_oauth_binding");
+    }
     if redirect_after.is_empty() || !auth::is_allowed_redirect_after(&redirect_after) {
         return err_json(400, "invalid_redirect_after");
     }
@@ -1148,6 +1180,19 @@ async fn consume_result(
         Err(_) => return err_json(500, "state_lookup_failed"),
     };
 
+    let stored_service = state_data.requesting_service.as_deref().unwrap_or_default();
+    let requested_service = string_field(&payload, "requesting_service").unwrap_or_default();
+    if (stored_service.starts_with("community-clips")
+        || requested_service.starts_with("community-clips"))
+        && (!matches!(
+            stored_service,
+            "community-clips:self" | "community-clips:editorial"
+        ) || stored_service != requested_service
+            || string_field(&payload, "redirect_after").as_deref()
+                != Some(state_data.redirect_after.as_str()))
+    {
+        return err_json(403, "ccs_oauth_binding_mismatch");
+    }
     let metadata = state_data
         .metadata
         .as_ref()

@@ -15,6 +15,10 @@ use dl_squads::lagebild::{
     report_data_summary, revise_lagebild, LagebildError, LagebildReport, ScrimLagebildEvidence,
     MAIN_GUILD_ID as SCRIM_MAIN_GUILD_ID,
 };
+use dl_squads::scrim_match::{
+    request_scrim_lobby_card_gated, request_scrim_lobby_gated, ScrimLobbyCardRequest,
+    ScrimLobbyRequest, ScrimMatchErr,
+};
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool, Row};
 
@@ -528,15 +532,105 @@ pub async fn scrims_create_match_request_reminder(
 pub async fn scrims_start_match(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
-    Path(_match_id): Path<String>,
+    Path(match_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = app.guard_mutate(&headers, true).await {
-        return resp;
-    }
-    err_text(
-        409,
-        "Automatische Lobby-Erstellung ist deaktiviert; Lobbycode im Dashboard setzen.",
+    let session = match app.guard_mutate(&headers, true).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let match_id = match parse_path_i32(&match_id, "match_id") {
+        Ok(id) => i64::from(id),
+        Err(resp) => return resp,
+    };
+    let decision = match request_scrim_lobby_gated(
+        app.pool(),
+        match_id,
+        "/api/scrims/matches/{match_id}/start",
+        "POST",
     )
+    .await
+    {
+        Ok(decision) => decision,
+        Err(err) => return scrim_lobby_error_response(err, match_id),
+    };
+    tracing::info!(
+        target: "audit",
+        action = "scrim.match.lobby_request",
+        user_id = session.user_id,
+        display_name = %session.display_name,
+        access = session.access_level.as_str(),
+        match_id,
+        decision = ?decision,
+        source = "dashboard",
+        "AUDIT scrims"
+    );
+    match decision {
+        ScrimLobbyRequest::Requested => {
+            ok_json(json!({ "match_id": match_id, "result": "requested" }))
+        }
+        ScrimLobbyRequest::InProgress => {
+            ok_json(json!({ "match_id": match_id, "result": "in_progress" }))
+        }
+        ScrimLobbyRequest::Open { join_code } => {
+            ok_json(json!({ "match_id": match_id, "result": "open", "join_code": join_code }))
+        }
+        ScrimLobbyRequest::Unavailable { lobby_state } => err_text(
+            409,
+            &format!("Lobby cannot be requested in state: {lobby_state}"),
+        ),
+    }
+}
+
+pub async fn scrims_post_lobby_card(
+    State(app): State<DashboardApp>,
+    headers: HeaderMap,
+    Path(match_id): Path<String>,
+) -> Response {
+    let session = match app.guard_mutate(&headers, true).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let match_id = match parse_path_i32(&match_id, "match_id") {
+        Ok(id) => i64::from(id),
+        Err(resp) => return resp,
+    };
+    match request_scrim_lobby_card_gated(
+        app.pool(),
+        match_id,
+        "/api/scrims/matches/{match_id}/lobby-card",
+        "POST",
+    )
+    .await
+    {
+        Ok(ScrimLobbyCardRequest::Requested) => {
+            tracing::info!(
+                target: "audit",
+                action = "scrim.match.lobby_card",
+                user_id = session.user_id,
+                display_name = %session.display_name,
+                access = session.access_level.as_str(),
+                match_id,
+                "AUDIT scrims"
+            );
+            ok_json(json!({ "match_id": match_id, "lobby_state": "card_requested" }))
+        }
+        Ok(ScrimLobbyCardRequest::Unavailable { lobby_state }) => err_text(
+            409,
+            &format!("Lobby button cannot be posted in state: {lobby_state}"),
+        ),
+        Err(err) => scrim_lobby_error_response(err, match_id),
+    }
+}
+
+fn scrim_lobby_error_response(err: ScrimMatchErr, match_id: i64) -> Response {
+    match err {
+        ScrimMatchErr::MissingMatch(_) => err_text(404, "Match not found"),
+        ScrimMatchErr::RuntimeGate(_) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        err => {
+            tracing::error!(%err, match_id, "Scrim-Lobby-Anforderung fehlgeschlagen");
+            err_text(500, "Lobby request failed")
+        }
+    }
 }
 
 pub async fn scrims_set_lobby_code(
@@ -3717,8 +3811,12 @@ fn is_bot_owned_lobby_state(state: &str) -> bool {
     matches!(
         state,
         "start_requested"
+            | "card_requested"
+            | "card_posting"
             | "lobby_open"
             | "starting"
+            | "lobby_created"
+            | "invited"
             | "lobby_posting"
             | "result_requested"
             | "start_failed"
@@ -5499,16 +5597,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_route_startet_keine_alte_vollautomatik() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn start_route_fordert_lobby_einmal_an_ohne_steam_task(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (db, app, session_id, csrf) = app_with_session().await?;
         insert_team(db.pool(), 1, "A").await?;
         insert_team(db.pool(), 2, "B").await?;
         insert_match(db.pool(), 10, "draft").await?;
 
+        for expected in ["requested", "in_progress"] {
+            let response = app
+                .clone()
+                .oneshot(auth_post(
+                    "/api/scrims/matches/10/start",
+                    &session_id,
+                    &csrf,
+                    json!({}),
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+            let body: Value = serde_json::from_slice(&body)?;
+            assert_eq!(body["result"], json!(expected));
+        }
+        let state =
+            sqlx::query_scalar::<_, String>("SELECT lobby_state FROM scrim.matches WHERE id = 10")
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(state, "start_requested");
+        let tasks = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM steam.steam_tasks")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(tasks, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lobby_card_route_fordert_discord_knopf_an() -> Result<(), Box<dyn std::error::Error>> {
+        let (db, app, session_id, csrf) = app_with_session().await?;
+        insert_team(db.pool(), 1, "A").await?;
+        insert_team(db.pool(), 2, "B").await?;
+        insert_match(db.pool(), 10, "draft").await?;
+        insert_match(db.pool(), 11, "lobby_open").await?;
+
+        let response = app
+            .clone()
+            .oneshot(auth_post(
+                "/api/scrims/matches/10/lobby-card",
+                &session_id,
+                &csrf,
+                json!({}),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
         let response = app
             .oneshot(auth_post(
-                "/api/scrims/matches/10/start",
+                "/api/scrims/matches/11/lobby-card",
                 &session_id,
                 &csrf,
                 json!({}),
@@ -5519,7 +5662,7 @@ mod tests {
             sqlx::query_scalar::<_, String>("SELECT lobby_state FROM scrim.matches WHERE id = 10")
                 .fetch_one(db.pool())
                 .await?;
-        assert_eq!(state, "draft");
+        assert_eq!(state, "card_requested");
         Ok(())
     }
 

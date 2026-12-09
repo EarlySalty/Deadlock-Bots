@@ -386,6 +386,10 @@ async fn send_dm_body(
         .get();
     let mut body = body.clone();
     attach_optout_button(&mut body);
+    let _claim = adapter
+        .claim_dm_dispatch(user_id, DmIntent::Proactive(feature))
+        .await
+        .map_err(|_| "DM suppression denied".to_string())?;
 
     let needs_divider = serde_json::to_string(&body)
         .map(|text| text.contains(crate::router::DM_WIDTH_IMAGE))

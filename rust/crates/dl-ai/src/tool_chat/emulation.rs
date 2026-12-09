@@ -38,7 +38,7 @@ pub fn prompt(request: &ToolChatRequest) -> Result<EmulatedPrompt, BackendError>
     let user = transcript(&request.messages, &mut images)?;
     Ok(EmulatedPrompt {
         system: system_prompt(
-            &request.system,
+            &request.system.text(),
             &request.tools,
             request.output_schema.is_some(),
         )?,
@@ -65,7 +65,14 @@ fn system_prompt(
     if tools.is_empty() {
         return Ok(prompt);
     }
-    let catalogue = serde_json::to_string(tools)
+    let unmarked: Vec<ToolSpec> = tools
+        .iter()
+        .map(|tool| ToolSpec {
+            cache_control: None,
+            ..tool.clone()
+        })
+        .collect();
+    let catalogue = serde_json::to_string(&unmarked)
         .map_err(|_| BackendError::new(FailureKind::InvalidRequest, "tools"))?;
     prompt.push_str(
         " You may call tools instead of answering. To call tools, leave `answer` out and put one or more calls into `tool_calls`; do not give a provisional answer before receiving tool results. Each call must have the tool `name` and an `input` object that matches the tool's input_schema. Tool results come back in the next turn inside <tool_result> elements. Only call tools from this list:\n",
@@ -83,9 +90,9 @@ fn transcript(messages: &[Message], images: &mut Vec<ImageSource>) -> Result<Str
         let (attached, rest): (Vec<_>, Vec<_>) = content
             .iter()
             .partition(|block| matches!(block, ContentBlock::Image { .. }));
-        if let [ContentBlock::Text { text }] = rest.as_slice() {
+        if let [ContentBlock::Text { text, .. }] = rest.as_slice() {
             images.extend(attached.into_iter().filter_map(|block| match block {
-                ContentBlock::Image { source } => Some(source.clone()),
+                ContentBlock::Image { source, .. } => Some(source.clone()),
                 _ => None,
             }));
             return Ok(text.clone());
@@ -113,14 +120,16 @@ fn render_block(
     images: &mut Vec<ImageSource>,
 ) -> Result<(), BackendError> {
     match block {
-        ContentBlock::Image { source } => {
+        ContentBlock::Image { source, .. } => {
             images.push(source.clone());
             let _ = writeln!(out, "<image index=\"{}\"/>", images.len());
         }
-        ContentBlock::Text { text } => {
+        ContentBlock::Text { text, .. } => {
             let _ = writeln!(out, "{text}");
         }
-        ContentBlock::ToolUse { id, name, input } => {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => {
             let input = serde_json::to_string(input)
                 .map_err(|_| BackendError::new(FailureKind::InvalidRequest, "tool_input"))?;
             let _ = writeln!(
@@ -134,11 +143,13 @@ fn render_block(
             tool_use_id,
             content,
             is_error,
+            ..
         } => {
             let _ = writeln!(
                 out,
-                "<tool_result id=\"{}\" error=\"{is_error}\">{content}</tool_result>",
-                attribute(tool_use_id)
+                "<tool_result id=\"{}\" error=\"{is_error}\">{}</tool_result>",
+                attribute(tool_use_id),
+                content.text()
             );
         }
     }
@@ -216,7 +227,10 @@ pub fn decision(
 
     let mut content = Vec::new();
     if let Some(text) = answer {
-        content.push(ContentBlock::Text { text });
+        content.push(ContentBlock::Text {
+            text,
+            cache_control: None,
+        });
     }
     if calls.is_empty() {
         return if content.is_empty() {
@@ -240,6 +254,7 @@ pub fn decision(
             id: tool_use_id(),
             name: name.to_owned(),
             input,
+            cache_control: None,
         });
     }
     Ok((content, StopReason::ToolUse))
@@ -257,11 +272,15 @@ fn tool_use_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_chat::types::{
+        CacheControl, ResultBlock, SystemBlock, SystemPrompt, ToolResultContent,
+    };
 
     fn tool() -> ToolSpec {
         ToolSpec {
             name: "hero_lookup".into(),
             description: "Look up a hero".into(),
+            cache_control: None,
             input_schema: json!({"type": "object", "properties": {"hero": {"type": "string"}}}),
         }
     }
@@ -294,7 +313,8 @@ mod tests {
         assert_eq!(
             content,
             vec![ContentBlock::Text {
-                text: "Haze".into()
+                text: "Haze".into(),
+                cache_control: None,
             }]
         );
         for output in [
@@ -322,6 +342,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "question".into(),
+                    cache_control: None,
                 }],
             }],
             tools: vec![tool()],
@@ -346,7 +367,7 @@ mod tests {
             )
             .expect("valid structured output");
             assert_eq!(stop, StopReason::EndTurn);
-            let [ContentBlock::Text { text }] = content.as_slice() else {
+            let [ContentBlock::Text { text, .. }] = content.as_slice() else {
                 panic!("expected one text block")
             };
             assert_eq!(
@@ -397,12 +418,93 @@ mod tests {
     }
 
     #[test]
+    fn cache_markers_leave_the_emulated_prompt_unchanged() {
+        fn conversation(marker: Option<CacheControl>) -> ToolChatRequest {
+            let text = |text: &str| ContentBlock::Text {
+                text: text.into(),
+                cache_control: marker,
+            };
+            ToolChatRequest {
+                system: SystemPrompt::Blocks(vec![
+                    SystemBlock::Text {
+                        text: "sys".into(),
+                        cache_control: marker,
+                    },
+                    SystemBlock::Text {
+                        text: "ctx".into(),
+                        cache_control: None,
+                    },
+                ]),
+                messages: vec![
+                    Message {
+                        role: Role::User,
+                        content: vec![text("earlier")],
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: "toolu_1".into(),
+                            name: "hero_lookup".into(),
+                            input: json!({"hero": "Haze"}),
+                            cache_control: marker,
+                        }],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_use_id: "toolu_1".into(),
+                            content: ToolResultContent::Blocks(vec![
+                                ResultBlock::Text {
+                                    text: "Haze".into(),
+                                    cache_control: marker,
+                                },
+                                ResultBlock::Text {
+                                    text: "assassin".into(),
+                                    cache_control: None,
+                                },
+                            ]),
+                            is_error: false,
+                            cache_control: marker,
+                        }],
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![text("answer")],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![text("question")],
+                    },
+                ],
+                tools: vec![ToolSpec {
+                    cache_control: marker,
+                    ..tool()
+                }],
+                max_tokens: None,
+                output_schema: None,
+            }
+        }
+        let plain = prompt(&conversation(None)).expect("prompt");
+        let marked = prompt(&conversation(Some(CacheControl::ephemeral()))).expect("prompt");
+        assert_eq!(marked.system, plain.system);
+        assert_eq!(marked.user, plain.user);
+        assert_eq!(marked.schema, plain.schema);
+        assert!(plain.system.starts_with("sys\n\nctx\n\n"));
+        assert!(plain.user.contains(">Haze\nassassin</tool_result>"));
+        assert!(!marked.system.contains("cache_control"));
+        assert!(!marked.user.contains("cache_control"));
+    }
+
+    #[test]
     fn single_user_text_passes_through_and_history_is_rendered() {
         let single = ToolChatRequest {
             system: "sys".into(),
             messages: vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: "hi".into() }],
+                content: vec![ContentBlock::Text {
+                    text: "hi".into(),
+                    cache_control: None,
+                }],
             }],
             tools: Vec::new(),
             max_tokens: None,
@@ -419,6 +521,7 @@ mod tests {
                 id: "toolu_1".into(),
                 name: "hero_lookup".into(),
                 input: json!({"hero": "Haze"}),
+                cache_control: None,
             }],
         });
         round.messages.push(Message {
@@ -427,6 +530,7 @@ mod tests {
                 tool_use_id: "toolu_1".into(),
                 content: "Haze is an assassin".into(),
                 is_error: false,
+                cache_control: None,
             }],
         });
         let rendered = prompt(&round).expect("prompt");

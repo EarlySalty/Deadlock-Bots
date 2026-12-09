@@ -223,3 +223,87 @@ async fn ungueltige_eingaben_werden_abgelehnt() {
     .await;
     assert!(raw.is_err());
 }
+
+#[tokio::test]
+async fn twitchdash_liest_nur_verifizierte_twitch_verknuepfungen() {
+    if !dsn_available() {
+        eprintln!("skipping: CENTRAL_TEST_DSN or DATABASE_URL is required");
+        return;
+    }
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "DO $r$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'twitchdash') THEN
+                CREATE ROLE twitchdash NOLOGIN;
+            END IF;
+         END $r$;",
+    )
+    .execute(pool)
+    .await
+    .expect("reader role");
+    sqlx::raw_sql(
+        "GRANT USAGE ON SCHEMA core TO twitchdash;
+         GRANT SELECT (platform, platform_user_id, discord_id, verified)
+             ON core.discord_platform_connections TO twitchdash;",
+    )
+    .execute(pool)
+    .await
+    .expect("production grant history");
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261208050000_twitchdash_verified_twitch_links.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("view grant");
+    sqlx::raw_sql(
+        "INSERT INTO core.discord_platform_connections
+             (discord_id, platform, platform_user_id, platform_login, verified)
+         VALUES (5001, 'twitch', '5551', 'verified', TRUE),
+                (5002, 'twitch', '5552', 'unverified', FALSE),
+                (5003, 'youtube', 'yt5553', 'other', TRUE),
+                (5004, 'twitch', '5554', 'erased', TRUE);
+         INSERT INTO core.user_privacy (user_id, opted_out) VALUES (5004, TRUE);",
+    )
+    .execute(pool)
+    .await
+    .expect("fixture");
+
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL ROLE twitchdash")
+        .execute(&mut *tx)
+        .await
+        .expect("set role");
+    let rows: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT discord_id, twitch_user_id, verified FROM core.verified_twitch_links
+          WHERE discord_id BETWEEN 5001 AND 5004 ORDER BY discord_id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("view readable");
+    assert_eq!(rows, vec![(5001, "5551".to_string(), true)]);
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+          WHERE table_schema = 'core' AND table_name = 'verified_twitch_links'
+          ORDER BY ordinal_position",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("columns");
+    assert_eq!(
+        columns,
+        ["discord_id", "twitch_user_id", "verified", "updated_at"]
+    );
+    let base = sqlx::query("SELECT 1 FROM core.discord_platform_connections LIMIT 1")
+        .execute(&mut *tx)
+        .await;
+    assert!(base.is_err());
+    tx.rollback().await.expect("rollback");
+    let column_access: bool = sqlx::query_scalar(
+        "SELECT has_any_column_privilege('twitchdash', 'core.discord_platform_connections', 'SELECT')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("privilege check");
+    assert!(!column_access);
+}

@@ -12,6 +12,7 @@ dl-core.workspace = true
 dl-bridges.workspace = true
 dl-central-db.workspace = true
 dl-community.workspace = true
+dl-community-clips.workspace = true
 dl-ai.workspace = true
 dl-squads.workspace = true
 dl-webcore.workspace = true

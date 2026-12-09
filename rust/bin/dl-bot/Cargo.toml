@@ -13,10 +13,15 @@ songbird.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 dl-core.workspace = true
 dl-community.workspace = true
+dl-community-clips.workspace = true
+dl-community-clips-media = { path = "../../crates/dl-community-clips-media" }
+dl-community-clips-publish-bridge = { path = "../../crates/dl-community-clips-publish-bridge" }
+uuid.workspace = true
 dl-central-db.workspace = true
 sqlx.workspace = true
 dl-bridges.workspace = true
@@ -33,19 +38,24 @@ dl-voice.workspace = true
 dl-webcore.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+http-body-util = "0.1.3"
 tokio.workspace = true
 tracing.workspace = true
+base64.workspace = true
 hex.workspace = true
+hmac.workspace = true
 sha2.workspace = true
+ring = "0.17.14"
 toml.workspace = true
+dl-dashboard.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+dl-discord = { workspace = true, features = ["testing"] }
 fs2 = "0.4.3"
 dl-central-db = { workspace = true, features = ["testing"] }
-dl-dashboard.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

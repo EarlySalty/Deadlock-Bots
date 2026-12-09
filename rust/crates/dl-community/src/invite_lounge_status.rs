@@ -1,16 +1,29 @@
-use dl_brain::{InviteCheckInOutcome, InviteLoungeUpdate, InviteProblem, InviteStatus};
+use dl_brain::{InviteLoungeUpdate, InviteProblem, InviteStatus};
 use serde::{Deserialize, Serialize};
 
 pub(super) const FOLLOW_UP_SECONDS: i64 = 60;
 pub(super) const RETRY_SECONDS: i64 = 5 * 60;
-pub(super) const CHECK_IN_SECONDS: i64 = 30 * 60;
+pub const CHECK_IN_SECONDS: i64 = 30 * 60;
 pub(super) const NOTICE_LEASE_MILLIS: i64 = 120_000;
 pub(super) const NOTICE_MAX_AGE_MILLIS: i64 = 7 * 24 * 60 * 60_000;
 const NOTICE_BACKOFF_MILLIS: i64 = 60_000;
 const NOTICE_MAX_BACKOFF_MILLIS: i64 = 60 * 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Notice {
+macro_rules! listed_enum {
+    ($name:ident { $($variant:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub(super) enum $name {
+            $($variant,)+
+        }
+
+        #[cfg(test)]
+        impl $name {
+            pub(super) const ALL: &'static [Self] = &[$(Self::$variant,)+];
+        }
+    };
+}
+
+listed_enum!(Notice {
     FriendRequest,
     Invite,
     AlreadyInvited,
@@ -19,9 +32,32 @@ pub(super) enum Notice {
     NotAccepted,
     CheckIn,
     Confirmed,
-}
+});
 
 impl Notice {
+    fn of(update: InviteLoungeUpdate) -> Option<Self> {
+        let notice = match update {
+            InviteLoungeUpdate::Status { status } => match status {
+                InviteStatus::FriendshipMissing => Self::FriendRequest,
+                InviteStatus::Sent => Self::Invite,
+                InviteStatus::AlreadyHasGame => Self::AlreadyInvited,
+                InviteStatus::Pending
+                | InviteStatus::Error
+                | InviteStatus::Unknown
+                | InviteStatus::Unavailable => return None,
+            },
+            InviteLoungeUpdate::Problem { problem } => match problem {
+                InviteProblem::InvalidFriendCode => Self::InvalidCode,
+                InviteProblem::SteamRejected => Self::Rejected,
+                InviteProblem::FriendRequestNotAccepted => Self::NotAccepted,
+            },
+            InviteLoungeUpdate::CheckIn {} => Self::CheckIn,
+            InviteLoungeUpdate::Confirmed {} => Self::Confirmed,
+            InviteLoungeUpdate::Reply {} => return None,
+        };
+        Some(notice)
+    }
+
     pub(super) fn update(self) -> InviteLoungeUpdate {
         match self {
             Self::FriendRequest => status(InviteStatus::FriendshipMissing),
@@ -30,10 +66,8 @@ impl Notice {
             Self::InvalidCode => problem(InviteProblem::InvalidFriendCode),
             Self::Rejected => problem(InviteProblem::SteamRejected),
             Self::NotAccepted => problem(InviteProblem::FriendRequestNotAccepted),
-            Self::CheckIn => InviteLoungeUpdate::CheckIn,
-            Self::Confirmed => InviteLoungeUpdate::CheckInAnswer {
-                outcome: InviteCheckInOutcome::Arrived,
-            },
+            Self::CheckIn => InviteLoungeUpdate::CheckIn {},
+            Self::Confirmed => InviteLoungeUpdate::Confirmed {},
         }
     }
 
@@ -52,12 +86,34 @@ impl Notice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum StoredUpdate {
+    Current(InviteLoungeUpdate),
+    Retired(serde_json::Value),
+}
+
+impl StoredUpdate {
+    pub(super) fn current(&self) -> Option<InviteLoungeUpdate> {
+        match self {
+            Self::Current(update) => Some(*update),
+            Self::Retired(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Claim {
+    pub(super) notice: Notice,
+    pub(super) request_message_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct OutboxEntry {
     pub(super) key: String,
     pub(super) request_message_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) channel_id: Option<u64>,
-    pub(super) update: InviteLoungeUpdate,
+    pub(super) update: StoredUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) answer: Option<String>,
     pub(super) already_invited: bool,
@@ -69,6 +125,8 @@ pub(super) struct OutboxEntry {
     pub(super) claimed_at_millis: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) first_attempt_at_millis: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claim: Option<Claim>,
 }
 
 impl OutboxEntry {
@@ -87,22 +145,22 @@ impl OutboxEntry {
         )
     }
 
-    pub(super) fn answer(
-        request_message_id: u64,
-        channel_id: Option<u64>,
-        answer_message_id: u64,
-        outcome: InviteCheckInOutcome,
-        answer: String,
+    pub(super) fn reply(
+        message_id: u64,
+        channel_id: u64,
+        text: String,
         already_invited: bool,
+        claim: Option<Claim>,
     ) -> Self {
         let mut entry = Self::new(
-            format!("invite-lounge:{request_message_id}:answer:{answer_message_id}"),
-            request_message_id,
-            channel_id,
-            InviteLoungeUpdate::CheckInAnswer { outcome },
+            format!("invite-lounge:{message_id}:reply"),
+            message_id,
+            Some(channel_id),
+            InviteLoungeUpdate::Reply {},
             already_invited,
         );
-        entry.answer = Some(answer);
+        entry.answer = Some(text);
+        entry.claim = claim;
         entry
     }
 
@@ -117,13 +175,14 @@ impl OutboxEntry {
             key,
             request_message_id,
             channel_id,
-            update,
+            update: StoredUpdate::Current(update),
             answer: None,
             already_invited,
             attempts: 0,
             next_at_millis: 0,
             claimed_at_millis: None,
             first_attempt_at_millis: None,
+            claim: None,
         }
     }
 
@@ -147,14 +206,27 @@ impl OutboxEntry {
         now_millis.saturating_sub(first) < NOTICE_MAX_AGE_MILLIS
     }
 
-    pub(super) fn remembers_check_in(&self) -> bool {
-        matches!(
-            self.update,
-            InviteLoungeUpdate::CheckIn
-                | InviteLoungeUpdate::CheckInAnswer {
-                    outcome: InviteCheckInOutcome::Unclear
-                }
-        )
+    pub(super) fn held_claim(&self) -> Option<Claim> {
+        self.claim.or_else(|| {
+            self.update
+                .current()
+                .and_then(Notice::of)
+                .map(|notice| Claim {
+                    notice,
+                    request_message_id: self.request_message_id,
+                })
+        })
+    }
+
+    pub(super) fn rearms_check_in(&self) -> bool {
+        self.claim
+            .is_some_and(|claim| claim.notice == Notice::CheckIn)
+    }
+
+    pub(super) fn belongs_to(&self, request_message_id: u64) -> bool {
+        self.held_claim()
+            .map_or(self.request_message_id, |claim| claim.request_message_id)
+            == request_message_id
     }
 }
 
@@ -171,11 +243,7 @@ fn problem(problem: InviteProblem) -> InviteLoungeUpdate {
     InviteLoungeUpdate::Problem { problem }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum SteamWait {
-    Delivery,
-    Retry,
-}
+listed_enum!(SteamWait { Delivery, Retry });
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RequestStatus {
@@ -211,6 +279,10 @@ impl RequestStatus {
         let notice = notice.filter(|notice| !self.notices.contains(notice))?;
         self.notices.push(notice);
         Some(notice)
+    }
+
+    pub(super) fn forget(&mut self, notice: Notice) {
+        self.notices.retain(|claimed| *claimed != notice);
     }
 
     pub(super) fn asked(&self) -> bool {
@@ -333,24 +405,41 @@ pub(super) fn after_progress(wait: SteamWait, progress: SteamProgress, now: i64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManualInvite {
+    Invited,
+    SaidInChat,
+    InFlight,
+    None,
+}
+
+impl ManualInvite {
+    pub(super) fn from_evidence(invited: bool, in_flight: bool) -> Self {
+        if invited {
+            Self::Invited
+        } else if in_flight {
+            Self::InFlight
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CheckIn {
     AlreadyInvited,
-    Skip,
     Ask,
 }
 
-pub(super) fn check_in_step(invited: bool, answered: bool) -> CheckIn {
+pub(super) fn check_in_step(invited: bool) -> CheckIn {
     if invited {
         CheckIn::AlreadyInvited
-    } else if answered {
-        CheckIn::Skip
     } else {
         CheckIn::Ask
     }
 }
 
-pub(super) fn check_in_window(age: i64, room_wait: i64) -> bool {
-    (CHECK_IN_SECONDS..room_wait).contains(&age)
+pub(super) fn check_in_age(age: i64) -> bool {
+    age >= CHECK_IN_SECONDS
 }
 
 #[cfg(test)]
@@ -458,7 +547,7 @@ mod tests {
             open: true,
             ..SteamProgress::default()
         };
-        for wait in [SteamWait::Delivery, SteamWait::Retry] {
+        for &wait in SteamWait::ALL {
             assert_eq!(
                 after_progress(wait, open, NOW),
                 Step::Wait {
@@ -551,24 +640,73 @@ mod tests {
     }
 
     #[test]
-    fn nachfrage_nach_dreissig_minuten_nur_ohne_antwort_und_ohne_einladung() {
-        assert!(!check_in_window(CHECK_IN_SECONDS - 1, 3600));
-        assert!(check_in_window(CHECK_IN_SECONDS, 3600));
-        assert!(!check_in_window(3600, 3600));
-        assert_eq!(check_in_step(false, false), CheckIn::Ask);
-        assert_eq!(check_in_step(false, true), CheckIn::Skip);
-        assert_eq!(check_in_step(true, false), CheckIn::AlreadyInvited);
-        assert_eq!(check_in_step(true, true), CheckIn::AlreadyInvited);
-        assert_eq!(Notice::CheckIn.update(), InviteLoungeUpdate::CheckIn);
+    fn nachfrage_nach_dreissig_minuten_nur_ohne_einladung() {
+        assert!(!check_in_age(CHECK_IN_SECONDS - 1));
+        assert!(check_in_age(CHECK_IN_SECONDS));
+        assert!(check_in_age(7 * 24 * 60 * 60));
+        assert_eq!(check_in_step(false), CheckIn::Ask);
+        assert_eq!(check_in_step(true), CheckIn::AlreadyInvited);
+        assert_eq!(Notice::CheckIn.update(), InviteLoungeUpdate::CheckIn {});
     }
 
     #[test]
     fn bestaetigung_meldet_den_eingang() {
+        assert_eq!(Notice::Confirmed.update(), InviteLoungeUpdate::Confirmed {});
+    }
+
+    #[test]
+    fn jede_meldung_findet_ueber_ihr_update_zurueck() {
+        let reached: Vec<Notice> = InviteLoungeUpdate::ALL
+            .into_iter()
+            .filter_map(|update| {
+                let notice = Notice::of(update);
+                assert_eq!(notice.is_some(), update.in_turn(), "{update:?}");
+                assert_eq!(notice.map(Notice::update), notice.map(|_| update));
+                notice
+            })
+            .collect();
+        assert_eq!(reached.len(), Notice::ALL.len());
+        assert!(Notice::ALL.iter().all(|notice| reached.contains(notice)));
+        for &notice in Notice::ALL {
+            let entry = OutboxEntry::new("k".into(), 9, None, notice.update(), false);
+            assert_eq!(
+                entry.held_claim(),
+                Some(Claim {
+                    notice,
+                    request_message_id: 9,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn alter_ausgangseintrag_bleibt_lesbar_und_unveraendert() {
+        let stored = r#"{"key":"invite-lounge:5:answer:6","request_message_id":5,"channel_id":7,"update":{"kind":"check_in_answer","outcome":"arrived"},"answer":"ja","already_invited":false,"attempts":0,"next_at_millis":0}"#;
+        let entry: OutboxEntry = serde_json::from_str(stored).expect("alter Eintrag");
+        assert_eq!(entry.update.current(), None);
+        assert_eq!(entry.held_claim(), None);
+        assert_eq!(serde_json::to_string(&entry).expect("json"), stored);
+        let legacy_check_in = r#"{"key":"invite-lounge:5:check_in","request_message_id":5,"channel_id":7,"update":{"kind":"check_in"},"already_invited":false,"attempts":0,"next_at_millis":0}"#;
+        let entry: OutboxEntry = serde_json::from_str(legacy_check_in).expect("alter Eintrag");
         assert_eq!(
-            Notice::Confirmed.update(),
-            InviteLoungeUpdate::CheckInAnswer {
-                outcome: InviteCheckInOutcome::Arrived
-            }
+            entry.held_claim(),
+            Some(Claim {
+                notice: Notice::CheckIn,
+                request_message_id: 5
+            })
+        );
+        assert!(!entry.rearms_check_in());
+        assert_eq!(
+            serde_json::to_string(&entry).expect("json"),
+            legacy_check_in
+        );
+        let current = OutboxEntry::notice(5, Some(7), Notice::Confirmed, false);
+        let json = serde_json::to_string(&current).expect("json");
+        assert!(json.contains(r#""update":{"kind":"confirmed"}"#), "{json}");
+        let back: OutboxEntry = serde_json::from_str(&json).expect("eintrag");
+        assert_eq!(
+            back.update.current(),
+            Some(InviteLoungeUpdate::Confirmed {})
         );
     }
 
@@ -576,17 +714,32 @@ mod tests {
     fn ausgang_hat_stabile_schluessel_und_begrenzte_wiederholungen() {
         let entry = OutboxEntry::notice(55, Some(1), Notice::Invite, true);
         assert_eq!(entry.key, "invite-lounge:55:invite");
-        let answer = OutboxEntry::answer(
-            55,
-            Some(1),
-            60,
-            InviteCheckInOutcome::Unclear,
-            "weiß nicht".into(),
-            false,
+        let reply = OutboxEntry::reply(60, 1, "Pack noch deinen Code dazu :)".into(), false, None);
+        assert_eq!(reply.key, "invite-lounge:60:reply");
+        assert_eq!(reply.request_message_id, 60);
+        assert_eq!(reply.update.current(), Some(InviteLoungeUpdate::Reply {}));
+        assert_eq!(
+            reply.answer.as_deref(),
+            Some("Pack noch deinen Code dazu :)")
         );
-        assert_eq!(answer.key, "invite-lounge:55:answer:60");
-        assert!(answer.remembers_check_in());
-        assert!(!entry.remembers_check_in());
+        assert_eq!(reply.held_claim(), None);
+        assert!(!reply.belongs_to(55));
+        let ask = Claim {
+            notice: Notice::CheckIn,
+            request_message_id: 55,
+        };
+        let asking = OutboxEntry::reply(60, 1, "Schon eingeladen?".into(), false, Some(ask));
+        assert_eq!(asking.held_claim(), Some(ask));
+        assert!(asking.rearms_check_in());
+        assert!(asking.belongs_to(55));
+        let check_in = OutboxEntry::notice(55, Some(1), Notice::CheckIn, false);
+        assert_eq!(check_in.held_claim(), Some(ask));
+        assert!(!check_in.rearms_check_in());
+        assert_eq!(
+            entry.held_claim().map(|claim| claim.notice),
+            Some(Notice::Invite)
+        );
+        assert!(entry.belongs_to(55));
         let mut entry = entry;
         assert!(entry.ready(0));
         entry.claim(1_000);

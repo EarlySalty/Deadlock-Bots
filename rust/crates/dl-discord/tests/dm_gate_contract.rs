@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::path::{Path, PathBuf};
 
 use dl_discord::dm_gate::{attach_optout_button, DmIntent, DM_OPTOUT_CUSTOM_ID};
@@ -61,6 +63,7 @@ fn only_proactive_dms_are_gated() {
     assert!(!DmIntent::Security.is_gated());
     assert!(!DmIntent::Cleanup.is_gated());
     assert!(!DmIntent::Internal.is_gated());
+    assert!(!DmIntent::CoachingDuty.is_gated());
 }
 
 #[test]
@@ -77,6 +80,20 @@ fn optout_button_is_attached_once() {
 mod db {
     use dl_central_db::testing::test_pool;
     use dl_discord::dm_gate::{check_dm_allowed, DmError, DmIntent};
+
+    async fn setup_keys(pool: &sqlx::PgPool) {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+                "1;1:{}",
+                "11".repeat(32)
+            ))
+            .unwrap()
+        });
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("register suppression policy");
+    }
 
     fn has_dsn() -> bool {
         ["CENTRAL_TEST_DSN", "DATABASE_URL", "DEADLOCK_CENTRAL_DSN"]
@@ -95,6 +112,7 @@ mod db {
         }
         let db = test_pool().await.expect("create migrated test pool");
         let pool = db.pool();
+        setup_keys(pool).await;
         let user_id = 292_362_192_219_668_480_u64;
 
         check_dm_allowed(Some(pool), user_id, DmIntent::Proactive("test"))
@@ -121,6 +139,7 @@ mod db {
             DmIntent::Moderation,
             DmIntent::Security,
             DmIntent::Cleanup,
+            DmIntent::CoachingDuty,
         ] {
             check_dm_allowed(Some(pool), user_id, intent)
                 .await
@@ -153,7 +172,7 @@ mod db {
 
     #[tokio::test]
     #[ignore = "requires a central Postgres DSN; run with --include-ignored"]
-    async fn feature_reversal_recomputes_global_optout_and_keeps_button() {
+    async fn legacy_reversal_requires_explicit_global_consent_and_keeps_button() {
         if !has_dsn() {
             eprintln!(
                 "skipping: CENTRAL_TEST_DSN, DATABASE_URL or DEADLOCK_CENTRAL_DSN is required"
@@ -162,6 +181,7 @@ mod db {
         }
         let db = test_pool().await.expect("create migrated test pool");
         let pool = db.pool();
+        setup_keys(pool).await;
         let kv_on = "INSERT INTO bot.kv_store (ns, k, v) VALUES ('voice_pair_never', $1::BIGINT::TEXT, 'true')";
         let kv_delete =
             "DELETE FROM bot.kv_store WHERE ns = 'voice_pair_never' AND k = $1::BIGINT::TEXT";
@@ -177,7 +197,10 @@ mod db {
             "tournament source still active"
         );
         exec(pool, tournament_delete, two_sources).await;
-        assert!(!opted_out(pool, two_sources).await, "no source left");
+        assert!(
+            opted_out(pool, two_sources).await,
+            "legacy reversal is not global consent"
+        );
 
         let flipped = 5_002_u64;
         exec(pool, kv_on, flipped).await;
@@ -188,7 +211,10 @@ mod db {
             flipped,
         )
         .await;
-        assert!(!opted_out(pool, flipped).await, "kv value reverted");
+        assert!(
+            opted_out(pool, flipped).await,
+            "kv reversal is not global consent"
+        );
 
         let button = 5_003_u64;
         exec(pool, kv_on, button).await;
@@ -200,14 +226,57 @@ mod db {
             opted_out(pool, button).await,
             "button source survives feature reversal"
         );
-        dl_central_db::clear_dm_opted_out(pool, button)
+        let old = dl_central_db::dm_optout::consent_generation(pool, button)
             .await
-            .expect("undo button");
+            .unwrap()
+            .unwrap();
+        dl_central_db::set_dm_opted_out(pool, button, "dm_optout_button")
+            .await
+            .unwrap();
+        let generation = dl_central_db::dm_optout::consent_generation(pool, button)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old, generation);
+        assert!(
+            !dl_central_db::dm_optout::confirm_dm_opt_in(pool, button, &old, &old)
+                .await
+                .unwrap()
+        );
+        assert!(opted_out(pool, button).await);
+        assert!(dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
         assert!(
             !opted_out(pool, button).await,
             "undo removes the global flag"
         );
 
+        assert!(dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
+        dl_central_db::set_dm_opted_out(pool, button, "dm_optout_button")
+            .await
+            .unwrap();
+        assert!(!dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            button,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
+        assert!(opted_out(pool, button).await);
         let erased = 5_004_u64;
         exec(pool, kv_on, erased).await;
         exec(

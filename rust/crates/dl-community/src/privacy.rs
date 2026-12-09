@@ -825,6 +825,20 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "coaching_suggestion_log",
+        "coach_discord_id",
+        "coaching.suggestion_log",
+        "coach_discord_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_coach_onboarding",
+        "coach_discord_id",
+        "coaching.coach_onboarding",
+        "coach_discord_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
         "supporter_sources",
         "discord_id",
         "core.supporter_sources",
@@ -1126,6 +1140,20 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "turnier_pug_requests",
+        "requested_by",
+        "turnier.pug_requests",
+        "requested_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "turnier_captain_pick_pool",
+        "discord_id",
+        "turnier.captain_pick_pool",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "turnier_tournament_signups",
         "discord_id",
         "turnier.tournament_signups",
@@ -1208,6 +1236,20 @@ const USER_TABLES: &[TableSpec] = &[
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
     TableSpec::new(
+        "turnier_pug_requests",
+        "decided_by",
+        "turnier.pug_requests",
+        "decided_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "turnier_captain_pick_pool",
+        "picked_by",
+        "turnier.captain_pick_pool",
+        "picked_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "clip_submissions",
         "submitted_by_twitch_user_id",
         "clips.clip_submissions",
@@ -1233,6 +1275,41 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "reviewer_user_id",
         "community.team_applications",
         "reviewer_user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "coaching_requests",
+        "assigned_coach_id",
+        "coaching.requests",
+        "assigned_coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_requests",
+        "preferred_coach_id",
+        "coaching.requests",
+        "preferred_coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "coaching_sessions",
+        "coach_id",
+        "coaching.sessions",
+        "coach_id",
+        ColumnType::Text,
+    ),
+    TableSpec::new(
+        "scrim_teams",
+        "coach_discord_id",
+        "scrim.teams",
+        "coach_discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "scrim_matches",
+        "coach_spectator_discord_id",
+        "scrim.matches",
+        "coach_spectator_discord_id",
         ColumnType::I64,
     ),
 ];
@@ -1443,6 +1520,8 @@ const KV_CONCIERGE_FALLBACK_NS: &str = "concierge:fallback_channel";
 const KV_CONCIERGE_PATE_CLAIM_NS: &str = "concierge:pate_claim";
 const KV_CONCIERGE_STECKBRIEF_REVOKED_NS: &str = "concierge:steckbrief_revoked";
 const USER_PRIVACY_REL: &str = "core.user_privacy";
+const LAUNCH_STEPS_REL: &str = "coaching.launch_steps";
+const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
 const SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL: &str = "scrim.audit_actor_pseudonyms";
 
 const JSON_USER_COLUMNS: &[JsonUserColumnSpec] = &[
@@ -1808,6 +1887,40 @@ pub(crate) async fn delete_concierge_claims(
     Ok(deleted)
 }
 
+async fn delete_launch_step_markers(
+    tx: &mut Transaction<'_, Postgres>,
+    user_key: &str,
+) -> Result<i64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM coaching.launch_steps WHERE step = $1 || $2")
+        .bind(COLLECTED_DM_STEP_PREFIX)
+        .bind(user_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(rows_to_i64(result.rows_affected()))
+}
+
+async fn export_launch_step_markers(
+    pool: &PgPool,
+    user_key: &str,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT step, started_at, done_at FROM coaching.launch_steps WHERE step = $1 || $2",
+    )
+    .bind(COLLECTED_DM_STEP_PREFIX)
+    .bind(user_key)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "step": row.try_get::<String, _>("step")?,
+                "started_at": row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("started_at")?,
+                "done_at": row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("done_at")?,
+            }))
+        })
+        .collect()
+}
+
 fn rows_to_i64(rows: u64) -> i64 {
     i64::try_from(rows).unwrap_or(i64::MAX)
 }
@@ -1851,6 +1964,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
+            LAUNCH_STEPS_REL,
         ])
     {
         if relation_exists(pool, relation).await? {
@@ -3942,6 +4056,27 @@ pub async fn delete_user_data(
         counts.insert("user_privacy_updated".to_string(), 1);
     }
 
+    let clips_erasure: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if clips_erasure {
+        let mut subjects = vec![format!("discord:{user_id}")];
+        if relations.contains("core.discord_platform_connections") {
+            let linked: Vec<String> = sqlx::query_scalar(
+                "SELECT platform_user_id FROM core.discord_platform_connections
+                 WHERE discord_id=$1 AND platform='twitch' AND verified",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            subjects.extend(linked.into_iter().map(|id| format!("twitch:{id}")));
+        }
+        let revoked = crate::community_clips_privacy::erase(&mut tx, &subjects).await?;
+        counts.insert("community_clips.grants_revoked".to_string(), revoked);
+    }
+
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
 
     for (key, value) in
@@ -4146,6 +4281,18 @@ pub async fn delete_user_data(
         }
         counts.insert("kv_onboarding_dm".to_string(), onboarding_dm);
 
+        let lounge_key = crate::invite_lounge::privacy_kv_key(user_id);
+        let mut invite_lounge = 0i64;
+        for ns in crate::invite_lounge::PRIVACY_KV_NAMESPACES {
+            let result = sqlx::query("DELETE FROM bot.kv_store WHERE ns = $1 AND k = $2")
+                .bind(ns)
+                .bind(&lounge_key)
+                .execute(&mut *tx)
+                .await?;
+            invite_lounge += rows_to_i64(result.rows_affected());
+        }
+        counts.insert("kv_invite_lounge".to_string(), invite_lounge);
+
         let native_onboarding = sqlx::query(
             "DELETE FROM bot.kv_store
               WHERE ns = $1
@@ -4164,6 +4311,10 @@ pub async fn delete_user_data(
         let deleted_claims = delete_concierge_claims(&mut tx, user_id).await?;
         counts.insert("kv_concierge_claims".to_string(), deleted_claims);
     }
+    if relations.contains(LAUNCH_STEPS_REL) {
+        let deleted = delete_launch_step_markers(&mut tx, &user_id.to_string()).await?;
+        counts.insert("coaching_launch_steps.step".to_string(), deleted);
+    }
 
     crate::scout_privacy::enqueue(&mut tx, user_id, "erase").await?;
     tx.commit().await?;
@@ -4179,7 +4330,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let user_key = user_id.to_string();
     let steam_ids = steam_ids_for_user(pool, user_id).await?;
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
-    let mut tbl = serde_json::Map::new();
+    let mut tbl = crate::community_clips_privacy::export(pool, user_id).await?;
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
 
     if relations.contains("community.scout_privacy_epochs") {
@@ -4400,6 +4551,15 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
                 "tour": kv_value(pool, "onboarding_tour", &uid_key).await?,
             }),
         );
+        let lounge_key = crate::invite_lounge::privacy_kv_key(user_id);
+        let [requests_ns, cooldown_ns] = crate::invite_lounge::PRIVACY_KV_NAMESPACES;
+        kv_out.insert(
+            "invite_lounge".into(),
+            serde_json::json!({
+                "requests": kv_value(pool, requests_ns, &lounge_key).await?,
+                "cooldown": kv_value(pool, cooldown_ns, &lounge_key).await?,
+            }),
+        );
         let rows = sqlx::query(
             "SELECT k, v
                FROM bot.kv_store
@@ -4446,6 +4606,12 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         })
         .collect::<Vec<_>>();
         kv_out.insert("concierge_claims".into(), Value::Array(claims));
+    }
+    if relations.contains(LAUNCH_STEPS_REL) {
+        tbl.insert(
+            "coaching_launch_steps.step".into(),
+            Value::Array(export_launch_step_markers(pool, &user_id.to_string()).await?),
+        );
     }
 
     let user_privacy = if relations.contains(USER_PRIVACY_REL) {
@@ -4536,6 +4702,10 @@ mod privacy_contract_tests {
             crate::invite_privacy::HANDLED_COLUMNS
                 .iter()
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
+        );
+        out.extend(
+            crate::community_clips_privacy::handled_columns()
+                .map(|(r, c)| (r.to_owned(), c.to_owned())),
         );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
@@ -4654,17 +4824,36 @@ mod privacy_contract_tests {
             "community.streamer_suggestions".to_string(),
             "twitch_user_id".to_string(),
         ));
+        for relation in [
+            "coaching.coach_rotation",
+            "coaching.coach_reviews",
+            "coaching.appointments",
+            "coaching.goals",
+            "coaching.session_notes",
+        ] {
+            out.insert((relation.to_string(), "coach_id".to_string()));
+        }
+        out.insert((
+            "coaching.coaches".to_string(),
+            "website_coach_id".to_string(),
+        ));
+        out.insert((
+            "coaching.suggestion_log".to_string(),
+            "respond_by".to_string(),
+        ));
         out
     }
 
     fn is_user_id_like_column(column: &str) -> bool {
         column == "user_id"
             || column.ends_with("_user_id")
+            || column.ends_with("_by")
             || column == "discord_id"
             || column == "member_id"
             || column == "owner_id"
             || (column.starts_with("actor") && column.ends_with("_id"))
             || column.starts_with("target_user")
+            || (column.contains("coach") && !column.contains("coachee") && column.ends_with("_id"))
     }
 
     fn normalize_sql_ident(identifier: &str) -> String {
@@ -4967,14 +5156,53 @@ mod privacy_contract_tests {
         }));
     }
 
+    fn legacy_actor_column_backlog() -> BTreeSet<(String, String)> {
+        [
+            ("bot.customgames_tournament_teams", "created_by"),
+            ("bot.tournament_periods", "created_by"),
+            ("clips.clip_templates_global", "created_by"),
+            ("coaching.coach_applications", "reviewed_by"),
+            ("core.user_mod_tags", "set_by"),
+            ("tierlist.meta_tier_history", "changed_by"),
+            ("turnier.draft_actions", "taken_by"),
+            ("turnier.draft_sessions", "started_by"),
+            ("turnier.match_casters", "assigned_by"),
+            ("turnier.match_result_reports", "reported_by"),
+            ("turnier.match_result_reports", "resolved_by"),
+            ("turnier.tournament_casters", "assigned_by"),
+            ("turnier.tournament_presets", "created_by"),
+            ("turnier.tournaments", "created_by"),
+        ]
+        .into_iter()
+        .map(|(relation, column)| (relation.to_string(), column.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn legacy_actor_column_backlog_enthaelt_nur_ungeregelte_spalten() {
+        let schema_tables = migration_user_id_columns();
+        let privacy_tables = privacy_user_table_columns();
+        let allowlist = privacy_contract_allowlist();
+        let stale = legacy_actor_column_backlog()
+            .into_iter()
+            .filter(|entry| {
+                !schema_tables.contains(entry)
+                    || privacy_tables.contains(entry)
+                    || allowlist.contains(entry)
+            })
+            .collect::<Vec<_>>();
+        assert!(stale.is_empty(), "Backlog-Einträge veraltet: {stale:?}");
+    }
+
     #[test]
     fn alle_migration_user_id_spalten_sind_im_privacy_vertrag() {
         let schema_tables = migration_user_id_columns();
         let privacy_tables = privacy_user_table_columns();
         let allowlist = privacy_contract_allowlist();
+        let backlog = legacy_actor_column_backlog();
         let missing = schema_tables
             .difference(&privacy_tables)
-            .filter(|entry| !allowlist.contains(*entry))
+            .filter(|entry| !allowlist.contains(*entry) && !backlog.contains(*entry))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -5077,6 +5305,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pug_anfragen_und_pick_pool_werden_exportiert_und_geloescht() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        let tournament: i64 = sqlx::query_scalar(
+            "INSERT INTO turnier.tournaments
+                (name, status, team_size, bracket_format, created_by, created_at, updated_at,
+                 invite_mode, tournament_mode, series_format, exclude_from_leaderboard,
+                 tournament_game_mode, auto_lobby_enabled, is_test, match_objective,
+                 no_show_grace_minutes, source)
+             VALUES ('PUG', 'checkin', 2, 'single_elimination', 1, now(), now(),
+                     'solo_only', 'bracket_only', 1, false, 'standard', true, false, 'auto', 10, 'manual')
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("tournament");
+        let preset: i64 = sqlx::query_scalar(
+            "SELECT id FROM turnier.tournament_presets WHERE preset_key IS NOT NULL ORDER BY id LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("preset");
+        sqlx::query(
+            "INSERT INTO turnier.pug_requests (preset_id, requested_by, requested_name, start_at)
+             VALUES ($1, 42, 'Privacy', now() + interval '1 day')",
+        )
+        .bind(preset)
+        .execute(pool)
+        .await
+        .expect("own request");
+        sqlx::query(
+            "INSERT INTO turnier.pug_requests
+                (preset_id, requested_by, requested_name, start_at, state, decided_by, decided_at)
+             VALUES ($1, 99, 'Keep', now() + interval '1 day', 'declined', 42, now())",
+        )
+        .bind(preset)
+        .execute(pool)
+        .await
+        .expect("decided request");
+        let team: i64 = sqlx::query_scalar(
+            "INSERT INTO turnier.teams
+                (tournament_id, name, name_key, captain_discord_id, created_at, recruitment_status)
+             VALUES ($1, 'Team', 'team', 42, now(), 'closed')
+             RETURNING id",
+        )
+        .bind(tournament)
+        .fetch_one(pool)
+        .await
+        .expect("team");
+        let signups: Vec<(i64, i64)> = sqlx::query_as(
+            "INSERT INTO turnier.tournament_signups (tournament_id, discord_id, signed_up_at)
+             VALUES ($1, 42, now()), ($1, 99, now())
+             RETURNING discord_id, id",
+        )
+        .bind(tournament)
+        .fetch_all(pool)
+        .await
+        .expect("signups");
+        sqlx::query(
+            "INSERT INTO turnier.captain_pick_sessions
+                (tournament_id, team_order, total_turns, pick_seconds, turn_deadline)
+             VALUES ($1, ARRAY[$2, $2]::BIGINT[], 2, 120, now() + interval '2 minutes')",
+        )
+        .bind(tournament)
+        .bind(team)
+        .execute(pool)
+        .await
+        .expect("session");
+        for (discord_id, signup_id) in signups {
+            let picked = discord_id == 99;
+            sqlx::query(
+                "INSERT INTO turnier.captain_pick_pool
+                    (tournament_id, discord_id, signup_id, score, signup_order,
+                     picked_turn, picked_team_id, pick_source, picked_by, picked_at)
+                 VALUES ($1, $2, $3, 1.0, 0,
+                         CASE WHEN $4 THEN 0 END, CASE WHEN $4 THEN $5 END,
+                         CASE WHEN $4 THEN 'captain' END, CASE WHEN $4 THEN 42 END,
+                         CASE WHEN $4 THEN now() END)",
+            )
+            .bind(tournament)
+            .bind(discord_id)
+            .bind(signup_id)
+            .bind(picked)
+            .bind(team)
+            .execute(pool)
+            .await
+            .expect("pool row");
+        }
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for (key, expected) in [
+            ("turnier_pug_requests.requested_by", 1),
+            ("turnier_pug_requests.decided_by", 1),
+            ("turnier_captain_pick_pool.discord_id", 1),
+            ("turnier_captain_pick_pool.picked_by", 1),
+        ] {
+            let rows = exported["tables"][key].as_array().expect(key);
+            assert_eq!(rows.len(), expected, "{key}");
+        }
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let own_requests: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM turnier.pug_requests WHERE requested_by = 42")
+                .fetch_one(pool)
+                .await
+                .expect("own requests");
+        assert_eq!(own_requests, 0);
+        let decided: Vec<(i64, Option<i64>, String)> =
+            sqlx::query_as("SELECT requested_by, decided_by, state FROM turnier.pug_requests")
+                .fetch_all(pool)
+                .await
+                .expect("remaining requests");
+        assert_eq!(decided, vec![(99, None, "declined".to_string())]);
+        let pool_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT discord_id, picked_by FROM turnier.captain_pick_pool WHERE tournament_id = $1",
+        )
+        .bind(tournament)
+        .fetch_all(pool)
+        .await
+        .expect("pool rows");
+        assert_eq!(pool_rows, vec![(99, None)]);
+    }
+
+    #[tokio::test]
     async fn coaching_opt_out_wird_exportiert_und_mit_dem_coach_geloescht() {
         let db = mk_db().await;
         sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
@@ -5137,6 +5493,166 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn coach_suggestion_log_and_onboarding_are_exported_and_deleted_with_the_coach() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, status,
+                created_at, updated_at
+            ) VALUES (
+                'suggestion-privacy', 78, 'suggestion-privacy-web', 99,
+                'Keep', 'Phantom', 'III', 'problem', 'analyzed', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.suggestion_log(bot_request_id, coach_discord_id, kind, sent_at, channel, reaction)
+            VALUES (78, '42', 'suggestion', now(), 'dm', 'no_time'),
+                   (78, '43', 'suggestion', now(), 'dm', NULL)
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("suggestion log");
+        sqlx::query(
+            "INSERT INTO coaching.coach_onboarding(coach_discord_id, role_seen_at) VALUES ('42', now()), ('43', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("onboarding");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_suggestion_log.coach_discord_id",
+            "coaching_coach_onboarding.coach_discord_id",
+        ] {
+            assert_eq!(
+                exported["tables"][key].as_array().map(Vec::len),
+                Some(1),
+                "{key}"
+            );
+        }
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let left: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT (SELECT COUNT(*) FROM coaching.suggestion_log WHERE coach_discord_id = '42'),
+                   (SELECT COUNT(*) FROM coaching.coach_onboarding WHERE coach_discord_id = '42')
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("left rows");
+        assert_eq!(left, (0, 0));
+        let others: (i64, i64) = sqlx::query_as(
+            r#"
+            SELECT (SELECT COUNT(*) FROM coaching.suggestion_log WHERE coach_discord_id = '43'),
+                   (SELECT COUNT(*) FROM coaching.coach_onboarding WHERE coach_discord_id = '43')
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("other rows");
+        assert_eq!(others, (1, 1));
+        let registered: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM core.privacy_field_registry
+             WHERE schema_name = 'coaching'
+               AND table_name IN ('suggestion_log', 'coach_onboarding')
+               AND column_name = 'coach_discord_id'
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("registry rows");
+        assert_eq!(registered, 2);
+    }
+
+    #[tokio::test]
+    async fn coach_assignment_and_launch_marker_are_erased_with_the_coach() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (99)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, status,
+                assigned_coach_id, preferred_coach_id, created_at, updated_at
+            ) VALUES (
+                'assigned-privacy', 79, 'assigned-privacy-web', 99,
+                'Keep', 'Phantom', 'III', 'problem', 'matched', '42', '42', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, status) VALUES ('s-42', 79, '42', 99, 'active')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("session");
+        sqlx::query(
+            "INSERT INTO coaching.launch_steps(step, done_at) VALUES ('collected_dm:42', now()), ('collected_dm:43', now()), ('launch', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("launch steps");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_requests.assigned_coach_id",
+            "coaching_requests.preferred_coach_id",
+            "coaching_sessions.coach_id",
+            "coaching_launch_steps.step",
+        ] {
+            assert_eq!(
+                exported["tables"][key].as_array().map(Vec::len),
+                Some(1),
+                "{key}"
+            );
+        }
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let row: (Option<String>, Option<String>, Option<String>, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT r.assigned_coach_id, r.preferred_coach_id,
+                   (SELECT coach_id FROM coaching.sessions WHERE id = 's-42'),
+                   (SELECT COUNT(*) FROM coaching.launch_steps WHERE step = 'collected_dm:42'),
+                   (SELECT COUNT(*) FROM coaching.launch_steps)
+              FROM coaching.requests r
+             WHERE r.bot_request_id = 79
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("after erase");
+        assert_eq!(row, (None, None, None, 0, 2));
     }
 
     fn privacy_viewer_row(twitch_user_id: &str) -> dl_central_db::community_points::ViewerDailyRow {
@@ -5820,10 +6336,7 @@ mod tests {
         let outbox_since: DateTime<Utc> = sqlx::query_scalar("SELECT activity_since FROM community.scout_privacy_outbox WHERE discord_id = 42 AND epoch = $1")
             .bind(epoch).fetch_one(pool).await.expect("Originale Outboxgrenze");
         assert_eq!(since, outbox_since);
-        sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42")
-            .execute(pool)
-            .await
-            .expect("Erfolgreichen ACK simulieren");
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
         assert_eq!(scout_consent_for_test(pool).await, (epoch, since));
         let exported = export_user_data(pool, 42, 2000)
             .await
@@ -5921,8 +6434,8 @@ mod tests {
             .await
             .expect("Optin");
         let (old_epoch, _) = scout_consent_for_test(pool).await;
-        sqlx::raw_sql("DELETE FROM community.scout_privacy_outbox WHERE discord_id = 42;
-            UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
+        crate::scout_privacy::tests::acknowledge_fixture(pool, 42).await;
+        sqlx::raw_sql("UPDATE community.scout_privacy_epochs SET activity_since = NULL WHERE action = 'consent';")
             .execute(pool).await.expect("Unbelegte alte Consentgrenze");
         assert_eq!(
             apply_suggestion_outcome_page(
@@ -9742,7 +10255,10 @@ mod tests {
               ('voice_nudge_done','42','1'),
               ('native_onboarding:completed','1:42','{"guild_id":1,"user_id":42}'),
               ('onboarding_bridge_dm','42','dm_done'),
-              ('onboarding_tour','42','{"schema":1,"status":"active"}')
+              ('onboarding_tour','42','{"schema":1,"status":"active"}'),
+              ('invite_lounge:requests','user:42','{"last_seen":1}'),
+              ('invite_lounge:cooldown','user:42','1'),
+              ('invite_lounge:requests','user:99','{"last_seen":1}')
             "#,
         )
         .execute(db.pool())
@@ -9789,6 +10305,7 @@ mod tests {
         assert_eq!(s.counts.get("kv_ai_onboarding_views").copied(), Some(1));
         assert_eq!(s.counts.get("kv_voice_nudge").copied(), Some(1));
         assert_eq!(s.counts.get("kv_onboarding_dm").copied(), Some(2));
+        assert_eq!(s.counts.get("kv_invite_lounge").copied(), Some(2));
         assert_eq!(
             s.counts.get("kv_native_onboarding_completed").copied(),
             Some(1)

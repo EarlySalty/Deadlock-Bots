@@ -23,8 +23,9 @@ pub use router::{
     UsageLedger,
 };
 pub use types::{
-    ContentBlock, ImageSource, ImageSourceKind, Message, Role, StopReason, ToolChatRequest,
-    ToolChatResponse, ToolSpec, Usage,
+    CacheControl, CacheKind, CacheTtl, ContentBlock, ImageSource, ImageSourceKind, Message,
+    ResultBlock, Role, StopReason, SystemBlock, SystemPrompt, ToolChatRequest, ToolChatResponse,
+    ToolResultContent, ToolSpec, Usage, MAX_CACHE_BREAKPOINTS,
 };
 
 use crate::{ChatProvider, OpenAiChatProvider, RetryConfig};
@@ -74,19 +75,12 @@ fn backend(
             let key = lookup(key_name)
                 .filter(|key| !key.trim().is_empty())
                 .ok_or_else(|| missing("its API key in the environment"))?;
-            let workspace_id = provider
-                .workspace_id_env
-                .as_deref()
-                .map(|env| {
-                    lookup(env)
-                        .filter(|id| !id.trim().is_empty())
-                        .ok_or_else(|| {
-                            ConfigError::Invalid(format!(
-                                "provider {name} needs {env} set to the Anthropic workspace id"
-                            ))
-                        })
-                })
-                .transpose()?;
+            if provider.ignored_workspace_id_env.is_some() {
+                tracing::warn!(
+                    provider = %name,
+                    "workspace_id_env is ignored, the API key alone selects the workspace"
+                );
+            }
             Arc::new(AnthropicHttpBackend::with_api_key(
                 provider
                     .base_url
@@ -98,7 +92,6 @@ fn backend(
                         .ok_or_else(|| missing("request_timeout_ms"))?,
                 ),
                 &key,
-                workspace_id.as_deref(),
             )?)
         }
         ProviderKind::Fireworks => {

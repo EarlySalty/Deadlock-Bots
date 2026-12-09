@@ -233,6 +233,39 @@ impl WebsiteClient {
         }
     }
 
+    pub async fn precheck(
+        &self,
+        bot_request_id: i32,
+        timeout: Duration,
+    ) -> Option<crate::coaching_requests::PrecheckSummary> {
+        let path = format!("/coaching/platform/internal/requests/{bot_request_id}/precheck");
+        let response = match self
+            .request(reqwest::Method::GET, &path)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(%err, bot_request_id, "Coaching-Pre-Check Fehler");
+                return None;
+            }
+        };
+        if !response.status().is_success() {
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                tracing::warn!(status = %response.status(), bot_request_id, "Coaching-Pre-Check fehlgeschlagen");
+            }
+            return None;
+        }
+        match response.json::<Value>().await {
+            Ok(body) => precheck_summary(&body),
+            Err(err) => {
+                tracing::warn!(%err, bot_request_id, "Coaching-Pre-Check Antwort unlesbar");
+                None
+            }
+        }
+    }
+
     pub async fn ack_request_created_notifications(&self, request_ids: &[String]) -> bool {
         if request_ids.is_empty() {
             return true;
@@ -256,6 +289,40 @@ impl WebsiteClient {
                 false
             }
         }
+    }
+}
+
+pub fn precheck_summary(body: &Value) -> Option<crate::coaching_requests::PrecheckSummary> {
+    if body.get("available").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let summary = body.get("summary")?;
+    let avg_kda = match summary.get("avg_kda")? {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    let top_heroes = summary
+        .get("top_heroes")
+        .and_then(Value::as_array)
+        .map(|heroes| heroes.iter().filter_map(hero_name).collect())
+        .unwrap_or_default();
+    Some(crate::coaching_requests::PrecheckSummary {
+        matches: u32::try_from(summary.get("matches")?.as_u64()?).ok()?,
+        win_rate: summary.get("win_rate")?.as_f64()?,
+        avg_kda,
+        top_heroes,
+    })
+}
+
+fn hero_name(hero: &Value) -> Option<String> {
+    match hero {
+        Value::String(name) => Some(name.clone()),
+        Value::Object(fields) => ["hero", "name"]
+            .iter()
+            .find_map(|key| fields.get(*key).and_then(Value::as_str))
+            .map(str::to_string),
+        _ => None,
     }
 }
 
@@ -516,6 +583,23 @@ pub fn spawn(
 mod tests {
     use super::*;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn precheck_summary_reads_contract_shape_and_rejects_unavailable() {
+        let body = json!({
+            "available": true,
+            "summary": { "matches": 20, "win_rate": 0.55, "avg_kda": "4.2", "top_heroes": ["Haze", {"hero": "Seven"}] },
+            "matches": []
+        });
+        let summary = precheck_summary(&body).expect("summary");
+        assert_eq!(summary.matches, 20);
+        assert_eq!(summary.avg_kda, "4.2");
+        assert_eq!(summary.top_heroes, vec!["Haze", "Seven"]);
+        assert!(
+            precheck_summary(&json!({ "available": false, "summary": body["summary"] })).is_none()
+        );
+        assert!(precheck_summary(&json!({ "available": true })).is_none());
+    }
 
     #[derive(Default)]
     struct TestCoachingPort {

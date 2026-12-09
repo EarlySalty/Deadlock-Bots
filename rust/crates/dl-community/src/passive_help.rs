@@ -10,6 +10,7 @@ use dl_brain::{
 use dl_discord::MessageEvent;
 use tokio::sync::Mutex;
 
+use crate::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use crate::voice_change_hint::VoiceHintReplyPort;
 
 const CONTEXT_AGE: Duration = Duration::from_secs(5 * 60);
@@ -40,6 +41,28 @@ pub struct PassiveHelpResponder {
     state: Mutex<State>,
     admission: tokio::sync::Semaphore,
     timeout: Duration,
+    owners: Arc<BrainReplyOwners>,
+}
+
+pub struct PassiveHelpOwner {
+    channel_id: u64,
+}
+
+impl PassiveHelpOwner {
+    fn owns(&self, event: &MessageEvent) -> bool {
+        self.channel_id != 0 && event.channel_id == self.channel_id && event.guild_id.is_some()
+    }
+}
+
+#[async_trait::async_trait]
+impl BrainMessageOwner for PassiveHelpOwner {
+    fn replier(&self) -> BrainReplier {
+        BrainReplier::PassiveHelp
+    }
+
+    async fn claims_message(&self, event: &MessageEvent) -> bool {
+        self.owns(event)
+    }
 }
 
 impl PassiveHelpResponder {
@@ -49,6 +72,7 @@ impl PassiveHelpResponder {
         brain: Arc<dyn AiAnswerer>,
         port: Arc<dyn VoiceHintReplyPort>,
         timeout: Duration,
+        owners: Arc<BrainReplyOwners>,
     ) -> Self {
         Self {
             channel_id,
@@ -58,7 +82,14 @@ impl PassiveHelpResponder {
             state: Mutex::new(State::default()),
             admission: tokio::sync::Semaphore::new(1),
             timeout,
+            owners,
         }
+    }
+
+    pub fn owner(&self) -> Arc<dyn BrainMessageOwner> {
+        Arc::new(PassiveHelpOwner {
+            channel_id: self.channel_id,
+        })
     }
 
     pub async fn handle_message(&self, event: &MessageEvent) {
@@ -71,9 +102,10 @@ impl PassiveHelpResponder {
             );
             return;
         }
-        if self.channel_id == 0
-            || event.channel_id != self.channel_id
-            || event.guild_id.is_none()
+        let owner = PassiveHelpOwner {
+            channel_id: self.channel_id,
+        };
+        if !owner.owns(event)
             || content.is_empty()
             || content.starts_with(['!', '/'])
             || (!self.command_prefix.is_empty() && content.starts_with(&self.command_prefix))
@@ -123,6 +155,17 @@ impl PassiveHelpResponder {
             }
             recent_messages
         };
+        if !self
+            .owners
+            .may_reply(BrainReplier::PassiveHelp, event)
+            .await
+        {
+            tracing::debug!(
+                message_id = event.message_id,
+                "Automatische Hilfe überlässt die Nachricht einem anderen Brain-Weg"
+            );
+            return;
+        }
         let Ok(_permit) = self.admission.try_acquire() else {
             return;
         };
@@ -352,16 +395,17 @@ mod tests {
 
     fn responder(brain: Arc<ScriptedBrain>) -> (PassiveHelpResponder, Arc<Port>) {
         let port = Arc::new(Port::default());
-        (
-            PassiveHelpResponder::new(
-                123,
-                "!".into(),
-                brain,
-                port.clone(),
-                Duration::from_secs(55),
-            ),
-            port,
-        )
+        let owners = BrainReplyOwners::new();
+        let responder = PassiveHelpResponder::new(
+            123,
+            "!".into(),
+            brain,
+            port.clone(),
+            Duration::from_secs(55),
+            owners.clone(),
+        );
+        assert!(owners.install(vec![responder.owner()]).is_ok());
+        (responder, port)
     }
 
     fn event(message_id: u64, content: &str) -> MessageEvent {
@@ -408,6 +452,44 @@ mod tests {
             assert_eq!(brain.call_count(), 1);
             assert_eq!(port.0.lock().expect("Fixture-Mutex").len(), sent);
         }
+    }
+
+    struct MentionClaim;
+
+    #[async_trait::async_trait]
+    impl BrainMessageOwner for MentionClaim {
+        fn replier(&self) -> BrainReplier {
+            BrainReplier::Mention
+        }
+
+        async fn claims_message(&self, _event: &MessageEvent) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn nachricht_eines_vorrangigen_brain_wegs_bleibt_ohne_hilfe() {
+        let brain = ScriptedBrain::answering(GROUNDED);
+        let port = Arc::new(Port::default());
+        let owners = BrainReplyOwners::new();
+        let responder = PassiveHelpResponder::new(
+            123,
+            "!".into(),
+            brain.clone(),
+            port.clone(),
+            Duration::from_secs(55),
+            owners.clone(),
+        );
+        assert!(owners
+            .install(vec![responder.owner(), Arc::new(MentionClaim)])
+            .is_ok());
+
+        responder
+            .handle_message(&event(1, "Wie erstelle ich einen Sprachkanal?"))
+            .await;
+
+        assert_eq!(brain.call_count(), 0);
+        assert!(port.0.lock().expect("Fixture-Mutex").is_empty());
     }
 
     #[tokio::test]

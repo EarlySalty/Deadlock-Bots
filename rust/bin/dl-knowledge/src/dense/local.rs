@@ -241,7 +241,7 @@ impl CandleEmbedder {
         use candle_transformers::models::bert::{BertModel, Config};
         use tokenizers::{PaddingParams, PaddingStrategy, TruncationParams};
 
-        let files = ModelFiles::load(root, "candle-0.9.1", "model.safetensors")?;
+        let files = ModelFiles::load(root, "candle-0.11.1", "model.safetensors")?;
         let config: Config = serde_json::from_slice(&files.config)?;
         let mut tokenizer = tokenizers::Tokenizer::from_bytes(files.tokenizer)
             .map_err(|err| anyhow::anyhow!("Lokaler Tokenizer: {err}"))?;

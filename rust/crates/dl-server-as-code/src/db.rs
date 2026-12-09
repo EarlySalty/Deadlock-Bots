@@ -566,11 +566,6 @@ pub(crate) async fn record_created_object_id(
             .bind(new_id)
             .execute(&mut *tx)
             .await?;
-            // Kategorien tragen eigene Overwrites (der Plus-Bereich versteckt
-            // sich genau darueber). Die Spalte heisst `channel_id`, meint hier
-            // aber die Kategorie; ohne dieses Nachziehen zeigte das Sollmodell
-            // dauerhaft auf die synthetische ID und jeder weitere Lauf liefe
-            // erneut ins Leere.
             sqlx::query(
                 "UPDATE server_config.desired_permission_overwrites
                     SET channel_id = $3,

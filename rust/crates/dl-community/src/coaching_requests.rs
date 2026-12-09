@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use chrono_tz::Europe::Berlin;
-use dl_ai::{GenerateRequest, TextGenerator};
+use dl_ai::TextGenerator;
 use dl_central_db::kv;
 use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
@@ -33,11 +33,30 @@ use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
 };
 
+mod claim;
+mod coach_followups;
+mod completion;
+mod deadline_runner;
+mod effect_attempts;
+mod flow;
+mod future_only;
+mod launch;
+mod reconcile;
+
+pub use future_only::{activate_future_only, future_only_active, FUTURE_ONLY_STEP};
+pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
+
+use crate::coaching_rework::suggestion_log::COACH_DISCORD_ID_SQL;
+use coach_followups::{after_launch_sql, new_flow_sql};
+use flow::{card_components, CardLocation};
+
 pub const COACHING_PANEL_CHANNEL_ID: u64 = 1494373349944459355;
 pub const COACH_ROLE_ID: u64 = 1494372744286965941;
 pub const COACHING_ACTIVE_ROLE_ID: u64 = 1371929762913587292;
 pub const COACHING_REWARD_ROLE_ID: u64 = 1500793970714873927;
 pub const REQUEST_CHANNEL_ID: u64 = 1461682293105229979;
+pub const COACH_CHAT_CHANNEL_ID: u64 = 1500821907031724193;
+pub const COACHING_REQUESTS_CHANNEL_ID: u64 = 1576601921542688828;
 /// Kategorie der Coaching-Voice-Channels (`settings.coaching_voice_category_id`).
 pub const COACHING_VOICE_CATEGORY_ID: u64 = 1459526231686119600;
 /// Feedback-Kanal, auf den die Survey-DM verlinkt (`coaching_feedback_channel_id`).
@@ -45,20 +64,9 @@ pub const COACHING_FEEDBACK_CHANNEL_ID: u64 = 1494756126644895885;
 /// Reward-Rolle gilt 5 Tage (wie Python: `5 * 24 * 60 * 60`).
 pub const REWARD_ROLE_DURATION_SECS: i64 = 5 * 24 * 60 * 60;
 pub const OWNER_EXCLUDE_ID: u64 = 662995601738170389;
-/// Discord-ID des Coaches aus `coaching.sessions`.
-///
-/// Die Spalte `coach_id` ist Text und trägt je nach Herkunft zwei Formate: der
-/// Website-Flow schreibt seine eigene Coach-ID ("krL5LJlcUuB7-mPe"), der
-/// Discord-Claim schreibt die Discord-ID als Ziffernfolge. Wer die Spalte
-/// blind als Zahl liest, verliert alle Website-Sessions — der Coach gilt dann
-/// als unbekannt, Auto-Abschluss und Buttons laufen ins Leere.
-///
-/// Erwartet die Tabellen-Aliase `s` (sessions) und `c` (coaches per
-/// `LEFT JOIN coaching.coaches c ON c.id = s.coach_id`).
-const COACH_DISCORD_ID_SQL: &str =
-    "COALESCE(c.discord_user_id, CASE WHEN s.coach_id ~ '^[0-9]+$' THEN s.coach_id::bigint END)";
 pub const CLAIM_RESERVATION_HOURS: i64 = 24;
 pub const ROLE_EXPIRY_HOURS: i64 = 168;
+const VOICE_SEPARATION_SECS: i64 = 600;
 pub const COACHING_WEBSITE_URL: &str = "https://deutsche-deadlock-community.de/coaching";
 pub const COACHING_WEBSITE_CTA_TEXT: &str = "👉 **Bereit loszulegen?** Stell deine Coaching-Anfrage direkt über den Button unten auf unserer Website — dort füllst du in einer Minute alles aus, der Rest läuft von selbst.";
 pub const COACHING_WEBSITE_BUTTON_LABEL: &str = "Coaching-Anfrage starten";
@@ -66,22 +74,6 @@ pub const COACHING_WEBSITE_OPEN_BUTTON_LABEL: &str = "Auf der Website öffnen";
 const PANEL_KV_NS: &str = "coaching";
 const PANEL_KV_KEY: &str = "panel_message_id";
 const COACHING_REQUESTS_ID_LOCK: i64 = 0x4451_0008_0004_0002;
-
-pub const COACHING_ANALYSIS_SYSTEM: &str = r#"Du bist ein Deadlock Coaching Koordinator.
-
-Der Coach sieht die Rohangaben des Spielers bereits (Rang, Hero, Games, Probleme).
-Wiederhole diese NICHT – liefere direkt die Coach-Einschätzung.
-
-Gib zurück:
-1. **Key-Fokuspunkte** (3-5 Punkte): Was soll der Coach konkret trainieren? Sei spezifisch für Deadlock Gameplay (z.B. Lane-Phase, Itemreihenfolge, Positioning, Hero-Mechaniken, Map-Awareness).
-2. **Coach-Ansatz** (1-2 Sätze): Welchen Einstieg empfiehlst du für die erste Session?
-
-Keine Einleitung, kein "Der Spieler möchte..." – direkt mit den Fokuspunkten beginnen.
-
-WICHTIG: Wenn die Anfrage offensichtlich nicht ernst gemeint ist (z. B. Nonsens-Text,
-absichtlich falsche Angaben wie unmögliche Ränge, Beleidigungen, Spam oder kompletter
-Blödsinn), antworte AUSSCHLIESSLICH mit dem Wort: INVALID_REQUEST
-Keine Erklärung, kein weiterer Text."#;
 
 // ── Pure Bausteine ─────────────────────────────────────────────────────────
 
@@ -103,6 +95,26 @@ pub fn normalize_inline(value: &str, fallback: &str, limit: usize) -> String {
 const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
+
+async fn new_flow_request_settled(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    website_request_id: &str,
+) -> Result<bool, String> {
+    let settled = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT deadline_start_at IS NOT NULL
+               AND (claimed_at IS NOT NULL
+                    OR COALESCE(status, '') NOT IN ('pending', 'analyzed'))
+          FROM coaching.requests
+         WHERE website_request_id = $1
+        "#,
+    )
+    .bind(website_request_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(settled.unwrap_or(false))
+}
 
 fn berlin_unix(date: NaiveDate, time: NaiveTime) -> Option<i64> {
     Berlin
@@ -387,6 +399,12 @@ pub fn new_session_id() -> String {
     )
 }
 
+#[derive(sqlx::FromRow)]
+struct ExpiringRole {
+    bot_request_id: i32,
+    discord_user_id: i64,
+}
+
 /// Parameter für `mirror_to_website` (entspricht den Keyword-Args von
 /// Python `_mirror_to_website`). Nur `request_id` ist Pflicht; die Rest-Felder
 /// kommen je nach Lebenszyklus-Punkt dazu (Claim/Cancel/Survey).
@@ -446,6 +464,9 @@ struct RequestCreatedNotification {
     availability: Option<String>,
     current_problems: Option<String>,
     preferred_coach_id: Option<String>,
+    experience_key: Option<String>,
+    time_keys: Option<Vec<String>>,
+    steam_linked: Option<bool>,
 }
 
 struct RequestCreatedUpsert {
@@ -468,24 +489,10 @@ impl RequestCreatedNotification {
             availability: optional_string(item, "availability"),
             current_problems: optional_string(item, "current_problems"),
             preferred_coach_id: optional_string(item, "preferred_coach_id"),
+            experience_key: optional_string(item, "experience_key"),
+            time_keys: optional_string_list(item, "time_keys"),
+            steam_linked: item.get("steam_linked").and_then(Value::as_bool),
         })
-    }
-
-    fn request_data(&self, local_request_id: i64) -> RequestData {
-        RequestData {
-            id: local_request_id,
-            user_id: self.discord_user_id,
-            username: self.discord_username.clone(),
-            rank: combine_rank(&self.rank, &self.subrank),
-            hero: self.hero.clone().unwrap_or_default(),
-            games_played: combine_games_hours(
-                self.games_played.as_deref().unwrap_or_default(),
-                self.hours_played.as_deref().unwrap_or_default(),
-            ),
-            scheduled_slot: self.availability.clone().unwrap_or_default(),
-            current_problems: self.current_problems.clone().unwrap_or_default(),
-            ai_summary: String::new(),
-        }
     }
 }
 
@@ -503,6 +510,19 @@ fn optional_string(item: &Value, key: &str) -> Option<String> {
     };
     let trimmed = raw.trim().to_string();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn optional_string_list(item: &Value, key: &str) -> Option<Vec<String>> {
+    let values = item.get(key)?.as_array()?;
+    Some(
+        values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn required_u64(item: &Value, key: &str) -> Result<u64, String> {
@@ -593,6 +613,75 @@ pub fn request_banner_attachments() -> Vec<RequestAttachment> {
 }
 
 /// Lokale Datei, die zusammen mit dem Components-V2-Body hochgeladen wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoachingDmIntent {
+    CoachDuty,
+    Regular,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmOutcome {
+    Sent,
+    Closed,
+    OptedOut,
+    Suppressed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrecheckSummary {
+    pub matches: u32,
+    pub win_rate: f64,
+    pub avg_kda: String,
+    pub top_heroes: Vec<String>,
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> chrono::DateTime<chrono::Utc>;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub struct ManualClock(std::sync::Mutex<chrono::DateTime<chrono::Utc>>);
+
+#[cfg(any(test, feature = "testing"))]
+impl ManualClock {
+    pub fn new(now: chrono::DateTime<chrono::Utc>) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(now)))
+    }
+
+    pub fn set(&self, now: chrono::DateTime<chrono::Utc>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    pub fn advance(&self, by: chrono::Duration) {
+        let mut now = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *now += by;
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Clock for ManualClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub struct RequestAttachment {
     pub filename: String,
     pub bytes: Vec<u8>,
@@ -797,6 +886,19 @@ pub fn open_request_components(request_id: i64, author_id: u64, coachee_id: Opti
     }
 }
 
+fn location_components(
+    location: CardLocation,
+    request: &RequestData,
+    coachee_id: Option<&str>,
+) -> Value {
+    match location {
+        CardLocation::Card { .. } => card_components(request.id),
+        CardLocation::Legacy { .. } => {
+            open_request_components(request.id, request.user_id, coachee_id)
+        }
+    }
+}
+
 pub fn coachee_website_url(coachee_id: &str) -> String {
     let coachee_id = coachee_id.trim().trim_matches('/');
     format!("{COACHING_WEBSITE_URL}/coachees/{coachee_id}")
@@ -896,19 +998,10 @@ pub trait CoachingPort: Send + Sync {
         message_id: u64,
         body: Map<String, Value>,
     ) -> Result<(), String>;
-    /// Coach-Kandidaten: Mitglieder der Coach-Rolle (ohne Bots/Owner).
-    async fn coach_member_ids(&self, guild_id: u64) -> Vec<u64>;
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64>;
+    async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String>;
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String;
     async fn member_is_admin(&self, guild_id: u64, user_id: u64) -> bool;
-    /// Anfrage-Nachricht senden; `body` ist der fertige Components-V2-Payload,
-    /// `files` die Banner-/Logo-Dateien dazu (Multipart-Upload).
-    async fn send_request_message(
-        &self,
-        channel_id: u64,
-        body: Map<String, Value>,
-        files: Vec<RequestAttachment>,
-    ) -> Result<u64, String>;
     async fn edit_request_message(
         &self,
         channel_id: u64,
@@ -918,18 +1011,76 @@ pub trait CoachingPort: Send + Sync {
     );
     async fn send_channel_text(&self, channel_id: u64, content: &str);
     async fn send_dm(&self, user_id: u64, content: &str) -> bool;
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str);
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str);
-    /// Voice-Channel des Mitglieds, falls es in einem VC unter `category_id`
-    /// sitzt; sonst `None` (für die Coaching-Voice-Erkennung).
+    async fn add_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String>;
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String>;
+    async fn voice_state_known(&self, guild_id: u64) -> bool;
     async fn member_voice_channel_in_category(
         &self,
         guild_id: u64,
         user_id: u64,
         category_id: u64,
     ) -> Option<u64>;
-    /// DM mit Embed senden (Survey-Aufforderung); `true` bei Erfolg.
-    async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool;
+    async fn send_dm_embed(&self, user_id: u64, embed: Value) -> Result<DmOutcome, String>;
+    async fn post_card(
+        &self,
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        body: Map<String, Value>,
+        files: Vec<RequestAttachment>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String>;
+    async fn edit_card(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+        files: Vec<RequestAttachment>,
+    ) -> Result<(), String>;
+    async fn post_message(
+        &self,
+        channel_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(u64, u64), String>;
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    ) -> Result<(), String>;
+    async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
+    async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String>;
+    async fn thread_exists(&self, thread_id: u64) -> Result<bool, String>;
+    async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String>;
+    async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String>;
+    async fn send_dm_message(
+        &self,
+        user_id: u64,
+        intent: CoachingDmIntent,
+        body: Map<String, Value>,
+    ) -> Result<DmOutcome, String>;
+    async fn member_name(&self, guild_id: u64, user_id: u64) -> Result<Option<String>, String>;
+    async fn precheck(&self, bot_request_id: i32) -> Option<PrecheckSummary>;
+    fn takeaway_reminder_enabled(&self) -> bool {
+        false
+    }
+    fn future_only_delivery_required(&self) -> bool {
+        false
+    }
 }
 
 const REQUEST_MESSAGE_LOCKS: usize = 32;
@@ -948,6 +1099,8 @@ pub struct CoachingRequests {
     /// `_mirror_to_website`). `None` = inaktiv (kein interner Token), genau
     /// wie wenn `website_client._token()` leer ist.
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
+    pub clock: Arc<dyn Clock>,
+    handoff_lock: tokio::sync::Mutex<()>,
 }
 
 impl CoachingRequests {
@@ -958,14 +1111,37 @@ impl CoachingRequests {
         guild_id: u64,
         website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     ) -> Arc<Self> {
+        Self::new_with_clock(pool, port, ai, guild_id, website, Arc::new(SystemClock))
+    }
+
+    pub fn new_with_clock(
+        pool: PgPool,
+        port: Arc<dyn CoachingPort>,
+        ai: Option<Arc<dyn TextGenerator>>,
+        guild_id: u64,
+        website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             port,
             ai,
             guild_id,
             website,
+            clock,
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            handoff_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.now()
+    }
+
+    pub async fn on_coach_role_gained(&self, user_id: u64) {
+        if let Err(err) = self.onboard_new_coach(user_id).await {
+            tracing::warn!(%err, user_id, "Coach-Onboarding fehlgeschlagen");
+        }
     }
 
     /// Postet/editiert das persistente Coaching-Panel im Panel-Channel.
@@ -1317,16 +1493,17 @@ impl CoachingRequests {
 
     async fn refresh_open_request_message(&self, request_id: i64) {
         let _message_guard = self.lock_request_message(request_id).await;
-        let Some((request, status, assigned, reserved_until, message_id, _)) =
+        let Some((request, status, assigned, reserved_until, _, _)) =
             self.load_request(request_id).await
         else {
             return;
         };
-        let (Some(message_id), true) = (message_id, status == "analyzed") else {
+        let (Some(location), true) = (self.card_location(request_id).await, status == "analyzed")
+        else {
             return;
         };
         let unavailable = self.unavailable_coaches(request_id).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = self.now().timestamp();
         let reserved = match (assigned, reserved_until) {
             (Some(coach), Some(until)) if now < until => Some((coach, until)),
             _ => None,
@@ -1346,147 +1523,10 @@ impl CoachingRequests {
                 include_ai: !request.ai_summary.trim().is_empty(),
                 reserved,
                 unavailable: &unavailable,
-                components: open_request_components(
-                    request.id,
-                    request.user_id,
-                    coachee_id.as_deref(),
-                ),
+                components: location_components(location, &request, coachee_id.as_deref()),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
-    }
-
-    /// AI-Analyse (Prompt wie _analyze_with_ai); "" = INVALID_REQUEST.
-    async fn analyze(&self, request: &RequestData) -> String {
-        let Some(ai) = &self.ai else {
-            return format!("**Analyse:**\n{}", request.current_problems);
-        };
-        let or_na = |v: &str| {
-            if v.is_empty() {
-                "N/A".to_string()
-            } else {
-                v.to_string()
-            }
-        };
-        let prompt = format!(
-            "Analysiere diese Deadlock Coaching-Anfrage. Die Felder sind Rohtext vom User,\n\
-interpretiere Rang/Subrank und Game/Stunden-Angaben selbst.\n\n\
-- Rang: {}\n- Hero: {}\n- Games / Stunden: {}\n- Verfügbarkeit: {}\n- Probleme: {}\n\n\
-Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
-            or_na(&request.rank),
-            or_na(&request.hero),
-            or_na(&request.games_played),
-            or_na(&request.scheduled_slot),
-            or_na(&request.current_problems),
-        );
-        let answer = ai
-            .generate_text(GenerateRequest {
-                prompt,
-                system_prompt: Some(COACHING_ANALYSIS_SYSTEM.to_string()),
-                model: Some("MiniMax-M3".to_string()),
-                max_output_tokens: Some(500),
-                reasoning_effort: None,
-                temperature: 0.7,
-            })
-            .await
-            .unwrap_or_default();
-        if answer.trim() == "INVALID_REQUEST" {
-            return String::new();
-        }
-        if answer.trim().is_empty() {
-            format!("**Analyse:**\n{}", request.current_problems)
-        } else {
-            answer
-        }
-    }
-
-    async fn post_request_to_channel(
-        &self,
-        request: &mut RequestData,
-        ai_summary: String,
-        include_ai: bool,
-        components: Value,
-    ) -> Result<(), String> {
-        request.ai_summary = ai_summary.clone();
-        let status_line = "🟢 offen für alle Coaches".to_string();
-        let accent = COACHING_ACCENT_OPEN;
-        let body = request_body_v2(
-            request,
-            &RequestView {
-                headline: "🎮 Neue Coaching-Anfrage",
-                status_line,
-                accent,
-                include_ai,
-                reserved: None,
-                unavailable: &[],
-                components,
-            },
-        );
-        let message_id = self
-            .port
-            .send_request_message(REQUEST_CHANNEL_ID, body, request_banner_attachments())
-            .await?;
-        let request_id = request.id;
-        let request_id_i32 = i64_to_i32(request_id, "request_id").map_err(|err| err.to_string())?;
-        let message_id_i64 = u64_to_i64(message_id, "message_id").map_err(|err| err.to_string())?;
-        let channel_id_i64 =
-            u64_to_i64(REQUEST_CHANNEL_ID, "REQUEST_CHANNEL_ID").map_err(|err| err.to_string())?;
-        let updated_at = chrono::Utc::now();
-        let role_expires_at = updated_at + chrono::Duration::hours(ROLE_EXPIRY_HOURS);
-        sqlx::query(
-            r#"
-            UPDATE coaching.requests
-               SET message_id = $1,
-                   channel_id = $2,
-                   ai_summary = $3,
-                   status = 'analyzed',
-                   assigned_coach_id = NULL,
-                   reserved_until = NULL,
-                   role_assigned_at = COALESCE(role_assigned_at, $4),
-                   role_expires_at = COALESCE(role_expires_at, $5),
-                   updated_at = $4
-             WHERE bot_request_id = $6
-            "#,
-        )
-        .bind(message_id_i64)
-        .bind(channel_id_i64)
-        .bind(ai_summary)
-        .bind(updated_at)
-        .bind(role_expires_at)
-        .bind(request_id_i32)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| err.to_string())?;
-        self.add_role_if_missing(
-            self.guild_id,
-            request.user_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching-Anfrage analysiert",
-        )
-        .await;
-        self.mirror_to_website(MirrorOpts {
-            request_id: request.id,
-            ..MirrorOpts::default()
-        });
-        Ok(())
-    }
-
-    /// Anfrage posten (wie _post_request_to_channel): offen für alle Coaches.
-    async fn post_request(&self, request: &mut RequestData, ai_summary: String) {
-        let components = claim_components(request.id, request.user_id);
-        if let Err(err) = self
-            .post_request_to_channel(request, ai_summary, true, components)
-            .await
-        {
-            tracing::warn!(%err, "Coaching-Post fehlgeschlagen");
-        }
+        self.write_card(location, body).await;
     }
 
     async fn upsert_request_created_notification(
@@ -1594,10 +1634,11 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .execute(&mut *tx)
             .await
             .map_err(|err| err.to_string())?;
+            let settled = new_flow_request_settled(&mut tx, &website_request_id).await?;
             tx.commit().await.map_err(|err| err.to_string())?;
             return Ok(RequestCreatedUpsert {
                 local_request_id: i64::from(local_request_id),
-                already_posted: existing.message_id.is_some(),
+                already_posted: existing.message_id.is_some() || settled,
             });
         }
 
@@ -1651,23 +1692,20 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     pub async fn post_request_created_notification(&self, item: &Value) -> Result<(), String> {
         let data = RequestCreatedNotification::from_item(item)?;
-        if let Some(preferred_coach_id) = data.preferred_coach_id.as_deref() {
-            tracing::debug!(
-                request_id = %data.website_request_id,
-                preferred_coach_id,
-                "request_created preferred_coach_id gelesen"
-            );
-        }
         let upsert = self.upsert_request_created_notification(&data).await?;
         if upsert.already_posted {
             return Ok(());
         }
-
-        let mut request = data.request_data(upsert.local_request_id);
-        let components =
-            claim_components_with_website_link(request.id, request.user_id, &data.coachee_id);
-        self.post_request_to_channel(&mut request, String::new(), false, components)
-            .await
+        let request_id =
+            i64_to_i32(upsert.local_request_id, "request_id").map_err(|err| err.to_string())?;
+        self.start_new_request(
+            request_id,
+            data.discord_user_id,
+            data.experience_key,
+            data.time_keys,
+            data.steam_linked,
+        )
+        .await
     }
 
     /// Reservierung aufheben + Nachricht aktualisieren (wie _open_request_to_all).
@@ -1701,11 +1739,11 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         if updated == 0 {
             return;
         }
-        let Some((request, status, _, _, message_id, _)) = self.load_request(request_id).await
-        else {
+        let Some((request, status, _, _, _, _)) = self.load_request(request_id).await else {
             return;
         };
-        let (Some(message_id), true) = (message_id, status == "analyzed") else {
+        let (Some(location), true) = (self.card_location(request_id).await, status == "analyzed")
+        else {
             return;
         };
         let prefix = if reason == "expired" {
@@ -1724,21 +1762,10 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 include_ai: !request.ai_summary.trim().is_empty(),
                 reserved: None,
                 unavailable: &unavailable,
-                components: open_request_components(
-                    request.id,
-                    request.user_id,
-                    coachee_id.as_deref(),
-                ),
+                components: location_components(location, &request, coachee_id.as_deref()),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
+        self.write_card(location, body).await;
         // Website-Mirror (Python `_open_request_to_all`:742) — nur die Anfrage,
         // ohne Coach-/Session-Felder; status ist inzwischen wieder 'analyzed'
         // mit geleerter Reservierung.
@@ -1758,12 +1785,18 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         accent: u64,
     ) {
         let _message_guard = self.lock_request_message(request_id).await;
-        let Some((request, _, _, _, message_id, _)) = self.load_request(request_id).await else {
+        let Some((request, _, _, _, _, _)) = self.load_request(request_id).await else {
             return;
         };
-        let Some(message_id) = message_id else {
+        let Some(location) = self.card_location(request_id).await else {
             return;
         };
+        if let CardLocation::Card { .. } = location {
+            if let Err(err) = self.delete_card_locked(request_id).await {
+                tracing::warn!(%err, request_id, "Coaching-Karte konnte nicht entfernt werden");
+            }
+            return;
+        }
         let body = request_edit_body_v2(
             &request,
             &RequestView {
@@ -1776,114 +1809,26 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 components: json!([]),
             },
         );
-        self.port
-            .edit_request_message(
-                REQUEST_CHANNEL_ID,
-                message_id,
-                body,
-                request_banner_attachments(),
-            )
-            .await;
+        self.write_card(location, body).await;
     }
 
-    /// Analyse-Loop (wie _analyze_pending_requests, Claim via rowcount).
-    pub async fn analyze_pending(&self) {
-        let rows = sqlx::query_scalar!(
-            r#"
-            SELECT bot_request_id AS "bot_request_id!: i32"
-              FROM coaching.requests
-             WHERE status = 'pending'
-               AND current_problems IS NOT NULL
-               AND current_problems != ''
-               AND (ai_summary IS NULL OR ai_summary = '')
-             ORDER BY created_at ASC
-             LIMIT 5
-            "#
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for request_id in rows {
-            let request_id_i64 = i64::from(request_id);
-            let claimed = sqlx::query!(
-                r#"
-                UPDATE coaching.requests
-                   SET status = 'analyzing',
-                       updated_at = $1
-                 WHERE bot_request_id = $2 AND status = 'pending'
-                "#,
-                chrono::Utc::now(),
-                request_id,
-            )
-            .execute(&self.pool)
-            .await
-            .map(|result| result.rows_affected())
-            .unwrap_or(0);
-            if claimed == 0 {
-                continue;
-            }
-            let Some((mut request, ..)) = self.load_request(request_id_i64).await else {
-                continue;
-            };
-            let summary = self.analyze(&request).await;
-            if summary.is_empty() {
-                let _ = sqlx::query!(
-                    r#"
-                    UPDATE coaching.requests
-                       SET status = 'invalid',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                    "#,
-                    chrono::Utc::now(),
-                    request_id,
-                )
-                .execute(&self.pool)
-                .await;
-                continue;
-            }
-            self.post_request(&mut request, summary).await;
-        }
-    }
-
-    /// Abgelaufene Reservierungen öffnen (60-s-Loop).
-    pub async fn expire_reservations(&self) {
-        let expired = sqlx::query_scalar!(
-            r#"
-            SELECT bot_request_id AS "bot_request_id!: i32"
-              FROM coaching.requests
-             WHERE status = 'analyzed'
-               AND assigned_coach_id IS NOT NULL
-               AND reserved_until IS NOT NULL
-               AND reserved_until < $1
-            "#,
-            chrono::Utc::now(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for request_id in expired {
-            self.open_request_to_all(i64::from(request_id), "expired")
-                .await;
-        }
-    }
-
-    /// Abgelaufene Coaching-Rollen entfernen (Port `coaching_role_manager`):
-    /// aktive Rolle nach 48 h (`coaching_requests.role_expires_at`), Reward-
-    /// Rolle nach 5 Tagen (`coaching_sessions.reward_role_expires_at`).
     pub async fn expire_roles(&self) {
         let now = chrono::Utc::now();
         let guild_id = self.guild_id;
 
-        let active = sqlx::query!(
+        let active = sqlx::query_as::<_, ExpiringRole>(&format!(
             r#"
-            SELECT bot_request_id AS "bot_request_id!: i32", discord_user_id
+            SELECT bot_request_id, discord_user_id
               FROM coaching.requests
              WHERE role_removed_at IS NULL
                AND role_expires_at IS NOT NULL
                AND role_expires_at < $1
+               AND deadline_start_at IS NULL
+               AND {}
             "#,
-            now,
-        )
+            after_launch_sql("created_at")
+        ))
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -1891,13 +1836,17 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             let Some(user_id) = pg_i64_to_u64(row.discord_user_id, "discord_user_id").ok() else {
                 continue;
             };
-            self.remove_role_if_present(
-                guild_id,
-                user_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching-Rolle abgelaufen (48h)",
-            )
-            .await;
+            if !self
+                .remove_role_logged(
+                    guild_id,
+                    user_id,
+                    COACHING_ACTIVE_ROLE_ID,
+                    "Coaching-Rolle abgelaufen (48h)",
+                )
+                .await
+            {
+                continue;
+            }
             let _ = sqlx::query!(
                 r#"
                 UPDATE coaching.requests
@@ -1938,33 +1887,39 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             }
         }
 
-        let reward = sqlx::query!(
+        let reward = sqlx::query_as::<_, (String, Option<i64>)>(&format!(
             r#"
             SELECT id, discord_user_id
               FROM coaching.sessions
              WHERE reward_role_removed_at IS NULL
                AND reward_role_expires_at IS NOT NULL
                AND reward_role_expires_at < $1
+               AND {}
             "#,
-            now,
-        )
+            after_launch_sql("completed_at")
+        ))
+        .bind(now)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
-        for row in reward {
-            let Some(user_id_i64) = row.discord_user_id else {
+        for (session_id, discord_user_id) in reward {
+            let Some(user_id_i64) = discord_user_id else {
                 continue;
             };
             let Some(user_id) = pg_i64_to_u64(user_id_i64, "discord_user_id").ok() else {
                 continue;
             };
-            self.remove_role_if_present(
-                guild_id,
-                user_id,
-                COACHING_REWARD_ROLE_ID,
-                "Coaching Reward-Rolle abgelaufen (5 Tage)",
-            )
-            .await;
+            if !self
+                .remove_role_logged(
+                    guild_id,
+                    user_id,
+                    COACHING_REWARD_ROLE_ID,
+                    "Coaching Reward-Rolle abgelaufen (5 Tage)",
+                )
+                .await
+            {
+                continue;
+            }
             let _ = sqlx::query!(
                 r#"
                 UPDATE coaching.sessions
@@ -1972,7 +1927,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                  WHERE id = $2
                 "#,
                 now,
-                row.id,
+                session_id,
             )
             .execute(&self.pool)
             .await;
@@ -1984,8 +1939,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
     pub async fn scan_survey_sessions(&self) {
         self.reconcile_terminal_requests().await;
         for session in self.load_survey_sessions(None).await {
-            self.process_survey_session(session, SurveyTrigger::Poll)
-                .await;
+            self.process_survey_session(session).await;
         }
     }
 
@@ -2011,6 +1965,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 )
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE r.bot_request_id IS NOT NULL
+               AND ({request_created_after_launch} OR {request_after_launch} OR {session_completed_after_launch})
                AND COALESCE(r.status, '') NOT IN ('completed', 'cancelled', 'invalid')
                AND s.status IN ('completed', 'cancelled')
                AND NOT EXISTS (
@@ -2030,7 +1985,10 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                       s.completed_at DESC NULLS LAST,
                       s.created_at DESC NULLS LAST
              LIMIT 25
-            "#
+            "#,
+            request_after_launch = new_flow_sql("r.deadline_start_at"),
+            request_created_after_launch = after_launch_sql("r.created_at"),
+            session_completed_after_launch = after_launch_sql("s.completed_at"),
         ))
         .fetch_all(&self.pool)
         .await
@@ -2148,14 +2106,14 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                     _ => true,
                 };
                 if !still_has_open_activity {
-                    self.remove_role_if_present(
-                        self.guild_id,
-                        user_id,
-                        COACHING_ACTIVE_ROLE_ID,
-                        "Coaching-Anfrage automatisch geschlossen",
-                    )
-                    .await;
-                    role_actually_removed = true;
+                    role_actually_removed = self
+                        .remove_role_logged(
+                            self.guild_id,
+                            user_id,
+                            COACHING_ACTIVE_ROLE_ID,
+                            "Coaching-Anfrage automatisch geschlossen",
+                        )
+                        .await;
                 }
             }
         }
@@ -2201,27 +2159,22 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     /// Voice-getriggerte Prüfung (Python `on_voice_state_update`): nur die
     /// Sessions, an denen dieses Mitglied als User oder Coach beteiligt ist.
-    pub async fn survey_sessions_for_member(&self, member_id: u64, voice_transition_can_end: bool) {
-        let trigger = if voice_transition_can_end {
-            SurveyTrigger::VoiceTransition
-        } else {
-            SurveyTrigger::Poll
-        };
+    pub async fn survey_sessions_for_member(&self, member_id: u64) {
         for session in self.load_survey_sessions(Some(member_id)).await {
-            self.process_survey_session(session, trigger).await;
+            self.process_survey_session(session).await;
         }
     }
 
     async fn load_survey_sessions(&self, member: Option<u64>) -> Vec<SurveySession> {
         let member_i64 = member.and_then(|value| u64_to_i64(value, "member_id").ok());
-        // Der Coach-Filter muss ueber die aufgeloeste Discord-ID laufen: sonst
-        // findet ein Voice-Event des Coaches seine eigene Website-Session nicht.
         let rows = sqlx::query(&format!(
             r#"
             SELECT DISTINCT ON (s.id)
                    s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                   s.discord_user_id, s.voice_started_at,
-                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id
+                   s.discord_user_id, s.voice_started_at, s.voice_last_seen_at,
+                   COALESCE(s.bot_request_id, r.bot_request_id) AS bot_request_id,
+                   COALESCE({session_after_launch} OR {request_new_flow} OR {voice_after_launch}, false)
+                       AS completion_allowed
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
               LEFT JOIN coaching.requests r
@@ -2233,15 +2186,24 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                 )
              WHERE s.status = 'active'
                AND s.survey_sent_at IS NULL
+               AND ({session_after_launch} OR {request_new_flow} OR {voice_tracked} OR ({future_only}))
+               AND (NOT $2 OR ({future_only}))
                AND (
                     $1::bigint IS NULL
                     OR s.discord_user_id = $1
                     OR {COACH_DISCORD_ID_SQL} = $1
                )
              ORDER BY s.id
-            "#
+            "#,
+            session_after_launch = after_launch_sql("s.created_at"),
+            future_only = future_only::future_only_sql(),
+            request_new_flow = new_flow_sql("r.deadline_start_at"),
+            voice_tracked = new_flow_sql("s.voice_started_at"),
+            voice_after_launch =
+                after_launch_sql("COALESCE(s.voice_last_seen_at, s.voice_started_at)"),
         ))
         .bind(member_i64)
+        .bind(self.port.future_only_delivery_required())
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -2263,7 +2225,12 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
                         .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_started_at")
                         .ok()?
                         .map(unix_from_utc),
+                    voice_last_seen_at: row
+                        .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_last_seen_at")
+                        .ok()?
+                        .map(unix_from_utc),
                     request_id: i64::from(row.try_get::<Option<i32>, _>("bot_request_id").ok()??),
+                    completion_allowed: row.try_get::<bool, _>("completion_allowed").ok()?,
                 })
             })
             .collect()
@@ -2273,7 +2240,7 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
     /// noch im selben Coaching-VC, läuft die Session (Tracking-Update). Sind sie
     /// es nicht mehr und war zuvor eine Voice-Session aktiv, gilt sie als beendet
     /// → Active-Rolle weg, Reward-Rolle (5 Tage) und Survey-DM.
-    async fn process_survey_session(&self, session: SurveySession, trigger: SurveyTrigger) {
+    async fn process_survey_session(&self, session: SurveySession) {
         let guild = self.guild_id;
         let Some(coach_id) = session.coach_id else {
             tracing::warn!(
@@ -2290,9 +2257,8 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             .port
             .member_voice_channel_in_category(guild, coach_id, COACHING_VOICE_CATEGORY_ID)
             .await;
-        let now = chrono::Utc::now();
+        let now = self.now();
 
-        // Beide noch im selben Coaching-VC → Voice-Tracking aktualisieren.
         if user_vc.is_some() && user_vc == coach_vc {
             let Ok(vc) = u64_to_i64(user_vc.unwrap_or_default(), "voice_channel_id") else {
                 return;
@@ -2314,28 +2280,15 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
             return;
         }
 
-        // Noch nie gemeinsam im Voice → es gibt keine Session zu beenden.
-        if session.voice_started_at.is_none() {
+        if session.voice_started_at.is_none() || !session.completion_allowed {
+            return;
+        }
+        if user_vc.is_none() && coach_vc.is_none() && !self.port.voice_state_known(guild).await {
             return;
         }
 
-        let has_end_evidence = match trigger {
-            // Der Poll darf nicht "beide unbekannt" als Ende interpretieren:
-            // direkt nach Start kann der Gateway-Cache leer sein. Sicher ist
-            // nur: mindestens ein Beteiligter wurde in einem anderen Coaching-
-            // Zustand gesehen, aber beide sind nicht mehr im selben VC.
-            SurveyTrigger::Poll => user_vc.is_some() || coach_vc.is_some(),
-            // Leave/Move eines Beteiligten ist ein echtes Voice-Endsignal, auch
-            // wenn der Cache danach fuer beide Mitglieder leer ist.
-            SurveyTrigger::VoiceTransition => true,
-        };
-        if !has_end_evidence {
-            tracing::debug!(
-                session_id = %session.id,
-                user_id = session.user_id,
-                coach_id,
-                "Coaching-Survey: Poll ohne eindeutigen Voice-Cache, Session bleibt aktiv"
-            );
+        let separated_since = session.voice_last_seen_at.or(session.voice_started_at);
+        if separated_since.is_some_and(|since| now.timestamp() - since < VOICE_SEPARATION_SECS) {
             return;
         }
 
@@ -2344,22 +2297,21 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
     async fn complete_session(&self, session: SurveySession, coach_id: u64) -> bool {
         let guild = self.guild_id;
-        let now = chrono::Utc::now();
+        let now = self.now();
         let reward_expiry = now + chrono::Duration::seconds(REWARD_ROLE_DURATION_SECS);
-        let claimed = sqlx::query!(
+        let claimed = sqlx::query(
             r#"
             UPDATE coaching.sessions
                SET status = 'completed',
                    completed_at = $1,
-                   survey_sent_at = $1,
                    reward_role_expires_at = $2,
                    voice_last_seen_at = $1
              WHERE id = $3 AND status = 'active' AND survey_sent_at IS NULL
             "#,
-            now,
-            reward_expiry,
-            session.id,
         )
+        .bind(now)
+        .bind(reward_expiry)
+        .bind(&session.id)
         .execute(&self.pool)
         .await
         .map(|result| result.rows_affected())
@@ -2370,63 +2322,149 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
 
         let coach_name = self.port.member_display_name(guild, coach_id).await;
 
-        self.remove_role_if_present(
-            guild,
-            session.user_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching Session beendet",
-        )
-        .await;
-        self.add_role_if_missing(
-            guild,
-            session.user_id,
-            COACHING_REWARD_ROLE_ID,
-            "Coaching abgeschlossen - Feedback-Berechtigung",
-        )
-        .await;
-        if !self
-            .port
-            .send_dm_embed(session.user_id, survey_embed(&coach_name, guild))
+        let role_removed = self
+            .remove_role_logged(
+                guild,
+                session.user_id,
+                COACHING_ACTIVE_ROLE_ID,
+                "Coaching Session beendet",
+            )
+            .await;
+        if let Err(err) = self.grant_reward_role(&session.id, session.user_id).await {
+            tracing::warn!(%err, user_id = session.user_id, "Feedback-Rolle nicht vergeben, der Tick versucht es erneut");
+        }
+        if let Err(err) = self
+            .send_survey(&session.id, session.user_id, &coach_name)
             .await
         {
-            tracing::warn!(
-                user_id = session.user_id,
-                "Coaching-Survey-DM konnte nicht zugestellt werden"
-            );
+            tracing::warn!(%err, user_id = session.user_id, "Coaching-Survey-DM nicht zugestellt, der Tick versucht es erneut");
         }
 
+        if let Err(err) =
+            sqlx::query("UPDATE coaching.sessions SET end_reason = 'completed' WHERE id = $1")
+                .bind(&session.id)
+                .execute(&self.pool)
+                .await
+        {
+            tracing::warn!(%err, session_id = %session.id, "end_reason konnte nicht gesetzt werden");
+        }
         let rid = session.request_id;
-        // role_already_removed=true: die Rolle ist gerade eben schon per
-        // remove_role_if_present oben in diesem Aufruf entfernt worden. Ohne
-        // dieses Flag wuerde der interne Guard in
-        // sync_request_to_session_terminal (der auf offene Zweitanfragen
-        // prueft) role_removed_at faelschlich NULL lassen, wenn derselbe
-        // Nutzer noch eine andere Anfrage offen hat — obwohl die Rolle real
-        // schon weg ist. expire_roles haette die Zeile 48h spaeter erneut
-        // aufgegriffen und der Rolle mitten in einer neuen Session gezogen.
         self.sync_request_to_session_terminal(
             rid,
             "completed",
             Some(coach_id),
             Some(session.id.as_str()),
             Some(session.user_id),
-            true,
+            role_removed,
         )
         .await;
+        if self.uses_new_flow(rid).await {
+            self.clean_up_terminal(rid, session.user_id).await;
+        }
         true
     }
 
-    async fn member_has_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> bool {
-        self.port
-            .member_role_ids(guild_id, user_id)
-            .await
-            .contains(&role_id)
+    pub(super) async fn grant_reward_role(
+        &self,
+        session_id: &str,
+        user_id: u64,
+    ) -> Result<(), String> {
+        self.attempt_effect(
+            effect_attempts::EFFECT_REWARD_ROLE,
+            session_id,
+            self.grant_reward_role_once(session_id, user_id),
+        )
+        .await
     }
 
-    async fn add_role_if_missing(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
-        if !self.member_has_role(guild_id, user_id, role_id).await {
-            self.port.add_role(guild_id, user_id, role_id, reason).await;
+    async fn grant_reward_role_once(
+        &self,
+        session_id: &str,
+        user_id: u64,
+    ) -> Result<effect_attempts::Attempt, String> {
+        self.add_role_if_missing(
+            self.guild_id,
+            user_id,
+            COACHING_REWARD_ROLE_ID,
+            "Coaching abgeschlossen - Feedback-Berechtigung",
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE coaching.sessions SET reward_role_granted_at = COALESCE(reward_role_granted_at, $1) WHERE id = $2",
+        )
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(effect_attempts::Attempt::Done)
+    }
+
+    pub(super) async fn send_survey(
+        &self,
+        session_id: &str,
+        user_id: u64,
+        coach_name: &str,
+    ) -> Result<(), String> {
+        self.attempt_effect(
+            effect_attempts::EFFECT_SURVEY_DM,
+            session_id,
+            self.send_survey_once(session_id, user_id, coach_name),
+        )
+        .await
+    }
+
+    async fn send_survey_once(
+        &self,
+        session_id: &str,
+        user_id: u64,
+        coach_name: &str,
+    ) -> Result<effect_attempts::Attempt, String> {
+        if !self.session_delivery_allowed(session_id).await? {
+            return Ok(effect_attempts::Attempt::Permanent);
         }
+        let outcome = self
+            .port
+            .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
+            .await?;
+        if outcome != DmOutcome::Sent {
+            return Ok(effect_attempts::Attempt::Permanent);
+        }
+        sqlx::query(
+            "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
+        )
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(effect_attempts::Attempt::Done)
+    }
+
+    async fn member_has_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+    ) -> Result<bool, String> {
+        Ok(self
+            .port
+            .member_role_ids(guild_id, user_id)
+            .await?
+            .contains(&role_id))
+    }
+
+    async fn add_role_if_missing(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        if self.member_has_role(guild_id, user_id, role_id).await? {
+            return Ok(());
+        }
+        self.port.add_role(guild_id, user_id, role_id, reason).await
     }
 
     async fn remove_role_if_present(
@@ -2435,11 +2473,64 @@ Erstelle eine präzise, hilfreiche Zusammenfassung für den Coach.",
         user_id: u64,
         role_id: u64,
         reason: &str,
+    ) -> Result<(), String> {
+        if !self.member_has_role(guild_id, user_id, role_id).await? {
+            return Ok(());
+        }
+        self.port
+            .remove_role(guild_id, user_id, role_id, reason)
+            .await
+    }
+
+    async fn grant_legacy_session_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        session_id: &str,
+        assigned_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
     ) {
-        if self.member_has_role(guild_id, user_id, role_id).await {
-            self.port
-                .remove_role(guild_id, user_id, role_id, reason)
-                .await;
+        if let Err(err) = self
+            .add_role_if_missing(
+                guild_id,
+                user_id,
+                COACHING_ACTIVE_ROLE_ID,
+                "Coaching Session gestartet",
+            )
+            .await
+        {
+            tracing::warn!(%err, user_id, "Coaching-Rolle konnte nicht vergeben werden");
+            return;
+        }
+        if let Err(err) = sqlx::query(
+            "UPDATE coaching.sessions SET role_assigned_at = $1, role_expires_at = $2 WHERE id = $3",
+        )
+        .bind(assigned_at)
+        .bind(expires_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(%err, session_id, "Rollen-Zeitpunkt der Session nicht gespeichert");
+        }
+    }
+
+    async fn remove_role_logged(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> bool {
+        match self
+            .remove_role_if_present(guild_id, user_id, role_id, reason)
+            .await
+        {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, user_id, role_id, "Coaching-Rolle konnte nicht entfernt werden");
+                false
+            }
         }
     }
 }
@@ -2457,13 +2548,9 @@ struct SurveySession {
     coach_id: Option<u64>,
     user_id: u64,
     voice_started_at: Option<i64>,
+    voice_last_seen_at: Option<i64>,
     request_id: i64,
-}
-
-#[derive(Clone, Copy)]
-enum SurveyTrigger {
-    Poll,
-    VoiceTransition,
+    completion_allowed: bool,
 }
 
 /// Survey-Embed wie Python `send_survey_dm` (grün, Link in den Feedback-Kanal).
@@ -2632,13 +2719,19 @@ impl InteractionHandler for CoachingHandler {
             );
         }
 
+        if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_claim_") {
+            let request_id: i64 = rest.parse().unwrap_or(0);
+            return c.claim_handoff(request_id, interaction.user_id).await;
+        }
+
+        if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_notime_") {
+            let request_id: i64 = rest.parse().unwrap_or(0);
+            return c.decline_handoff(request_id, interaction.user_id).await;
+        }
+
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_notime_") {
             let request_id: i64 = rest.parse().unwrap_or(0);
-            let roles = c
-                .port
-                .member_role_ids(interaction.guild_id, interaction.user_id)
-                .await;
-            if !roles.contains(&COACH_ROLE_ID) {
+            if !c.interaction_is_coach(&interaction).await {
                 return BridgeReply::ephemeral_text("❌ Nur Coaches können eine Anfrage abgeben.");
             }
             let Some((_, status, assigned, _, _, _)) = c.load_request(request_id).await else {
@@ -2660,6 +2753,8 @@ impl InteractionHandler for CoachingHandler {
                     );
                 }
             };
+            c.set_no_time_reaction(request_id, interaction.user_id, opted_out)
+                .await;
             let mut release_failed = false;
             let released = if opted_out && assigned == Some(interaction.user_id) {
                 match c
@@ -2695,14 +2790,19 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_claim_") {
             let request_id: i64 = rest.parse().unwrap_or(0);
-            let roles = c
-                .port
-                .member_role_ids(interaction.guild_id, interaction.user_id)
-                .await;
-            if !roles.contains(&COACH_ROLE_ID) {
+            if !c.interaction_is_coach(&interaction).await {
                 return BridgeReply::ephemeral_text(
                     "❌ Nur Coaches können sich für Sessions melden!",
                 );
+            }
+            if c.uses_new_flow(request_id).await {
+                let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
+                    || c.port
+                        .member_is_admin(c.interaction_guild(&interaction), interaction.user_id)
+                        .await;
+                return c
+                    .claim_new_flow(request_id, interaction.user_id, is_owner)
+                    .await;
             }
             let Some((request, status, assigned, reserved_until, message_id, role_expires)) =
                 c.load_request(request_id).await
@@ -2784,9 +2884,9 @@ impl InteractionHandler for CoachingHandler {
                     r#"
                     INSERT INTO coaching.sessions(
                         id, bot_request_id, coach_id, discord_user_id, discord_username,
-                        discord_channel_id, status, role_assigned_at, role_expires_at, created_at
+                        discord_channel_id, status, created_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $7)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
                     "#,
                 )
                 .bind(&session_id)
@@ -2796,7 +2896,6 @@ impl InteractionHandler for CoachingHandler {
                 .bind(request.username.clone())
                 .bind(channel_id)
                 .bind(assigned_at)
-                .bind(expires_at_dt)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
@@ -2817,22 +2916,30 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
                 );
             }
-            c.add_role_if_missing(
+            c.grant_legacy_session_role(
                 interaction.guild_id,
                 request.user_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching Session gestartet",
+                &session_id,
+                assigned_at,
+                expires_at_dt,
             )
             .await;
-            let dm_ok = c
-                .port
-                .send_dm(
-                    request.user_id,
-                    &format!(
-                        "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
-                    ),
-                )
-                .await;
+            let dm_permitted = c
+                .request_delivery_allowed(request_id)
+                .await
+                .unwrap_or(false);
+            let dm_ok = if dm_permitted {
+                c.port
+                    .send_dm(
+                        request.user_id,
+                        &format!(
+                            "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
+                        ),
+                    )
+                    .await
+            } else {
+                false
+            };
             c.port
                 .send_channel_text(
                     interaction.channel_id,
@@ -2878,7 +2985,9 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("active".to_string()),
                 ..MirrorOpts::default()
             });
-            let dm_note = if dm_ok {
+            let dm_note = if !dm_permitted {
+                " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
+            } else if dm_ok {
                 ""
             } else {
                 " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
@@ -2939,7 +3048,9 @@ impl InteractionHandler for CoachingHandler {
                     coach_id: Some(coach_id),
                     user_id,
                     voice_started_at,
+                    voice_last_seen_at: None,
                     request_id,
+                    completion_allowed: true,
                 })
             }) else {
                 if let Some((_, status, _, _, _, _)) = c.load_request(request_id).await {
@@ -3001,6 +3112,15 @@ impl InteractionHandler for CoachingHandler {
             let Some((_, status, assigned, _, _, _)) = c.load_request(request_id).await else {
                 return BridgeReply::ephemeral_text("❌ Request nicht gefunden.");
             };
+            if status == "matched" && c.uses_new_flow(request_id).await {
+                let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
+                    || c.port
+                        .member_is_admin(c.interaction_guild(&interaction), interaction.user_id)
+                        .await;
+                return c
+                    .release_after_claim(request_id, interaction.user_id, is_owner)
+                    .await;
+            }
             if status == "matched" {
                 return BridgeReply::ephemeral_text(
                     "❌ Schon geclaimt – kann nicht mehr freigegeben werden.",
@@ -3073,20 +3193,29 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Nur der zugewiesene Coach oder ein Admin kann abbrechen.",
                 );
             }
-            let now_dt = chrono::Utc::now();
+            let now_dt = c.now();
             let ban_expiry = now_dt + chrono::Duration::days(7);
-            let _ = sqlx::query!(
+            let cancelled = sqlx::query(
                 r#"
                 UPDATE coaching.sessions
                    SET status = 'cancelled',
+                       end_reason = 'no_show',
                        completed_at = $1
                  WHERE id = $2
+                   AND status = 'active'
                 "#,
-                now_dt,
-                session_id,
             )
+            .bind(now_dt)
+            .bind(&session_id)
             .execute(&c.pool)
-            .await;
+            .await
+            .map(|result| result.rows_affected())
+            .unwrap_or(0);
+            if cancelled == 0 {
+                return BridgeReply::ephemeral_text(
+                    crate::coaching_rework::texts::session_not_active(),
+                );
+            }
             if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
                 let _ = sqlx::query!(
                     r#"
@@ -3119,7 +3248,7 @@ impl InteractionHandler for CoachingHandler {
                 .execute(&c.pool)
                 .await;
             }
-            c.remove_role_if_present(
+            c.remove_role_logged(
                 interaction.guild_id,
                 author_id,
                 COACHING_ACTIVE_ROLE_ID,
@@ -3134,16 +3263,21 @@ impl InteractionHandler for CoachingHandler {
                 .with_timezone(&chrono::Local)
                 .format("%d.%m.%Y %H:%M")
                 .to_string();
-            c.port
-                .send_dm(
-                    author_id,
-                    &format!(
-                        "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                         Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
-                         Sperre endet am: {expiry_text}"
-                    ),
-                )
-                .await;
+            if c.session_delivery_allowed(&session_id)
+                .await
+                .unwrap_or(false)
+            {
+                c.port
+                    .send_dm(
+                        author_id,
+                        &format!(
+                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                             Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
+                             Sperre endet am: {expiry_text}"
+                        ),
+                    )
+                    .await;
+            }
             c.port
                 .send_channel_text(
                     interaction.channel_id,
@@ -3168,6 +3302,11 @@ impl InteractionHandler for CoachingHandler {
                 session_status: Some("cancelled".to_string()),
                 ..MirrorOpts::default()
             });
+            if c.uses_new_flow(request_id).await {
+                c.clean_up_terminal(request_id, author_id).await;
+            } else if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
+                c.close_request_thread(request_id_i32).await;
+            }
             return BridgeReply::ephemeral_text(
                 "✅ Coaching erfolgreich abgebrochen und User für 7 Tage gesperrt.",
             );
@@ -3240,29 +3379,36 @@ pub fn spawn(
         }
     });
 
+    let ticker = coaching.clone();
+    let tick_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        loop {
+            ticker.run_coaching_tick().await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+
     let mut voice_events = dispatcher.subscribe_voice();
     let voice_task = tokio::spawn(async move {
         loop {
             match voice_events.recv().await {
                 Ok(event) => {
-                    let (guild_id, user_id, voice_transition_can_end) = match event {
+                    let (guild_id, user_id) = match event {
                         dl_discord::VoiceEvent::Join {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, false),
-                        dl_discord::VoiceEvent::Leave {
+                        }
+                        | dl_discord::VoiceEvent::Leave {
                             guild_id, user_id, ..
                         }
                         | dl_discord::VoiceEvent::Move {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, true),
-                        dl_discord::VoiceEvent::Update {
+                        }
+                        | dl_discord::VoiceEvent::Update {
                             guild_id, user_id, ..
-                        } => (guild_id, user_id, false),
+                        } => (guild_id, user_id),
                     };
                     if guild_id == coaching.guild_id {
-                        coaching
-                            .survey_sessions_for_member(user_id, voice_transition_can_end)
-                            .await;
+                        coaching.survey_sessions_for_member(user_id).await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -3273,7 +3419,7 @@ pub fn spawn(
         }
     });
 
-    vec![poll_task, voice_task]
+    vec![poll_task, tick_task, voice_task]
 }
 
 #[cfg(test)]
@@ -3714,12 +3860,6 @@ mod pg_tests {
     }
 
     #[derive(Debug, Clone)]
-    struct RequestMessageCall {
-        channel_id: u64,
-        body: Map<String, Value>,
-    }
-
-    #[derive(Debug, Clone)]
     struct RequestMessageEdit {
         channel_id: u64,
         message_id: u64,
@@ -3745,7 +3885,6 @@ mod pg_tests {
     #[derive(Default)]
     struct MockCoachingPort {
         coach_ids: Mutex<Vec<u64>>,
-        request_messages: Mutex<Vec<RequestMessageCall>>,
         request_edits: Mutex<Vec<RequestMessageEdit>>,
         request_edit_notify: tokio::sync::Notify,
         block_next_edit: std::sync::atomic::AtomicBool,
@@ -3755,13 +3894,97 @@ mod pg_tests {
         channel_texts: Mutex<Vec<(u64, String)>>,
         dm_texts: Mutex<Vec<(u64, String)>>,
         dm_embeds: Mutex<Vec<(u64, Value)>>,
+        dm_embed_attempts: std::sync::atomic::AtomicUsize,
         added_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         removed_roles: Mutex<Vec<(u64, u64, u64, String)>>,
         display_name_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        next_id: std::sync::atomic::AtomicU64,
+        cards: Mutex<Vec<CardCall>>,
+        card_edits: Mutex<Vec<RequestMessageEdit>>,
+        posted: Mutex<Vec<PostedCall>>,
+        message_edits: Mutex<Vec<PostedCall>>,
+        deleted: Mutex<Vec<(u64, u64)>>,
+        threads_created: Mutex<Vec<(u64, String)>>,
+        existing_threads: Mutex<BTreeSet<u64>>,
+        locked_threads: Mutex<Vec<u64>>,
+        failing_thread_locks: Mutex<BTreeSet<u64>>,
+        unarchived_threads: Mutex<Vec<u64>>,
+        dm_messages: Mutex<Vec<DmCall>>,
+        dm_outcomes: Mutex<std::collections::HashMap<u64, DmOutcome>>,
+        member_names: Mutex<std::collections::HashMap<u64, Option<String>>>,
+        precheck_result: Mutex<Option<PrecheckSummary>>,
+        dm_errors: Mutex<BTreeSet<u64>>,
+        events: Mutex<Vec<String>>,
+        voice_channels: Mutex<std::collections::HashMap<u64, u64>>,
+        role_guilds: Mutex<Vec<u64>>,
+        role_errors: Mutex<BTreeSet<u64>>,
+        coach_ids_error: std::sync::atomic::AtomicBool,
+        voice_cache_missing: std::sync::atomic::AtomicBool,
+        thread_create_fails: std::sync::atomic::AtomicBool,
+        thread_post_fails: std::sync::atomic::AtomicBool,
+        card_post_fails: std::sync::atomic::AtomicBool,
+        delete_fails: std::sync::atomic::AtomicBool,
+        regular_dm_opted_out: Mutex<BTreeSet<u64>>,
+        block_next_card: std::sync::atomic::AtomicBool,
+        card_arrived: tokio::sync::Notify,
+        card_release: tokio::sync::Notify,
+        takeaway_reminder_on: std::sync::atomic::AtomicBool,
+        future_only_required: std::sync::atomic::AtomicBool,
+    }
+
+    impl MockCoachingPort {
+        fn role_error(&self, user_id: u64) -> Result<(), String> {
+            if self
+                .role_errors
+                .lock()
+                .expect("role_errors lock")
+                .contains(&user_id)
+            {
+                return Err(format!("role call failed for {user_id}"));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CardCall {
+        channel_id: u64,
+        request_id: i32,
+        cycle: i32,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    }
+
+    type DmCall = (u64, CoachingDmIntent, Map<String, Value>);
+
+    #[derive(Debug, Clone)]
+    struct PostedCall {
+        channel_id: u64,
+        body: Map<String, Value>,
+        mention_users: Vec<u64>,
+    }
+
+    impl MockCoachingPort {
+        fn fresh_id(&self) -> u64 {
+            20_000
+                + self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
     impl CoachingPort for MockCoachingPort {
+        fn takeaway_reminder_enabled(&self) -> bool {
+            self.takeaway_reminder_on
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn future_only_delivery_required(&self) -> bool {
+            self.future_only_required
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         async fn post_panel(
             &self,
             _channel_id: u64,
@@ -3779,17 +4002,29 @@ mod pg_tests {
             Ok(())
         }
 
-        async fn coach_member_ids(&self, _guild_id: u64) -> Vec<u64> {
-            self.coach_ids.lock().expect("coach_ids lock").clone()
+        async fn coach_member_ids(&self, _guild_id: u64) -> Result<Vec<u64>, String> {
+            if self
+                .coach_ids_error
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("member list failed".to_string());
+            }
+            Ok(self.coach_ids.lock().expect("coach_ids lock").clone())
         }
 
-        async fn member_role_ids(&self, _guild_id: u64, user_id: u64) -> Vec<u64> {
-            self.role_ids
+        async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
+            self.role_guilds
+                .lock()
+                .expect("role_guilds lock")
+                .push(guild_id);
+            self.role_error(user_id)?;
+            Ok(self
+                .role_ids
                 .lock()
                 .expect("role_ids lock")
                 .iter()
                 .find_map(|(id, roles)| (*id == user_id).then(|| roles.clone()))
-                .unwrap_or_default()
+                .unwrap_or_default())
         }
 
         async fn member_display_name(&self, _guild_id: u64, user_id: u64) -> String {
@@ -3806,18 +4041,6 @@ mod pg_tests {
 
         async fn member_is_admin(&self, _guild_id: u64, _user_id: u64) -> bool {
             false
-        }
-
-        async fn send_request_message(
-            &self,
-            channel_id: u64,
-            body: Map<String, Value>,
-            _files: Vec<RequestAttachment>,
-        ) -> Result<u64, String> {
-            let mut messages = self.request_messages.lock().expect("request_messages lock");
-            let message_id = 9000 + u64::try_from(messages.len()).expect("message count fits u64");
-            messages.push(RequestMessageCall { channel_id, body });
-            Ok(message_id)
         }
 
         async fn edit_request_message(
@@ -3860,38 +4083,367 @@ mod pg_tests {
             true
         }
 
-        async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        async fn add_role(
+            &self,
+            guild_id: u64,
+            user_id: u64,
+            role_id: u64,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.role_error(user_id)?;
             self.added_roles.lock().expect("added_roles lock").push((
                 guild_id,
                 user_id,
                 role_id,
                 reason.to_string(),
             ));
+            Ok(())
         }
 
-        async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64, reason: &str) {
+        async fn remove_role(
+            &self,
+            guild_id: u64,
+            user_id: u64,
+            role_id: u64,
+            reason: &str,
+        ) -> Result<(), String> {
+            self.role_error(user_id)?;
             self.removed_roles
                 .lock()
                 .expect("removed_roles lock")
                 .push((guild_id, user_id, role_id, reason.to_string()));
+            Ok(())
+        }
+
+        async fn voice_state_known(&self, _guild_id: u64) -> bool {
+            !self
+                .voice_cache_missing
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         async fn member_voice_channel_in_category(
             &self,
             _guild_id: u64,
-            _user_id: u64,
+            user_id: u64,
             _category_id: u64,
         ) -> Option<u64> {
-            None
+            self.voice_channels
+                .lock()
+                .expect("voice_channels lock")
+                .get(&user_id)
+                .copied()
         }
 
-        async fn send_dm_embed(&self, user_id: u64, embed: Value) -> bool {
+        async fn send_dm_embed(&self, user_id: u64, embed: Value) -> Result<DmOutcome, String> {
+            self.dm_embed_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .dm_errors
+                .lock()
+                .expect("dm_errors lock")
+                .contains(&user_id)
+            {
+                return Err("dm kaputt".to_string());
+            }
+            if let Some(outcome) = self
+                .dm_outcomes
+                .lock()
+                .expect("dm_outcomes lock")
+                .get(&user_id)
+                .copied()
+            {
+                return Ok(outcome);
+            }
             self.dm_embeds
                 .lock()
                 .expect("dm_embeds lock")
                 .push((user_id, embed));
-            true
+            Ok(DmOutcome::Sent)
         }
+
+        async fn post_card(
+            &self,
+            channel_id: u64,
+            request_id: i32,
+            cycle: i32,
+            body: Map<String, Value>,
+            _files: Vec<RequestAttachment>,
+            mention_users: Vec<u64>,
+        ) -> Result<(u64, u64), String> {
+            if self
+                .card_post_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("card post failed".to_string());
+            }
+            if self
+                .block_next_card
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.card_arrived.notify_one();
+                self.card_release.notified().await;
+            }
+            let message_id = self.fresh_id();
+            self.cards.lock().expect("cards lock").push(CardCall {
+                channel_id,
+                request_id,
+                cycle,
+                body,
+                mention_users,
+            });
+            Ok((channel_id, message_id))
+        }
+
+        async fn edit_card(
+            &self,
+            channel_id: u64,
+            message_id: u64,
+            body: Map<String, Value>,
+            _files: Vec<RequestAttachment>,
+        ) -> Result<(), String> {
+            self.card_edits
+                .lock()
+                .expect("card_edits lock")
+                .push(RequestMessageEdit {
+                    channel_id,
+                    message_id,
+                    body,
+                });
+            Ok(())
+        }
+
+        async fn post_message(
+            &self,
+            channel_id: u64,
+            body: Map<String, Value>,
+            mention_users: Vec<u64>,
+        ) -> Result<(u64, u64), String> {
+            if self
+                .thread_post_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .existing_threads
+                    .lock()
+                    .expect("existing_threads lock")
+                    .contains(&channel_id)
+            {
+                return Err("thread post failed".to_string());
+            }
+            let message_id = self.fresh_id();
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("post:{channel_id}"));
+            self.posted.lock().expect("posted lock").push(PostedCall {
+                channel_id,
+                body,
+                mention_users,
+            });
+            Ok((channel_id, message_id))
+        }
+
+        async fn edit_message(
+            &self,
+            channel_id: u64,
+            _message_id: u64,
+            body: Map<String, Value>,
+            mention_users: Vec<u64>,
+        ) -> Result<(), String> {
+            self.message_edits
+                .lock()
+                .expect("message_edits lock")
+                .push(PostedCall {
+                    channel_id,
+                    body,
+                    mention_users,
+                });
+            Ok(())
+        }
+
+        async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+            if self.delete_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("delete failed".to_string());
+            }
+            self.deleted
+                .lock()
+                .expect("deleted lock")
+                .push((channel_id, message_id));
+            Ok(())
+        }
+
+        async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
+            if self
+                .thread_create_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("thread create failed".to_string());
+            }
+            let thread_id = self.fresh_id();
+            self.threads_created
+                .lock()
+                .expect("threads_created lock")
+                .push((channel_id, name.to_string()));
+            self.existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .insert(thread_id);
+            Ok(thread_id)
+        }
+
+        async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
+            Ok(self
+                .existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .contains(&thread_id))
+        }
+
+        async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+            if self
+                .failing_thread_locks
+                .lock()
+                .expect("failing_thread_locks lock")
+                .contains(&thread_id)
+            {
+                return Err(format!("lock failed for {thread_id}"));
+            }
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(format!("lock:{thread_id}"));
+            self.locked_threads
+                .lock()
+                .expect("locked_threads lock")
+                .push(thread_id);
+            Ok(())
+        }
+
+        async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+            self.unarchived_threads
+                .lock()
+                .expect("unarchived_threads lock")
+                .push(thread_id);
+            Ok(())
+        }
+
+        async fn send_dm_message(
+            &self,
+            user_id: u64,
+            intent: CoachingDmIntent,
+            body: Map<String, Value>,
+        ) -> Result<DmOutcome, String> {
+            self.dm_messages
+                .lock()
+                .expect("dm_messages lock")
+                .push((user_id, intent, body));
+            if self
+                .dm_errors
+                .lock()
+                .expect("dm_errors lock")
+                .contains(&user_id)
+            {
+                return Err("dm kaputt".to_string());
+            }
+            if intent == CoachingDmIntent::Regular
+                && self
+                    .regular_dm_opted_out
+                    .lock()
+                    .expect("regular_dm_opted_out lock")
+                    .contains(&user_id)
+            {
+                return Ok(DmOutcome::OptedOut);
+            }
+            Ok(self
+                .dm_outcomes
+                .lock()
+                .expect("dm_outcomes lock")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(DmOutcome::Sent))
+        }
+
+        async fn member_name(
+            &self,
+            _guild_id: u64,
+            user_id: u64,
+        ) -> Result<Option<String>, String> {
+            Ok(self
+                .member_names
+                .lock()
+                .expect("member_names lock")
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_else(|| Some(format!("Coach {user_id}"))))
+        }
+
+        async fn precheck(&self, _bot_request_id: i32) -> Option<PrecheckSummary> {
+            self.precheck_result
+                .lock()
+                .expect("precheck_result lock")
+                .clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_port_records_seam_calls_and_scripts_outcomes() {
+        let port = MockCoachingPort::default();
+        let (channel_id, card_id) = port
+            .post_card(
+                COACHING_REQUESTS_CHANNEL_ID,
+                7,
+                1,
+                Map::new(),
+                Vec::new(),
+                vec![5],
+            )
+            .await
+            .expect("card");
+        assert_eq!(channel_id, COACHING_REQUESTS_CHANNEL_ID);
+        {
+            let cards = port.cards.lock().expect("cards lock");
+            assert_eq!(
+                (cards[0].channel_id, cards[0].request_id, cards[0].cycle),
+                (COACHING_REQUESTS_CHANNEL_ID, 7, 1)
+            );
+            assert!(cards[0].body.is_empty());
+            assert_eq!(cards[0].mention_users, vec![5]);
+        }
+        port.post_message(COACH_CHAT_CHANNEL_ID, Map::new(), vec![9])
+            .await
+            .expect("post");
+        {
+            let posted = port.posted.lock().expect("posted lock");
+            assert_eq!(posted[0].channel_id, COACH_CHAT_CHANNEL_ID);
+            assert!(posted[0].body.is_empty());
+            assert_eq!(posted[0].mention_users, vec![9]);
+        }
+        let thread_id = port
+            .create_thread(COACHING_REQUESTS_CHANNEL_ID, "Coaching")
+            .await
+            .expect("thread");
+        assert_ne!(thread_id, card_id);
+        assert_eq!(port.thread_exists(thread_id).await, Ok(true));
+        assert_eq!(port.thread_exists(1).await, Ok(false));
+        port.dm_outcomes
+            .lock()
+            .expect("dm_outcomes lock")
+            .insert(9, DmOutcome::Closed);
+        assert_eq!(
+            port.send_dm_message(9, CoachingDmIntent::CoachDuty, Map::new())
+                .await,
+            Ok(DmOutcome::Closed)
+        );
+        assert_eq!(
+            port.send_dm_message(5, CoachingDmIntent::Regular, Map::new())
+                .await,
+            Ok(DmOutcome::Sent)
+        );
+        port.member_names
+            .lock()
+            .expect("member_names lock")
+            .insert(9, None);
+        assert_eq!(port.member_name(1, 9).await, Ok(None));
+        assert_eq!(port.precheck(7).await, None);
     }
 
     async fn test_coaching() -> (TestDb, Arc<MockCoachingPort>, Arc<CoachingRequests>) {
@@ -3920,6 +4472,9 @@ mod pg_tests {
             availability: Some("abends".to_string()),
             current_problems: Some("Laning und Map Movement".to_string()),
             preferred_coach_id: Some("coach-web-1".to_string()),
+            experience_key: None,
+            time_keys: None,
+            steam_linked: None,
         }
     }
 
@@ -3962,7 +4517,7 @@ mod pg_tests {
 
     #[tokio::test]
     async fn request_created_notification_lehnt_aktiven_no_show_ban_ab() {
-        let (db, port, coaching) = test_coaching().await;
+        let (db, _port, coaching) = test_coaching().await;
         let user_id = 4242;
         insert_no_show_ban(
             &db,
@@ -3989,11 +4544,6 @@ mod pg_tests {
         .await
         .expect("request count");
         assert_eq!(request_count, 0);
-        assert!(port
-            .request_messages
-            .lock()
-            .expect("request_messages lock")
-            .is_empty());
     }
 
     #[tokio::test]
@@ -4187,127 +4737,6 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn post_request_to_channel_postet_offen_ohne_reservierung() {
-        let (db, port, coaching) = test_coaching().await;
-        let data = notification("web-post", 900);
-        let upsert = coaching
-            .upsert_request_created_notification(&data)
-            .await
-            .expect("upsert");
-        let mut request = data.request_data(upsert.local_request_id);
-
-        coaching
-            .post_request_to_channel(
-                &mut request,
-                "**Analyse:** Map Movement".to_string(),
-                true,
-                json!([{ "type": 1, "components": [] }]),
-            )
-            .await
-            .expect("post request");
-
-        let messages = port
-            .request_messages
-            .lock()
-            .expect("request_messages lock")
-            .clone();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].channel_id, REQUEST_CHANNEL_ID);
-        let body = &messages[0].body;
-        assert_eq!(body["flags"], json!(COACHING_COMPONENTS_V2_FLAG));
-        let text = container_text(body);
-        assert!(text.contains("offen für alle Coaches"), "{text}");
-        assert!(text.contains("## 🎮 Neue Coaching-Anfrage"), "{text}");
-        assert_eq!(container_accent(body), COACHING_ACCENT_OPEN);
-        assert!(
-            body["components"][0]["components"]
-                .as_array()
-                .expect("container components")
-                .iter()
-                .any(|c| c["type"] == 1),
-            "Action-Row muss im Container landen"
-        );
-
-        let row = sqlx::query!(
-            r#"
-            SELECT message_id,
-                   channel_id,
-                   COALESCE(status, '') AS "status!",
-                   assigned_coach_id,
-                   ai_summary,
-                   reserved_until
-              FROM coaching.requests
-             WHERE bot_request_id = $1
-            "#,
-            i32::try_from(upsert.local_request_id).expect("request id fits i32"),
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("posted row");
-        assert_eq!(row.message_id, Some(9000));
-        assert_eq!(
-            row.channel_id,
-            Some(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id"))
-        );
-        assert_eq!(row.status, "analyzed");
-        assert_eq!(row.assigned_coach_id, None);
-        assert_eq!(
-            row.ai_summary,
-            Some("**Analyse:** Map Movement".to_string())
-        );
-        assert!(row.reserved_until.is_none());
-    }
-
-    #[tokio::test]
-    async fn post_request_to_channel_vergibt_active_role_und_expiry() {
-        let (db, port, coaching) = test_coaching().await;
-        let data = notification("web-role", 901);
-        let upsert = coaching
-            .upsert_request_created_notification(&data)
-            .await
-            .expect("upsert");
-        let mut request = data.request_data(upsert.local_request_id);
-
-        coaching
-            .post_request_to_channel(
-                &mut request,
-                String::new(),
-                false,
-                json!([{ "type": 1, "components": [] }]),
-            )
-            .await
-            .expect("post request");
-
-        assert_eq!(
-            port.added_roles
-                .lock()
-                .expect("added_roles lock")
-                .as_slice(),
-            &[(
-                1,
-                901,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching-Anfrage analysiert".to_string()
-            )]
-        );
-
-        let row = sqlx::query!(
-            r#"
-            SELECT role_assigned_at, role_expires_at
-              FROM coaching.requests
-             WHERE bot_request_id = $1
-            "#,
-            i32::try_from(upsert.local_request_id).expect("request id fits i32"),
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("posted row");
-        let assigned_at = row.role_assigned_at.expect("role assigned at");
-        let expires_at = row.role_expires_at.expect("role expires at");
-        assert!(expires_at - assigned_at >= chrono::Duration::hours(ROLE_EXPIRY_HOURS - 1));
-    }
-
-    #[tokio::test]
     async fn ensure_panel_speichert_message_id_in_kv_store() {
         let (db, _port, coaching) = test_coaching().await;
 
@@ -4368,22 +4797,21 @@ mod pg_tests {
                     'active', $1, $1)
             "#,
         )
-        .bind(now - chrono::Duration::minutes(5))
+        .bind(now - chrono::Duration::minutes(15))
         .execute(db.pool())
         .await
         .expect("session insert");
 
         coaching
-            .process_survey_session(
-                SurveySession {
-                    id: "sess-complete".to_string(),
-                    coach_id: Some(12345),
-                    user_id: 900,
-                    voice_started_at: Some(now.timestamp() - 300),
-                    request_id: 1,
-                },
-                SurveyTrigger::VoiceTransition,
-            )
+            .process_survey_session(SurveySession {
+                id: "sess-complete".to_string(),
+                coach_id: Some(12345),
+                user_id: 900,
+                voice_started_at: Some(now.timestamp() - 900),
+                voice_last_seen_at: Some(now.timestamp() - 660),
+                request_id: 1,
+                completion_allowed: true,
+            })
             .await;
 
         let request_status = sqlx::query_scalar::<_, String>(
@@ -4438,6 +4866,7 @@ mod pg_tests {
     #[tokio::test]
     async fn voice_listener_findet_session_ueber_website_coach_id() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let coaching = CoachingRequests::new(
             db.pool().clone(),
             Arc::new(MockCoachingPort::default()),
@@ -4798,6 +5227,7 @@ mod pg_tests {
     #[tokio::test]
     async fn scan_schliesst_offene_anfrage_wenn_session_schon_fertig_ist() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
         let coaching = CoachingRequests::new(
@@ -4894,6 +5324,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_und_meldet_status_ohne_aufloesbaren_coach() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer traegt die Aktiv-Rolle noch, wie waehrend einer laufenden
         // Session — der Reconcile-Pfad muss sie wirklich abnehmen, nicht nur
@@ -5005,6 +5436,7 @@ mod pg_tests {
     #[tokio::test]
     async fn reconcile_entfernt_die_rolle_nicht_bei_weiterer_offener_anfrage() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         // Nutzer 902 hat zwei Anfragen: die alte (6) ist fertig und haengt in
         // der Tabelle, die neue (7) laeuft noch. Die globale Aktiv-Rolle darf
@@ -5109,6 +5541,7 @@ mod pg_tests {
         // faellt aus dem EXISTS heraus — der Guard saehe die offene Session
         // nie und die Rolle wuerde faelschlich entfernt.
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         port.role_ids
             .lock()
@@ -5282,7 +5715,9 @@ mod pg_tests {
             coach_id: Some(12345),
             user_id: 904,
             voice_started_at: Some(now.timestamp() - 600),
+            voice_last_seen_at: None,
             request_id: 9,
+            completion_allowed: true,
         };
         let completed = coaching.complete_session(session, 12345).await;
         assert!(completed, "complete_session sollte greifen");
@@ -5894,4 +6329,21 @@ mod pg_tests {
         .expect("request status");
         assert_eq!(status, "matched");
     }
+
+    pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";
+
+    pub(super) async fn seed_launch_anchor(pool: &PgPool) {
+        sqlx::query(
+            "INSERT INTO coaching.launch_steps(step, started_at, done_at) VALUES ('launch', $1::timestamptz, $1::timestamptz)",
+        )
+        .bind(TEST_LAUNCH_AT)
+        .execute(pool)
+        .await
+        .expect("launch anchor");
+    }
+
+    mod deadline_tests;
+    mod flow_tests;
+    mod followup_tests;
+    mod launch_tests;
 }

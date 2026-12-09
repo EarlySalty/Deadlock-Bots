@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0c0c0b">
+  <title>Meine Clips | Community Clip Studio</title>
+  <link rel="icon" type="image/png" href="/brand/logo/favicon-64.png">
+  <link rel="stylesheet" href="/brand/tokens.css">
+  <link rel="stylesheet" href="/brand/ccs.css">
+  <link rel="stylesheet" href="self.css">
+  <script type="module" src="/brand/ccs-header.mjs"></script>
+  <script type="module" src="self.mjs"></script>
+</head>
+<body class="ccs" data-ccs-next="self" data-ccs-require-login="true">
+  <a href="#main" class="ccs-skip">Zum Inhalt springen</a>
+  <header class="ccs-global">
+    <div class="ccs-wrap">
+      <a class="ccs-brand" href="/"><img src="/brand/logo/logo-192.png" alt="" width="30" height="30"><span>Deutsche Deadlock Community</span></a>
+      <a class="ccs-home" href="/"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>Zur Community</a>
+    </div>
+  </header>
+  <div class="ccs-studio">
+    <div class="ccs-wrap">
+      <a class="ccs-studio-name" href="/community-clips/">Clip <b>Studio</b></a>
+      <nav class="ccs-tabs" aria-label="Clip Studio">
+        <a href="/community-clips/">Übersicht</a>
+        <a href="/community-clips/submit/">Einreichen</a>
+        <a href="/community-clips/vote/">Abstimmung</a>
+        <a href="/community-clips/self/" aria-current="page">Meine Clips</a>
+      </nav>
+      <div class="ccs-account" data-ccs-account data-state="loading" aria-live="polite"></div>
+    </div>
+  </div>
+  <main id="main" class="ccs-main">
+    <div class="ccs-wrap ccs-narrow">
+      <div class="ccs-head">
+        <h1>Meine Clips</h1>
+        <p>Deine Clips und Freigaben. Zurückziehen geht jederzeit.</p>
+      </div>
+      <p id="status" class="ccs-status" role="status" aria-live="polite">Einen Moment …</p>
+      <section id="clips" aria-labelledby="clips-title" hidden>
+        <h2 id="clips-title" class="ccs-section-title">Clips</h2>
+        <ul class="ccs-rows" id="clip-rows"></ul>
+      </section>
+      <section id="grants" aria-labelledby="grants-title" hidden>
+        <h2 id="grants-title" class="ccs-section-title">Freigaben</h2>
+        <ul class="ccs-rows" id="grant-rows"></ul>
+      </section>
+      <div id="empty" class="ccs-empty" hidden>
+        <strong>Noch keine Clips</strong>
+        <p>Reich deinen ersten Clip ein, dann taucht er hier auf.</p>
+        <a class="ccs-btn" href="/community-clips/submit/">Clip einreichen</a>
+      </div>
+      <p class="ccs-strip"><span>Ein Widerruf ist keine Bestätigung einer Löschung auf externen Plattformen.</span><a class="ccs-link" href="/community-clips/privacy/">Daten und Rechte</a></p>
+    </div>
+  </main>
+  <footer class="ccs-foot">
+    <div class="ccs-wrap">
+      <span>Deutsche Deadlock Community · Clip Studio</span>
+      <nav aria-label="Rechtliches">
+        <a href="/twitch/impressum">Impressum</a>
+        <a href="/twitch/datenschutz">Datenschutz</a>
+        <a href="/community-clips/privacy/">Daten und Rechte</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

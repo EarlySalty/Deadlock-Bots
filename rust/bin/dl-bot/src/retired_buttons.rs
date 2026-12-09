@@ -38,6 +38,7 @@ pub fn register(router: &mut InteractionRouter, pool: PgPool) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use std::time::Duration;
 
     use dl_discord::dm_gate::DM_OPTOUT_FAILED;
@@ -79,6 +80,93 @@ mod tests {
                 "{custom_id}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+    async fn legacy_never_buttons_persist_global_optout_for_clicking_user() {
+        use dl_discord::dm_gate::{
+            check_dm_allowed, DmError, DmIntent, DM_OPTIN_CONFIRMATION, DM_OPTIN_CUSTOM_ID,
+            DM_OPTOUT_CONFIRMATION,
+        };
+
+        let db = dl_central_db::test_pool()
+            .await
+            .expect("private migrated database");
+        let pool = db.pool();
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)))
+            .ok();
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("register suppression policy");
+        let mut router = InteractionRouter::new();
+        dl_discord::dm_gate::register(&mut router, pool.clone());
+        register(&mut router, pool.clone());
+        for (user_id, custom_id) in [
+            (5001, "voice_pair:never"),
+            (5002, "voice_mate:never"),
+            (5003, "solo_lfg:never:123:9999"),
+        ] {
+            assert!(!dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
+            let reply = router
+                .resolve_component(custom_id)
+                .expect("legacy button route")
+                .handle(BridgeInteraction {
+                    custom_id: custom_id.to_owned(),
+                    user_id,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(reply.content.as_deref(), Some(DM_OPTOUT_CONFIRMATION));
+            assert!(reply
+                .components
+                .unwrap()
+                .to_string()
+                .contains(DM_OPTIN_CUSTOM_ID));
+            assert!(dl_central_db::is_dm_opted_out(pool, user_id).await.unwrap());
+            assert!(matches!(
+                check_dm_allowed(
+                    Some(pool),
+                    user_id,
+                    DmIntent::Proactive("ccs_creator_notify")
+                )
+                .await,
+                Err(DmError::OptedOut)
+            ));
+            check_dm_allowed(Some(pool), user_id, DmIntent::Reply)
+                .await
+                .expect("user-requested reply stays available");
+        }
+        assert!(!dl_central_db::is_dm_opted_out(pool, 9999).await.unwrap());
+        let ordinary = router
+            .resolve_component("voice_mate:comment:42")
+            .unwrap()
+            .handle(BridgeInteraction {
+                custom_id: "voice_mate:comment:42".into(),
+                user_id: 5004,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(ordinary.content.as_deref(), Some(RETIRED_HINT));
+        assert!(!dl_central_db::is_dm_opted_out(pool, 5004).await.unwrap());
+        let generation = dl_central_db::dm_optout::consent_generation(pool, 5001)
+            .await
+            .unwrap()
+            .unwrap();
+        let undo_id = format!("{DM_OPTIN_CUSTOM_ID}:{generation}");
+        let undo = router
+            .resolve_component(&undo_id)
+            .unwrap()
+            .handle(BridgeInteraction {
+                custom_id: undo_id,
+                user_id: 5001,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(undo.content.as_deref(), Some(DM_OPTIN_CONFIRMATION));
+        assert!(!dl_central_db::is_dm_opted_out(pool, 5001).await.unwrap());
+        assert!(dl_central_db::is_dm_opted_out(pool, 5002).await.unwrap());
+        assert!(dl_central_db::is_dm_opted_out(pool, 5003).await.unwrap());
     }
 
     #[tokio::test]

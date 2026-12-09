@@ -621,7 +621,10 @@ mod tests {
             system: "sys".into(),
             messages: vec![super::super::types::Message {
                 role: super::super::types::Role::User,
-                content: vec![super::super::types::ContentBlock::Text { text: "hi".into() }],
+                content: vec![super::super::types::ContentBlock::Text {
+                    text: "hi".into(),
+                    cache_control: None,
+                }],
             }],
             tools: Vec::new(),
             max_tokens: None,
@@ -640,7 +643,8 @@ mod tests {
         assert_eq!(
             response.content,
             vec![super::super::types::ContentBlock::Text {
-                text: "leak=0 max=833 file=1 settings=[] prompt_last=1".into()
+                text: "leak=0 max=833 file=1 settings=[] prompt_last=1".into(),
+                cache_control: None,
             }]
         );
         assert_eq!(response.usage.map(|u| u.input_tokens), Some(5));

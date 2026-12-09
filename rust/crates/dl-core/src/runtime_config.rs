@@ -30,6 +30,10 @@ const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TI
 pub const SUPPORTER_REQUEST_TIMEOUT_MS_RANGE: RangeInclusive<u64> =
     SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS..=60_000;
 pub const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub const COACHING_DEFAULT_UPLOAD_TIMEOUT_MS: u64 = 60_000;
+pub const COACHING_UPLOAD_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 5_000..=120_000;
+pub const COACHING_DEFAULT_PRECHECK_TIMEOUT_MS: u64 = 3_000;
+pub const COACHING_PRECHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=10_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
@@ -50,6 +54,10 @@ pub const BRAIN_IMAGE_MAX_DOWNLOAD_BYTES_RANGE: RangeInclusive<u64> = 1..=i64::M
 pub const BRAIN_IMAGE_MAX_EDGE_RANGE: RangeInclusive<u64> = 384..=12_000;
 pub const PRESENCE_STATUS_MAX_CHARS: usize = 128;
 pub const TWITCH_TIMEOUT_SECONDS_RANGE: RangeInclusive<f64> = 0.5..=3600.0;
+const PUG_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=120;
+pub const TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
+pub const SCRIM_LOBBY_WAIT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
+pub const SCRIM_CARD_POST_STALE_SECONDS_RANGE: RangeInclusive<u64> = 30..=3600;
 pub const UNIT_INTERVAL_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 pub const MATCHER_THRESHOLD_RANGE: RangeInclusive<i64> = 0..=100;
 pub const MATCHER_MAX_AI_PER_SCAN_RANGE: RangeInclusive<u64> = 0..=1000;
@@ -200,6 +208,8 @@ section!(BridgeOptions {
     twitch_timeout_seconds: f64 => "TWITCH_INTERNAL_API_TIMEOUT_SEC",
     twitch_allow_non_loopback: bool => "TWITCH_INTERNAL_API_ALLOW_NON_LOOPBACK",
     turnier_api_url: String => "TURNIER_INTERNAL_API_BASE_URL",
+    pug_api_timeout_seconds: u64 => "TURNIER_PUG_API_TIMEOUT_SECONDS",
+    turnier_lobby_api_timeout_seconds: u64 => "TURNIER_LOBBY_API_TIMEOUT_SECONDS",
     website_api_url: String => "WEBSITE_API_BASE",
     matcher_enabled: bool => "STREAMER_LINK_ENABLED",
     matcher_guild_id: u64 => "STREAMER_GUILD_ID",
@@ -247,6 +257,19 @@ section!(WebOptions {
     tierlist_refresh: bool => "DL_TIERLIST_REFRESH",
 });
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoachingRecipientMode {
+    FutureOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CoachingRecipientAllowlist {
+    Ids(Vec<u64>),
+    Mode(CoachingRecipientMode),
+}
+
 section!(CommunityOptions {
     steam_voice_nudge: bool => "DL_STEAM_VOICE_NUDGE_ENABLED",
     lfg_forum_cutover: bool => "DL_LFG_FORUM_CUTOVER",
@@ -259,6 +282,13 @@ section!(CommunityOptions {
     scrim_visible_vcs: bool => "DL_SCRIM_VISIBLE_VCS_ENABLED",
     scrim_category_id: u64 => "DL_SCRIM_VISIBLE_VCS_CATEGORY_ID",
     scrim_lagebild: bool => "DL_SCRIM_LAGEBILD_ENABLED",
+    scrim_lobby_create_timeout_seconds: u64 => "DL_SCRIM_LOBBY_CREATE_TIMEOUT_SECONDS",
+    scrim_lobby_late_create_grace_seconds: u64 => "DL_SCRIM_LOBBY_LATE_CREATE_GRACE_SECONDS",
+    scrim_lobby_invite_timeout_seconds: u64 => "DL_SCRIM_LOBBY_INVITE_TIMEOUT_SECONDS",
+    scrim_lobby_spectator_timeout_seconds: u64 => "DL_SCRIM_LOBBY_SPECTATOR_TIMEOUT_SECONDS",
+    scrim_lobby_leave_timeout_seconds: u64 => "DL_SCRIM_LOBBY_LEAVE_TIMEOUT_SECONDS",
+    scrim_result_timeout_seconds: u64 => "DL_SCRIM_RESULT_TIMEOUT_SECONDS",
+    scrim_card_post_stale_seconds: u64 => "DL_SCRIM_CARD_POST_STALE_SECONDS",
     player_finder: bool => "PLAYER_FINDER_ENABLED",
     lfg_freetext: bool => "DL_LFG_FREITEXT_ENABLED",
     lfg_freetext_channel_id: u64 => "DL_LFG_FREITEXT_CHANNEL_ID",
@@ -288,6 +318,10 @@ section!(CommunityOptions {
     supporter_twitch_api_base: String,
     supporter_request_timeout_ms: u64,
     supporter_tiers_eur: Vec<u64>,
+    coaching_upload_timeout_ms: u64,
+    coaching_precheck_timeout_ms: u64,
+    coaching_recipient_allowlist: CoachingRecipientAllowlist,
+    coaching_takeaway_reminder_enabled: bool,
 });
 
 section!(ModerationOptions {
@@ -334,6 +368,44 @@ section!(AiOptions {
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 });
 
+section!(CommunityClipsOptions {
+    enabled: bool => "COMMUNITY_CLIPS_ENABLED",
+    web_submissions_enabled: bool => "COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED",
+    editorial_host_approved: bool => "COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED",
+    hash_lookup_approved: bool => "COMMUNITY_CLIPS_HASH_LOOKUP_APPROVED",
+    twitch_import_approved: bool => "COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED",
+    guild_id: u64 => "COMMUNITY_CLIPS_GUILD_ID",
+    read_role_ids: Vec<u64> => "COMMUNITY_CLIPS_READ_ROLE_IDS",
+    storage_root: PathBuf => "COMMUNITY_CLIPS_STORAGE_ROOT",
+    max_upload_bytes: u64 => "COMMUNITY_CLIPS_MAX_UPLOAD_BYTES",
+    max_zip_bytes: u64 => "COMMUNITY_CLIPS_MAX_ZIP_BYTES",
+    guild_quota_bytes: u64 => "COMMUNITY_CLIPS_GUILD_QUOTA_BYTES",
+    global_quota_bytes: u64 => "COMMUNITY_CLIPS_GLOBAL_QUOTA_BYTES",
+    disk_reserve_bytes: u64 => "COMMUNITY_CLIPS_DISK_RESERVE_BYTES",
+    worker_slots: u64 => "COMMUNITY_CLIPS_WORKER_SLOTS",
+    orphan_ttl_seconds: u64 => "COMMUNITY_CLIPS_ORPHAN_TTL_SECONDS",
+    upload_ttl_seconds: u64 => "COMMUNITY_CLIPS_UPLOAD_TTL_SECONDS",
+    probe_timeout_seconds: u64 => "COMMUNITY_CLIPS_PROBE_TIMEOUT_SECONDS",
+    hash_report_max_age_seconds: u64 => "COMMUNITY_CLIPS_HASH_REPORT_MAX_AGE_SECONDS",
+    provider_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_PROVIDER_CONNECT_TIMEOUT_MS",
+    provider_request_timeout_ms: u64 => "COMMUNITY_CLIPS_PROVIDER_REQUEST_TIMEOUT_MS",
+    ingress_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_INGRESS_CONNECT_TIMEOUT_MS",
+    ingress_request_timeout_ms: u64 => "COMMUNITY_CLIPS_INGRESS_REQUEST_TIMEOUT_MS",
+    scan_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_SCAN_CONNECT_TIMEOUT_MS",
+    scan_request_timeout_ms: u64 => "COMMUNITY_CLIPS_SCAN_REQUEST_TIMEOUT_MS",
+    slot_wait_ms: u64 => "COMMUNITY_CLIPS_SLOT_WAIT_MS",
+    export_request_timeout_ms: u64 => "COMMUNITY_CLIPS_EXPORT_REQUEST_TIMEOUT_MS",
+    outbox_delivery_timeout_ms: u64 => "COMMUNITY_CLIPS_OUTBOX_DELIVERY_TIMEOUT_MS",
+    membership_lookup_timeout_ms: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS",
+    membership_cache_seconds: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS",
+    allowed_origins: Vec<String> => "COMMUNITY_CLIPS_ALLOWED_ORIGINS",
+    user_origin: String => "COMMUNITY_CLIPS_USER_ORIGIN",
+    user_bind: String => "COMMUNITY_CLIPS_USER_BIND",
+    admin_origin: String => "COMMUNITY_CLIPS_ADMIN_ORIGIN",
+    admin_bind: String => "COMMUNITY_CLIPS_ADMIN_BIND",
+    oauth_relay: String => "COMMUNITY_CLIPS_OAUTH_RELAY",
+});
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -344,6 +416,7 @@ pub struct RuntimeConfig {
     pub community: CommunityOptions,
     pub moderation: ModerationOptions,
     pub ai: AiOptions,
+    pub community_clips: CommunityClipsOptions,
 }
 
 impl RuntimeConfig {
@@ -356,6 +429,7 @@ impl RuntimeConfig {
             .or_else(|| self.community.lookup(key))
             .or_else(|| self.moderation.lookup(key))
             .or_else(|| self.ai.lookup(key))
+            .or_else(|| self.community_clips.lookup(key))
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
@@ -450,6 +524,14 @@ impl RuntimeConfig {
                 .supporter_tiers_eur
                 .as_deref()
                 .is_some_and(|tiers| !supporter_tiers_valid(tiers))
+            || self
+                .community
+                .coaching_upload_timeout_ms
+                .is_some_and(|ms| !COACHING_UPLOAD_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .community
+                .coaching_precheck_timeout_ms
+                .is_some_and(|ms| !COACHING_PRECHECK_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -594,8 +676,31 @@ impl RuntimeConfig {
             !value.is_finite() || !TWITCH_TIMEOUT_SECONDS_RANGE.contains(&value)
         }) || self
             .bridges
-            .matcher_fuzzy_floor
-            .is_some_and(|value| !value.is_finite() || !UNIT_INTERVAL_RANGE.contains(&value))
+            .pug_api_timeout_seconds
+            .is_some_and(|value| !PUG_API_TIMEOUT_SECONDS_RANGE.contains(&value))
+            || self
+                .bridges
+                .turnier_lobby_api_timeout_seconds
+                .is_some_and(|value| !TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE.contains(&value))
+            || [
+                self.community.scrim_lobby_create_timeout_seconds,
+                self.community.scrim_lobby_late_create_grace_seconds,
+                self.community.scrim_lobby_invite_timeout_seconds,
+                self.community.scrim_lobby_spectator_timeout_seconds,
+                self.community.scrim_lobby_leave_timeout_seconds,
+                self.community.scrim_result_timeout_seconds,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| !SCRIM_LOBBY_WAIT_SECONDS_RANGE.contains(&value))
+            || self
+                .community
+                .scrim_card_post_stale_seconds
+                .is_some_and(|value| !SCRIM_CARD_POST_STALE_SECONDS_RANGE.contains(&value))
+            || self
+                .bridges
+                .matcher_fuzzy_floor
+                .is_some_and(|value| !value.is_finite() || !UNIT_INTERVAL_RANGE.contains(&value))
             || self
                 .bridges
                 .matcher_max_ai_per_scan
@@ -664,6 +769,13 @@ impl RuntimeConfig {
         .flatten()
         {
             if list.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
+                return Err(invalid());
+            }
+        }
+        if let Some(CoachingRecipientAllowlist::Ids(ids)) =
+            &self.community.coaching_recipient_allowlist
+        {
+            if ids.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
                 return Err(invalid());
             }
         }
@@ -853,16 +965,23 @@ impl BotConfig {
     }
 }
 
-/// Nur bestehende Infisical-Zugangswerte dürfen aus dem Secret-Bootstrap kommen.
-/// Unbekannte Namen sind keine heimlichen Betriebs-ENV-Overrides.
 pub fn secret_value(key: &str) -> Option<String> {
     match key {
-        "DISCORD_BRAIN_CLIENT_TOKEN" | "DISCORD_PUBLIC_FACTS_TOKEN" => {
-            crate::token_snapshot::value(key)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        }
+        "DISCORD_BRAIN_CLIENT_TOKEN"
+        | "DISCORD_PUBLIC_FACTS_TOKEN"
+        | "COMMUNITY_CLIPS_SOURCE_SERVICE_TOKEN"
+        | "COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN"
+        | "COMMUNITY_CLIPS_PUBLISH_SERVICE_TOKEN"
+        | "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY"
+        | "CCS_WEB_RECEIPT_SIGNING_KEY"
+        | "CCS_WEB_INTENT_KEYS"
+        | "CCS_YOUTUBE_TOKEN_KEYS"
+        | "GOOGLE_OAUTH_ID"
+        | "GOOGLE_CLIENT_SECRET"
+        | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         "DISCORD_TOKEN"
         | "DISCORD_TOKEN_RANKED"
         | "CHANGELOG_API_TOKEN"
@@ -916,6 +1035,43 @@ pub fn lookup(key: &str) -> Option<String> {
 #[cfg(test)]
 mod discord_brain_daily_limit_tests {
     use crate::bot_config::BotConfig;
+
+    #[test]
+    fn community_clips_keys_come_from_their_toml_section_and_secrets_never_from_it() {
+        let config = BotConfig::parse(
+            "schema_version=1\n[runtime.community_clips]\nenabled=true\nguild_id=1289721245281292288\nread_role_ids=[111,222]\nallowed_origins=[\"https://a.example\",\"https://b.example\"]\nuser_bind=\"127.0.0.1:8790\"\nprobe_timeout_seconds=30\n",
+        )
+        .expect("Synthetische Betriebskonfiguration");
+        for (key, value) in [
+            ("COMMUNITY_CLIPS_ENABLED", "1"),
+            ("COMMUNITY_CLIPS_GUILD_ID", "1289721245281292288"),
+            ("COMMUNITY_CLIPS_READ_ROLE_IDS", "111,222"),
+            (
+                "COMMUNITY_CLIPS_ALLOWED_ORIGINS",
+                "https://a.example,https://b.example",
+            ),
+            ("COMMUNITY_CLIPS_USER_BIND", "127.0.0.1:8790"),
+            ("COMMUNITY_CLIPS_PROBE_TIMEOUT_SECONDS", "30"),
+        ] {
+            assert_eq!(config.runtime_value(key).as_deref(), Some(value), "{key}");
+        }
+        assert!(BotConfig::parse(
+            "schema_version=1\n[runtime.community_clips]\nmedia_signing_key=\"x\"\n"
+        )
+        .is_err());
+        for key in [
+            "COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN",
+            "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY",
+            "CCS_WEB_RECEIPT_SIGNING_KEY",
+            "CCS_WEB_INTENT_KEYS",
+            "CCS_YOUTUBE_TOKEN_KEYS",
+            "GOOGLE_OAUTH_ID",
+            "GOOGLE_CLIENT_SECRET",
+            "VIRUSTOTAL_API_KEY",
+        ] {
+            assert_eq!(config.runtime_value(key), None, "{key}");
+        }
+    }
 
     #[test]
     fn tagesgrenze_kommt_aus_dem_ai_abschnitt_der_toml_konfiguration() {
@@ -1008,6 +1164,144 @@ mod discord_brain_secret_tests {
             Some("fixture-general")
         );
         assert!(super::secret_value("RUST_LOG").is_none());
+    }
+}
+
+#[cfg(test)]
+mod pug_api_timeout_tests {
+    use crate::bot_config::BotConfig;
+
+    #[test]
+    fn pug_timeout_is_optional_and_bounded() {
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        assert_eq!(
+            config.runtime_value("TURNIER_PUG_API_TIMEOUT_SECONDS"),
+            None
+        );
+
+        for value in ["1", "120"] {
+            let config = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\npug_api_timeout_seconds={value}"
+            ))
+            .expect("valid PUG API timeout");
+            assert_eq!(
+                config
+                    .runtime_value("TURNIER_PUG_API_TIMEOUT_SECONDS")
+                    .as_deref(),
+                Some(value)
+            );
+        }
+
+        for value in ["0", "121", "-1", "1.5", "''", "null"] {
+            let result = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\npug_api_timeout_seconds={value}"
+            ));
+            assert!(result.is_err(), "unexpectedly accepted {value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod turnier_lobby_api_timeout_tests {
+    use crate::bot_config::BotConfig;
+
+    #[test]
+    fn turnier_lobby_timeout_is_optional_and_bounded() {
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        assert_eq!(
+            config.runtime_value("TURNIER_LOBBY_API_TIMEOUT_SECONDS"),
+            None
+        );
+
+        for value in ["1", "600"] {
+            let config = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\nturnier_lobby_api_timeout_seconds={value}"
+            ))
+            .expect("valid lobby API timeout");
+            assert_eq!(
+                config
+                    .runtime_value("TURNIER_LOBBY_API_TIMEOUT_SECONDS")
+                    .as_deref(),
+                Some(value)
+            );
+        }
+
+        for value in ["0", "601", "-1", "1.5", "''", "null"] {
+            let result = BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.bridges]\nturnier_lobby_api_timeout_seconds={value}"
+            ));
+            assert!(result.is_err(), "unexpectedly accepted {value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scrim_lobby_timeout_tests {
+    use crate::bot_config::{BotConfig, BotConfigError};
+
+    const WAIT_KEYS: [(&str, &str); 6] = [
+        (
+            "scrim_lobby_create_timeout_seconds",
+            "DL_SCRIM_LOBBY_CREATE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_late_create_grace_seconds",
+            "DL_SCRIM_LOBBY_LATE_CREATE_GRACE_SECONDS",
+        ),
+        (
+            "scrim_lobby_invite_timeout_seconds",
+            "DL_SCRIM_LOBBY_INVITE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_spectator_timeout_seconds",
+            "DL_SCRIM_LOBBY_SPECTATOR_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_lobby_leave_timeout_seconds",
+            "DL_SCRIM_LOBBY_LEAVE_TIMEOUT_SECONDS",
+        ),
+        (
+            "scrim_result_timeout_seconds",
+            "DL_SCRIM_RESULT_TIMEOUT_SECONDS",
+        ),
+    ];
+
+    fn parse(field: &str, value: &str) -> Result<BotConfig, BotConfigError> {
+        BotConfig::parse(&format!(
+            "schema_version=1\n[runtime.community]\n{field}={value}"
+        ))
+    }
+
+    #[test]
+    fn scrim_lobby_waits_are_optional_and_bounded() {
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        for (_, key) in WAIT_KEYS {
+            assert_eq!(config.runtime_value(key), None);
+        }
+        for (field, key) in WAIT_KEYS {
+            for value in ["1", "600"] {
+                let config = parse(field, value).expect("valid scrim wait");
+                assert_eq!(config.runtime_value(key).as_deref(), Some(value));
+            }
+            for value in ["0", "601", "-1", "1.5", "''", "null"] {
+                assert!(parse(field, value).is_err(), "{field} accepted {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrim_card_post_stale_bound_is_optional_and_bounded() {
+        let field = "scrim_card_post_stale_seconds";
+        let key = "DL_SCRIM_CARD_POST_STALE_SECONDS";
+        let config = BotConfig::parse("schema_version=1").expect("default bot config");
+        assert_eq!(config.runtime_value(key), None);
+        for value in ["30", "3600"] {
+            let config = parse(field, value).expect("valid card post bound");
+            assert_eq!(config.runtime_value(key).as_deref(), Some(value));
+        }
+        for value in ["29", "3601", "-1", "1.5", "''", "null"] {
+            assert!(parse(field, value).is_err(), "{field} accepted {value}");
+        }
     }
 }
 
@@ -1121,7 +1415,6 @@ mod supporter_bound_tests {
                 "supporter_request_timeout_ms={}",
                 SUPPORTER_REQUEST_TIMEOUT_MS_RANGE.end() + 1
             ),
-            "supporter_plus_monthly_cents=300".to_owned(),
             "supporter_steam_api_base='http://127.0.0.1:8783'".to_owned(),
             "supporter_twitch_api_base='http://127.0.0.1:8769/x'".to_owned(),
             "supporter_twitch_api_base='https://example.com'".to_owned(),
@@ -1140,5 +1433,35 @@ mod supporter_bound_tests {
         for line in &rejected {
             assert!(!parse(line), "{line}");
         }
+    }
+
+    #[test]
+    fn coaching_werte_haben_ober_und_untergrenzen() {
+        for (key, range) in [
+            (
+                "coaching_upload_timeout_ms",
+                COACHING_UPLOAD_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "coaching_precheck_timeout_ms",
+                COACHING_PRECHECK_TIMEOUT_MS_RANGE,
+            ),
+        ] {
+            assert!(parse(&format!("{key}={}", range.start())), "{key}");
+            assert!(parse(&format!("{key}={}", range.end())), "{key}");
+            assert!(!parse(&format!("{key}={}", range.start() - 1)), "{key}");
+            assert!(!parse(&format!("{key}={}", range.end() + 1)), "{key}");
+        }
+        assert!(parse("coaching_recipient_allowlist=[]"));
+        assert!(parse("coaching_recipient_allowlist=[292362192219668480]"));
+        assert!(!parse("coaching_recipient_allowlist=[0]"));
+        assert!(parse("coaching_recipient_allowlist=\"future_only\""));
+        assert!(!parse("coaching_recipient_allowlist=\"all\""));
+        assert!(!parse("coaching_recipient_allowlist=\"\""));
+        assert!(!parse("coaching_recipient_allowlist=true"));
+        assert!(!parse("coaching_recipient_allowlist=[\"future_only\"]"));
+        assert!(parse("coaching_takeaway_reminder_enabled=true"));
+        assert!(parse("coaching_takeaway_reminder_enabled=false"));
+        assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));
     }
 }
