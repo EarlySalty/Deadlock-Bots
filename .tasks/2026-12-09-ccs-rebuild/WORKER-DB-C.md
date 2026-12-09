@@ -151,3 +151,29 @@ Checks: compile check of dl-bot, dl-clip-studio, dl-core with tests clean; rustf
 - Screenshots (Moli, 26 page/state combinations at 390/1280/2560, 78 shots, no horizontal overflow): /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots-polish. Contact sheets: /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/sheets.
 - produkt.mjs ccs-bots against the preview: all combinations OK, 0 missing.
 - Open: Moli paints the primary button on the vote page in two tones. Probes show the cause is the brand menu rail (`/brand/nav.js`, `.brand-elevator-call`): its outer box-shadow together with `transform: translateY(-50%)` bleeds into the paint. Removing either one makes the artifact disappear (probes f and g in the scratchpad). The rail lives in dl-brand and is outside this branch. A check in Chrome is still open.
+
+## Gate round 3 fix
+
+Brief: FIX-GATE-R3.md. Ledger: 72 lines (round 3) in ~/.claude/gate-learning/ledger.jsonl. Ursache block: AUDIT-2026-12-09.md, last section.
+
+- 1, 2: fuer-kritiker.mjs gave the server 25 s, the incremental dl-bot debug build needs about 111 s. Start window now 600 s including the build, stderr tail in the error (claude-config `tools/sichtpruefung/fuer-kritiker.mjs`).
+- 23, 24, 45: outbox lifetime. Migration `20261209150000_clip_studio_outbox_lifetime.sql` (first_due_at, failed_at, index). Bounds from runtime config `CLIP_STUDIO_JOB_MAX_ATTEMPTS` (1000), `CLIP_STUDIO_JOB_MAX_AGE_SECONDS` (7 d), `CLIP_STUDIO_POST_MAX_AGE_SECONDS` (24 h). Past the bound a job is finalized (media job rejects the clip with `processing_failed`, upload and visibility jobs fail the publication) and marked failed; Discord posts past their limit are dropped. Owner sees them under "Abgebrochene Hintergrundaufgaben" in the settings. Cleanup uses the same bound.
+- 26: every enqueue runs inside the state-change transaction (`outbox::enqueue_now`): publication create, mark_failed, begin_public, clip insert, set_media, settings channel change.
+- 30: mark_cleaned keeps failure_reason.
+- 33: video_id stored as soon as TB reports it; cleanup deletes by video_id or by publication_id (new `DELETE /internal/ccs/youtube/uploads/{publication_id}` in CONTRACT-TB section B).
+- 22, 31, 34, 39, 40, 60: one helper (`public_credit_name`, `shown_credit_name`, "Ohne Namensnennung"); export file names, credits.csv, manifest (`credit_hidden`), cut notes, description template, checklist text, order and publish views, team notify; SQL `btrim` rule matches Rust.
+- 21, 42: retention keeps media while a publication is pending or a project is not final. 43: set_items uses `usable_clip()`.
+- 25, 46: only `media.<ext>` counts as staged; the work dir is cleared before each download attempt.
+- 27, 48: CONTRACT-TB states include going_public, time-based give-up, outbox bounds, processing_failed reason.
+- 28, 32: download attribute removed.
+- 29, 49: Meine Clips rows show poster, source link, note, date, duration; no raw ids in member pages.
+- 35: "Projekt wieder öffnen" (POST /projects/{id}/reopen, only without an active publication); publish page and regate_failed text point to it.
+- 36: unknown stored ids stay as their own option; without guild cache the page shows a notice, the button is disabled and the API answers 503.
+- 37, 47: docs/community-clips-externe-routen.md has the Caddy (5b9efc2) and Website (66127cf) evidence, linked from docs/community-clips-berechtigungen.md.
+- 38: size 0 gets 400 "Die Datei ist leer…". 41: privacy registry lists the new columns. 44: startup reconciles the submit panel once. 50: hero action per session state.
+- LOW: 51 (old panels retired), 52/59 (shared HTTP client builder), 53 (Meine Clips nav for any session), 54 (title strips < >), 55, 56 (vote link from public_origin), 57 (chunk from server), 58 (sweep uses latest activity of the pair).
+- Finding 70: the open points in "Gate round 1"/"2" about TB list/withdraw routes, thumbnail upload and the brand rail gutter are superseded by WORKER-DB-D.md and the UI polish section.
+
+Checks: cargo check and clippy (dl-bot with ccs-preview, dl-clip-studio, dl-core, with tests) clean; rustfmt on touched files; no sqlx macros, so no offline data change.
+- Visual: fuer-kritiker.mjs on a clean detached worktree of HEAD (the branch worktree carries a foreign uncommitted WORKER-TB-B.md): STATUS geprueft, product walk 42 combinations, 0 violations (one 390 px overlap on Meine Clips found and fixed in fbcf54a3). Moli shots 390/1280/2560, 21 page/state combinations, 63 shots, no horizontal overflow: /tmp/claude-1000/-home-nathanael-repos-Deadlock-Bots/5b87eb54-d4b2-4f6e-82ec-d677c84cb0e2/scratchpad/shots-r3 (timings.json).
+- Note: a cold dl-bot build in a fresh worktree takes about 11 min, longer than the 600 s start window; the gate runs warm in the branch worktree.
