@@ -146,3 +146,23 @@ Self-review against the Deadlock-Bots round 2 classes:
 - Files moved before DB commit, external state before local CAS: no such path in TB code (no file moves; the YouTube visibility/delete endpoints hold no local state). No change.
 
 Proof: clippy with `-D warnings`, `SQLX_OFFLINE=true`, all targets of tb-config, tb-social-media, tb-dashboard-api, tb-bot, tb-dashboard: exit 0. rustfmt on touched files. dashboard_v2 `tsc --noEmit` and `npm run build`: exit 0. No test suites (user decision).
+
+## Gate round 2 fix
+
+Commits on feat/ccs-rebuild (pushed, head 69b2857b7): fb7b12bf7, 800863662, aa5e24a31, 69b2857b7. claude-config: 0d7adc4, dd88ae5, 886787d (local on main, not pushed; 886787d restores the website target of the foreign commit 42e6ca2 that dd88ae5 had overwritten, net diff against 42e6ca2 is three uplink lines).
+
+- 1, 2: ziele.json uplink deckt now covers ClipCard.tsx, PipelineClips.tsx, api/communityClips.ts and the deleted website/clips sources; produkt page community-clips deckt api/communityClips; stale beleg points to auth/level.rs `impl<S> FromRequestParts<S> for DashboardAuthLevel`; community-clips API states per session added. fuer-kritiker: STATUS geprueft, 12 images 0 findings, /home/nathanael/.claude/sichtpruefung/uplink-20261209-192149 (community-clips 390/1440 looked at). The visual run exposed that the rebuilt page showed "Das hat nicht geklappt" in preview/public tour; 69b2857b7 restores the preview notice.
+- 3, 4, 5, 6, 11: contest page removed from the website build and sources, /clips and /clips/* permanent redirect to /community-clips/ in the ops Caddy file and its test, /clips dropped from ALLOWED_NEXT_PREFIXES, TWITCH_PATH_MIGRATION.md and LANGUAGES-AND-DOMAINS.md updated.
+- 7: invalid_grant (Denied or 401) marks needs_reauth; jobs stay pending within the time limit.
+- 8, 15: Community-Clips login detours restored with notices for non-partner, failure, rate limit, cancelled; YouTube callback returns abgebrochen/fehler/einrichtung; CCS state checked before generic error.
+- 9, 10, 13, 14, 23, 24: status endpoint returns status, first own-clips page and first pick page via tokio::join; opt-in data from a 30 s cache invalidated on consent and opt-out; page renders from one request with PageSkeleton, lists use initialData.
+- 16, 25: range_to clamped to server now with 10 min tolerance.
+- 17, 18, 22, 27: claim_id/claim_until on ccs_clip_pushes; every update guarded by state='pending' and claim_id; manual pick does not re-arm a claimed pending row; terminal states never overwritten.
+- 19, 37, 41: fetch_window reports completeness; window halves down to 1 h; ongoing window read in slices; covered_until and historical slices advance only to what was read.
+- 20: refused auto push pauses the streamer with stop_reason only while the snapshot has no consent; probe success resumes; dashboard shows the stopped state.
+- 21: refresh persistence and reauth marking guarded by channel_id plus connected_at.
+- 12, 26: fresh_schema_snapshot.txt regenerated with UPDATE_SCHEMA_SNAPSHOT=1 (test binary run directly because the R7 hook misreads the session cwd).
+- 28/39 parentheses fixed; 29 nine dead strings removed; 31 720p hint text aligned; 33 base_url removed; 35 community_channel removed; 36/38 lease = max(upload timeout + broker media timeout + 5 min, 20 min), push lease = 2x request timeout + 60 s.
+- 30, 32, 34, 40 (LOW) left as is.
+
+Checks: clippy --all-targets -D warnings with SQLX_OFFLINE=true clean; rustfmt on touched files; dashboard tsc, build, eslint ok; website build ok. Timings: fuer-kritiker about 8 min per run. Open: product walk /twitch/analyse?tab=profile admin-berechtigt-nutzermodus hits the walk deadline (page untouched by this branch, reproducible twice); Moli pixel check only via preview fixtures, a logged-in check of the branch needs a deploy.
