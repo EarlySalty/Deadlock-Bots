@@ -170,6 +170,10 @@ pub struct Studio {
 pub type Shared = Arc<Studio>;
 
 impl Studio {
+    pub fn youtube_ready(&self) -> bool {
+        self.cfg.tb_api_base.is_some()
+    }
+
     pub fn guild_cached(&self) -> bool {
         self.adapter
             .cache()

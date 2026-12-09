@@ -22,6 +22,7 @@ const THUMBNAIL_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 const THUMBNAIL_STORED: [&str; 2] = ["jpg", "png"];
 pub const THUMBNAIL_MAX: u64 = 2 * 1024 * 1024;
 
+pub const YOUTUBE_PENDING: &str = "Die Veröffentlichung auf YouTube ist noch nicht freigeschaltet.";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UploadKind {
@@ -169,6 +170,9 @@ pub async fn start(
         required_action(request.kind),
         Bucket::Submit,
     )?;
+    if request.kind != UploadKind::Clip && !studio.youtube_ready() {
+        return Err(Fail::new(StatusCode::SERVICE_UNAVAILABLE, YOUTUBE_PENDING));
+    }
     if request.kind == UploadKind::Clip && !studio.settings().enabled {
         return Err(Fail::new(
             StatusCode::SERVICE_UNAVAILABLE,

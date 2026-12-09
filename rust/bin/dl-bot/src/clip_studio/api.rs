@@ -693,6 +693,12 @@ async fn create_publication(
     Json(body): Json<PublicationBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Publish, Bucket::Write).await?;
+    if !studio.youtube_ready() {
+        return Err(Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            upload::YOUTUBE_PENDING,
+        ));
+    }
     let owner = viewer.session.user_id;
     let thumbnail = match body
         .thumbnail_upload_id

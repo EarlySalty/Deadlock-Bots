@@ -263,6 +263,11 @@ pub async fn publish(
                     button class="ccs-btn ccs-btn-primary" { "Projekt wieder öffnen" }
                 }
             }
+        } @else if project.state == ProjectState::Completed.as_str() && retry && !ctx.studio.youtube_ready() {
+            section class="ccs-panel" {
+                h2 { "Veröffentlichung folgt" }
+                p class="ccs-callout" { "Die Veröffentlichung auf YouTube wird gerade freigeschaltet. Bis dahin lädst du das Schnittpaket im Projekt herunter." }
+            }
         } @else if project.state == ProjectState::Completed.as_str() && retry {
             section class="ccs-panel" {
                 h2 { "Fertiges Video hochladen" }
@@ -286,7 +291,7 @@ pub async fn publish(
         } @else if project.state == ProjectState::Open.as_str() {
             p class="ccs-callout" { "Schließe das Projekt zuerst ab." }
         }
-        @if let Some(url) = &ctx.studio.cfg.tb_dashboard_url {
+        @if let (Some(url), true) = (&ctx.studio.cfg.tb_dashboard_url, ctx.studio.youtube_ready()) {
             p class="ccs-meta" { "YouTube-Konto und Kanal verwaltest du im " a href=(url) { "Partner-Dashboard" } "." }
         }
     };
