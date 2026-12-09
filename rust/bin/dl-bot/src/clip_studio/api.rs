@@ -1039,6 +1039,7 @@ async fn cast_vote(
             tally.as_ref(),
             &choices,
             true,
+            &[],
         ))
         .toast("Deine Stimme ist gespeichert.")
         .done()

@@ -119,7 +119,9 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
                     form class="ccs-stack" data-upload="clip" data-finish=(api("/clips/upload")) {
                         input type="hidden" name="license_version" value=(version);
                         label for="clip-file" { "Videodatei" }
-                        input id="clip-file" type="file" name="file" required accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mkv";
+                        (fragments::file_picker("clip-file", html! {
+                            input id="clip-file" class="ccs-file-input" type="file" name="file" required accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mkv" aria-describedby="clip-file-name";
+                        }))
                         (hide_credit_box("hide-credit-file"))
                         (accept_box(settings.license_checkbox.as_deref(), "accept-file"))
                         progress class="ccs-progress" max="100" value="0" hidden {}
@@ -203,7 +205,15 @@ pub async fn vote(
                     .iter()
                     .map(|item| (item.clip_id, item.public_name()))
                     .collect();
-                fragments::vote_panel(&publication, tally.as_ref(), &choices, open)
+                let result = if open || tally.is_some() {
+                    Vec::new()
+                } else {
+                    match voting::result(&ctx.studio.pool, publication_id).await {
+                        Ok(result) => result,
+                        Err(error) => return ctx.fail(error),
+                    }
+                };
+                fragments::vote_panel(&publication, tally.as_ref(), &choices, open, &result)
             }
             Err(markup) => markup,
         };

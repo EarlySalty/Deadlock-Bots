@@ -252,8 +252,20 @@
     if (label) label.textContent = `${count} ausgewählt`
   }
 
+  function showFileName(input) {
+    const label = document.querySelector(`[data-file-name="${input.id}"]`)
+    if (!label) return
+    const file = input.files && input.files[0]
+    label.textContent = file ? file.name : 'Keine Datei ausgewählt'
+  }
+
   document.addEventListener('change', (event) => {
     if (event.target.name === 'ids[]') updateBulk()
+    if (event.target.type === 'file') showFileName(event.target)
+  })
+
+  document.addEventListener('reset', (event) => {
+    setTimeout(() => event.target.querySelectorAll('input[type=file]').forEach(showFileName))
   })
 
   async function refresh(el) {

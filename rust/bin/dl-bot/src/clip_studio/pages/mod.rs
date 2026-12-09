@@ -110,7 +110,7 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
                 div class="ccs-who" {
                     @match access {
                         Access::Anonymous => {
-                            a class="ccs-btn ccs-btn-primary" href=(login_url(here)) { "Mit Discord anmelden" }
+                            a class="ccs-btn ccs-btn-primary" href=(login_url(here)) { span class="ccs-long" { "Mit Discord anmelden" } span class="ccs-short" { "Anmelden" } }
                         }
                         _ => {
                             @if let Some(session) = access.session() {

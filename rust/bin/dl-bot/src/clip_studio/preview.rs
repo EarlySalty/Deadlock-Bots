@@ -162,10 +162,10 @@ fn guild_json() -> serde_json::Value {
         "preferred_locale": "de", "nsfw_level": 0, "stickers": [], "premium_progress_bar_enabled": false,
         "joined_at": "2025-01-01T00:00:00Z", "large": false, "member_count": 4, "voice_states": [],
         "members": [
-            member(OWNER, "Owner", &[]),
-            member(CUTTER, "Cutterin", &[CUTTER_ROLE]),
-            member(MODERATOR, "Moderator", &[MOD_ROLE]),
-            member(MEMBER, "Mitglied", &[]),
+            member(OWNER, "Jonas", &[]),
+            member(CUTTER, "Mara", &[CUTTER_ROLE]),
+            member(MODERATOR, "Deniz", &[MOD_ROLE]),
+            member(MEMBER, "Lena", &[]),
         ],
         "channels": [channel(700_000_000_000_000_001, "clip-einreichungen", 0),
                      channel(700_000_000_000_000_002, "ankündigungen", 1),
@@ -322,6 +322,32 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
     }
     let next = projects::create(pool, guild, "Woche 50", Some("Entwurf"), owner).await?;
     projects::set_items(pool, next.id, next.revision, &open).await?;
+    closed_vote(pool, &license).await
+}
+
+async fn closed_vote(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    let mut clips = Vec::new();
+    for (creator, name) in [(CUTTER, "doppel-kill"), (MODERATOR, "letzte-sekunde")] {
+        clips.push(clip(pool, creator, name, ClipState::Ready, license).await?);
+    }
+    let owner = id(OWNER);
+    let project = projects::create(pool, id(GUILD), "Woche 47", None, owner).await?;
+    let project = projects::set_items(pool, project.id, project.revision, &clips).await?;
+    let project = projects::complete(pool, project.id, project.revision, owner).await?;
+    let publication =
+        publications::create(pool, project.id, project.revision, "final/47.mp4", owner).await?;
+    let publication =
+        publications::set_uploaded(pool, publication.id, publication.revision, "preview47").await?;
+    let public_at = Utc::now() - chrono::Duration::days(10);
+    let publication =
+        publications::schedule(pool, publication.id, publication.revision, public_at).await?;
+    let publication =
+        publications::begin_public(pool, publication.id, publication.revision).await?;
+    let publication = publications::mark_public(pool, publication.id, public_at).await?;
+    let during = public_at + chrono::Duration::days(1);
+    for (voter, choice) in [(CUTTER, clips[1]), (MODERATOR, clips[1]), (OWNER, clips[0])] {
+        voting::cast(pool, publication.id, id(voter), choice, during).await?;
+    }
     Ok(())
 }
 
