@@ -21,7 +21,7 @@
 It runs these steps in order:
 
 1. Creates schema `clip_studio` with the 13 tables from PLAN section 3. The brief says 14, but the plan lists 13, and `opt_in_sync` is explicitly "not needed".
-2. Carries over the settings and the license text.
+2. Carries over the guild id and the three channel ids only (decisions 14 and 21, confirmed by the coordinator review). `enabled` is set to false.
 3. Drops the 3 scout recovery triggers.
 4. Removes the privacy registry rows for the dropped tables.
 5. Explicitly drops the 10 `clips` contest tables and `clips.protect_twitch_submitter_privacy()`.
@@ -60,19 +60,12 @@ The function bodies were also checked with a regex on `pg_proc.prosrc` against t
 | Source | Target |
 |---|---|
 | `guild_settings.guild_id::bigint` | `settings.guild_id` |
-| not carried (decision 14: the owner sets role ids anew) | `cutter_role_id`, `mod_role_id` stay NULL |
 | `discord_config` submit/announce/team channel ids (LEFT JOIN) | `submit_channel_id`, `announce_channel_id`, `team_channel_id` |
-| `community_name` | `community_name` |
-| `community_pitch` | `pitch` |
-| `invite_url` | `invite_url` |
-| `standard_hashtags` | `hashtags` |
-| `current_license_version` | `license_version` |
-| `enabled` | `enabled` |
-| `license_versions.wording` | `license_versions.text` |
-| `license_versions.wording_hash` | `license_versions.text_hash` |
-| `license_versions.approved_at` | `license_versions.created_at` (COALESCE now()) |
+| constant `false` | `enabled` (the studio stays off until the owner sets roles and reconnects YouTube) |
 
-Only the license version that the guild currently uses is carried over. The migration raises in two cases:
+Not carried over: role ids (the owner sets them anew), community_name, pitch, invite_url, hashtags, and the license versions. DB-B seeds the new license: the new consent is one checkbox that includes 18+.
+
+The migration raises in two cases:
 
 - there is more than one guild row;
 - the copied count differs from the source count.
@@ -106,12 +99,12 @@ All test runs used `--features testing -- --include-ignored` against the scratch
 
 `sqlx migrate run` of all migrations, including the new one, on the empty scratch DB: rc 0.
 
-Carry-over test on a scratch DB, migrated up to 20261208050000 and then seeded:
+Carry-over test on a fresh scratch container, migrated up to 20261208050000 and then seeded:
 
-- Seed data: one guild with role ids, license versions v0 and v1 (current v1), and a discord_config row.
+- Seed data: one guild with role ids, name, pitch, invite, hashtags, license v1 as current, `enabled` true, and a discord_config row.
 - Applying the new migration gives rc 0.
-- `clip_studio.settings` has the guild, NULL role ids, the three channel ids, name, pitch, invite, hashtags, `license_version` v1 and enabled true.
-- `clip_studio.license_versions` holds only v1, with its text and a 32-byte hash.
+- `clip_studio.settings` has the guild and the three channel ids. Role ids, name, pitch, invite and license_version are NULL, hashtags is `{}`, and `enabled` is false.
+- `clip_studio.license_versions` has 0 rows.
 - Schema `community_clips` is gone.
 
 ## Open risks
@@ -120,16 +113,15 @@ Carry-over test on a scratch DB, migrated up to 20261208050000 and then seeded:
 - After the deploy, the streamer-suggest panel button has no refreshing clip panel until DB-C.
 - `clip_studio.audit.actor_id` is in the privacy backlog. The privacy scanner does not match `creator_discord_id` and `broadcaster_id`, so DB-B must register them.
 - The role ids are not carried over (decision 14). The owner must set the cutter and mod roles once before the studio works.
-- The brief asks to carry over the settings and the license text, while decision 21 reads "channel IDs only". I followed the brief for name, pitch, invite, hashtags and license, and the decision for the role ids. That split is my own choice.
-- `enabled` is copied as is, and it is `true` live. The new studio is switched on as soon as code reads it; decide before DB-B wiring.
+- The studio starts disabled. The owner must set the roles and reconnect YouTube, and DB-B must seed the new license before anything can be enabled.
 - The scout replay journal was deleted as dead code. The Twitch-Bot keeps calling `public.ccs_scout_restore_in_progress()` in its own DB.
 - The migration is proven on scratch only, not on a copy of live data.
 - The existing fmt, clippy and OpenSSL issues are listed above.
 
 ## Line delta
 
-`git diff --shortstat origin/main` at code head `798d8d0b`: 158 files changed, 1111 insertions(+), 53788 deletions(-). This includes the task docs on the branch. The code changes alone are about 610 insertions and 53788 deletions.
+`git diff --shortstat origin/main` at code head `c873f7b8` (excluding this report): 157 files changed, 967 insertions(+), 53788 deletions(-). This includes the task docs on the branch. The code changes alone are about 610 insertions and 53788 deletions.
 
 TESTNACHWEIS[TW-1]: dl-community 704 passed, 4 failed against a baseline of 736 passed, 8 failed; dl-dashboard 178 passed, 14 failed against a baseline of 178 passed, 14 failed. The failures are a subset of, or identical to, the origin/main baseline. Other targets are in the table above.
 
-branch feat/ccs-rebuild, head 798d8d0b (report committed on top), checks: check (excl. dl-knowledge) green, fmt clean in touched files, clippy -D red only on existing dl-discord gateway.rs:852, tests green or matching the origin/main baseline, with env- and secret-bound tests not runnable here
+branch feat/ccs-rebuild, head c873f7b8 (report committed on top), checks (after the channel-ids-only fix: fresh_migrations_schema 4/4, community_points_roundtrip 3/3, applied_migration_checksums 1/1, migration_grants_guarded 3/3, seeded carry-over rc 0): check (excl. dl-knowledge) green, fmt clean in touched files, clippy -D red only on existing dl-discord gateway.rs:852, tests green or matching the origin/main baseline, with env- and secret-bound tests not runnable here
