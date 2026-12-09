@@ -349,6 +349,38 @@ pub async fn mark_cleaned(pool: &PgPool, id: i64, rev: i64) -> Result<Publicatio
     transition(pool, (id, rev), change).await
 }
 
+async fn record_unusable_at_public(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i64,
+) -> Result<()> {
+    let unusable: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT i.clip_id, c.state FROM clip_studio.publication_items i
+           LEFT JOIN clip_studio.clips c ON c.id = i.clip_id
+          WHERE i.publication_id = $1
+            AND (c.id IS NULL OR c.state NOT IN ('ready', 'published'))
+          ORDER BY i.position",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if unusable.is_empty() {
+        return Ok(());
+    }
+    let clips: Vec<serde_json::Value> = unusable
+        .iter()
+        .map(|(clip_id, state)| serde_json::json!({ "clip_id": clip_id, "state": state }))
+        .collect();
+    audit::record(
+        &mut **tx,
+        None,
+        "publication_public_with_unusable_clips",
+        &format!("publication:{id}"),
+        &serde_json::json!({ "clips": clips }),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn mark_public(pool: &PgPool, id: i64, public_at: DateTime<Utc>) -> Result<Publication> {
     let mut tx = pool.begin().await?;
     let sql = format!(
@@ -372,15 +404,17 @@ pub async fn mark_public(pool: &PgPool, id: i64, public_at: DateTime<Utc>) -> Re
         "UPDATE clip_studio.clips c SET state = 'published', media_delete_after = $2,
              revision = c.revision + 1
            FROM clip_studio.publication_items i
-          WHERE i.publication_id = $1 AND i.clip_id = c.id AND c.state <> 'erased'",
+          WHERE i.publication_id = $1 AND i.clip_id = c.id
+            AND c.state IN ('ready', 'published')",
     )
     .bind(id)
     .bind(retention::used_original_due(public_at))
     .execute(&mut *tx)
     .await?;
+    record_unusable_at_public(&mut tx, id).await?;
     sqlx::query(
         "UPDATE clip_studio.projects SET state = 'published', revision = revision + 1
-          WHERE id = $1",
+          WHERE id = $1 AND state = 'completed'",
     )
     .bind(publication.project_id)
     .execute(&mut *tx)
@@ -460,8 +494,10 @@ pub async fn due_scheduled(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Publ
 pub async fn list_public(pool: &PgPool, before_id: Option<i64>) -> Result<Page<Publication>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM clip_studio.publications
-          WHERE state = 'public' AND ($1::bigint IS NULL OR id < $1)
-          ORDER BY id DESC LIMIT $2"
+          WHERE state = 'public'
+            AND ($1::bigint IS NULL OR (public_at, id) < (
+                SELECT b.public_at, b.id FROM clip_studio.publications b WHERE b.id = $1))
+          ORDER BY public_at DESC, id DESC LIMIT $2"
     );
     let rows = sqlx::query_as(&sql)
         .bind(before_id)
