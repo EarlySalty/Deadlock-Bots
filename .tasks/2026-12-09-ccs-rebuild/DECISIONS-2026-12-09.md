@@ -1,0 +1,33 @@
+# CCS rebuild: user decisions 2026-12-09
+
+From the briefing:
+1. Rebuild from scratch, lean; old code goes.
+2. One clip pipeline; legacy clip contest (`clip_contest.rs`, `modglue.rs` wiring) is deleted.
+3. One vote per person.
+4. Consent: one checkbox.
+5. Page usable in at most 1 s logged in, target clearly below.
+6. Fluid layout, checked at 390, 1280, 2560 px.
+
+Clarified in this thread:
+7. Voting place: website only (deutsche-deadlock-community.de, Discord login). Discord posts the link. Native Discord polls are removed.
+8. Who votes: current members of the DDC guild, checked from the bot's gateway member cache, one vote per Discord account.
+9. Duration and result: vote starts automatically when the video goes public, runs 7 days, result is Top 3 by votes; ties share a rank. Bot posts the result in Discord.
+10. Roles: Owner, Cutter, Mod.
+    - Owner: everything including settings (channels, YouTube connection, role IDs).
+    - Cutter (Discord role): review clips, build projects, download ZIP, upload and publish video.
+    - Mod: only sort out / block clips (moderation), no publishing.
+    - Members: submit and vote.
+11. Retention: O4 complete. Used originals 14 days after public; unused 90 days (except while assigned to an active project and needed); ZIP 7 days; local final videos 30 days; project info 180 days; backups 30 days; rights evidence published: end of publication + 3 years, unpublished: 3 years after clip deletion; minimal deletion confirmations 3 years; re-import / DM blocks until renewed explicit consent.
+12. Auto collection: streamer opt-in once in the Social Media Studio; all new Deadlock clips (min 720p) of the own channel from opt-in on, plus a one-time selectable historical range. Opt-out stops immediately.
+13. Manual website submission: original file plus Medal, YouTube and Twitch links (O8); import path see 20.
+14. Old data: new migration drops all old `community_clips` tables. Carry over only the YouTube connection (encrypted, row copied in SQL without reading content) and the channel IDs. Role IDs are set once anew by the owner.
+15. Legacy clip contest: delete everything, code and data, no export. Goes: weekly Discord submission button and DM dump (`dl-community/src/clips.rs`), contest voting (`clip_contest.rs`), broker route `/clips/submit` and its Twitch-bot caller, clip point source in `dl-community-points-sync`. Contest tables dropped: clips.clip_votings, clip_voting_entries, clip_votes, clip_submission_replays, clip_contest_results, clip_windows, clip_submissions, clip_window_submissions, clip_contests, clip_contest_submissions. Twitch-bot tables clip_fetch_history, clip_templates_streamer, clip_templates_global, clip_last_hashtags stay (Social Media Studio). Checked: 0 contest results, 0 votes, 0 clip points in community_points.ledger.
+16. Votes can be changed until the end; the last choice counts.
+17. Live interim results are visible (after the member has voted).
+18. Voting for one's own clip is allowed.
+19. O4 start points confirmed: unpublished clips 90 days from submission; ZIP 7 days from creation; local final video 30 days from public; project info 180 days from project completion; backups 30 days from backup. Active project (extends the 90 days) = not completed and edited within the last 30 days.
+20. Medal and YouTube links are downloaded automatically with yt-dlp. Owner decision overriding the O8 fail-closed rule, made knowing that YouTube's terms forbid tool downloads and Medal documents no download path. All downloaded bytes go through the same AV/media check; per O14 VirusTotal hash lookup applies to non-Twitch sources.
+
+Own choices (not asked, technical): all pages under https://deutsche-deadlock-community.de (O6, admin host taboo); owner = Discord guild owner; DM suppression per O4.5 as keyed HMAC tags shared with tb-bot; historical import range free, imported clips start their 90 days at import.
+
+Live data check (psql, 2026-12-09): `community_clips` has 90 tables, 0 clips/sources/projects/grants; filled only config tables (guild_settings, discord_config, youtube_connections, 52 web_role_permissions, health_episodes 10). `web_vote_cutovers` = 0, so web voting was never on. Legacy contest: clips.clip_contests 1, clip_contest_submissions 1, clip_votings 10, clip_votes 0. The `clips` schema mixes contest tables with the Twitch clip pool (clip_fetch_history 2429, clip_windows 62, clip_submissions 26, templates); the split was verified against code, see 15.
