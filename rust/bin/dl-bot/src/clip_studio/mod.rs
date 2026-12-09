@@ -293,6 +293,10 @@ impl Fail {
         }
     }
 
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "Nicht gefunden.")
+    }
+
     pub fn forbidden() -> Self {
         Self::new(StatusCode::FORBIDDEN, "Dafür fehlt dir die Berechtigung.")
     }
@@ -313,7 +317,7 @@ impl From<dl_clip_studio::Error> for Fail {
     fn from(error: dl_clip_studio::Error) -> Self {
         use dl_clip_studio::Error as E;
         match error {
-            E::NotFound => Self::new(StatusCode::NOT_FOUND, "Nicht gefunden."),
+            E::NotFound => Self::not_found(),
             E::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 "Das wurde gerade schon geändert. Seite neu laden und erneut versuchen.",

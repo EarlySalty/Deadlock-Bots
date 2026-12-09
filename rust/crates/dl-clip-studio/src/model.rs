@@ -115,6 +115,7 @@ pub mod outbox_kind {
     pub const VOTE_CLOSE: &str = "vote_close";
     pub const CREATOR_NOTIFY: &str = "creator_notify";
     pub const MEDIA_PROCESS: &str = "media_process";
+    pub const MEDIA_PURGE: &str = "media_purge";
     pub const PUBLISH_UPLOAD: &str = "publish_upload";
     pub const PUBLISH_CLEANUP: &str = "publish_cleanup";
     pub const PUBLISH_VISIBILITY: &str = "publish_visibility";

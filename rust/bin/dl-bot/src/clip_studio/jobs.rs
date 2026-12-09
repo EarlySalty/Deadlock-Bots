@@ -1,7 +1,7 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dl_clip_studio::model::{failure_code, outbox_kind, Lane, OutboxJob};
 use dl_clip_studio::store::{clips, outbox, retention as retention_store};
 use dl_clip_studio::{privacy, retention};
@@ -11,7 +11,7 @@ use super::{discord, publish, upload, Shared, Studio};
 
 pub mod kind {
     pub use dl_clip_studio::model::outbox_kind::{
-        ANNOUNCE, CREATOR_NOTIFY, MEDIA_PROCESS, PUBLISH_CLEANUP, PUBLISH_UPLOAD,
+        ANNOUNCE, CREATOR_NOTIFY, MEDIA_PROCESS, MEDIA_PURGE, PUBLISH_CLEANUP, PUBLISH_UPLOAD,
         PUBLISH_VISIBILITY, SUBMIT_PANEL, TEAM_NOTIFY, VOTE_CLOSE,
     };
 }
@@ -27,7 +27,7 @@ const DISABLED_RETRY_MINUTES: i64 = 15;
 const DISABLED: &str = "Clip Studio deaktiviert";
 
 fn is_outward(kind: &str) -> bool {
-    kind != kind::MEDIA_PROCESS
+    !matches!(kind, kind::MEDIA_PROCESS | kind::MEDIA_PURGE)
 }
 
 pub fn wake(studio: &Studio, kind: &str) {
@@ -105,6 +105,7 @@ fn backoff(attempts: i32) -> chrono::Duration {
 async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
     match job.kind.as_str() {
         kind::MEDIA_PROCESS => media::process(studio, job.ref_id, job.attempts).await,
+        kind::MEDIA_PURGE => purge(studio, job.ref_id).await,
         kind::PUBLISH_UPLOAD => publish::upload_step(studio, job.ref_id, job.first_due_at).await,
         kind::PUBLISH_CLEANUP => publish::cleanup_step(studio, job.ref_id).await,
         kind::PUBLISH_VISIBILITY => {
@@ -288,6 +289,70 @@ async fn remove_thumbnails(studio: &Studio, final_relative: Option<&str>) -> boo
     all
 }
 
+async fn delete_clip(studio: &Studio, clip_id: i64, now: DateTime<Utc>) -> bool {
+    let deletion = match retention_store::begin_clip_deletion(&studio.pool, clip_id, now).await {
+        Ok(Some(deletion)) => deletion,
+        Ok(None) => return true,
+        Err(error) => {
+            tracing::error!(%error, clip_id, "Clip Studio: Löschung nicht möglich");
+            return false;
+        }
+    };
+    let media = match deletion.path.as_deref() {
+        None => None,
+        Some(relative) => match stored_path(studio, relative) {
+            Some(path) => Some(path),
+            None => {
+                tracing::error!(clip_id, "Clip Studio: ungültiger Dateipfad");
+                return false;
+            }
+        },
+    };
+    if !(remove(Some(media::poster_path(studio, clip_id))).await && remove(media).await) {
+        return false;
+    }
+    match deletion.commit().await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!(%error, clip_id, "Clip Studio: Löschung nicht bestätigt");
+            false
+        }
+    }
+}
+
+async fn delete_final(studio: &Studio, publication_id: i64, now: DateTime<Utc>) {
+    let deletion =
+        match retention_store::begin_final_deletion(&studio.pool, publication_id, now).await {
+            Ok(Some(deletion)) => deletion,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(%error, publication_id, "Clip Studio: Löschung nicht möglich");
+                return;
+            }
+        };
+    let Some(file) = deletion.path.as_deref().map(|p| stored_path(studio, p)) else {
+        return;
+    };
+    let Some(file) = file else {
+        tracing::error!(publication_id, "Clip Studio: ungültiger Dateipfad");
+        return;
+    };
+    if !(remove_thumbnails(studio, deletion.path.as_deref()).await && remove(Some(file)).await) {
+        return;
+    }
+    if let Err(error) = deletion.commit().await {
+        tracing::error!(%error, publication_id, "Clip Studio: Löschung nicht bestätigt");
+    }
+}
+
+pub async fn purge(studio: &Studio, clip_id: i64) -> Result<Outcome, String> {
+    if delete_clip(studio, clip_id, Utc::now()).await {
+        Ok(Outcome::Done)
+    } else {
+        Ok(Outcome::Retry("Dateien nicht gelöscht".into()))
+    }
+}
+
 async fn sweep(studio: &Studio) {
     let now = Utc::now();
     let snapshot = match retention_store::load_snapshot(&studio.pool).await {
@@ -302,31 +367,12 @@ async fn sweep(studio: &Studio) {
         return;
     }
     for due in &plan.clip_media {
-        let media = due.path.as_deref().map(|p| stored_path(studio, p));
-        if media.as_ref().is_some_and(Option::is_none) {
-            continue;
-        }
-        let _ = remove(Some(media::poster_path(studio, due.id))).await;
-        if remove(media.flatten()).await {
-            if let Err(error) =
-                retention_store::confirm_clip_deleted(&studio.pool, due.id, now).await
-            {
-                tracing::error!(%error, clip_id = due.id, "Clip Studio: Löschung nicht bestätigt");
-            }
-        }
+        delete_clip(studio, due.id, now).await;
     }
     for due in &plan.final_videos {
-        let file = due.path.as_deref().map(|p| stored_path(studio, p));
-        if file.as_ref().is_some_and(Option::is_none) {
-            continue;
-        }
-        if remove_thumbnails(studio, due.path.as_deref()).await && remove(file.flatten()).await {
-            if let Err(error) = retention_store::confirm_final_deleted(&studio.pool, due.id).await {
-                tracing::error!(%error, publication_id = due.id, "Clip Studio: Löschung nicht bestätigt");
-            }
-        }
+        delete_final(studio, due.id, now).await;
     }
-    match retention_store::apply_rows(&studio.pool, &plan).await {
+    match retention_store::apply_rows(&studio.pool, &plan, now).await {
         Ok(applied) => tracing::info!(?applied, "Clip Studio: Aufbewahrung angewendet"),
         Err(error) => tracing::error!(%error, "Clip Studio: Aufbewahrung nicht angewendet"),
     }

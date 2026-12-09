@@ -3,6 +3,7 @@ mod member;
 mod studio;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::header::ACCEPT;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -262,12 +263,45 @@ fn not_found_page(studio: &Studio, access: &Access) -> Response {
         .into_response()
 }
 
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| item.split(';').next().map(str::trim) == Some("text/html"))
+}
+
+async fn api_not_found(studio: &Shared, headers: &HeaderMap) -> Response {
+    if !wants_html(headers) {
+        return super::Fail::not_found().into_response();
+    }
+    let access = auth::resolve(studio, headers).await;
+    not_found_page(studio, &access)
+}
+
 pub async fn fallback(State(studio): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
     if uri.path().starts_with(&path("/api/")) {
-        return super::Fail::new(StatusCode::NOT_FOUND, "Nicht gefunden.").into_response();
+        return api_not_found(&studio, &headers).await;
     }
     let access = auth::resolve(&studio, &headers).await;
     not_found_page(&studio, &access)
+}
+
+pub struct ApiPath<T>(pub T);
+
+impl<T> FromRequestParts<Shared> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, Response> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(_) => Err(api_not_found(state, &parts.headers).await),
+        }
+    }
 }
 
 pub struct PagePath<T>(pub T);

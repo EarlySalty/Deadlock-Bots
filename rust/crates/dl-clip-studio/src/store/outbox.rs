@@ -34,6 +34,20 @@ pub async fn enqueue_now<'e>(
     Ok(lane)
 }
 
+pub async fn enqueue_erased_purges<'e>(executor: impl PgExecutor<'e>) -> Result<u64> {
+    let done = sqlx::query(
+        "INSERT INTO clip_studio.outbox (lane, kind, ref_id, due_at, first_due_at, scheduled_at)
+         SELECT $1, $2, c.id, now(), now(), now() FROM clip_studio.clips c
+          WHERE c.state = 'erased'
+         ON CONFLICT (kind, ref_id) WHERE done_at IS NULL DO NOTHING",
+    )
+    .bind(outbox_kind::lane_for(outbox_kind::MEDIA_PURGE).as_str())
+    .bind(outbox_kind::MEDIA_PURGE)
+    .execute(executor)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 pub async fn claim(
     pool: &PgPool,
     lane: Lane,

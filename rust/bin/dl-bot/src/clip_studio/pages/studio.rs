@@ -248,7 +248,7 @@ pub async fn publish(
     let blocked: Vec<String> = items
         .iter()
         .filter(|item| !item.usable)
-        .map(|item| format!("{}. {}", item.position + 1, item.shown_name()))
+        .map(|item| format!("{}. {}", item.position, item.shown_name()))
         .collect();
     let body = html! {
         p { a href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
@@ -309,6 +309,7 @@ fn job_label(kind: &str) -> &'static str {
         outbox_kind::ANNOUNCE => "Ankündigung posten",
         outbox_kind::VOTE_CLOSE => "Abstimmungsergebnis posten",
         outbox_kind::CREATOR_NOTIFY => "Einreicher benachrichtigen",
+        outbox_kind::MEDIA_PURGE => "Dateien eines gelöschten Clips entfernen",
         _ => "Sonstige Aufgabe",
     }
 }
@@ -323,6 +324,7 @@ fn job_next_step(kind: &str) -> &'static str {
         outbox_kind::SUBMIT_PANEL => "Prüfe den Kanal für das Einreichen-Panel und die Rechte des Bots und speichere die Einstellungen erneut.",
         outbox_kind::ANNOUNCE | outbox_kind::VOTE_CLOSE => "Prüfe den Ankündigungskanal und die Rechte des Bots. Die Nachricht wird nicht nachgeholt.",
         outbox_kind::CREATOR_NOTIFY => "Die Einreichenden wurden nicht benachrichtigt. Das wird nicht nachgeholt.",
+        outbox_kind::MEDIA_PURGE => "Die tägliche Aufräumrunde versucht es erneut. Melde dich beim Bot-Team, wenn der Eintrag bleibt.",
         _ => "Melde dich beim Bot-Team, wenn das öfter passiert.",
     }
 }
@@ -373,6 +375,7 @@ async fn failure_subject(studio: &Studio, job: &FailedJob) -> (String, String) {
             "Einreichen-Panel in Discord".into(),
             path("/studio/einstellungen"),
         ),
+        outbox_kind::MEDIA_PURGE => ("Gelöschter Clip".into(), path("/studio/einstellungen")),
         _ => publication_subject(studio, job.ref_id).await,
     }
 }

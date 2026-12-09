@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use tower_http::services::ServeFile;
 
 use super::auth::{self, Bucket, Viewer};
 use super::jobs::{self, kind};
-use super::pages::{self, fragments};
+use super::pages::{self, fragments, ApiPath};
 use super::upload::{self, UploadKind};
 use super::{events, media, route_probe, ApiResult, Fail, Shared, Studio, BASE};
 
@@ -268,7 +268,11 @@ async fn submit_upload(
         .done()
 }
 
-async fn withdraw(State(studio): State<Shared>, headers: HeaderMap, Path(id): Path<i64>) -> Out {
+async fn withdraw(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<i64>,
+) -> Out {
     let creator = session_guard(&studio, &headers).await?;
     let clip = clips::withdraw(&studio.pool, id, creator).await?;
     studio.events.publish("clip", clip.id, clip.revision);
@@ -278,7 +282,11 @@ async fn withdraw(State(studio): State<Shared>, headers: HeaderMap, Path(id): Pa
         .done()
 }
 
-async fn clip_row(State(studio): State<Shared>, headers: HeaderMap, Path(id): Path<i64>) -> Out {
+async fn clip_row(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<i64>,
+) -> Out {
     let viewer = read_guard(&studio, &headers, Action::ViewPool).await?;
     let clip = clips::get(&studio.pool, id).await?;
     Reply::new()
@@ -286,16 +294,14 @@ async fn clip_row(State(studio): State<Shared>, headers: HeaderMap, Path(id): Pa
         .done()
 }
 
-async fn serve(path: std::path::PathBuf, request: Request, private: bool) -> Response {
+async fn serve(path: std::path::PathBuf, request: Request) -> Response {
     match ServeFile::new(path).oneshot(request).await {
         Ok(response) => {
             let mut response = response.into_response();
-            if private {
-                response.headers_mut().insert(
-                    CACHE_CONTROL,
-                    axum::http::HeaderValue::from_static("private, max-age=3600"),
-                );
-            }
+            response.headers_mut().insert(
+                CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-cache"),
+            );
             response
         }
         Err(never) => match never {},
@@ -325,33 +331,42 @@ async fn clip_viewable(
     Ok(clip)
 }
 
+async fn clip_files(
+    studio: &Studio,
+    headers: &HeaderMap,
+    id: i64,
+) -> ApiResult<dl_clip_studio::model::Clip> {
+    let clip = clip_viewable(studio, headers, id).await?;
+    if clip.state == ClipState::Erased.as_str() {
+        return Err(Fail::new(StatusCode::NOT_FOUND, "Keine Datei vorhanden."));
+    }
+    Ok(clip)
+}
+
 async fn clip_media(
     State(studio): State<Shared>,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     request: Request,
 ) -> Response {
-    let clip = match clip_viewable(&studio, request.headers(), id).await {
+    let clip = match clip_files(&studio, request.headers(), id).await {
         Ok(clip) => clip,
         Err(fail) => return fail.into_response(),
     };
-    let Some(relative) = clip
-        .media_path
-        .filter(|_| clip.state != ClipState::Erased.as_str())
-    else {
+    let Some(relative) = clip.media_path else {
         return Fail::new(StatusCode::NOT_FOUND, "Keine Datei vorhanden.").into_response();
     };
-    serve(studio.cfg.storage_root.join(relative), request, true).await
+    serve(studio.cfg.storage_root.join(relative), request).await
 }
 
 async fn clip_poster(
     State(studio): State<Shared>,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     request: Request,
 ) -> Response {
-    if let Err(fail) = clip_viewable(&studio, request.headers(), id).await {
+    if let Err(fail) = clip_files(&studio, request.headers(), id).await {
         return fail.into_response();
     }
-    serve(media::poster_path(&studio, id), request, true).await
+    serve(media::poster_path(&studio, id), request).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,7 +378,7 @@ struct ModerateBody {
 async fn moderate(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<ModerateBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Moderate, Bucket::Write).await?;
@@ -397,7 +412,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
 async fn notes(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<NotesBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
@@ -521,7 +536,7 @@ async fn create_project(
 async fn update_project(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<ProjectBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
@@ -554,7 +569,7 @@ struct ItemsBody {
 async fn set_items(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<ItemsBody>,
 ) -> Out {
     write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
@@ -577,7 +592,7 @@ struct RevBody {
 async fn complete_project(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<RevBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
@@ -591,7 +606,7 @@ async fn complete_project(
 async fn reopen_project(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<RevBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::BuildProject, Bucket::Write).await?;
@@ -608,7 +623,7 @@ async fn reopen_project(
 async fn export_zip(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
 ) -> Response {
     let access = auth::resolve(&studio, &headers).await;
     let here = pages::path(&format!("/studio/projekte/{id}"));
@@ -798,7 +813,7 @@ struct ScheduleBody {
 async fn schedule(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<ScheduleBody>,
 ) -> Out {
     write_guard(&studio, &headers, Action::Publish, Bucket::Write).await?;
@@ -828,7 +843,7 @@ async fn schedule(
 async fn cancel(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
     Json(body): Json<RevBody>,
 ) -> Out {
     write_guard(&studio, &headers, Action::Publish, Bucket::Write).await?;
@@ -845,7 +860,7 @@ async fn cancel(
 async fn publication_row(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    ApiPath(id): ApiPath<i64>,
 ) -> Out {
     read_guard(&studio, &headers, Action::Publish).await?;
     let (publication, _) = publications::get(&studio.pool, id).await?;
@@ -989,6 +1004,7 @@ async fn erase(
         .map_err(dl_clip_studio::Error::from)?;
     let counts = privacy::erase(&mut tx, discord_id).await?;
     tx.commit().await.map_err(dl_clip_studio::Error::from)?;
+    jobs::wake(&studio, kind::MEDIA_PURGE);
     tracing::info!(
         steps = counts.len(),
         "Clip Studio: Daten auf Wunsch gelöscht"
@@ -1040,7 +1056,7 @@ struct VoteBody {
 async fn cast_vote(
     State(studio): State<Shared>,
     headers: HeaderMap,
-    Path(publication_id): Path<i64>,
+    ApiPath(publication_id): ApiPath<i64>,
     Json(body): Json<VoteBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Vote, Bucket::Write).await?;

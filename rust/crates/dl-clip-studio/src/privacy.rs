@@ -1,6 +1,6 @@
 use crate::model::{subject_key, SubjectKind};
 use crate::retention::evidence_until;
-use crate::store::audit;
+use crate::store::{audit, outbox};
 use crate::Result;
 use chrono::Utc;
 use dl_central_db::dm_optout::scoped_tags;
@@ -380,6 +380,7 @@ pub async fn erase(
         counts.insert((*label).to_string(), count(tx, sql, &subjects).await?);
     }
     write_tombstones(tx, &keys).await?;
+    outbox::enqueue_erased_purges(&mut **tx).await?;
     counts.insert(
         "clip_studio.erasures.written".into(),
         i64::try_from(keys.len()).unwrap_or(i64::MAX),
@@ -620,6 +621,7 @@ pub async fn replay_erasures(pool: &PgPool) -> Result<BTreeMap<String, i64>> {
             *counts.entry((*label).to_string()).or_insert(0) += affected;
         }
     }
+    outbox::enqueue_erased_purges(&mut *tx).await?;
     tx.commit().await?;
     Ok(counts)
 }
