@@ -215,12 +215,10 @@ BEGIN
         ON lv.guild_id = gs.guild_id AND lv.version = gs.current_license_version;
 
     INSERT INTO clip_studio.settings (
-        guild_id, cutter_role_id, mod_role_id, submit_channel_id, announce_channel_id,
+        guild_id, submit_channel_id, announce_channel_id,
         team_channel_id, community_name, pitch, invite_url, hashtags, license_version, enabled
     )
     SELECT gs.guild_id::bigint,
-           NULLIF(gs.cutter_role_id, '')::bigint,
-           NULLIF(gs.moderator_role_id, '')::bigint,
            NULLIF(dc.submit_channel_id, '')::bigint,
            NULLIF(dc.announce_channel_id, '')::bigint,
            NULLIF(dc.team_channel_id, '')::bigint,
