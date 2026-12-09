@@ -9,13 +9,6 @@ use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::sync::Arc;
 
 use dl_bridges::twitch::TwitchApiClient;
-use dl_community_clips::{
-    contract::Error as ReplayError,
-    rights::restore::{
-        scout_journal::{self, ScoutEvent, SealingKeys},
-        Entry, ReplayConsumer, Stream,
-    },
-};
 
 #[path = "delta_privacy_receipt_keys.rs"]
 mod receipt_keys;
@@ -56,22 +49,10 @@ pub async fn enqueue(
     .bind(action)
     .fetch_one(&mut **tx)
     .await?;
-    let operation_id: String = sqlx::query_scalar(
+    sqlx::query(
         "INSERT INTO community.scout_privacy_outbox(operation_id, discord_id, epoch, action, activity_since)
-         VALUES (gen_random_uuid()::text, $1, $2, $3, $4) RETURNING operation_id",
-    ).bind(discord_id).bind(epoch).bind(action).bind(activity_since).fetch_one(&mut **tx).await?;
-    scout_journal::stage(
-        tx,
-        &ScoutEvent::Request {
-            operation_id,
-            discord_id,
-            epoch,
-            action: action.into(),
-            activity_since,
-        },
-    )
-    .await
-    .map_err(|_| sqlx::Error::Protocol("Scout journal staging unavailable".into()))?;
+         VALUES (gen_random_uuid()::text, $1, $2, $3, $4)",
+    ).bind(discord_id).bind(epoch).bind(action).bind(activity_since).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -301,7 +282,7 @@ async fn acknowledge(
             return Err("Scout concurrent receipt conflict; retry pending".into());
         }
     }
-    let (version, digest, status) = consume_bound_receipt(
+    consume_bound_receipt(
         tx,
         discord_id,
         operation_id,
@@ -311,21 +292,6 @@ async fn acknowledge(
         keys,
     )
     .await?;
-    scout_journal::stage(
-        tx,
-        &ScoutEvent::Ack {
-            operation_id: operation_id.into(),
-            discord_id,
-            epoch,
-            action: action.into(),
-            activity_since,
-            status,
-            receipt_key_version: version,
-            receipt_tag: digest,
-        },
-    )
-    .await
-    .map_err(|_| "Scout ACK journal staging unavailable")?;
     Ok(())
 }
 
@@ -337,7 +303,7 @@ async fn consume_bound_receipt(
     action: &str,
     activity_since: Option<DateTime<Utc>>,
     keys: Option<&ReceiptKeys>,
-) -> Result<(i32, Vec<u8>, String), String> {
+) -> Result<(), String> {
     let (version, digest, status): (i32, Vec<u8>, String)=sqlx::query_as(
         "SELECT key_version,subject_tag,status FROM community.scout_privacy_ack_receipts
         WHERE operation_id=$1 AND epoch=$2 AND action=$3 AND activity_since IS NOT DISTINCT FROM $4")
@@ -378,233 +344,7 @@ async fn consume_bound_receipt(
     if deleted.rows_affected() != 1 {
         return Err("Scout pending row changed; receipt not committed".into());
     }
-    Ok((version, digest, status))
-}
-
-pub struct ScoutReplay<'a> {
-    pub sealing: &'a SealingKeys,
-    pub receipts: &'a ReceiptKeys,
-}
-type Pending = (i64, i64, String, Option<DateTime<Utc>>);
-type StoredAck = (i64, String, Option<DateTime<Utc>>, String, i32, Vec<u8>);
-async fn pending_original(
-    tx: &mut Transaction<'_, Postgres>,
-    operation_id: &str,
-) -> Result<Option<Pending>, ReplayError> {
-    sqlx::query_as("SELECT discord_id,epoch,action,activity_since FROM community.scout_privacy_outbox WHERE operation_id=$1")
-        .bind(operation_id).fetch_optional(&mut **tx).await.map_err(|_|ReplayError::Storage)
-}
-async fn stored_ack(
-    tx: &mut Transaction<'_, Postgres>,
-    operation_id: &str,
-) -> Result<Option<StoredAck>, ReplayError> {
-    sqlx::query_as("SELECT epoch,action,activity_since,status,key_version,subject_tag FROM community.scout_privacy_ack_receipts WHERE operation_id=$1 AND consumer='twitch-scout' AND tenant='global'")
-        .bind(operation_id).fetch_optional(&mut **tx).await.map_err(|_|ReplayError::Storage)
-}
-
-#[async_trait::async_trait]
-impl ReplayConsumer for ScoutReplay<'_> {
-    fn stream(&self) -> Stream {
-        Stream::Central
-    }
-    async fn apply_original(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        entry: &Entry,
-    ) -> Result<(), ReplayError> {
-        let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM community_clips.privacy_restore_fence WHERE singleton AND blocked)")
-            .fetch_one(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-        if !blocked {
-            return Err(ReplayError::Forbidden);
-        }
-        if entry.stream != Stream::Central {
-            return Err(ReplayError::Forbidden);
-        }
-        let event = self.sealing.open(entry)?;
-        let mut attempt = tx.begin().await.map_err(|_| ReplayError::Storage)?;
-        let result = async {
-            self.apply_domain(&mut attempt, &event).await?;
-            scout_journal::restore_source(&mut attempt, entry, &event).await
-        }
-        .await;
-        match result {
-            Ok(()) => attempt.commit().await.map_err(|_| ReplayError::Storage),
-            Err(error) => {
-                attempt.rollback().await.map_err(|_| ReplayError::Storage)?;
-                Err(error)
-            }
-        }
-    }
-}
-
-impl ScoutReplay<'_> {
-    async fn apply_domain(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        event: &ScoutEvent,
-    ) -> Result<(), ReplayError> {
-        if matches!(
-            event,
-            ScoutEvent::ReimportConsent { .. } | ScoutEvent::ReimportRevoke { .. }
-        ) {
-            return dl_community_clips::submission::intent::reimport::replay_historical(tx, event)
-                .await;
-        }
-        let (operation_id, discord_id, epoch, action, activity_since) = match event {
-            ScoutEvent::Request {
-                operation_id,
-                discord_id,
-                epoch,
-                action,
-                activity_since,
-            }
-            | ScoutEvent::Ack {
-                operation_id,
-                discord_id,
-                epoch,
-                action,
-                activity_since,
-                ..
-            } => (
-                operation_id.as_str(),
-                *discord_id,
-                *epoch,
-                action.as_str(),
-                *activity_since,
-            ),
-            _ => return Err(ReplayError::Invalid),
-        };
-        crate::privacy::lock_user_privacy(tx, discord_id)
-            .await
-            .map_err(|_| ReplayError::Storage)?;
-        let current:Option<(i64,String,Option<DateTime<Utc>>)>=sqlx::query_as(
-          "SELECT epoch,action,activity_since FROM community.scout_privacy_epochs WHERE subject_hash=sha256(convert_to($1 || $2::text,'UTF8')) FOR UPDATE")
-            .bind(SUBJECT_SQL).bind(discord_id).fetch_optional(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-        let current_epoch = current.as_ref().map_or(0, |r| r.0);
-        if current
-            .as_ref()
-            .is_some_and(|(n, a, t)| *n == epoch && (a != action || *t != activity_since))
-        {
-            return Err(ReplayError::Rights);
-        }
-        let pending = pending_original(tx, operation_id).await?;
-        if pending.as_ref().is_some_and(|(u, n, a, t)| {
-            *u != discord_id || *n != epoch || a != action || *t != activity_since
-        }) {
-            return Err(ReplayError::Rights);
-        }
-        let stored = stored_ack(tx, operation_id).await?;
-        if let Some((n, a, t, status, v, tag)) = &stored {
-            if *n != epoch
-                || a != action
-                || *t != activity_since
-                || !self.receipts.verifies(
-                    *v,
-                    discord_id,
-                    operation_id,
-                    epoch,
-                    action,
-                    activity_since,
-                    status,
-                    tag,
-                )
-            {
-                return Err(ReplayError::Rights);
-            }
-        }
-        match event {
-            ScoutEvent::Request { .. } => {
-                if current_epoch >= epoch {
-                    if pending.is_some() || stored.is_some() {
-                        return Ok(());
-                    }
-                    return Err(ReplayError::Rights);
-                }
-                if current_epoch.checked_add(1) != Some(epoch)
-                    || pending.is_some()
-                    || stored.is_some()
-                {
-                    return Err(ReplayError::Rights);
-                }
-                if action == "consent" {
-                    let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id=$1 AND NOT opted_out AND deleted_at IS NULL)")
-                        .bind(discord_id).fetch_one(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-                    if !allowed {
-                        return Err(ReplayError::Forbidden);
-                    }
-                }
-                let updated=sqlx::query("INSERT INTO community.scout_privacy_epochs(subject_hash,epoch,action,activity_since)
-                   VALUES(sha256(convert_to($1 || $2::text,'UTF8')),$3,$4,$5)
-                   ON CONFLICT(subject_hash) DO UPDATE SET epoch=excluded.epoch,action=excluded.action,activity_since=excluded.activity_since
-                   WHERE community.scout_privacy_epochs.epoch=$3-1")
-                    .bind(SUBJECT_SQL).bind(discord_id).bind(epoch).bind(action).bind(activity_since)
-                    .execute(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-                if updated.rows_affected() != 1 {
-                    return Err(ReplayError::Rights);
-                }
-                sqlx::query("INSERT INTO community.scout_privacy_outbox(operation_id,discord_id,epoch,action,activity_since) VALUES($1,$2,$3,$4,$5)")
-                    .bind(operation_id).bind(discord_id).bind(epoch).bind(action).bind(activity_since)
-                    .execute(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-            }
-            ScoutEvent::Ack {
-                status,
-                receipt_key_version,
-                receipt_tag,
-                ..
-            } => {
-                if current_epoch < epoch
-                    || !self.receipts.verifies(
-                        *receipt_key_version,
-                        discord_id,
-                        operation_id,
-                        epoch,
-                        action,
-                        activity_since,
-                        status,
-                        receipt_tag,
-                    )
-                {
-                    return Err(ReplayError::Rights);
-                }
-                if let Some((_, _, _, old_status, old_version, old_tag)) = &stored {
-                    if old_status != status
-                        || *old_version != *receipt_key_version
-                        || old_tag != receipt_tag
-                    {
-                        return Err(ReplayError::Rights);
-                    }
-                    if pending.is_none() {
-                        return Ok(());
-                    }
-                } else if pending.is_none() {
-                    return Err(ReplayError::Rights);
-                }
-                let first:Option<String>=sqlx::query_scalar("SELECT operation_id FROM community.scout_privacy_outbox WHERE discord_id=$1 ORDER BY epoch LIMIT 1")
-                    .bind(discord_id).fetch_optional(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-                if first.as_deref() != Some(operation_id) {
-                    return Err(ReplayError::Rights);
-                }
-                if stored.is_none() {
-                    sqlx::query("INSERT INTO community.scout_privacy_ack_receipts(operation_id,consumer,tenant,epoch,action,activity_since,status,key_version,subject_tag) VALUES($1,'twitch-scout','global',$2,$3,$4,$5,$6,$7)")
-                        .bind(operation_id).bind(epoch).bind(action).bind(activity_since).bind(status).bind(receipt_key_version).bind(receipt_tag)
-                        .execute(&mut **tx).await.map_err(|_|ReplayError::Storage)?;
-                }
-                consume_bound_receipt(
-                    tx,
-                    discord_id,
-                    operation_id,
-                    epoch,
-                    action,
-                    activity_since,
-                    Some(self.receipts),
-                )
-                .await
-                .map_err(|_| ReplayError::Rights)?;
-            }
-            _ => return Err(ReplayError::Invalid),
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 pub async fn deliver_pending(pool: &PgPool, client: &TwitchApiClient) -> Result<(), String> {
@@ -676,97 +416,6 @@ pub(crate) mod tests {
             .to_string(),
         )
         .unwrap()
-    }
-
-    #[tokio::test]
-    async fn sealed_scout_original_request_and_ack_replay() {
-        use dl_community_clips::rights::restore::{Kind, Stream};
-        use sqlx::types::Uuid;
-        let db = dl_central_db::test_pool().await.unwrap();
-        let pool = db.pool();
-        let keys = fixture_keys();
-        let sealing = SealingKeys::new(1, vec![(1, [11; 32])]).unwrap();
-        let consumer = ScoutReplay {
-            sealing: &sealing,
-            receipts: &keys,
-        };
-        let op = Uuid::new_v4();
-        let id = 42420999_i64;
-        let request = ScoutEvent::Request {
-            operation_id: op.to_string(),
-            discord_id: id,
-            epoch: 1,
-            action: "erase".into(),
-            activity_since: None,
-        };
-        let make_entry = |event_id: Uuid, event: &ScoutEvent| Entry {
-            sequence: if event_id == op { 1 } else { 2 },
-            event_id,
-            stream: Stream::Central,
-            kind: event.kind(),
-            tenant: "global".into(),
-            previous: [0; 32],
-            key_version: 1,
-            sealed_payload: sealing.seal(event_id, event).unwrap(),
-            tag: [0; 32],
-        };
-        let request_entry = make_entry(op, &request);
-        assert!(request_entry.kind == Kind::Erase);
-        let (v, tag) = keys
-            .tag(id, &op.to_string(), 1, "erase", None, "applied")
-            .unwrap();
-        let ack_id = Uuid::new_v4();
-        let ack = ScoutEvent::Ack {
-            operation_id: op.to_string(),
-            discord_id: id,
-            epoch: 1,
-            action: "erase".into(),
-            activity_since: None,
-            status: "applied".into(),
-            receipt_key_version: v,
-            receipt_tag: tag,
-        };
-        let ack_entry = make_entry(ack_id, &ack);
-        let mut tx = pool.begin().await.unwrap();
-        assert!(consumer.apply_original(&mut tx, &ack_entry).await.is_err());
-        consumer
-            .apply_original(&mut tx, &request_entry)
-            .await
-            .unwrap();
-        consumer
-            .apply_original(&mut tx, &request_entry)
-            .await
-            .unwrap();
-        let mut forged = ack.clone();
-        if let ScoutEvent::Ack { receipt_tag, .. } = &mut forged {
-            receipt_tag[0] ^= 1;
-        }
-        assert!(consumer
-            .apply_original(&mut tx, &make_entry(ack_id, &forged))
-            .await
-            .is_err());
-        assert!(pending_original(&mut tx, &op.to_string())
-            .await
-            .unwrap()
-            .is_some());
-        consumer.apply_original(&mut tx, &ack_entry).await.unwrap();
-        consumer.apply_original(&mut tx, &ack_entry).await.unwrap();
-        assert!(pending_original(&mut tx, &op.to_string())
-            .await
-            .unwrap()
-            .is_none());
-        assert!(stored_ack(&mut tx, &op.to_string())
-            .await
-            .unwrap()
-            .is_some());
-        tx.rollback().await.unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        assert_eq!(current_epoch(&mut tx, id).await.unwrap(), 0);
-        assert!(stored_ack(&mut tx, &op.to_string())
-            .await
-            .unwrap()
-            .is_none());
-        tx.rollback().await.unwrap();
     }
 
     #[test]

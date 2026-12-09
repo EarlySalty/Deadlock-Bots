@@ -368,44 +368,6 @@ section!(AiOptions {
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 });
 
-section!(CommunityClipsOptions {
-    enabled: bool => "COMMUNITY_CLIPS_ENABLED",
-    web_submissions_enabled: bool => "COMMUNITY_CLIPS_WEB_SUBMISSIONS_ENABLED",
-    editorial_host_approved: bool => "COMMUNITY_CLIPS_EDITORIAL_HOST_APPROVED",
-    hash_lookup_approved: bool => "COMMUNITY_CLIPS_HASH_LOOKUP_APPROVED",
-    twitch_import_approved: bool => "COMMUNITY_CLIPS_TWITCH_IMPORT_APPROVED",
-    guild_id: u64 => "COMMUNITY_CLIPS_GUILD_ID",
-    read_role_ids: Vec<u64> => "COMMUNITY_CLIPS_READ_ROLE_IDS",
-    storage_root: PathBuf => "COMMUNITY_CLIPS_STORAGE_ROOT",
-    max_upload_bytes: u64 => "COMMUNITY_CLIPS_MAX_UPLOAD_BYTES",
-    max_zip_bytes: u64 => "COMMUNITY_CLIPS_MAX_ZIP_BYTES",
-    guild_quota_bytes: u64 => "COMMUNITY_CLIPS_GUILD_QUOTA_BYTES",
-    global_quota_bytes: u64 => "COMMUNITY_CLIPS_GLOBAL_QUOTA_BYTES",
-    disk_reserve_bytes: u64 => "COMMUNITY_CLIPS_DISK_RESERVE_BYTES",
-    worker_slots: u64 => "COMMUNITY_CLIPS_WORKER_SLOTS",
-    orphan_ttl_seconds: u64 => "COMMUNITY_CLIPS_ORPHAN_TTL_SECONDS",
-    upload_ttl_seconds: u64 => "COMMUNITY_CLIPS_UPLOAD_TTL_SECONDS",
-    probe_timeout_seconds: u64 => "COMMUNITY_CLIPS_PROBE_TIMEOUT_SECONDS",
-    hash_report_max_age_seconds: u64 => "COMMUNITY_CLIPS_HASH_REPORT_MAX_AGE_SECONDS",
-    provider_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_PROVIDER_CONNECT_TIMEOUT_MS",
-    provider_request_timeout_ms: u64 => "COMMUNITY_CLIPS_PROVIDER_REQUEST_TIMEOUT_MS",
-    ingress_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_INGRESS_CONNECT_TIMEOUT_MS",
-    ingress_request_timeout_ms: u64 => "COMMUNITY_CLIPS_INGRESS_REQUEST_TIMEOUT_MS",
-    scan_connect_timeout_ms: u64 => "COMMUNITY_CLIPS_SCAN_CONNECT_TIMEOUT_MS",
-    scan_request_timeout_ms: u64 => "COMMUNITY_CLIPS_SCAN_REQUEST_TIMEOUT_MS",
-    slot_wait_ms: u64 => "COMMUNITY_CLIPS_SLOT_WAIT_MS",
-    export_request_timeout_ms: u64 => "COMMUNITY_CLIPS_EXPORT_REQUEST_TIMEOUT_MS",
-    outbox_delivery_timeout_ms: u64 => "COMMUNITY_CLIPS_OUTBOX_DELIVERY_TIMEOUT_MS",
-    membership_lookup_timeout_ms: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_LOOKUP_TIMEOUT_MS",
-    membership_cache_seconds: u64 => "COMMUNITY_CLIPS_MEMBERSHIP_CACHE_SECONDS",
-    allowed_origins: Vec<String> => "COMMUNITY_CLIPS_ALLOWED_ORIGINS",
-    user_origin: String => "COMMUNITY_CLIPS_USER_ORIGIN",
-    user_bind: String => "COMMUNITY_CLIPS_USER_BIND",
-    admin_origin: String => "COMMUNITY_CLIPS_ADMIN_ORIGIN",
-    admin_bind: String => "COMMUNITY_CLIPS_ADMIN_BIND",
-    oauth_relay: String => "COMMUNITY_CLIPS_OAUTH_RELAY",
-});
-
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -416,7 +378,6 @@ pub struct RuntimeConfig {
     pub community: CommunityOptions,
     pub moderation: ModerationOptions,
     pub ai: AiOptions,
-    pub community_clips: CommunityClipsOptions,
 }
 
 impl RuntimeConfig {
@@ -429,7 +390,6 @@ impl RuntimeConfig {
             .or_else(|| self.community.lookup(key))
             .or_else(|| self.moderation.lookup(key))
             .or_else(|| self.ai.lookup(key))
-            .or_else(|| self.community_clips.lookup(key))
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
@@ -969,13 +929,6 @@ pub fn secret_value(key: &str) -> Option<String> {
     match key {
         "DISCORD_BRAIN_CLIENT_TOKEN"
         | "DISCORD_PUBLIC_FACTS_TOKEN"
-        | "COMMUNITY_CLIPS_SOURCE_SERVICE_TOKEN"
-        | "COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN"
-        | "COMMUNITY_CLIPS_PUBLISH_SERVICE_TOKEN"
-        | "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY"
-        | "CCS_WEB_RECEIPT_SIGNING_KEY"
-        | "CCS_WEB_INTENT_KEYS"
-        | "CCS_YOUTUBE_TOKEN_KEYS"
         | "GOOGLE_OAUTH_ID"
         | "GOOGLE_CLIENT_SECRET"
         | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
@@ -1035,43 +988,6 @@ pub fn lookup(key: &str) -> Option<String> {
 #[cfg(test)]
 mod discord_brain_daily_limit_tests {
     use crate::bot_config::BotConfig;
-
-    #[test]
-    fn community_clips_keys_come_from_their_toml_section_and_secrets_never_from_it() {
-        let config = BotConfig::parse(
-            "schema_version=1\n[runtime.community_clips]\nenabled=true\nguild_id=1289721245281292288\nread_role_ids=[111,222]\nallowed_origins=[\"https://a.example\",\"https://b.example\"]\nuser_bind=\"127.0.0.1:8790\"\nprobe_timeout_seconds=30\n",
-        )
-        .expect("Synthetische Betriebskonfiguration");
-        for (key, value) in [
-            ("COMMUNITY_CLIPS_ENABLED", "1"),
-            ("COMMUNITY_CLIPS_GUILD_ID", "1289721245281292288"),
-            ("COMMUNITY_CLIPS_READ_ROLE_IDS", "111,222"),
-            (
-                "COMMUNITY_CLIPS_ALLOWED_ORIGINS",
-                "https://a.example,https://b.example",
-            ),
-            ("COMMUNITY_CLIPS_USER_BIND", "127.0.0.1:8790"),
-            ("COMMUNITY_CLIPS_PROBE_TIMEOUT_SECONDS", "30"),
-        ] {
-            assert_eq!(config.runtime_value(key).as_deref(), Some(value), "{key}");
-        }
-        assert!(BotConfig::parse(
-            "schema_version=1\n[runtime.community_clips]\nmedia_signing_key=\"x\"\n"
-        )
-        .is_err());
-        for key in [
-            "COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN",
-            "COMMUNITY_CLIPS_MEDIA_SIGNING_KEY",
-            "CCS_WEB_RECEIPT_SIGNING_KEY",
-            "CCS_WEB_INTENT_KEYS",
-            "CCS_YOUTUBE_TOKEN_KEYS",
-            "GOOGLE_OAUTH_ID",
-            "GOOGLE_CLIENT_SECRET",
-            "VIRUSTOTAL_API_KEY",
-        ] {
-            assert_eq!(config.runtime_value(key), None, "{key}");
-        }
-    }
 
     #[test]
     fn tagesgrenze_kommt_aus_dem_ai_abschnitt_der_toml_konfiguration() {

@@ -6,14 +6,9 @@
 
 mod answer_support;
 pub mod brain_reply_owner;
-pub mod clip_contest;
-pub mod clips;
 pub mod coaching;
 pub mod coaching_requests;
 pub mod coaching_rework;
-pub mod community_clips_discord;
-mod community_clips_privacy;
-pub use community_clips_privacy::erase as erase_community_clips_subjects;
 pub mod concierge;
 pub mod concierge_community;
 mod db;

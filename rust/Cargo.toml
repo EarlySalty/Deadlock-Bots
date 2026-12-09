@@ -20,14 +20,12 @@ members = [
     "crates/dl-moderation",
     "crates/dl-squads",
     "crates/dl-community",
-    "crates/dl-community-clips",
-    "crates/dl-community-clips-media",
-    "crates/dl-community-clips-publish-bridge",
     "crates/dl-dashboard",
     "crates/dl-central-db",
     "crates/dl-token-secrets",
     "crates/dl-central-etl",
     "crates/dl-server-as-code",
+    "crates/dl-clip-studio",
     "bin/dl-bot",
     "bin/dl-knowledge",
     "bin/dl-web",
@@ -121,7 +119,6 @@ dl-brain = { path = "crates/dl-brain" }
 dl-moderation = { path = "crates/dl-moderation" }
 dl-squads = { path = "crates/dl-squads" }
 dl-community = { path = "crates/dl-community" }
-dl-community-clips = { path = "crates/dl-community-clips" }
 uuid = { version = "1", features = ["serde", "v4"] }
 dl-dashboard = { path = "crates/dl-dashboard" }
 dl-central-db = { path = "crates/dl-central-db" }

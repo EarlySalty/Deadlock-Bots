@@ -1,54 +1,54 @@
 [tables.clip_contest_submissions.columns.contest_id]
-status = "mapped"
-to = "clips.clip_contest_submissions.contest_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contest_submissions.columns.submission_id]
-status = "mapped"
-to = "clips.clip_contest_submissions.submission_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contest_submissions.columns.user_id]
-status = "mapped"
-to = "clips.clip_contest_submissions.user_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.id]
-status = "mapped"
-to = "clips.clip_contests.id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.guild_id]
-status = "mapped"
-to = "clips.clip_contests.guild_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.name]
-status = "mapped"
-to = "clips.clip_contests.name"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.start_ts]
-status = "mapped"
-to = "clips.clip_contests.start_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.end_ts]
-status = "mapped"
-to = "clips.clip_contests.end_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.announce_channel_id]
-status = "mapped"
-to = "clips.clip_contests.announce_channel_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.status]
-status = "mapped"
-to = "clips.clip_contests.status"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.video_url]
-status = "mapped"
-to = "clips.clip_contests.video_url"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.winner_user_id]
-status = "mapped"
-to = "clips.clip_contests.winner_user_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_contests.columns.created_at]
-status = "mapped"
-to = "clips.clip_contests.created_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_fetch_history.columns.id]
 status = "mapped"
@@ -91,36 +91,36 @@ status = "mapped"
 to = "clips.clip_last_hashtags.last_used_at"
 
 [tables.clip_submissions.columns.id]
-status = "mapped"
-to = "clips.clip_submissions.id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.guild_id]
-status = "mapped"
-to = "clips.clip_submissions.guild_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.user_id]
-status = "mapped"
-to = "clips.clip_submissions.user_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.link]
-status = "mapped"
-to = "clips.clip_submissions.link"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.credit]
-status = "mapped"
-to = "clips.clip_submissions.credit"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.permission]
-status = "mapped"
-to = "clips.clip_submissions.permission"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.info]
-status = "mapped"
-to = "clips.clip_submissions.info"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_submissions.columns.created_at]
-status = "mapped"
-to = "clips.clip_submissions.created_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_templates_global.columns.id]
 status = "mapped"
@@ -187,37 +187,37 @@ status = "mapped"
 to = "clips.clip_templates_streamer.updated_at"
 
 [tables.clip_window_submissions.columns.window_id]
-status = "mapped"
-to = "clips.clip_window_submissions.window_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_window_submissions.columns.submission_id]
-status = "mapped"
-to = "clips.clip_window_submissions.submission_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_window_submissions.columns.user_id]
-status = "mapped"
-to = "clips.clip_window_submissions.user_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.id]
-status = "mapped"
-to = "clips.clip_windows.id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.guild_id]
-status = "mapped"
-to = "clips.clip_windows.guild_id"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.start_ts]
-status = "mapped"
-to = "clips.clip_windows.start_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.end_ts]
-status = "mapped"
-to = "clips.clip_windows.end_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.status]
-status = "mapped"
-to = "clips.clip_windows.status"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"
 
 [tables.clip_windows.columns.dump_sent_ts]
-status = "mapped"
-to = "clips.clip_windows.dump_sent_at"
+status = "dropped"
+reason = "legacy clip contest removed by the clip_studio rebuild"

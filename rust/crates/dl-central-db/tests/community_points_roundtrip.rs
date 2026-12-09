@@ -5,10 +5,10 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use dl_central_db::community_points::{
-    apply_streamer_page, apply_viewer_page, community_board, import_clip_contest_ledger,
-    import_qualified_join_ledger, load_cursor, member_rank, record_ledger_event, streamer_board,
-    LedgerEvent, LedgerRecipient, MemberPoints, Period, StreamerDailyRow, ViewerDailyRow,
-    CURSOR_STREAMERS, CURSOR_VIEWERS, SOURCE_STREAMER_SUGGESTION, STREAMER_SUGGESTION_POINTS,
+    apply_streamer_page, apply_viewer_page, community_board, import_qualified_join_ledger,
+    load_cursor, member_rank, record_ledger_event, streamer_board, LedgerEvent, LedgerRecipient,
+    MemberPoints, Period, StreamerDailyRow, ViewerDailyRow, CURSOR_STREAMERS, CURSOR_VIEWERS,
+    SOURCE_CLIP_PLACE, SOURCE_CLIP_VOTE, SOURCE_STREAMER_SUGGESTION, STREAMER_SUGGESTION_POINTS,
 };
 use dl_central_db::testing::test_pool;
 use sqlx::PgPool;
@@ -278,104 +278,52 @@ async fn seed(pool: &PgPool) {
     .await;
 }
 
-/// Clip-Contest-Daten im echten Schema aus Paket D (Migration 2026100112):
-/// Fenster 1 abgeschlossen, Fenster 2 noch offen.
-async fn seed_clip_contest(pool: &PgPool) {
-    exec(
-        pool,
-        "INSERT INTO clips.clip_windows (id, guild_id, start_at, end_at, status)
-         VALUES (1, 1, '2026-10-04T22:00:00Z', '2026-10-10T21:00:00Z', 'done'),
-                (2, 1, '2026-10-11T22:00:00Z', '2026-10-17T21:00:00Z', 'running');
-         INSERT INTO clips.clip_submissions (id, guild_id, user_id, link, credit, permission)
-         VALUES (10, 1, 1001, 'https://clips.twitch.tv/a', 'a', 'ja'),
-                (12, 1, 1002, 'https://clips.twitch.tv/c', 'c', 'ja'),
-                (20, 1, 1001, 'https://clips.twitch.tv/d', 'd', 'ja');
-         INSERT INTO clips.clip_submissions
-             (id, guild_id, user_id, link, credit, permission, source,
-              streamer_twitch_user_id, streamer_login, idempotency_key)
-         VALUES (11, 1, NULL, 'https://clips.twitch.tv/b', 'partner_a', 'ja', 'twitch',
-                 '456', 'partner_a', 'twitch-clip-b');
-         INSERT INTO clips.clip_votings
-             (window_id, guild_id, channel_id, status, message_id,
-              voting_start_at, voting_end_at, closed_at)
-         VALUES (1, 1, 5, 'closed', 900, '2026-10-10T21:00:00Z',
-                 '2026-10-11T18:00:00Z', '2026-10-11T18:01:00Z'),
-                (2, 1, 5, 'open', 901, '2026-10-17T21:00:00Z',
-                 '2026-10-19T21:00:00Z', NULL);
-         INSERT INTO clips.clip_voting_entries (window_id, position, submission_id)
-         VALUES (1, 1, 10), (1, 2, 11), (1, 3, 12), (2, 1, 20);
-         INSERT INTO clips.clip_votes (window_id, voter_user_id, submission_id)
-         VALUES (1, 1003, 10), (1, 1001, 11), (1, 1002, 10), (2, 1003, 20);
-         INSERT INTO clips.clip_contest_results
-             (window_id, place, guild_id, week_start_at, week_end_at, submission_id,
-              source, user_id, streamer_twitch_user_id, streamer_login, votes, decided_at)
-         VALUES (1, 1, 1, '2026-10-04T22:00:00Z', '2026-10-10T21:00:00Z', 10,
-                 'discord', 1001, NULL, NULL, 2, '2026-10-10T18:00:00Z'),
-                (1, 2, 1, '2026-10-04T22:00:00Z', '2026-10-10T21:00:00Z', 11,
-                 'twitch', NULL, '456', 'partner_a', 1, '2026-10-10T18:00:00Z'),
-                (1, 3, 1, '2026-10-04T22:00:00Z', '2026-10-10T21:00:00Z', 12,
-                 'discord', 1002, NULL, NULL, 0, '2026-10-10T18:00:00Z');",
-    )
-    .await;
+async fn seed_clip_history(pool: &PgPool) {
+    for (recipient, source, reference, points, occurred_at) in [
+        (
+            LedgerRecipient::Member(1001),
+            SOURCE_CLIP_PLACE,
+            "clip_place:1:1",
+            100,
+            "2026-10-10T18:00:00Z",
+        ),
+        (
+            LedgerRecipient::Streamer("456".into()),
+            SOURCE_CLIP_PLACE,
+            "clip_place:1:2",
+            60,
+            "2026-10-10T18:00:00Z",
+        ),
+        (
+            LedgerRecipient::Member(1001),
+            SOURCE_CLIP_VOTE,
+            "clip_vote:1:1001",
+            2,
+            "2026-10-11T18:01:00Z",
+        ),
+        (
+            LedgerRecipient::Member(1003),
+            SOURCE_CLIP_VOTE,
+            "clip_vote:1:1003",
+            2,
+            "2026-10-11T18:01:00Z",
+        ),
+    ] {
+        let event = LedgerEvent {
+            recipient,
+            source,
+            reference: reference.into(),
+            points,
+            occurred_at: ts(occurred_at),
+        };
+        assert!(record_ledger_event(pool, &event)
+            .await
+            .expect("clip history"));
+    }
 }
 
 fn find(board: &[MemberPoints], id: i64) -> Option<&MemberPoints> {
     board.iter().find(|row| row.discord_id == id)
-}
-
-#[tokio::test]
-async fn clip_ledger_importiert_nur_nutzer_mit_gehaltener_privacy_sperre() {
-    if !dsn_available() {
-        eprintln!("CENTRAL_TEST_DSN oder DATABASE_URL fehlt.");
-        return;
-    }
-    let db = test_pool().await.expect("Testdatenbank");
-    let pool = db.pool();
-    seed_clip_contest(pool).await;
-    let mut blocker = pool.begin().await.expect("Sperrtransaktion");
-    dl_central_db::lock_user_privacy(&mut blocker, 1001)
-        .await
-        .expect("Privacy-Sperre");
-    let writer_pool = pool.clone();
-    let writer = tokio::spawn(async move { import_clip_contest_ledger(&writer_pool).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                  WHERE datname = current_database() AND wait_event = 'advisory')",
-            )
-            .fetch_one(pool)
-            .await
-            .expect("Sperrwartezeit prüfen");
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("Import wartet nach der Nutzerauswahl auf Privacy-Sperre");
-    exec(
-        pool,
-        "INSERT INTO clips.clip_votes (window_id, voter_user_id, submission_id) VALUES (1, 99, 10)",
-    )
-    .await;
-    blocker.commit().await.expect("Sperre freigeben");
-    writer.await.expect("Importtask").expect("Import");
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM community_points.ledger WHERE discord_id = 99")
-            .fetch_one(pool)
-            .await
-            .expect("Ledger prüfen");
-    assert_eq!(
-        count, 0,
-        "Ein späterer Nutzer hatte noch keine Privacy-Sperre."
-    );
-    let next = import_clip_contest_ledger(pool).await.expect("Folgeimport");
-    assert_eq!(
-        next.votes, 1,
-        "Die nächste Runde übernimmt die neue Stimme."
-    );
 }
 
 #[tokio::test]
@@ -388,17 +336,7 @@ async fn leaderboards_je_zeitraum_mit_ledger_und_datenschutz() {
     let pool = db.pool();
     seed(pool).await;
 
-    // Ohne abgeschlossenes Voting gibt es nichts zu verbuchen.
-    let clips = import_clip_contest_ledger(pool).await.expect("clips");
-    assert!(!clips.tables_missing);
-    assert_eq!((clips.places, clips.votes), (0, 0));
-    seed_clip_contest(pool).await;
-    let clips = import_clip_contest_ledger(pool).await.expect("clips");
-    assert!(!clips.tables_missing);
-    // Platz 3 gehoert einem Mitglied mit Widerspruch, Stimme von 1002 auch.
-    assert_eq!((clips.places, clips.votes), (2, 2));
-    let again = import_clip_contest_ledger(pool).await.expect("clips again");
-    assert_eq!((again.places, again.votes), (0, 0));
+    seed_clip_history(pool).await;
 
     assert_eq!(import_qualified_join_ledger(pool).await.expect("joins"), 1);
     assert_eq!(import_qualified_join_ledger(pool).await.expect("joins"), 0);
@@ -517,28 +455,4 @@ async fn leaderboards_je_zeitraum_mit_ledger_und_datenschutz() {
         (all_time[0].community_minutes, all_time[0].watch_points),
         (160, 5)
     );
-}
-
-#[tokio::test]
-async fn gebuchte_clip_historie_erwirbt_keine_erneuten_nutzersperren() {
-    let db = test_pool().await.expect("Echte Testdatenbank");
-    let pool = db.pool();
-    seed_clip_contest(pool).await;
-    import_clip_contest_ledger(pool)
-        .await
-        .expect("Erster Import");
-    let mut blocker = pool.begin().await.expect("Historischen Nutzer sperren");
-    dl_central_db::lock_user_privacy(&mut blocker, 1001)
-        .await
-        .expect("Nutzersperre");
-    let again = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        import_clip_contest_ledger(pool),
-    )
-    .await
-    .expect("Gebuchte Historie braucht keine erneuten Locks")
-    .expect("Idempotenter Import");
-    assert_eq!(again.places, 0);
-    assert_eq!(again.votes, 0);
-    blocker.rollback().await.expect("Testsperre freigeben");
 }

@@ -6,8 +6,20 @@ use sqlx::PgPool;
 
 const LEGACY_OPTOUT_IDS: &[&str] = &["voice_pair:never", "voice_mate:never"];
 const LEGACY_OPTOUT_PREFIXES: &[&str] = &["solo_lfg:never:"];
-const RETIRED_PREFIXES: &[&str] = &["voice_pair:", "solo_lfg:", "voice_mate:"];
-const RETIRED_CUSTOM_IDS: &[&str] = &["voice_mate_comment"];
+const RETIRED_PREFIXES: &[&str] = &[
+    "voice_pair:",
+    "solo_lfg:",
+    "voice_mate:",
+    "clip_vote_select_v1:",
+    "clip_vote_mine_v1:",
+];
+const RETIRED_CUSTOM_IDS: &[&str] = &[
+    "voice_mate_comment",
+    "clip_submit_btn_v1",
+    "clip_perm_yes_v1",
+    "clip_submit_modal_v1",
+    "ccs:v1:submit",
+];
 const RETIRED_HINT: &str = "Diese Anfrage gibt es nicht mehr.";
 
 struct RetiredButtonHandler;
@@ -128,7 +140,7 @@ mod tests {
                 check_dm_allowed(
                     Some(pool),
                     user_id,
-                    DmIntent::Proactive("ccs_creator_notify")
+                    DmIntent::Proactive("clip_studio_creator_notify")
                 )
                 .await,
                 Err(DmError::OptedOut)
@@ -181,6 +193,12 @@ mod tests {
             "voice_mate:rate:again:42:1:600",
             "voice_mate:comment:42",
             "voice_mate_comment",
+            "clip_submit_btn_v1",
+            "clip_perm_yes_v1",
+            "clip_submit_modal_v1",
+            "clip_vote_select_v1:7",
+            "clip_vote_mine_v1:7",
+            "ccs:v1:submit",
         ] {
             assert_eq!(
                 reply_text(&router, custom_id).await.as_deref(),

@@ -1175,34 +1175,6 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
-        "clip_submissions",
-        "user_id",
-        "clips.clip_submissions",
-        "user_id",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
-        "clip_window_submissions",
-        "user_id",
-        "clips.clip_window_submissions",
-        "user_id",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
-        "clip_contest_submissions",
-        "user_id",
-        "clips.clip_contest_submissions",
-        "user_id",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
-        "clip_votes",
-        "voter_user_id",
-        "clips.clip_votes",
-        "voter_user_id",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
         "coaching_coachees",
         "discord_user_id",
         "coaching.coachees",
@@ -1247,27 +1219,6 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "picked_by",
         "turnier.captain_pick_pool",
         "picked_by",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
-        "clip_submissions",
-        "submitted_by_twitch_user_id",
-        "clips.clip_submissions",
-        "submitted_by_twitch_user_id",
-        ColumnType::TwitchUser,
-    ),
-    TableSpec::new(
-        "clip_contest_results",
-        "user_id",
-        "clips.clip_contest_results",
-        "user_id",
-        ColumnType::I64,
-    ),
-    TableSpec::new(
-        "clip_contests",
-        "winner_user_id",
-        "clips.clip_contests",
-        "winner_user_id",
         ColumnType::I64,
     ),
     TableSpec::new(
@@ -4056,27 +4007,6 @@ pub async fn delete_user_data(
         counts.insert("user_privacy_updated".to_string(), 1);
     }
 
-    let clips_erasure: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='community_clips')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if clips_erasure {
-        let mut subjects = vec![format!("discord:{user_id}")];
-        if relations.contains("core.discord_platform_connections") {
-            let linked: Vec<String> = sqlx::query_scalar(
-                "SELECT platform_user_id FROM core.discord_platform_connections
-                 WHERE discord_id=$1 AND platform='twitch' AND verified",
-            )
-            .bind(user_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            subjects.extend(linked.into_iter().map(|id| format!("twitch:{id}")));
-        }
-        let revoked = crate::community_clips_privacy::erase(&mut tx, &subjects).await?;
-        counts.insert("community_clips.grants_revoked".to_string(), revoked);
-    }
-
     counts.extend(crate::invite_privacy::erase(&mut tx, user_id, &relations).await?);
 
     for (key, value) in
@@ -4330,7 +4260,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     let user_key = user_id.to_string();
     let steam_ids = steam_ids_for_user(pool, user_id).await?;
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
-    let mut tbl = crate::community_clips_privacy::export(pool, user_id).await?;
+    let mut tbl = serde_json::Map::new();
     tbl.extend(crate::invite_privacy::export(pool, user_id, &relations).await?);
 
     if relations.contains("community.scout_privacy_epochs") {
@@ -4703,10 +4633,6 @@ mod privacy_contract_tests {
                 .iter()
                 .map(|(relation, column)| (relation.to_string(), column.to_string())),
         );
-        out.extend(
-            crate::community_clips_privacy::handled_columns()
-                .map(|(r, c)| (r.to_owned(), c.to_owned())),
-        );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
         out
@@ -4731,9 +4657,6 @@ mod privacy_contract_tests {
                 "streamer_twitch_user_id",
             ),
             ("community_points.ledger", "streamer_twitch_user_id"),
-            // Geprüfter öffentlicher Partnerkanal; der personenbezogene
-            // Einreicher wird separat als submitted_by_twitch_user_id behandelt.
-            ("clips.clip_submissions", "streamer_twitch_user_id"),
         ] {
             out.insert((relation.to_string(), column.to_string()));
         }
@@ -4809,14 +4732,6 @@ mod privacy_contract_tests {
         // nicht mitreissen; der Eingeladene selbst wird über `target_discord_id`
         // in USER_TABLES gelöscht, und die Zeile lebt ohnehin nur 24 h.
         out.insert(("steam.invite_requests".to_string(), "admin_id".to_string()));
-        // `clips.clip_contest_results.streamer_twitch_user_id` ist die Twitch-ID
-        // eines Partner-Streamers (öffentlicher Kanal), keine Discord-ID. Der
-        // Discord-Einsender (`user_id`) wird beim Löschen genullt, die
-        // Einsendung selbst über clip_submissions gelöscht (FK setzt NULL).
-        out.insert((
-            "clips.clip_contest_results".to_string(),
-            "streamer_twitch_user_id".to_string(),
-        ));
         // `community.streamer_suggestions.twitch_user_id` ist die Twitch-ID des
         // vorgeschlagenen (öffentlichen) Kanals, nicht des Mitglieds. Die Zeile
         // fällt über `discord_id` (USER_TABLES) als Ganzes.
@@ -4948,52 +4863,86 @@ mod privacy_contract_tests {
             .collect()
     }
 
-    fn migration_columns_for_relation(relation: &str) -> BTreeSet<String> {
+    fn dropped_relations_from_sql(raw: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        let ident = r#"(?:"[^"]+"|[a-z_][a-z0-9_$]*)"#;
+        let drop_table = Regex::new(r#"(?is)\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)"#)
+            .expect("DROP TABLE regex");
+        let drop_schema = Regex::new(&format!(
+            r#"(?is)\bDROP\s+SCHEMA\s+(?:IF\s+EXISTS\s+)?({ident})"#
+        ))
+        .expect("DROP SCHEMA regex");
+        let qualified = Regex::new(&format!(r#"(?is)({ident})\s*\.\s*({ident})"#))
+            .expect("qualified name regex");
+        let tables = drop_table
+            .captures_iter(raw)
+            .flat_map(|captures| {
+                qualified
+                    .captures_iter(&captures[1])
+                    .map(|name| {
+                        format!(
+                            "{}.{}",
+                            normalize_sql_ident(&name[1]),
+                            normalize_sql_ident(&name[2])
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let schemas = drop_schema
+            .captures_iter(raw)
+            .map(|captures| normalize_sql_ident(&captures[1]))
+            .collect();
+        (tables, schemas)
+    }
+
+    fn apply_migration_columns(columns: &mut BTreeSet<(String, String)>, raw: &str) {
+        let (tables, schemas) = dropped_relations_from_sql(raw);
+        columns.retain(|(relation, _)| {
+            let schema = relation.split('.').next().unwrap_or_default();
+            !tables.contains(relation) && !schemas.contains(schema)
+        });
+        columns.extend(all_table_columns_from_sql(raw));
+    }
+
+    fn migration_columns() -> BTreeSet<(String, String)> {
         let migration_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("dl-community under crates")
             .join("dl-central-db/migrations");
         let entries = fs::read_dir(&migration_dir)
             .unwrap_or_else(|err| panic!("read {}: {err}", migration_dir.display()));
+        let mut paths = entries
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|err| {
+                        panic!("read_dir entry {}: {err}", migration_dir.display())
+                    })
+                    .path()
+            })
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sql"))
+            .collect::<Vec<_>>();
+        paths.sort();
         let mut columns = BTreeSet::new();
-        for entry in entries {
-            let path = entry
-                .unwrap_or_else(|err| panic!("read_dir entry {}: {err}", migration_dir.display()))
-                .path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
-                continue;
-            }
+        for path in paths {
             let raw = fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            columns.extend(table_columns_from_sql(&raw, relation));
+            apply_migration_columns(&mut columns, &raw);
         }
         columns
     }
 
+    fn migration_columns_for_relation(relation: &str) -> BTreeSet<String> {
+        migration_columns()
+            .into_iter()
+            .filter_map(|(table, column)| table.eq_ignore_ascii_case(relation).then_some(column))
+            .collect()
+    }
+
     fn migration_user_id_columns() -> BTreeSet<(String, String)> {
-        let migration_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("dl-community under crates")
-            .join("dl-central-db/migrations");
-        let mut out = BTreeSet::new();
-        let entries = fs::read_dir(&migration_dir)
-            .unwrap_or_else(|err| panic!("read {}: {err}", migration_dir.display()));
-        for entry in entries {
-            let path = entry
-                .unwrap_or_else(|err| panic!("read_dir entry {}: {err}", migration_dir.display()))
-                .path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
-                continue;
-            }
-            let raw = fs::read_to_string(&path)
-                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            out.extend(
-                all_table_columns_from_sql(&raw)
-                    .into_iter()
-                    .filter(|(_, column)| is_user_id_like_column(column)),
-            );
-        }
-        out
+        migration_columns()
+            .into_iter()
+            .filter(|(_, column)| is_user_id_like_column(column))
+            .collect()
     }
 
     #[test]
@@ -5103,7 +5052,14 @@ mod privacy_contract_tests {
                 ("core.actor_events".into(), "actor_user_id".into()),
             ])
         );
-        assert!(migration_user_id_columns().contains(&(
+        let mut replayed = BTreeSet::new();
+        apply_migration_columns(&mut replayed, sql);
+        apply_migration_columns(
+            &mut replayed,
+            "DROP TABLE clips.clip_submissions, \"other\".\"gone\"; DROP SCHEMA core;",
+        );
+        assert!(replayed.is_empty());
+        assert!(!migration_user_id_columns().contains(&(
             "clips.clip_submissions".into(),
             "submitted_by_twitch_user_id".into()
         )));
@@ -5160,6 +5116,7 @@ mod privacy_contract_tests {
         [
             ("bot.customgames_tournament_teams", "created_by"),
             ("bot.tournament_periods", "created_by"),
+            ("clip_studio.audit", "actor_id"),
             ("clips.clip_templates_global", "created_by"),
             ("coaching.coach_applications", "reviewed_by"),
             ("core.user_mod_tags", "set_by"),

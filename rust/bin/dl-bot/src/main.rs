@@ -10,7 +10,6 @@ mod aiglue;
 mod build_publisher;
 mod coaching_launch;
 mod coaching_seam;
-mod community_clips_runtime;
 mod discord_pages;
 mod journeyglue;
 mod master;
@@ -617,25 +616,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
         None => tracing::error!("CCS_DM_SUPPRESSION_KEYS missing; proactive DMs denied"),
     }
-    if let (Some(actor), Some(creator)) = (
-        dl_core::token_snapshot::value("CCS_GRANT_ACTOR_KEYS"),
-        dl_core::token_snapshot::value("CCS_GRANT_CREATOR_KEYS"),
-    ) {
-        if dl_community_clips::rights::evidence::initialize(actor, creator).is_err() {
-            tracing::warn!("CCS grant evidence authority unavailable");
-        }
-    } else {
-        tracing::warn!("CCS grant evidence authority unavailable");
-    }
-    match dl_core::token_snapshot::value("CCS_VOTER_KEYS") {
-        Some(value)
-            if dl_community_clips::delta_qa_runtime_keys::initialize_voters(value).is_ok() => {}
-        _ => tracing::warn!("CCS voter identity authority unavailable"),
-    }
-    match dl_core::token_snapshot::value("CCS_WEB_INTENT_KEYS") {
-        Some(value) if dl_community_clips::submission::intent::initialize(value).is_ok() => {}
-        _ => tracing::warn!("CCS web intent authority unavailable; new submission denied"),
-    }
     let privacy_backfill_pool = central_pool.clone();
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -653,21 +633,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 .is_err()
             {
                 tracing::warn!("DM suppression backfill pending");
-            }
-            if dl_community_clips::rights::evidence::backfill_batch(&privacy_backfill_pool, 50)
-                .await
-                .is_err()
-            {
-                tracing::warn!("Grant evidence backfill pending");
-            }
-            if dl_community_clips::rights::evidence::minimize_erased_batch(
-                &privacy_backfill_pool,
-                50,
-            )
-            .await
-            .is_err()
-            {
-                tracing::warn!("Grant evidence minimization pending");
             }
         }
     });
@@ -734,13 +699,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
     let mut router = dl_discord::InteractionRouter::new();
-    let ccs =
-        community_clips_runtime::Runtime::from_config(central_pool.clone(), adapter.clone()).await;
-    if let Some(runtime) = ccs.as_ref() {
-        runtime.register_discord(&mut router);
-        runtime.watch_members(&dispatcher);
-        runtime.check_youtube_client();
-    }
     dl_discord::dm_gate::register(&mut router, central_pool.clone());
     // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
     // ueber das Compliance-Gate statt am Gate vorbei.
@@ -1358,18 +1316,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
     // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
-    if !dl_core::token_snapshot::value("CCS_PRIVACY_JOURNAL_SEAL_KEYS")
-        .zip(dl_core::token_snapshot::value(
-            "CCS_PRIVACY_JOURNAL_HMAC_VERSION",
-        ))
-        .and_then(|(keys, version)| version.parse::<i32>().ok().map(|v| (keys, v)))
-        .is_some_and(|(keys, version)| {
-            dl_community_clips::rights::restore::scout_journal::initialize_capture(keys, version)
-                .is_ok()
-        })
-    {
-        tracing::warn!("Privacy journal sealing unavailable; recovery coverage is incomplete");
-    }
     let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
         .and_then(|value| {
             dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
@@ -1399,15 +1345,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         pool: central_pool.clone(),
     });
     dl_community::feedback_hub::register(&mut router, feedback_hub.clone());
-
-    // Clip-Einsendungen (6) — Button/Modal brauchen den Router, Loops gateway-gated
-    let clips = dl_community::clips::ClipSubmission::new(
-        central_pool.clone(),
-        Arc::new(modglue::ClipGlue {
-            adapter: adapter.clone(),
-        }),
-    );
-    dl_community::clips::register(&mut router, clips.clone());
 
     // Streamer vorschlagen (Paket F): Knopf am Clip-Panel, Weitergabe an den
     // Twitch-Bot über den vorhandenen internen API-Client; ohne Token wird nur
@@ -1595,80 +1532,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 pool: central_pool.clone(),
             },
         )))
-        .merge(dl_broker::clips::router(
-            broker,
-            Arc::new(modglue::ClipSubmitGlue {
-                clips: clips.clone(),
-            }),
-        ))
         .merge(turnierglue::publisher_router(
             turnier_proposals,
             broker_token.clone(),
         ));
-    if let Some(guild) = operating_value("COMMUNITY_CLIPS_GUILD_ID")
-        .and_then(|id| dl_community_clips::contract::Snowflake::try_from(id).ok())
-    {
-        let tokens = [
-            env("COMMUNITY_CLIPS_SOURCE_SERVICE_TOKEN"),
-            env("COMMUNITY_CLIPS_MEDIA_SERVICE_TOKEN"),
-            env("COMMUNITY_CLIPS_PUBLISH_SERVICE_TOKEN"),
-        ];
-        for (index, token) in tokens.iter().enumerate() {
-            let Some(token) = token else { continue };
-            if token == &broker_token
-                || tokens
-                    .iter()
-                    .enumerate()
-                    .any(|(i, other)| i != index && other.as_ref() == Some(token))
-            {
-                tracing::warn!("Community Clip Studio: service credential reuse refused");
-                continue;
-            }
-            match dl_community_clips::service::Service::new(
-                dl_community_clips::central::Central::new(central_pool.clone()),
-                guild.clone(),
-                token,
-            ) {
-                Ok(service) => {
-                    broker_app = broker_app.merge(match index {
-                        0 => {
-                            if ccs
-                                .as_ref()
-                                .is_some_and(|r| r.active() && r.guild == guild.as_str())
-                            {
-                                service.router()
-                            } else {
-                                service.rights_only_router()
-                            }
-                        }
-                        1 => match ccs.as_ref() {
-                            Some(runtime)
-                                if runtime.active() && runtime.guild == guild.as_str() =>
-                            {
-                                service.media_router_with(runtime.link_import_router())
-                            }
-                            _ => axum::Router::new(),
-                        },
-                        _ => match ccs.as_ref() {
-                            Some(runtime)
-                                if runtime.active() && runtime.guild == guild.as_str() =>
-                            {
-                                service
-                                    .with_visibility_members(runtime.publisher_members())
-                                    .publisher_router_with_assets(runtime.publisher_assets())
-                            }
-                            _ => service.publisher_privacy_router(),
-                        },
-                    })
-                }
-                Err(_) => tracing::warn!("Community Clip Studio: invalid service configuration"),
-            }
-        }
-    }
-    if let Some(runtime) = ccs.as_ref() {
-        runtime.start_background();
-        runtime.start_admin().await;
-    }
     if scrim_lagebild_enabled {
         broker_app = broker_app.merge(scrim_adapter::lagebild_router(
             scrim_adapter::LagebildApiState {
@@ -2079,7 +1946,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             &dispatcher,
         );
         dl_community::leave_survey::spawn(leave_survey.clone(), &dispatcher);
-        dl_community::clips::spawn(clips.clone());
         let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy_receipts(
             streamer_suggestions.clone(),
             twitch_client.clone(),

@@ -252,16 +252,6 @@ fn modal_und_button_halten_discord_grenzen() {
     assert_eq!(button["label"], BUTTON_LABEL);
 }
 
-#[test]
-fn clip_panel_traegt_den_knopf() {
-    let components = crate::clips::interface_components();
-    let buttons = components[0]["components"].as_array().expect("buttons");
-    assert_eq!(buttons.len(), 2);
-    assert_eq!(buttons[0]["custom_id"], "clip_submit_btn_v1");
-    assert_eq!(buttons[1], panel_button());
-    assert_eq!(PANEL_CHANNEL_ID, crate::clips::SUBMIT_CHANNEL_ID);
-}
-
 #[tokio::test]
 async fn button_oeffnet_modal_und_ist_registriert() {
     let pool = sqlx::postgres::PgPoolOptions::new()

@@ -1,0 +1,13 @@
+[package]
+name = "dl-clip-studio"
+description = "Clip Studio domain crate"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+
+[lints]
+workspace = true

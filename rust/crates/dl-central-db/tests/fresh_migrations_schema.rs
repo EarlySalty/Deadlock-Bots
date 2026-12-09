@@ -2466,114 +2466,70 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
     .expect("team application privacy registry rows");
     assert_eq!(team_application_privacy_rows, 5);
 
-    // Clip-Contest (2026100112): Voting-Zustand, Stimmzettel, Stimmen,
-    // Ergebnisse und Twitch-Einsendungen in clip_submissions.
-    assert_eq!(
-        table_columns_in_schema(&pool, "clips", "clip_votings").await,
-        vec![
-            "window_id",
-            "guild_id",
-            "channel_id",
-            "status",
-            "message_id",
-            "publish_claimed_at",
-            "voting_start_at",
-            "voting_end_at",
-            "result_post_claimed_at",
-            "result_message_id",
-            "curator_dm_claimed_at",
-            "curator_dm_sent_at",
-            "closed_at",
-            "created_at",
-            "updated_at"
-        ]
-    );
-    assert_eq!(
-        table_columns_in_schema(&pool, "clips", "clip_voting_entries").await,
-        vec!["window_id", "position", "submission_id"]
-    );
-    assert_eq!(
-        table_columns_in_schema(&pool, "clips", "clip_votes").await,
-        vec![
-            "window_id",
-            "voter_user_id",
-            "submission_id",
-            "created_at",
-            "updated_at"
-        ]
-    );
-    assert_eq!(
-        primary_key_columns_in_schema(&pool, "clips", "clip_votes").await,
-        vec!["window_id", "voter_user_id"]
-    );
-    assert_eq!(
-        table_columns_in_schema(&pool, "clips", "clip_contest_results").await,
-        vec![
-            "window_id",
-            "place",
-            "guild_id",
-            "week_start_at",
-            "week_end_at",
-            "submission_id",
-            "source",
-            "user_id",
-            "streamer_twitch_user_id",
-            "streamer_login",
-            "votes",
-            "decided_at"
-        ]
-    );
-    assert_eq!(
-        primary_key_columns_in_schema(&pool, "clips", "clip_contest_results").await,
-        vec!["window_id", "place"]
-    );
-    let submitter_registry: (String,String) = sqlx::query_as(
-        "SELECT data_category,erasure_action FROM core.privacy_field_registry
-         WHERE schema_name='clips' AND table_name='clip_submissions' AND column_name='submitted_by_twitch_user_id'"
-    ).fetch_one(&pool).await.expect("Einreicher-Privacyregistry");
-    assert_eq!(
-        submitter_registry,
-        ("user_id".into(), "redact_on_user_delete".into())
-    );
-    for column in [
-        "source",
-        "streamer_twitch_user_id",
-        "streamer_login",
-        "submitted_by_twitch_user_id",
-        "title",
-        "idempotency_key",
-        "submitted_at",
-    ] {
-        assert!(
-            table_columns_in_schema(&pool, "clips", "clip_submissions")
-                .await
-                .iter()
-                .any(|c| c == column),
-            "clips.clip_submissions.{column} fehlt"
-        );
-    }
-    assert_eq!(
-        column_in_schema(&pool, "clips", "clip_submissions", "user_id")
-            .await
-            .is_nullable,
-        "YES"
-    );
-    assert_eq!(
-        column_in_schema(&pool, "clips", "clip_window_submissions", "user_id")
-            .await
-            .is_nullable,
-        "YES"
-    );
-    let twitch_ohne_identitaet = sqlx::query(
-        "INSERT INTO clips.clip_submissions(guild_id, link, credit, permission, source, idempotency_key)
-         VALUES (1, 'https://clips.twitch.tv/X', 'x', 'p', 'twitch', 'k')",
+    let clip_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_schema || '.' || table_name FROM information_schema.tables
+          WHERE table_schema IN ('clips', 'clip_studio') AND table_type = 'BASE TABLE'
+          ORDER BY 1",
     )
-    .execute(&pool)
-    .await;
-    assert!(
-        twitch_ohne_identitaet.is_err(),
-        "Twitch-Einsendung ohne Streamer-ID muss scheitern"
+    .fetch_all(&pool)
+    .await
+    .expect("clip tables");
+    assert_eq!(
+        clip_tables,
+        vec![
+            "clip_studio.audit",
+            "clip_studio.ballots",
+            "clip_studio.clips",
+            "clip_studio.consents",
+            "clip_studio.erasures",
+            "clip_studio.import_blocks",
+            "clip_studio.license_versions",
+            "clip_studio.outbox",
+            "clip_studio.project_items",
+            "clip_studio.projects",
+            "clip_studio.publication_items",
+            "clip_studio.publications",
+            "clip_studio.settings",
+            "clips.clip_fetch_history",
+            "clips.clip_last_hashtags",
+            "clips.clip_templates_global",
+            "clips.clip_templates_streamer",
+        ]
     );
+    let community_schemas: Vec<String> = sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE 'community%' ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("community schemas");
+    assert_eq!(community_schemas, vec!["community", "community_points"]);
+    let scout_trigger_functions: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT n.nspname || '.' || p.proname
+           FROM pg_trigger t
+           JOIN pg_class c ON c.oid = t.tgrelid
+           JOIN pg_namespace cn ON cn.oid = c.relnamespace
+           JOIN pg_proc p ON p.oid = t.tgfoid
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE cn.nspname = 'community' AND c.relname LIKE 'scout\\_privacy\\_%'
+            AND NOT t.tgisinternal
+          ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("scout privacy triggers");
+    assert_eq!(
+        scout_trigger_functions,
+        vec!["community.guard_scout_pending_ack"]
+    );
+    let clip_registry_rows = scalar_i64(
+        &pool,
+        "SELECT count(*) FROM core.privacy_field_registry
+          WHERE schema_name = 'clips'
+            AND table_name NOT IN ('clip_fetch_history', 'clip_last_hashtags',
+                                   'clip_templates_global', 'clip_templates_streamer')",
+    )
+    .await;
+    assert_eq!(clip_registry_rows, 0);
 
     assert_eq!(
         table_columns_in_schema(&pool, "scrim", "match_request_reminder_effects").await,

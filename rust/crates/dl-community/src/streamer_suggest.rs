@@ -1,13 +1,3 @@
-//! Streamer vorschlagen (Community-Streamer-Brücke, Paket F, Discord-Seite).
-//!
-//! Button "Streamer vorschlagen" am Clip-Panel (`clips.rs`, Kanal
-//! [`PANEL_CHANNEL_ID`]) → Modal (Twitch-Kanal oder Link, warum) → Speichern in
-//! `community.streamer_suggestions` → Weitergabe an den Twitch-Bot
-//! (`POST /internal/twitch/v1/scout/community-suggestion`, Idempotency-Key
-//! `discord-suggest-<id>`). Kommt keine Antwort, bleibt `forwarded_at` NULL und
-//! [`spawn`] versucht es mit wachsendem Abstand erneut, bis der Twitch-Bot
-//! antwortet. Punkte vergibt Paket C aus dem Outcomes-Endpunkt, nicht dieses Modul.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,10 +9,7 @@ use sqlx::{PgPool, Row as _};
 
 use crate::db::u64_to_i64;
 
-/// Kanal mit dem Button: das Clip-Panel im Community-Bereich. Ein eigener
-/// Vorschlags-Kanal existiert nicht; das Clip-Panel wird ohnehin alle 5 Minuten
-/// aktualisiert und braucht deshalb keinen eigenen Publisher.
-pub const PANEL_CHANNEL_ID: u64 = crate::clips::SUBMIT_CHANNEL_ID;
+pub const PANEL_CHANNEL_ID: u64 = 1425215762460835931;
 pub const OPEN_CUSTOM_ID: &str = "streamer_suggest_btn_v1";
 pub const MODAL_CUSTOM_ID: &str = "streamer_suggest_modal_v1";
 pub const FIELD_CHANNEL: &str = "twitch_channel";
@@ -736,8 +723,12 @@ pub fn spawn_with_privacy_receipts(
         loop {
             tokio::time::sleep(RETRY_TICK).await;
             if let Some(client) = &scout_client {
-                if let Err(error) =
-                    crate::scout_privacy::deliver_pending_with_receipts(&service.pool, client, receipt_keys.as_deref()).await
+                if let Err(error) = crate::scout_privacy::deliver_pending_with_receipts(
+                    &service.pool,
+                    client,
+                    receipt_keys.as_deref(),
+                )
+                .await
                 {
                     tracing::warn!(%error, "Scout-Datenschutzweitergabe bleibt zur Wiederholung gespeichert");
                 }

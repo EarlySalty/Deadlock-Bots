@@ -2,7 +2,7 @@
 //! wie beim Twitch-Invite-Sync in `dl-bot`: TOML-Konfiguration, Token aus dem
 //! privaten Infisical-Snapshot über FD3, wie beim Hauptbot.
 
-use dl_central_db::community_points::{import_clip_contest_ledger, import_qualified_join_ledger};
+use dl_central_db::community_points::import_qualified_join_ledger;
 use dl_community_points_sync::{
     endpoint, http_client, streamer_row, suggestion_event, sync_source, validate_base_url,
     viewer_row, ConsentViewerDbSink, StreamerDbSink, StreamerWire, SuggestionLedgerSink,
@@ -86,14 +86,5 @@ async fn main() -> anyhow::Result<()> {
 
     let joins = import_qualified_join_ledger(&pool).await?;
     println!("Ledger: {joins} neue qualifizierte Beitritte");
-    let clips = import_clip_contest_ledger(&pool).await?;
-    if clips.tables_missing {
-        println!("Ledger: Clip-Contest-Tabellen fehlen noch, kein Import");
-    } else {
-        println!(
-            "Ledger: {} neue Clip-Plätze, {} neue Clip-Stimmen",
-            clips.places, clips.votes
-        );
-    }
     Ok(())
 }
