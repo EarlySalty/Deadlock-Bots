@@ -61,6 +61,12 @@ impl MemberChunks {
         request.complete = u32::try_from(request.seen.len()).is_ok_and(|seen| seen == count);
     }
 
+    pub(crate) fn forget(&self, guild_id: u64) {
+        if let Ok(mut guilds) = self.guilds.lock() {
+            guilds.remove(&guild_id);
+        }
+    }
+
     pub(crate) fn invalidate_all(&self) {
         if let Ok(mut guilds) = self.guilds.lock() {
             guilds.clear();
@@ -126,6 +132,17 @@ impl DiscordAdapter {
                 )
             })
             .unwrap_or((None, None))
+    }
+
+    pub async fn confirmed_membership(&self, guild_id: u64, user_id: u64) -> Membership {
+        if guild_id == 0 || user_id == 0 {
+            return Membership::Unknown;
+        }
+        let (gid, uid) = (GuildId::new(guild_id), UserId::new(user_id));
+        let Some(owner_id) = self.cached_membership(gid, uid).0 else {
+            return Membership::Unknown;
+        };
+        rest_membership(&self.http, gid, uid, owner_id).await
     }
 
     pub async fn membership(&self, guild_id: u64, user_id: u64) -> Membership {

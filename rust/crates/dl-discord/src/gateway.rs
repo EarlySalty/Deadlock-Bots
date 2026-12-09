@@ -276,9 +276,7 @@ impl EventHandler for Handler {
             ctx.shard_id.0,
             ready.guilds.iter().map(|guild| guild.id.get()),
         );
-        // Serenity entfernt beim READY-Cache-Update die alten Guilds. Was hier
-        // bereits wieder im Cache steht, stammt aus einem frischen GUILD_CREATE.
-        // Dessen Callback kann auf einem anderen Tokio-Worker früher laufen.
+        self.adapter.member_chunks.invalidate_all();
         let fresh_guilds: Vec<u64> = ready
             .guilds
             .iter()
@@ -289,7 +287,6 @@ impl EventHandler for Handler {
             })
             .map(|guild| guild.id.get())
             .collect();
-        self.adapter.member_chunks.invalidate_all();
         for &guild_id in &fresh_guilds {
             self.adapter
                 .voice_cache_health
@@ -383,6 +380,7 @@ impl EventHandler for Handler {
         guild: serenity::all::UnavailableGuild,
         _full: Option<serenity::all::Guild>,
     ) {
+        self.adapter.member_chunks.forget(guild.id.get());
         self.adapter.invite_snapshot_health().invalidate_all().await;
         self.adapter
             .voice_cache_health

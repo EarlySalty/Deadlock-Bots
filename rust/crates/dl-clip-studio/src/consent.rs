@@ -232,6 +232,59 @@ pub async fn member_left(pool: &PgPool, discord_id: i64) -> Result<Vec<i64>> {
     Ok(ended)
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AutoHolder {
+    pub consent_id: i64,
+    pub discord_ids: Vec<i64>,
+}
+
+pub async fn auto_holders(pool: &PgPool) -> Result<Vec<AutoHolder>> {
+    let mut tx = pool.begin().await?;
+    let mut holders: Vec<AutoHolder> = sqlx::query_as(
+        "SELECT id AS consent_id, ARRAY[subject_id::bigint] AS discord_ids
+           FROM clip_studio.consents
+          WHERE subject_kind = 'discord' AND mode = 'auto' AND revoked_at IS NULL
+          ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let links: bool =
+        sqlx::query_scalar("SELECT to_regclass('core.discord_platform_connections') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if links {
+        holders.extend(
+            sqlx::query_as::<_, AutoHolder>(
+                "SELECT k.id AS consent_id, array_agg(l.discord_id ORDER BY l.discord_id)
+                        AS discord_ids
+                   FROM clip_studio.consents k
+                   JOIN core.discord_platform_connections l
+                     ON l.platform = 'twitch' AND l.verified AND l.platform_user_id = k.subject_id
+                  WHERE k.subject_kind = 'twitch' AND k.mode = 'auto' AND k.revoked_at IS NULL
+                  GROUP BY k.id ORDER BY k.id",
+            )
+            .fetch_all(&mut *tx)
+            .await?,
+        );
+    }
+    tx.commit().await?;
+    Ok(holders)
+}
+
+pub async fn end_for_left(pool: &PgPool, consent_ids: &[i64]) -> Result<Vec<i64>> {
+    if consent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "UPDATE clip_studio.consents SET revoked_at = now(), end_reason = 'left'
+          WHERE id = ANY($1) AND mode = 'auto' AND revoked_at IS NULL
+          RETURNING id",
+    )
+    .bind(consent_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn active_auto(pool: &PgPool) -> Result<Vec<AutoOptIn>> {
     Ok(sqlx::query_as(
         "SELECT subject_id AS broadcaster_id, granted_at, range_from, range_to

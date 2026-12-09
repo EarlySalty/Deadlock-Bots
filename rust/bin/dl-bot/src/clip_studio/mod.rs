@@ -6,6 +6,7 @@ pub mod events;
 pub mod internal;
 pub mod jobs;
 pub mod media;
+pub mod membership;
 pub mod pages;
 #[cfg(feature = "ccs-preview")]
 pub mod preview;
@@ -24,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dl_clip_studio::model::Settings;
 use dl_core::runtime_config::ClipStudioOptions;
-use dl_discord::{DiscordAdapter, Dispatcher, MemberEvent};
+use dl_discord::{DiscordAdapter, Dispatcher};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::Notify;
@@ -266,7 +267,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
     });
     jobs::spawn(studio.clone());
     route_probe::spawn(studio.cfg.public_origin.clone(), studio.cfg.http_timeout);
-    spawn_member_listener(studio.clone(), dispatcher);
+    membership::spawn(studio.clone(), dispatcher);
     Ok(Some(internal::router(studio)))
 }
 
@@ -276,40 +277,6 @@ fn public_router(studio: Shared) -> axum::Router {
         .merge(assets::router())
         .fallback(pages::fallback)
         .with_state(studio)
-}
-
-fn spawn_member_listener(studio: Shared, dispatcher: &Dispatcher) {
-    let mut events = dispatcher.subscribe_members();
-    tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(MemberEvent::Remove {
-                    guild_id, user_id, ..
-                }) if guild_id == studio.cfg.guild_id => member_left(&studio, user_id).await,
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "Clip Studio: Member-Events verpasst");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-}
-
-async fn member_left(studio: &Studio, user_id: u64) {
-    let Ok(discord_id) = i64::try_from(user_id) else {
-        return;
-    };
-    match dl_clip_studio::consent::member_left(&studio.pool, discord_id).await {
-        Ok(ended) if !ended.is_empty() => {
-            tracing::info!(
-                ended = ended.len(),
-                "Clip Studio: Einwilligungen nach Austritt beendet"
-            );
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "Clip Studio: Austritt nicht verarbeitet"),
-    }
 }
 
 #[derive(Debug)]
