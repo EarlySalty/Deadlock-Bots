@@ -132,12 +132,14 @@ pub const BRAIN_TIMEOUT_TEXT: &str =
     "Das hat zu lange gedauert, deshalb habe ich abgebrochen. Frag bitte gleich noch einmal.";
 pub const BRAIN_DAILY_LIMIT_TEXT: &str =
     "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
+pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrainOutcome {
     Usage,
     TooLong { len: usize },
     DailyLimit,
+    OptedOut,
     Answer(String),
     OutOfDomain,
     NoAnswer,
@@ -153,6 +155,8 @@ pub struct BrainConfig {
 pub enum BrainError {
     #[error("brain backend failed: {0}")]
     Backend(String),
+    #[error("brain withheld after privacy opt-out")]
+    Withheld,
 }
 
 #[async_trait::async_trait]
@@ -336,6 +340,7 @@ pub async fn answer_discord_query_with_history(
         .await
     {
         Ok(outcome) => outcome,
+        Err(BrainError::Withheld) => BrainOutcome::OptedOut,
         Err(_) => {
             tracing::warn!("Discord-Brain-Anfrage fehlgeschlagen");
             BrainOutcome::BackendError

@@ -6,6 +6,7 @@
 
 mod answer_support;
 pub mod brain_daily_limit;
+pub mod brain_privacy;
 pub mod brain_reply_owner;
 pub mod coaching;
 pub mod coaching_requests;

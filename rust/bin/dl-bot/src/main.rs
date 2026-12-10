@@ -1165,9 +1165,15 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     let behavior_detector = dl_moderation::behavior_detector::BehaviorDetector::new(behavior_glue);
 
-    let community_brain = community_brain_for_answers(&operating.runtime.ai, || {
-        dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
-    });
+    let brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate> = Arc::new(
+        dl_community::brain_privacy::PgBrainPrivacyGate::new(central_pool.clone()),
+    );
+    let community_brain = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
+        community_brain_for_answers(&operating.runtime.ai, || {
+            dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
+        }),
+        brain_privacy_gate.clone(),
+    );
 
     let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
     let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
@@ -1191,10 +1197,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             tracing::info!("Direkte Discord-Brain-Antworten deaktiviert");
             None
         } else {
-            let answerer = discord_brain_answerer(
-                options,
-                dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN"),
-            )?;
+            let answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
+                discord_brain_answerer(
+                    options,
+                    dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN"),
+                )?,
+                brain_privacy_gate.clone(),
+            );
             tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
             Some(Arc::new(modglue::BrainHandler {
                 adapter: adapter.clone(),

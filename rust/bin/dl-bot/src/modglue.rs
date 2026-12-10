@@ -30,6 +30,7 @@ const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
 const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
+const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -1083,9 +1084,20 @@ impl BrainHandler {
         tokio::time::Instant::now() + self.answer_timeout
     }
 
-    async fn daily_limit_exhausted(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
-        self.daily_limit.admit(user_id, deadline).await
-            == dl_community::brain_daily_limit::DailyAdmission::Exhausted
+    async fn refused_outcome(
+        &self,
+        user_id: u64,
+        deadline: tokio::time::Instant,
+    ) -> Option<dl_brain::BrainOutcome> {
+        match self.daily_limit.admit(user_id, deadline).await {
+            dl_community::brain_daily_limit::DailyAdmission::Answer => None,
+            dl_community::brain_daily_limit::DailyAdmission::Exhausted => {
+                Some(dl_brain::BrainOutcome::DailyLimit)
+            }
+            dl_community::brain_daily_limit::DailyAdmission::OptedOut => {
+                Some(dl_brain::BrainOutcome::OptedOut)
+            }
+        }
     }
 
     async fn outcome_for_question(
@@ -1095,8 +1107,8 @@ impl BrainHandler {
         guild_id: u64,
         deadline: tokio::time::Instant,
     ) -> Option<dl_brain::BrainOutcome> {
-        if self.daily_limit_exhausted(context.user_id, deadline).await {
-            return Some(dl_brain::BrainOutcome::DailyLimit);
+        if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
+            return Some(refused);
         }
         if context.allow_discord_reads {
             context.readable_channel_ids = crate::asker_scope::askers_readable_channels(
@@ -1143,6 +1155,7 @@ impl BrainHandler {
             dl_brain::BrainOutcome::DailyLimit => {
                 vec![brain_public_message_body(BRAIN_DAILY_LIMIT)]
             }
+            dl_brain::BrainOutcome::OptedOut => vec![brain_public_message_body(BRAIN_OPTED_OUT)],
             dl_brain::BrainOutcome::Answer(answer) => {
                 brain_answer_embed_body(question, &answer, self.emoji_index.as_ref())
                     .into_iter()
@@ -1193,13 +1206,9 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         deadline: tokio::time::Instant,
     ) {
-        if self.daily_limit_exhausted(context.user_id, deadline).await {
-            self.send_public_bodies(
-                event,
-                replies,
-                &[brain_public_message_body(BRAIN_DAILY_LIMIT)],
-            )
-            .await;
+        if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
+            let bodies = self.public_bodies_for_outcome(question, refused);
+            self.send_public_bodies(event, replies, &bodies).await;
             return;
         }
         if question.trim().is_empty() && context.images.is_empty() {
@@ -1434,13 +1443,14 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
         };
-        let exhausted = self.daily_limit_exhausted(context.user_id, deadline).await;
-        if exhausted && ask != BrainAsk::Addressed {
+        let refused = self.refused_outcome(context.user_id, deadline).await;
+        if refused.is_some() && ask != BrainAsk::Addressed {
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
                 ?ask,
-                "brain_unadressiert_tageslimit_still"
+                ?refused,
+                "brain_unadressiert_abgewiesen_still"
             );
             self.clear_guide_pending(event, proactive).await;
             return;
@@ -1454,8 +1464,8 @@ impl BrainHandler {
                 "brain_direct_reaction_started"
             );
         }
-        let outcome = if exhausted {
-            Some(dl_brain::BrainOutcome::DailyLimit)
+        let outcome = if refused.is_some() {
+            refused
         } else {
             if allow_discord_reads {
                 context.readable_channel_ids =
@@ -1485,7 +1495,10 @@ impl BrainHandler {
             .ok()
         };
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
-        let extend_conversation = !matches!(outcome, Some(dl_brain::BrainOutcome::DailyLimit));
+        let extend_conversation = !matches!(
+            outcome,
+            Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
+        );
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
@@ -1505,6 +1518,7 @@ impl BrainHandler {
                 self.clear_guide_pending(event, proactive).await;
                 return;
             }
+            Some(dl_brain::BrainOutcome::OptedOut) => BRAIN_OPTED_OUT.to_owned(),
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
@@ -6581,6 +6595,94 @@ mod tests {
         assert_eq!(sent.len(), 52);
         for ((_, _, body), index) in sent[50..].iter().zip(["100", "101"]) {
             assert_eq!(brain_v2_text(body), BRAIN_DAILY_LIMIT);
+            assert_eq!(body["message_reference"]["message_id"], index);
+        }
+        assert_eq!(
+            handler.conversations.lock().await.entries[&(1, 1, 3)].last_reply,
+            last
+        );
+    }
+
+    struct PrivacyToggle {
+        opted_out: std::sync::atomic::AtomicBool,
+        counter_fails: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_daily_limit::DailyUseCounter for PrivacyToggle {
+        async fn take(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Result<dl_central_db::brain_usage::DailyUse, String> {
+            if self.counter_fails.load(Ordering::SeqCst) {
+                return Err("counter down".into());
+            }
+            Ok(if self.opted_out.load(Ordering::SeqCst) {
+                dl_central_db::brain_usage::DailyUse::OptedOut
+            } else {
+                dl_central_db::brain_usage::DailyUse::Counted { used: 1 }
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_privacy::BrainPrivacyGate for PrivacyToggle {
+        async fn withheld(&self, _: u64) -> Result<bool, String> {
+            Ok(self.opted_out.load(Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test]
+    async fn abgemeldete_mitglieder_bekommen_nur_den_hinweis_und_folgefragen_bleiben_still() {
+        let (mut handler, answerer) = direct_test_handler();
+        let toggle = Arc::new(PrivacyToggle {
+            opted_out: std::sync::atomic::AtomicBool::new(false),
+            counter_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        handler.daily_limit = Arc::new(dl_community::brain_daily_limit::BrainDailyLimit::new(
+            50,
+            Vec::new(),
+            toggle.clone(),
+            Arc::new(NoMemberRoles),
+        ));
+        handler.answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
+            answerer.clone(),
+            toggle.clone(),
+        );
+        let replies = RecordingBrainReplies::default();
+        let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        handler
+            .handle_message_event_with_replies(&mention, 42, &replies)
+            .await;
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+        let last = handler.conversations.lock().await.entries[&(1, 1, 3)].last_reply;
+
+        toggle.opted_out.store(true, Ordering::SeqCst);
+        let mut followup = test_message_event(Some(1), "Und danach?");
+        followup.message_id = 50;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &replies)
+            .await;
+        assert_eq!(replies.sent.lock().await.len(), 1);
+
+        for (index, counter_fails) in [(60, false), (61, true)] {
+            toggle.counter_fails.store(counter_fails, Ordering::SeqCst);
+            mention.message_id = index;
+            handler
+                .handle_message_event_with_replies(&mention, 42, &replies)
+                .await;
+        }
+        followup.message_id = 62;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &replies)
+            .await;
+
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+        let sent = replies.sent.lock().await;
+        assert_eq!(sent.len(), 3);
+        for ((_, _, body), index) in sent[1..].iter().zip(["60", "61"]) {
+            assert_eq!(brain_v2_text(body), dl_brain::BRAIN_OPTED_OUT_TEXT);
             assert_eq!(body["message_reference"]["message_id"], index);
         }
         assert_eq!(

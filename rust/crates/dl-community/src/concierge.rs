@@ -48,7 +48,7 @@ const CONCIERGE_DISCORD_CLEANUP_TIMEOUT: StdDuration = StdDuration::from_secs(3)
 const SCHEDULER_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 
 pub const PLAY_TEXT: &str = "Läuft. Stell dir in <#1513468476365209670> kurz dein Preset ein, also was und wie du spielen willst. Danach joinst du <#1513468587195633674>, den Deadlock Router, der packt dich automatisch in eine passende Lane oder macht dir eine eigene auf. Viel Spaß, und wenn was hakt, schreib mir :)";
-pub const T0_TEXT: &str = "Hey, schön dass du da bist. Ich bin der Concierge hier auf dem Server, ich helf dir beim Ankommen.\n\nErzähl mir kurz, was du hier vorhast, dann zeig ich dir den schnellsten Weg dahin. Egal ob du Mitspieler suchst, besser werden willst oder dich erstmal nur umschauen magst, schreib es mir einfach in deinen Worten.\n\nWas du mir schreibst, merke ich mir nur, damit ich im Gespräch nicht bei null anfange. Wenn du \"stopp\" schreibst, setzt das deinen globalen Datenschutz-Opt-out: Ich speichere dann keinen neuen Gesprächsverlauf mehr und melde mich nicht mehr von selbst, direkte Fragen beantworte ich weiter, nur eben ohne Verlauf. Mit /datenschutz-optin erlaubst du die Speicherung später jederzeit wieder.";
+pub const T0_TEXT: &str = "Hey, schön dass du da bist. Ich bin der Concierge hier auf dem Server, ich helf dir beim Ankommen.\n\nErzähl mir kurz, was du hier vorhast, dann zeig ich dir den schnellsten Weg dahin. Egal ob du Mitspieler suchst, besser werden willst oder dich erstmal nur umschauen magst, schreib es mir einfach in deinen Worten.\n\nWas du mir schreibst, merke ich mir nur, damit ich im Gespräch nicht bei null anfange. Wenn du \"stopp\" schreibst, setzt das deinen globalen Datenschutz-Opt-out: Ich speichere dann keinen neuen Gesprächsverlauf mehr, melde mich nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin hebst du das später jederzeit wieder auf.";
 pub const T0_RANK_LINE: &str = "Deinen Rang hab ich schon gesehen, das macht es gleich einfacher.";
 pub const T0_BUTTON_TOUR: &str = "Zeig mir den Server";
 pub const T0_BUTTON_PLAY: &str = "Ich will direkt spielen";
@@ -150,12 +150,12 @@ pub const CONGRATS_MESSAGE_TEXT: &str =
     "Hab gesehen, du bist angekommen. Schön, dich hier zu lesen :)";
 pub const CONGRATS_VOICE_TEXT: &str = "Na also, erste Lane. Viel Spaß da drin, die Leute sind gut.";
 pub const OPTOUT_TEXT: &str =
-    "Alles klar, dein globaler Datenschutz-Opt-out ist gesetzt. Ich lege ab jetzt keinen neuen Gesprächsverlauf mehr an und melde mich nicht mehr von selbst, wenn du mich direkt fragst, antworte ich ohne Verlauf. Mit /datenschutz-optin erlaubst du die Speicherung wieder.";
+    "Alles klar, dein globaler Datenschutz-Opt-out ist gesetzt. Ich lege ab jetzt keinen neuen Gesprächsverlauf mehr an, melde mich nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin hebst du das wieder auf.";
 /// Fail-closed-Antwort, wenn die Opt-out-Einstellung gerade nicht zuverlässig gespeichert werden
 /// konnte. Ehrlich, ohne falsche Zusage: erneuter Versuch oder der sichtbare Supportweg.
 pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
     "Dein globales Stopp konnte gerade nicht zuverlässig gespeichert werden, und wir wissen nicht sicher, ob davon schon etwas angekommen ist. Versuch es bitte gleich nochmal. Klappt es weiterhin nicht, meld dich in <#1459628609705738539>, dann kümmert sich ein Mensch darum.";
-pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt – bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief, interne Patenposts – bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Direkte Fragen beantworte ich weiterhin, aber ohne Verlauf und ohne zu speichern – gespeichert wird erst wieder nach `/datenschutz-optin`.";
+pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt, also bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief und interne Patenposts, bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Ich speichere nichts Neues zu dir, und das Brain beantwortet dir keine Fragen mehr, bis du `/datenschutz-optin` nutzt.";
 pub const FORGET_PERSIST_ERROR_TEXT: &str = "Wir konnten die Löschung gerade nicht bestätigen. Ob deine Daten noch da sind oder schon weg, lässt sich im Moment nicht sicher sagen. Probier es bitte nochmal, und wenn es dabei bleibt, öffne ein Ticket in <#1459628609705738539>.";
 pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf.";
 pub const PATE_CLAIM_FALLBACK_LINE: &str = "Wer Zeit und Lust hat, drückt auf Übernehmen.";
@@ -3675,13 +3675,20 @@ impl Concierge {
         self.daily_limit.set(limit).is_ok()
     }
 
-    async fn daily_limit_exhausted(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
-        match self.daily_limit.get() {
-            Some(limit) => {
-                limit.admit(user_id, deadline).await
-                    == crate::brain_daily_limit::DailyAdmission::Exhausted
+    async fn refused_text(
+        &self,
+        user_id: u64,
+        deadline: tokio::time::Instant,
+    ) -> Option<&'static str> {
+        let limit = self.daily_limit.get()?;
+        match limit.admit(user_id, deadline).await {
+            crate::brain_daily_limit::DailyAdmission::Answer => None,
+            crate::brain_daily_limit::DailyAdmission::Exhausted => {
+                Some(dl_brain::BRAIN_DAILY_LIMIT_TEXT)
             }
-            None => false,
+            crate::brain_daily_limit::DailyAdmission::OptedOut => {
+                Some(dl_brain::BRAIN_OPTED_OUT_TEXT)
+            }
         }
     }
 
@@ -4901,13 +4908,11 @@ impl Concierge {
             return true;
         }
         if is_public_support {
-            if self.daily_limit_exhausted(user_id, deadline).await {
+            if let Some(refused) = self.refused_text(user_id, deadline).await {
                 let _ = tokio::time::timeout(
                     CONCIERGE_DISCORD_IO_TIMEOUT,
-                    self.port.send_channel_v2(
-                        channel_id,
-                        v2_body(dl_brain::BRAIN_DAILY_LIMIT_TEXT, Vec::new()),
-                    ),
+                    self.port
+                        .send_channel_v2(channel_id, v2_body(refused, Vec::new())),
                 )
                 .await;
                 return true;
@@ -5344,7 +5349,10 @@ impl Concierge {
             }
             None => request.await,
         };
-        if !matches!(result, Some(Ok(_))) {
+        if !matches!(
+            result,
+            Some(Ok(_)) | Some(Err(dl_brain::BrainError::Withheld))
+        ) {
             mark_feedback_failed(binding.feedback);
         }
         let (text, actions, hit, outcome) = match result {
@@ -5358,6 +5366,12 @@ impl Concierge {
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::NoAnswer,
+            ),
+            Some(Err(dl_brain::BrainError::Withheld)) => (
+                dl_brain::BRAIN_OPTED_OUT_TEXT.to_owned(),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::PrivacyStateless,
             ),
             Some(Err(_)) => (
                 dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(),
@@ -10963,10 +10977,11 @@ mod tests {
 
     #[test]
     fn sichtbare_texte_erklaeren_den_globalen_optout_vorher_und_nachher() {
-        for text in [T0_TEXT, OPTOUT_TEXT] {
+        for text in [T0_TEXT, OPTOUT_TEXT, FORGET_TEXT] {
             assert!(text.contains("Datenschutz-Opt-out"));
             assert!(text.contains("/datenschutz-optin"));
-            assert!(text.contains("ohne Verlauf"));
+            assert!(text.contains("das Brain beantwortet dir keine Fragen"));
+            assert!(!text.contains("ohne Verlauf"));
         }
     }
 

@@ -24,7 +24,7 @@ const TICKET_CANDIDATE_UNAVAILABLE: &str = "Kein Kandidat erzeugt (Generator nic
 const FAQ_HISTORY_TURNS: i64 = 12;
 const FAQ_DISCORD_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const FAQ_DISCORD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
-const FAQ_PRIVACY_BLOCK_TEXT: &str = "Dein globaler Datenschutz-Opt-out ist aktiv, deshalb lege ich keinen neuen FAQ-Chat an – der würde Verlauf speichern. Falls du schon einen FAQ-Kanal hast, kannst du dort direkt fragen: Ich antworte ohne Speichern und ohne Verlauf, genauso wenn du mir einfach direkt schreibst. Willst du wieder einen Chat mit Verlauf, aktivier ihn mit `/datenschutz-optin`; lieber ein Mensch? Dann mach ein Ticket in <#1459628609705738539> auf.";
+const FAQ_PRIVACY_BLOCK_TEXT: &str = "Dein globaler Datenschutz-Opt-out ist aktiv, deshalb lege ich keinen neuen FAQ-Chat an, und das Brain beantwortet dir keine Fragen. Willst du das wieder, heb den Opt-out mit `/datenschutz-optin` auf. Lieber ein Mensch? Dann mach ein Ticket in <#1459628609705738539> auf.";
 const FAQ_SESSION_ERROR_TEXT: &str = "Beim Speichern gab es einen technischen Fehler, deshalb ist der Chat nicht aktiv, auch wenn der Kanal schon sichtbar sein kann. Versuch es später noch einmal, und wenn es wieder passiert, mach bitte ein Ticket in <#1459628609705738539>.";
 const FAQ_SESSION_UNCERTAIN_TEXT: &str = "Die Chat-Anlage wurde technisch nicht sicher abgeschlossen. Möglicherweise ist bereits ein Kanal oder eine aktive Session sichtbar; starte bitte keinen zweiten Chat, sondern öffne ein Ticket in <#1459628609705738539>, damit ein Mensch den Zustand prüft.";
 const FAQ_MESSAGE_ERROR_TEXT: &str = "Die sichere Verarbeitung deiner Frage ist technisch fehlgeschlagen. Ich kann gerade nicht zuverlässig sagen, ob davon etwas gespeichert wurde, und sende deshalb keine automatische Sachantwort. Versuch es später nochmal oder öffne ein Ticket in <#1459628609705738539>.";
@@ -858,6 +858,9 @@ impl FaqChat {
                 (truncate_utf16(text.trim(), 1900), "answered")
             }
             Some(Ok(_)) => (dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(), "no_answer"),
+            Some(Err(dl_brain::BrainError::Withheld)) => {
+                (dl_brain::BRAIN_OPTED_OUT_TEXT.to_owned(), "opted_out")
+            }
             Some(Err(_)) => (dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(), "unavailable"),
             None => (dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(), "timeout"),
         };
@@ -3695,16 +3698,22 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn bestehender_faq_chat_antwortet_nach_optout_stateless_ohne_writes() {
+    async fn bestehender_faq_chat_bekommt_nach_optout_nur_den_hinweis_ohne_brain() {
         let db = db_with_kv().await;
         let port = panel_port();
-        let (url, handle, _) = evidence_server(
+        let (brain, _, called) = evidence_server(
             200,
             r#"{"status":"ready","evidence":[{"id":"C1","source":{"kind":"community_page","title":"Test","path":"public/test.html"},"text":"Stateless Antwort","observed_at":null}],"truncated":false}"#,
             Duration::ZERO,
         )
         .await;
-        let faq = shared_faq(db.pool().clone(), port.clone(), url, None);
+        let gated = crate::brain_privacy::PrivacyGatedAnswerer::wrap(
+            brain,
+            Arc::new(crate::brain_privacy::PgBrainPrivacyGate::new(
+                db.pool().clone(),
+            )),
+        );
+        let faq = FaqChat::brain_only(db.pool().clone(), port.clone(), gated, TEST_ANSWER_TIMEOUT);
         assert!(faq
             .store
             .create_session("s1".into(), 42, "Nani".into(), 100, 1)
@@ -3719,14 +3728,11 @@ mod tests {
         .expect("privacy tombstone");
 
         assert!(faq.handle_chat_message(1, 100, 42, "Nani", "Frage").await);
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("knowledge request")
-            .expect("knowledge server");
 
+        assert!(!called.load(Ordering::SeqCst));
         assert_eq!(
             *port.sent.lock().unwrap(),
-            vec![(100, "Stateless Antwort".to_string())]
+            vec![(100, dl_brain::BRAIN_OPTED_OUT_TEXT.to_string())]
         );
         let messages = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM bot.faq_chat_messages WHERE session_id = 's1'",

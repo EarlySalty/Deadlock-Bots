@@ -34,12 +34,24 @@ impl UsageSubject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DailyUse {
     Counted { used: u64 },
-    Uncounted,
+    OptedOut,
     Exhausted,
 }
 
 pub fn usage_day(now: DateTime<Utc>) -> NaiveDate {
     now.with_timezone(&Berlin).date_naive()
+}
+
+pub async fn brain_withheld(pool: &PgPool, user_id: u64) -> Result<bool, CentralDbError> {
+    let user_id = UsageSubject::DiscordUser(user_id).id()?;
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM core.user_privacy WHERE user_id = $1 AND {})",
+        crate::PRIVACY_HIDDEN_PREDICATE
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?)
 }
 
 pub async fn take_daily_use(
@@ -50,15 +62,16 @@ pub async fn take_daily_use(
 ) -> Result<DailyUse, CentralDbError> {
     let subject_id = subject.id()?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    if limit < 1 {
-        return Ok(DailyUse::Exhausted);
-    }
     let mut tx = pool.begin().await?;
     if let Some(user_id) = subject.privacy_user() {
         if crate::lock_user_privacy_and_is_opted_out(&mut tx, user_id).await? {
             tx.commit().await?;
-            return Ok(DailyUse::Uncounted);
+            return Ok(DailyUse::OptedOut);
         }
+    }
+    if limit < 1 {
+        tx.commit().await?;
+        return Ok(DailyUse::Exhausted);
     }
     sqlx::query("DELETE FROM bot.brain_daily_usage WHERE day < $1")
         .bind(day)
@@ -154,7 +167,7 @@ mod tests {
             match result.map_err(|error| CentralDbError::InvalidInput(error.to_string()))?? {
                 DailyUse::Counted { .. } => counted += 1,
                 DailyUse::Exhausted => exhausted += 1,
-                DailyUse::Uncounted => {}
+                DailyUse::OptedOut => {}
             }
         }
         assert_eq!((counted, exhausted), (5, 15));
@@ -162,18 +175,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opted_out_member_is_answered_without_a_stored_count() -> Result<(), CentralDbError> {
+    async fn opted_out_member_is_withheld_without_a_stored_count() -> Result<(), CentralDbError> {
         let db = crate::testing::test_pool().await?;
         let pool = db.pool();
         crate::testing::block_member(pool, 9, false).await?;
         assert_eq!(
             take_daily_use(pool, UsageSubject::DiscordUser(9), day("2026-12-10"), 1).await?,
-            DailyUse::Uncounted
+            DailyUse::OptedOut
         );
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bot.brain_daily_usage")
             .fetch_one(pool)
             .await?;
         assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opted_out_and_deleted_members_are_withheld() -> Result<(), CentralDbError> {
+        let db = crate::testing::test_pool().await?;
+        let pool = db.pool();
+        crate::testing::block_member(pool, 9, false).await?;
+        crate::testing::block_member(pool, 10, true).await?;
+        assert!(brain_withheld(pool, 9).await?);
+        assert!(brain_withheld(pool, 10).await?);
+        assert!(!brain_withheld(pool, 11).await?);
         Ok(())
     }
 }

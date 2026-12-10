@@ -302,6 +302,13 @@ impl PassiveHelpResponder {
                 );
                 return;
             }
+            Ok(Err(dl_brain::BrainError::Withheld)) => {
+                tracing::info!(
+                    message_id = event.message_id,
+                    "Automatische Hilfe bleibt nach Datenschutz-Opt-out still"
+                );
+                return;
+            }
             Ok(Err(error)) => {
                 tracing::warn!(
                     message_id = event.message_id,
