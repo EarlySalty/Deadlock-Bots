@@ -1436,7 +1436,13 @@ impl BrainHandler {
             asked_in_channel_id: Some(event.channel_id),
         };
         let exhausted = self.daily_limit_exhausted(context.user_id, deadline).await;
-        if exhausted && proactive {
+        if exhausted && ask != BrainAsk::Addressed {
+            tracing::info!(
+                message_id = event.message_id,
+                channel_id = event.channel_id,
+                ?ask,
+                "brain_unadressiert_tageslimit_still"
+            );
             self.clear_guide_pending(event, proactive).await;
             return;
         }
@@ -1484,11 +1490,12 @@ impl BrainHandler {
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
-            _ if ask == BrainAsk::Implicit => {
+            _ if ask != BrainAsk::Addressed => {
                 tracing::info!(
                     message_id = event.message_id,
                     channel_id = event.channel_id,
-                    "brain_implicit_followup_ohne_antwort"
+                    ?ask,
+                    "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
                     let _ = replies.reaction(event, "👀", false).await;
@@ -1496,20 +1503,12 @@ impl BrainHandler {
                         let _ = replies.reaction(event, "❌", true).await;
                     }
                 }
+                self.clear_guide_pending(event, proactive).await;
                 return;
             }
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
-            }
-            _ if proactive => {
-                tracing::info!(
-                    message_id = event.message_id,
-                    channel_id = event.channel_id,
-                    "brain_guide_ohne_antwort"
-                );
-                self.clear_guide_pending(event, proactive).await;
-                return;
             }
             None => {
                 tracing::warn!(
@@ -6533,7 +6532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mehrere_erwaehnungen_bleiben_eine_anfrage_und_folgefragen_erreichen_dasselbe_tageslimit(
+    async fn mehrere_erwaehnungen_bleiben_eine_anfrage_und_folgefragen_ueber_dem_tageslimit_bleiben_still(
     ) {
         let (handler, answerer) = direct_test_handler();
         let replies = RecordingBrainReplies::default();
@@ -6561,15 +6560,21 @@ mod tests {
                 .await;
         }
         assert_eq!(answerer.calls.lock().await.len(), 50);
+        assert_eq!(replies.sent.lock().await.len(), 50);
+        let mut mention = test_message_event(Some(1), "<@42> Und jetzt?");
+        for index in [100, 101] {
+            mention.message_id = index;
+            handler
+                .handle_message_event_with_replies(&mention, 42, &replies)
+                .await;
+        }
+        assert_eq!(answerer.calls.lock().await.len(), 50);
         assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
         let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 55);
-        for (_, _, body) in &sent[50..] {
+        assert_eq!(sent.len(), 52);
+        for ((_, _, body), index) in sent[50..].iter().zip(["100", "101"]) {
             assert_eq!(brain_v2_text(body), BRAIN_DAILY_LIMIT);
-            assert_eq!(
-                body["message_reference"]["message_id"],
-                followup.message_id.to_string()
-            );
+            assert_eq!(body["message_reference"]["message_id"], index);
         }
         assert_eq!(
             handler.conversations.lock().await.entries[&(1, 1, 3)].last_reply,
@@ -6901,7 +6906,7 @@ mod tests {
                 let expected_texts = if reply {
                     vec![expected, expected, BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]
                 } else {
-                    vec![BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]
+                    Vec::new()
                 };
                 assert_eq!(texts, expected_texts);
                 assert!(replies.reactions.lock().await.is_empty());

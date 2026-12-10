@@ -13,6 +13,7 @@ Source: `Deadlock-Brain/.tasks/2026-12-10-dm-test-failures/DIAGNOSE.md`, causes 
 2. Why it was possible: each path was written as "answer or stay quiet" for ambient use and later reused for addressed questions; the receive loops were ported 1:1 from the serial Python cog loop; the daily limit is in-memory with notify-once.
 3. Why nobody noticed: the release probe retries `unavailable` and grades only the final attempt; tests pin single messages, never two users at once; silent outcomes log only at info.
 4. Same pattern elsewhere: modglue `!brain` loop (JoinSet with a 500 cap), passive help `try_acquire` busy gate, FAQ `Lagged(_) => continue` without a log. All three are in scope below. Ticket shadow (`handle_ticket_message`) already spawns per channel and is ambient; it stays.
+5. Twin introduced by this change (gate round 2): removing notify-once made the daily-limit text a per-message reply, and `answer_discord_event` silenced only `BrainAsk::Proactive` at the limit, so implicit follow-ups (no mention, no reply to the bot) got a public limit reply on every message. Class: every outcome of a non-addressed ask (`Implicit`, `Proactive`) that leads to a visible reply. Why nobody noticed: the existing test was rewritten to pin 55 sends instead of main's 51, and the design note called it "unchanged from main" without checking main's assertion. Fixed by one rule in `answer_discord_event`: an ask that is not `Addressed` never gets a visible text other than a real answer (see "Gate round 2 twin sweep").
 
 ## Target design
 
@@ -38,7 +39,8 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - timeout: "Das hat zu lange gedauert, deshalb habe ich abgebrochen. Frag bitte gleich noch einmal."
 - Constants live in `dl-brain` (`BRAIN_NO_ANSWER_TEXT`, `BRAIN_UNAVAILABLE_TEXT`, `BRAIN_TIMEOUT_TEXT`) so concierge, FAQ and modglue share one wording.
 - Concierge DM and Pate paths, concierge public support, FAQ stateful and stateless, modglue mention, conversation and `!brain`: every outcome gets a visible reply; failures are recorded as the bot's turn where a history exists (concierge conversations, FAQ messages, modglue conversation memory).
-- Ambient paths stay silent on failure: passive help, proactive guide answers, ticket shadow, and implicit modglue follow-ups (a message in an open conversation that neither mentions nor replies to the bot). Modglue tags each ask as `BrainAsk::{Addressed, Implicit, Proactive}`; an implicit follow-up with no answer, a timeout or a backend error sends nothing, records no turn and only clears the private 👀 (plus ❌ on timeout or backend error, as before). Mention, reply to a bot turn, `!brain`, slash and DM are `Addressed` and always get a visible reply.
+- Ambient paths stay silent on failure: passive help, proactive guide answers, ticket shadow, and implicit modglue follow-ups (a message in an open conversation that neither mentions nor replies to the bot). Modglue tags each ask as `BrainAsk::{Addressed, Implicit, Proactive}`; an `Implicit` or `Proactive` ask over the daily limit, with no answer, usage, too-long, a timeout or a backend error sends nothing, records no turn and only clears the private 👀 (plus ❌ on timeout or backend error, as before) and the pending guide slot. Mention, reply to a bot turn, `!brain`, slash and DM are `Addressed` and always get a visible reply.
+- Concierge public support (`#server-bot-fragen`) and FAQ chats (active FAQ session channel or the member's private FAQ channel) are addressed by channel: every message there is a question to the bot, and main already replied visibly there (cooldown text, answers).
 
 ### Privacy lock never spans the Brain call
 - FAQ `answer_statefully`: read transaction (privacy lock, session check, history) commits before the Brain call. After the Brain call a new transaction takes the lock again (`faq_turn_writable`), re-checks privacy and session state, inserts the user and assistant rows together and sends. Opted out, erased or session missing in the meantime: the already computed answer is sent unstored, the Brain is not asked again. Session closed: nothing is sent.
@@ -60,7 +62,7 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - Policy `BrainDailyLimits { default_limit, role_limits }`: the limit is the highest of the default and every matching role override. Config: `runtime.ai.brain_daily_user_limit` (default 500, was 50) and new `runtime.ai.brain_daily_role_limits: Vec<String>` with `"<role_id>:<limit>"` entries, validated.
 - Roles come from the guild member cache, else one `get_member` within `discord_scope_fetch_timeout_ms` (`asker_scope::MemberRoles`, main guild for every path). Roles are only looked up when role limits are configured. Unknown roles use the default.
 - `Uncounted` members are counted in a process-local per-day map (`UnstoredDailyUse` in `BrainDailyLimit`, reset when the Berlin day changes), so the limit holds for them without storing anything.
-- Every over-limit message gets `BRAIN_DAILY_LIMIT_TEXT` (no notify-once, no suppression). Proactive guide answers stay silent when the limit is reached.
+- Every addressed over-limit message gets `BRAIN_DAILY_LIMIT_TEXT` (no notify-once). Implicit follow-ups and proactive guide answers over the limit stay silent and record no turn; main sent the limit text once per day and then suppressed, so they never get more visible replies than on main.
 - DB error: answer anyway and log a warning (fail-open, never silent).
 - `admit(user_id, deadline)` is bounded by `min(deadline, now + 2 s)`. Since no path holds the privacy lock across a Brain call, the only waits are other short read or write transactions. On expiry it answers (fail-open) and logs `brain_daily_limit_unavailable_answering_anyway`.
 
@@ -73,9 +75,10 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - FAQ history: last 12 rows of both roles (including the current question, which is then dropped from the dialog), matching the concierge `recent_dialog_tx(…, 12)`.
 - `brain_api_timeout_ms` doubles as the per-answer bound; no second timeout setting.
 - Admission budget of 2 s for the daily-limit check.
-- Opted-out or deleted members: the in-process count resets on bot restart, and a member who opts out mid-day starts at 0 in that map (the DB row was erased).
+- Opted-out or deleted members: the in-process count resets on bot restart, and a member who opts out mid-day starts at 0 in that map (the DB row stays until the next day's prune; only privacy erase removes it).
 - Privacy ordering changed: opt-out and erasure no longer wait for a running Brain answer. The answer computed for the old state is still delivered once, but stored nowhere; the Brain is not asked twice.
-- Implicit modglue follow-ups stay silent on failure; at the daily limit they still get the visible limit text (unchanged from main, pinned by `mehrere_erwaehnungen_bleiben_eine_anfrage_und_folgefragen_erreichen_dasselbe_tageslimit`).
+- Implicit modglue follow-ups stay silent on failure and at the daily limit (main: limit text once per day, then silent); a mention over the limit gets the limit text every time. Pinned by `mehrere_erwaehnungen_bleiben_eine_anfrage_und_folgefragen_ueber_dem_tageslimit_bleiben_still`.
+- Proactive guide answers that end in usage or too-long now stay silent (main replied visibly); they are ambient and not addressed.
 
 ## Open points
 - Decision needed (integrator or user): the user decision says the bound is 65 s from pickup, but the live config `/etc/deadlock-svc/master/bot.toml` (and repo `config/bot.toml`) sets `brain_api_timeout_ms = 120000`, so live it is 120 s. Either set the live value to 65000 or accept 120 s. `/opt/deadlock/bots/current/config/bot.toml` says 65000 but the unit does not read it. Not changed here.
@@ -87,11 +90,21 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 
 ## Gate round 1 twin sweep
 - Class "privacy lock or transaction alive across a Brain `.await`" (pattern: `lock_user_privacy` / `begin_privacy_action` / `pool.begin` followed by `converse`, `lookup_bound`, `answer_bound_decision` before commit): FAQ `answer_statefully` fixed; concierge `answer_dm_question_inner` fixed; concierge sites 3737, 4171, 6154, 6365, 6611 and the other FAQ lock sites wrap no Brain call (exempt); `brain_usage::take_daily_use` holds the lock only for its own upsert.
-- Class "ambient ask answered visibly on failure" (pattern: `answer_discord_event` callers and their `proactive` flag): mention, reply, `!brain`, slash, DM addressed; implicit follow-up fixed; proactive guide already silent.
+- Class "ambient ask answered visibly on failure" (pattern: `answer_discord_event` callers and their `proactive` flag): mention, reply, `!brain`, slash, DM addressed; implicit follow-up fixed for failures only (limit, usage and too-long were missed and are fixed in round 2); proactive guide was silent on failure and limit but not on usage and too-long (fixed in round 2).
 - Class "subject with no limit" (pattern: every `DailyUse::Uncounted` producer and consumer): `take_daily_use` for opted-out and deleted members, consumed only in `BrainDailyLimit::admit`, fixed with the in-process count.
+
+## Gate round 2 twin sweep
+- Class "non-addressed message gets a visible reply" (pattern: every `answer_discord_event` exit for `ask != BrainAsk::Addressed`, every `BRAIN_DAILY_LIMIT` / `BRAIN_DAILY_LIMIT_TEXT` / `BRAIN_*_TEXT` send, every `send_*` in passive help, FAQ and concierge public support):
+  - modglue `answer_discord_event`: daily limit, no answer, usage, too-long, timeout, backend error for `Implicit` and `Proactive`: fixed (one early return at the limit, one silent arm before usage and too-long).
+  - modglue `!brain` public path (`outcome_for_question`), mention, reply to bot, slash, DM: addressed, visible reply kept.
+  - concierge public support limit and failure texts: addressed by channel (`#server-bot-fragen`), exempt.
+  - concierge Pate knowledge channel: only bot mentions, addressed, exempt.
+  - FAQ stateful and stateless: only active session channels and the member's private FAQ channel, addressed, exempt.
+  - passive help: every failure returns without a send (`answer`), unchanged.
+  - ticket shadow: posts only to the shadow channel, unchanged.
 
 ## Proof
 - `dl-community` lib tests with DB (`--features testing`): 684 passed (incl. `user_queue` order/no-drop/panic tests, `brain_daily_limit` tests incl. held counter answers at the deadline, concierge and FAQ no-silence tests).
-- `dl-bot` tests with DB: 533 passed (incl. `a_brain_timeout_is_answered_and_the_next_question_still_runs`, repeated daily-limit replies, failure replies recorded as the bot's turn).
+- `dl-bot` tests with DB: 533 passed (incl. `a_brain_timeout_is_answered_and_the_next_question_still_runs`, daily-limit text on every addressed ask and silence for implicit follow-ups over the limit, failure replies recorded as the bot's turn); gate round 2 rerun: 533 passed, `dl-community` 684 passed.
 - `dl-central-db` `brain_usage` DB tests: limit per user and day, 20 parallel takes never pass the limit, opted-out member uncounted.
 - `dl-core` tests: all green, incl. `katalogtexte_nennen_grenzen_nur_als_platzhalter` (catalog help text for role limits no longer carries digits).
