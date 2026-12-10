@@ -1066,8 +1066,8 @@ impl BrainHandler {
         tokio::time::Instant::now() + self.answer_timeout
     }
 
-    async fn daily_limit_exhausted(&self, user_id: u64) -> bool {
-        self.daily_limit.admit(user_id).await
+    async fn daily_limit_exhausted(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
+        self.daily_limit.admit(user_id, deadline).await
             == dl_community::brain_daily_limit::DailyAdmission::Exhausted
     }
 
@@ -1078,7 +1078,7 @@ impl BrainHandler {
         guild_id: u64,
         deadline: tokio::time::Instant,
     ) -> Option<dl_brain::BrainOutcome> {
-        if self.daily_limit_exhausted(context.user_id).await {
+        if self.daily_limit_exhausted(context.user_id, deadline).await {
             return Some(dl_brain::BrainOutcome::DailyLimit);
         }
         if context.allow_discord_reads {
@@ -1176,7 +1176,7 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         deadline: tokio::time::Instant,
     ) {
-        if self.daily_limit_exhausted(context.user_id).await {
+        if self.daily_limit_exhausted(context.user_id, deadline).await {
             self.send_public_bodies(
                 event,
                 replies,
@@ -1416,7 +1416,7 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
         };
-        let exhausted = self.daily_limit_exhausted(context.user_id).await;
+        let exhausted = self.daily_limit_exhausted(context.user_id, deadline).await;
         if exhausted && proactive {
             self.clear_guide_pending(event, proactive).await;
             return;

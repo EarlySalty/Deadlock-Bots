@@ -3606,10 +3606,11 @@ impl Concierge {
         self.daily_limit.set(limit).is_ok()
     }
 
-    async fn daily_limit_exhausted(&self, user_id: u64) -> bool {
+    async fn daily_limit_exhausted(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
         match self.daily_limit.get() {
             Some(limit) => {
-                limit.admit(user_id).await == crate::brain_daily_limit::DailyAdmission::Exhausted
+                limit.admit(user_id, deadline).await
+                    == crate::brain_daily_limit::DailyAdmission::Exhausted
             }
             None => false,
         }
@@ -4831,7 +4832,7 @@ impl Concierge {
             return true;
         }
         if is_public_support {
-            if self.daily_limit_exhausted(user_id).await {
+            if self.daily_limit_exhausted(user_id, deadline).await {
                 let _ = tokio::time::timeout(
                     CONCIERGE_DISCORD_IO_TIMEOUT,
                     self.port.send_channel_v2(

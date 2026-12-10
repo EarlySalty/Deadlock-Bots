@@ -85,9 +85,14 @@ impl BrainDailyLimit {
         Self::new(to_u64(default_limit), role_limits, counter, roles)
     }
 
-    pub async fn admit(&self, user_id: u64) -> DailyAdmission {
-        let limit = self.limit_for(user_id).await;
-        match self.counter.take(user_id, limit).await {
+    pub async fn admit(&self, user_id: u64, deadline: tokio::time::Instant) -> DailyAdmission {
+        let taken = tokio::time::timeout_at(deadline, async {
+            let limit = self.limit_for(user_id).await;
+            self.counter.take(user_id, limit).await
+        })
+        .await
+        .unwrap_or_else(|_| Err("Frist für die Tageszählung abgelaufen".into()));
+        match taken {
             Ok(DailyUse::Exhausted) => DailyAdmission::Exhausted,
             Ok(DailyUse::Counted { .. } | DailyUse::Uncounted) => DailyAdmission::Answer,
             Err(error) => {
@@ -148,6 +153,15 @@ mod tests {
         }
     }
 
+    struct Hanging;
+
+    #[async_trait]
+    impl DailyUseCounter for Hanging {
+        async fn take(&self, _: u64, _: u64) -> Result<DailyUse, String> {
+            std::future::pending().await
+        }
+    }
+
     struct Roles(HashMap<u64, Vec<u64>>);
 
     #[async_trait]
@@ -157,10 +171,14 @@ mod tests {
         }
     }
 
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
     async fn answered(limit: &BrainDailyLimit, user_id: u64, asks: usize) -> usize {
         let mut answered = 0;
         for _ in 0..asks {
-            if limit.admit(user_id).await == DailyAdmission::Answer {
+            if limit.admit(user_id, far_deadline()).await == DailyAdmission::Answer {
                 answered += 1;
             }
         }
@@ -190,5 +208,18 @@ mod tests {
             Arc::new(Roles(HashMap::new())),
         );
         assert_eq!(answered(&limit, 5, 3).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_held_counter_answers_at_the_deadline() {
+        let limit = BrainDailyLimit::new(
+            1,
+            Vec::new(),
+            Arc::new(Hanging),
+            Arc::new(Roles(HashMap::new())),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        assert_eq!(limit.admit(5, deadline).await, DailyAdmission::Answer);
+        assert!(tokio::time::Instant::now() >= deadline);
     }
 }

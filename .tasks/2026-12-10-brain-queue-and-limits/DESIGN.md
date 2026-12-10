@@ -56,6 +56,7 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - Roles come from the guild member cache, else one `get_member` within `discord_scope_fetch_timeout_ms` (`asker_scope::MemberRoles`, main guild for every path). Roles are only looked up when role limits are configured. Unknown roles use the default.
 - Every over-limit message gets `BRAIN_DAILY_LIMIT_TEXT` (no notify-once, no suppression). Proactive guide answers stay silent when the limit is reached.
 - DB error: answer anyway and log a warning (fail-open, never silent).
+- `admit(user_id, deadline)` is bounded by the job's pickup deadline. FAQ stateful and the concierge DM hold the privacy advisory lock across their Brain call; a parallel question by the same user on another path would otherwise wait for that whole answer inside `take_daily_use`. On expiry it answers (fail-open) and logs `brain_daily_limit_unavailable_answering_anyway`.
 
 ## Own choices (not decided by the user)
 - Failure wording above.
@@ -67,11 +68,14 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - `brain_api_timeout_ms` doubles as the per-answer bound; no second timeout setting.
 
 ## Open points
-- `bot.toml` in the repo carries `brain_api_timeout_ms = 120000`; the live value is 65000. The per-answer bound follows whatever the deployed config says.
-- `clippy -D warnings` fails workspace-wide on `clippy::double_must_use` from `#[async_trait]` (clippy 1.99 on the build host); pre-existing on main, not touched here.
+- Live config `/etc/deadlock-svc/master/bot.toml` sets `brain_api_timeout_ms = 120000` (repo `config/bot.toml` too; `/opt/deadlock/bots/current/config/bot.toml` says 65000 but is not the file the unit reads). The per-answer bound from pickup is therefore 120 s live, not 65 s, until that value is changed. Not changed here.
+- Live config contains neither `brain_cooldown_seconds` (removed; `AiOptions` has `deny_unknown_fields`, so it would have broken the start) nor `brain_daily_user_limit`, so the 500 default applies after deploy. No deploy config step needed.
+- `clippy -D warnings` fails workspace-wide on `clippy::double_must_use` from `#[async_trait]` (clippy 1.99 on the build host); pre-existing on main, the new traits here add instances of the same lint. Other clippy warnings in the touched crates are pre-existing (same call counts as origin/main).
 - `dl-central-db` test `role_deadlock_is_named_only_inside_the_role_guard` fails on main for `20261209120000_clip_studio_rebuild.sql`; not touched here.
+- No listener-level test through `spawn_brain_command_with_replies` (user A hangs, user B answered meanwhile); ordering and no-drop are covered at `UserQueue` level and by the modglue timeout test.
 
 ## Proof
-- `dl-community` lib tests with DB: 680 passed (incl. `user_queue` order/no-drop/panic tests, `brain_daily_limit` tests, concierge and FAQ no-silence tests).
+- `dl-community` lib tests with DB (`--features testing`): 681 passed (incl. `user_queue` order/no-drop/panic tests, `brain_daily_limit` tests incl. held counter answers at the deadline, concierge and FAQ no-silence tests).
 - `dl-bot` tests with DB: 533 passed (incl. `a_brain_timeout_is_answered_and_the_next_question_still_runs`, repeated daily-limit replies, failure replies recorded as the bot's turn).
 - `dl-central-db` `brain_usage` DB tests: limit per user and day, 20 parallel takes never pass the limit, opted-out member uncounted.
+- `dl-core` tests: all green, incl. `katalogtexte_nennen_grenzen_nur_als_platzhalter` (catalog help text for role limits no longer carries digits).
