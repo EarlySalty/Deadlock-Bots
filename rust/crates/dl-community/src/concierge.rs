@@ -1676,6 +1676,63 @@ async fn record_conversation_tx(
     Ok(inserted == 1)
 }
 
+struct AnswerTurn<'a> {
+    user_id: i64,
+    guild_id: i64,
+    question: &'a str,
+    asked_at: DateTime<Utc>,
+    intent: ConciergeIntent,
+    llm_intent: Option<ConciergeIntent>,
+    reply: &'a str,
+}
+
+async fn store_answer_turn_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    turn: AnswerTurn<'_>,
+) -> CommunityDbResult<bool> {
+    if !record_conversation_tx(
+        tx,
+        turn.user_id,
+        turn.guild_id,
+        "user",
+        turn.question,
+        turn.asked_at,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE bot.concierge_profiles
+            SET intent = $2, updated_at = $3
+          WHERE user_id = $1 AND intent IS NULL",
+    )
+    .bind(turn.user_id)
+    .bind(turn.intent.as_str())
+    .bind(turn.asked_at)
+    .execute(&mut **tx)
+    .await?;
+    if let Some(intent) = turn.llm_intent {
+        sqlx::query(
+            "UPDATE bot.concierge_profiles SET intent = $2, updated_at = $3 WHERE user_id = $1",
+        )
+        .bind(turn.user_id)
+        .bind(intent.as_str())
+        .bind(turn.asked_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    record_conversation_tx(
+        tx,
+        turn.user_id,
+        turn.guild_id,
+        "assistant",
+        turn.reply,
+        Utc::now(),
+    )
+    .await
+}
+
 async fn recent_dialog_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: i64,
@@ -2839,6 +2896,18 @@ impl ConciergeStore {
             return Ok(None);
         }
         Ok(Some((user_id, tx)))
+    }
+
+    async fn dialog_for_answer(
+        &self,
+        user_id: u64,
+    ) -> CommunityDbResult<Option<Vec<dl_brain::DialogEntry>>> {
+        let Some((user_id, mut tx)) = self.begin_privacy_action(user_id).await? else {
+            return Ok(None);
+        };
+        let history = recent_dialog_tx(&mut tx, user_id, 11).await?;
+        tx.commit().await?;
+        Ok(Some(history))
     }
 
     async fn begin_privacy_safety_action(
@@ -4983,8 +5052,8 @@ impl Concierge {
             tokio::time::timeout_at(options.deadline, acquire_stateful_support_turn())
                 .await
                 .ok();
-        let (db_user_id, mut delivery_tx) = match self.store.begin_privacy_action(user_id).await {
-            Ok(Some(action)) => action,
+        let history = match self.store.dialog_for_answer(user_id).await {
+            Ok(Some(history)) => history,
             Ok(None) => {
                 self.clear_user_runtime(user_id);
                 drop(stateful_turn);
@@ -4994,71 +5063,7 @@ impl Concierge {
                     .override_outcome(ConciergeAnswerOutcome::PrivacyStateless);
             }
             Err(err) => {
-                tracing::warn!(%err, user_id, "Concierge: Privacy-Status vor Antwort nicht pruefbar");
-                drop(stateful_turn);
-                return self
-                    .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::Error);
-            }
-        };
-        match record_conversation_tx(
-            &mut delivery_tx,
-            db_user_id,
-            db_guild_id,
-            "user",
-            trimmed,
-            now,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                drop(delivery_tx);
-                drop(stateful_turn);
-                return self
-                    .send_stateless_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::PrivacyStateless);
-            }
-            Err(err) => {
-                tracing::warn!(%err, user_id, "Concierge: User-Nachricht konnte nicht gespeichert werden");
-                drop(delivery_tx);
-                drop(stateful_turn);
-                return self
-                    .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::Error);
-            }
-        }
-        let intent = classify_intent(trimmed);
-        if let Err(err) = sqlx::query(
-            "UPDATE bot.concierge_profiles
-                SET intent = $2, updated_at = $3
-              WHERE user_id = $1 AND intent IS NULL",
-        )
-        .bind(db_user_id)
-        .bind(intent.as_str())
-        .bind(now)
-        .execute(&mut *delivery_tx)
-        .await
-        {
-            tracing::warn!(%err, user_id, "Concierge: Intent konnte nicht gespeichert werden");
-            drop(delivery_tx);
-            drop(stateful_turn);
-            return self
-                .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
-                .await
-                .override_outcome(ConciergeAnswerOutcome::Error);
-        }
-        let history = match recent_dialog_tx(&mut delivery_tx, db_user_id, 12).await {
-            Ok(mut history) => {
-                history.pop();
-                history
-            }
-            Err(err) => {
-                tracing::warn!(%err, user_id, "Concierge: Verlauf konnte nicht geladen werden");
-                drop(delivery_tx);
+                tracing::warn!(%err, user_id, "Concierge: Verlauf vor Antwort nicht lesbar");
                 drop(stateful_turn);
                 return self
                     .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
@@ -5085,63 +5090,73 @@ impl Concierge {
         let knowledge_hit = answer.knowledge_hit;
         let answer_outcome = answer.outcome;
         let reply = answer.answer.reply;
-        if let Some(intent) = answer.answer.intent {
-            if let Err(err) = sqlx::query(
-                "UPDATE bot.concierge_profiles SET intent = $2, updated_at = $3 WHERE user_id = $1",
-            )
-            .bind(db_user_id)
-            .bind(intent.as_str())
-            .bind(now)
-            .execute(&mut *delivery_tx)
-            .await
-            {
-                tracing::warn!(%err, user_id, "Concierge: LLM-Intent konnte nicht gespeichert werden");
-                drop(delivery_tx);
-                drop(stateful_turn);
-                return self
-                    .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::Error);
-            }
-        }
-        let pate_request = answer.answer.pate_request;
-        let actions = answer.answer.actions;
-        match record_conversation_tx(
-            &mut delivery_tx,
-            db_user_id,
-            db_guild_id,
-            "assistant",
-            &reply,
-            Utc::now(),
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                drop(delivery_tx);
-                drop(stateful_turn);
-                return self
-                    .send_stateless_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::PrivacyStateless);
-            }
-            Err(err) => {
-                tracing::warn!(%err, user_id, "Concierge: Assistant-Nachricht konnte nicht gespeichert werden");
-                drop(delivery_tx);
-                drop(stateful_turn);
-                return self
-                    .send_internal_error_reply_inner(channel_id, user_id, trimmed, options)
-                    .await
-                    .override_outcome(ConciergeAnswerOutcome::Error);
-            }
-        }
         let body = answer_body(
-            &actions,
+            &answer.answer.actions,
             &reply,
-            pate_request,
+            answer.answer.pate_request,
             allow_personal_actions,
             response_components,
         );
+        let unstored = |outcome| UnstoredAnswer {
+            source,
+            knowledge_hit,
+            outcome,
+        };
+        let (db_user_id, mut delivery_tx) = match self.store.begin_privacy_action(user_id).await {
+            Ok(Some(action)) => action,
+            Ok(None) => {
+                self.clear_user_runtime(user_id);
+                drop(stateful_turn);
+                return self
+                    .send_unstored_answer(
+                        channel_id,
+                        body,
+                        options.feedback,
+                        unstored(ConciergeAnswerOutcome::PrivacyStateless),
+                    )
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Concierge: Privacy-Status nach Antwort nicht pruefbar");
+                drop(stateful_turn);
+                return self
+                    .send_unstored_answer(
+                        channel_id,
+                        body,
+                        options.feedback,
+                        unstored(ConciergeAnswerOutcome::Error),
+                    )
+                    .await;
+            }
+        };
+        let stored = store_answer_turn_tx(
+            &mut delivery_tx,
+            AnswerTurn {
+                user_id: db_user_id,
+                guild_id: db_guild_id,
+                question: trimmed,
+                asked_at: now,
+                intent: classify_intent(trimmed),
+                llm_intent: answer.answer.intent,
+                reply: &reply,
+            },
+        )
+        .await;
+        let failed_outcome = match stored {
+            Ok(true) => None,
+            Ok(false) => Some(ConciergeAnswerOutcome::PrivacyStateless),
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Concierge: Antwort-Turn konnte nicht gespeichert werden");
+                Some(ConciergeAnswerOutcome::Error)
+            }
+        };
+        if let Some(outcome) = failed_outcome {
+            drop(delivery_tx);
+            drop(stateful_turn);
+            return self
+                .send_unstored_answer(channel_id, body, options.feedback, unstored(outcome))
+                .await;
+        }
         let message_id = match tokio::time::timeout(
             CONCIERGE_DISCORD_IO_TIMEOUT,
             self.port.send_channel_v2(channel_id, body),
@@ -5428,16 +5443,33 @@ impl Concierge {
         let source = decision.source;
         let knowledge_hit = decision.knowledge_hit;
         let outcome = decision.outcome;
-        let pate_request = decision.answer.pate_request;
-        let actions = decision.answer.actions;
-        let reply = decision.answer.reply;
         let body = answer_body(
-            &actions,
-            &reply,
-            pate_request,
+            &decision.answer.actions,
+            &decision.answer.reply,
+            decision.answer.pate_request,
             allow_personal_actions,
             response_components,
         );
+        self.send_unstored_answer(
+            channel_id,
+            body,
+            options.feedback,
+            UnstoredAnswer {
+                source,
+                knowledge_hit,
+                outcome,
+            },
+        )
+        .await
+    }
+
+    async fn send_unstored_answer(
+        &self,
+        channel_id: u64,
+        body: Map<String, Value>,
+        feedback: Option<&BrainFeedback>,
+        answer: UnstoredAnswer,
+    ) -> AnswerTerminal {
         let (message_id, delivery_uncertain) = match tokio::time::timeout(
             CONCIERGE_DISCORD_IO_TIMEOUT,
             self.port.send_channel_v2(channel_id, body),
@@ -5459,16 +5491,16 @@ impl Concierge {
             }
         };
         if delivery_uncertain {
-            mark_feedback_failed(options.feedback);
+            mark_feedback_failed(feedback);
         }
         AnswerTerminal {
-            source,
-            knowledge_hit,
+            source: answer.source,
+            knowledge_hit: answer.knowledge_hit,
             stateful: false,
             outcome: if delivery_uncertain {
                 ConciergeAnswerOutcome::Uncertain
             } else {
-                outcome
+                answer.outcome
             },
             message_id,
         }
@@ -7456,6 +7488,12 @@ struct AnswerBinding<'a> {
 
 struct AnswerDecision {
     answer: LlmAnswer,
+    source: &'static str,
+    knowledge_hit: bool,
+    outcome: ConciergeAnswerOutcome,
+}
+
+struct UnstoredAnswer {
     source: &'static str,
     knowledge_hit: bool,
     outcome: ConciergeAnswerOutcome,
@@ -11449,7 +11487,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn stateful_chat_haelt_privacy_lock_bis_knowledge_send_und_commit() {
+    async fn stateful_chat_haelt_keinen_privacy_lock_ueber_den_brain_aufruf() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
@@ -11477,19 +11515,17 @@ mod tests {
             .await
             .expect("stateful knowledge start");
         let erase_pool = pool.clone();
-        let mut erase = tokio::spawn(async move {
+        let erase = tokio::spawn(async move {
             crate::privacy::delete_user_data(&erase_pool, 42, "test".to_string(), 1_000).await
         });
-        assert!(
-            tokio::time::timeout(StdDuration::from_millis(250), &mut erase)
-                .await
-                .is_err(),
-            "Delete darf den laufenden stateful Turn nicht ueberholen"
-        );
+        tokio::time::timeout(StdDuration::from_secs(5), erase)
+            .await
+            .expect("Delete wartet nicht auf die laufende Brain-Antwort")
+            .expect("erase task")
+            .expect("privacy delete");
         release.notify_one();
 
         assert!(chat.await.expect("chat task"));
-        erase.await.expect("erase task").expect("privacy delete");
         let call_count = calls.load(Ordering::SeqCst);
         server.abort();
         assert_eq!(call_count, 1);

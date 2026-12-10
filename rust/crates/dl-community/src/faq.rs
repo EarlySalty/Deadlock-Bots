@@ -135,6 +135,30 @@ pub enum FaqMessageWrite {
     PrivacyBlocked,
     Inactive,
     Missing,
+    SentUnstored,
+}
+
+async fn faq_turn_writable(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: &str,
+    user_id: i64,
+) -> CommunityDbResult<FaqMessageWrite> {
+    crate::privacy::lock_user_privacy(tx, user_id).await?;
+    if !privacy_write_allowed(tx, user_id).await? {
+        return Ok(FaqMessageWrite::PrivacyBlocked);
+    }
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM bot.faq_chat_sessions WHERE session_id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(match status.as_deref() {
+        Some("active") => FaqMessageWrite::Stored,
+        Some(_) => FaqMessageWrite::Inactive,
+        None => FaqMessageWrite::Missing,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1071,72 +1095,10 @@ impl FaqChat {
         let _stateful_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
             .await
             .ok();
-        let mut tx = self.store.pool.begin().await?;
-        let Some(user_id) = sqlx::query_scalar::<_, i64>(
-            "SELECT user_id FROM bot.faq_chat_sessions WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(FaqMessageWrite::Missing);
+        let (user_id, dialog) = match self.faq_dialog(session_id).await? {
+            Ok(found) => found,
+            Err(write) => return Ok(write),
         };
-        crate::privacy::lock_user_privacy(&mut tx, user_id).await?;
-        if !privacy_write_allowed(&mut tx, user_id).await? {
-            return Ok(FaqMessageWrite::PrivacyBlocked);
-        }
-        let status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM bot.faq_chat_sessions WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        match status.as_deref() {
-            Some("active") => {}
-            Some(_) => return Ok(FaqMessageWrite::Inactive),
-            None => return Ok(FaqMessageWrite::Missing),
-        }
-        let inserted_user = sqlx::query(
-            "INSERT INTO bot.faq_chat_messages(session_id, role, content)
-             VALUES($1, 'user', $2)",
-        )
-        .bind(session_id)
-        .bind(question)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if inserted_user != 1 {
-            return Ok(FaqMessageWrite::Inactive);
-        }
-        let history = sqlx::query_as::<_, (String, String, Option<i64>)>(
-            "SELECT role, content, sent_at_unix
-               FROM (
-                     SELECT role, content, id,
-                            EXTRACT(EPOCH FROM created_at)::BIGINT AS sent_at_unix
-                       FROM bot.faq_chat_messages
-                      WHERE session_id = $1 AND role IN ('user', 'assistant')
-                      ORDER BY id DESC
-                      LIMIT $2
-                    ) recent
-              ORDER BY id ASC",
-        )
-        .bind(session_id)
-        .bind(FAQ_HISTORY_TURNS)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut dialog: Vec<dl_brain::DialogEntry> = history
-            .into_iter()
-            .map(|(role, text, sent_at_unix)| dl_brain::DialogEntry {
-                speaker: if role == "assistant" {
-                    dl_brain::DialogSpeaker::Assistant
-                } else {
-                    dl_brain::DialogSpeaker::User
-                },
-                text,
-                sent_at_unix,
-            })
-            .collect();
-        dialog.pop();
         let answer = self
             .lookup_bound(
                 FaqAsk {
@@ -1150,15 +1112,37 @@ impl FaqChat {
                 dialog,
             )
             .await;
-        let inserted = sqlx::query(
-            "INSERT INTO bot.faq_chat_messages(session_id, role, content)
-             VALUES($1, 'assistant', $2)",
-        )
-        .bind(session_id)
-        .bind(&answer)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        let mut tx = self.store.pool.begin().await?;
+        match faq_turn_writable(&mut tx, session_id, user_id).await? {
+            FaqMessageWrite::Stored => {}
+            FaqMessageWrite::Inactive => return Ok(FaqMessageWrite::Inactive),
+            FaqMessageWrite::PrivacyBlocked
+            | FaqMessageWrite::Missing
+            | FaqMessageWrite::SentUnstored => {
+                drop(tx);
+                let _ = tokio::time::timeout(
+                    FAQ_DISCORD_IO_TIMEOUT,
+                    self.port.send_message(channel_id, &answer, None),
+                )
+                .await;
+                return Ok(FaqMessageWrite::SentUnstored);
+            }
+        }
+        for (role, content) in [("user", question), ("assistant", answer.as_str())] {
+            let inserted = sqlx::query(
+                "INSERT INTO bot.faq_chat_messages(session_id, role, content)
+                 VALUES($1, $2, $3)",
+            )
+            .bind(session_id)
+            .bind(role)
+            .bind(content)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted != 1 {
+                return Ok(FaqMessageWrite::Inactive);
+            }
+        }
         let updated = sqlx::query(
             "UPDATE bot.faq_chat_sessions
                 SET last_activity_at = now()
@@ -1168,7 +1152,7 @@ impl FaqChat {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if inserted != 1 || updated != 1 {
+        if updated != 1 {
             return Ok(FaqMessageWrite::Inactive);
         }
         let message_id = match tokio::time::timeout(
@@ -1194,6 +1178,57 @@ impl FaqChat {
             return Err(FaqAnswerDeliveryError::CleanupUncertain(err.to_string()));
         }
         Ok(FaqMessageWrite::Stored)
+    }
+
+    async fn faq_dialog(
+        &self,
+        session_id: &str,
+    ) -> Result<Result<(i64, Vec<dl_brain::DialogEntry>), FaqMessageWrite>, FaqAnswerDeliveryError>
+    {
+        let mut tx = self.store.pool.begin().await?;
+        let Some(user_id) = sqlx::query_scalar::<_, i64>(
+            "SELECT user_id FROM bot.faq_chat_sessions WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(Err(FaqMessageWrite::Missing));
+        };
+        match faq_turn_writable(&mut tx, session_id, user_id).await? {
+            FaqMessageWrite::Stored => {}
+            write => return Ok(Err(write)),
+        }
+        let history = sqlx::query_as::<_, (String, String, Option<i64>)>(
+            "SELECT role, content, sent_at_unix
+               FROM (
+                     SELECT role, content, id,
+                            EXTRACT(EPOCH FROM created_at)::BIGINT AS sent_at_unix
+                       FROM bot.faq_chat_messages
+                      WHERE session_id = $1 AND role IN ('user', 'assistant')
+                      ORDER BY id DESC
+                      LIMIT $2
+                    ) recent
+              ORDER BY id ASC",
+        )
+        .bind(session_id)
+        .bind(FAQ_HISTORY_TURNS - 1)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let dialog = history
+            .into_iter()
+            .map(|(role, text, sent_at_unix)| dl_brain::DialogEntry {
+                speaker: if role == "assistant" {
+                    dl_brain::DialogSpeaker::Assistant
+                } else {
+                    dl_brain::DialogSpeaker::User
+                },
+                text,
+                sent_at_unix,
+            })
+            .collect();
+        Ok(Ok((user_id, dialog)))
     }
 
     async fn discard_created_channel(&self, channel_id: u64) -> bool {
@@ -1416,7 +1451,7 @@ impl FaqChat {
                     .await;
                 return true;
             }
-            Ok(FaqMessageWrite::Inactive) => return true,
+            Ok(FaqMessageWrite::Inactive | FaqMessageWrite::SentUnstored) => return true,
             Err(FaqAnswerDeliveryError::CleanupUncertain(err)) => {
                 tracing::error!(%err, author_id, "FAQ: Antwort-Cleanup ist unsicher");
                 let _ = self
@@ -3758,7 +3793,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn optout_waehrend_faq_retrieval_wartet_und_startet_keine_zweite_anfrage() {
+    async fn optout_waehrend_faq_retrieval_wartet_nicht_und_speichert_den_turn_nicht() {
         let db = db_with_kv().await;
         let port = panel_port();
         let (url, started, release, request_bodies, server) = gated_two_response_knowledge_server(
@@ -3808,15 +3843,15 @@ mod tests {
             tx.commit().await.expect("optout commit");
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(250), lock_acquired.notified())
+            tokio::time::timeout(Duration::from_secs(5), lock_acquired.notified())
                 .await
-                .is_err(),
-            "Opt-out darf den laufenden stateful FAQ-Turn nicht ueberholen"
+                .is_ok(),
+            "Opt-out wartet nicht auf die laufende Brain-Antwort"
         );
+        optout.await.expect("optout task");
         release.notify_one();
 
         assert!(answer.await.expect("answer task"));
-        optout.await.expect("optout task");
         let request_bodies = request_bodies.lock().unwrap().clone();
         server.abort();
         assert_eq!(
@@ -3836,13 +3871,13 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("message counts");
-        assert_eq!(message_counts, (2, 1));
+        assert_eq!(message_counts, (1, 0));
         assert!(crate::privacy::is_opted_out(db.pool(), 42).await);
     }
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn erasure_waehrend_faq_retrieval_wartet_und_loescht_den_fertigen_turn() {
+    async fn erasure_waehrend_faq_retrieval_wartet_nicht_und_speichert_den_turn_nicht() {
         let db = db_with_kv().await;
         let port = faq_category_port();
         let (url, started, release, request_bodies, server) = gated_two_response_knowledge_server(
@@ -3875,11 +3910,14 @@ mod tests {
         let erase = tokio::spawn(async move {
             crate::privacy::delete_user_data(&erase_pool, 42, "test".to_string(), 1_000).await
         });
-        wait_for_db_lock(db.pool(), "pg_advisory_xact_lock", Some("advisory")).await;
+        tokio::time::timeout(Duration::from_secs(5), erase)
+            .await
+            .expect("Erasure wartet nicht auf die laufende Brain-Antwort")
+            .expect("erase task")
+            .expect("privacy delete");
         release.notify_one();
 
         assert!(answer.await.expect("answer task"));
-        erase.await.expect("erase task").expect("privacy delete");
         let request_bodies = request_bodies.lock().unwrap().clone();
         server.abort();
         assert_eq!(
