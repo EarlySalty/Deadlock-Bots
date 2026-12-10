@@ -250,9 +250,13 @@ mod tests {
             .iter()
             .filter(|line| line.level == InventoryLevel::Warn)
             .collect();
+        let ueber_gateway = [
+            dl_ai::LlmUseCase::ModerationText,
+            dl_ai::LlmUseCase::ModerationVerify,
+        ];
         assert_eq!(
             warnungen.len(),
-            dl_ai::LlmUseCase::all().len(),
+            dl_ai::LlmUseCase::all().len() - ueber_gateway.len(),
             "{:?}",
             texte(&lines)
         );
@@ -262,6 +266,12 @@ mod tests {
                 "{warnung:?}"
             );
             assert!(warnung.text.contains("FIREWORK_API_KEY"), "{warnung:?}");
+            for use_case in ueber_gateway {
+                assert!(
+                    !warnung.text.contains(&format!("{} (", use_case.as_str())),
+                    "{warnung:?}"
+                );
+            }
         }
         let text = texte(&lines);
         assert!(text.contains("voice_hint"), "{text}");
