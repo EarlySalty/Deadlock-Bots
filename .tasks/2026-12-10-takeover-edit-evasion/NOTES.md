@@ -236,8 +236,7 @@ Ursachen: instance 3, untested 1, regression 1.
   (MESSAGE_CREATE) zählen immer ab Empfang, damit eine verspätet zugestellte Welle nicht aus
   dem 30-s-Fenster fällt; `ModerationSystem::handle_edit` reicht dafür `is_edit` bis
   `BehaviorDetector::detect` durch. Test
-  `edits_keep_the_posting_time_unless_they_add_images`. Restlücke: ein Edit, der Bilder an eine
-  Nachricht hängt, die vor einem Bot-Neustart gepostet wurde, zählt nicht als frisch.
+  `edits_keep_the_posting_time_unless_they_add_images`. (Nachtrag vor Runde 5: siehe unten, Bild-Edits zählen immer als frisch.)
 - Befund 7 (instance): der Datenschutz-Button verlinkte auf `/dokus/...pdf`, das live 404
   liefert. Link entfernt, Fireworks bleibt als Dienst genannt.
 - LOW 28: doppelter Satz in der Takeover-DM entfernt.
@@ -269,3 +268,21 @@ dl-ai-gateway, dl-core): 967 bestanden, 3 rot. Rot: `clip_studio::auth::tests::r
 (Basislinie) sowie die Umgebungstests `privater_discord_snapshot_im_kindprozess` und
 `token_snapshot::tests::child_fifo_contract` (brauchen eine private Infisical-Momentaufnahme,
 Dateien unberührt, gegen main nicht gemessen). Clippy: keine Warnung in geänderten Zeilen.
+
+## Nachtrag nach Runde 4: Lücke bei Bild-Edits (eigene Entscheidung)
+
+Eigene Prüfung nach dem ALLOW: Ein Edit, der Bilder an eine Nachricht hängt, die nicht mehr im
+Verlauf liegt (älter als 1 h, mehr als 20 Nachrichten, Bot-Neustart), bekam den alten
+Discord-Zeitpunkt und fiel aus dem 30-s-Takeover-Fenster. Ebenso ein Edit, der Bilder tauscht,
+ohne ihre Zahl zu erhöhen. Bei KI-Ausfall hätte das Muster "Punkte posten, eine Stunde warten,
+dann editieren" nichts ausgelöst.
+
+Regel jetzt (`edit_timestamp`, `first_seen_timestamp` in `behavior_detector.rs`):
+- bekannte Nachricht: Empfangszeit, sobald der Edit eine neue Bild-URL oder mehr Bilder bringt,
+  sonst bleibt der alte Zeitpunkt;
+- unbekannte Nachricht als Edit: mit Bildern Empfangszeit, ohne Bilder der Discord-Zeitpunkt,
+  wenn er älter als 60 s ist;
+- Neuanlage: Empfangszeit.
+Test `edits_keep_the_posting_time_unless_they_add_images` deckt Tausch, unbekannte alte
+Text-Edits und unbekannte alte Bild-Edits ab. Preis: wer mehrere alte Bildnachrichten in drei
+Kanälen binnen 30 s editiert und dabei Bilder tauscht, landet als Takeover-Verdacht bei der KI.

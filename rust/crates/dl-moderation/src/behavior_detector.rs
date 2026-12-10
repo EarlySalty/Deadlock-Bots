@@ -512,7 +512,11 @@ fn takeover_signal(
 }
 
 fn edit_timestamp(known: &RecentMessage, event: &dl_discord::MessageEvent, now: i64) -> i64 {
-    if event.image_attachment_count > known.image_count {
+    let new_image = event
+        .image_attachment_urls
+        .iter()
+        .any(|url| !known.image_urls.contains(url));
+    if new_image || event.image_attachment_count > known.image_count {
         now
     } else {
         known.created_at
@@ -521,7 +525,7 @@ fn edit_timestamp(known: &RecentMessage, event: &dl_discord::MessageEvent, now: 
 
 fn first_seen_timestamp(event: &dl_discord::MessageEvent, now: i64, is_edit: bool) -> i64 {
     let posted_at = event.message_created_at.timestamp();
-    if is_edit && now - posted_at > BURST_WINDOW_SECONDS {
+    if is_edit && event.image_attachment_count == 0 && now - posted_at > BURST_WINDOW_SECONDS {
         posted_at
     } else {
         now
@@ -1128,11 +1132,30 @@ mod tests {
         let recent = detector.record_recent(&more_images, now, true).await;
         assert_eq!(recent[0].created_at, now);
 
+        let mut swapped = more_images.clone();
+        swapped.image_attachment_urls = vec!["https://img/swapped.png".to_string()];
+        swapped.image_attachment_count = 1;
+        let recent = detector.record_recent(&swapped, now + 5, true).await;
+        assert_eq!(recent[0].created_at, now + 5);
+
         let mut old_unknown = image_event(301, 31, 3100, now - 400 * 24 * 3600, None);
         old_unknown.message_created_at =
             chrono::DateTime::from_timestamp(now - 1800, 0).expect("timestamp");
-        let recent = detector.record_recent(&old_unknown, now, true).await;
+        let mut old_unknown_text = old_unknown.clone();
+        old_unknown_text.image_attachment_count = 0;
+        old_unknown_text.image_attachment_urls.clear();
+        let recent = detector.record_recent(&old_unknown_text, now, true).await;
         assert_eq!(recent[0].created_at, now - 1800);
+        let recent = detector.record_recent(&old_unknown, now, true).await;
+        assert_eq!(recent[0].created_at, now);
+
+        let mut pruned_dot_now_images = image_event(304, 34, 3400, now - 400 * 24 * 3600, None);
+        pruned_dot_now_images.message_created_at =
+            chrono::DateTime::from_timestamp(now - 2 * 3600, 0).expect("timestamp");
+        let recent = detector
+            .record_recent(&pruned_dot_now_images, now, true)
+            .await;
+        assert_eq!(recent[0].created_at, now);
 
         let fresh_unknown = image_event(302, 32, 3200, now - 400 * 24 * 3600, None);
         let recent = detector.record_recent(&fresh_unknown, now, true).await;
