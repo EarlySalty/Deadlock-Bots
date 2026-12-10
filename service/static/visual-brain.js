@@ -336,7 +336,7 @@
                     label: edge.count > 1 ? 'gemeinsame Belege · ' + edge.count : 'gemeinsamer Beleg',
                     dashes: true,
                     relation: edge.relation,
-                    color: '#697185'
+                    color: '#7d776d'
                 }));
                 ui.scope.textContent = entries.length + ' Wissensknoten · ' + edges.length + ' abgeleitete Beziehungen. Eine gestrichelte Linie bedeutet, dass Dokumente mindestens denselben technischen Beleg referenzieren.';
             } else {
@@ -348,7 +348,7 @@
                         label: relationLabels[edge.relation] || edge.relation,
                         dashes: edge.confidence === 'INFERRED',
                         relation: edge.relation,
-                        color: edge.relation === 'documents' ? '#a38a55' : '#5c6372'
+                        color: edge.relation === 'documents' ? '#C5A059' : '#6c675e'
                     }));
                 ui.scope.textContent = entries.length + ' Knoten · ' + edges.length + ' Beziehungen. Gestrichelte Linien sind abgeleitet.';
             }
@@ -442,19 +442,19 @@
                     size,
                     ...(usePhysics ? {} : position(entry, index)),
                     color: {
-                        background: knowledge ? '#b79b62' : '#596071',
-                        border: entry.id === selected ? '#f4e5bd' : knowledge ? '#e0c47f' : '#81899b',
-                        highlight: {background: knowledge ? '#d5b66d' : '#727b90', border: '#fff1ca'},
-                        hover: {background: knowledge ? '#c8a95f' : '#697287', border: '#e8d9b0'}
+                        background: knowledge ? '#C5A059' : '#3f3c37',
+                        border: entry.id === selected ? '#F1D9A6' : knowledge ? '#D6B676' : '#7d776d',
+                        highlight: {background: knowledge ? '#E6C78F' : '#57524b', border: '#ffffff'},
+                        hover: {background: knowledge ? '#D6B676' : '#4d4942', border: '#E8CFA0'}
                     },
                     borderWidth: entry.id === selected ? 3 : 1.5,
                     font: {
-                        color: '#e9ebf0',
+                        color: '#f2eee6',
                         size: cluster ? 15 : 13,
-                        face: 'system-ui',
+                        face: 'Inter, system-ui, sans-serif',
                         vadjust: -6,
                         strokeWidth: 5,
-                        strokeColor: '#090b10'
+                        strokeColor: '#0d0d0d'
                     },
                     shadow: {enabled: true, color: '#00000080', size: 10, x: 0, y: 4}
                 };
@@ -466,9 +466,9 @@
                 width: edge.width || 1,
                 font: {
                     size: 10,
-                    color: '#b9bec9',
+                    color: '#9d968a',
                     strokeWidth: 4,
-                    strokeColor: '#090b10',
+                    strokeColor: '#0d0d0d',
                     align: 'horizontal'
                 },
                 smooth: {enabled: true, type: 'continuous', roundness: .16}
