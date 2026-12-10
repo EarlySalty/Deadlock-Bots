@@ -122,6 +122,7 @@ impl CoachingRequests {
     }
 
     pub async fn run_deadline_tick(&self) {
+        self.redraw_legacy_running_cards().await;
         self.retry_failed_closes().await;
         self.reconcile_claimed_threads().await;
         self.reconcile_cards().await;

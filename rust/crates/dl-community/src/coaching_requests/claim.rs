@@ -3,6 +3,7 @@ use super::*;
 use crate::coaching_rework::cycle;
 use crate::coaching_rework::suggestion_log::LogKind;
 use crate::coaching_rework::texts;
+use std::sync::atomic::Ordering;
 
 const RELEASED_END_REASON: &str = "released";
 
@@ -491,6 +492,89 @@ impl CoachingRequests {
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
                 )
+            }
+        }
+    }
+
+    pub(super) async fn write_legacy_running_card(
+        &self,
+        request: &RequestData,
+        session_id: &str,
+        coach_id: u64,
+        message_id: u64,
+    ) {
+        let body = request_edit_body_v2(
+            request,
+            &RequestView {
+                headline: "🎓 Coaching läuft",
+                status_line: format!("✅ geclaimt von <@{coach_id}>"),
+                accent: COACHING_ACCENT_ACTIVE,
+                include_ai: !request.ai_summary.trim().is_empty(),
+                reserved: None,
+                unavailable: &[],
+                components: active_session_components(session_id, request.id, request.user_id),
+            },
+        );
+        self.port
+            .edit_request_message(
+                REQUEST_CHANNEL_ID,
+                message_id,
+                body,
+                request_banner_attachments(),
+            )
+            .await;
+    }
+
+    pub(super) async fn redraw_legacy_running_cards(&self) {
+        if self.legacy_cards_redrawn.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let requests: Result<Vec<i32>, sqlx::Error> = sqlx::query_scalar(
+            r#"
+            SELECT r.bot_request_id
+              FROM coaching.requests r
+             WHERE r.status = 'matched'
+               AND r.deadline_start_at IS NULL
+               AND r.message_id IS NOT NULL
+               AND r.bot_request_id IS NOT NULL
+             ORDER BY r.bot_request_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await;
+        match requests {
+            Ok(requests) => {
+                for request_id in requests {
+                    self.redraw_legacy_running_card(request_id).await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Laufende Coaching-Karten nicht lesbar");
+                self.legacy_cards_redrawn.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    async fn redraw_legacy_running_card(&self, request_id: i32) {
+        let key = i64::from(request_id);
+        let _message_guard = self.lock_request_message(key).await;
+        let Some((request, status, _, _, Some(message_id), _)) = self.load_request(key).await
+        else {
+            return;
+        };
+        if status != "matched" {
+            return;
+        }
+        match self.active_session(request_id).await {
+            Ok(Some(session)) => {
+                if let Some(coach_id) = session.coach_id {
+                    self.write_legacy_running_card(&request, &session.id, coach_id, message_id)
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar")
             }
         }
     }

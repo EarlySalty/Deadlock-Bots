@@ -1112,6 +1112,7 @@ pub struct CoachingRequests {
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     pub clock: Arc<dyn Clock>,
     handoff_lock: tokio::sync::Mutex<()>,
+    legacy_cards_redrawn: std::sync::atomic::AtomicBool,
 }
 
 impl CoachingRequests {
@@ -1142,6 +1143,7 @@ impl CoachingRequests {
             clock,
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             handoff_lock: tokio::sync::Mutex::new(()),
+            legacy_cards_redrawn: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2962,29 +2964,7 @@ impl InteractionHandler for CoachingHandler {
                 .await;
             if let Some(message_id) = message_id {
                 let _message_guard = c.lock_request_message(request_id).await;
-                let body = request_edit_body_v2(
-                    &request,
-                    &RequestView {
-                        headline: "🎓 Coaching läuft",
-                        status_line: format!("✅ geclaimt von <@{}>", interaction.user_id),
-                        accent: COACHING_ACCENT_ACTIVE,
-                        include_ai: !request.ai_summary.trim().is_empty(),
-                        reserved: None,
-                        unavailable: &[],
-                        components: active_session_components(
-                            &session_id,
-                            request_id,
-                            request.user_id,
-                        ),
-                    },
-                );
-                c.port
-                    .edit_request_message(
-                        REQUEST_CHANNEL_ID,
-                        message_id,
-                        body,
-                        request_banner_attachments(),
-                    )
+                c.write_legacy_running_card(&request, &session_id, interaction.user_id, message_id)
                     .await;
             }
             // Website-Mirror (Python `CoachClaimButton.callback`:380):
@@ -6392,6 +6372,55 @@ mod pg_tests {
                 .await
                 .expect("session row");
         assert_eq!(session_status, "aborted");
+    }
+
+    #[tokio::test]
+    async fn laufende_alte_karte_wird_nach_neustart_einmal_neu_gezeichnet() {
+        let (db, port, coaching) = test_coaching().await;
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-redraw", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'analyzed', message_id = 88 WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("mark request analyzed");
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((200, vec![COACH_ROLE_ID]));
+        let handler = CoachingHandler { coaching };
+        handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        port.request_edits
+            .lock()
+            .expect("request_edits lock")
+            .clear();
+
+        let restarted = CoachingRequests::new(db.pool().clone(), port.clone(), None, 1, None);
+        restarted.run_deadline_tick().await;
+        restarted.run_deadline_tick().await;
+
+        let edits = port.request_edits.lock().expect("request_edits lock");
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].message_id, 88);
+        let body = serde_json::to_string(&edits[0].body).expect("body json");
+        assert!(
+            body.contains(&format!("coach_release_{request_id}_100")),
+            "{body}"
+        );
+        assert!(body.contains("geclaimt von <@200>"), "{body}");
     }
 
     pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";
