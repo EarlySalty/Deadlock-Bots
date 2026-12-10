@@ -266,7 +266,12 @@ fn choose_more_severe(left: ModalAnalysis, right: ModalAnalysis) -> ModalAnalysi
 fn is_more_severe(candidate: &ModalAnalysis, current: &ModalAnalysis) -> bool {
     let candidate_answered = !candidate.analysis.is_unavailable();
     if candidate_answered != !current.analysis.is_unavailable() {
-        return candidate_answered;
+        let answered = if candidate_answered {
+            candidate
+        } else {
+            current
+        };
+        return candidate_answered == answer_outweighs_failure(answered);
     }
     let candidate_tier = category_tier(&candidate.analysis.category);
     let current_tier = category_tier(&current.analysis.category);
@@ -278,6 +283,11 @@ fn is_more_severe(candidate: &ModalAnalysis, current: &ModalAnalysis) -> bool {
     }
     matches!(candidate.modality, AnalysisModality::Text)
         && matches!(current.modality, AnalysisModality::Image)
+}
+
+fn answer_outweighs_failure(answered: &ModalAnalysis) -> bool {
+    matches!(answered.modality, AnalysisModality::Image)
+        || answered.analysis.category.is_high_damage()
 }
 
 fn category_tier(category: &ModerationCategory) -> u8 {
@@ -452,6 +462,13 @@ mod tests {
             .push(r#"{"category":"scam","confidence":0.8,"reason":"Bonus"}"#.to_string());
         let only_text = analyzer.analyze(&input).await;
         assert_eq!(only_text.category, ModerationCategory::Scam);
+
+        text.responses.lock().await.push(
+            r#"{"category":"game_related_ok","confidence":0.9,"reason":"Text harmlos"}"#
+                .to_string(),
+        );
+        let images_unjudged = analyzer.analyze(&input).await;
+        assert!(images_unjudged.is_unavailable());
 
         let none = analyzer.analyze(&input).await;
         assert!(none.is_unavailable());

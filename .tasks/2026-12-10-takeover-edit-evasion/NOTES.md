@@ -86,9 +86,10 @@ Löschen, 24-h-Timeout und DM wurden von Hand erledigt.
   `claude_plan / claude-haiku-5-5`. Das war eine eigene Wahl und ist NICHT freigegeben: für die
   Moderation ist es ein Anbieter- und Kostenwechsel weg von Fireworks (deepseek-v4p1-flash für
   Text und Bilder). Gate-Runde 2 sperrt deshalb. Siehe "Blocker: Modellwahl Moderation".
-- Vorschläge bei KI-Ausfall nur für BurstRate und AccountTakeover. Keyword, ImageMultichannel,
-  YoungAccountBurst und ForeignInvite werden bei Ausfall nicht vorgeschlagen, der Ausfall steht
-  als ERROR im Log (Analyzer und Verifier).
+- Vorschläge bei KI-Ausfall für jedes Signal außer Keyword. Ein Keyword-Treffer (einzelnes Wort
+  wie "bonus") wird bei Ausfall nicht vorgeschlagen, damit der Mod-Kanal nicht geflutet wird; der
+  Ausfall steht als ERROR im Log (Analyzer und Verifier). Das weicht vom Auftrag "Provider-Fehler
+  nie zu Ignore" ab und braucht die Entscheidung des Koordinators.
 
 ## Offene Entscheidung (nicht gebaut)
 
@@ -138,8 +139,10 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
 - Klasse "Sanktion ohne KI, obwohl ein KI-Urteil vorliegt" (Befunde 2 und 4). Suchmuster:
   jede Stelle, die `is_unavailable`, `ai_unavailable` oder das Platzhalter-Urteil
   `parse_error` liest. Mitglieder:
-  - `content_analyzer.rs` `is_more_severe`: behoben, eine beantwortete Modalität schlägt die
-    ausgefallene.
+  - `content_analyzer.rs` `is_more_severe`: behoben. Eine beantwortete Bildanalyse schlägt
+    eine ausgefallene Textanalyse. Eine beantwortete Textanalyse schlägt eine ausgefallene
+    Bildanalyse nur bei Schadensbefund; sonst gelten die Bilder als ungeprüft und die Heuristik
+    entscheidet (starker Takeover: Timeout).
   - `content_analyzer.rs` `evaluate_behavior_trigger` (Verifier-Skip): unverändert richtig, er
     greift nur noch, wenn keine Modalität antwortete.
   - `moderation_verdict.rs` `ai_unavailable`: behoben, Verifier-Ausfall zählt nur bei einem
@@ -149,8 +152,10 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
     "Prüf-KI nicht erreichbar, nur zur Sichtung" für `verification_missing`.
   - Tests: `answered_modality_wins_over_a_failed_one`,
     `failed_verifier_sanctions_only_when_the_analyzer_saw_high_damage`.
-- Klasse "Ausfall-Fallback wirkt auf jedes Signal" (Befund 7): `review_without_sanction` schlägt
-  nur BurstRate und AccountTakeover vor. Test `outage_proposes_only_for_burst_and_takeover_signals`.
+- Klasse "Ausfall-Fallback wirkt auf jedes Signal" (Befund 7): `review_without_sanction` lässt
+  nur Keyword-Treffer fallen. ImageMultichannel ist die Bilderwelle unter der Takeover-Schwelle und
+  YoungAccountBurst der Burst junger Konten, beide bleiben Vorschläge. Test
+  `outage_proposes_every_signal_except_a_keyword_hit`.
   Der Verifier loggt einen Ausfall jetzt als ERROR (`content_verifier.rs`).
 - Startinventar-Test (`aiglue.rs`): erwartet für die zwei Gateway-Use-Cases keine
   Schlüsselwarnung mehr.

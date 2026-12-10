@@ -216,15 +216,12 @@ impl ActionPolicy {
     }
 
     fn review_without_sanction(&self, signal: &BehaviorSignal) -> PolicyDecision {
-        if matches!(
-            signal.trigger_type,
-            BehaviorTriggerType::AccountTakeover | BehaviorTriggerType::BurstRate
-        ) {
+        if signal.trigger_type == BehaviorTriggerType::Keyword {
+            PolicyDecision::Ignore
+        } else {
             PolicyDecision::Proposal {
                 timeout_minutes: self.config.behavior_proposal_timeout_minutes,
             }
-        } else {
-            PolicyDecision::Ignore
         }
     }
 }
@@ -626,12 +623,23 @@ mod tests {
     }
 
     #[test]
-    fn outage_proposes_only_for_burst_and_takeover_signals() {
+    fn outage_proposes_every_signal_except_a_keyword_hit() {
         let policy = ActionPolicy::new(ActionPolicyConfig::default());
         let unavailable = unavailable_verdict();
         let other = verifier_failed(ModerationCategory::Other);
-        for trigger in [
+        let keyword = behavior_signal(
             BehaviorTriggerType::Keyword,
+            BehaviorActionHint::Proposal,
+            false,
+        );
+        for verdict in [&unavailable, &other] {
+            assert_eq!(
+                policy.decide_combined(Some(verdict), Some(&keyword)),
+                PolicyDecision::Ignore
+            );
+        }
+        for trigger in [
+            BehaviorTriggerType::BurstRate,
             BehaviorTriggerType::ImageMultichannel,
             BehaviorTriggerType::YoungAccountBurst,
             BehaviorTriggerType::ForeignInvite,
@@ -640,23 +648,12 @@ mod tests {
             for verdict in [&unavailable, &other] {
                 assert_eq!(
                     policy.decide_combined(Some(verdict), Some(&signal)),
-                    PolicyDecision::Ignore,
+                    PolicyDecision::Proposal {
+                        timeout_minutes: 60
+                    },
                     "{trigger:?}"
                 );
             }
-        }
-        let burst = behavior_signal(
-            BehaviorTriggerType::BurstRate,
-            BehaviorActionHint::Proposal,
-            false,
-        );
-        for verdict in [&unavailable, &other] {
-            assert_eq!(
-                policy.decide_combined(Some(verdict), Some(&burst)),
-                PolicyDecision::Proposal {
-                    timeout_minutes: 60
-                }
-            );
         }
     }
 
