@@ -9,11 +9,13 @@ version = "0.1.0"
 
 [dependencies]
 async-trait.workspace = true
+chacha20poly1305 = "0.10"
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz.workspace = true
 dl-ai.workspace = true
 dl-central-db.workspace = true
 dl-discord.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serenity.workspace = true
@@ -21,6 +23,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 dl-central-db = { workspace = true, features = ["testing"] }

@@ -2,10 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serenity::all::{
-    CommandDataOption, CommandDataOptionValue, Context, EventHandler, GatewayIntents, GuildChannel,
-    GuildId, GuildMemberFlags, GuildMemberUpdateEvent, Interaction, InviteCreateEvent,
-    InviteDeleteEvent, Member, Message, MessageType, MessageUpdateEvent, OnlineStatus, Permissions,
-    Reaction, ReactionType, Ready, User, UserId, VoiceState,
+    Attachment, ChannelId, CommandDataOption, CommandDataOptionValue, Context, EventHandler,
+    GatewayIntents, GuildChannel, GuildId, GuildMemberFlags, GuildMemberUpdateEvent, Interaction,
+    InviteCreateEvent, InviteDeleteEvent, Member, Message, MessageId, MessageType,
+    MessageUpdateEvent, OnlineStatus, Permissions, Reaction, ReactionType, Ready, Timestamp, User,
+    UserId, VoiceState,
 };
 use serenity::async_trait;
 use serenity::gateway::ActivityData;
@@ -17,8 +18,8 @@ use crate::core_user_sync::{
 };
 use crate::dispatcher::{
     member_screening_completed_event, role_events_from_diff, ChannelEvent, Dispatcher,
-    GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment, MessageEvent, PresenceEvent,
-    VoiceEvent,
+    GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment, MessageDeleteEvent,
+    MessageEvent, MessageRevisionEvent, PresenceEvent, VoiceEvent,
 };
 use crate::interactions::InteractionRouter;
 use crate::invite_tracker::InviteTracker;
@@ -85,15 +86,7 @@ async fn message_event(ctx: &Context, message: &Message) -> Option<MessageEvent>
         .filter(|a| is_image_attachment(a.content_type.as_deref(), &a.filename))
         .map(|a| a.url.clone())
         .collect();
-    let attachments: Vec<MessageAttachment> = message
-        .attachments
-        .iter()
-        .map(|attachment| MessageAttachment {
-            url: attachment.url.clone(),
-            content_type: attachment.content_type.clone().unwrap_or_default(),
-            filename: attachment.filename.clone(),
-        })
-        .collect();
+    let attachments = message_attachments(&message.attachments);
     let image_attachment_count = image_attachment_urls.len() as u32;
     let reply_message_id = message
         .message_reference
@@ -129,6 +122,61 @@ async fn message_event(ctx: &Context, message: &Message) -> Option<MessageEvent>
         attachments,
         author_created_at: message.author.id.created_at().unix_timestamp(),
         author_joined_at,
+    })
+}
+
+pub fn message_attachments(attachments: &[Attachment]) -> Vec<MessageAttachment> {
+    attachments
+        .iter()
+        .map(|attachment| MessageAttachment {
+            url: attachment.url.clone(),
+            content_type: attachment.content_type.clone().unwrap_or_default(),
+            filename: attachment.filename.clone(),
+        })
+        .collect()
+}
+
+pub fn timestamp_utc(timestamp: Timestamp) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(timestamp.unix_timestamp(), timestamp.nanosecond())
+}
+
+fn message_revision_event(event: &MessageUpdateEvent) -> Option<MessageRevisionEvent> {
+    let edited_at = timestamp_utc(event.edited_timestamp?)?;
+    let guild_id = event.guild_id?.get();
+    if event.author.as_ref().is_some_and(|author| author.bot)
+        || matches!(event.webhook_id, Some(Some(_)))
+        || event
+            .kind
+            .is_some_and(|kind| !matches!(kind, MessageType::Regular | MessageType::InlineReply))
+        || (event.content.is_none() && event.attachments.is_none())
+    {
+        return None;
+    }
+    Some(MessageRevisionEvent {
+        guild_id,
+        channel_id: event.channel_id.get(),
+        message_id: event.id.get(),
+        author_id: event.author.as_ref().map(|author| author.id.get()),
+        created_at: event.timestamp.and_then(timestamp_utc),
+        edited_at,
+        content: event.content.clone(),
+        attachments: event.attachments.as_deref().map(message_attachments),
+    })
+}
+
+fn message_delete_event(
+    guild_id: Option<GuildId>,
+    channel_id: ChannelId,
+    message_ids: &[MessageId],
+) -> Option<MessageDeleteEvent> {
+    if message_ids.is_empty() {
+        return None;
+    }
+    Some(MessageDeleteEvent {
+        guild_id: guild_id?.get(),
+        channel_id: channel_id.get(),
+        message_ids: message_ids.iter().map(|id| id.get()).collect(),
+        deleted_at: chrono::Utc::now(),
     })
 }
 
@@ -600,11 +648,40 @@ impl EventHandler for Handler {
         _new: Option<Message>,
         event: MessageUpdateEvent,
     ) {
+        if let Some(revision) = message_revision_event(&event) {
+            self.dispatcher.publish_message_revision(revision);
+        }
         let Some(message) = edited_user_message(&event) else {
             return;
         };
         if let Some(event) = message_event(&ctx, &message).await {
             self.dispatcher.publish_message_edit(event);
+        }
+    }
+
+    async fn message_delete(
+        &self,
+        _ctx: Context,
+        channel_id: ChannelId,
+        deleted_message_id: MessageId,
+        guild_id: Option<GuildId>,
+    ) {
+        if let Some(event) = message_delete_event(guild_id, channel_id, &[deleted_message_id]) {
+            self.dispatcher.publish_message_delete(event);
+        }
+    }
+
+    async fn message_delete_bulk(
+        &self,
+        _ctx: Context,
+        channel_id: ChannelId,
+        multiple_deleted_messages_ids: Vec<MessageId>,
+        guild_id: Option<GuildId>,
+    ) {
+        if let Some(event) =
+            message_delete_event(guild_id, channel_id, &multiple_deleted_messages_ids)
+        {
+            self.dispatcher.publish_message_delete(event);
         }
     }
 
@@ -1176,6 +1253,37 @@ mod tests {
         assert_eq!(message.author.id.get(), 650);
         assert!(message.content.is_empty());
         assert_eq!(message.attachments.len(), 1);
+    }
+
+    #[test]
+    fn edit_becomes_an_archive_revision_with_its_attachments() {
+        let event: serenity::all::MessageUpdateEvent =
+            serde_json::from_value(scam_edit_payload(Some("2026-12-10T10:00:20.000000+00:00")))
+                .expect("payload");
+        let revision = super::message_revision_event(&event).expect("revision");
+        assert_eq!(revision.message_id, 5000);
+        assert_eq!(revision.author_id, Some(650));
+        assert_eq!(revision.attachments.map(|items| items.len()), Some(1));
+        assert_eq!(revision.edited_at.to_rfc3339(), "2026-12-10T10:00:20+00:00");
+    }
+
+    #[test]
+    fn update_without_edit_timestamp_is_no_archive_revision() {
+        let event: serenity::all::MessageUpdateEvent =
+            serde_json::from_value(scam_edit_payload(None)).expect("payload");
+        assert!(super::message_revision_event(&event).is_none());
+    }
+
+    #[test]
+    fn delete_outside_a_guild_is_not_archived() {
+        let ids = [serenity::all::MessageId::new(7)];
+        let channel = serenity::all::ChannelId::new(3);
+        assert!(super::message_delete_event(None, channel, &ids).is_none());
+        let event =
+            super::message_delete_event(Some(serenity::all::GuildId::new(1)), channel, &ids)
+                .expect("guild delete");
+        assert_eq!((event.guild_id, event.channel_id), (1, 3));
+        assert_eq!(event.message_ids, vec![7]);
     }
 
     #[test]

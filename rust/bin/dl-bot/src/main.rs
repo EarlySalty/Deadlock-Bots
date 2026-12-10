@@ -48,6 +48,36 @@ fn env(name: &str) -> Option<String> {
     token_by_names(operating_value, &[name])
 }
 
+fn spawn_message_archive(
+    pool: sqlx::PgPool,
+    http: Arc<serenity::http::Http>,
+    dispatcher: &dl_discord::Dispatcher,
+) {
+    let keyring = dl_activity::message_archive::ArchiveKeyring::from_lookup(|name| {
+        dl_core::token_snapshot::value(name).map(str::to_owned)
+    });
+    match keyring {
+        Ok(Some(keyring)) => {
+            let keyring = Arc::new(keyring);
+            tracing::info!(key_id = keyring.current_key_id(), "Nachrichtenarchiv aktiv");
+            dl_activity::message_archive::spawn_live(
+                pool.clone(),
+                keyring.clone(),
+                dispatcher,
+                onboardglue::MAIN_GUILD_ID,
+            );
+            dl_activity::message_archive::spawn_backfill(
+                pool,
+                http,
+                keyring,
+                onboardglue::MAIN_GUILD_ID,
+            );
+        }
+        Ok(None) => tracing::warn!("Nachrichtenarchiv inaktiv: MESSAGE_ARCHIVE_KEY_V1 fehlt"),
+        Err(err) => tracing::error!(%err, "Nachrichtenarchiv inaktiv: Schlüssel ungültig"),
+    }
+}
+
 fn broker_token_chain() -> Option<String> {
     token_by_names(operating_value, &BROKER_TOKEN_NAMES)
 }
@@ -1962,6 +1992,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         let _journey_ingestion =
             dl_activity::journey::spawn_ingestion(central_pool.clone(), &dispatcher);
         let _journey_retention = dl_activity::journey::spawn_retention(central_pool.clone());
+        spawn_message_archive(central_pool.clone(), adapter.http.clone(), &dispatcher);
         let _rollback_artifact_retention =
             dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
         let _moderation_content_retention =

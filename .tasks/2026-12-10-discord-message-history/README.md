@@ -1,0 +1,58 @@
+# Discord message history (2026-12-10)
+
+## Goal
+Keep every Discord message of guild 1289721245281292288 permanently: full-year text stats for Deadlock Wrapped from 2026 on, plus an encrypted message history for moderation.
+
+## What changed
+- `dl-activity/src/journey.rs`: message compaction (`compact_messages_tx`) removed. `activity.message_metadata_events` is never deleted by retention anymore. Voice, interaction, presence and journey compaction are unchanged.
+- Migration `20261211100000_message_archive.sql`:
+  - `activity.message_archive`: one header per message, with `deleted_at` and `source` live/backfill/edit.
+  - `activity.message_archive_versions`: one encrypted row per original, edit or snapshot, with `key_id`, a 24-byte nonce and the ciphertext.
+  - `activity.message_archive_backfill`: per-channel progress.
+  - Registry rows in `core.privacy_field_registry`.
+- `dl-activity/src/message_archive/`:
+  - `cipher.rs`: XChaCha20-Poly1305 with a fresh random nonce per row. The AAD binds guild, message and version. Keyring from `MESSAGE_ARCHIVE_KEY_V1..V32`; the highest version encrypts and older ones still decrypt.
+  - `store.rs`: live store, versioned edits, delete markers, backfill pages and progress.
+  - `live.rs`: one task reading message, edit and delete events for the main guild only.
+  - `backfill.rs`:
+    - Discovers text, voice, news and stage channels, active threads, archived public threads, and archived private threads (403 is ignored).
+    - Pages backwards with `before` in steps of 100, then catches up forwards with `after` for finished channels.
+    - Resumable and idempotent: `ON CONFLICT DO NOTHING` on metadata and on the archive.
+- `dl-discord`: new `MessageRevisionEvent` and `MessageDeleteEvent`, published from `message_update`, `message_delete` and `message_delete_bulk`.
+- `dl-community/src/privacy.rs`: `activity.message_archive` is in `USER_TABLES`; versions are removed by cascade.
+- `dl-bot/src/main.rs`: `spawn_message_archive` reads the key from the Infisical snapshot and starts live capture and backfill.
+- Secret: `MESSAGE_ARCHIVE_KEY_V1`, 32 random bytes as hex, in Infisical prod `/`.
+
+## Choices made by the worker
+- Only human messages are archived (`is_user_message`: no bots, no webhooks, no system messages). This matches the metadata path.
+- The backfill writes `message_metadata_events` rows but no journey `first_message` events, and it never touches `activity.message_activity`. The live counter stays as it is.
+- Members who opted out are skipped live and in the backfill. The opt-out is checked under the same advisory lock as the metadata path.
+- No reading UI, command or endpoint. Decryption exists only as the library function `store::load_version`.
+
+## Checks
+- `cargo-slot clippy` reports no new warnings in the touched crates.
+- Database tests through `test-db-run` on ionos:
+  - `message_archive` tests (3 DB tests, 5 cipher tests).
+  - The journey retention lock test.
+  - `privacy::tests::delete_loescht_alle_seiten_und_setzt_grabstein`.
+  - The `dl-discord` gateway tests.
+- Existing failures that are also present on `origin/main` (HEAD equals `origin/main`, files untouched):
+  - `dl-activity analyzer::tests::opt_out_leave_updates_only_qualified_membership_state` fails with RowNotFound.
+  - `dl-central-db migration_grants_guarded` fails on `20261209120000_clip_studio_rebuild.sql: expected 0, found 2`.
+
+## Live baseline before deploy (2026-12-10)
+`message_metadata_events` for the guild had 34365 rows, first 2026-07-02, with these monthly counts:
+
+| Month | Rows |
+|---|---|
+| 2026-07 | 7825 |
+| 2026-08 | 7740 |
+| 2026-09 | 5684 |
+| 2026-10 | 6287 |
+| 2026-11 | 6055 |
+| 2026-12 | 774 |
+
+`message_daily_aggregates` had 0 rows, so compaction had not yet removed anything.
+
+## Live proof
+See `PROOF.md` (written after deploy).
