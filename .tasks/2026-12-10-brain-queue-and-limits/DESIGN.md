@@ -63,15 +63,16 @@ German texts, short and not in brackets (the Brain treats bracketed assistant te
 - Ambient paths (passive help, proactive guide, ticket shadow) stay silent on failure; passive help pacing (90 s reply gap, 30 per hour, repeat dedupe) stays because it is ambient anti-spam, not a busy gate.
 - Concierge DMs are not counted against the daily limit; the concierge public support path is (it is a public Brain path).
 - A bare mention without text during an open implicit conversation stays unanswered, as before (product test `empty_mentions_do_not_interrupt_a_lane_wave_conversation`); it is not a question.
-- Highest role limit wins; limit fails open on DB or role lookup errors.
+- Highest role limit wins; limit fails open on DB or role lookup errors and when admission does not finish before the answer deadline.
 - FAQ history: last 12 rows of both roles (including the current question, which is then dropped from the dialog), matching the concierge `recent_dialog_tx(…, 12)`.
 - `brain_api_timeout_ms` doubles as the per-answer bound; no second timeout setting.
 
 ## Open points
-- Live config `/etc/deadlock-svc/master/bot.toml` sets `brain_api_timeout_ms = 120000` (repo `config/bot.toml` too; `/opt/deadlock/bots/current/config/bot.toml` says 65000 but is not the file the unit reads). The per-answer bound from pickup is therefore 120 s live, not 65 s, until that value is changed. Not changed here.
-- Live config contains neither `brain_cooldown_seconds` (removed; `AiOptions` has `deny_unknown_fields`, so it would have broken the start) nor `brain_daily_user_limit`, so the 500 default applies after deploy. No deploy config step needed.
+- Decision needed (integrator or user): the user decision says the bound is 65 s from pickup, but the live config `/etc/deadlock-svc/master/bot.toml` (and repo `config/bot.toml`) sets `brain_api_timeout_ms = 120000`, so live it is 120 s. Either set the live value to 65000 or accept 120 s. `/opt/deadlock/bots/current/config/bot.toml` says 65000 but the unit does not read it. Not changed here.
+- No config under `/etc/deadlock-svc/` or `/etc/deadlock-turniere/` contains `brain_cooldown_seconds` (removed; `AiOptions` has `deny_unknown_fields`, a leftover would break the start) or `brain_daily_user_limit`, so the 500 default applies after deploy and no deploy config step is needed.
+- An `admit` cancelled at the deadline leaves its pool connection waiting until the other transaction releases the privacy lock; that wait is bounded by the other answer's deadline.
 - `clippy -D warnings` fails workspace-wide on `clippy::double_must_use` from `#[async_trait]` (clippy 1.99 on the build host); pre-existing on main, the new traits here add instances of the same lint. Other clippy warnings in the touched crates are pre-existing (same call counts as origin/main).
-- `dl-central-db` test `role_deadlock_is_named_only_inside_the_role_guard` fails on main for `20261209120000_clip_studio_rebuild.sql`; not touched here.
+- `dl-central-db` test `role_deadlock_is_named_only_inside_the_role_guard` fails on main for `20261209120000_clip_studio_rebuild.sql`; not touched here. The test lists every offender; `20261210100000_brain_daily_usage.sql` is not among them.
 - No listener-level test through `spawn_brain_command_with_replies` (user A hangs, user B answered meanwhile); ordering and no-drop are covered at `UserQueue` level and by the modglue timeout test.
 
 ## Proof
