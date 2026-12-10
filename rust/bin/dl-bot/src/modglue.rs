@@ -5643,6 +5643,21 @@ mod tests {
             )
         }
 
+        async fn readable_channel_ids(
+            &self,
+            event: &dl_discord::MessageEvent,
+        ) -> std::collections::BTreeSet<u64> {
+            match &self.classification {
+                Some(adapter) => cached_member_readable_channel_ids(
+                    adapter,
+                    event.guild_id.unwrap_or(crate::serversync::GUILD_ID),
+                    event.author_id,
+                )
+                .unwrap_or_default(),
+                None => std::collections::BTreeSet::from([event.channel_id]),
+            }
+        }
+
         async fn referenced_message(
             &self,
             _event: &dl_discord::MessageEvent,
@@ -5937,7 +5952,10 @@ mod tests {
         if !live {
             let received = received.lock().await;
             assert_eq!(received.len(), 3);
-            assert_eq!(received[0].1["text"], "Welche Items passen zu Abrams?");
+            assert_eq!(
+                received[0].1["query"]["text"],
+                "Welche Items passen zu Abrams?"
+            );
             assert_eq!(received[1].1["query"]["text"], second.content);
             assert_eq!(
                 received[1].1["user_questions"],
@@ -5950,6 +5968,10 @@ mod tests {
             );
             for (headers, body) in &received[1..] {
                 assert!(headers.get("x-discord-read-access").is_none());
+                assert_eq!(
+                    headers["x-discord-readable-channels"],
+                    headers["x-discord-channel-id"]
+                );
                 assert_eq!(headers["x-discord-user-id"], "3");
                 assert!(headers.get("x-discord-answer-task").is_none());
                 assert!(body["query"]["answer_context"].is_null());
@@ -7265,7 +7287,7 @@ mod tests {
                 assert_eq!(requests.len(), before + 1);
                 let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
                 let history = guild_id.is_some() && index > 0;
-                assert_eq!(body.get("query").is_some(), history);
+                assert_eq!(body.get("query").is_some(), history || allow_reads);
                 let query = body.get("query").unwrap_or(body);
                 assert_eq!(headers["x-discord-user-id"], "3");
                 assert_eq!(
@@ -7361,10 +7383,11 @@ mod tests {
                             assert!(headers
                                 .lines()
                                 .any(|line| line.trim() == "x-discord-user-id: 3"));
-                            break serde_json::from_slice::<Value>(
+                            let body = serde_json::from_slice::<Value>(
                                 &request[end + 4..end + 4 + length],
                             )
                             .expect("Anfragevertrag");
+                            break body.get("query").cloned().unwrap_or(body);
                         }
                     }
                 };

@@ -935,7 +935,6 @@ mod tests {
         let status = status.to_owned();
         let text = text.to_owned();
         let recorded_history = user_questions.to_vec();
-        let discord_task = task.is_some();
         let ticket_request = task == Some(crate::DiscordAnswerCapability::Ticket);
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("Testverbindung");
@@ -1021,12 +1020,9 @@ mod tests {
                                 .to_ascii_lowercase()
                                 .contains("x-discord-user-id: 3"));
                             let request_id = if recorded_history.is_empty() {
-                                assert_eq!(
-                                    headers
-                                        .to_ascii_lowercase()
-                                        .contains("x-discord-read-access: disabled"),
-                                    discord_task
-                                );
+                                assert!(headers
+                                    .to_ascii_lowercase()
+                                    .contains("x-discord-read-access: disabled"));
                                 let query: Query =
                                     serde_json::from_slice(body).expect("Anfragevertrag");
                                 assert_eq!(
@@ -1040,12 +1036,9 @@ mod tests {
                                 assert!(headers
                                     .to_ascii_lowercase()
                                     .contains("x-discord-user-id: 3"));
-                                assert_eq!(
-                                    headers
-                                        .to_ascii_lowercase()
-                                        .contains("x-discord-read-access: disabled"),
-                                    discord_task
-                                );
+                                assert!(headers
+                                    .to_ascii_lowercase()
+                                    .contains("x-discord-read-access: disabled"));
                                 assert!(
                                     !String::from_utf8_lossy(body).contains("Dieser Ortskontext")
                                 );
@@ -1615,7 +1608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_answers_send_only_the_cached_readable_channels() {
+    async fn direct_answers_send_only_the_members_readable_channels() {
         for (allow, within, readable_header, reads_disabled) in [
             (
                 true,
