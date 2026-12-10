@@ -249,6 +249,7 @@ pub struct BrainHandler {
     pub guide_pending: tokio::sync::Mutex<Option<(u64, u64)>>,
     pub conversations: Mutex<BrainConversations>,
     pub reply_owners: Arc<BrainReplyOwners>,
+    pub asker_scope: crate::asker_scope::AskerScopeLimits,
 }
 
 pub struct MentionOwner {
@@ -555,6 +556,7 @@ trait BrainDirectReplyPort: Send + Sync {
     async fn readable_channel_ids(
         &self,
         _event: &dl_discord::MessageEvent,
+        _limits: crate::asker_scope::AskerScopeLimits,
     ) -> std::collections::BTreeSet<u64> {
         std::collections::BTreeSet::new()
     }
@@ -694,9 +696,11 @@ impl BrainDirectReplyPort for DiscordAdapter {
     async fn readable_channel_ids(
         &self,
         event: &dl_discord::MessageEvent,
+        limits: crate::asker_scope::AskerScopeLimits,
     ) -> std::collections::BTreeSet<u64> {
         crate::asker_scope::askers_readable_channels(
             self,
+            limits,
             event.guild_id.unwrap_or(crate::serversync::GUILD_ID),
             event.author_id,
         )
@@ -1083,6 +1087,7 @@ impl BrainHandler {
         if context.allow_discord_reads {
             context.readable_channel_ids = crate::asker_scope::askers_readable_channels(
                 self.adapter.as_ref(),
+                self.asker_scope,
                 guild_id,
                 context.user_id,
             )
@@ -1181,7 +1186,7 @@ impl BrainHandler {
             self.send_public_bodies(event, replies, &bodies).await;
             return;
         }
-        context.readable_channel_ids = replies.readable_channel_ids(event).await;
+        context.readable_channel_ids = replies.readable_channel_ids(event, self.asker_scope).await;
         let outcome = self.reserved_outcome_for_question(question, &context).await;
         if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
             tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler");
@@ -1418,7 +1423,8 @@ impl BrainHandler {
         let outcome = match reservation {
             dl_brain::DiscordReservation::Accepted => {
                 if allow_discord_reads {
-                    context.readable_channel_ids = replies.readable_channel_ids(event).await;
+                    context.readable_channel_ids =
+                        replies.readable_channel_ids(event, self.asker_scope).await;
                 }
                 let history = if proactive {
                     Vec::new()
@@ -3075,6 +3081,7 @@ fn faq_message_body(content: &str, components: Option<serde_json::Value>) -> Map
 
 pub struct FaqGlue {
     pub adapter: Arc<DiscordAdapter>,
+    pub asker_scope: crate::asker_scope::AskerScopeLimits,
 }
 
 #[async_trait::async_trait]
@@ -3165,7 +3172,13 @@ impl dl_community::faq::FaqPort for FaqGlue {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        crate::asker_scope::askers_readable_channels(&self.adapter, guild_id, user_id).await
+        crate::asker_scope::askers_readable_channels(
+            &self.adapter,
+            self.asker_scope,
+            guild_id,
+            user_id,
+        )
+        .await
     }
 
     async fn user_name(&self, user_id: u64) -> String {
@@ -3360,10 +3373,12 @@ impl dl_voice::feedback::FeedbackPort for VoiceFeedbackGlue {
 
 pub struct ConciergeGlue {
     pub adapter: Arc<DiscordAdapter>,
+    pub asker_scope: crate::asker_scope::AskerScopeLimits,
 }
 
 pub struct MemberReadableChannels {
     pub adapter: Arc<DiscordAdapter>,
+    pub asker_scope: crate::asker_scope::AskerScopeLimits,
 }
 
 #[async_trait::async_trait]
@@ -3373,7 +3388,13 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        crate::asker_scope::askers_readable_channels(&self.adapter, guild_id, user_id).await
+        crate::asker_scope::askers_readable_channels(
+            &self.adapter,
+            self.asker_scope,
+            guild_id,
+            user_id,
+        )
+        .await
     }
 }
 
@@ -3384,7 +3405,13 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        crate::asker_scope::askers_readable_channels(&self.adapter, guild_id, user_id).await
+        crate::asker_scope::askers_readable_channels(
+            &self.adapter,
+            self.asker_scope,
+            guild_id,
+            user_id,
+        )
+        .await
     }
 
     async fn send_dm_v2(
@@ -5396,6 +5423,7 @@ mod tests {
             guide_pending: Default::default(),
             conversations: Default::default(),
             reply_owners: BrainReplyOwners::new(),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
         }
     }
 
@@ -5585,6 +5613,7 @@ mod tests {
         async fn readable_channel_ids(
             &self,
             event: &dl_discord::MessageEvent,
+            _limits: crate::asker_scope::AskerScopeLimits,
         ) -> std::collections::BTreeSet<u64> {
             self.scope_lookups.fetch_add(1, Ordering::Relaxed);
             if let Some(readable) = &self.askers_set {
@@ -8439,6 +8468,7 @@ mod tests {
 
         let faq = FaqGlue {
             adapter: DiscordAdapter::new("test-token"),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
         };
 
         assert_eq!(faq.channel_category(0, 1).await, None);
@@ -8450,6 +8480,7 @@ mod tests {
 
         let faq = FaqGlue {
             adapter: DiscordAdapter::new("test-token"),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
         };
 
         assert!(!faq.private_faq_channel_owned_by_user(0, 1, 2).await);
@@ -8483,8 +8514,12 @@ mod tests {
         );
         let faq = FaqGlue {
             adapter: adapter.clone(),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
         };
-        let concierge = ConciergeGlue { adapter };
+        let concierge = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
         let retriever_calls = Arc::new(AtomicUsize::new(0));
         let answerer_calls = Arc::new(AtomicUsize::new(0));
         let brain = test_brain_handler(

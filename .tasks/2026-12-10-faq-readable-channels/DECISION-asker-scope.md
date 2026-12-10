@@ -53,9 +53,9 @@ Changing this behaviour needs a new user decision, not a reviewer finding.
   empty set, no Discord call.
 - Guild not in the cache: empty set, no Discord call.
 - Member missing while chunks are still loading (after start or reconnect, or a chunk
-  request that never completed): one `get_member` call bounded by 500 ms. The result
+  request that never completed): one `get_member` call bounded by `runtime.ai.discord_scope_fetch_timeout_ms` (default 500 ms). The result
   (or the fail-closed empty set on error or timeout) is remembered per guild and user
-  (60 s on success, 10 s on failure), so repeated requests do not repeat the call.
+  (`discord_scope_cache_ttl_ms`, default 60 s, on success; `discord_scope_failure_ttl_ms`, default 10 s, on failure), so repeated requests do not repeat the call.
 - The lookup runs after the cooldown reservation on mention, `!brain`, DM and `/brain`,
   and before the passive-help admission permit is taken, never while holding it.
 - Fail closed: an empty set turns direct Discord reads off for that answer.

@@ -1160,6 +1160,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     });
 
     let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
+    let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1190,6 +1191,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 guide_pending: Default::default(),
                 conversations: Default::default(),
                 reply_owners: brain_reply_owners.clone(),
+                asker_scope,
             }))
         }
     };
@@ -1248,6 +1250,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let faq_port = Arc::new(modglue::FaqGlue {
         adapter: adapter.clone(),
+        asker_scope,
     });
     let faq = dl_community::faq::FaqChat::brain_only(
         central_pool.clone(),
@@ -1258,6 +1261,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let concierge_port = Arc::new(modglue::ConciergeGlue {
         adapter: adapter.clone(),
+        asker_scope,
     });
     let concierge = dl_community::concierge::Concierge::brain_only(
         central_pool.clone(),
@@ -1278,6 +1282,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 adapter.clone(),
                 Arc::new(modglue::MemberReadableChannels {
                     adapter: adapter.clone(),
+                    asker_scope,
                 }),
                 std::time::Duration::from_secs(operating.concierge.timeout_seconds),
                 brain_reply_owners.clone(),

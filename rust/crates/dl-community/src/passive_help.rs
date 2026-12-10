@@ -21,6 +21,9 @@ pub trait ReadableChannels: Send + Sync {
 const CONTEXT_AGE: Duration = Duration::from_secs(5 * 60);
 const REPLY_GAP: Duration = Duration::from_secs(90);
 const DEDUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const ATTEMPT_WINDOW: Duration = Duration::from_secs(60 * 60);
+const ATTEMPTS_PER_WINDOW: usize = 30;
+const REPEAT_WINDOW: Duration = Duration::from_secs(10 * 60);
 fn answer_body(text: &str) -> &str {
     ["\n\nQuelle: <", "\n\nGrafik: "]
         .iter()
@@ -99,12 +102,13 @@ impl PassiveHelpResponder {
         let budget_used = state
             .attempts
             .iter()
-            .filter(|at| now.duration_since(**at) < Duration::from_secs(60 * 60))
+            .filter(|at| now.duration_since(**at) < ATTEMPT_WINDOW)
             .count();
-        budget_used >= 30
-            || state.answered.iter().any(|(previous, at)| {
-                previous == key && now.duration_since(*at) < Duration::from_secs(10 * 60)
-            })
+        budget_used >= ATTEMPTS_PER_WINDOW
+            || state
+                .answered
+                .iter()
+                .any(|(previous, at)| previous == key && now.duration_since(*at) < REPEAT_WINDOW)
     }
 
     pub fn owner(&self) -> Arc<dyn BrainMessageOwner> {
@@ -206,8 +210,8 @@ impl PassiveHelpResponder {
             let mut state = self.state.lock().await;
             state
                 .attempts
-                .retain(|at| now.duration_since(*at) < Duration::from_secs(60 * 60));
-            if state.attempts.len() >= 30 {
+                .retain(|at| now.duration_since(*at) < ATTEMPT_WINDOW);
+            if state.attempts.len() >= ATTEMPTS_PER_WINDOW {
                 tracing::debug!(
                     channel_id = event.channel_id,
                     "Automatische Hilfe: Stundenbudget erreicht"
@@ -220,7 +224,7 @@ impl PassiveHelpResponder {
             let mut state = self.state.lock().await;
             state
                 .answered
-                .retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(10 * 60));
+                .retain(|(_, at)| now.duration_since(*at) < REPEAT_WINDOW);
             if state.answered.iter().any(|(previous, _)| previous == &key) {
                 return;
             }

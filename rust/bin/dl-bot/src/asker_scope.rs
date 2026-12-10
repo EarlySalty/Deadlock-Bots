@@ -2,20 +2,54 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use dl_core::runtime_config::{self, AiOptions};
 use dl_discord::DiscordAdapter;
 use serenity::all::{GuildChannel, GuildId, Member, Permissions, UserId};
 
-const FETCH_TIMEOUT: Duration = Duration::from_millis(500);
-const FETCHED_TTL: Duration = Duration::from_secs(60);
-const FAILED_TTL: Duration = Duration::from_secs(10);
 const REMEMBERED_LIMIT: usize = 4096;
 
 type Remembered = HashMap<(u64, u64), (Instant, BTreeSet<u64>)>;
 
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Default::default);
 
+#[derive(Clone, Copy, Debug)]
+pub struct AskerScopeLimits {
+    fetch_timeout: Duration,
+    fetched_ttl: Duration,
+    failed_ttl: Duration,
+}
+
+impl AskerScopeLimits {
+    pub fn from_options(options: &AiOptions) -> Self {
+        Self {
+            fetch_timeout: Duration::from_millis(
+                options
+                    .discord_scope_fetch_timeout_ms
+                    .unwrap_or(runtime_config::DISCORD_SCOPE_DEFAULT_FETCH_TIMEOUT_MS),
+            ),
+            fetched_ttl: Duration::from_millis(
+                options
+                    .discord_scope_cache_ttl_ms
+                    .unwrap_or(runtime_config::DISCORD_SCOPE_DEFAULT_CACHE_TTL_MS),
+            ),
+            failed_ttl: Duration::from_millis(
+                options
+                    .discord_scope_failure_ttl_ms
+                    .unwrap_or(runtime_config::DISCORD_SCOPE_DEFAULT_FAILURE_TTL_MS),
+            ),
+        }
+    }
+}
+
+impl Default for AskerScopeLimits {
+    fn default() -> Self {
+        Self::from_options(&AiOptions::default())
+    }
+}
+
 pub(crate) async fn askers_readable_channels(
     adapter: &DiscordAdapter,
+    limits: AskerScopeLimits,
     guild_id: u64,
     user_id: u64,
 ) -> BTreeSet<u64> {
@@ -33,7 +67,7 @@ pub(crate) async fn askers_readable_channels(
     if let Some(readable) = remembered(guild_id, user_id, now) {
         return readable;
     }
-    let (readable, ttl) = fetched_readable_channels(adapter, guild_id, user_id).await;
+    let (readable, ttl) = fetched_readable_channels(adapter, limits, guild_id, user_id).await;
     remember(guild_id, user_id, now + ttl, readable.clone());
     readable
 }
@@ -52,24 +86,25 @@ pub(crate) fn cached_readable_channels(
 
 async fn fetched_readable_channels(
     adapter: &DiscordAdapter,
+    limits: AskerScopeLimits,
     guild_id: u64,
     user_id: u64,
 ) -> (BTreeSet<u64>, Duration) {
     let fetch = adapter
         .http
         .get_member(GuildId::new(guild_id), UserId::new(user_id));
-    match tokio::time::timeout(FETCH_TIMEOUT, fetch).await {
+    match tokio::time::timeout(limits.fetch_timeout, fetch).await {
         Ok(Ok(member)) => (
             readable_with_member(adapter, guild_id, &member),
-            FETCHED_TTL,
+            limits.fetched_ttl,
         ),
         Ok(Err(error)) => {
             tracing::warn!(guild_id, user_id, error = %error, "brain_readable_channels_fetch_failed");
-            (BTreeSet::new(), FAILED_TTL)
+            (BTreeSet::new(), limits.failed_ttl)
         }
         Err(_) => {
             tracing::warn!(guild_id, user_id, "brain_readable_channels_fetch_timed_out");
-            (BTreeSet::new(), FAILED_TTL)
+            (BTreeSet::new(), limits.failed_ttl)
         }
     }
 }
@@ -200,7 +235,7 @@ mod tests {
         let adapter = DiscordAdapter::local_simulator(addr);
         cached_guild(&adapter, Some((901, Vec::new())));
         assert_eq!(
-            askers_readable_channels(&adapter, 1, 901).await,
+            askers_readable_channels(&adapter, AskerScopeLimits::default(), 1, 901).await,
             BTreeSet::from([5])
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
@@ -212,7 +247,7 @@ mod tests {
         let adapter = DiscordAdapter::local_simulator(addr);
         cached_guild(&adapter, Some((904, vec![RoleId::new(2)])));
         assert_eq!(
-            askers_readable_channels(&adapter, 1, 904).await,
+            askers_readable_channels(&adapter, AskerScopeLimits::default(), 1, 904).await,
             BTreeSet::from([5, 6])
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
@@ -225,7 +260,11 @@ mod tests {
         cached_guild(&adapter, None);
         for _ in 0..3 {
             let started = Instant::now();
-            assert!(askers_readable_channels(&adapter, 1, 902).await.is_empty());
+            assert!(
+                askers_readable_channels(&adapter, AskerScopeLimits::default(), 1, 902)
+                    .await
+                    .is_empty()
+            );
             assert!(started.elapsed() < Duration::from_secs(5));
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -235,7 +274,11 @@ mod tests {
     async fn uncached_guild_fails_closed_without_discord_call() {
         let (addr, accepted) = silent_discord().await;
         let adapter = DiscordAdapter::local_simulator(addr);
-        assert!(askers_readable_channels(&adapter, 1, 903).await.is_empty());
+        assert!(
+            askers_readable_channels(&adapter, AskerScopeLimits::default(), 1, 903)
+                .await
+                .is_empty()
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
     }
 }

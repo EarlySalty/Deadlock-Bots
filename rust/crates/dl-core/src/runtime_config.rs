@@ -34,6 +34,12 @@ pub const COACHING_DEFAULT_UPLOAD_TIMEOUT_MS: u64 = 60_000;
 pub const COACHING_UPLOAD_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 5_000..=120_000;
 pub const COACHING_DEFAULT_PRECHECK_TIMEOUT_MS: u64 = 3_000;
 pub const COACHING_PRECHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=10_000;
+pub const DISCORD_SCOPE_DEFAULT_FETCH_TIMEOUT_MS: u64 = 500;
+pub const DISCORD_SCOPE_FETCH_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=5_000;
+pub const DISCORD_SCOPE_DEFAULT_CACHE_TTL_MS: u64 = 60_000;
+pub const DISCORD_SCOPE_CACHE_TTL_MS_RANGE: RangeInclusive<u64> = 1_000..=600_000;
+pub const DISCORD_SCOPE_DEFAULT_FAILURE_TTL_MS: u64 = 10_000;
+pub const DISCORD_SCOPE_FAILURE_TTL_MS_RANGE: RangeInclusive<u64> = 1_000..=600_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
@@ -366,6 +372,10 @@ section!(AiOptions {
     brain_image_max_edge: u64 => "BRAIN_IMAGE_MAX_EDGE",
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
+} internal {
+    discord_scope_fetch_timeout_ms: u64,
+    discord_scope_cache_ttl_ms: u64,
+    discord_scope_failure_ttl_ms: u64,
 });
 
 section!(ClipStudioOptions {
@@ -523,6 +533,18 @@ impl RuntimeConfig {
                 .community
                 .coaching_precheck_timeout_ms
                 .is_some_and(|ms| !COACHING_PRECHECK_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .discord_scope_fetch_timeout_ms
+                .is_some_and(|ms| !DISCORD_SCOPE_FETCH_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .discord_scope_cache_ttl_ms
+                .is_some_and(|ms| !DISCORD_SCOPE_CACHE_TTL_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .discord_scope_failure_ttl_ms
+                .is_some_and(|ms| !DISCORD_SCOPE_FAILURE_TTL_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -1404,6 +1426,35 @@ mod supporter_bound_tests {
         ];
         for line in &rejected {
             assert!(!parse(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn discord_scope_werte_haben_ober_und_untergrenzen() {
+        let ai = |line: &str| {
+            BotConfig::parse(&format!("schema_version=1\n[runtime.ai]\n{line}\n")).is_ok()
+        };
+        assert!(ai(""));
+        for (key, range) in [
+            (
+                "discord_scope_fetch_timeout_ms",
+                DISCORD_SCOPE_FETCH_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "discord_scope_cache_ttl_ms",
+                DISCORD_SCOPE_CACHE_TTL_MS_RANGE,
+            ),
+            (
+                "discord_scope_failure_ttl_ms",
+                DISCORD_SCOPE_FAILURE_TTL_MS_RANGE,
+            ),
+        ] {
+            assert!(ai(&format!("{key}={}", range.start())), "{key}");
+            assert!(ai(&format!("{key}={}", range.end())), "{key}");
+            assert!(!ai(&format!("{key}={}", range.start() - 1)), "{key}");
+            assert!(!ai(&format!("{key}={}", range.end() + 1)), "{key}");
+            assert!(!ai(&format!("{key}=-1")), "{key}");
+            assert!(!ai(&format!("{key}=\"\"")), "{key}");
         }
     }
 
