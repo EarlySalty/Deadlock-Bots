@@ -94,16 +94,25 @@ impl BrainDailyLimit {
 
     pub async fn admit(&self, user_id: u64, deadline: tokio::time::Instant) -> DailyAdmission {
         let admission_deadline = deadline.min(tokio::time::Instant::now() + self.admission_budget);
-        let taken = tokio::time::timeout_at(admission_deadline, async {
-            let limit = self.limit_for(user_id).await;
-            self.counter.take(user_id, limit).await
-        })
-        .await
-        .unwrap_or_else(|_| Err("Frist für die Tageszählung abgelaufen".into()));
+        let limit = tokio::time::timeout_at(admission_deadline, self.limit_for(user_id))
+            .await
+            .ok();
+        let taken = match limit {
+            Some(limit) => {
+                tokio::time::timeout_at(admission_deadline, self.counter.take(user_id, limit))
+                    .await
+                    .unwrap_or_else(|_| Err("Frist für die Tageszählung abgelaufen".into()))
+            }
+            None => Err("Frist für die Rollenabfrage abgelaufen".into()),
+        };
         match taken {
             Ok(DailyUse::Exhausted) => DailyAdmission::Exhausted,
             Ok(DailyUse::OptedOut) => DailyAdmission::OptedOut,
             Ok(DailyUse::Counted { .. }) => DailyAdmission::Answer,
+            Err(error) if limit == Some(0) => {
+                tracing::warn!(user_id, %error, "brain_daily_limit_unavailable_limit_zero");
+                DailyAdmission::Exhausted
+            }
             Err(error) => {
                 tracing::warn!(user_id, %error, "brain_daily_limit_unavailable_answering_anyway");
                 DailyAdmission::Answer
@@ -234,6 +243,32 @@ mod tests {
             Arc::new(Roles(HashMap::new())),
         );
         assert_eq!(answered(&limit, 5, 3).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_broken_counter_keeps_a_zero_limit_closed() {
+        let limit = BrainDailyLimit::new(
+            0,
+            Vec::new(),
+            Arc::new(Broken),
+            Arc::new(Roles(HashMap::new())),
+        );
+        assert_eq!(
+            limit.admit(5, far_deadline()).await,
+            DailyAdmission::Exhausted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_counter_keeps_a_zero_limit_closed() {
+        let limit = BrainDailyLimit::new(
+            0,
+            Vec::new(),
+            Arc::new(Hanging),
+            Arc::new(Roles(HashMap::new())),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        assert_eq!(limit.admit(5, deadline).await, DailyAdmission::Exhausted);
     }
 
     #[tokio::test]

@@ -1226,17 +1226,17 @@ impl BrainHandler {
             return;
         }
         let body = brain_public_message_body(BRAIN_OPTED_OUT);
-        let sent = timeout(
+        let delivery = timeout(
             self.privacy_notices.dm_timeout(),
             replies.privacy_notice_dm(user_id, &body),
         )
-        .await
-        .is_ok_and(|delivered| delivered.is_ok());
+        .await;
+        let sent = matches!(delivery, Ok(Ok(())));
         tracing::info!(user_id, sent, "brain_privacy_notice_dm");
         if sent {
             return;
         }
-        let neutral = brain_public_message_body(dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
+        let neutral = direct_brain_reply_body(event, dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
         let replied = replies.reply(event, &neutral).await.is_ok();
         tracing::info!(
             user_id,
@@ -6888,15 +6888,22 @@ mod tests {
         }
     }
 
-    async fn assert_one_neutral_reply(replies: &RecordingBrainReplies, channel_id: u64) {
+    async fn assert_one_neutral_reply(
+        replies: &RecordingBrainReplies,
+        channel_id: u64,
+        ask_message_id: u64,
+    ) {
         let sent = replies.sent.lock().await;
-        let neutral: Vec<String> = sent
+        let neutral: Vec<&Map<String, Value>> = sent
             .iter()
             .filter(|(channel, _, _)| *channel == channel_id)
-            .map(|(_, _, body)| brain_v2_text(body))
-            .filter(|text| text == dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT)
+            .map(|(_, _, body)| body)
+            .filter(|body| brain_v2_text(body) == dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT)
             .collect();
         assert_eq!(neutral.len(), 1);
+        let reference = &neutral[0]["message_reference"];
+        assert_eq!(reference["message_id"], ask_message_id.to_string());
+        assert_eq!(reference["channel_id"], channel_id.to_string());
         for text in sent.iter().map(|(_, _, body)| brain_v2_text(body)) {
             let lower = text.to_lowercase();
             for revealing in [
@@ -6953,7 +6960,7 @@ mod tests {
         assert_eq!(replies.notice_dms.lock().await.len(), 1);
         assert_eq!(replies.sent.lock().await.len(), 2);
         assert_eq!(replies.sent.lock().await[1].1, 60);
-        assert_one_neutral_reply(&replies, 1).await;
+        assert_one_neutral_reply(&replies, 1, 60).await;
         assert!(replies
             .reactions
             .lock()
@@ -6989,7 +6996,7 @@ mod tests {
             assert!(answerer.calls.lock().await.is_empty());
             assert_eq!(replies.notice_dms.lock().await.len(), 1);
             assert_eq!(replies.sent.lock().await.len(), 1);
-            assert_one_neutral_reply(&replies, 1).await;
+            assert_one_neutral_reply(&replies, 1, event.message_id).await;
             assert_eq!(
                 *replies.reactions.lock().await,
                 expected_reactions,

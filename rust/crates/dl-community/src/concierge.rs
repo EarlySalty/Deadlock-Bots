@@ -3709,7 +3709,7 @@ impl Concierge {
         }
     }
 
-    async fn privacy_notice(&self, channel_id: u64, user_id: u64) {
+    async fn privacy_notice(&self, channel_id: u64, user_id: u64, ask: Option<&BrainFeedback>) {
         if !self.privacy_notices().claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
@@ -3727,12 +3727,22 @@ impl Concierge {
         if sent {
             return;
         }
+        let Some(ask) = ask else {
+            tracing::info!(
+                user_id,
+                channel_id,
+                "brain_privacy_neutral_reply_without_ask"
+            );
+            return;
+        };
         let replied = matches!(
             tokio::time::timeout(
                 CONCIERGE_DISCORD_IO_TIMEOUT,
-                self.port.send_channel_v2(
+                self.port.reply_to_message(
                     channel_id,
-                    v2_body(dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT, Vec::new()),
+                    ask.message_id,
+                    dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT,
+                    None,
                 ),
             )
             .await,
@@ -3763,7 +3773,8 @@ impl Concierge {
                 )
                 .await;
         }
-        self.privacy_notice(channel_id, user_id).await;
+        self.privacy_notice(channel_id, user_id, options.feedback)
+            .await;
         AnswerTerminal::without_answer(ConciergeAnswerOutcome::PrivacyStateless, source)
     }
 
@@ -4998,7 +5009,7 @@ impl Concierge {
                     return true;
                 }
                 Some(BrainRefusal::Withheld) => {
-                    self.privacy_notice(channel_id, user_id).await;
+                    self.privacy_notice(channel_id, user_id, feedback).await;
                     return true;
                 }
                 None => {}
@@ -8790,6 +8801,7 @@ mod tests {
         existing_pate_request_cards_error: std::sync::Mutex<Option<String>>,
         sent_channel_text: std::sync::Mutex<Vec<(u64, String)>>,
         replied_messages: std::sync::Mutex<Vec<(u64, u64)>>,
+        replied_contents: std::sync::Mutex<Vec<String>>,
         reply_hangs: std::sync::Mutex<bool>,
         deleted_channels: std::sync::Mutex<Vec<u64>>,
         delete_channel_fails: std::sync::Mutex<bool>,
@@ -8987,7 +8999,7 @@ mod tests {
             &self,
             channel_id: u64,
             message_id: u64,
-            _content: &str,
+            content: &str,
             _allowed_role_id: Option<u64>,
         ) -> Result<u64, String> {
             if *self.reply_hangs.lock().unwrap() {
@@ -8997,6 +9009,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((channel_id, message_id));
+            self.replied_contents
+                .lock()
+                .unwrap()
+                .push(content.to_owned());
             Ok(MOCK_REPLY_MESSAGE_ID)
         }
 
@@ -9536,11 +9552,46 @@ mod tests {
         assert!(!notices.claim_today(42));
     }
 
-    fn assert_neutral_withheld_reply(port: &MockConciergePort, channel_id: u64) {
-        assert_eq!(*port.sent_channel_ids.lock().unwrap(), vec![channel_id]);
-        let sent = port.sent_channel_v2.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        let text = sent_v2_content(&sent[0]);
+    fn routed_ask(
+        channel_id: u64,
+        guild_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> dl_discord::MessageEvent {
+        dl_discord::MessageEvent {
+            guild_id: Some(guild_id),
+            channel_id,
+            message_id,
+            author_id: 42,
+            author_display_name: "Test".to_string(),
+            author_is_admin: false,
+            author_can_manage_messages: false,
+            author_can_manage_guild: false,
+            author_is_staff: false,
+            author_staff_status_known: false,
+            content: content.to_string(),
+            message_created_at: chrono::DateTime::from_timestamp(0, 0).expect("fixture timestamp"),
+            is_reply: false,
+            reply_message_id: None,
+            reply_channel_id: None,
+            attachment_count: 0,
+            image_attachment_count: 0,
+            image_attachment_urls: Vec::new(),
+            attachments: Vec::new(),
+            author_created_at: 0,
+            author_joined_at: None,
+        }
+    }
+
+    fn assert_neutral_withheld_reply(port: &MockConciergePort, channel_id: u64, message_id: u64) {
+        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
+        assert_eq!(
+            *port.replied_messages.lock().unwrap(),
+            vec![(channel_id, message_id)]
+        );
+        let replied = port.replied_contents.lock().unwrap();
+        assert_eq!(replied.len(), 1);
+        let text = replied[0].as_str();
         assert_eq!(text, dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
         let lower = text.to_lowercase();
         for revealing in [
@@ -9559,26 +9610,24 @@ mod tests {
     async fn optout_hinweis_respektiert_den_globalen_dm_optout() {
         let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(true));
         port.dm_opted_out.lock().unwrap().insert(42);
-        for (channel_id, content) in [
-            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Wo stehen die Regeln?"),
+        for (channel_id, message_id, content) in [
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, 501, "Wo stehen die Regeln?"),
             (
                 PATE_REQUEST_CHANNEL_ID,
+                502,
                 "<@4242> Wie finde ich einen Paten?",
             ),
-            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Und die Ränge?"),
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, 503, "Und die Ränge?"),
         ] {
-            assert!(
-                concierge
-                    .handle_user_message(channel_id, Some(guild_id), 42, content)
-                    .await
-            );
+            let ask = routed_ask(channel_id, guild_id, message_id, content);
+            assert!(concierge.handle_routed_message(&ask).await);
         }
 
         assert_eq!(brain.call_count(), 0);
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
         assert!(port.sent_notice_dms.lock().unwrap().is_empty());
-        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID);
+        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID, 501);
     }
 
     #[tokio::test]
@@ -9591,23 +9640,20 @@ mod tests {
             Arc::new(NoRoles),
         )));
         *port.dm_fails.lock().unwrap() = true;
-        for _ in 0..2 {
-            assert!(
-                concierge
-                    .handle_user_message(
-                        SERVER_BOT_FRAGEN_CHANNEL_ID,
-                        Some(guild_id),
-                        42,
-                        "Wo stehen die Regeln?",
-                    )
-                    .await
+        for message_id in [601, 602] {
+            let ask = routed_ask(
+                SERVER_BOT_FRAGEN_CHANNEL_ID,
+                guild_id,
+                message_id,
+                "Wo stehen die Regeln?",
             );
+            assert!(concierge.handle_routed_message(&ask).await);
         }
 
         assert_eq!(brain.call_count(), 0);
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
-        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID);
+        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID, 601);
     }
 
     #[tokio::test]

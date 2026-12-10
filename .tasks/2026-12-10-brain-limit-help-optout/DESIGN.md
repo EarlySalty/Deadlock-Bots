@@ -224,7 +224,9 @@ Tests:
 
 ## Neutral fallback reply (user decision after gate round 3)
 
-When the notice DM cannot go out (DM opt-out from the concierge button or the global DM opt-out, closed DMs, a failed or timed-out send), the bot posts one neutral reply in the channel of the ask: "Dazu kann ich dir hier nicht antworten. Schau mal in /datenschutz." (`dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT`; `/datenschutz` is the registered command in `privacy_ui.rs`). The text does not reveal the privacy or opt-out status.
+Decision record: [DECISION-optout-neutral-reply.md](DECISION-optout-neutral-reply.md) (question, answer, date, why it discloses nothing).
+
+When the notice DM cannot go out (DM opt-out from the concierge button or the global DM opt-out, closed DMs, gate unavailable, a failed send), the bot posts one neutral reply in the channel of the ask: "Dazu kann ich dir hier nicht antworten. Schau mal in /datenschutz." (`dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT`; `/datenschutz` is the registered command in `privacy_ui.rs`). The text does not reveal the privacy or opt-out status.
 
 - One slot per member and Berlin day (`PrivacyNotices::claim_today`, in memory). The DM and the neutral reply share it: the reply is sent only after the DM attempt of the same claim failed, so a member gets one of the two per day, never both.
 - Covered: modglue mention and reply to the bot (limit and gate layer), `!brain` in public and non-public channels, concierge #server-bot-fragen, Pate request and Patenschaft channels (`deliver_withheld` and the #server-bot-fragen limit layer). Non-addressed asks stay silent; they return before the notice.
@@ -239,3 +241,29 @@ Tests:
 - `dl-community` `concierge::optout_aus_der_tageszaehlung_bekommt_bei_dm_fehler_eine_neutrale_antwort` (was `..._postet_nichts_in_serverfragen`): limit-layer opt-out, DM failing, two asks: one neutral reply.
 
 Proof: `test-db-run dlcentral_test_optout_r4b -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 694 passed, dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain` clean.
+
+## Gate round 5
+
+Findings 1 to 3 (neutral channel reply instead of silence): `false`. They contradict the recorded user decision, see [DECISION-optout-neutral-reply.md](DECISION-optout-neutral-reply.md). No code change.
+
+Finding 4, class "the neutral text is not a reply to the asker's message". Search: every send of `BRAIN_WITHHELD_NEUTRAL_TEXT` in `git diff origin/main...HEAD`. Members:
+
+| Member | State |
+|---|---|
+| modglue `send_privacy_notice` (all four callers: `!brain` limit and gate layer, mention/reply limit and gate layer) | fixed: `direct_brain_reply_body(event, ...)`, `message_reference` to the ask |
+| concierge `privacy_notice` from `deliver_withheld` (Pate request, Patenschaft, #server-bot-fragen gate layer) | fixed: `ConciergePort::reply_to_message(channel, ask message, text, None)` |
+| concierge `privacy_notice` from the #server-bot-fragen limit layer | fixed: same, the ask comes from the routed message (`BrainFeedback`) |
+
+The concierge has no ask message only on `handle_user_message` without a message id (tests); then the neutral reply is skipped and logged, never sent free-standing. The concierge neutral reply goes out as plain `content` through the existing reply-capable port method `reply_to_message` (no mentions allowed), while modglue sends it as the usual v2 body with `message_reference`.
+
+Neighbours checked and exempt: the concierge #server-bot-fragen daily-limit text (`send_channel_v2` with `BRAIN_DAILY_LIMIT_TEXT`) and the modglue `!brain` bodies (`send_public_bodies`, no reference) are sent the same way on `origin/main`; this branch only moved them behind the new `refusal` / `refused_outcome` enums. They are not the neutral opt-out text and stay out of scope.
+
+LOW items:
+
+- 5 and 7 (DM send timed out, then the neutral reply followed): left. Treating a timeout as "delivered" would also silence a slow claim or a slow DM channel open and leave the member with nothing for the day, which contradicts the user decision; the rare double delivery is the smaller harm.
+- 6 (limit 0 not enforced when the counter fails): fixed. `BrainDailyLimit::admit` now resolves the limit in its own step, then runs the counter. When the counter errors or times out and the limit is 0, it returns `Exhausted`. Only a role lookup that times out still fails open. Tests `brain_daily_limit::a_broken_counter_keeps_a_zero_limit_closed` and `a_held_counter_keeps_a_zero_limit_closed`; `opted_out_members_are_withheld_without_a_count` still proves `OptedOut` at limit 0 on a healthy counter.
+- 8 (👀 and typing start in a Pate channel before the gate runs inside `converse`): left. It needs a privacy check before the feedback starts, an extra DB read on every Pate ask. No content is shown.
+
+Tests changed: `assert_one_neutral_reply` in modglue now asserts the `message_reference` to the ask; the concierge neutral-reply tests use routed messages and assert `reply_to_message` to the ask message and no free-standing `send_channel_v2`.
+
+Proof: `test-db-run dlcentral_test_optout_r5b -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 696 passed (two new daily-limit tests), dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain -p dl-discord` clean.
