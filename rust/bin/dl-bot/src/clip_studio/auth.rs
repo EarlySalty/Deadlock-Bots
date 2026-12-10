@@ -62,6 +62,9 @@ fn audience_matches(aud: Option<&Value>) -> bool {
 }
 
 fn check_signature(signed: &str, signature: &str, secret: &[u8]) -> Result<(), JwtError> {
+    if signature.is_empty() {
+        return Err(JwtError::Malformed);
+    }
     let signature = URL_SAFE_NO_PAD
         .decode(signature)
         .map_err(|_| JwtError::Malformed)?;
@@ -72,7 +75,7 @@ fn check_signature(signed: &str, signature: &str, secret: &[u8]) -> Result<(), J
 }
 
 fn check_claims(claims: &Value, now: i64) -> Result<Session, JwtError> {
-    if claims.get("kind").is_some() {
+    if claims.get("kind").is_some_and(|kind| !kind.is_null()) {
         return Err(JwtError::Kind);
     }
     if claims.get("iss").and_then(Value::as_str) != Some(ISSUER) {
@@ -340,6 +343,20 @@ mod tests {
         let session = verify(&token_with(|_| {}), SECRET, NOW).expect("valid token");
         assert_eq!(session.user_id, 123_456_789_012_345_678);
         assert_eq!(session.display_name.as_deref(), Some("Nani"));
+    }
+
+    #[test]
+    fn accepts_website_session_shape() {
+        let token = token_with(|c| {
+            c["username"] = json!("nani");
+            c["avatar_url"] = Value::Null;
+            c["role"] = json!("user");
+            c["kind"] = Value::Null;
+            c["state_id"] = Value::Null;
+            c["next"] = Value::Null;
+        });
+        let session = verify(&token, SECRET, NOW).expect("website session");
+        assert_eq!(session.user_id, 123_456_789_012_345_678);
     }
 
     #[test]
