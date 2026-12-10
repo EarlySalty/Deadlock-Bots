@@ -34,7 +34,6 @@ const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
-const BRAIN_NOTICE_DM_TIMEOUT: Duration = Duration::from_secs(3);
 const BRAIN_PRIVATE_HELP: &str = "Private Fragen kann ich gerade nicht sicher beantworten. Für persönliche Hilfe öffne ein Ticket in <#1459628609705738539>. Allgemeine Fragen zum Server kannst du in <#1426220702054355077> stellen, ohne persönliche Angaben.";
 const BRAIN_EMBED_FOOTER: &str = "Deadlock Brain";
 const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
@@ -1223,7 +1222,7 @@ impl BrainHandler {
         }
         let body = brain_public_message_body(BRAIN_OPTED_OUT);
         let sent = timeout(
-            BRAIN_NOTICE_DM_TIMEOUT,
+            self.privacy_notices.dm_timeout(),
             replies.privacy_notice_dm(user_id, &body),
         )
         .await
@@ -6730,6 +6729,9 @@ mod tests {
         handler.answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
             answerer.clone(),
             toggle.clone(),
+            dl_community::brain_privacy::privacy_check_budget(
+                &dl_core::runtime_config::AiOptions::default(),
+            ),
         );
         (handler, answerer, toggle)
     }

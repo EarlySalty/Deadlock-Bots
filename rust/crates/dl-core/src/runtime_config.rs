@@ -40,6 +40,12 @@ pub const DISCORD_SCOPE_DEFAULT_CACHE_TTL_MS: u64 = 60_000;
 pub const DISCORD_SCOPE_CACHE_TTL_MS_RANGE: RangeInclusive<u64> = 1_000..=600_000;
 pub const DISCORD_SCOPE_DEFAULT_FAILURE_TTL_MS: u64 = 10_000;
 pub const DISCORD_SCOPE_FAILURE_TTL_MS_RANGE: RangeInclusive<u64> = 1_000..=600_000;
+pub const BRAIN_NOTICE_DM_DEFAULT_TIMEOUT_MS: u64 = 3_000;
+pub const BRAIN_NOTICE_DM_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=15_000;
+pub const BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS: u64 = 2_000;
+pub const BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
+pub const BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS: u64 = 2_000;
+pub const BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
@@ -382,6 +388,9 @@ section!(AiOptions {
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
+    brain_notice_dm_timeout_ms: u64,
+    brain_privacy_check_timeout_ms: u64,
+    brain_daily_admission_timeout_ms: u64,
 });
 
 section!(ClipStudioOptions {
@@ -565,6 +574,18 @@ impl RuntimeConfig {
                 .ai
                 .discord_scope_failure_ttl_ms
                 .is_some_and(|ms| !DISCORD_SCOPE_FAILURE_TTL_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_notice_dm_timeout_ms
+                .is_some_and(|ms| !BRAIN_NOTICE_DM_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_privacy_check_timeout_ms
+                .is_some_and(|ms| !BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_daily_admission_timeout_ms
+                .is_some_and(|ms| !BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -1492,6 +1513,18 @@ mod supporter_bound_tests {
             (
                 "discord_scope_failure_ttl_ms",
                 DISCORD_SCOPE_FAILURE_TTL_MS_RANGE,
+            ),
+            (
+                "brain_notice_dm_timeout_ms",
+                BRAIN_NOTICE_DM_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "brain_privacy_check_timeout_ms",
+                BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "brain_daily_admission_timeout_ms",
+                BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE,
             ),
         ] {
             assert!(ai(&format!("{key}={}", range.start())), "{key}");

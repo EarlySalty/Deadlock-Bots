@@ -8,16 +8,44 @@ use dl_brain::{
     AiAnswerer, BrainError, BrainOutcome, ConversationReply, DiscordAnswerTask,
     DiscordConversationRequest, DiscordQueryContext, UserDialog,
 };
+use dl_core::runtime_config::{self, AiOptions};
 use sqlx::PgPool;
 
-const PRIVACY_CHECK_BUDGET: Duration = Duration::from_secs(2);
+pub fn privacy_check_budget(options: &AiOptions) -> Duration {
+    Duration::from_millis(
+        options
+            .brain_privacy_check_timeout_ms
+            .unwrap_or(runtime_config::BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS),
+    )
+}
 
-#[derive(Default)]
 pub struct PrivacyNotices {
     sent: Mutex<HashMap<u64, NaiveDate>>,
+    dm_timeout: Duration,
+}
+
+impl Default for PrivacyNotices {
+    fn default() -> Self {
+        Self::from_options(&AiOptions::default())
+    }
 }
 
 impl PrivacyNotices {
+    pub fn from_options(options: &AiOptions) -> Self {
+        Self {
+            sent: Mutex::default(),
+            dm_timeout: Duration::from_millis(
+                options
+                    .brain_notice_dm_timeout_ms
+                    .unwrap_or(runtime_config::BRAIN_NOTICE_DM_DEFAULT_TIMEOUT_MS),
+            ),
+        }
+    }
+
+    pub fn dm_timeout(&self) -> Duration {
+        self.dm_timeout
+    }
+
     pub fn claim_today(&self, user_id: u64) -> bool {
         self.claim(
             user_id,
@@ -62,18 +90,24 @@ impl BrainPrivacyGate for PgBrainPrivacyGate {
 pub struct PrivacyGatedAnswerer {
     inner: Arc<dyn AiAnswerer>,
     gate: Arc<dyn BrainPrivacyGate>,
+    check_budget: Duration,
 }
 
 impl PrivacyGatedAnswerer {
     pub fn wrap(
         inner: Arc<dyn AiAnswerer>,
         gate: Arc<dyn BrainPrivacyGate>,
+        check_budget: Duration,
     ) -> Arc<dyn AiAnswerer> {
-        Arc::new(Self { inner, gate })
+        Arc::new(Self {
+            inner,
+            gate,
+            check_budget,
+        })
     }
 
     async fn admit(&self, user_id: u64) -> Result<(), BrainError> {
-        let checked = tokio::time::timeout(PRIVACY_CHECK_BUDGET, self.gate.withheld(user_id))
+        let checked = tokio::time::timeout(self.check_budget, self.gate.withheld(user_id))
             .await
             .unwrap_or_else(|_| Err("Frist für die Datenschutzprüfung abgelaufen".into()));
         match checked {
@@ -260,8 +294,19 @@ mod tests {
     }
 
     async fn gated(gate: Gate) -> (Result<ConversationReply, BrainError>, usize) {
+        gated_with(gate, &AiOptions::default()).await
+    }
+
+    async fn gated_with(
+        gate: Gate,
+        options: &AiOptions,
+    ) -> (Result<ConversationReply, BrainError>, usize) {
         let brain = Arc::new(CountingBrain::default());
-        let answerer = PrivacyGatedAnswerer::wrap(brain.clone(), Arc::new(gate));
+        let answerer = PrivacyGatedAnswerer::wrap(
+            brain.clone(),
+            Arc::new(gate),
+            privacy_check_budget(options),
+        );
         let result = answerer.converse(&request()).await;
         let direct = answerer.answer_for_discord("Frage", 7).await;
         assert_eq!(result.is_ok(), direct.is_ok());
@@ -276,12 +321,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_privacy_check_fails_closed_within_its_budget() {
+    async fn a_held_privacy_check_fails_closed_within_its_configured_budget() {
+        let options = AiOptions {
+            brain_privacy_check_timeout_ms: Some(100),
+            ..AiOptions::default()
+        };
         let started = tokio::time::Instant::now();
-        let (result, calls) = gated(Gate::Hanging).await;
+        let (result, calls) = gated_with(Gate::Hanging, &options).await;
         assert!(matches!(result, Err(BrainError::Backend(_))));
         assert_eq!(calls, 0);
-        assert!(started.elapsed() < PRIVACY_CHECK_BUDGET * 3);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn budgets_default_to_todays_values() {
+        let options = AiOptions::default();
+        assert_eq!(privacy_check_budget(&options), Duration::from_secs(2));
+        assert_eq!(
+            PrivacyNotices::from_options(&options).dm_timeout(),
+            Duration::from_secs(3)
+        );
     }
 
     #[tokio::test]

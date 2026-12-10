@@ -40,8 +40,6 @@ impl DailyUseCounter for PgDailyUseCounter {
     }
 }
 
-const ADMISSION_BUDGET: Duration = Duration::from_secs(2);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DailyAdmission {
     Answer,
@@ -54,6 +52,7 @@ pub struct BrainDailyLimit {
     role_limits: Vec<(u64, u64)>,
     counter: Arc<dyn DailyUseCounter>,
     roles: Arc<dyn MemberRoleSource>,
+    admission_budget: Duration,
 }
 
 impl BrainDailyLimit {
@@ -68,6 +67,7 @@ impl BrainDailyLimit {
             role_limits,
             counter,
             roles,
+            admission_budget: admission_budget(&AiOptions::default()),
         }
     }
 
@@ -86,11 +86,14 @@ impl BrainDailyLimit {
             .filter_map(|entry| runtime_config::parse_brain_daily_role_limit(entry))
             .map(|(role, limit)| (role, to_u64(limit)))
             .collect();
-        Self::new(to_u64(default_limit), role_limits, counter, roles)
+        Self {
+            admission_budget: admission_budget(options),
+            ..Self::new(to_u64(default_limit), role_limits, counter, roles)
+        }
     }
 
     pub async fn admit(&self, user_id: u64, deadline: tokio::time::Instant) -> DailyAdmission {
-        let admission_deadline = deadline.min(tokio::time::Instant::now() + ADMISSION_BUDGET);
+        let admission_deadline = deadline.min(tokio::time::Instant::now() + self.admission_budget);
         let taken = tokio::time::timeout_at(admission_deadline, async {
             let limit = self.limit_for(user_id).await;
             self.counter.take(user_id, limit).await
@@ -122,6 +125,14 @@ impl BrainDailyLimit {
             .map(|(_, limit)| *limit)
             .fold(self.default_limit, u64::max)
     }
+}
+
+fn admission_budget(options: &AiOptions) -> Duration {
+    Duration::from_millis(
+        options
+            .brain_daily_admission_timeout_ms
+            .unwrap_or(runtime_config::BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS),
+    )
 }
 
 fn to_u64(limit: usize) -> u64 {
@@ -249,6 +260,22 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         assert_eq!(limit.admit(5, deadline).await, DailyAdmission::Answer);
         assert!(deadline - tokio::time::Instant::now() > std::time::Duration::from_secs(50));
+    }
+
+    #[tokio::test]
+    async fn a_held_counter_stops_at_the_configured_admission_budget() {
+        let options = AiOptions {
+            brain_daily_admission_timeout_ms: Some(100),
+            ..AiOptions::default()
+        };
+        let limit = BrainDailyLimit::from_options(
+            &options,
+            Arc::new(Hanging),
+            Arc::new(Roles(HashMap::new())),
+        );
+        let started = tokio::time::Instant::now();
+        assert_eq!(limit.admit(5, far_deadline()).await, DailyAdmission::Answer);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[tokio::test]

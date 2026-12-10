@@ -97,7 +97,7 @@ No "der Brain" was found in user-facing Rust strings.
 - **DM intent for the notice.** Both modglue (`DmIntent::Proactive("brain_privacy_notice")`) and concierge (its existing `send_dm_v2`, `Proactive("concierge")`) send the notice through the global DM opt-out gate, so a member who switched off bot DMs gets silence. The DM carries the usual "Keine Bot-Nachrichten mehr" button.
 - **Which channels count as private.** Only a bot DM, the member's own fallback channel (`verified_private_fallback`, owner-only overwrites) and the member's own FAQ chat (`private_faq_channel_owned_by_user`). Every other guild channel, including non-public ones, counts as shared.
 - **Day limit scope.** The once-per-day limit applies only to the DM sent instead of a channel post. Ephemeral and private-channel replies answer every ask, because each is a direct answer to the asker. A failed DM still uses up the day, so a member with closed DMs is not retried on every message.
-- **Privacy check budget.** The gate bounds its own check by 2 s (same as the daily-limit admission budget), because FAQ ticket shadow, passive help, voice hint and invite lounge do not all wrap the Brain call in the answer deadline. Callers with a deadline bound it further.
+- **Privacy check budget.** The gate bounds its own check by `runtime.ai.brain_privacy_check_timeout_ms` (default 2 s, same as the daily-limit admission budget `brain_daily_admission_timeout_ms`), because FAQ ticket shadow, passive help, voice hint and invite lounge do not all wrap the Brain call in the answer deadline. Callers with a deadline bound it further.
 - **Deleted members.** `/datenschutz-optin` (`privacy::set_opt_in`) clears both `opted_out` and `deleted_at`, so the notice's instruction is true for deleted members too.
 - **Race window.** A member who opts out while a Brain call is already in flight still gets that answer. Concierge and FAQ do not store it, because both recheck privacy under lock before writing.
 
@@ -127,7 +127,7 @@ Class 2, "an unreadable privacy state reaches the Brain". Search: every `Err(` a
 | Member | State |
 |---|---|
 | `PrivacyGatedAnswerer::admit` error arm | fixed: `BrainError::Backend`, no Brain call |
-| `PrivacyGatedAnswerer::admit` held check | fixed: 2 s budget, then `BrainError::Backend` |
+| `PrivacyGatedAnswerer::admit` held check | fixed: configured budget (default 2 s), then `BrainError::Backend` |
 | `BrainDailyLimit::admit` error arm | exempt: may stay fail-open, every Brain call still passes the gate |
 | modglue mention/DM `BackendError` | unavailable text for addressed asks, silence otherwise |
 | modglue `!brain` and `/brain` `BackendError` | unavailable text |
@@ -135,6 +135,19 @@ Class 2, "an unreadable privacy state reaches the Brain". Search: every `Err(` a
 | FAQ `lookup_bound` / `lookup_ticket` `Err(_)` | unavailable text / `Transport` |
 | passive help, voice hint | silence |
 | invite lounge `converse` error | `None`: silent or retried later, each retry passes the gate again |
+
+## Gate round 2: configurable timeouts
+
+Class "a timeout or time budget written as a literal". Members in the branch files, now `runtime.ai` internal settings in dl-core `runtime_config.rs` with today's values as defaults, range-checked and listed in `settings_catalog.tsv`:
+
+| Member | Setting | Default | Range |
+|---|---|---|---|
+| modglue `send_privacy_notice_dm` (was `BRAIN_NOTICE_DM_TIMEOUT`) | `brain_notice_dm_timeout_ms` via `PrivacyNotices::dm_timeout` | 3000 | 500..=15000 |
+| concierge `dm_privacy_notice` (was `CONCIERGE_DISCORD_IO_TIMEOUT`, same 3 s) | same `PrivacyNotices::dm_timeout` | 3000 | 500..=15000 |
+| `PrivacyGatedAnswerer::admit` (was `PRIVACY_CHECK_BUDGET`) | `brain_privacy_check_timeout_ms` via `privacy_check_budget` | 2000 | 100..=10000 |
+| `BrainDailyLimit::admit` (was `ADMISSION_BUDGET`) | `brain_daily_admission_timeout_ms` via `BrainDailyLimit::from_options` | 2000 | 100..=10000 |
+
+Wiring in `main.rs` follows `AskerScopeLimits::from_options(&operating.runtime.ai)`. Left alone: `CONCIERGE_DISCORD_IO_TIMEOUT` and `BRAIN_CONVERSATION_TTL` are on `origin/main` unchanged and not touched by this branch.
 
 ## Tests (only for the new rule)
 
@@ -168,6 +181,7 @@ All DB runs used `test-db-run` against a throwaway DB on ionos.
 - `cargo-slot test -p dl-central-db --features testing --lib brain_usage`: 4 passed.
 - Gate round 1 fix, `test-db-run dlcentral_test_optout_r1 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain --features dl-community/testing`: dl-bot 536 passed, dl-community 690 passed, dl-brain 36 passed. dl-central-db `brain_usage`: 4 passed.
 - `passive_help` re-run after its log arm change: 9 passed.
+- Gate round 2 fix, `cargo-slot test -p dl-core`: all green (settings catalog and range tests included). `test-db-run dlcentral_test_optout_r2 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain --features dl-community/testing`: dl-bot 536 passed, dl-community 692 passed, dl-brain 36 passed.
 - `cargo fmt --check` is clean for dl-brain, dl-community, dl-central-db and dl-bot.
 - `cargo-slot clippy`: no warning on a changed line. The `async_trait` `must_use` lint on the new trait is the same lint every existing `#[async_trait]` trait in the workspace carries.
 

@@ -3710,7 +3710,7 @@ impl Concierge {
             return;
         }
         let delivery = tokio::time::timeout(
-            CONCIERGE_DISCORD_IO_TIMEOUT,
+            self.privacy_notices().dm_timeout(),
             self.port
                 .send_dm_v2(user_id, v2_body(dl_brain::BRAIN_OPTED_OUT_TEXT, Vec::new())),
         )
@@ -9301,6 +9301,9 @@ mod tests {
             Arc::new(crate::brain_privacy::PgBrainPrivacyGate::new(
                 db.pool().clone(),
             )),
+            crate::brain_privacy::privacy_check_budget(
+                &dl_core::runtime_config::AiOptions::default(),
+            ),
         );
         let concierge = Concierge::brain_only(db.pool().clone(), port.clone(), config, gated);
 
@@ -9378,6 +9381,9 @@ mod tests {
         let gated = crate::brain_privacy::PrivacyGatedAnswerer::wrap(
             brain.clone(),
             Arc::new(FixedPrivacy(privacy)),
+            crate::brain_privacy::privacy_check_budget(
+                &dl_core::runtime_config::AiOptions::default(),
+            ),
         );
         let concierge = Concierge::brain_only(lazy_pool(), port.clone(), config, gated);
         (concierge, port, brain, guild_id)

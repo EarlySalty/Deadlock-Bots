@@ -1168,15 +1168,20 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate> = Arc::new(
         dl_community::brain_privacy::PgBrainPrivacyGate::new(central_pool.clone()),
     );
+    let brain_privacy_budget =
+        dl_community::brain_privacy::privacy_check_budget(&operating.runtime.ai);
     let community_brain = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
         community_brain_for_answers(&operating.runtime.ai, || {
             dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
         }),
         brain_privacy_gate.clone(),
+        brain_privacy_budget,
     );
 
     let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
-    let brain_privacy_notices = Arc::new(dl_community::brain_privacy::PrivacyNotices::default());
+    let brain_privacy_notices = Arc::new(
+        dl_community::brain_privacy::PrivacyNotices::from_options(&operating.runtime.ai),
+    );
     let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
     let brain_daily_limit = Arc::new(
         dl_community::brain_daily_limit::BrainDailyLimit::from_options(
@@ -1204,6 +1209,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN"),
                 )?,
                 brain_privacy_gate.clone(),
+                brain_privacy_budget,
             );
             tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
             Some(Arc::new(modglue::BrainHandler {

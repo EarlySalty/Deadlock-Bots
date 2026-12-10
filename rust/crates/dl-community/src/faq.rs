@@ -3712,6 +3712,9 @@ mod tests {
             Arc::new(crate::brain_privacy::PgBrainPrivacyGate::new(
                 db.pool().clone(),
             )),
+            crate::brain_privacy::privacy_check_budget(
+                &dl_core::runtime_config::AiOptions::default(),
+            ),
         );
         let faq = FaqChat::brain_only(db.pool().clone(), port.clone(), gated, TEST_ANSWER_TIMEOUT);
         assert!(faq
