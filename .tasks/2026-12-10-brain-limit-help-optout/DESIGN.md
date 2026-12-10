@@ -94,7 +94,7 @@ No "der Brain" was found in user-facing Rust strings.
 ### Own choices (not decided by the user)
 
 - **Notice wording.** The proposed text named `/datenschutz-optout`, which does not exist. The real commands are `/datenschutz` (sets the opt-out) and `/datenschutz-optin`. The notice therefore names only `/datenschutz-optin` and words the first half as "Für dich ist der Datenschutz-Opt-out aktiv".
-- **DM intent for the notice.** Both modglue (`DmIntent::Proactive("brain_privacy_notice")`) and concierge (its existing `send_dm_v2`, `Proactive("concierge")`) send the notice through the global DM opt-out gate, so a member who switched off bot DMs gets silence. The DM carries the usual "Keine Bot-Nachrichten mehr" button.
+- **DM intent for the notice.** See "Gate round 3" below: the notice is a reply DM (`DmIntent::Reply`) behind a DM-only opt-out check, not a proactive DM. It carries no "Keine Bot-Nachrichten mehr" button.
 - **Which channels count as private.** Only a bot DM, the member's own fallback channel (`verified_private_fallback`, owner-only overwrites) and the member's own FAQ chat (`private_faq_channel_owned_by_user`). Every other guild channel, including non-public ones, counts as shared.
 - **Day limit scope.** The once-per-day limit applies only to the DM sent instead of a channel post. Ephemeral and private-channel replies answer every ask, because each is a direct answer to the asker. A failed DM still uses up the day, so a member with closed DMs is not retried on every message.
 - **Privacy check budget.** The gate bounds its own check by `runtime.ai.brain_privacy_check_timeout_ms` (default 2 s, same as the daily-limit admission budget `brain_daily_admission_timeout_ms`), because FAQ ticket shadow, passive help, voice hint and invite lounge do not all wrap the Brain call in the answer deadline. Callers with a deadline bound it further.
@@ -185,9 +185,36 @@ All DB runs used `test-db-run` against a throwaway DB on ionos.
 - `cargo fmt --check` is clean for dl-brain, dl-community, dl-central-db and dl-bot.
 - `cargo-slot clippy`: no warning on a changed line. The `async_trait` `must_use` lint on the new trait is the same lint every existing `#[async_trait]` trait in the workspace carries.
 
+## Gate round 3: the notice DM was suppressed by the DM gate
+
+Finding: both notice senders used a proactive intent (modglue `DmIntent::Proactive("brain_privacy_notice")`, concierge `send_dm_v2` = `Proactive("concierge")`). The proactive DM gate (`core.dm_suppression_lookup`, migration `20261206103000`) also suppresses every member with `core.user_privacy.opted_out` or `deleted_at`, so the notice could never reach the members it is for. The tests passed because the mocks accepted every DM.
+
+Rules found:
+
+- `DmIntent::Reply` exists for answers to the member's own action and is not gated (`dm_gate.rs`, contract test `dm_gate_contract.rs`, used by reaction roles). `DM_OPTOUT_CONFIRMATION` promises that answers to the member's own commands still arrive.
+- The privacy opt-out (`/datenschutz`, concierge opt-out) is about storage. Its texts promise that nothing new is stored; they promise nothing about DMs. The proactive DM gate adds privacy-hidden members on top of the DM opt-out, which covers outreach, not answers.
+- The brief requires that a member with the global DM opt-out still gets no notice DM, which is stricter than plain `Reply`.
+
+Fix:
+
+- New migration `20261210110000_dm_optout_lookup_without_privacy.sql`: `core.dm_optout_lookup` holds every DM opt-out term of the old lookup (pending raw rows during the contract, active opt-out sources, raw row before the contract, keyed suppression tags, fail-closed raise). `core.dm_suppression_lookup` now calls it and adds the privacy term, so both share one definition and the proactive semantics are unchanged.
+- `dl_central_db::dm_optout::claim_requested_dm_send`: the same advisory lock and transaction as `claim_dm_send`, with the DM-only lookup. Nothing new is stored.
+- `dl_discord::dm_gate::claim_requested_reply` and `DiscordAdapter::deliver_requested_reply_dm`: open the DM channel with `DmIntent::Reply`, hold the DM-only claim across the send. No database means `GateUnavailable`, no DM.
+- modglue `privacy_notice_dm` and the new concierge port method `send_privacy_notice_dm` both use `deliver_requested_reply_dm`. `send_dm_v2` stays proactive for its other callers. The once-a-day limit (`PrivacyNotices`) is unchanged.
+
+Twin sweep, pattern: every `Proactive`, `send_dm_v2`, `deliver_dm`, `open_dm_channel`, `claim_dm_dispatch` added in `git diff origin/main...HEAD`. Members: modglue `privacy_notice_dm` (fixed) and concierge `dm_privacy_notice` (fixed). Exempt: the daily-limit refusal, the bot-DM notice, the concierge private-channel notice and the FAQ notice are channel replies (`reply`, `send_unstored_answer`), not gated DMs. No other DM send in the branch.
+
+Tests:
+
+- `dl-discord` `dm_gate_contract::db::privacy_hidden_members_get_requested_replies_unless_they_stopped_dms` (real DB, runs with `--features dl-discord/testing` and a test DSN): opted-out and deleted members are blocked for proactive DMs but pass the requested-reply claim; a button DM opt-out and a feature DM opt-out (kv) block it; no database means `GateUnavailable`.
+- `dl-community` concierge mock now models the DM gate: `send_dm_v2` returns `OptedOut` for privacy-hidden and DM-opted-out members, `send_privacy_notice_dm` only for DM-opted-out members. The notice tests mark the asker as privacy-hidden, so a notice sent through a proactive path fails them. New `optout_hinweis_respektiert_den_globalen_dm_optout`.
+- `dl-bot` `modglue::optout_hinweise_laufen_ueber_den_antwort_dm_und_nicht_proaktiv`: source guard that both production notice senders call `deliver_requested_reply_dm` and contain no `Proactive`.
+
 ## Open points
 
 - Change 1 is blocked on the Brain contract field described above (v2 Brain orchestrator).
 - An opted-out member who asks in a shared channel and has closed DMs gets no visible reaction at all. This is the integrator's decision (privacy over the visible-reply rule).
 - Brain knowledge pages (Deadlock-Brain `knowledge/public`) may still say that opted-out members get answers. That repo was off limits here; the v2 Brain owner should check.
+- The DM-only lookup (`core.dm_optout_lookup`) is my own choice to meet the brief's "no DM after the global DM opt-out". Plain `DmIntent::Reply` would also reach DM-opted-out members, as `DM_OPTOUT_CONFIRMATION` allows.
+- A member who used the concierge opt-out has `bot.concierge_profiles.opted_out`, which is also a DM opt-out source, so they get no notice DM in shared channels. Private surfaces (bot DM, own channels, `/brain`) still show the notice.
 - `origin/main` has moved past `40605f763`. Rebase only before merge.
