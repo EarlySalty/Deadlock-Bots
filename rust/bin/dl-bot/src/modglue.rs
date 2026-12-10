@@ -359,7 +359,11 @@ impl BrainConversations {
         )
     }
 
-    fn question(&mut self, event: &dl_discord::MessageEvent, now: Instant) -> Option<String> {
+    fn question(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        now: Instant,
+    ) -> Option<(String, BrainAsk)> {
         self.prune(now);
         let key = (event.guild_id?, event.channel_id, event.author_id);
         let conversation = self.entries.get_mut(&key)?;
@@ -377,11 +381,12 @@ impl BrainConversations {
         let is_reply =
             event.is_reply || event.reply_message_id.is_some() || event.reply_channel_id.is_some();
         if addressed && !brain_followup_acknowledgment(text) {
-            return dl_brain::question_or_image_default(text, has_image);
+            return dl_brain::question_or_image_default(text, has_image)
+                .map(|question| (question, BrainAsk::Addressed));
         }
         let is_question = !is_reply && implicit_brain_question(text);
         if is_question && conversation.implicit_closed_at.is_none() {
-            return Some(text.to_owned());
+            return Some((text.to_owned(), BrainAsk::Implicit));
         }
         if !is_question {
             let previous = conversation.implicit_closed_at.unwrap_or_default();
@@ -462,6 +467,19 @@ fn brain_followup_acknowledgment(text: &str) -> bool {
             | "got it"
             | "never mind"
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrainAsk {
+    Addressed,
+    Implicit,
+    Proactive,
+}
+
+impl BrainAsk {
+    fn proactive(self) -> bool {
+        self == Self::Proactive
+    }
 }
 
 fn implicit_brain_question(text: &str) -> bool {
@@ -1013,9 +1031,9 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
-    ) -> Option<String> {
+    ) -> Option<(String, BrainAsk)> {
         if let Some(question) = direct_brain_question(event, bot_id) {
-            return Some(question);
+            return Some((question, BrainAsk::Addressed));
         }
         if bot_id == 0
             || event.author_id == 0
@@ -1284,7 +1302,7 @@ impl BrainHandler {
                 replies,
                 event.content.trim(),
                 event_images(event),
-                true,
+                BrainAsk::Proactive,
                 deadline,
             )
             .await;
@@ -1305,7 +1323,7 @@ impl BrainHandler {
                 replies,
                 &question,
                 event_images(event),
-                false,
+                BrainAsk::Addressed,
                 deadline,
             )
             .await;
@@ -1330,13 +1348,13 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         deadline: tokio::time::Instant,
     ) -> bool {
-        let Some(question) = self.conversation_question(event, bot_id).await else {
+        let Some((question, ask)) = self.conversation_question(event, bot_id).await else {
             return false;
         };
         let (question, images) = self
             .with_referenced_message(event, bot_id, replies, question)
             .await;
-        self.answer_discord_event(event, replies, &question, images, false, deadline)
+        self.answer_discord_event(event, replies, &question, images, ask, deadline)
             .await;
         true
     }
@@ -1380,9 +1398,10 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         question: &str,
         images: dl_brain::AttachedImages,
-        proactive: bool,
+        ask: BrainAsk,
         deadline: tokio::time::Instant,
     ) {
+        let proactive = ask.proactive();
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
         {
@@ -1465,6 +1484,20 @@ impl BrainHandler {
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
+            _ if ask == BrainAsk::Implicit => {
+                tracing::info!(
+                    message_id = event.message_id,
+                    channel_id = event.channel_id,
+                    "brain_implicit_followup_ohne_antwort"
+                );
+                if feedback {
+                    let _ = replies.reaction(event, "👀", false).await;
+                    if failed {
+                        let _ = replies.reaction(event, "❌", true).await;
+                    }
+                }
+                return;
+            }
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
@@ -6655,7 +6688,7 @@ mod tests {
         conversations.record(&event, 1001, &event.content, "Antwort", now);
         assert_eq!(
             conversations.question(&event, now + Duration::from_secs(599)),
-            Some("Und wie geht das?".into())
+            Some(("Und wie geht das?".into(), BrainAsk::Implicit))
         );
         conversations.record(
             &event,
@@ -6811,7 +6844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brain_public_followup_failures_get_a_reply_and_become_the_bots_turn() {
+    async fn brain_followup_failures_answer_replies_and_keep_implicit_followups_silent() {
         for reply in [false, true] {
             for (outcome, expected) in [
                 (
@@ -6865,10 +6898,12 @@ mod tests {
                     .iter()
                     .map(|(_, _, body)| brain_v2_text(body))
                     .collect();
-                assert_eq!(
-                    texts,
+                let expected_texts = if reply {
                     vec![expected, expected, BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]
-                );
+                } else {
+                    vec![BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]
+                };
+                assert_eq!(texts, expected_texts);
                 assert!(replies.reactions.lock().await.is_empty());
                 assert_eq!(answerer.calls.lock().await.len(), 2);
                 assert_eq!(*answerer.read_access.lock().await, vec![true, true]);
@@ -6876,8 +6911,14 @@ mod tests {
                 let conversations = handler.conversations.lock().await;
                 let conversation = &conversations.entries[&(1, 1, 3)];
                 let turn = conversation.turns.last().expect("Letzter Gesprächszug");
-                assert_eq!(turn.answer, expected);
-                assert_eq!(turn.reply_id, 1002);
+                if reply {
+                    assert_eq!(turn.answer, expected);
+                    assert_eq!(turn.reply_id, 1002);
+                } else {
+                    assert_eq!((turn.answer.as_str(), turn.reply_id), ("Antwort", 999));
+                    assert_eq!(conversation.turns.len(), 1);
+                    assert_eq!(conversation.last_reply, last);
+                }
             }
         }
     }
