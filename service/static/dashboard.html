@@ -6725,10 +6725,12 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         let pollTimer = null;
         let pollRemaining = 0;
+        let pollActive = false;
 
         function stopPolling() {
             if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
             pollRemaining = 0;
+            pollActive = false;
         }
 
         function updateCollectButton(running) {
@@ -6753,9 +6755,16 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             const upd = $('repo-activity-updated');
             updateCollectButton(refresh && refresh.running);
             if (refresh && refresh.running) {
-                if (upd) upd.textContent = 'Sammlung läuft im Hintergrund…';
-                if (pollRemaining <= 0) pollRemaining = 120;
-                schedulePoll();
+                if (!pollActive) {
+                    pollActive = true;
+                    pollRemaining = 120;
+                }
+                if (pollRemaining > 0) {
+                    if (upd) upd.textContent = 'Sammlung läuft im Hintergrund…';
+                    schedulePoll();
+                } else {
+                    if (upd) upd.textContent = 'Sammlung läuft noch im Hintergrund — bitte später neu laden.';
+                }
             } else {
                 stopPolling();
             }
@@ -6782,6 +6791,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     const upd = $('repo-activity-updated');
                     if (upd) upd.textContent = 'Sammlung gestartet…';
                     await fetchJSON('/api/repo-activity/refresh', { method: 'POST' });
+                    pollActive = true;
                     pollRemaining = 120;
                     await load(false);
                     return;

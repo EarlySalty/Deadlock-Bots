@@ -66,6 +66,7 @@ const PUG_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=120;
 pub const TURNIER_LOBBY_API_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
 pub const SCRIM_LOBBY_WAIT_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
 pub const SCRIM_CARD_POST_STALE_SECONDS_RANGE: RangeInclusive<u64> = 30..=3600;
+pub const REPO_REFRESH_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 10..=3600;
 pub const UNIT_INTERVAL_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 pub const MATCHER_THRESHOLD_RANGE: RangeInclusive<i64> = 0..=100;
 pub const MATCHER_MAX_AI_PER_SCAN_RANGE: RangeInclusive<u64> = 0..=1000;
@@ -479,7 +480,7 @@ impl RuntimeConfig {
         if self
             .dashboard
             .repo_refresh_timeout_seconds
-            .is_some_and(|seconds| !(10..=3600).contains(&seconds))
+            .is_some_and(|seconds| !REPO_REFRESH_TIMEOUT_SECONDS_RANGE.contains(&seconds))
         {
             return Err(invalid());
         }

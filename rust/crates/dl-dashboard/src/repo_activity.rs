@@ -3,7 +3,7 @@
 //! (Session-Auth), plus `POST /api/repo-activity/refresh`, der den Collector
 //! asynchron im Hintergrund startet und sofort `202 Accepted` zurückgibt.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,13 +35,33 @@ fn unavailable() -> Value {
     })
 }
 
-fn artifact_path(cfg: &DashboardConfig, data_dir: &Path) -> PathBuf {
-    cfg.repostats_out
-        .clone()
-        .unwrap_or_else(|| data_dir.join("repo_activity.json"))
+fn current_home() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
-fn resolve_repostats_bin(cfg: &DashboardConfig, data_dir: &Path) -> Option<PathBuf> {
+/// Gemeinsamer Standardpfad mit `dl-repostats` und `service/systemd/dl-repostats.service`:
+/// explizites `REPOSTATS_BASE`, sonst `$HOME/repos`. Nie relativ zum Release-Verzeichnis.
+fn resolve_repostats_base_with_home(cfg: &DashboardConfig, home: Option<&str>) -> Option<PathBuf> {
+    cfg.repostats_base.clone().or_else(|| {
+        home.map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("repos"))
+    })
+}
+
+/// Gemeinsamer Ausgabepfad mit `dl-repostats` und `service/systemd/dl-repostats.service`:
+/// explizites `REPOSTATS_OUT`, sonst `<REPOSTATS_BASE>/Deadlock-Bots/data/repo_activity.json`.
+fn resolve_artifact_path_with_home(cfg: &DashboardConfig, home: Option<&str>) -> Option<PathBuf> {
+    cfg.repostats_out.clone().or_else(|| {
+        resolve_repostats_base_with_home(cfg, home)
+            .map(|base| base.join("Deadlock-Bots/data/repo_activity.json"))
+    })
+}
+
+fn resolve_repostats_bin_with_home(cfg: &DashboardConfig, home: Option<&str>) -> Option<PathBuf> {
     if let Some(explicit) = cfg.repostats_bin.clone() {
         return Some(explicit);
     }
@@ -53,19 +73,8 @@ fn resolve_repostats_bin(cfg: &DashboardConfig, data_dir: &Path) -> Option<PathB
             }
         }
     }
-    std::path::absolute(data_dir).ok().and_then(|d| {
-        d.parent()
-            .map(|r| r.join("rust/target/release/dl-repostats"))
-    })
-}
-
-fn resolve_repostats_base(cfg: &DashboardConfig, data_dir: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = cfg.repostats_base.clone() {
-        return Some(explicit);
-    }
-    std::path::absolute(data_dir)
-        .ok()
-        .and_then(|d| d.parent().and_then(|r| r.parent().map(Path::to_path_buf)))
+    resolve_repostats_base_with_home(cfg, home)
+        .map(|base| base.join("Deadlock-Bots/rust/target/release/dl-repostats"))
 }
 
 fn attach_refresh_state(mut payload: Value, refresh: &RepoRefreshState) -> Value {
@@ -130,7 +139,14 @@ pub async fn repo_activity(State(app): State<DashboardApp>, headers: HeaderMap) 
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
-    let path = artifact_path(app.cfg(), app.data_dir());
+    let home = current_home();
+    let Some(path) = resolve_artifact_path_with_home(app.cfg(), home.as_deref()) else {
+        tracing::error!("repo_activity: REPOSTATS_OUT/REPOSTATS_BASE und HOME fehlen");
+        return err_text(
+            503,
+            "REPOSTATS_OUT oder REPOSTATS_BASE ist nicht konfiguriert.",
+        );
+    };
     let refresh = app.repo_refresh().lock().await.clone();
     let payload = match tokio::fs::read_to_string(&path).await {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
@@ -159,7 +175,8 @@ pub async fn repo_activity_refresh(
     if let Err(resp) = app.guard_mutate(&headers, true).await {
         return resp;
     }
-    let Some(bin) = resolve_repostats_bin(app.cfg(), app.data_dir()) else {
+    let home = current_home();
+    let Some(bin) = resolve_repostats_bin_with_home(app.cfg(), home.as_deref()) else {
         tracing::error!("repo_activity: dl-repostats-Pfad nicht auflösbar");
         return err_text(503, "dl-repostats-Binary nicht auffindbar.");
     };
@@ -170,15 +187,18 @@ pub async fn repo_activity_refresh(
             "dl-repostats-Binary fehlt im Release-Verzeichnis (dl-repostats).",
         );
     }
-    let Some(base) = resolve_repostats_base(app.cfg(), app.data_dir()) else {
-        tracing::error!("repo_activity: REPOSTATS_BASE nicht auflösbar");
+    let Some(base) = resolve_repostats_base_with_home(app.cfg(), home.as_deref()) else {
+        tracing::error!("repo_activity: REPOSTATS_BASE und HOME fehlen");
         return err_text(503, "REPOSTATS_BASE nicht konfiguriert.");
     };
     if !base.is_dir() {
         tracing::error!(base = %base.display(), "repo_activity: REPOSTATS_BASE Verzeichnis fehlt");
         return err_text(503, "REPOSTATS_BASE-Verzeichnis existiert nicht.");
     }
-    let out_path = artifact_path(app.cfg(), app.data_dir());
+    let Some(out_path) = resolve_artifact_path_with_home(app.cfg(), home.as_deref()) else {
+        tracing::error!("repo_activity: REPOSTATS_OUT nicht auflösbar");
+        return err_text(503, "REPOSTATS_OUT nicht konfiguriert.");
+    };
 
     let refresh_lock = Arc::clone(app.repo_refresh());
     let started_at = {
@@ -246,38 +266,46 @@ mod tests {
     }
 
     #[test]
-    fn explicit_repostats_paths_override_data_dir_fallback() {
+    fn explicit_repostats_paths_override_home_defaults() {
         let cfg = cfg_with(&[
             ("REPOSTATS_BASE", "/srv/repos"),
             ("REPOSTATS_OUT", "/var/lib/repostats/out.json"),
             ("REPOSTATS_BIN", "/opt/bots/dl-repostats"),
         ]);
-        let data_dir = Path::new("/tmp/ignored/data");
         assert_eq!(
-            artifact_path(&cfg, data_dir),
-            PathBuf::from("/var/lib/repostats/out.json")
+            resolve_artifact_path_with_home(&cfg, Some("/home/ignored")),
+            Some(PathBuf::from("/var/lib/repostats/out.json"))
         );
         assert_eq!(
-            resolve_repostats_base(&cfg, data_dir),
+            resolve_repostats_base_with_home(&cfg, Some("/home/ignored")),
             Some(PathBuf::from("/srv/repos"))
         );
         assert_eq!(
-            resolve_repostats_bin(&cfg, data_dir),
+            resolve_repostats_bin_with_home(&cfg, Some("/home/ignored")),
             Some(PathBuf::from("/opt/bots/dl-repostats"))
         );
     }
 
     #[test]
-    fn fallback_uses_data_dir_when_repostats_env_unset() {
-        let cfg = cfg_with(&[]);
-        let data_dir = Path::new("/tmp/root/Deadlock-Bots/data");
+    fn unset_keys_match_timer_and_collector_home_defaults_and_fail_closed_without_home() {
+        let cfg = cfg_with(&[("DEADLOCK_DB_DIR", "/opt/deadlock/bots/current/data")]);
         assert_eq!(
-            artifact_path(&cfg, data_dir),
-            PathBuf::from("/tmp/root/Deadlock-Bots/data/repo_activity.json")
+            resolve_repostats_base_with_home(&cfg, Some("/home/tester")),
+            Some(PathBuf::from("/home/tester/repos"))
         );
         assert_eq!(
-            resolve_repostats_base(&cfg, data_dir),
-            Some(PathBuf::from("/tmp/root"))
+            resolve_artifact_path_with_home(&cfg, Some("/home/tester")),
+            Some(PathBuf::from(
+                "/home/tester/repos/Deadlock-Bots/data/repo_activity.json"
+            ))
+        );
+        assert_eq!(resolve_repostats_base_with_home(&cfg, None), None);
+        assert_eq!(resolve_artifact_path_with_home(&cfg, Some("   ")), None);
+
+        let out_only = cfg_with(&[("REPOSTATS_OUT", "/var/lib/repostats/out.json")]);
+        assert_eq!(
+            resolve_artifact_path_with_home(&out_only, None),
+            Some(PathBuf::from("/var/lib/repostats/out.json"))
         );
     }
 
@@ -288,7 +316,6 @@ mod tests {
         std::fs::create_dir_all(&base).expect("create base");
         let out = tmp.path().join("out/repo_activity.json");
 
-        // 1. Erfolgreicher Stub prüft REPOSTATS_BASE und REPOSTATS_OUT
         let ok_bin = tmp.path().join("ok.sh");
         std::fs::write(
             &ok_bin,
@@ -303,7 +330,6 @@ mod tests {
         let written = std::fs::read_to_string(&out).expect("read artifact");
         assert!(written.contains(base.to_str().expect("utf8 base")));
 
-        // 2. Fehlgeschlagener Stub liefert stderr-Detail zurück
         let fail_bin = tmp.path().join("fail.sh");
         std::fs::write(&fail_bin, "#!/bin/sh\necho 'kaputtes repo' >&2\nexit 1\n")
             .expect("write fail stub");
@@ -314,7 +340,6 @@ mod tests {
             .expect_err("fail stub should fail");
         assert!(err.contains("kaputtes repo"), "got: {err}");
 
-        // 3. Timeout beendet den Stub und meldet Zeitüberschreitung
         let slow_bin = tmp.path().join("slow.sh");
         std::fs::write(&slow_bin, "#!/bin/sh\nsleep 10\n").expect("write slow stub");
         std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755))

@@ -20,9 +20,9 @@ pub const DEFAULT_MODERATOR_ROLE_ID: u64 = 1337518124647579661;
 pub const DASHBOARD_ACCESS_ROLE_IDS: &[u64] = &[1541055918811250799, 1524268805424025651];
 pub const DEFAULT_AUDIT_BOT_USER_ID: u64 = 1_355_078_189_894_078_597;
 
-const DEFAULT_SESSION_TTL_SECONDS: i64 = 1_209_600; // 14 Tage
-const DEFAULT_OAUTH_STATE_TTL_SECONDS: i64 = 21_600; // 6 Stunden
-const DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS: u64 = 300; // 5 Minuten für Async-Sammlung
+const DEFAULT_SESSION_TTL_SECONDS: i64 = 1_209_600;
+const DEFAULT_OAUTH_STATE_TTL_SECONDS: i64 = 21_600;
+const DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_DISCORD_REDIRECT_URI: &str =
     "https://deutsche-deadlock-community.de/callback/discord";
 const DEFAULT_PUBLIC_BASE_URL: &str = "https://admin.deutsche-deadlock-community.de";
@@ -166,7 +166,9 @@ impl DashboardConfig {
             repostats_bin: get("REPOSTATS_BIN").map(PathBuf::from),
             repo_refresh_timeout_secs: get("MASTER_DASHBOARD_REPO_REFRESH_TIMEOUT_SEC")
                 .and_then(|v| v.parse().ok())
-                .filter(|v: &u64| (10..=3600).contains(v))
+                .filter(|v: &u64| {
+                    dl_core::runtime_config::REPO_REFRESH_TIMEOUT_SECONDS_RANGE.contains(v)
+                })
                 .unwrap_or(DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS),
             turnier_tokens,
             twitch_tokens,
