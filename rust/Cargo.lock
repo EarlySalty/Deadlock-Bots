@@ -1311,6 +1311,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "fireworks-model-selection",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose, Engine as _};
-use reqwest::header::CONTENT_TYPE;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
@@ -21,7 +20,6 @@ const GATEWAY_IMAGES_PER_REQUEST: usize = 2;
 const MAX_GATEWAY_IMAGE_BASE64_BYTES: u64 = 10_000_000;
 const MAX_GATEWAY_IMAGE_BYTES: u64 = MAX_GATEWAY_IMAGE_BASE64_BYTES / 4 * 3;
 const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
-const GATEWAY_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
 pub fn gateway_model_label(slot: &str) -> String {
     format!("{GATEWAY_PROVIDER_LABEL}/{slot}")
@@ -320,29 +318,33 @@ impl VisionGenerator for GatewayVisionClient {
 }
 
 async fn download_image(http: &reqwest::Client, url: &str) -> Option<(String, String)> {
+    let source = image_source(http, url).await?;
+    let (media_type, bytes) = tokio::task::spawn_blocking(move || {
+        crate::vision_image::prepare_for_vision(source, MAX_GATEWAY_IMAGE_BYTES)
+    })
+    .await
+    .ok()??;
+    Some((
+        media_type.to_string(),
+        general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+async fn image_source(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    let max_source = crate::vision_image::MAX_SOURCE_IMAGE_BYTES;
     if let Some(rest) = url.strip_prefix("data:") {
-        let (media_type, data) = rest.split_once(";base64,")?;
-        let media_type = media_type.to_ascii_lowercase();
-        let fits = data.len() as u64 <= MAX_GATEWAY_IMAGE_BASE64_BYTES;
-        return (GATEWAY_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()) && fits)
-            .then(|| (media_type, data.to_string()));
+        let (_, data) = rest.split_once(";base64,")?;
+        if data.len() as u64 > max_source.div_ceil(3) * 4 {
+            return None;
+        }
+        return general_purpose::STANDARD.decode(data).ok();
     }
     let response = http.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let media_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|raw| raw.split(';').next())
-        .map(|raw| raw.trim().to_ascii_lowercase())
-        .filter(|media_type| GATEWAY_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()))?;
-    let bytes = crate::bounded_response(response, MAX_GATEWAY_IMAGE_BYTES).await?;
-    if bytes.is_empty() {
-        return None;
-    }
-    Some((media_type, general_purpose::STANDARD.encode(bytes)))
+    let bytes = crate::bounded_response(response, max_source).await?;
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 pub fn gateway_vision_from_lookup(
@@ -491,6 +493,17 @@ mod tests {
             .is_err());
     }
 
+    fn image_data_uri(format: image::ImageFormat, mime: &str) -> String {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .expect("encode fixture");
+        format!(
+            "data:{mime};base64,{}",
+            general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
     #[tokio::test]
     async fn vision_request_sends_base64_image_blocks_the_gateway_accepts() {
         let (base, seen) = serve(200, answer("{\"category\":\"scam\",\"confidence\":0.9}")).await;
@@ -498,7 +511,10 @@ mod tests {
         let text = client
             .generate_multimodal(GenerateMultimodalRequest {
                 prompt: "Bild pruefen".into(),
-                image_urls: vec!["data:image/png;base64,iVBORw0KGgo=".into()],
+                image_urls: vec![
+                    image_data_uri(image::ImageFormat::Png, "image/png"),
+                    image_data_uri(image::ImageFormat::Bmp, "image/bmp"),
+                ],
                 system_prompt: Some("System".into()),
                 model: Some("ignoriert".into()),
                 max_output_tokens: Some(300),
@@ -513,11 +529,14 @@ mod tests {
         let messages: Vec<Message> =
             serde_json::from_value(body["messages"].clone()).expect("Gateway-Nachrichten");
         let blocks = &messages[0].content;
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 3);
         assert!(
             matches!(&blocks[0], ContentBlock::Image { source, .. } if source.media_type == "image/png")
         );
-        assert!(matches!(&blocks[1], ContentBlock::Text { text, .. } if text == "Bild pruefen"));
+        assert!(
+            matches!(&blocks[1], ContentBlock::Image { source, .. } if source.media_type == "image/jpeg")
+        );
+        assert!(matches!(&blocks[2], ContentBlock::Text { text, .. } if text == "Bild pruefen"));
     }
 
     #[tokio::test]
@@ -542,13 +561,10 @@ mod tests {
     async fn one_unusable_image_makes_the_whole_vision_verdict_unavailable() {
         let (base, seen) = serve(200, answer("{}")).await;
         let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
-        let usable = "data:image/png;base64,iVBORw0KGgo=".to_string();
-        let oversized = format!(
-            "data:image/png;base64,{}",
-            "A".repeat(MAX_GATEWAY_IMAGE_BASE64_BYTES as usize + 4)
-        );
+        let usable = image_data_uri(image::ImageFormat::Png, "image/png");
+        let broken = format!("data:image/png;base64,{}", "A".repeat(4096));
         let lists = [
-            vec![usable.clone(), oversized],
+            vec![usable.clone(), broken],
             vec![usable.clone(), "https://example.com/fremd.png".to_string()],
             vec![usable; GATEWAY_IMAGES_PER_REQUEST + 1],
         ];

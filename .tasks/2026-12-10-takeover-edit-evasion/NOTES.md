@@ -430,3 +430,27 @@ Nicht angefasst (Testname, Katalogtexte zu Reasoning, "1 Minuten", toter
   `--include-ignored`): 975 bestanden, 0 ignoriert, 3 rot = Basislinie (`clip_studio` in
   dl-bot, zwei Umgebungstests in dl-core).
 - clippy ohne neue Warnungen (nur bestehende async_trait-`must_use`).
+
+## Gate-Runde 7 vorbereitet (BLOCK Runde 6: nur #27 offen)
+
+#27: Zwei Definitionen von "Bild". dl-discord zählt jedes `image/*` und `.avif` als Bild, der
+Gateway-Client nahm nur JPEG, PNG, GIF und WebP bis 7,5 MB roh. Ein HEIC-Foto oder ein
+4K-Screenshot über 7,5 MB machte das Urteil "KI nicht erreichbar", obwohl die KI lief, und der
+starke Takeover sanktionierte dann wegen des Formats.
+
+1. Mechanismus: `download_image` verwarf fremde Formate und große Dateien vor dem Gateway.
+2. Warum möglich: Die Annahmeregel der API wurde als Filter übernommen, statt die Bilder
+   anzupassen.
+3. Warum unbemerkt: Tests nutzten nur kleine PNG-Daten-URIs.
+4. Behebung Teil 1 (entscheidungsfrei): `dl-ai/src/vision_image.rs::prepare_for_vision`.
+   Erkennung am Dateiinhalt statt am Header. JPEG, PNG, GIF und WebP bis zur Grenze und
+   8000 px gehen unverändert durch. Alles Dekodierbare darüber und BMP/TIFF wird auf 2048 px
+   verkleinert, auf Weiß gelegt und als JPEG (Qualität 90, 75, 55) unter die Grenze gebracht.
+   Animationen (GIF, APNG, animiertes WebP) werden nicht auf ein Einzelbild reduziert, sondern
+   bleiben nicht beurteilbar. Dekodiergrenzen 30 000 px je Kante und 1 GiB Speicher,
+   Dekodieren in `spawn_blocking`, Quelle bis 64 MiB. Damit ist auch der 8000-px-Zwilling aus
+   "Bildgröße" behoben. Die übrigen Vision-Clients (Fireworks, OpenAI, MiniMax) laufen nicht
+   mehr in der Moderation.
+   Rest, der nicht dekodierbar bleibt: AVIF, HEIC, SVG, kaputte Dateien, übergroße
+   Animationen, mehr als 40 Bilder. Wie dieser Rest entschieden wird, ist eine
+   Produktentscheidung (an den Koordinator gemeldet, offen).

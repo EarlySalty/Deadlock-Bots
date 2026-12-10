@@ -98,7 +98,7 @@ rand = "0.8"
 unicode-normalization = "0.1"
 # URL-Parsing (Dashboard-Redirect-Validierung, Sicherheits-Check)
 url = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 zip = { version = "9.4.1", default-features = false }
 
 # Tests

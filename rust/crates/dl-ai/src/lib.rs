@@ -14,6 +14,7 @@ pub mod tool_chat;
 mod transparency;
 mod transparency_log;
 pub mod usage;
+mod vision_image;
 pub use chat_provider::*;
 pub use chat_text::*;
 pub use fireworks_model_selection::selected_model as selected_flash_model;
