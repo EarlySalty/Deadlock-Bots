@@ -7,6 +7,7 @@
 //! deshalb sind die Standard-Ports hier erst nach Freigabe zu übernehmen.
 
 mod aiglue;
+mod asker_scope;
 mod build_publisher;
 mod clip_studio;
 mod coaching_launch;

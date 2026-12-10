@@ -836,8 +836,15 @@ impl AiAnswerer for BrainApiAnswerer {
         question: &str,
         user_id: u64,
     ) -> Result<BrainOutcome, BrainError> {
-        self.answer_for_discord_with_read_access(question, user_id, true)
-            .await
+        self.answer_query(
+            question,
+            Some((user_id, &AttachedImages::default())),
+            Reads::NONE,
+            None,
+            (&[], &[]),
+            3800,
+        )
+        .await
     }
 
     async fn answer_for_discord_with_context(
@@ -866,23 +873,6 @@ impl AiAnswerer for BrainApiAnswerer {
             },
             context.answer_context.clone().map(AnswerContext::Discord),
             (dialog.questions(), dialog.answers()),
-            3800,
-        )
-        .await
-    }
-
-    async fn answer_for_discord_with_read_access(
-        &self,
-        question: &str,
-        user_id: u64,
-        _allow_discord_reads: bool,
-    ) -> Result<BrainOutcome, BrainError> {
-        self.answer_query(
-            question,
-            Some((user_id, &AttachedImages::default())),
-            Reads::NONE,
-            None,
-            (&[], &[]),
             3800,
         )
         .await
@@ -1727,6 +1717,11 @@ mod tests {
             let request = server.join().expect("Testserver");
             assert!(request.starts_with("POST /v1/task "), "{request}");
             assert_eq!(request.contains("\"readable_channel_ids\":[7,8]"), sent);
+            assert_eq!(
+                request.contains("\"readable_channel_ids\":[")
+                    && !request.contains("\"readable_channel_ids\":[]"),
+                sent
+            );
         }
     }
 

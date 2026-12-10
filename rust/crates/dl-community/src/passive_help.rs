@@ -94,6 +94,19 @@ impl PassiveHelpResponder {
         }
     }
 
+    async fn suppressed(&self, key: &str, now: Instant) -> bool {
+        let state = self.state.lock().await;
+        let budget_used = state
+            .attempts
+            .iter()
+            .filter(|at| now.duration_since(**at) < Duration::from_secs(60 * 60))
+            .count();
+        budget_used >= 30
+            || state.answered.iter().any(|(previous, at)| {
+                previous == key && now.duration_since(*at) < Duration::from_secs(10 * 60)
+            })
+    }
+
     pub fn owner(&self) -> Arc<dyn BrainMessageOwner> {
         Arc::new(PassiveHelpOwner {
             channel_id: self.channel_id,
@@ -174,6 +187,18 @@ impl PassiveHelpResponder {
             );
             return;
         }
+        let key = normalize(content);
+        if self.suppressed(&key, now).await {
+            return;
+        }
+        let readable_channel_ids = match event.guild_id {
+            Some(guild_id) => {
+                self.readable
+                    .readable_channel_ids(guild_id, event.author_id)
+                    .await
+            }
+            None => BTreeSet::new(),
+        };
         let Ok(_permit) = self.admission.try_acquire() else {
             return;
         };
@@ -191,7 +216,6 @@ impl PassiveHelpResponder {
             }
             state.attempts.push_back(now);
         }
-        let key = normalize(content);
         {
             let mut state = self.state.lock().await;
             state
@@ -201,14 +225,6 @@ impl PassiveHelpResponder {
                 return;
             }
         }
-        let readable_channel_ids = match event.guild_id {
-            Some(guild_id) => {
-                self.readable
-                    .readable_channel_ids(guild_id, event.author_id)
-                    .await
-            }
-            None => BTreeSet::new(),
-        };
         let request = DiscordConversationRequest {
             user_id: event.author_id,
             channel_id: event.channel_id,
@@ -598,6 +614,77 @@ mod tests {
         assert!(recent_messages
             .iter()
             .any(|line| line.text == "server call?"));
+    }
+
+    #[derive(Default)]
+    struct PermitProbe {
+        responder: std::sync::OnceLock<std::sync::Weak<PassiveHelpResponder>>,
+        free_permits: StdMutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReadableChannels for PermitProbe {
+        async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
+            if let Some(responder) = self.responder.get().and_then(std::sync::Weak::upgrade) {
+                self.free_permits
+                    .lock()
+                    .expect("Fixture-Mutex")
+                    .push(responder.admission.available_permits());
+            }
+            BTreeSet::from([7])
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_lookup_runs_without_the_admission_permit() {
+        let brain = ScriptedBrain::answering(GROUNDED);
+        let probe = Arc::new(PermitProbe::default());
+        let owners = BrainReplyOwners::new();
+        let responder = Arc::new(PassiveHelpResponder::new(
+            123,
+            "!".into(),
+            brain.clone(),
+            Arc::new(Port::default()),
+            probe.clone(),
+            Duration::from_secs(55),
+            owners.clone(),
+        ));
+        assert!(owners.install(vec![responder.owner()]).is_ok());
+        assert!(probe.responder.set(Arc::downgrade(&responder)).is_ok());
+        responder
+            .handle_message(&event(1, "Wie erstelle ich einen Sprachkanal?"))
+            .await;
+        assert_eq!(brain.call_count(), 1);
+        assert_eq!(*probe.free_permits.lock().expect("Fixture-Mutex"), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn exhausted_budget_skips_the_scope_lookup() {
+        let brain = ScriptedBrain::answering(GROUNDED);
+        let probe = Arc::new(PermitProbe::default());
+        let owners = BrainReplyOwners::new();
+        let responder = Arc::new(PassiveHelpResponder::new(
+            123,
+            "!".into(),
+            brain.clone(),
+            Arc::new(Port::default()),
+            probe.clone(),
+            Duration::from_secs(55),
+            owners.clone(),
+        ));
+        assert!(owners.install(vec![responder.owner()]).is_ok());
+        assert!(probe.responder.set(Arc::downgrade(&responder)).is_ok());
+        responder
+            .state
+            .lock()
+            .await
+            .attempts
+            .extend(std::iter::repeat_n(Instant::now(), 30));
+        responder
+            .handle_message(&event(1, "Wie erstelle ich einen Sprachkanal?"))
+            .await;
+        assert_eq!(brain.call_count(), 0);
+        assert!(probe.free_permits.lock().expect("Fixture-Mutex").is_empty());
     }
 
     #[tokio::test]
