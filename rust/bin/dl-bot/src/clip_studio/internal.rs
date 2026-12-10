@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::CACHE_CONTROL;
@@ -121,6 +122,12 @@ async fn import_clip(
     authorize(&studio, peer, &headers)?;
     if !studio.settings().enabled {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "disabled"));
+    }
+    if !studio.members_reconciled.load(Ordering::SeqCst) {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "members_not_reconciled",
+        ));
     }
     let link = media::parse_link(&request.url)
         .filter(|link| link.kind == SourceKind::Twitch)

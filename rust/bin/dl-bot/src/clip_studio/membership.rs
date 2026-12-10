@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ async fn listen(
                 guild_id, user_id, ..
             }) if guild_id == studio.cfg.guild_id => {
                 if !member_left(&studio, user_id).await {
+                    studio.members_reconciled.store(false, Ordering::SeqCst);
                     wake.notify_one();
                 }
             }
@@ -42,6 +44,7 @@ async fn listen(
                     missed,
                     "Clip Studio: Member-Events verpasst, Abgleich folgt"
                 );
+                studio.members_reconciled.store(false, Ordering::SeqCst);
                 wake.notify_one();
             }
             Err(RecvError::Closed) => break,
@@ -128,6 +131,7 @@ async fn reconcile(studio: &Studio) -> bool {
                     "Clip Studio: Einwilligungen ausgetretener Mitglieder beendet"
                 );
             }
+            studio.members_reconciled.store(true, Ordering::SeqCst);
             true
         }
         Err(error) => {

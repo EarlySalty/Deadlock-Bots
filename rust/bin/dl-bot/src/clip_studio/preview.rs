@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{bail, Context};
@@ -447,6 +448,7 @@ async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
         assets: assets::Assets::new(),
         media_wake: Notify::new(),
         fast_wake: Notify::new(),
+        members_reconciled: AtomicBool::new(true),
     })
 }
 

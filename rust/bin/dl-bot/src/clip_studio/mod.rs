@@ -16,6 +16,7 @@ pub mod upload;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -167,6 +168,7 @@ pub struct Studio {
     pub assets: assets::Assets,
     pub media_wake: Notify,
     pub fast_wake: Notify,
+    pub members_reconciled: AtomicBool,
 }
 
 pub type Shared = Arc<Studio>;
@@ -258,6 +260,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
         assets: assets::Assets::new(),
         media_wake: Notify::new(),
         fast_wake: Notify::new(),
+        members_reconciled: AtomicBool::new(false),
     });
     let app = public_router(studio.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
@@ -276,6 +279,7 @@ fn public_router(studio: Shared) -> axum::Router {
         .merge(api::router())
         .merge(assets::router())
         .fallback(pages::fallback)
+        .method_not_allowed_fallback(pages::method_not_allowed)
         .with_state(studio)
 }
 

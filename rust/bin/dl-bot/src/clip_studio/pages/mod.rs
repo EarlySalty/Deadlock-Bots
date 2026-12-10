@@ -288,6 +288,18 @@ pub async fn fallback(State(studio): State<Shared>, uri: Uri, headers: HeaderMap
     not_found_page(&studio, &access)
 }
 
+pub async fn method_not_allowed(State(studio): State<Shared>, headers: HeaderMap) -> Response {
+    if wants_html(&headers) {
+        let access = auth::resolve(&studio, &headers).await;
+        return not_found_page(&studio, &access);
+    }
+    super::Fail::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Diese Aktion ist hier nicht möglich.",
+    )
+    .into_response()
+}
+
 pub struct ApiPath<T>(pub T);
 
 impl<T> FromRequestParts<Shared> for ApiPath<T>
