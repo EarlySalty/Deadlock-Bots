@@ -75,6 +75,8 @@ struct Inner {
     rate: Mutex<HashMap<String, Vec<f64>>>,
     /// 30-Sekunden-Cache der öffentlichen Guild-Stats (Wert, Zeitpunkt).
     guild_stats_cache: Mutex<Option<(Value, f64)>>,
+    /// Laufstatus des asynchronen `dl-repostats`-Collectors.
+    repo_refresh: Arc<tokio::sync::Mutex<crate::repo_activity::RepoRefreshState>>,
 }
 
 struct LoginState {
@@ -157,6 +159,9 @@ impl DashboardApp {
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
                 guild_stats_cache: Mutex::new(None),
+                repo_refresh: Arc::new(tokio::sync::Mutex::new(
+                    crate::repo_activity::RepoRefreshState::default(),
+                )),
             }),
         })
     }
@@ -175,8 +180,14 @@ impl DashboardApp {
         Self::build(cfg, pool, lookup, names, ai, lagebild_enabled).await
     }
 
-    fn cfg(&self) -> &DashboardConfig {
+    pub(crate) fn cfg(&self) -> &DashboardConfig {
         &self.inner.cfg
+    }
+
+    pub(crate) fn repo_refresh(
+        &self,
+    ) -> &Arc<tokio::sync::Mutex<crate::repo_activity::RepoRefreshState>> {
+        &self.inner.repo_refresh
     }
 
     pub(crate) fn pool(&self) -> &PgPool {
@@ -3358,6 +3369,9 @@ mod visual_brain_route_tests {
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
                 guild_stats_cache: Mutex::new(None),
+                repo_refresh: Arc::new(tokio::sync::Mutex::new(
+                    crate::repo_activity::RepoRefreshState::default(),
+                )),
             }),
         };
         let routes = router(app);

@@ -22,6 +22,7 @@ pub const DEFAULT_AUDIT_BOT_USER_ID: u64 = 1_355_078_189_894_078_597;
 
 const DEFAULT_SESSION_TTL_SECONDS: i64 = 1_209_600; // 14 Tage
 const DEFAULT_OAUTH_STATE_TTL_SECONDS: i64 = 21_600; // 6 Stunden
+const DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS: u64 = 300; // 5 Minuten für Async-Sammlung
 const DEFAULT_DISCORD_REDIRECT_URI: &str =
     "https://deutsche-deadlock-community.de/callback/discord";
 const DEFAULT_PUBLIC_BASE_URL: &str = "https://admin.deutsche-deadlock-community.de";
@@ -74,6 +75,14 @@ pub struct DashboardConfig {
     /// Lokales Datenverzeichnis fuer Datei-Artefakte neben der frueheren
     /// SQLite-DB (`repo/data`).
     pub data_dir: PathBuf,
+    /// Explizites Basisverzeichnis der zu scannenden Git-Repos (`REPOSTATS_BASE`).
+    pub repostats_base: Option<PathBuf>,
+    /// Expliziter Ausgabepfad für `repo_activity.json` (`REPOSTATS_OUT`).
+    pub repostats_out: Option<PathBuf>,
+    /// Expliziter Pfad zur `dl-repostats`-Binary (`REPOSTATS_BIN`).
+    pub repostats_bin: Option<PathBuf>,
+    /// Zeitlimit für den asynchronen `dl-repostats`-Lauf in Sekunden.
+    pub repo_refresh_timeout_secs: u64,
     /// Tokens für die turnier-/allgemeinen internen Routen
     /// (initiate/consume/authorize-url/session).
     pub turnier_tokens: Vec<String>,
@@ -152,6 +161,13 @@ impl DashboardConfig {
             broker_base: get("MASTER_BROKER_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_BROKER_BASE.to_string()),
             data_dir,
+            repostats_base: get("REPOSTATS_BASE").map(PathBuf::from),
+            repostats_out: get("REPOSTATS_OUT").map(PathBuf::from),
+            repostats_bin: get("REPOSTATS_BIN").map(PathBuf::from),
+            repo_refresh_timeout_secs: get("MASTER_DASHBOARD_REPO_REFRESH_TIMEOUT_SEC")
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u64| (10..=3600).contains(v))
+                .unwrap_or(DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS),
             turnier_tokens,
             twitch_tokens,
         }

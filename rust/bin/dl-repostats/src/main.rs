@@ -18,11 +18,11 @@
 //! damit die Anzeige ehrlich bleibt.
 //!
 //! Env:
-//! - `REPOSTATS_BASE` (Default `/home/naniadm/Documents`) — Basisverzeichnis.
+//! - `REPOSTATS_BASE` (Default `$HOME/repos`) — Basisverzeichnis der Repositories.
 //! - `REPOSTATS_OUT`  (Default `<BASE>/Deadlock-Bots/data/repo_activity.json`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -254,22 +254,85 @@ fn run_git_log(repo: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn main() -> anyhow::Result<()> {
-    let base =
-        std::env::var("REPOSTATS_BASE").unwrap_or_else(|_| "/home/naniadm/Documents".to_string());
-    let out_path = std::env::var("REPOSTATS_OUT")
-        .unwrap_or_else(|_| format!("{base}/Deadlock-Bots/data/repo_activity.json"));
+fn resolve_paths(
+    base_env: Option<String>,
+    out_env: Option<String>,
+    home_env: Option<String>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let base = match base_env
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => PathBuf::from(v),
+        None => match home_env
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(home) => PathBuf::from(home).join("repos"),
+            None => anyhow::bail!("REPOSTATS_BASE und HOME fehlen; Repo-Basis nicht bestimmbar"),
+        },
+    };
+    let out = match out_env
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => PathBuf::from(v),
+        None => base.join("Deadlock-Bots/data/repo_activity.json"),
+    };
+    Ok((base, out))
+}
 
+fn write_artifact_atomic(out_path: &Path, json: &str) -> anyhow::Result<()> {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("ungültiger Zielpfad: {}", out_path.display()))?;
+    let tmp = out_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, json) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, out_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn collect_repos(base: &Path) -> anyhow::Result<Vec<RepoOut>> {
     let mut repos = Vec::new();
     for (dir, name) in REPOS {
-        let repo_path = format!("{base}/{dir}");
-        if !Path::new(&repo_path).join(".git").exists() {
-            eprintln!("skip {name}: kein Git-Repo unter {repo_path}");
+        let repo_path = base.join(dir);
+        if !repo_path.join(".git").exists() {
+            eprintln!("skip {name}: kein Git-Repo unter {}", repo_path.display());
             continue;
         }
-        let log = run_git_log(&repo_path)?;
-        repos.push(parse_log(&log).into_out(name, &repo_path));
+        let repo_str = repo_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Repo-Pfad ist kein UTF-8: {}", repo_path.display()))?;
+        let log = run_git_log(repo_str)?;
+        repos.push(parse_log(&log).into_out(name, repo_str));
     }
+    if repos.is_empty() {
+        anyhow::bail!(
+            "keine Git-Repos unter {}; Artefakt nicht überschrieben",
+            base.display()
+        );
+    }
+    Ok(repos)
+}
+
+fn main() -> anyhow::Result<()> {
+    let (base, out_path) = resolve_paths(
+        std::env::var("REPOSTATS_BASE").ok(),
+        std::env::var("REPOSTATS_OUT").ok(),
+        std::env::var("HOME").ok(),
+    )?;
+
+    let repos = collect_repos(&base)?;
 
     let now = chrono::Utc::now();
     let artifact = Artifact {
@@ -280,11 +343,10 @@ fn main() -> anyhow::Result<()> {
     };
 
     let json = serde_json::to_string(&artifact)?;
-    let tmp = format!("{out_path}.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &out_path)?;
+    write_artifact_atomic(&out_path, &json)?;
     eprintln!(
-        "repo_activity.json geschrieben: {out_path} ({} Repos, {} Commits gesamt)",
+        "repo_activity.json geschrieben: {} ({} Repos, {} Commits gesamt)",
+        out_path.display(),
         artifact.repos.len(),
         artifact.repos.iter().map(|r| r.total_commits).sum::<u64>()
     );
@@ -350,5 +412,37 @@ mod tests {
         let out = agg.into_out("Empty", "/tmp/empty");
         assert_eq!(out.first_commit, None);
         assert!(out.days.is_empty());
+    }
+
+    #[test]
+    fn resolve_paths_prefers_explicit_env_and_falls_back_to_home() {
+        let (base, out) = resolve_paths(
+            Some(" /srv/repos ".into()),
+            Some(" /var/lib/out.json ".into()),
+            Some("/home/ignored".into()),
+        )
+        .expect("explicit paths");
+        assert_eq!(base, PathBuf::from("/srv/repos"));
+        assert_eq!(out, PathBuf::from("/var/lib/out.json"));
+
+        let (base, out) =
+            resolve_paths(None, None, Some("/home/tester".into())).expect("home fallback");
+        assert_eq!(base, PathBuf::from("/home/tester/repos"));
+        assert_eq!(
+            out,
+            PathBuf::from("/home/tester/repos/Deadlock-Bots/data/repo_activity.json")
+        );
+
+        assert!(resolve_paths(None, None, None).is_err());
+    }
+
+    #[test]
+    fn collect_repos_errors_when_no_git_repos_found() {
+        let dir = std::env::temp_dir().join(format!("dl-repostats-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let res = collect_repos(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
     }
 }

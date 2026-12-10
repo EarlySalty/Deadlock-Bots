@@ -2404,7 +2404,7 @@ details[open] > summary { margin-bottom: 18px; }
                         <button data-period="0">Gesamt</button>
                     </div>
                     <button class="reload" id="repo-activity-refresh">Neu laden</button>
-                    <button class="reload" id="repo-activity-collect" title="Frisch aus den Repos sammeln (~6s)">Neu sammeln</button>
+                    <button class="reload" id="repo-activity-collect" title="Frisch aus den Repos im Hintergrund sammeln">Neu sammeln</button>
                     <span class="voice-meta" id="repo-activity-updated">Letzte Sammlung: -</span>
                 </div>
             </div>
@@ -6723,14 +6723,51 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 </tr>`).join('');
         }
 
+        let pollTimer = null;
+        let pollRemaining = 0;
+
+        function stopPolling() {
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+            pollRemaining = 0;
+        }
+
+        function updateCollectButton(running) {
+            const collectBtn = $('repo-activity-collect');
+            if (!collectBtn) return;
+            collectBtn.disabled = !!running;
+            collectBtn.textContent = running ? 'Sammle…' : 'Neu sammeln';
+        }
+
+        function schedulePoll() {
+            if (pollTimer || pollRemaining <= 0) return;
+            pollTimer = setTimeout(async () => {
+                pollTimer = null;
+                pollRemaining -= 1;
+                await load(false);
+            }, 3000);
+        }
+
         function renderAll() {
             const grid = $('repo-kpi-grid');
+            const refresh = data && data.refresh;
+            const upd = $('repo-activity-updated');
+            updateCollectButton(refresh && refresh.running);
+            if (refresh && refresh.running) {
+                if (upd) upd.textContent = 'Sammlung läuft im Hintergrund…';
+                if (pollRemaining <= 0) pollRemaining = 120;
+                schedulePoll();
+            } else {
+                stopPolling();
+            }
             if (!data || data.available === false) {
-                if (grid) grid.innerHTML = `<div class="voice-meta">${esc((data && data.error) || 'Keine Daten verfügbar.')}</div>`;
+                const msg = (refresh && refresh.last_error) || (data && data.error) || 'Keine Daten verfügbar.';
+                if (grid) grid.innerHTML = `<div class="voice-meta">${esc(msg)}</div>`;
                 return;
             }
-            const upd = $('repo-activity-updated');
-            if (upd) upd.textContent = 'Letzte Sammlung: ' + fmtDate(data.generated_at);
+            if (upd && !(refresh && refresh.running)) {
+                const errSuffix = refresh && refresh.last_error ? ' · Letzter Lauf fehlgeschlagen: ' + refresh.last_error : '';
+                upd.textContent = 'Letzte Sammlung: ' + fmtDate(data.generated_at) + errSuffix;
+            }
             const exEl = $('repo-activity-excludes');
             if (exEl) exEl.textContent = 'Vom Code-Churn ausgeschlossen (Noise-Filter): ' + (data.excludes || []).join(', ');
             renderKPIs();
@@ -6740,9 +6777,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         async function load(forceCollect) {
             try {
-                data = await fetchJSON('/api/repo-activity' + (forceCollect ? '/refresh' : ''), forceCollect ? { method: 'POST' } : {});
+                if (forceCollect) {
+                    updateCollectButton(true);
+                    const upd = $('repo-activity-updated');
+                    if (upd) upd.textContent = 'Sammlung gestartet…';
+                    await fetchJSON('/api/repo-activity/refresh', { method: 'POST' });
+                    pollRemaining = 120;
+                    await load(false);
+                    return;
+                }
+                data = await fetchJSON('/api/repo-activity', {});
                 renderAll();
             } catch (e) {
+                stopPolling();
+                updateCollectButton(false);
                 const grid = $('repo-kpi-grid');
                 if (grid) grid.innerHTML = `<div class="voice-meta">Fehler: ${esc(e.message)}</div>`;
             }
@@ -6767,13 +6815,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         const refreshBtn = $('repo-activity-refresh');
         if (refreshBtn) refreshBtn.addEventListener('click', () => load(false));
         const collectBtn = $('repo-activity-collect');
-        if (collectBtn) collectBtn.addEventListener('click', async () => {
-            collectBtn.disabled = true;
-            collectBtn.textContent = 'Sammle…';
-            await load(true);
-            collectBtn.disabled = false;
-            collectBtn.textContent = 'Neu sammeln';
-        });
+        if (collectBtn) collectBtn.addEventListener('click', () => load(true));
 
         // Vom Tab-Switch aufgerufen: erstmals laden, danach nur neu rendern
         // (Chart.js braucht ein sichtbares Canvas für korrekte Größe).

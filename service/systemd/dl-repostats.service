@@ -3,8 +3,10 @@ Description=Deadlock Repo-Stats Collector (Git-Aktivität → data/repo_activity
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/naniadm/Documents/Deadlock-Bots
-ExecStart=/home/naniadm/Documents/Deadlock-Bots/rust/target/release/dl-repostats
+WorkingDirectory=%h/repos/Deadlock-Bots
+Environment=REPOSTATS_BASE=%h/repos
+Environment=REPOSTATS_OUT=%h/repos/Deadlock-Bots/data/repo_activity.json
+ExecStart=/opt/deadlock/bots/current/dl-repostats
 Nice=10
 
 [Install]

@@ -248,6 +248,10 @@ section!(DashboardOptions {
     discord_redirect_uri: String => "MASTER_DASHBOARD_DISCORD_REDIRECT_URI",
     discord_api_base: String => "DISCORD_API_BASE",
     data_dir: PathBuf => "DEADLOCK_DB_DIR",
+    repostats_base: PathBuf => "REPOSTATS_BASE",
+    repostats_out: PathBuf => "REPOSTATS_OUT",
+    repostats_bin: PathBuf => "REPOSTATS_BIN",
+    repo_refresh_timeout_seconds: u64 => "MASTER_DASHBOARD_REPO_REFRESH_TIMEOUT_SEC",
     insights_guild_id: u64 => "DISCORD_INSIGHTS_GUILD_ID",
     insights_archive_dir: PathBuf => "INSIGHTS_ARCHIVE_DIR",
 });
@@ -435,6 +439,9 @@ impl RuntimeConfig {
             &mut self.start.mcp_export_dir,
             &mut self.bridges.matcher_state_path,
             &mut self.dashboard.data_dir,
+            &mut self.dashboard.repostats_base,
+            &mut self.dashboard.repostats_out,
+            &mut self.dashboard.repostats_bin,
             &mut self.dashboard.insights_archive_dir,
             &mut self.web.static_dir,
             &mut self.community.recording_state_dir,
@@ -468,6 +475,13 @@ impl RuntimeConfig {
             if !RUNTIME_DELAY_SECONDS_RANGE.contains(&seconds) {
                 return Err(invalid());
             }
+        }
+        if self
+            .dashboard
+            .repo_refresh_timeout_seconds
+            .is_some_and(|seconds| !(10..=3600).contains(&seconds))
+        {
+            return Err(invalid());
         }
         if self
             .ai
