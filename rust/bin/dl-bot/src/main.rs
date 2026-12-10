@@ -1176,6 +1176,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
 
     let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
+    let brain_privacy_notices = Arc::new(dl_community::brain_privacy::PrivacyNotices::default());
     let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
     let brain_daily_limit = Arc::new(
         dl_community::brain_daily_limit::BrainDailyLimit::from_options(
@@ -1211,6 +1212,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     max_question_len: options.brain_max_question_len.unwrap_or(300),
                 }),
                 daily_limit: brain_daily_limit.clone(),
+                privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
                 channel_allowlist: None,
@@ -1300,6 +1302,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
     concierge.install_daily_limit(brain_daily_limit.clone());
+    concierge.install_privacy_notices(brain_privacy_notices.clone());
     dl_community::concierge::register(&mut router, concierge.clone());
     let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
         .and_then(|value| value.parse::<u64>().ok())

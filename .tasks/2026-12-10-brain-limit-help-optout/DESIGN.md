@@ -37,7 +37,15 @@ A member is hidden when `dl_central_db::PRIVACY_HIDDEN_PREDICATE` is true (`opte
 
 An addressed ask gets one short German notice, `dl_brain::BRAIN_OPTED_OUT_TEXT`: "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern."
 
-A non-addressed ask stays silent. The earlier rules still hold: addressed asks always get a visible reply, and admission stays bounded by the answer deadline.
+The notice is only ever shown privately (integrator decision, gate round 1):
+
+- `/brain`: ephemeral reply.
+- Bot DM, onboarding tour DM, the member's own fallback channel (owner-only overwrites) and the member's private FAQ chat: direct reply in that channel.
+- Every guild channel that others can read (public channels, non-public guild channels, #server-bot-fragen, the Pate request channel, Patenschaft channels): nothing is posted in the channel, the 👀 reaction is removed, no ❌ is added, and the notice goes out as a DM instead. If the DM fails, nothing else happens. The DM goes out at most once per member per Berlin day (`brain_privacy::PrivacyNotices`, in memory, nothing stored, one instance shared by modglue and concierge).
+
+A non-addressed ask stays silent. The earlier rules still hold: admission stays bounded by the answer deadline.
+
+The opt-out check fails closed (user decision, gate round 1). If `brain_withheld` errors or takes longer than its 2 s budget, the gate returns `BrainError::Backend` and the Brain is not called. Addressed asks get the existing `BRAIN_UNAVAILABLE_TEXT` (it discloses nothing, so it may appear in a public channel); non-addressed asks stay silent. The daily limit stays fail-open for its own errors, because every Brain call still has to pass the gate, which only proceeds on a positive "not withheld" result.
 
 ### Mechanism (two layers, one predicate)
 
@@ -48,7 +56,7 @@ A non-addressed ask stays silent. The earlier rules still hold: addressed asks a
    - Modglue and concierge turn `OptedOut` into the notice, or into silence for non-addressed asks, before any Brain call.
 2. **Answerer gate** `dl_community::brain_privacy::PrivacyGatedAnswerer`.
    - It wraps both Brain answerers in `main.rs`: `community_brain` (concierge, FAQ, passive help, voice hint, invite lounge) and the modglue `BrainHandler.answerer`.
-   - Every `AiAnswerer` method that carries a user checks `brain_usage::brain_withheld` first and returns `BrainError::Withheld` without calling the Brain.
+   - Every `AiAnswerer` method that carries a user checks `brain_usage::brain_withheld` first and returns `BrainError::Withheld` without calling the Brain. A DB error or a check slower than `PRIVACY_CHECK_BUDGET` (2 s) returns `BrainError::Backend`, also without calling the Brain. The only ungated method, `answer(question)`, carries no user; its callers are the synthetic probe in `main.rs` and the `qa_probe` example.
    - `dl_brain::answer_discord_query_with_history` maps `Withheld` to `BrainOutcome::OptedOut`.
    - This layer covers the paths without a limit check (concierge DM, Pate and onboarding, FAQ, passive help, voice hint, invite lounge), and the limit's fail-open path.
    - `BrainApiAnswerer::new` in `main.rs` is the only Brain client construction in the workspace, so no path bypasses the gate.
@@ -57,14 +65,16 @@ A non-addressed ask stays silent. The earlier rules still hold: addressed asks a
 
 | Path | Addressed? | Hidden member gets |
 |---|---|---|
-| `!brain` public (`handle_brain_question`) | yes | notice |
-| `/brain` slash (`outcome_for_question`) | yes | notice, ephemeral (the only path where hiding it is possible) |
-| Mention, reply to a bot turn, DM (modglue `answer_discord_event`, `BrainAsk::Addressed`) | yes | notice, no conversation record |
+| `!brain` public (`handle_brain_question`), limit layer and gate layer | yes | nothing in the channel, notice by DM (once a day) |
+| `/brain` slash (`outcome_for_question`) | yes | notice, ephemeral |
+| Mention or reply to a bot turn in any guild channel (modglue `answer_discord_event`, `BrainAsk::Addressed`), limit layer and gate layer | yes | nothing in the channel, 👀 removed, no ❌, notice by DM (once a day), no conversation record |
+| Bot DM (modglue `answer_discord_event`, `guild_id = None`) | yes | notice as a direct reply |
 | Implicit follow-up (`BrainAsk::Implicit`) | no | silence |
 | Proactive guide (`BrainAsk::Proactive`) | no | silence, pending slot cleared |
-| Concierge public support | yes (by channel) | notice |
-| Concierge DM, Pate, onboarding tour (`answer_bound_decision` through the stateless path) | yes | notice, outcome `privacy_stateless`, no ❌ reaction |
-| FAQ chat (`lookup_bound`) | yes (by channel) | notice, unstored (`faq_turn_writable` rechecks privacy) |
+| Concierge #server-bot-fragen, limit layer (`refusal`) and gate layer (`deliver_withheld`) | yes (by channel) | nothing in the channel, notice by DM (once a day) |
+| Concierge Pate request channel and Patenschaft channels (`shared_channel: true`) | yes | nothing in the channel, 👀 removed, notice by DM (once a day) |
+| Concierge DM, own fallback channel, onboarding tour (`shared_channel: false`) | yes | notice in that private channel, outcome `privacy_stateless`, no ❌ reaction |
+| FAQ chat (`lookup_bound`, owner-checked private channel) | yes (by channel) | notice, unstored (`faq_turn_writable` rechecks privacy) |
 | FAQ ticket shadow | no | silence (`Err` maps to `Transport`) |
 | Passive help | no | silence, info log instead of warn |
 | Voice change hint | no | silence |
@@ -84,10 +94,47 @@ No "der Brain" was found in user-facing Rust strings.
 ### Own choices (not decided by the user)
 
 - **Notice wording.** The proposed text named `/datenschutz-optout`, which does not exist. The real commands are `/datenschutz` (sets the opt-out) and `/datenschutz-optin`. The notice therefore names only `/datenschutz-optin` and words the first half as "Für dich ist der Datenschutz-Opt-out aktiv".
-- **Gate DB error.** If `brain_withheld` cannot be read, the gate fails open: it answers and logs a warn. This matches the daily limit's existing fail-open on counter errors. The alternative is fail-closed: `BRAIN_UNAVAILABLE_TEXT` for addressed asks and silence for ambient ones, so a DB hiccup would answer nobody but never reach a hidden member. This is a privacy trade-off the user has not decided.
-- **Slash notice ephemeral.** `/brain` shows the notice only to the asker, because it reveals a privacy status. Mention and `!brain` replies cannot be ephemeral, so there the notice is public, as the daily-limit text is.
+- **DM intent for the notice.** Both modglue (`DmIntent::Proactive("brain_privacy_notice")`) and concierge (its existing `send_dm_v2`, `Proactive("concierge")`) send the notice through the global DM opt-out gate, so a member who switched off bot DMs gets silence. The DM carries the usual "Keine Bot-Nachrichten mehr" button.
+- **Which channels count as private.** Only a bot DM, the member's own fallback channel (`verified_private_fallback`, owner-only overwrites) and the member's own FAQ chat (`private_faq_channel_owned_by_user`). Every other guild channel, including non-public ones, counts as shared.
+- **Day limit scope.** The once-per-day limit applies only to the DM sent instead of a channel post. Ephemeral and private-channel replies answer every ask, because each is a direct answer to the asker. A failed DM still uses up the day, so a member with closed DMs is not retried on every message.
+- **Privacy check budget.** The gate bounds its own check by 2 s (same as the daily-limit admission budget), because FAQ ticket shadow, passive help, voice hint and invite lounge do not all wrap the Brain call in the answer deadline. Callers with a deadline bound it further.
 - **Deleted members.** `/datenschutz-optin` (`privacy::set_opt_in`) clears both `opted_out` and `deleted_at`, so the notice's instruction is true for deleted members too.
 - **Race window.** A member who opts out while a Brain call is already in flight still gets that answer. Concierge and FAQ do not store it, because both recheck privacy under lock before writing.
+
+## Gate round 1 twin sweep
+
+Class 1, "a privacy-status notice reaches a channel others can read". Search: `BRAIN_OPTED_OUT`, `BrainOutcome::OptedOut`, `DailyAdmission::OptedOut`, `BrainError::Withheld` over the branch diff and the files it touches. 14 members:
+
+| Member | State |
+|---|---|
+| modglue `public_bodies_for_outcome` OptedOut arm | fixed: returns no body |
+| modglue `handle_brain_question` limit layer | fixed: DM |
+| modglue `handle_brain_question` gate layer | fixed: DM |
+| modglue `answer_discord_event` limit layer, guild channel | fixed: DM, no 👀 |
+| modglue `answer_discord_event` gate layer, guild channel | fixed: DM, 👀 removed |
+| modglue `answer_discord_event` OptedOut text arm | exempt: reached only for `guild_id = None` (bot DM) |
+| modglue slash `outcome_for_question` | exempt: ephemeral |
+| concierge `refused_text` in #server-bot-fragen | fixed: replaced by `refusal` enum, Withheld goes to DM |
+| concierge `answer_bound_decision` Withheld | fixed: returns `withheld: true`; both senders route through `deliver_withheld` |
+| concierge `answer_dm_question_inner` (Pate, Patenschaft, DM, fallback, tour) | fixed: `deliver_withheld` before any store or send |
+| concierge `send_stateless_reply_inner` (#server-bot-fragen, Pate fallback) | fixed: `deliver_withheld` |
+| FAQ `lookup_bound` Withheld | exempt: owner-checked private FAQ channel |
+| passive help Withheld | exempt: silent |
+| `dl_brain::answer_discord_query_with_history` Withheld mapping | exempt: maps only; the senders above decide the surface |
+
+Class 2, "an unreadable privacy state reaches the Brain". Search: every `Err(` arm in `brain_privacy.rs` and `brain_daily_limit.rs`, plus every consumer of the gated answerers. 9 members:
+
+| Member | State |
+|---|---|
+| `PrivacyGatedAnswerer::admit` error arm | fixed: `BrainError::Backend`, no Brain call |
+| `PrivacyGatedAnswerer::admit` held check | fixed: 2 s budget, then `BrainError::Backend` |
+| `BrainDailyLimit::admit` error arm | exempt: may stay fail-open, every Brain call still passes the gate |
+| modglue mention/DM `BackendError` | unavailable text for addressed asks, silence otherwise |
+| modglue `!brain` and `/brain` `BackendError` | unavailable text |
+| concierge `answer_bound_decision` `Err(_)` | unavailable text |
+| FAQ `lookup_bound` / `lookup_ticket` `Err(_)` | unavailable text / `Transport` |
+| passive help, voice hint | silence |
+| invite lounge `converse` error | `None`: silent or retried later, each retry passes the gate again |
 
 ## Tests (only for the new rule)
 
@@ -95,10 +142,17 @@ No "der Brain" was found in user-facing Rust strings.
 - `dl-central-db` `brain_usage::opted_out_member_is_withheld_without_a_stored_count`: renamed; still asserts no count row.
 - `dl-community` `brain_daily_limit::opted_out_members_are_withheld_without_a_count`: `OptedOut` at limit 0 and limit 2, three times.
 - `dl-community` `faq::bestehender_faq_chat_bekommt_nach_optout_nur_den_hinweis_ohne_brain`: replaces the test that pinned the old stateless answer. It now asserts the notice, no Brain call and no stored messages.
-- `dl-bot` `modglue::abgemeldete_mitglieder_bekommen_nur_den_hinweis_und_folgefragen_bleiben_still`:
-  - The mention gets the notice, both from the limit layer and, with the counter failing open, from the gate layer.
-  - The implicit follow-up stays silent.
-  - No Brain call, and the conversation is not extended.
+- `dl-bot` `modglue::abgemeldete_mitglieder_bekommen_den_hinweis_nur_privat_und_folgefragen_bleiben_still` (replaces the test that pinned the public reply):
+  - Mention and `!brain` in a guild channel, from the limit layer and, with the counter failing open, from the gate layer: nothing in the channel, exactly one notice DM for all four asks.
+  - In a non-public guild channel, 👀 is added and removed, no ❌, no second DM the same day.
+  - A bot DM gets the notice as a direct reply.
+  - The implicit follow-up stays silent, no Brain call, the conversation is not extended.
+- `dl-bot` `modglue::ein_gesperrter_hinweis_dm_bleibt_still`: a failed DM leaves the channel empty and adds no reaction.
+- `dl-bot` `modglue::ohne_lesbaren_datenschutzstatus_fragt_niemand_das_brain`: counter and gate both failing, mention and `!brain` get the unavailable text, zero Brain calls.
+- `dl-community` `brain_privacy::tests`: gate error and held gate never reach the Brain; only `Ok(false)` does; the notice limit allows one per member and day.
+- `dl-community` `concierge::optout_hinweis_in_geteilten_kanaelen_nur_einmal_am_tag_per_dm`: #server-bot-fragen and the Pate request channel post nothing, one DM in total, zero Brain calls.
+- `dl-community` `concierge::optout_aus_der_tageszaehlung_postet_nichts_in_serverfragen`: limit-layer opt-out in #server-bot-fragen, DM failing, two asks: nothing posted, one DM attempt.
+- `dl-community` `concierge::unlesbarer_datenschutzstatus_fragt_das_brain_nicht`: gate error gives the unavailable text and zero Brain calls.
 - `dl-community` `concierge::tour_frage_nach_optout_bekommt_nur_den_hinweis_ohne_brain`: replaces the test that pinned the old stateless tour answer. The gated brain gets zero calls, the notice is sent with the tour components, the outcome is `privacy_stateless`, and no conversation row is written.
 - `dl-bot` `tests::direkte_discord_antworten_nutzen_den_eigenen_brain_consumer`: the source scan now asserts that both Brain answerers in `main.rs` are wrapped by `PrivacyGatedAnswerer::wrap(`, so a refactor cannot drop the gate silently.
 - `dl-community` `concierge::sichtbare_texte_erklaeren_den_globalen_optout_vorher_und_nachher`: updated for the new text promise, now also covering `FORGET_TEXT`.
@@ -112,6 +166,7 @@ All DB runs used `test-db-run` against a throwaway DB on ionos.
   - dl-bot: 534 passed.
   - dl-community: 683 passed. The base had 684; two old opted-out limit tests were dropped and one new test added.
 - `cargo-slot test -p dl-central-db --features testing --lib brain_usage`: 4 passed.
+- Gate round 1 fix, `test-db-run dlcentral_test_optout_r1 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain --features dl-community/testing`: dl-bot 536 passed, dl-community 690 passed, dl-brain 36 passed. dl-central-db `brain_usage`: 4 passed.
 - `passive_help` re-run after its log arm change: 9 passed.
 - `cargo fmt --check` is clean for dl-brain, dl-community, dl-central-db and dl-bot.
 - `cargo-slot clippy`: no warning on a changed line. The `async_trait` `must_use` lint on the new trait is the same lint every existing `#[async_trait]` trait in the workspace carries.
@@ -119,6 +174,6 @@ All DB runs used `test-db-run` against a throwaway DB on ionos.
 ## Open points
 
 - Change 1 is blocked on the Brain contract field described above (v2 Brain orchestrator).
-- The public notice on mention and `!brain` reveals in the channel that the asker has opted out. This follows the brief's rule that addressed asks always get a visible reply; slash is ephemeral.
+- An opted-out member who asks in a shared channel and has closed DMs gets no visible reaction at all. This is the integrator's decision (privacy over the visible-reply rule).
 - Brain knowledge pages (Deadlock-Brain `knowledge/public`) may still say that opted-out members get answers. That repo was off limits here; the v2 Brain owner should check.
 - `origin/main` has moved past `40605f763`. Rebase only before merge.

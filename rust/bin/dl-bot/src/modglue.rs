@@ -34,6 +34,7 @@ const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
+const BRAIN_NOTICE_DM_TIMEOUT: Duration = Duration::from_secs(3);
 const BRAIN_PRIVATE_HELP: &str = "Private Fragen kann ich gerade nicht sicher beantworten. Für persönliche Hilfe öffne ein Ticket in <#1459628609705738539>. Allgemeine Fragen zum Server kannst du in <#1426220702054355077> stellen, ohne persönliche Angaben.";
 const BRAIN_EMBED_FOOTER: &str = "Deadlock Brain";
 const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
@@ -240,6 +241,7 @@ pub struct BrainHandler {
     pub adapter: Arc<DiscordAdapter>,
     pub config: Arc<dl_brain::BrainConfig>,
     pub daily_limit: Arc<dl_community::brain_daily_limit::BrainDailyLimit>,
+    pub privacy_notices: Arc<dl_community::brain_privacy::PrivacyNotices>,
     pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
     pub channel_allowlist: Option<HashSet<u64>>,
@@ -584,6 +586,11 @@ trait BrainDirectReplyPort: Send + Sync {
         event: &dl_discord::MessageEvent,
         body: &Map<String, Value>,
     ) -> Result<u64, String>;
+    async fn privacy_notice_dm(
+        &self,
+        user_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<(), String>;
 }
 
 #[async_trait::async_trait]
@@ -697,6 +704,17 @@ impl BrainDirectReplyPort for DiscordAdapter {
         event
             .guild_id
             .is_some_and(|guild_id| brain_channel_is_public(self, guild_id, event.channel_id))
+    }
+
+    async fn privacy_notice_dm(
+        &self,
+        user_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<(), String> {
+        self.deliver_dm(user_id, DmIntent::Proactive("brain_privacy_notice"), body)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     async fn readable_channel_ids(
@@ -1155,7 +1173,7 @@ impl BrainHandler {
             dl_brain::BrainOutcome::DailyLimit => {
                 vec![brain_public_message_body(BRAIN_DAILY_LIMIT)]
             }
-            dl_brain::BrainOutcome::OptedOut => vec![brain_public_message_body(BRAIN_OPTED_OUT)],
+            dl_brain::BrainOutcome::OptedOut => Vec::new(),
             dl_brain::BrainOutcome::Answer(answer) => {
                 brain_answer_embed_body(question, &answer, self.emoji_index.as_ref())
                     .into_iter()
@@ -1198,6 +1216,21 @@ impl BrainHandler {
         }
     }
 
+    async fn send_privacy_notice_dm(&self, user_id: u64, replies: &dyn BrainDirectReplyPort) {
+        if !self.privacy_notices.claim_today(user_id) {
+            tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
+            return;
+        }
+        let body = brain_public_message_body(BRAIN_OPTED_OUT);
+        let sent = timeout(
+            BRAIN_NOTICE_DM_TIMEOUT,
+            replies.privacy_notice_dm(user_id, &body),
+        )
+        .await
+        .is_ok_and(|delivered| delivered.is_ok());
+        tracing::info!(user_id, sent, "brain_privacy_notice_dm");
+    }
+
     async fn handle_brain_question(
         &self,
         event: &dl_discord::MessageEvent,
@@ -1207,6 +1240,10 @@ impl BrainHandler {
         deadline: tokio::time::Instant,
     ) {
         if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
+            if refused == dl_brain::BrainOutcome::OptedOut {
+                self.send_privacy_notice_dm(event.author_id, replies).await;
+                return;
+            }
             let bodies = self.public_bodies_for_outcome(question, refused);
             self.send_public_bodies(event, replies, &bodies).await;
             return;
@@ -1220,6 +1257,10 @@ impl BrainHandler {
         let outcome = self
             .bounded_outcome_for_question(question, &context, deadline)
             .await;
+        if outcome == Some(dl_brain::BrainOutcome::OptedOut) {
+            self.send_privacy_notice_dm(event.author_id, replies).await;
+            return;
+        }
         match &outcome {
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler")
@@ -1455,6 +1496,11 @@ impl BrainHandler {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
+        let shared_channel = event.guild_id.is_some();
+        if shared_channel && refused == Some(dl_brain::BrainOutcome::OptedOut) {
+            self.send_privacy_notice_dm(event.author_id, replies).await;
+            return;
+        }
         if feedback {
             let reacted = replies.reaction(event, "👀", true).await.is_ok();
             tracing::info!(
@@ -1494,6 +1540,16 @@ impl BrainHandler {
             .await
             .ok()
         };
+        if shared_channel
+            && ask == BrainAsk::Addressed
+            && outcome == Some(dl_brain::BrainOutcome::OptedOut)
+        {
+            if feedback {
+                let _ = replies.reaction(event, "👀", false).await;
+            }
+            self.send_privacy_notice_dm(event.author_id, replies).await;
+            return;
+        }
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
         let extend_conversation = !matches!(
             outcome,
@@ -5521,6 +5577,7 @@ mod tests {
                 max_question_len: 300,
             }),
             daily_limit: memory_daily_limit(50),
+            privacy_notices: Default::default(),
             answer_timeout: Duration::from_secs(30),
             answerer: Arc::new(CountingBrainAnswerer {
                 calls: answerer_calls,
@@ -5695,6 +5752,8 @@ mod tests {
         askers_set: Option<std::collections::BTreeSet<u64>>,
         scope_lookups: AtomicUsize,
         dm_member: bool,
+        notice_dms: Mutex<Vec<(u64, Map<String, Value>)>>,
+        fail_notice_dms: bool,
     }
 
     #[async_trait::async_trait]
@@ -5780,6 +5839,19 @@ mod tests {
             let message_id = 1000 + sent.len() as u64;
             self.delivered.notify_one();
             Ok(message_id)
+        }
+
+        async fn privacy_notice_dm(
+            &self,
+            user_id: u64,
+            body: &Map<String, Value>,
+        ) -> Result<(), String> {
+            self.notice_dms.lock().await.push((user_id, body.clone()));
+            if self.fail_notice_dms {
+                Err("DM gesperrt".into())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -6606,9 +6678,11 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct PrivacyToggle {
         opted_out: std::sync::atomic::AtomicBool,
         counter_fails: std::sync::atomic::AtomicBool,
+        gate_fails: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -6632,17 +6706,21 @@ mod tests {
     #[async_trait::async_trait]
     impl dl_community::brain_privacy::BrainPrivacyGate for PrivacyToggle {
         async fn withheld(&self, _: u64) -> Result<bool, String> {
+            if self.gate_fails.load(Ordering::SeqCst) {
+                return Err("gate down".into());
+            }
             Ok(self.opted_out.load(Ordering::SeqCst))
         }
     }
 
-    #[tokio::test]
-    async fn abgemeldete_mitglieder_bekommen_nur_den_hinweis_und_folgefragen_bleiben_still() {
+    fn privacy_toggled_handler() -> (
+        BrainHandler,
+        Arc<RecordingDiscordAnswerer>,
+        Arc<PrivacyToggle>,
+    ) {
         let (mut handler, answerer) = direct_test_handler();
-        let toggle = Arc::new(PrivacyToggle {
-            opted_out: std::sync::atomic::AtomicBool::new(false),
-            counter_fails: std::sync::atomic::AtomicBool::new(false),
-        });
+        let toggle = Arc::new(PrivacyToggle::default());
+        handler.channel_allowlist = Some(HashSet::from([1]));
         handler.daily_limit = Arc::new(dl_community::brain_daily_limit::BrainDailyLimit::new(
             50,
             Vec::new(),
@@ -6653,6 +6731,13 @@ mod tests {
             answerer.clone(),
             toggle.clone(),
         );
+        (handler, answerer, toggle)
+    }
+
+    #[tokio::test]
+    async fn abgemeldete_mitglieder_bekommen_den_hinweis_nur_privat_und_folgefragen_bleiben_still()
+    {
+        let (handler, answerer, toggle) = privacy_toggled_handler();
         let replies = RecordingBrainReplies::default();
         let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
         handler
@@ -6667,13 +6752,17 @@ mod tests {
         handler
             .handle_message_event_with_replies(&followup, 42, &replies)
             .await;
-        assert_eq!(replies.sent.lock().await.len(), 1);
 
+        let mut command = test_message_event(Some(1), "!brain Welche Lanes gibt es?");
         for (index, counter_fails) in [(60, false), (61, true)] {
             toggle.counter_fails.store(counter_fails, Ordering::SeqCst);
             mention.message_id = index;
             handler
                 .handle_message_event_with_replies(&mention, 42, &replies)
+                .await;
+            command.message_id = index + 10;
+            handler
+                .handle_message_event_with_replies(&command, 42, &replies)
                 .await;
         }
         followup.message_id = 62;
@@ -6682,16 +6771,102 @@ mod tests {
             .await;
 
         assert_eq!(answerer.calls.lock().await.len(), 1);
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 3);
-        for ((_, _, body), index) in sent[1..].iter().zip(["60", "61"]) {
-            assert_eq!(brain_v2_text(body), dl_brain::BRAIN_OPTED_OUT_TEXT);
-            assert_eq!(body["message_reference"]["message_id"], index);
+        assert_eq!(replies.sent.lock().await.len(), 1);
+        assert!(replies.reactions.lock().await.is_empty());
+        {
+            let notices = replies.notice_dms.lock().await;
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].0, 3);
+            assert_eq!(brain_v2_text(&notices[0].1), dl_brain::BRAIN_OPTED_OUT_TEXT);
         }
         assert_eq!(
             handler.conversations.lock().await.entries[&(1, 1, 3)].last_reply,
             last
         );
+
+        let private = RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        };
+        mention.message_id = 70;
+        handler
+            .handle_message_event_with_replies(&mention, 42, &private)
+            .await;
+        assert!(private.sent.lock().await.is_empty());
+        assert!(private.notice_dms.lock().await.is_empty());
+        assert_eq!(
+            *private.reactions.lock().await,
+            vec![
+                (1, 70, "👀".to_owned(), true),
+                (1, 70, "👀".to_owned(), false)
+            ]
+        );
+
+        let direct = RecordingBrainReplies {
+            dm_member: true,
+            ..Default::default()
+        };
+        let mut dm = test_message_event(None, "Welche Lanes gibt es?");
+        dm.message_id = 80;
+        handler
+            .handle_message_event_with_replies(&dm, 42, &direct)
+            .await;
+        let sent = direct.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(brain_v2_text(&sent[0].2), dl_brain::BRAIN_OPTED_OUT_TEXT);
+        assert!(direct.notice_dms.lock().await.is_empty());
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ein_gesperrter_hinweis_dm_bleibt_still() {
+        let (handler, answerer, toggle) = privacy_toggled_handler();
+        toggle.opted_out.store(true, Ordering::SeqCst);
+        let replies = RecordingBrainReplies {
+            fail_notice_dms: true,
+            ..Default::default()
+        };
+        let mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        handler
+            .handle_message_event_with_replies(&mention, 42, &replies)
+            .await;
+        assert!(replies.sent.lock().await.is_empty());
+        assert!(replies.reactions.lock().await.is_empty());
+        assert_eq!(replies.notice_dms.lock().await.len(), 1);
+        assert!(answerer.calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ohne_lesbaren_datenschutzstatus_fragt_niemand_das_brain() {
+        let (handler, answerer, toggle) = privacy_toggled_handler();
+        toggle.counter_fails.store(true, Ordering::SeqCst);
+        toggle.gate_fails.store(true, Ordering::SeqCst);
+        let replies = RecordingBrainReplies::default();
+        let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        mention.message_id = 10;
+        let mut command = test_message_event(Some(1), "!brain Welche Lanes gibt es?");
+        command.message_id = 11;
+        for event in [&mention, &command] {
+            handler
+                .handle_message_event_with_replies(event, 42, &replies)
+                .await;
+        }
+        assert!(answerer.calls.lock().await.is_empty());
+        let texts: Vec<String> = replies
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(),
+                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned()
+            ]
+        );
+        assert!(replies.notice_dms.lock().await.is_empty());
     }
 
     #[tokio::test]

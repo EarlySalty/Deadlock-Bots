@@ -1498,6 +1498,7 @@ struct AnswerOptions<'a> {
     feedback: Option<&'a BrainFeedback>,
     images: &'a dl_brain::AttachedImages,
     deadline: tokio::time::Instant,
+    shared_channel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3629,6 +3630,12 @@ pub struct Concierge {
     steckbrief_revocations: Mutex<HashSet<u64>>,
     twitch_link: OnceLock<Arc<dyn community::TwitchLinkSource>>,
     daily_limit: OnceLock<Arc<crate::brain_daily_limit::BrainDailyLimit>>,
+    privacy_notices: OnceLock<Arc<crate::brain_privacy::PrivacyNotices>>,
+}
+
+enum BrainRefusal {
+    DailyLimit,
+    Withheld,
 }
 
 fn extract_bot_mention_question(content: &str, bot_user_id: Option<u64>) -> Option<String> {
@@ -3658,6 +3665,7 @@ impl Concierge {
             steckbrief_revocations: Mutex::new(HashSet::new()),
             twitch_link: OnceLock::new(),
             daily_limit: OnceLock::new(),
+            privacy_notices: OnceLock::new(),
         })
     }
 
@@ -3675,21 +3683,66 @@ impl Concierge {
         self.daily_limit.set(limit).is_ok()
     }
 
-    async fn refused_text(
+    pub fn install_privacy_notices(
         &self,
-        user_id: u64,
-        deadline: tokio::time::Instant,
-    ) -> Option<&'static str> {
+        notices: Arc<crate::brain_privacy::PrivacyNotices>,
+    ) -> bool {
+        self.privacy_notices.set(notices).is_ok()
+    }
+
+    fn privacy_notices(&self) -> &crate::brain_privacy::PrivacyNotices {
+        self.privacy_notices
+            .get_or_init(|| Arc::new(crate::brain_privacy::PrivacyNotices::default()))
+    }
+
+    async fn refusal(&self, user_id: u64, deadline: tokio::time::Instant) -> Option<BrainRefusal> {
         let limit = self.daily_limit.get()?;
         match limit.admit(user_id, deadline).await {
             crate::brain_daily_limit::DailyAdmission::Answer => None,
-            crate::brain_daily_limit::DailyAdmission::Exhausted => {
-                Some(dl_brain::BRAIN_DAILY_LIMIT_TEXT)
-            }
-            crate::brain_daily_limit::DailyAdmission::OptedOut => {
-                Some(dl_brain::BRAIN_OPTED_OUT_TEXT)
-            }
+            crate::brain_daily_limit::DailyAdmission::Exhausted => Some(BrainRefusal::DailyLimit),
+            crate::brain_daily_limit::DailyAdmission::OptedOut => Some(BrainRefusal::Withheld),
         }
+    }
+
+    async fn dm_privacy_notice(&self, user_id: u64) {
+        if !self.privacy_notices().claim_today(user_id) {
+            tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
+            return;
+        }
+        let delivery = tokio::time::timeout(
+            CONCIERGE_DISCORD_IO_TIMEOUT,
+            self.port
+                .send_dm_v2(user_id, v2_body(dl_brain::BRAIN_OPTED_OUT_TEXT, Vec::new())),
+        )
+        .await;
+        let sent = matches!(delivery, Ok(ConciergeDmDelivery::Sent { .. }));
+        tracing::info!(user_id, sent, "brain_privacy_notice_dm");
+    }
+
+    async fn deliver_withheld(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        body: Map<String, Value>,
+        options: AnswerOptions<'_>,
+        source: &'static str,
+    ) -> AnswerTerminal {
+        if !options.shared_channel {
+            return self
+                .send_unstored_answer(
+                    channel_id,
+                    body,
+                    options.feedback,
+                    UnstoredAnswer {
+                        source,
+                        knowledge_hit: false,
+                        outcome: ConciergeAnswerOutcome::PrivacyStateless,
+                    },
+                )
+                .await;
+        }
+        self.dm_privacy_notice(user_id).await;
+        AnswerTerminal::without_answer(ConciergeAnswerOutcome::PrivacyStateless, source)
     }
 
     fn answer_deadline(&self) -> tokio::time::Instant {
@@ -4675,6 +4728,7 @@ impl Concierge {
                 feedback: None,
                 images: &no_images,
                 deadline: self.answer_deadline(),
+                shared_channel: false,
             },
         )
         .await
@@ -4872,6 +4926,7 @@ impl Concierge {
                                 feedback,
                                 images,
                                 deadline,
+                                shared_channel: true,
                             },
                         )
                         .await;
@@ -4908,14 +4963,23 @@ impl Concierge {
             return true;
         }
         if is_public_support {
-            if let Some(refused) = self.refused_text(user_id, deadline).await {
-                let _ = tokio::time::timeout(
-                    CONCIERGE_DISCORD_IO_TIMEOUT,
-                    self.port
-                        .send_channel_v2(channel_id, v2_body(refused, Vec::new())),
-                )
-                .await;
-                return true;
+            match self.refusal(user_id, deadline).await {
+                Some(BrainRefusal::DailyLimit) => {
+                    let _ = tokio::time::timeout(
+                        CONCIERGE_DISCORD_IO_TIMEOUT,
+                        self.port.send_channel_v2(
+                            channel_id,
+                            v2_body(dl_brain::BRAIN_DAILY_LIMIT_TEXT, Vec::new()),
+                        ),
+                    )
+                    .await;
+                    return true;
+                }
+                Some(BrainRefusal::Withheld) => {
+                    self.dm_privacy_notice(user_id).await;
+                    return true;
+                }
+                None => {}
             }
             let _support_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
                 .await
@@ -4933,6 +4997,7 @@ impl Concierge {
                         feedback,
                         images,
                         deadline,
+                        shared_channel: true,
                     },
                 )
                 .await;
@@ -4953,6 +5018,7 @@ impl Concierge {
                     feedback,
                     images,
                     deadline,
+                    shared_channel: false,
                 },
             )
             .await;
@@ -5102,6 +5168,12 @@ impl Concierge {
             allow_personal_actions,
             response_components,
         );
+        if answer.withheld {
+            drop(stateful_turn);
+            return self
+                .deliver_withheld(channel_id, user_id, body, options, source)
+                .await;
+        }
         let unstored = |outcome| UnstoredAnswer {
             source,
             knowledge_hit,
@@ -5355,6 +5427,7 @@ impl Concierge {
         ) {
             mark_feedback_failed(binding.feedback);
         }
+        let withheld = matches!(result, Some(Err(dl_brain::BrainError::Withheld)));
         let (text, actions, hit, outcome) = match result {
             Some(Ok(dl_brain::ConversationReply::Answered { text, actions, .. }))
                 if !text.trim().is_empty() =>
@@ -5396,6 +5469,7 @@ impl Concierge {
             source: BRAIN_TASK_SOURCE,
             knowledge_hit: hit,
             outcome,
+            withheld,
         };
         log_concierge_answer_decision(route, &decision, question, history.is_some());
         decision
@@ -5464,6 +5538,11 @@ impl Concierge {
             allow_personal_actions,
             response_components,
         );
+        if decision.withheld {
+            return self
+                .deliver_withheld(channel_id, user_id, body, options, source)
+                .await;
+        }
         self.send_unstored_answer(
             channel_id,
             body,
@@ -7505,6 +7584,7 @@ struct AnswerDecision {
     source: &'static str,
     knowledge_hit: bool,
     outcome: ConciergeAnswerOutcome,
+    withheld: bool,
 }
 
 struct UnstoredAnswer {
@@ -9249,6 +9329,137 @@ mod tests {
         .expect("conversation count");
         assert_eq!(conversations, 0);
         assert_has_tour_components(&port.sent_channel_v2.lock().unwrap()[0]);
+    }
+
+    struct FixedPrivacy(Result<bool, String>);
+
+    #[async_trait::async_trait]
+    impl crate::brain_privacy::BrainPrivacyGate for FixedPrivacy {
+        async fn withheld(&self, _: u64) -> Result<bool, String> {
+            self.0.clone()
+        }
+    }
+
+    struct OptedOutCounter;
+
+    #[async_trait::async_trait]
+    impl crate::brain_daily_limit::DailyUseCounter for OptedOutCounter {
+        async fn take(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Result<dl_central_db::brain_usage::DailyUse, String> {
+            Ok(dl_central_db::brain_usage::DailyUse::OptedOut)
+        }
+    }
+
+    struct NoRoles;
+
+    #[async_trait::async_trait]
+    impl crate::brain_daily_limit::MemberRoleSource for NoRoles {
+        async fn roles(&self, _: u64) -> Option<Vec<u64>> {
+            None
+        }
+    }
+
+    fn privacy_gated_concierge(
+        privacy: Result<bool, String>,
+    ) -> (
+        Arc<Concierge>,
+        Arc<MockConciergePort>,
+        Arc<ScriptedBrain>,
+        u64,
+    ) {
+        let port = mock_port();
+        let config = test_config(true, &[]);
+        let guild_id = config.main_guild_id;
+        let _ = config.bot_user_id.set(4242);
+        let brain = ScriptedBrain::answering("Darf nicht ankommen");
+        let gated = crate::brain_privacy::PrivacyGatedAnswerer::wrap(
+            brain.clone(),
+            Arc::new(FixedPrivacy(privacy)),
+        );
+        let concierge = Concierge::brain_only(lazy_pool(), port.clone(), config, gated);
+        (concierge, port, brain, guild_id)
+    }
+
+    #[tokio::test]
+    async fn optout_hinweis_in_geteilten_kanaelen_nur_einmal_am_tag_per_dm() {
+        let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(true));
+        let notices = Arc::new(crate::brain_privacy::PrivacyNotices::default());
+        assert!(concierge.install_privacy_notices(notices.clone()));
+        for (channel_id, content) in [
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Wo stehen die Regeln?"),
+            (
+                PATE_REQUEST_CHANNEL_ID,
+                "<@4242> Wie finde ich einen Paten?",
+            ),
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Und die Ränge?"),
+        ] {
+            assert!(
+                concierge
+                    .handle_user_message(channel_id, Some(guild_id), 42, content)
+                    .await
+            );
+        }
+
+        assert_eq!(brain.call_count(), 0);
+        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
+        let dms = port.sent_dm_v2_bodies.lock().unwrap();
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].0, 42);
+        assert_eq!(sent_v2_content(&dms[0].1), dl_brain::BRAIN_OPTED_OUT_TEXT);
+        assert!(!notices.claim_today(42));
+    }
+
+    #[tokio::test]
+    async fn optout_aus_der_tageszaehlung_postet_nichts_in_serverfragen() {
+        let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(false));
+        concierge.install_daily_limit(Arc::new(crate::brain_daily_limit::BrainDailyLimit::new(
+            5,
+            Vec::new(),
+            Arc::new(OptedOutCounter),
+            Arc::new(NoRoles),
+        )));
+        *port.dm_fails.lock().unwrap() = true;
+        for _ in 0..2 {
+            assert!(
+                concierge
+                    .handle_user_message(
+                        SERVER_BOT_FRAGEN_CHANNEL_ID,
+                        Some(guild_id),
+                        42,
+                        "Wo stehen die Regeln?",
+                    )
+                    .await
+            );
+        }
+
+        assert_eq!(brain.call_count(), 0);
+        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
+        assert_eq!(*port.dm_attempts.lock().unwrap(), vec![42]);
+    }
+
+    #[tokio::test]
+    async fn unlesbarer_datenschutzstatus_fragt_das_brain_nicht() {
+        let (concierge, port, brain, guild_id) =
+            privacy_gated_concierge(Err("Datenbank weg".into()));
+        assert!(
+            concierge
+                .handle_user_message(
+                    SERVER_BOT_FRAGEN_CHANNEL_ID,
+                    Some(guild_id),
+                    42,
+                    "Wo stehen die Regeln?",
+                )
+                .await
+        );
+
+        assert_eq!(brain.call_count(), 0);
+        assert!(port.sent_dm_v2_bodies.lock().unwrap().is_empty());
+        let sent = port.sent_channel_v2.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_v2_content(&sent[0]), dl_brain::BRAIN_UNAVAILABLE_TEXT);
     }
 
     #[cfg(feature = "testing")]

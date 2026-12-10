@@ -1,12 +1,39 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
 use dl_brain::{
     AiAnswerer, BrainError, BrainOutcome, ConversationReply, DiscordAnswerTask,
     DiscordConversationRequest, DiscordQueryContext, UserDialog,
 };
 use sqlx::PgPool;
+
+const PRIVACY_CHECK_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub struct PrivacyNotices {
+    sent: Mutex<HashMap<u64, NaiveDate>>,
+}
+
+impl PrivacyNotices {
+    pub fn claim_today(&self, user_id: u64) -> bool {
+        self.claim(
+            user_id,
+            dl_central_db::brain_usage::usage_day(chrono::Utc::now()),
+        )
+    }
+
+    pub fn claim(&self, user_id: u64, day: NaiveDate) -> bool {
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sent.retain(|_, sent_day| *sent_day == day);
+        sent.insert(user_id, day).is_none()
+    }
+}
 
 #[async_trait]
 pub trait BrainPrivacyGate: Send + Sync {
@@ -46,15 +73,20 @@ impl PrivacyGatedAnswerer {
     }
 
     async fn admit(&self, user_id: u64) -> Result<(), BrainError> {
-        match self.gate.withheld(user_id).await {
+        let checked = tokio::time::timeout(PRIVACY_CHECK_BUDGET, self.gate.withheld(user_id))
+            .await
+            .unwrap_or_else(|_| Err("Frist für die Datenschutzprüfung abgelaufen".into()));
+        match checked {
             Ok(false) => Ok(()),
             Ok(true) => {
                 tracing::info!(user_id, "brain_privacy_withheld");
                 Err(BrainError::Withheld)
             }
             Err(error) => {
-                tracing::warn!(user_id, %error, "brain_privacy_unreadable_answering_anyway");
-                Ok(())
+                tracing::warn!(user_id, %error, "brain_privacy_unreadable_not_answering");
+                Err(BrainError::Backend(
+                    "Datenschutzstatus nicht lesbar, Brain nicht gefragt".into(),
+                ))
             }
         }
     }
@@ -158,5 +190,119 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         self.inner
             .answer_for_discord_with_read_access(question, user_id, allow_discord_reads)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingBrain(AtomicUsize);
+
+    #[async_trait]
+    impl AiAnswerer for CountingBrain {
+        async fn answer(&self, _question: &str) -> Result<BrainOutcome, BrainError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(BrainOutcome::NoAnswer)
+        }
+
+        async fn converse(
+            &self,
+            _request: &DiscordConversationRequest,
+        ) -> Result<ConversationReply, BrainError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ConversationReply::Silent)
+        }
+
+        async fn answer_for_discord(
+            &self,
+            _question: &str,
+            _user_id: u64,
+        ) -> Result<BrainOutcome, BrainError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(BrainOutcome::NoAnswer)
+        }
+    }
+
+    enum Gate {
+        Broken,
+        Hanging,
+        Withheld,
+        Open,
+    }
+
+    #[async_trait]
+    impl BrainPrivacyGate for Gate {
+        async fn withheld(&self, _user_id: u64) -> Result<bool, String> {
+            match self {
+                Self::Broken => Err("Datenbank weg".into()),
+                Self::Hanging => std::future::pending().await,
+                Self::Withheld => Ok(true),
+                Self::Open => Ok(false),
+            }
+        }
+    }
+
+    fn request() -> DiscordConversationRequest {
+        DiscordConversationRequest {
+            user_id: 7,
+            channel_id: 1,
+            guild_id: None,
+            task: dl_brain::DiscordConversation::Concierge {
+                question: "Frage".into(),
+                history: Vec::new(),
+                readable_channel_ids: BTreeSet::new(),
+            },
+            images: dl_brain::AttachedImages::default(),
+        }
+    }
+
+    async fn gated(gate: Gate) -> (Result<ConversationReply, BrainError>, usize) {
+        let brain = Arc::new(CountingBrain::default());
+        let answerer = PrivacyGatedAnswerer::wrap(brain.clone(), Arc::new(gate));
+        let result = answerer.converse(&request()).await;
+        let direct = answerer.answer_for_discord("Frage", 7).await;
+        assert_eq!(result.is_ok(), direct.is_ok());
+        (result, brain.0.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn unreadable_privacy_never_reaches_the_brain() {
+        let (result, calls) = gated(Gate::Broken).await;
+        assert!(matches!(result, Err(BrainError::Backend(_))));
+        assert_eq!(calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_privacy_check_fails_closed_within_its_budget() {
+        let started = tokio::time::Instant::now();
+        let (result, calls) = gated(Gate::Hanging).await;
+        assert!(matches!(result, Err(BrainError::Backend(_))));
+        assert_eq!(calls, 0);
+        assert!(started.elapsed() < PRIVACY_CHECK_BUDGET * 3);
+    }
+
+    #[tokio::test]
+    async fn only_a_positive_not_withheld_result_reaches_the_brain() {
+        let (result, calls) = gated(Gate::Withheld).await;
+        assert!(matches!(result, Err(BrainError::Withheld)));
+        assert_eq!(calls, 0);
+        let (result, calls) = gated(Gate::Open).await;
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn privacy_notice_goes_out_once_per_member_and_day() {
+        let notices = PrivacyNotices::default();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_default();
+        let next = day.succ_opt().unwrap_or_default();
+        assert!(notices.claim(1, day));
+        assert!(!notices.claim(1, day));
+        assert!(notices.claim(2, day));
+        assert!(notices.claim(1, next));
+        assert!(!notices.claim(1, next));
     }
 }
