@@ -83,9 +83,12 @@ Löschen, 24-h-Timeout und DM wurden von Hand erledigt.
 - Slot-Timings: Moderation 15 s pro Versuch, 40 s Deadline, 2 Versuche, Fallback claude_plan
   nach 20 s. Andere Slots: 20 s/40 s, bot_pate 45 s/100 s.
 - Modell der Moderations-Slots: `anthropic_api / claude-haiku-5-5` mit Fallback
-  `claude_plan / claude-haiku-5-5`. Das ist das bestehende, freigegebene Modellpaar des
-  Gateways (Brain-Slots), kein neues Modell. Die Moderation lief vorher auf Fireworks
-  (deepseek-flash für Text, Fireworks-Vision für Bilder).
+  `claude_plan / claude-haiku-5-5`. Das war eine eigene Wahl und ist NICHT freigegeben: für die
+  Moderation ist es ein Anbieter- und Kostenwechsel weg von Fireworks (deepseek-v4p1-flash für
+  Text und Bilder). Gate-Runde 2 sperrt deshalb. Siehe "Blocker: Modellwahl Moderation".
+- Vorschläge bei KI-Ausfall nur für BurstRate und AccountTakeover. Keyword, ImageMultichannel,
+  YoungAccountBurst und ForeignInvite werden bei Ausfall nicht vorgeschlagen, der Ausfall steht
+  als ERROR im Log (Analyzer und Verifier).
 
 ## Offene Entscheidung (nicht gebaut)
 
@@ -127,3 +130,48 @@ ein Slot in der Gateway-Config.
   Konfiguration (`DL_LLM_REQUEST_TIMEOUT_SECONDS_<USE_CASE>`, sonst Default der Fabrik).
   Bilddownloads nutzen denselben Timeout.
 - Übrige Treffer: 7, alle in `#[cfg(test)]` (Fake-Server-Tests), ausgenommen.
+
+## Gate-Runde 2 (BLOCK, Kritiker)
+
+Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
+
+- Klasse "Sanktion ohne KI, obwohl ein KI-Urteil vorliegt" (Befunde 2 und 4). Suchmuster:
+  jede Stelle, die `is_unavailable`, `ai_unavailable` oder das Platzhalter-Urteil
+  `parse_error` liest. Mitglieder:
+  - `content_analyzer.rs` `is_more_severe`: behoben, eine beantwortete Modalität schlägt die
+    ausgefallene.
+  - `content_analyzer.rs` `evaluate_behavior_trigger` (Verifier-Skip): unverändert richtig, er
+    greift nur noch, wenn keine Modalität antwortete.
+  - `moderation_verdict.rs` `ai_unavailable`: behoben, Verifier-Ausfall zählt nur bei einem
+    Schadensbefund des Analyzers. Neu `verification_missing` für Analyzer-Urteil ohne Schaden.
+  - `action_policy.rs` `decide_behavior`/`decide_behavior_without_ai`: behoben, siehe unten.
+  - `moderation_system.rs` `mark_heuristic_decision`: eigener Grund
+    "Prüf-KI nicht erreichbar, nur zur Sichtung" für `verification_missing`.
+  - Tests: `answered_modality_wins_over_a_failed_one`,
+    `failed_verifier_sanctions_only_when_the_analyzer_saw_high_damage`.
+- Klasse "Ausfall-Fallback wirkt auf jedes Signal" (Befund 7): `review_without_sanction` schlägt
+  nur BurstRate und AccountTakeover vor. Test `outage_proposes_only_for_burst_and_takeover_signals`.
+  Der Verifier loggt einen Ausfall jetzt als ERROR (`content_verifier.rs`).
+- Startinventar-Test (`aiglue.rs`): erwartet für die zwei Gateway-Use-Cases keine
+  Schlüsselwarnung mehr.
+
+### Nicht behoben, wartet auf die Modellwahl
+
+Befunde 1, 3, 5, 8, 9 (Modell/Anbieter/Kosten, geteilter Pool, Datenschutztext) und 6, 10
+(Betreiber-Settings `MOD_*_MODEL` und Log-Label) hängen an derselben Entscheidung.
+
+## Blocker: Modellwahl Moderation
+
+Fakt: der 412 vom 2026-12-10 war kontoweit ("Anbieter-Konto gesperrt oder Limit erreicht",
+Journal `deadlock-bot-rust` 01:47:47). Fireworks liefert damit auch hinter dem Gateway keine
+KI, bis die Abrechnung geklärt ist.
+
+- Option A: Haiku 5.5 über anthropic_api (so gebaut). Braucht Freigabe für Anbieter und
+  Kosten. Folgearbeit: eigener Provider-Eintrag mit eigener Concurrency statt des Brain-Pools,
+  Datenschutztext in `assets/regelwerk_texts.toml` anpassen, Settings `MOD_*_MODEL` und
+  Log-Label auf den Slot umstellen.
+- Option B: Fireworks-Provider im Gateway mit deepseek-v4p1-flash (freigegebenes Modell). Braucht
+  Bildweiterleitung im Gateway-Fireworks-Backend (`tool_chat/chat_backend.rs` lehnt Bilder ab)
+  und das Fireworks-Konto muss wieder laufen. Bis dahin entscheidet nur die Heuristik.
+- Option C: Moderation bleibt direkt auf Fireworks (Gateway-Teil zurückbauen), nur Heuristik,
+  Edit-Pfad und DM gehen live. KI bleibt bis zur Kontoklärung aus.
