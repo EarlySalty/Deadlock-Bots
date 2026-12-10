@@ -3709,7 +3709,7 @@ impl Concierge {
         }
     }
 
-    async fn dm_privacy_notice(&self, user_id: u64) {
+    async fn privacy_notice(&self, channel_id: u64, user_id: u64) {
         if !self.privacy_notices().claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
@@ -3724,6 +3724,21 @@ impl Concierge {
         .await;
         let sent = matches!(delivery, Ok(ConciergeDmDelivery::Sent { .. }));
         tracing::info!(user_id, sent, "brain_privacy_notice_dm");
+        if sent {
+            return;
+        }
+        let replied = matches!(
+            tokio::time::timeout(
+                CONCIERGE_DISCORD_IO_TIMEOUT,
+                self.port.send_channel_v2(
+                    channel_id,
+                    v2_body(dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT, Vec::new()),
+                ),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        tracing::info!(user_id, channel_id, replied, "brain_privacy_neutral_reply");
     }
 
     async fn deliver_withheld(
@@ -3748,7 +3763,7 @@ impl Concierge {
                 )
                 .await;
         }
-        self.dm_privacy_notice(user_id).await;
+        self.privacy_notice(channel_id, user_id).await;
         AnswerTerminal::without_answer(ConciergeAnswerOutcome::PrivacyStateless, source)
     }
 
@@ -4983,7 +4998,7 @@ impl Concierge {
                     return true;
                 }
                 Some(BrainRefusal::Withheld) => {
-                    self.dm_privacy_notice(user_id).await;
+                    self.privacy_notice(channel_id, user_id).await;
                     return true;
                 }
                 None => {}
@@ -9521,32 +9536,53 @@ mod tests {
         assert!(!notices.claim_today(42));
     }
 
+    fn assert_neutral_withheld_reply(port: &MockConciergePort, channel_id: u64) {
+        assert_eq!(*port.sent_channel_ids.lock().unwrap(), vec![channel_id]);
+        let sent = port.sent_channel_v2.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let text = sent_v2_content(&sent[0]);
+        assert_eq!(text, dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
+        let lower = text.to_lowercase();
+        for revealing in [
+            "opt-out",
+            "optout",
+            "opt-in",
+            "optin",
+            "abgemeldet",
+            "gelöscht",
+        ] {
+            assert!(!lower.contains(revealing), "{revealing} in {text}");
+        }
+    }
+
     #[tokio::test]
     async fn optout_hinweis_respektiert_den_globalen_dm_optout() {
         let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(true));
         port.dm_opted_out.lock().unwrap().insert(42);
-        for _ in 0..2 {
+        for (channel_id, content) in [
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Wo stehen die Regeln?"),
+            (
+                PATE_REQUEST_CHANNEL_ID,
+                "<@4242> Wie finde ich einen Paten?",
+            ),
+            (SERVER_BOT_FRAGEN_CHANNEL_ID, "Und die Ränge?"),
+        ] {
             assert!(
                 concierge
-                    .handle_user_message(
-                        SERVER_BOT_FRAGEN_CHANNEL_ID,
-                        Some(guild_id),
-                        42,
-                        "Wo stehen die Regeln?",
-                    )
+                    .handle_user_message(channel_id, Some(guild_id), 42, content)
                     .await
             );
         }
 
         assert_eq!(brain.call_count(), 0);
-        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
         assert!(port.sent_notice_dms.lock().unwrap().is_empty());
+        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID);
     }
 
     #[tokio::test]
-    async fn optout_aus_der_tageszaehlung_postet_nichts_in_serverfragen() {
+    async fn optout_aus_der_tageszaehlung_bekommt_bei_dm_fehler_eine_neutrale_antwort() {
         let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(false));
         concierge.install_daily_limit(Arc::new(crate::brain_daily_limit::BrainDailyLimit::new(
             5,
@@ -9569,9 +9605,9 @@ mod tests {
         }
 
         assert_eq!(brain.call_count(), 0);
-        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
+        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID);
     }
 
     #[tokio::test]

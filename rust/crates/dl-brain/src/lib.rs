@@ -133,6 +133,8 @@ pub const BRAIN_TIMEOUT_TEXT: &str =
 pub const BRAIN_DAILY_LIMIT_TEXT: &str =
     "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
 pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern.";
+pub const BRAIN_WITHHELD_NEUTRAL_TEXT: &str =
+    "Dazu kann ich dir hier nicht antworten. Schau mal in /datenschutz.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrainOutcome {

@@ -214,10 +214,28 @@ Tests:
 ## Open points
 
 - Change 1 is blocked on the Brain contract field described above (v2 Brain orchestrator).
-- An opted-out member who asks in a shared channel and has closed DMs gets no visible reaction at all. This is the integrator's decision (privacy over the visible-reply rule).
+- Resolved (user decision, see "Neutral fallback reply" below): an opted-out member whose notice DM cannot go out gets one neutral reply in the channel instead of nothing.
 - Brain knowledge pages (Deadlock-Brain `knowledge/public`) may still say that opted-out members get answers. That repo was off limits here; the v2 Brain owner should check.
 - The DM-only lookup (`core.dm_optout_lookup`) is my own choice to meet the brief's "no DM after the global DM opt-out". Plain `DmIntent::Reply` would also reach DM-opted-out members, as `DM_OPTOUT_CONFIRMATION` allows.
-- **Integrator decision:** a member who used the concierge opt-out button gets nothing in shared channels (#server-bot-fragen, Pate request, Patenschaft, public channels, mentions). That opt-out sets `bot.concierge_profiles.opted_out`, which is a DM opt-out source, so the notice DM is blocked by the brief's "no DM after the global DM opt-out" rule (proved by `echte_optout_wege_entscheiden_ueber_den_hinweis_dm`). Members who opted out via `/datenschutz` deletion do get the notice DM. Private surfaces (bot DM, own channels, FAQ chat, `/brain`) show the notice to everyone. Options: accept, or a neutral public reply that does not reveal the opt-out.
+- Resolved (user decision, see "Neutral fallback reply" below): a member who used the concierge opt-out button or the global DM opt-out gets the neutral channel reply once a day instead of nothing.
 - `deliver_requested_reply_dm` opens the DM channel before the claim, like `deliver_dm`, so a DM-opted-out member gets a DM channel opened but no message.
 - `core.dm_suppression_lookup` was replaced with the same semantics (it now calls `core.dm_optout_lookup`); the Twitch bot calls it too. `delta_privacy_cutover` 5/5 and `dm_suppression_startup` 1/1 pass with `--include-ignored`.
 - `origin/main` has moved past `40605f763`. Rebase only before merge.
+
+## Neutral fallback reply (user decision after gate round 3)
+
+When the notice DM cannot go out (DM opt-out from the concierge button or the global DM opt-out, closed DMs, a failed or timed-out send), the bot posts one neutral reply in the channel of the ask: "Dazu kann ich dir hier nicht antworten. Schau mal in /datenschutz." (`dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT`; `/datenschutz` is the registered command in `privacy_ui.rs`). The text does not reveal the privacy or opt-out status.
+
+- One slot per member and Berlin day (`PrivacyNotices::claim_today`, in memory). The DM and the neutral reply share it: the reply is sent only after the DM attempt of the same claim failed, so a member gets one of the two per day, never both.
+- Covered: modglue mention and reply to the bot (limit and gate layer), `!brain` in public and non-public channels, concierge #server-bot-fragen, Pate request and Patenschaft channels (`deliver_withheld` and the #server-bot-fragen limit layer). Non-addressed asks stay silent; they return before the notice.
+- No Brain call and nothing stored on this path. The 👀 reaction in non-public channels is removed before the notice, as before; public paths never add it.
+- Code: modglue `send_privacy_notice` (was `send_privacy_notice_dm`), concierge `privacy_notice` (was `dm_privacy_notice`).
+
+Tests:
+
+- `dl-bot` `modglue::gesperrter_hinweis_dm_wird_einmal_am_tag_zur_neutralen_antwort` (replaces `ein_gesperrter_hinweis_dm_bleibt_still`): notice DM blocked; an implicit follow-up stays silent and claims nothing; mention, `!brain` and a second mention on the same day give one DM attempt and exactly one neutral reply, no opt-out wording, no Brain call.
+- `dl-bot` `modglue::neutrale_antwort_nach_gesperrter_hinweis_dm_raeumt_die_augen_ab`: gate layer, mention and `!brain` in public and non-public channels: one neutral reply each, 👀 added and removed in non-public channels, none in public ones.
+- `dl-community` `concierge::optout_hinweis_respektiert_den_globalen_dm_optout`: DM opt-out, asks in #server-bot-fragen, Pate request and again #server-bot-fragen: one notice DM attempt, no DM delivered, one neutral reply in #server-bot-fragen only, no opt-out wording.
+- `dl-community` `concierge::optout_aus_der_tageszaehlung_bekommt_bei_dm_fehler_eine_neutrale_antwort` (was `..._postet_nichts_in_serverfragen`): limit-layer opt-out, DM failing, two asks: one neutral reply.
+
+Proof: `test-db-run dlcentral_test_optout_r4b -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 694 passed, dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain` clean.

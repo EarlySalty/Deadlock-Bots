@@ -1215,7 +1215,12 @@ impl BrainHandler {
         }
     }
 
-    async fn send_privacy_notice_dm(&self, user_id: u64, replies: &dyn BrainDirectReplyPort) {
+    async fn send_privacy_notice(
+        &self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+    ) {
+        let user_id = event.author_id;
         if !self.privacy_notices.claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
@@ -1228,6 +1233,17 @@ impl BrainHandler {
         .await
         .is_ok_and(|delivered| delivered.is_ok());
         tracing::info!(user_id, sent, "brain_privacy_notice_dm");
+        if sent {
+            return;
+        }
+        let neutral = brain_public_message_body(dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
+        let replied = replies.reply(event, &neutral).await.is_ok();
+        tracing::info!(
+            user_id,
+            channel_id = event.channel_id,
+            replied,
+            "brain_privacy_neutral_reply"
+        );
     }
 
     async fn handle_brain_question(
@@ -1240,7 +1256,7 @@ impl BrainHandler {
     ) {
         if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
             if refused == dl_brain::BrainOutcome::OptedOut {
-                self.send_privacy_notice_dm(event.author_id, replies).await;
+                self.send_privacy_notice(event, replies).await;
                 return;
             }
             let bodies = self.public_bodies_for_outcome(question, refused);
@@ -1257,7 +1273,7 @@ impl BrainHandler {
             .bounded_outcome_for_question(question, &context, deadline)
             .await;
         if outcome == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice_dm(event.author_id, replies).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         match &outcome {
@@ -1497,7 +1513,7 @@ impl BrainHandler {
         }
         let shared_channel = event.guild_id.is_some();
         if shared_channel && refused == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice_dm(event.author_id, replies).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         if feedback {
@@ -1546,7 +1562,7 @@ impl BrainHandler {
             if feedback {
                 let _ = replies.reaction(event, "👀", false).await;
             }
-            self.send_privacy_notice_dm(event.author_id, replies).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
@@ -6872,22 +6888,114 @@ mod tests {
         }
     }
 
+    async fn assert_one_neutral_reply(replies: &RecordingBrainReplies, channel_id: u64) {
+        let sent = replies.sent.lock().await;
+        let neutral: Vec<String> = sent
+            .iter()
+            .filter(|(channel, _, _)| *channel == channel_id)
+            .map(|(_, _, body)| brain_v2_text(body))
+            .filter(|text| text == dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT)
+            .collect();
+        assert_eq!(neutral.len(), 1);
+        for text in sent.iter().map(|(_, _, body)| brain_v2_text(body)) {
+            let lower = text.to_lowercase();
+            for revealing in [
+                "opt-out",
+                "optout",
+                "opt-in",
+                "optin",
+                "abgemeldet",
+                "gelöscht",
+            ] {
+                assert!(!lower.contains(revealing), "{revealing} in {text}");
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn ein_gesperrter_hinweis_dm_bleibt_still() {
+    async fn gesperrter_hinweis_dm_wird_einmal_am_tag_zur_neutralen_antwort() {
         let (handler, answerer, toggle) = privacy_toggled_handler();
-        toggle.opted_out.store(true, Ordering::SeqCst);
         let replies = RecordingBrainReplies {
             fail_notice_dms: true,
             ..Default::default()
         };
-        let mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
         handler
             .handle_message_event_with_replies(&mention, 42, &replies)
             .await;
-        assert!(replies.sent.lock().await.is_empty());
-        assert!(replies.reactions.lock().await.is_empty());
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+        assert_eq!(replies.sent.lock().await.len(), 1);
+
+        toggle.opted_out.store(true, Ordering::SeqCst);
+        let mut followup = test_message_event(Some(1), "Und danach?");
+        followup.message_id = 50;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &replies)
+            .await;
+        assert_eq!(replies.sent.lock().await.len(), 1);
+        assert!(replies.notice_dms.lock().await.is_empty());
+
+        mention.message_id = 60;
+        handler
+            .handle_message_event_with_replies(&mention, 42, &replies)
+            .await;
+        let mut command = test_message_event(Some(1), "!brain Welche Lanes gibt es?");
+        command.message_id = 61;
+        handler
+            .handle_message_event_with_replies(&command, 42, &replies)
+            .await;
+        mention.message_id = 62;
+        handler
+            .handle_message_event_with_replies(&mention, 42, &replies)
+            .await;
+
+        assert_eq!(answerer.calls.lock().await.len(), 1);
         assert_eq!(replies.notice_dms.lock().await.len(), 1);
-        assert!(answerer.calls.lock().await.is_empty());
+        assert_eq!(replies.sent.lock().await.len(), 2);
+        assert_eq!(replies.sent.lock().await[1].1, 60);
+        assert_one_neutral_reply(&replies, 1).await;
+        assert!(replies
+            .reactions
+            .lock()
+            .await
+            .iter()
+            .all(|(_, message_id, _, _)| *message_id < 50));
+    }
+
+    #[tokio::test]
+    async fn neutrale_antwort_nach_gesperrter_hinweis_dm_raeumt_die_augen_ab() {
+        let eyes = vec![
+            (1, 2, "👀".to_owned(), true),
+            (1, 2, "👀".to_owned(), false),
+        ];
+        for (content, private, expected_reactions) in [
+            ("<@42> Welche Lanes gibt es?", false, Vec::new()),
+            ("<@42> Welche Lanes gibt es?", true, eyes.clone()),
+            ("!brain Welche Lanes gibt es?", false, Vec::new()),
+            ("!brain Welche Lanes gibt es?", true, eyes.clone()),
+        ] {
+            let (handler, answerer, toggle) = privacy_toggled_handler();
+            toggle.opted_out.store(true, Ordering::SeqCst);
+            toggle.counter_fails.store(true, Ordering::SeqCst);
+            let replies = RecordingBrainReplies {
+                fail_notice_dms: true,
+                private,
+                ..Default::default()
+            };
+            let event = test_message_event(Some(1), content);
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+            assert!(answerer.calls.lock().await.is_empty());
+            assert_eq!(replies.notice_dms.lock().await.len(), 1);
+            assert_eq!(replies.sent.lock().await.len(), 1);
+            assert_one_neutral_reply(&replies, 1).await;
+            assert_eq!(
+                *replies.reactions.lock().await,
+                expected_reactions,
+                "{content} {private}"
+            );
+        }
     }
 
     #[tokio::test]
