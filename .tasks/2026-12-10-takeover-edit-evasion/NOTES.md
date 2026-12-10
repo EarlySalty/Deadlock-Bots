@@ -176,6 +176,11 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
   im Katalog als "Festgelegt im KI-Gateway, Slot ..." beschrieben; Log-Label des Text-Analyzers
   ist `dl_ai_gateway/moderation_text` (`dl_ai::gateway_model_label`).
 - Befund 8: Datenschutztext in `assets/regelwerk_texts.toml` angepasst.
+  Zwilling: der Button "Datenschutz" antwortet mit der Compile-Konstante
+  `REGELWERK_SECTION_DATENSCHUTZ` (`dl-bot/src/serversync/regelwerk_publish.rs`), nicht mit der
+  TOML. Beide Texte sind gleich angepasst; der Fireworks-AVV-Link bleibt, weil weitere
+  KI-Funktionen des Bots weiter über Fireworks laufen. Ein AVV-Dokument für Anthropic liegt
+  nicht vor (offener Punkt für den Betreiber).
 
 ## Modellwahl Moderation (entschieden: Option A)
 
