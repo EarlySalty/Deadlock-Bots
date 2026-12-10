@@ -3120,6 +3120,14 @@ impl dl_community::faq::FaqPort for FaqGlue {
             )
     }
 
+    async fn readable_channel_ids(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> std::collections::BTreeSet<u64> {
+        member_readable_channel_ids(&self.adapter, guild_id, user_id)
+    }
+
     async fn user_name(&self, user_id: u64) -> String {
         self.adapter
             .cache()

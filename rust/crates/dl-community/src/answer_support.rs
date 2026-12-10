@@ -367,7 +367,9 @@ pub(crate) mod test_brain {
             DiscordConversation::Concierge {
                 question, history, ..
             }
-            | DiscordConversation::Faq { question, history } => (question, history.as_slice()),
+            | DiscordConversation::Faq {
+                question, history, ..
+            } => (question, history.as_slice()),
             DiscordConversation::PassiveHelp { message, .. }
             | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
             DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),

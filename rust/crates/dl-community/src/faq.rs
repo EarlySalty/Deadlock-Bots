@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -670,6 +670,7 @@ pub trait FaqPort: Send + Sync {
         channel_id: u64,
         user_id: u64,
     ) -> bool;
+    async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
     async fn user_name(&self, user_id: u64) -> String;
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String>;
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
@@ -785,6 +786,22 @@ impl FaqChat {
         })
     }
 
+    async fn asker_readable_channels(
+        &self,
+        user_id: u64,
+        channel_id: u64,
+        guild_id: u64,
+    ) -> BTreeSet<u64> {
+        if !self
+            .port
+            .private_faq_channel_owned_by_user(guild_id, channel_id, user_id)
+            .await
+        {
+            return BTreeSet::new();
+        }
+        self.port.readable_channel_ids(guild_id, user_id).await
+    }
+
     async fn lookup_bound(
         &self,
         question: &str,
@@ -794,6 +811,9 @@ impl FaqChat {
         history: Vec<dl_brain::DialogEntry>,
         images: &dl_brain::AttachedImages,
     ) -> KnowledgeLookup {
+        let readable_channel_ids = self
+            .asker_readable_channels(user_id, channel_id, guild_id)
+            .await;
         let request = dl_brain::DiscordConversationRequest {
             user_id,
             channel_id,
@@ -801,6 +821,7 @@ impl FaqChat {
             task: dl_brain::DiscordConversation::Faq {
                 question: question.to_string(),
                 history,
+                readable_channel_ids,
             },
             images: images.clone(),
         };
@@ -2484,7 +2505,10 @@ mod tests {
         );
         let requests = brain.requests.lock().unwrap();
         assert_eq!((requests[0].user_id, requests[0].channel_id), (42, 100));
-        let dl_brain::DiscordConversation::Faq { question, history } = &requests[0].task else {
+        let dl_brain::DiscordConversation::Faq {
+            question, history, ..
+        } = &requests[0].task
+        else {
             panic!("FAQ-Aufgabe erwartet");
         };
         assert_eq!(question, "Wie mache ich das?");
@@ -2492,6 +2516,40 @@ mod tests {
         assert!(texts.contains(&"Wie finde ich einen Paten? PRIVATE_CANARY_äöüß"));
         assert!(!texts.iter().any(|text| text.contains("SYSTEM_CANARY")));
         assert!(!texts.iter().any(|text| text.contains("Fremdnutzer")));
+    }
+
+    #[tokio::test]
+    async fn faq_sends_the_readable_set_only_in_the_askers_own_channel() {
+        let brain = ScriptedBrain::answering("Antwort vom Brain");
+        let faq = FaqChat::brain_only(lazy_pool(), ticket_port(), brain.clone());
+        for (user_id, channel_id) in [(42, 100), (42, 101), (99, 100)] {
+            faq.lookup_bound(
+                "Was steht in <#7>?",
+                user_id,
+                channel_id,
+                1,
+                Vec::new(),
+                &Default::default(),
+            )
+            .await;
+        }
+        let sets: Vec<BTreeSet<u64>> = brain
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| match &request.task {
+                dl_brain::DiscordConversation::Faq {
+                    readable_channel_ids,
+                    ..
+                } => readable_channel_ids.clone(),
+                _ => panic!("FAQ-Aufgabe erwartet"),
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            vec![BTreeSet::from([7, 8]), BTreeSet::new(), BTreeSet::new()]
+        );
     }
 
     #[test]
@@ -2890,6 +2948,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&(guild_id, channel_id, user_id))
+        }
+        async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
+            BTreeSet::from([7, 8])
         }
         async fn user_name(&self, _u: u64) -> String {
             "U".to_string()
