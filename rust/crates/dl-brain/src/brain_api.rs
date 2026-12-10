@@ -157,10 +157,8 @@ impl BrainApiAnswerer {
         (user_questions, user_answers): (&[String], &[String]),
         max_units: usize,
     ) -> Result<BrainOutcome, BrainError> {
-        let Reads {
-            allowed: allow_discord_reads,
-            within,
-        } = reads;
+        let Reads { allowed, within } = reads;
+        let allow_discord_reads = allowed && within.is_none_or(|readable| !readable.is_empty());
         let user_id = asker.map(|(user_id, _)| user_id);
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == Some(0) {
             return Err(classified_backend_error("anfrage"));
@@ -190,7 +188,7 @@ impl BrainApiAnswerer {
                 query.answer_context = answer_context;
             }
             let response = match (user_id, within) {
-                (Some(user_id), Some(readable)) if allow_discord_reads && !readable.is_empty() => {
+                (Some(user_id), Some(readable)) if allow_discord_reads => {
                     self.client
                         .answer_for_discord_scoped(
                             &query,
@@ -1575,6 +1573,69 @@ mod tests {
             listener.accept().expect_err("Keine HTTP-Anfrage").kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[tokio::test]
+    async fn direct_answers_send_only_the_cached_readable_channels() {
+        for (within, readable_header, reads_disabled) in [
+            (
+                Some(BTreeSet::from([7, 8])),
+                Some("x-discord-readable-channels: 7,8"),
+                false,
+            ),
+            (Some(BTreeSet::new()), None, true),
+            (None, None, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
+            let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("Testanfrage");
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("Testanfrage lesen");
+                    if read == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                String::from_utf8_lossy(&seen).to_ascii_lowercase()
+            });
+            let answerer = BrainApiAnswerer::new(
+                &endpoint,
+                "fixture-brain-bearer",
+                Duration::from_secs(3),
+                "discord-readable".into(),
+                BTreeSet::from(["bot.public".into()]),
+            )
+            .expect("Testconsumer");
+            let _ = answerer
+                .answer_for_discord_with_history(
+                    "Was steht in #regeln?",
+                    &DiscordQueryContext {
+                        user_id: 3,
+                        allow_discord_reads: true,
+                        readable_channel_ids: within,
+                        answer_context: None,
+                        images: crate::AttachedImages::default(),
+                    },
+                    &crate::UserDialog::bounded(&[], "Was steht in #regeln?"),
+                )
+                .await;
+            let headers = server.join().expect("Testserver");
+            assert!(headers.contains("x-discord-user-id: 3"));
+            assert_eq!(
+                headers.contains("x-discord-readable-channels"),
+                readable_header.is_some()
+            );
+            if let Some(expected) = readable_header {
+                assert!(headers.contains(expected));
+            }
+            assert_eq!(
+                headers.contains("x-discord-read-access: disabled"),
+                reads_disabled
+            );
+        }
     }
 
     #[tokio::test]
