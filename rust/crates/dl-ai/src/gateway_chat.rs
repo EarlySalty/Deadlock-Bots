@@ -22,6 +22,10 @@ const MAX_GATEWAY_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const GATEWAY_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
+pub fn gateway_model_label(slot: &str) -> String {
+    format!("{GATEWAY_PROVIDER_LABEL}/{slot}")
+}
+
 pub fn gateway_base_url(lookup: &impl Fn(&str) -> Option<String>) -> String {
     lookup(GATEWAY_URL_KEY)
         .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -135,7 +139,7 @@ impl ChatProvider for GatewayChatProvider {
     }
 
     fn effective_model(&self, _params: &ChatParams) -> Option<String> {
-        Some(format!("{GATEWAY_PROVIDER_LABEL}/{}", self.slot))
+        Some(gateway_model_label(&self.slot))
     }
 }
 
@@ -345,7 +349,7 @@ pub fn gateway_vision_from_lookup(
     timeout: Duration,
 ) -> (Arc<dyn VisionGenerator>, String) {
     let client = GatewayVisionClient::new(gateway_base_url(&lookup), slot, timeout);
-    (client, format!("{GATEWAY_PROVIDER_LABEL}/{slot}"))
+    (client, gateway_model_label(slot))
 }
 
 #[cfg(test)]

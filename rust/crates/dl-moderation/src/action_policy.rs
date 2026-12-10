@@ -148,7 +148,7 @@ impl ActionPolicy {
         }
 
         if verdict.verification_missing() {
-            return self.review_without_sanction(signal);
+            return self.review_without_sanction();
         }
 
         if signal.trigger_type == BehaviorTriggerType::AccountTakeover {
@@ -212,16 +212,12 @@ impl ActionPolicy {
                 timeout_minutes: self.config.timeout_minutes,
             };
         }
-        self.review_without_sanction(signal)
+        self.review_without_sanction()
     }
 
-    fn review_without_sanction(&self, signal: &BehaviorSignal) -> PolicyDecision {
-        if signal.trigger_type == BehaviorTriggerType::Keyword {
-            PolicyDecision::Ignore
-        } else {
-            PolicyDecision::Proposal {
-                timeout_minutes: self.config.behavior_proposal_timeout_minutes,
-            }
+    fn review_without_sanction(&self) -> PolicyDecision {
+        PolicyDecision::Proposal {
+            timeout_minutes: self.config.behavior_proposal_timeout_minutes,
         }
     }
 }
@@ -623,22 +619,12 @@ mod tests {
     }
 
     #[test]
-    fn outage_proposes_every_signal_except_a_keyword_hit() {
+    fn outage_proposes_every_signal_including_a_keyword_hit() {
         let policy = ActionPolicy::new(ActionPolicyConfig::default());
         let unavailable = unavailable_verdict();
         let other = verifier_failed(ModerationCategory::Other);
-        let keyword = behavior_signal(
-            BehaviorTriggerType::Keyword,
-            BehaviorActionHint::Proposal,
-            false,
-        );
-        for verdict in [&unavailable, &other] {
-            assert_eq!(
-                policy.decide_combined(Some(verdict), Some(&keyword)),
-                PolicyDecision::Ignore
-            );
-        }
         for trigger in [
+            BehaviorTriggerType::Keyword,
             BehaviorTriggerType::BurstRate,
             BehaviorTriggerType::ImageMultichannel,
             BehaviorTriggerType::YoungAccountBurst,

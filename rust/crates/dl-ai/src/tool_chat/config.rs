@@ -372,4 +372,21 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
             assert!(slot.deadline_ms.is_some_and(|ms| ms < 300_000), "{name}");
         }
     }
+
+    #[test]
+    fn shipped_moderation_slots_do_not_queue_behind_brain_on_the_api() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        let config = GatewayConfig::parse(shipped).expect("shipped config");
+        let brain_provider = &config.slots["brain_answer"].provider;
+        for name in ["moderation_text", "moderation_verify", "moderation_image"] {
+            let slot = &config.slots[name];
+            assert_ne!(&slot.provider, brain_provider, "{name}");
+            assert_eq!(
+                config.providers[&slot.provider].kind,
+                ProviderKind::AnthropicApi,
+                "{name}"
+            );
+            assert_eq!(slot.model, "claude-haiku-5-5", "{name}");
+        }
+    }
 }

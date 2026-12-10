@@ -24,6 +24,14 @@ base_url = "https://api.anthropic.com/v1"
 api_key_env = "ANTHROPIC_API_KEY"
 request_timeout_ms = 120000
 
+[providers.anthropic_moderation]
+kind = "anthropic_api"
+concurrency = 4
+queue_timeout_ms = 20000
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+request_timeout_ms = 60000
+
 [slots.brain_answer]
 provider = "anthropic_api"
 model = "claude-haiku-5-5"
@@ -45,7 +53,7 @@ deadline_ms = 240000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
 
 [slots.moderation_text]
-provider = "anthropic_api"
+provider = "anthropic_moderation"
 model = "claude-haiku-5-5"
 timeout_ms = 15000
 max_tokens = 4096
@@ -55,7 +63,7 @@ deadline_ms = 40000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
 
 [slots.moderation_verify]
-provider = "anthropic_api"
+provider = "anthropic_moderation"
 model = "claude-haiku-5-5"
 timeout_ms = 15000
 max_tokens = 4096
@@ -65,7 +73,7 @@ deadline_ms = 40000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
 
 [slots.moderation_image]
-provider = "anthropic_api"
+provider = "anthropic_moderation"
 model = "claude-haiku-5-5"
 timeout_ms = 15000
 max_tokens = 4096

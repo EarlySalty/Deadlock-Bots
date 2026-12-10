@@ -25,7 +25,7 @@ wegweiser = """**🧭 Schnell zurechtfinden**
 datenschutz = """**🔒 Datenschutz & KI-Moderation**
 
 **Moderation & KI**
-Nachrichten in moderierten Kanälen werden automatisch auf Regelverstöße geprüft. Dazu wird der Nachrichtentext an externe KI-Dienstleister (u. a. Fireworks AI) übermittelt. Diese verarbeiten die Inhalte nur zur Analyse in unserem Auftrag und trainieren damit keine KI-Modelle.
+Nachrichten in moderierten Kanälen werden automatisch auf Regelverstöße geprüft. Fällt eine Nachricht auf, gehen ihr Text und angehängte Bilder zur Prüfung an Claude, den KI-Dienst von Anthropic.
 
 **Speicherung**
 Normale Nachrichten werden nicht gespeichert, nur im Moment geprüft. Nur bei einem Verstoß speichern wir einen Moderationsfall (Inhalt, User-ID, Zeitpunkt, Ergebnis). Der Nachrichteninhalt wird nach 90 Tagen automatisch gelöscht.

@@ -82,14 +82,20 @@ Löschen, 24-h-Timeout und DM wurden von Hand erledigt.
   Takeover werden nur vorgeschlagen.
 - Slot-Timings: Moderation 15 s pro Versuch, 40 s Deadline, 2 Versuche, Fallback claude_plan
   nach 20 s. Andere Slots: 20 s/40 s, bot_pate 45 s/100 s.
-- Modell der Moderations-Slots: `anthropic_api / claude-haiku-5-5` mit Fallback
-  `claude_plan / claude-haiku-5-5`. Das war eine eigene Wahl und ist NICHT freigegeben: für die
-  Moderation ist es ein Anbieter- und Kostenwechsel weg von Fireworks (deepseek-v4p1-flash für
-  Text und Bilder). Gate-Runde 2 sperrt deshalb. Siehe "Blocker: Modellwahl Moderation".
-- Vorschläge bei KI-Ausfall für jedes Signal außer Keyword. Ein Keyword-Treffer (einzelnes Wort
-  wie "bonus") wird bei Ausfall nicht vorgeschlagen, damit der Mod-Kanal nicht geflutet wird; der
-  Ausfall steht als ERROR im Log (Analyzer und Verifier). Das weicht vom Auftrag "Provider-Fehler
-  nie zu Ignore" ab und braucht die Entscheidung des Koordinators.
+- Eigener Provider-Pool `anthropic_moderation` (concurrency 4, Queue-Timeout 20 s,
+  Request-Timeout 60 s), getrennt vom Brain-Pool `anthropic_api`.
+- Datenschutztext nennt Anthropic (Claude), Text und Bilder bei auffälligen Nachrichten. Die
+  frühere Aussage "trainieren damit keine KI-Modelle" ist entfallen: über den Fallback
+  `claude_plan` (Abo-CLI) ist sie nicht technisch belegbar.
+
+## Nutzerentscheidungen (2026-12-10)
+
+- Modell: Option A freigegeben. Moderations-Slots laufen über `claude-haiku-5-5` per
+  `anthropic_api` mit Fallback `claude_plan`.
+- Ohne KI-Urteil geht jeder Heuristik- oder Keyword-Treffer als Vorschlag an die Mods, wie
+  zuvor (Wortlaut: "Wie vorher, ohne KI immer an die Mods und auf Heuristik basierend"). Der
+  starke Takeover setzt weiterhin selbst einen Timeout. Damit ist Gate-Befund 7 per
+  Nutzerentscheidung beantwortet, nicht per Unterdrückung.
 
 ## Offene Entscheidung (nicht gebaut)
 
@@ -107,8 +113,6 @@ Umzug ins Gateway braucht es eine Modellwahl, die noch nicht freigegeben ist:
 
 Der Code ist dafür vorbereitet: `default_provider_for` in `dl-ai/src/chat_provider.rs` plus je
 ein Slot in der Gateway-Config.
-- `concurrency = 4` beim Provider anthropic_api bleibt unverändert. Unter Last teilen sich
-  Moderation und Brain diese 4 Plätze. Wenn Queue-Timeouts auftauchen, ist das zu prüfen.
 - Edits werden vollständig moderiert, auch Text-Edits. Ein Edit einer bereits geahndeten
   Nachricht kann einen zweiten Case erzeugen.
 
@@ -120,6 +124,11 @@ ein Slot in der Gateway-Config.
 2. Danach dl-bot deployen und neu starten.
 3. Live-Prüfung: Log `dl_ai_gateway/<slot>` bei einer Moderationsentscheidung. Im
    Gateway-Ledger erscheinen die Slots `moderation_text` und `moderation_image`.
+4. Der Release-Weg `rust/bin/dl-bot/examples/install_discord_release.rs` installiert die
+   Gateway-Config nach `~/.config/deadlock-bots/dl-ai-gateway.toml` und baut beide Binaries aus
+   demselben Stand. Der neue Provider nutzt denselben `ANTHROPIC_API_KEY` wie der Brain-Pool,
+   es braucht keinen neuen Schlüssel.
+5. Der neue Datenschutztext wird erst sichtbar, wenn `/serversync/regelwerk-apply` läuft.
 
 ## Gate-Runde 1 (BLOCK, mechanisch)
 
@@ -152,20 +161,23 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
     "Prüf-KI nicht erreichbar, nur zur Sichtung" für `verification_missing`.
   - Tests: `answered_modality_wins_over_a_failed_one`,
     `failed_verifier_sanctions_only_when_the_analyzer_saw_high_damage`.
-- Klasse "Ausfall-Fallback wirkt auf jedes Signal" (Befund 7): `review_without_sanction` lässt
-  nur Keyword-Treffer fallen. ImageMultichannel ist die Bilderwelle unter der Takeover-Schwelle und
-  YoungAccountBurst der Burst junger Konten, beide bleiben Vorschläge. Test
-  `outage_proposes_every_signal_except_a_keyword_hit`.
-  Der Verifier loggt einen Ausfall jetzt als ERROR (`content_verifier.rs`).
+- Befund 7 (Vorschlagsflut bei Keyword-Treffern im Ausfall): per Nutzerentscheidung beantwortet,
+  jeder Treffer bleibt ein Vorschlag. Test `outage_proposes_every_signal_including_a_keyword_hit`.
+  Der Verifier loggt einen Ausfall als ERROR (`content_verifier.rs`).
 - Startinventar-Test (`aiglue.rs`): erwartet für die zwei Gateway-Use-Cases keine
   Schlüsselwarnung mehr.
 
-### Nicht behoben, wartet auf die Modellwahl
+### Nach der Nutzerentscheidung behoben
 
-Befunde 1, 3, 5, 8, 9 (Modell/Anbieter/Kosten, geteilter Pool, Datenschutztext) und 6, 10
-(Betreiber-Settings `MOD_*_MODEL` und Log-Label) hängen an derselben Entscheidung.
+- Befunde 1, 5, 9 (Modell/Anbieter/Kosten): Option A freigegeben.
+- Befund 3 (geteilter Pool): eigener Provider `anthropic_moderation`, Test
+  `shipped_moderation_slots_do_not_queue_behind_brain_on_the_api`.
+- Befunde 6, 10: Settings `runtime.ai.moderation_*_model` und `llm.use_cases.moderation_*`
+  im Katalog als "Festgelegt im KI-Gateway, Slot ..." beschrieben; Log-Label des Text-Analyzers
+  ist `dl_ai_gateway/moderation_text` (`dl_ai::gateway_model_label`).
+- Befund 8: Datenschutztext in `assets/regelwerk_texts.toml` angepasst.
 
-## Blocker: Modellwahl Moderation
+## Modellwahl Moderation (entschieden: Option A)
 
 Fakt: der 412 vom 2026-12-10 war kontoweit ("Anbieter-Konto gesperrt oder Limit erreicht",
 Journal `deadlock-bot-rust` 01:47:47). Fireworks liefert damit auch hinter dem Gateway keine

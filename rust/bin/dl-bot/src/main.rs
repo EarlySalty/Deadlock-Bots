@@ -1120,11 +1120,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let moderation_text_analyze_client =
         chat_text_generator(dl_ai::LlmUseCase::ModerationText, true);
-    let moderation_text_analyze_model = model_from_lookup(
-        env,
-        "MOD_TEXT_ANALYZE_MODEL",
-        dl_ai::DEFAULT_FIREWORKS_MODEL,
-    );
+    let moderation_text_analyze_model =
+        dl_ai::gateway_model_label(dl_ai::LlmUseCase::ModerationText.as_str());
     let moderation_image_analyze_client = Some(moderation_vision_client(
         env,
         dl_ai::MODERATION_IMAGE_SLOT,
@@ -1421,8 +1418,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         dl_bridges::steam::SteamBotClient::from_env(operating_value),
     );
 
-    // Moderation (6) — Review-Buttons brauchen den Router, Scan ist gateway-gated.
-    // Text-Analyze laeuft ueber Fireworks, Bild-Analyze und Verify ueber OpenAI nano.
     let moderator = match (
         moderation_text_analyze_client.clone(),
         moderation_image_analyze_client.clone(),
