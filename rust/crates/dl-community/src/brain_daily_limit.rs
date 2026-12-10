@@ -1,0 +1,194 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use dl_central_db::brain_usage::{self, DailyUse, UsageSubject};
+use dl_core::runtime_config::{self, AiOptions};
+use sqlx::PgPool;
+
+#[async_trait]
+pub trait DailyUseCounter: Send + Sync {
+    async fn take(&self, user_id: u64, limit: u64) -> Result<DailyUse, String>;
+}
+
+#[async_trait]
+pub trait MemberRoleSource: Send + Sync {
+    async fn roles(&self, user_id: u64) -> Option<Vec<u64>>;
+}
+
+pub struct PgDailyUseCounter {
+    pool: PgPool,
+}
+
+impl PgDailyUseCounter {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl DailyUseCounter for PgDailyUseCounter {
+    async fn take(&self, user_id: u64, limit: u64) -> Result<DailyUse, String> {
+        brain_usage::take_daily_use(
+            &self.pool,
+            UsageSubject::DiscordUser(user_id),
+            brain_usage::usage_day(chrono::Utc::now()),
+            limit,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DailyAdmission {
+    Answer,
+    Exhausted,
+}
+
+pub struct BrainDailyLimit {
+    default_limit: u64,
+    role_limits: Vec<(u64, u64)>,
+    counter: Arc<dyn DailyUseCounter>,
+    roles: Arc<dyn MemberRoleSource>,
+}
+
+impl BrainDailyLimit {
+    pub fn new(
+        default_limit: u64,
+        role_limits: Vec<(u64, u64)>,
+        counter: Arc<dyn DailyUseCounter>,
+        roles: Arc<dyn MemberRoleSource>,
+    ) -> Self {
+        Self {
+            default_limit,
+            role_limits,
+            counter,
+            roles,
+        }
+    }
+
+    pub fn from_options(
+        options: &AiOptions,
+        counter: Arc<dyn DailyUseCounter>,
+        roles: Arc<dyn MemberRoleSource>,
+    ) -> Self {
+        let default_limit = options
+            .brain_daily_user_limit
+            .unwrap_or(runtime_config::BRAIN_DAILY_DEFAULT_USER_LIMIT);
+        let role_limits = options
+            .brain_daily_role_limits
+            .iter()
+            .flatten()
+            .filter_map(|entry| runtime_config::parse_brain_daily_role_limit(entry))
+            .map(|(role, limit)| (role, to_u64(limit)))
+            .collect();
+        Self::new(to_u64(default_limit), role_limits, counter, roles)
+    }
+
+    pub async fn admit(&self, user_id: u64) -> DailyAdmission {
+        let limit = self.limit_for(user_id).await;
+        match self.counter.take(user_id, limit).await {
+            Ok(DailyUse::Exhausted) => DailyAdmission::Exhausted,
+            Ok(DailyUse::Counted { .. } | DailyUse::Uncounted) => DailyAdmission::Answer,
+            Err(error) => {
+                tracing::warn!(user_id, %error, "brain_daily_limit_unavailable_answering_anyway");
+                DailyAdmission::Answer
+            }
+        }
+    }
+
+    async fn limit_for(&self, user_id: u64) -> u64 {
+        if self.role_limits.is_empty() {
+            return self.default_limit;
+        }
+        let Some(roles) = self.roles.roles(user_id).await else {
+            tracing::warn!(user_id, "brain_daily_limit_roles_unknown_using_default");
+            return self.default_limit;
+        };
+        self.role_limits
+            .iter()
+            .filter(|(role, _)| roles.contains(role))
+            .map(|(_, limit)| *limit)
+            .fold(self.default_limit, u64::max)
+    }
+}
+
+fn to_u64(limit: usize) -> u64 {
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Counted(Mutex<HashMap<u64, u64>>);
+
+    #[async_trait]
+    impl DailyUseCounter for Counted {
+        async fn take(&self, user_id: u64, limit: u64) -> Result<DailyUse, String> {
+            let mut used = self.0.lock().map_err(|error| error.to_string())?;
+            let used = used.entry(user_id).or_default();
+            if *used >= limit {
+                return Ok(DailyUse::Exhausted);
+            }
+            *used += 1;
+            Ok(DailyUse::Counted { used: *used })
+        }
+    }
+
+    struct Broken;
+
+    #[async_trait]
+    impl DailyUseCounter for Broken {
+        async fn take(&self, _: u64, _: u64) -> Result<DailyUse, String> {
+            Err("Datenbank weg".into())
+        }
+    }
+
+    struct Roles(HashMap<u64, Vec<u64>>);
+
+    #[async_trait]
+    impl MemberRoleSource for Roles {
+        async fn roles(&self, user_id: u64) -> Option<Vec<u64>> {
+            self.0.get(&user_id).cloned()
+        }
+    }
+
+    async fn answered(limit: &BrainDailyLimit, user_id: u64, asks: usize) -> usize {
+        let mut answered = 0;
+        for _ in 0..asks {
+            if limit.admit(user_id).await == DailyAdmission::Answer {
+                answered += 1;
+            }
+        }
+        answered
+    }
+
+    #[tokio::test]
+    async fn highest_matching_role_limit_wins_and_others_keep_the_default() {
+        let roles = Roles(HashMap::from([(1, vec![10, 20]), (2, vec![30])]));
+        let limit = BrainDailyLimit::new(
+            2,
+            vec![(10, 4), (20, 6), (30, 1)],
+            Arc::new(Counted::default()),
+            Arc::new(roles),
+        );
+        assert_eq!(answered(&limit, 1, 10).await, 6);
+        assert_eq!(answered(&limit, 2, 10).await, 2);
+        assert_eq!(answered(&limit, 3, 10).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_broken_counter_still_answers() {
+        let limit = BrainDailyLimit::new(
+            1,
+            Vec::new(),
+            Arc::new(Broken),
+            Arc::new(Roles(HashMap::new())),
+        );
+        assert_eq!(answered(&limit, 5, 3).await, 3);
+    }
+}

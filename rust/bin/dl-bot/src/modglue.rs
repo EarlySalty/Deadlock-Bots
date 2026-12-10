@@ -29,13 +29,11 @@ const MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
 const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
-const BRAIN_DAILY_LIMIT: &str =
-    "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
+const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
 const BRAIN_PRIVATE_HELP: &str = "Private Fragen kann ich gerade nicht sicher beantworten. Für persönliche Hilfe öffne ein Ticket in <#1459628609705738539>. Allgemeine Fragen zum Server kannst du in <#1426220702054355077> stellen, ohne persönliche Angaben.";
-const BRAIN_SLASH_NO_ANSWER: &str = "Dazu habe ich gerade keine gesicherte Antwort.";
 const BRAIN_EMBED_FOOTER: &str = "Deadlock Brain";
 const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
@@ -241,7 +239,8 @@ fn format_review_build_receipt(
 pub struct BrainHandler {
     pub adapter: Arc<DiscordAdapter>,
     pub config: Arc<dl_brain::BrainConfig>,
-    pub cooldowns: Arc<dl_brain::BrainCooldowns>,
+    pub daily_limit: Arc<dl_community::brain_daily_limit::BrainDailyLimit>,
+    pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
     pub channel_allowlist: Option<HashSet<u64>>,
     pub all_guild_channels: bool,
@@ -295,7 +294,6 @@ impl BrainMessageOwner for MentionOwner {
 #[derive(Default)]
 pub struct BrainConversations {
     entries: HashMap<(u64, u64, u64), BrainConversation>,
-    pending: HashMap<(u64, u64, u64), Weak<()>>,
 }
 
 struct BrainTurn {
@@ -317,21 +315,11 @@ impl BrainConversations {
         });
     }
 
-    fn begin(&mut self, key: (u64, u64, u64), empty: bool, now: Instant) -> Option<Arc<()>> {
+    fn implicit_open(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
         self.prune(now);
-        self.pending.retain(|_, work| work.strong_count() > 0);
-        let pending = self.pending.get(&key).and_then(Weak::upgrade);
-        let implicit_open = self
-            .entries
+        self.entries
             .get(&key)
-            .is_some_and(|entry| entry.implicit_closed_at.is_none());
-        if empty && (pending.is_some() || implicit_open) {
-            return None;
-        }
-        // Each answer task holds the token until it ends, including on cancellation.
-        let pending = pending.unwrap_or_else(|| Arc::new(()));
-        self.pending.insert(key, Arc::downgrade(&pending));
-        Some(pending)
+            .is_some_and(|entry| entry.implicit_closed_at.is_none())
     }
 
     fn history(
@@ -999,6 +987,14 @@ fn guide_question(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
             .any(|start| text.starts_with(start)))
 }
 
+fn brain_failure_text(outcome: &dl_brain::BrainOutcome) -> &'static str {
+    if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
+        dl_brain::BRAIN_UNAVAILABLE_TEXT
+    } else {
+        dl_brain::BRAIN_NO_ANSWER_TEXT
+    }
+}
+
 fn direct_brain_reply_body(event: &dl_discord::MessageEvent, text: &str) -> Map<String, Value> {
     let mut body = brain_public_message_body(text);
     body.insert(
@@ -1066,23 +1062,24 @@ impl BrainHandler {
                 .unwrap_or(false)
     }
 
+    fn answer_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.answer_timeout
+    }
+
+    async fn daily_limit_exhausted(&self, user_id: u64) -> bool {
+        self.daily_limit.admit(user_id).await
+            == dl_community::brain_daily_limit::DailyAdmission::Exhausted
+    }
+
     async fn outcome_for_question(
         &self,
         question: &str,
         mut context: dl_brain::DiscordQueryContext,
         guild_id: u64,
+        deadline: tokio::time::Instant,
     ) -> Option<dl_brain::BrainOutcome> {
-        let channel_id = context.asked_in_channel_id.unwrap_or_default();
-        match self
-            .cooldowns
-            .reserve_discord(context.user_id, channel_id)
-            .await
-        {
-            dl_brain::DiscordReservation::Accepted => {}
-            dl_brain::DiscordReservation::DailyLimit => {
-                return Some(dl_brain::BrainOutcome::DailyLimit)
-            }
-            dl_brain::DiscordReservation::Suppressed => return None,
+        if self.daily_limit_exhausted(context.user_id).await {
+            return Some(dl_brain::BrainOutcome::DailyLimit);
         }
         if context.allow_discord_reads {
             context.readable_channel_ids = crate::asker_scope::askers_readable_channels(
@@ -1093,21 +1090,27 @@ impl BrainHandler {
             )
             .await;
         }
-        Some(self.reserved_outcome_for_question(question, &context).await)
+        self.bounded_outcome_for_question(question, &context, deadline)
+            .await
     }
 
-    async fn reserved_outcome_for_question(
+    async fn bounded_outcome_for_question(
         &self,
         question: &str,
         context: &dl_brain::DiscordQueryContext,
-    ) -> dl_brain::BrainOutcome {
-        dl_brain::answer_discord_query_with_context(
-            question,
-            self.config.max_question_len,
-            self.answerer.as_ref(),
-            context,
+        deadline: tokio::time::Instant,
+    ) -> Option<dl_brain::BrainOutcome> {
+        tokio::time::timeout_at(
+            deadline,
+            dl_brain::answer_discord_query_with_context(
+                question,
+                self.config.max_question_len,
+                self.answerer.as_ref(),
+                context,
+            ),
         )
         .await
+        .ok()
     }
 
     fn public_bodies_for_outcome(
@@ -1123,7 +1126,6 @@ impl BrainHandler {
             dl_brain::BrainOutcome::DailyLimit => {
                 vec![brain_public_message_body(BRAIN_DAILY_LIMIT)]
             }
-            dl_brain::BrainOutcome::Cooldown { .. } => Vec::new(),
             dl_brain::BrainOutcome::Answer(answer) => {
                 brain_answer_embed_body(question, &answer, self.emoji_index.as_ref())
                     .into_iter()
@@ -1135,12 +1137,21 @@ impl BrainHandler {
         }
     }
 
-    fn public_body_for_outcome(
+    fn visible_public_bodies(
         &self,
         question: &str,
-        outcome: dl_brain::BrainOutcome,
-    ) -> Option<Map<String, Value>> {
-        self.public_bodies_for_outcome(question, outcome).pop()
+        outcome: Option<dl_brain::BrainOutcome>,
+    ) -> Vec<Map<String, Value>> {
+        let Some(outcome) = outcome else {
+            return vec![brain_public_message_body(dl_brain::BRAIN_TIMEOUT_TEXT)];
+        };
+        let fallback = brain_failure_text(&outcome);
+        let bodies = self.public_bodies_for_outcome(question, outcome);
+        if bodies.is_empty() {
+            vec![brain_public_message_body(fallback)]
+        } else {
+            bodies
+        }
     }
 
     async fn send_public_bodies(
@@ -1163,23 +1174,16 @@ impl BrainHandler {
         mut context: dl_brain::DiscordQueryContext,
         question: &str,
         replies: &dyn BrainDirectReplyPort,
+        deadline: tokio::time::Instant,
     ) {
-        match self
-            .cooldowns
-            .reserve_discord(context.user_id, event.channel_id)
-            .await
-        {
-            dl_brain::DiscordReservation::Accepted => {}
-            dl_brain::DiscordReservation::DailyLimit => {
-                self.send_public_bodies(
-                    event,
-                    replies,
-                    &[brain_public_message_body(BRAIN_DAILY_LIMIT)],
-                )
-                .await;
-                return;
-            }
-            dl_brain::DiscordReservation::Suppressed => return,
+        if self.daily_limit_exhausted(context.user_id).await {
+            self.send_public_bodies(
+                event,
+                replies,
+                &[brain_public_message_body(BRAIN_DAILY_LIMIT)],
+            )
+            .await;
+            return;
         }
         if question.trim().is_empty() && context.images.is_empty() {
             let bodies = vec![brain_public_message_body(BRAIN_USAGE)];
@@ -1187,16 +1191,17 @@ impl BrainHandler {
             return;
         }
         context.readable_channel_ids = replies.readable_channel_ids(event, self.asker_scope).await;
-        let outcome = self.reserved_outcome_for_question(question, &context).await;
-        if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
-            tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler");
-            return;
+        let outcome = self
+            .bounded_outcome_for_question(question, &context, deadline)
+            .await;
+        match &outcome {
+            Some(dl_brain::BrainOutcome::BackendError) => {
+                tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler")
+            }
+            None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
+            Some(_) => {}
         }
-        let bodies = self.public_bodies_for_outcome(question, outcome);
-        if bodies.is_empty() {
-            tracing::info!(channel_id = event.channel_id, "brain_public_ohne_antwort");
-            return;
-        }
+        let bodies = self.visible_public_bodies(question, outcome);
         self.send_public_bodies(event, replies, &bodies).await;
     }
 
@@ -1253,6 +1258,7 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
+        let deadline = self.answer_deadline();
         if self
             .reply_owners
             .owned_by_other(BrainReplier::Mention, event)
@@ -1267,7 +1273,7 @@ impl BrainHandler {
             return;
         }
         if self
-            .handle_direct_message_event(event, bot_id, replies)
+            .handle_direct_message_event(event, bot_id, replies, deadline)
             .await
         {
             return;
@@ -1279,6 +1285,7 @@ impl BrainHandler {
                 event.content.trim(),
                 event_images(event),
                 true,
+                deadline,
             )
             .await;
             return;
@@ -1293,8 +1300,15 @@ impl BrainHandler {
             return;
         };
         if !replies.is_public(event) {
-            self.answer_discord_event(event, replies, &question, event_images(event), false)
-                .await;
+            self.answer_discord_event(
+                event,
+                replies,
+                &question,
+                event_images(event),
+                false,
+                deadline,
+            )
+            .await;
             return;
         }
         let context = dl_brain::DiscordQueryContext {
@@ -1305,7 +1319,7 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
         };
-        self.handle_brain_question(event, context, &question, replies)
+        self.handle_brain_question(event, context, &question, replies, deadline)
             .await;
     }
 
@@ -1314,6 +1328,7 @@ impl BrainHandler {
         event: &dl_discord::MessageEvent,
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
+        deadline: tokio::time::Instant,
     ) -> bool {
         let Some(question) = self.conversation_question(event, bot_id).await else {
             return false;
@@ -1321,7 +1336,7 @@ impl BrainHandler {
         let (question, images) = self
             .with_referenced_message(event, bot_id, replies, question)
             .await;
-        self.answer_discord_event(event, replies, &question, images, false)
+        self.answer_discord_event(event, replies, &question, images, false, deadline)
             .await;
         true
     }
@@ -1366,6 +1381,7 @@ impl BrainHandler {
         question: &str,
         images: dl_brain::AttachedImages,
         proactive: bool,
+        deadline: tokio::time::Instant,
     ) {
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
@@ -1376,22 +1392,19 @@ impl BrainHandler {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
-        let _pending = match event.guild_id {
-            Some(guild_id) if !proactive => {
-                let key = (guild_id, event.channel_id, event.author_id);
-                let empty = question.trim().is_empty() && images.is_empty();
-                let Some(pending) =
-                    self.conversations
-                        .lock()
-                        .await
-                        .begin(key, empty, Instant::now())
-                else {
-                    return;
-                };
-                Some(pending)
+        if let Some(guild_id) = event.guild_id.filter(|_| !proactive) {
+            let empty = question.trim().is_empty() && images.is_empty();
+            let key = (guild_id, event.channel_id, event.author_id);
+            if empty
+                && self
+                    .conversations
+                    .lock()
+                    .await
+                    .implicit_open(key, Instant::now())
+            {
+                return;
             }
-            _ => None,
-        };
+        }
         let is_public = replies.is_public(event);
         let feedback = !proactive && !is_public;
         let allow_discord_reads = is_public || replies.is_direct_message_from_member(event);
@@ -1403,11 +1416,8 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
         };
-        let reservation = self
-            .cooldowns
-            .reserve_discord(context.user_id, event.channel_id)
-            .await;
-        if matches!(reservation, dl_brain::DiscordReservation::Suppressed) {
+        let exhausted = self.daily_limit_exhausted(context.user_id).await;
+        if exhausted && proactive {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
@@ -1420,70 +1430,81 @@ impl BrainHandler {
                 "brain_direct_reaction_started"
             );
         }
-        let outcome = match reservation {
-            dl_brain::DiscordReservation::Accepted => {
-                if allow_discord_reads {
-                    context.readable_channel_ids =
-                        replies.readable_channel_ids(event, self.asker_scope).await;
-                }
-                let history = if proactive {
-                    Vec::new()
-                } else {
-                    self.conversations
-                        .lock()
-                        .await
-                        .history(event, Instant::now())
-                        .unwrap_or_default()
-                };
-                let dialog = dl_brain::UserDialog::bounded(&history, question);
+        let outcome = if exhausted {
+            Some(dl_brain::BrainOutcome::DailyLimit)
+        } else {
+            if allow_discord_reads {
+                context.readable_channel_ids =
+                    replies.readable_channel_ids(event, self.asker_scope).await;
+            }
+            let history = if proactive {
+                Vec::new()
+            } else {
+                self.conversations
+                    .lock()
+                    .await
+                    .history(event, Instant::now())
+                    .unwrap_or_default()
+            };
+            let dialog = dl_brain::UserDialog::bounded(&history, question);
+            tokio::time::timeout_at(
+                deadline,
                 dl_brain::answer_discord_query_with_history(
                     question,
                     self.config.max_question_len,
                     self.answerer.as_ref(),
                     &context,
                     &dialog,
-                )
-                .await
-            }
-            dl_brain::DiscordReservation::DailyLimit => dl_brain::BrainOutcome::DailyLimit,
-            dl_brain::DiscordReservation::Suppressed => unreachable!(),
+                ),
+            )
+            .await
+            .ok()
         };
-        let mut failed = matches!(outcome, dl_brain::BrainOutcome::BackendError);
-        let extend_conversation = !matches!(outcome, dl_brain::BrainOutcome::DailyLimit);
+        let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
+        let extend_conversation = !matches!(outcome, Some(dl_brain::BrainOutcome::DailyLimit));
         let text = match outcome {
-            dl_brain::BrainOutcome::DailyLimit => BRAIN_DAILY_LIMIT.to_owned(),
-            dl_brain::BrainOutcome::Answer(answer) if !answer.trim().is_empty() => answer,
-            dl_brain::BrainOutcome::Usage => "Was möchtest du wissen?".to_owned(),
-            dl_brain::BrainOutcome::TooLong { .. } => {
+            Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
+            Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
+            Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
+            Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
             }
-            dl_brain::BrainOutcome::BackendError => {
+            _ if proactive => {
+                tracing::info!(
+                    message_id = event.message_id,
+                    channel_id = event.channel_id,
+                    "brain_guide_ohne_antwort"
+                );
+                self.clear_guide_pending(event, proactive).await;
+                return;
+            }
+            None => {
+                tracing::warn!(
+                    message_id = event.message_id,
+                    channel_id = event.channel_id,
+                    "brain_direct_zeitlimit"
+                );
+                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned()
+            }
+            Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(
                     message_id = event.message_id,
                     channel_id = event.channel_id,
                     "brain_direct_backend_fehler"
                 );
-                if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
-                    let _ = replies.reaction(event, "❌", true).await;
-                }
-                self.clear_guide_pending(event, proactive).await;
-                return;
+                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned()
             }
-            dl_brain::BrainOutcome::NoAnswer
-            | dl_brain::BrainOutcome::OutOfDomain
-            | dl_brain::BrainOutcome::Answer(_)
-            | dl_brain::BrainOutcome::Cooldown { .. } => {
+            Some(
+                dl_brain::BrainOutcome::NoAnswer
+                | dl_brain::BrainOutcome::OutOfDomain
+                | dl_brain::BrainOutcome::Answer(_),
+            ) => {
                 tracing::info!(
                     message_id = event.message_id,
                     channel_id = event.channel_id,
                     "brain_direct_ohne_antwort"
                 );
-                if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
-                }
-                self.clear_guide_pending(event, proactive).await;
-                return;
+                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()
             }
         };
         if replies.can_reply(event).await {
@@ -1598,15 +1619,17 @@ impl InteractionHandler for BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(interaction.channel_id),
         };
+        let deadline = self.answer_deadline();
         let Some(outcome) = self
-            .outcome_for_question(&question, context, interaction.guild_id)
+            .outcome_for_question(&question, context, interaction.guild_id, deadline)
             .await
         else {
-            return brain_ephemeral_reply(BRAIN_DAILY_LIMIT);
+            return brain_ephemeral_reply(dl_brain::BRAIN_TIMEOUT_TEXT);
         };
-        match self.public_body_for_outcome(&question, outcome) {
+        let fallback = brain_failure_text(&outcome);
+        match self.public_bodies_for_outcome(&question, outcome).pop() {
             Some(body) => brain_bridge_reply_from_body(body, false),
-            None => brain_ephemeral_reply(BRAIN_SLASH_NO_ANSWER),
+            None => brain_ephemeral_reply(fallback),
         }
     }
 }
@@ -1823,11 +1846,12 @@ fn spawn_brain_command_with_replies(
 ) -> tokio::task::JoinHandle<()> {
     let mut messages = dispatcher.subscribe_messages();
     tokio::spawn(async move {
-        let mut answers = tokio::task::JoinSet::new();
+        let mut guides = tokio::task::JoinSet::new();
         let mut guide_task: Option<((u64, u64), tokio::task::AbortHandle)> = None;
+        let questions = dl_community::user_queue::UserQueue::new("brain_command");
         loop {
             tokio::select! {
-                result = answers.join_next(), if !answers.is_empty() => {
+                result = guides.join_next(), if !guides.is_empty() => {
                     if let Some(Err(err)) = result {
                         if !err.is_cancelled() {
                             tracing::warn!(%err, "Discord-Brain-Antworttask fehlgeschlagen");
@@ -1849,30 +1873,21 @@ fn spawn_brain_command_with_replies(
                         let Some(proactive) = prepared else {
                             continue;
                         };
-                        if !proactive && !handler.answers_unprompted_path(&event, bot_id).await {
-                            continue;
-                        }
-                        while let Some(result) = answers.try_join_next() {
-                            if let Err(err) = result {
-                                if !err.is_cancelled() {
-                                    tracing::warn!(%err, "Discord-Brain-Antworttask fehlgeschlagen");
-                                }
-                            }
-                        }
-                        if answers.len() >= 500 {
-                            handler.clear_guide_pending(&event, proactive).await;
-                            tracing::warn!("Discord-Brain-Aufgabenbudget erreicht");
-                            continue;
-                        }
-                        let key = (event.author_id, event.message_id);
                         let handler = handler.clone();
                         let replies = replies.clone();
-                        let task = answers.spawn(async move {
-                            handler.handle_prepared_message_event(&event, bot_id, replies.as_ref(), proactive).await;
-                        });
                         if proactive {
+                            let key = (event.author_id, event.message_id);
+                            let task = guides.spawn(async move {
+                                handler.handle_prepared_message_event(&event, bot_id, replies.as_ref(), true).await;
+                            });
                             guide_task = Some((key, task));
+                            continue;
                         }
+                        questions.push(event.author_id, async move {
+                            if handler.answers_unprompted_path(&event, bot_id).await {
+                                handler.handle_prepared_message_event(&event, bot_id, replies.as_ref(), false).await;
+                            }
+                        });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         *handler.guide_pending.lock().await = None;
@@ -5401,6 +5416,44 @@ mod tests {
         println!("Ortskontext: Hilfe / Community, Lesesperren, Threads und DM ohne Serverfelder");
     }
 
+    #[derive(Default)]
+    struct MemoryDailyUse(std::sync::Mutex<HashMap<u64, u64>>);
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_daily_limit::DailyUseCounter for MemoryDailyUse {
+        async fn take(
+            &self,
+            user_id: u64,
+            limit: u64,
+        ) -> Result<dl_central_db::brain_usage::DailyUse, String> {
+            let mut used = self.0.lock().map_err(|error| error.to_string())?;
+            let used = used.entry(user_id).or_default();
+            if *used >= limit {
+                return Ok(dl_central_db::brain_usage::DailyUse::Exhausted);
+            }
+            *used += 1;
+            Ok(dl_central_db::brain_usage::DailyUse::Counted { used: *used })
+        }
+    }
+
+    struct NoMemberRoles;
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_daily_limit::MemberRoleSource for NoMemberRoles {
+        async fn roles(&self, _: u64) -> Option<Vec<u64>> {
+            None
+        }
+    }
+
+    fn memory_daily_limit(limit: u64) -> Arc<dl_community::brain_daily_limit::BrainDailyLimit> {
+        Arc::new(dl_community::brain_daily_limit::BrainDailyLimit::new(
+            limit,
+            Vec::new(),
+            Arc::new(MemoryDailyUse::default()),
+            Arc::new(NoMemberRoles),
+        ))
+    }
+
     fn test_brain_handler(
         channel_allowlist: Option<HashSet<u64>>,
         retriever_calls: Arc<AtomicUsize>,
@@ -5410,9 +5463,9 @@ mod tests {
             adapter: public_test_adapter(),
             config: Arc::new(dl_brain::BrainConfig {
                 max_question_len: 300,
-                cooldown_secs: 20,
             }),
-            cooldowns: Arc::new(dl_brain::BrainCooldowns::default()),
+            daily_limit: memory_daily_limit(50),
+            answer_timeout: Duration::from_secs(30),
             answerer: Arc::new(CountingBrainAnswerer {
                 calls: answerer_calls,
                 retrieval_calls: retriever_calls,
@@ -6070,7 +6123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brain_guild_mention_postet_nur_gesicherte_antworten() {
+    async fn brain_guild_mention_antwortet_immer_sichtbar() {
         for private in [false, true] {
             let backend = dl_brain::BrainOutcome::BackendError;
             let no_answer = dl_brain::BrainOutcome::NoAnswer;
@@ -6095,10 +6148,11 @@ mod tests {
                 (answer.clone(), false, true, false),
                 (answer, false, false, true),
             ] {
-                let answered = matches!(
-                    &outcome,
-                    dl_brain::BrainOutcome::Answer(text) if !text.trim().is_empty()
-                );
+                let expected_text = match &outcome {
+                    dl_brain::BrainOutcome::Answer(text) if !text.trim().is_empty() => text.clone(),
+                    dl_brain::BrainOutcome::BackendError => dl_brain::BRAIN_UNAVAILABLE_TEXT.into(),
+                    _ => dl_brain::BRAIN_NO_ANSWER_TEXT.into(),
+                };
                 let backend_failed = matches!(&outcome, dl_brain::BrainOutcome::BackendError);
                 let (mut handler, _) = direct_test_handler();
                 let answerer = Arc::new(RecordingDiscordAnswerer {
@@ -6123,29 +6177,31 @@ mod tests {
                         (event.channel_id, event.message_id, "👀".into(), true),
                         (event.channel_id, event.message_id, "👀".into(), false),
                     ]);
-                    if backend_failed || (answered && (fail || revoke)) {
+                    if backend_failed || fail || revoke {
                         expected.extend([(event.channel_id, event.message_id, "❌".into(), true)]);
                     }
                 }
                 assert_eq!(*replies.reactions.lock().await, expected);
                 assert_eq!(
                     replies.reply_attempts.load(Ordering::Relaxed),
-                    usize::from(answered && !revoke)
+                    usize::from(!revoke)
                 );
                 let sent = replies.sent.lock().await;
-                assert_eq!(sent.len(), usize::from(answered && !fail && !revoke));
+                let delivered = !fail && !revoke;
+                assert_eq!(sent.len(), usize::from(delivered));
                 if let Some((_, _, body)) = sent.first() {
                     assert_brain_v2(body);
-                    assert_eq!(brain_v2_text(body), "Gesicherte Antwort");
+                    assert_eq!(brain_v2_text(body), expected_text);
                     assert_eq!(body["message_reference"]["message_id"], "2");
                     assert_eq!(body["allowed_mentions"]["parse"], json!([]));
                 }
                 assert_eq!(answerer.calls.lock().await.len(), 1);
                 assert_eq!(*answerer.read_access.lock().await, vec![!private]);
                 assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
-                if !answered {
-                    assert!(handler.conversations.lock().await.entries.is_empty());
-                }
+                assert_eq!(
+                    handler.conversations.lock().await.entries.is_empty(),
+                    !delivered
+                );
             }
         }
     }
@@ -6270,31 +6326,22 @@ mod tests {
     #[tokio::test]
     async fn empty_mentions_do_not_interrupt_a_lane_wave_conversation() {
         let (mut handler, answerer) = direct_test_handler();
-        handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(2));
-        let pending_answerer = Arc::new(PendingGuideAnswerer::default());
-        handler.answerer = pending_answerer.clone();
+        handler.daily_limit = memory_daily_limit(2);
         let replies = RecordingBrainReplies::default();
         let question = "Wie viele Seelen gibt eine Minion-Welle?";
         let first = test_message_event(Some(1), &format!("<@42> {question}"));
         let mut ping = test_message_event(Some(1), "<@42>");
         ping.message_id = 3;
 
-        let first_answer = handler.handle_message_event_with_replies(&first, 42, &replies);
-        let ping_during_answer = async {
-            pending_answerer.started.notified().await;
+        handler
+            .handle_message_event_with_replies(&first, 42, &replies)
+            .await;
+        for message_id in [3, 4] {
+            ping.message_id = message_id;
             handler
                 .handle_message_event_with_replies(&ping, 42, &replies)
                 .await;
-            assert!(replies.sent.lock().await.is_empty());
-            pending_answerer.release.notify_one();
-        };
-        tokio::join!(first_answer, ping_during_answer);
-
-        handler.answerer = answerer.clone();
-        ping.message_id = 4;
-        handler
-            .handle_message_event_with_replies(&ping, 42, &replies)
-            .await;
+        }
         let mut followup = test_message_event(Some(1), "Wie viele Seelen ab Minute 10?");
         followup.message_id = 5;
         handler
@@ -6305,10 +6352,13 @@ mod tests {
             .handle_message_event_with_replies(&ping, 42, &replies)
             .await;
 
-        assert_eq!(*answerer.calls.lock().await, vec![(followup.content, 3)]);
+        assert_eq!(
+            *answerer.calls.lock().await,
+            vec![(question.to_owned(), 3), (followup.content, 3)]
+        );
         assert_eq!(
             *answerer.histories.lock().await,
-            vec![vec![question.to_owned()]]
+            vec![Vec::<String>::new(), vec![question.to_owned()]]
         );
         let sent = replies.sent.lock().await;
         assert_eq!(sent.iter().map(|reply| reply.1).collect::<Vec<_>>(), [2, 5]);
@@ -6480,12 +6530,14 @@ mod tests {
         assert_eq!(answerer.calls.lock().await.len(), 50);
         assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
         let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 51);
-        assert_eq!(brain_v2_text(&sent[50].2), BRAIN_DAILY_LIMIT);
-        assert_eq!(
-            sent[50].2["message_reference"]["message_id"],
-            followup.message_id.to_string()
-        );
+        assert_eq!(sent.len(), 55);
+        for (_, _, body) in &sent[50..] {
+            assert_eq!(brain_v2_text(body), BRAIN_DAILY_LIMIT);
+            assert_eq!(
+                body["message_reference"]["message_id"],
+                followup.message_id.to_string()
+            );
+        }
         assert_eq!(
             handler.conversations.lock().await.entries[&(1, 1, 3)].last_reply,
             last
@@ -6680,7 +6732,7 @@ mod tests {
             let (mut handler, _) = direct_test_handler();
             let event = test_message_event(Some(1), "<@42> Frage");
             if limited {
-                handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(1));
+                handler.daily_limit = memory_daily_limit(1);
                 let prior_replies = RecordingBrainReplies::default();
                 for _ in 0..2 {
                     handler
@@ -6703,7 +6755,19 @@ mod tests {
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
                 .await;
-            assert!(replies.sent.lock().await.is_empty());
+            let texts: Vec<String> = replies
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|(_, _, body)| brain_v2_text(body))
+                .collect();
+            let expected: Vec<String> = if limited {
+                vec![BRAIN_DAILY_LIMIT.to_owned()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(texts, expected);
             let conversations = handler.conversations.lock().await;
             let conversation = &conversations.entries[&(1, 1, 3)];
             assert_eq!(conversation.last_reply, last);
@@ -6747,17 +6811,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brain_public_followup_silence_keeps_history_and_reservation() {
+    async fn brain_public_followup_failures_get_a_reply_and_become_the_bots_turn() {
         for reply in [false, true] {
-            for outcome in [
-                dl_brain::BrainOutcome::NoAnswer,
-                dl_brain::BrainOutcome::BackendError,
-                dl_brain::BrainOutcome::OutOfDomain,
-                dl_brain::BrainOutcome::Answer(" \n".into()),
-                dl_brain::BrainOutcome::Cooldown { remaining_secs: 1 },
+            for (outcome, expected) in [
+                (
+                    dl_brain::BrainOutcome::NoAnswer,
+                    dl_brain::BRAIN_NO_ANSWER_TEXT,
+                ),
+                (
+                    dl_brain::BrainOutcome::BackendError,
+                    dl_brain::BRAIN_UNAVAILABLE_TEXT,
+                ),
+                (
+                    dl_brain::BrainOutcome::OutOfDomain,
+                    dl_brain::BRAIN_NO_ANSWER_TEXT,
+                ),
+                (
+                    dl_brain::BrainOutcome::Answer(" \n".into()),
+                    dl_brain::BRAIN_NO_ANSWER_TEXT,
+                ),
             ] {
                 let (mut handler, _) = direct_test_handler();
-                handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(2));
+                handler.daily_limit = memory_daily_limit(2);
                 let answerer = Arc::new(RecordingDiscordAnswerer {
                     outcome: Some(outcome),
                     ..Default::default()
@@ -6778,42 +6853,31 @@ mod tests {
                     event.reply_message_id = Some(999);
                     event.reply_channel_id = Some(event.channel_id);
                 }
-                for _ in 1..=2 {
+                for _ in 1..=4 {
                     handler
                         .handle_message_event_with_replies(&event, 42, &replies)
                         .await;
-                    assert!(replies.sent.lock().await.is_empty());
-                    assert!(replies.reactions.lock().await.is_empty());
-                    assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 0);
                 }
+                let texts: Vec<String> = replies
+                    .sent
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(_, _, body)| brain_v2_text(body))
+                    .collect();
+                assert_eq!(
+                    texts,
+                    vec![expected, expected, BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]
+                );
+                assert!(replies.reactions.lock().await.is_empty());
                 assert_eq!(answerer.calls.lock().await.len(), 2);
                 assert_eq!(*answerer.read_access.lock().await, vec![true, true]);
                 assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
-                handler
-                    .handle_message_event_with_replies(&event, 42, &replies)
-                    .await;
-                let sent = replies.sent.lock().await;
-                assert_eq!(sent.len(), 1);
-                assert_eq!(brain_v2_text(&sent[0].2), BRAIN_DAILY_LIMIT);
-                drop(sent);
-                handler
-                    .handle_message_event_with_replies(&event, 42, &replies)
-                    .await;
-                assert_eq!(replies.sent.lock().await.len(), 1);
-                assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 1);
-                assert!(replies.reactions.lock().await.is_empty());
-                assert_eq!(answerer.calls.lock().await.len(), 2);
                 let conversations = handler.conversations.lock().await;
                 let conversation = &conversations.entries[&(1, 1, 3)];
-                assert_eq!(conversation.last_reply, last);
-                assert_eq!(
-                    conversation
-                        .turns
-                        .last()
-                        .expect("Letzter Gesprächszug")
-                        .reply_id,
-                    999
-                );
+                let turn = conversation.turns.last().expect("Letzter Gesprächszug");
+                assert_eq!(turn.answer, expected);
+                assert_eq!(turn.reply_id, 1002);
             }
         }
     }
@@ -7613,11 +7677,14 @@ mod tests {
                 .await;
         }
         assert_eq!(answerer.calls.lock().await.len(), 50);
-        assert_eq!(public.sent.lock().await.len(), 1);
-        assert_eq!(
-            brain_v2_text(&public.sent.lock().await[0].2),
-            BRAIN_DAILY_LIMIT
-        );
+        let texts: Vec<String> = public
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(texts, vec![BRAIN_DAILY_LIMIT; 3]);
         assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
     }
 
@@ -7662,7 +7729,7 @@ mod tests {
     #[tokio::test]
     async fn direkte_antwort_beachtet_nutzerlimit_auch_zwischen_dm_und_server() {
         let (mut handler, answerer) = direct_test_handler();
-        handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(1));
+        handler.daily_limit = memory_daily_limit(1);
         let replies = RecordingBrainReplies::default();
         let dm = test_message_event(None, "Wie finde ich eine Lane?");
         handler
@@ -7688,9 +7755,9 @@ mod tests {
             .handle_message_event_with_replies(&server, 42, &replies)
             .await;
         assert_eq!(answerer.calls.lock().await.len(), 1);
-        assert_eq!(replies.sent.lock().await.len(), 2);
+        assert_eq!(replies.sent.lock().await.len(), 3);
         assert_eq!(
-            brain_v2_text(&replies.sent.lock().await[1].2),
+            brain_v2_text(&replies.sent.lock().await[2].2),
             BRAIN_DAILY_LIMIT
         );
         server.channel_id = 56;
@@ -7698,7 +7765,7 @@ mod tests {
             .handle_message_event_with_replies(&server, 42, &replies)
             .await;
         assert_eq!(answerer.calls.lock().await.len(), 1);
-        assert_eq!(replies.sent.lock().await.len(), 2);
+        assert_eq!(replies.sent.lock().await.len(), 4);
     }
 
     #[tokio::test]
@@ -7843,7 +7910,7 @@ mod tests {
         );
         assert_eq!(
             reply_v2_blocks(&reply),
-            vec![BRAIN_SLASH_NO_ANSWER.to_owned()]
+            vec![dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()]
         );
         assert!(reply.fallback.is_none());
     }
@@ -8099,7 +8166,7 @@ mod tests {
         ] {
             let (mut handler, answerer) = direct_test_handler();
             handler.channel_allowlist = Some(HashSet::from([1]));
-            handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(1));
+            handler.daily_limit = memory_daily_limit(1);
             let replies = RecordingBrainReplies {
                 askers_set: Some(askers_set.clone()),
                 dm_member: true,
@@ -8198,17 +8265,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brain_question_dispatch_is_silent_without_answer_and_keeps_reservation() {
-        for outcome in [
-            dl_brain::BrainOutcome::NoAnswer,
-            dl_brain::BrainOutcome::BackendError,
-            dl_brain::BrainOutcome::OutOfDomain,
-            dl_brain::BrainOutcome::Answer(" \n".into()),
-            dl_brain::BrainOutcome::Cooldown { remaining_secs: 1 },
+    async fn brain_question_dispatch_answers_failures_and_repeats_the_daily_limit() {
+        for (outcome, expected) in [
+            (
+                dl_brain::BrainOutcome::NoAnswer,
+                dl_brain::BRAIN_NO_ANSWER_TEXT,
+            ),
+            (
+                dl_brain::BrainOutcome::BackendError,
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
+            ),
+            (
+                dl_brain::BrainOutcome::OutOfDomain,
+                dl_brain::BRAIN_NO_ANSWER_TEXT,
+            ),
+            (
+                dl_brain::BrainOutcome::Answer(" \n".into()),
+                dl_brain::BRAIN_NO_ANSWER_TEXT,
+            ),
         ] {
             let (mut handler, _) = direct_test_handler();
             handler.channel_allowlist = Some(HashSet::from([1]));
-            handler.cooldowns = Arc::new(dl_brain::BrainCooldowns::new(1));
+            handler.daily_limit = memory_daily_limit(1);
             let answerer = Arc::new(RecordingDiscordAnswerer {
                 outcome: Some(outcome),
                 ..Default::default()
@@ -8216,10 +8294,19 @@ mod tests {
             handler.answerer = answerer.clone();
             let replies = RecordingBrainReplies::default();
             let event = test_message_event(Some(1), "!brain Welche Lanes gibt es?");
-            handler
-                .handle_message_event_with_replies(&event, 42, &replies)
-                .await;
-            assert!(replies.sent.lock().await.is_empty());
+            for _ in 1..=3 {
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+            }
+            let texts: Vec<String> = replies
+                .sent
+                .lock()
+                .await
+                .iter()
+                .map(|(_, _, body)| brain_v2_text(body))
+                .collect();
+            assert_eq!(texts, vec![expected, BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT]);
             assert!(replies.reactions.lock().await.is_empty());
             assert_eq!(
                 *answerer.calls.lock().await,
@@ -8227,19 +8314,39 @@ mod tests {
             );
             assert_eq!(*answerer.read_access.lock().await, vec![true]);
             assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
-            handler
-                .handle_message_event_with_replies(&event, 42, &replies)
-                .await;
-            let sent = replies.sent.lock().await;
-            assert_eq!(sent.len(), 1);
-            assert_eq!(brain_v2_text(&sent[0].2), json!(BRAIN_DAILY_LIMIT));
-            drop(sent);
-            handler
-                .handle_message_event_with_replies(&event, 42, &replies)
-                .await;
-            assert_eq!(replies.sent.lock().await.len(), 1);
-            assert_eq!(answerer.calls.lock().await.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_brain_timeout_is_answered_and_the_next_question_still_runs() {
+        let (mut handler, answerer) = direct_test_handler();
+        handler.answer_timeout = Duration::from_millis(100);
+        handler.answerer = Arc::new(PendingGuideAnswerer::default());
+        let replies = RecordingBrainReplies::default();
+        let first = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        handler
+            .handle_message_event_with_replies(&first, 42, &replies)
+            .await;
+        handler.answerer = answerer.clone();
+        let mut second = test_message_event(Some(1), "<@42> Und welche Items?");
+        second.message_id = 3;
+        handler
+            .handle_message_event_with_replies(&second, 42, &replies)
+            .await;
+        let texts: Vec<String> = replies
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![dl_brain::BRAIN_TIMEOUT_TEXT, "Antwort: Und welche Items?"]
+        );
+        let conversations = handler.conversations.lock().await;
+        let turns = &conversations.entries[&(1, 1, 3)].turns;
+        assert_eq!(turns[0].answer, dl_brain::BRAIN_TIMEOUT_TEXT);
     }
 
     #[test]
@@ -8564,7 +8671,10 @@ mod tests {
                     readable_channel_ids: std::collections::BTreeSet::new(),
                     asked_in_channel_id: Some(42),
                 };
-                let _ = brain.outcome_for_question("Abrams?", context, 0).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let _ = brain
+                    .outcome_for_question("Abrams?", context, 0, deadline)
+                    .await;
             }
             brain_calls.push((
                 retriever_calls.load(std::sync::atomic::Ordering::Relaxed),

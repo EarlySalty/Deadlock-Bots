@@ -1,4 +1,5 @@
 pub mod bearer;
+pub mod brain_usage;
 pub mod community_points;
 pub mod core_users;
 pub mod dm_optout;

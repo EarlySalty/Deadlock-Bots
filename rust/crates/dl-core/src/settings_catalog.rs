@@ -119,7 +119,6 @@ const LOADER_BOUNDS: &[(&[&str], Bounds)] = &[
             "runtime.community.router_auto_move_delay_seconds",
             "runtime.ai.transparency_error_repeat_seconds",
             "runtime.ai.transparency_error_followup_seconds",
-            "runtime.ai.brain_cooldown_seconds",
         ],
         u64_bounds(&rc::RUNTIME_DELAY_SECONDS_RANGE),
     ),

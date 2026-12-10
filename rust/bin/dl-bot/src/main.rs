@@ -270,6 +270,14 @@ fn brain_channel_allowlist_from_value(raw: Option<&str>) -> Option<HashSet<u64>>
     raw.and_then(modglue::parse_brain_channel_allowlist)
 }
 
+fn brain_answer_timeout(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        options
+            .brain_api_timeout_ms
+            .unwrap_or(dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS),
+    )
+}
+
 fn discord_brain_answerer(
     options: &dl_core::runtime_config::AiOptions,
     token: Option<String>,
@@ -285,7 +293,7 @@ fn discord_brain_answerer(
         dl_brain::brain_api::BrainApiAnswerer::new(
             endpoint,
             &token,
-            std::time::Duration::from_millis(options.brain_api_timeout_ms.unwrap_or(65_000)),
+            brain_answer_timeout(options),
             "dl-bot-discord".into(),
             std::collections::BTreeSet::from(["bot.public".into()]),
         )?
@@ -833,6 +841,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
     concierge_config.bot_user_id = adapter.bot_user_id_cell();
+    concierge_config.answer_timeout = brain_answer_timeout(&operating.runtime.ai);
     let concierge_memory_store = concierge_config
         .enabled
         .then(|| dl_community::concierge::ConciergeStore::new(central_pool.clone()));
@@ -1161,6 +1170,19 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
     let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
+    let brain_daily_limit = Arc::new(
+        dl_community::brain_daily_limit::BrainDailyLimit::from_options(
+            &operating.runtime.ai,
+            Arc::new(dl_community::brain_daily_limit::PgDailyUseCounter::new(
+                central_pool.clone(),
+            )),
+            Arc::new(asker_scope::MemberRoles::new(
+                adapter.clone(),
+                asker_scope,
+                our_guild_id,
+            )),
+        ),
+    );
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1177,13 +1199,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 adapter: adapter.clone(),
                 config: Arc::new(dl_brain::BrainConfig {
                     max_question_len: options.brain_max_question_len.unwrap_or(300),
-                    cooldown_secs: 0,
                 }),
-                cooldowns: Arc::new(dl_brain::BrainCooldowns::new(
-                    options
-                        .brain_daily_user_limit
-                        .unwrap_or(dl_brain::DEFAULT_DISCORD_DAILY_USER_LIMIT),
-                )),
+                daily_limit: brain_daily_limit.clone(),
+                answer_timeout: brain_answer_timeout(options),
                 answerer,
                 channel_allowlist: None,
                 all_guild_channels: false,
@@ -1256,6 +1274,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         central_pool.clone(),
         faq_port,
         community_brain.clone(),
+        brain_answer_timeout(&operating.runtime.ai),
     );
     dl_community::faq::register(&mut router, faq.clone());
 
@@ -1270,6 +1289,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         community_brain.clone(),
     );
     concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
+    concierge.install_daily_limit(brain_daily_limit.clone());
     dl_community::concierge::register(&mut router, concierge.clone());
     let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
         .and_then(|value| value.parse::<u64>().ok())

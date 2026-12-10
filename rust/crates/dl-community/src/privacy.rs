@@ -1465,6 +1465,7 @@ const REDACTED_TEXT_USER_COLUMNS: &[RedactionSpec] = &[
 
 const USER_CO_PLAYERS_REL: &str = "activity.user_co_players";
 const KV_REL: &str = "bot.kv_store";
+const BRAIN_DAILY_USAGE_REL: &str = "bot.brain_daily_usage";
 const KV_NATIVE_ONBOARDING_COMPLETED_NS: &str = "native_onboarding:completed";
 const KV_CONCIERGE_T0_NS: &str = "concierge:t0";
 const KV_CONCIERGE_FALLBACK_NS: &str = "concierge:fallback_channel";
@@ -1917,6 +1918,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
         .chain([
             USER_CO_PLAYERS_REL,
             KV_REL,
+            BRAIN_DAILY_USAGE_REL,
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
@@ -4110,6 +4112,20 @@ pub async fn delete_user_data(
         counts.insert(spec.count_key(), n);
     }
 
+    if relations.contains(BRAIN_DAILY_USAGE_REL) {
+        let deleted = sqlx::query(
+            "DELETE FROM bot.brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        counts.insert(
+            "brain_daily_usage.subject_id".to_string(),
+            rows_to_i64(deleted),
+        );
+    }
+
     if relations.contains("bot.action_outbox") {
         let (deleted, redacted) = scrub_action_outbox_requester(&mut tx, &user_key).await?;
         counts.insert(
@@ -4349,6 +4365,18 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         select_scrim_projected_actor_rows_for_user(pool, &relations, &user_key).await?
     {
         tbl.insert(key, value);
+    }
+
+    if relations.contains(BRAIN_DAILY_USAGE_REL) {
+        let rows: Value = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.day), '[]'::jsonb)
+               FROM bot.brain_daily_usage AS usage
+              WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
+        tbl.insert("brain_daily_usage.subject_id".into(), rows);
     }
 
     if relations.contains("bot.action_outbox") {

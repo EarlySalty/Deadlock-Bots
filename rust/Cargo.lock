@@ -1610,6 +1610,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "dl-clip-studio",
+ "dl-core",
  "dl-discord",
  "dl-squads",
  "hmac",

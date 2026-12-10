@@ -21,6 +21,7 @@ pub const LOG_CHANNEL_ID: u64 = 1374364800817303632;
 pub const SESSION_TIMEOUT_HOURS: i64 = 24;
 pub const PANEL_KV_NS: &str = "faq_chat:panel";
 const TICKET_CANDIDATE_UNAVAILABLE: &str = "Kein Kandidat erzeugt (Generator nicht verfügbar).";
+const FAQ_HISTORY_TURNS: i64 = 12;
 const FAQ_DISCORD_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const FAQ_DISCORD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const FAQ_PRIVACY_BLOCK_TEXT: &str = "Dein globaler Datenschutz-Opt-out ist aktiv, deshalb lege ich keinen neuen FAQ-Chat an – der würde Verlauf speichern. Falls du schon einen FAQ-Kanal hast, kannst du dort direkt fragen: Ich antworte ohne Speichern und ohne Verlauf, genauso wenn du mir einfach direkt schreibst. Willst du wieder einen Chat mit Verlauf, aktivier ihn mit `/datenschutz-optin`; lieber ein Mensch? Dann mach ein Ticket in <#1459628609705738539> auf.";
@@ -753,6 +754,15 @@ impl TicketOpening {
     }
 }
 
+struct FaqAsk<'a> {
+    question: &'a str,
+    user_id: u64,
+    channel_id: u64,
+    guild_id: u64,
+    images: &'a dl_brain::AttachedImages,
+    deadline: tokio::time::Instant,
+}
+
 pub struct FaqChat {
     pub store: FaqStore,
     pub port: Arc<dyn FaqPort>,
@@ -764,6 +774,7 @@ pub struct FaqChat {
     ticket_opening_max: Duration,
     ticket_opening_poll: Duration,
     chat_actions: std::sync::Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>,
+    answer_timeout: Duration,
 }
 
 impl FaqChat {
@@ -771,6 +782,7 @@ impl FaqChat {
         pool: PgPool,
         port: Arc<dyn FaqPort>,
         brain: Arc<dyn dl_brain::AiAnswerer>,
+        answer_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             ticket_claims: Arc::new(KvTicketClaimStore { pool: pool.clone() }),
@@ -783,18 +795,19 @@ impl FaqChat {
             ticket_opening_max: TICKET_OPENING_MAX,
             ticket_opening_poll: TICKET_OPENING_POLL,
             chat_actions: std::sync::Mutex::new(HashMap::new()),
+            answer_timeout,
         })
     }
 
-    async fn lookup_bound(
-        &self,
-        question: &str,
-        user_id: u64,
-        channel_id: u64,
-        guild_id: u64,
-        history: Vec<dl_brain::DialogEntry>,
-        images: &dl_brain::AttachedImages,
-    ) -> KnowledgeLookup {
+    async fn lookup_bound(&self, ask: FaqAsk<'_>, history: Vec<dl_brain::DialogEntry>) -> String {
+        let FaqAsk {
+            question,
+            user_id,
+            channel_id,
+            guild_id,
+            images,
+            deadline,
+        } = ask;
         let readable_channel_ids = self.port.readable_channel_ids(guild_id, user_id).await;
         let request = dl_brain::DiscordConversationRequest {
             user_id,
@@ -807,17 +820,25 @@ impl FaqChat {
             },
             images: images.clone(),
         };
-        match self.brain.converse(&request).await {
-            Ok(dl_brain::ConversationReply::Answered { text, .. }) => {
-                KnowledgeLookup::Answer(KnowledgeAnswer {
-                    answerable: true,
-                    answer: Some(truncate_utf16(&text, 1900)),
-                    sources: Vec::new(),
-                })
+        let reply = if tokio::time::Instant::now() >= deadline {
+            None
+        } else {
+            tokio::time::timeout_at(deadline, self.brain.converse(&request))
+                .await
+                .ok()
+        };
+        let (text, decision) = match reply {
+            Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
+                if !text.trim().is_empty() =>
+            {
+                (truncate_utf16(text.trim(), 1900), "answered")
             }
-            Ok(_) => KnowledgeLookup::Unanswerable,
-            Err(_) => KnowledgeLookup::Transport,
-        }
+            Some(Ok(_)) => (dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(), "no_answer"),
+            Some(Err(_)) => (dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(), "unavailable"),
+            None => (dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(), "timeout"),
+        };
+        tracing::info!(decision, "FAQ: Brain-Antwortentscheidung");
+        text
     }
 
     async fn lookup_ticket(
@@ -1038,29 +1059,6 @@ impl FaqChat {
         let _ = kv::delete(&self.store.pool, PANEL_KV_NS, LEGACY_KEY).await;
     }
 
-    fn visible_answer(&self, lookup: KnowledgeLookup) -> Option<String> {
-        let answer = answer_text(lookup).filter(|text| !text.trim().is_empty());
-        tracing::info!(
-            answered = answer.is_some(),
-            "FAQ: Brain-Antwortentscheidung"
-        );
-        answer
-    }
-
-    async fn generate_stateless_answer(
-        &self,
-        question: &str,
-        user_id: u64,
-        channel_id: u64,
-        guild_id: u64,
-        images: &dl_brain::AttachedImages,
-    ) -> Option<String> {
-        self.visible_answer(
-            self.lookup_bound(question, user_id, channel_id, guild_id, Vec::new(), images)
-                .await,
-        )
-    }
-
     async fn answer_statefully(
         &self,
         session_id: &str,
@@ -1068,8 +1066,11 @@ impl FaqChat {
         guild_id: u64,
         question: &str,
         images: &dl_brain::AttachedImages,
+        deadline: tokio::time::Instant,
     ) -> Result<FaqMessageWrite, FaqAnswerDeliveryError> {
-        let _stateful_turn = acquire_stateful_support_turn().await;
+        let _stateful_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
+            .await
+            .ok();
         let mut tx = self.store.pool.begin().await?;
         let Some(user_id) = sqlx::query_scalar::<_, i64>(
             "SELECT user_id FROM bot.faq_chat_sessions WHERE session_id = $1",
@@ -1107,49 +1108,48 @@ impl FaqChat {
         if inserted_user != 1 {
             return Ok(FaqMessageWrite::Inactive);
         }
-        let history = sqlx::query_as::<_, (String, Option<i64>)>(
-            "SELECT content, sent_at_unix
+        let history = sqlx::query_as::<_, (String, String, Option<i64>)>(
+            "SELECT role, content, sent_at_unix
                FROM (
-                     SELECT content, id,
+                     SELECT role, content, id,
                             EXTRACT(EPOCH FROM created_at)::BIGINT AS sent_at_unix
                        FROM bot.faq_chat_messages
-                      WHERE session_id = $1 AND role = 'user'
+                      WHERE session_id = $1 AND role IN ('user', 'assistant')
                       ORDER BY id DESC
-                      LIMIT 5
+                      LIMIT $2
                     ) recent
               ORDER BY id ASC",
         )
         .bind(session_id)
+        .bind(FAQ_HISTORY_TURNS)
         .fetch_all(&mut *tx)
         .await?;
         let mut dialog: Vec<dl_brain::DialogEntry> = history
             .into_iter()
-            .map(|(text, sent_at_unix)| dl_brain::DialogEntry {
-                speaker: dl_brain::DialogSpeaker::User,
+            .map(|(role, text, sent_at_unix)| dl_brain::DialogEntry {
+                speaker: if role == "assistant" {
+                    dl_brain::DialogSpeaker::Assistant
+                } else {
+                    dl_brain::DialogSpeaker::User
+                },
                 text,
                 sent_at_unix,
             })
             .collect();
         dialog.pop();
-        let answer = self.visible_answer(
-            self.lookup_bound(
-                question,
-                u64::try_from(user_id).map_err(|_| sqlx::Error::RowNotFound)?,
-                channel_id,
-                guild_id,
+        let answer = self
+            .lookup_bound(
+                FaqAsk {
+                    question,
+                    user_id: u64::try_from(user_id).map_err(|_| sqlx::Error::RowNotFound)?,
+                    channel_id,
+                    guild_id,
+                    images,
+                    deadline,
+                },
                 dialog,
-                images,
             )
-            .await,
-        );
-        let Some(answer) = answer else {
-            sqlx::query("UPDATE bot.faq_chat_sessions SET last_activity_at = now() WHERE session_id = $1 AND status = 'active'")
-                .bind(session_id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(FaqMessageWrite::Stored);
-        };
+            .await;
         let inserted = sqlx::query(
             "INSERT INTO bot.faq_chat_messages(session_id, role, content)
              VALUES($1, 'assistant', $2)",
@@ -1271,10 +1271,11 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        author_name: &str,
+        _author_name: &str,
         content: &str,
         images: &dl_brain::AttachedImages,
     ) -> bool {
+        let deadline = tokio::time::Instant::now() + self.answer_timeout;
         let action = self.chat_action_lock(channel_id);
         let _guard = action.lock().await;
         let content = if content.trim().is_empty() && !images.is_empty() {
@@ -1282,15 +1283,8 @@ impl FaqChat {
         } else {
             content
         };
-        self.handle_chat_message_inner(
-            guild_id,
-            channel_id,
-            author_id,
-            author_name,
-            content,
-            images,
-        )
-        .await
+        self.handle_chat_message_inner(guild_id, channel_id, author_id, content, images, deadline)
+            .await
     }
 
     pub async fn owns_message(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -1312,9 +1306,9 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        _author_name: &str,
         content: &str,
         images: &dl_brain::AttachedImages,
+        deadline: tokio::time::Instant,
     ) -> bool {
         let (session_id, owner_id) = match self
             .store
@@ -1336,14 +1330,20 @@ impl FaqChat {
                 if let Some(question) =
                     dl_brain::question_or_image_default(content, !images.is_empty())
                 {
-                    if let Some(answer) = self
-                        .generate_stateless_answer(
-                            &question, author_id, channel_id, guild_id, images,
+                    let answer = self
+                        .lookup_bound(
+                            FaqAsk {
+                                question: &question,
+                                user_id: author_id,
+                                channel_id,
+                                guild_id,
+                                images,
+                                deadline,
+                            },
+                            Vec::new(),
                         )
-                        .await
-                    {
-                        let _ = self.port.send_message(channel_id, &answer, None).await;
-                    }
+                        .await;
+                    let _ = self.port.send_message(channel_id, &answer, None).await;
                 }
                 return true;
             }
@@ -1385,20 +1385,35 @@ impl FaqChat {
         };
         let question = question.as_str();
         match self
-            .answer_statefully(&session_id, channel_id, guild_id, question, images)
+            .answer_statefully(
+                &session_id,
+                channel_id,
+                guild_id,
+                question,
+                images,
+                deadline,
+            )
             .await
         {
             Ok(FaqMessageWrite::Stored) => {}
             Ok(FaqMessageWrite::PrivacyBlocked | FaqMessageWrite::Missing) => {
-                if let Some(stateless_answer) = self
-                    .generate_stateless_answer(question, author_id, channel_id, guild_id, images)
-                    .await
-                {
-                    let _ = self
-                        .port
-                        .send_message(channel_id, &stateless_answer, None)
-                        .await;
-                }
+                let stateless_answer = self
+                    .lookup_bound(
+                        FaqAsk {
+                            question,
+                            user_id: author_id,
+                            channel_id,
+                            guild_id,
+                            images,
+                            deadline,
+                        },
+                        Vec::new(),
+                    )
+                    .await;
+                let _ = self
+                    .port
+                    .send_message(channel_id, &stateless_answer, None)
+                    .await;
                 return true;
             }
             Ok(FaqMessageWrite::Inactive) => return true,
@@ -1420,6 +1435,38 @@ impl FaqChat {
             }
         }
         true
+    }
+
+    async fn handle_event(
+        self: &Arc<Self>,
+        owners: &crate::brain_reply_owner::BrainReplyOwners,
+        event: &dl_discord::MessageEvent,
+    ) {
+        let handled = owners
+            .may_reply(crate::brain_reply_owner::BrainReplier::Faq, event)
+            .await
+            && self
+                .handle_chat_message_with_images(
+                    event.guild_id.unwrap_or_default(),
+                    event.channel_id,
+                    event.author_id,
+                    &event.author_display_name,
+                    &event.content,
+                    &dl_brain::AttachedImages::new(
+                        event.channel_id,
+                        event.image_attachment_urls.clone(),
+                    ),
+                )
+                .await;
+        if !handled {
+            self.handle_ticket_message(
+                event.guild_id.unwrap_or_default(),
+                event.channel_id,
+                event.author_id,
+                &event.content,
+            )
+            .await;
+        }
     }
 
     /// Ticket-Auto-Helfer: erste Nachricht eines Ticket-Kanals prüfen.
@@ -2144,36 +2191,19 @@ pub fn spawn(
             }
             // Panel beim Start posten/auffrischen (wie `_ensure_panel` in cog_load).
             faq.ensure_panel().await;
+            let queue = crate::user_queue::UserQueue::new("faq");
             loop {
                 match messages.recv().await {
                     Ok(event) => {
-                        let handled = owners
-                            .may_reply(crate::brain_reply_owner::BrainReplier::Faq, &event)
-                            .await
-                            && faq
-                                .handle_chat_message_with_images(
-                                    event.guild_id.unwrap_or_default(),
-                                    event.channel_id,
-                                    event.author_id,
-                                    &event.author_display_name,
-                                    &event.content,
-                                    &dl_brain::AttachedImages::new(
-                                        event.channel_id,
-                                        event.image_attachment_urls.clone(),
-                                    ),
-                                )
-                                .await;
-                        if !handled {
-                            faq.handle_ticket_message(
-                                event.guild_id.unwrap_or_default(),
-                                event.channel_id,
-                                event.author_id,
-                                &event.content,
-                            )
-                            .await;
-                        }
+                        let faq = faq.clone();
+                        let owners = owners.clone();
+                        queue.push(event.author_id, async move {
+                            faq.handle_event(&owners, &event).await;
+                        });
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "FAQ: Message-Events verpasst");
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -2195,6 +2225,8 @@ mod tests {
     use super::*;
     use crate::answer_support::test_brain::{evidence_reply, ScriptedBrain, ScriptedReply};
     use std::collections::HashSet;
+
+    const TEST_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[cfg(feature = "testing")]
     async fn wait_for_db_lock(pool: &PgPool, query_fragment: &str, wait_event: Option<&str>) {
@@ -2265,7 +2297,12 @@ mod tests {
 
     impl FaqChat {
         fn new(pool: PgPool, port: Arc<dyn FaqPort>) -> Arc<Self> {
-            Self::brain_only(pool, port, ScriptedBrain::replying(Vec::new()))
+            Self::brain_only(
+                pool,
+                port,
+                ScriptedBrain::replying(Vec::new()),
+                TEST_ANSWER_TIMEOUT,
+            )
         }
     }
 
@@ -2297,7 +2334,7 @@ mod tests {
         brain: Arc<ScriptedBrain>,
         shadow: Option<u64>,
     ) -> Arc<FaqChat> {
-        let mut faq = FaqChat::brain_only(pool, port, brain);
+        let mut faq = FaqChat::brain_only(pool, port, brain, TEST_ANSWER_TIMEOUT);
         Arc::get_mut(&mut faq)
             .expect("fresh fixture")
             .shadow_channel_id = shadow;
@@ -2350,7 +2387,7 @@ mod tests {
         shadow_channel_id: Option<u64>,
         ticket_claims: Arc<dyn TicketClaimStore>,
     ) -> Arc<FaqChat> {
-        let mut faq = FaqChat::brain_only(lazy_pool(), port, brain);
+        let mut faq = FaqChat::brain_only(lazy_pool(), port, brain, TEST_ANSWER_TIMEOUT);
         let fixture = Arc::get_mut(&mut faq).expect("fresh fixture");
         fixture.shadow_channel_id = shadow_channel_id;
         fixture.ticket_claims = ticket_claims;
@@ -2362,7 +2399,7 @@ mod tests {
         port: Arc<MockPanelPort>,
         brain: Arc<ScriptedBrain>,
     ) -> Arc<FaqChat> {
-        let mut faq = FaqChat::brain_only(lazy_pool(), port, brain);
+        let mut faq = FaqChat::brain_only(lazy_pool(), port, brain, TEST_ANSWER_TIMEOUT);
         let fixture = Arc::get_mut(&mut faq).expect("fresh fixture");
         fixture.shadow_channel_id = Some(LOG_CHANNEL_ID);
         fixture.ticket_claims = Arc::new(MemoryTicketClaimStore::default());
@@ -2403,7 +2440,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn faq_posts_only_answered_brain_replies() {
+    async fn faq_answers_every_question_with_a_visible_reply() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("FAQ-Testdatenbank");
@@ -2412,14 +2449,21 @@ mod tests {
                 ScriptedBrain::answering("Antwort mit [Quelle](https://example.invalid/a)"),
                 vec!["Antwort mit [Quelle](https://example.invalid/a)"],
             ),
-            (ScriptedBrain::replying(Vec::new()), Vec::new()),
-            (ScriptedBrain::failing(), Vec::new()),
+            (
+                ScriptedBrain::replying(Vec::new()),
+                vec![dl_brain::BRAIN_NO_ANSWER_TEXT],
+            ),
+            (
+                ScriptedBrain::failing(),
+                vec![dl_brain::BRAIN_UNAVAILABLE_TEXT],
+            ),
         ]
         .into_iter()
         .enumerate()
         {
             let port = ticket_port();
-            let faq = FaqChat::brain_only(db.pool().clone(), port.clone(), brain);
+            let faq =
+                FaqChat::brain_only(db.pool().clone(), port.clone(), brain, TEST_ANSWER_TIMEOUT);
             let session_id = format!("brain-{index}");
             assert!(faq
                 .store
@@ -2432,6 +2476,7 @@ mod tests {
                 1,
                 "Wie funktioniert Parry?",
                 &Default::default(),
+                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
             )
             .await
             .expect("FAQ-Antwort");
@@ -2448,7 +2493,12 @@ mod tests {
             .await
             .expect("FAQ-Testdatenbank");
         let brain = ScriptedBrain::answering("Antwort vom Brain");
-        let faq = FaqChat::brain_only(db.pool().clone(), ticket_port(), brain.clone());
+        let faq = FaqChat::brain_only(
+            db.pool().clone(),
+            ticket_port(),
+            brain.clone(),
+            TEST_ANSWER_TIMEOUT,
+        );
         assert!(faq
             .store
             .create_session("own".into(), 42, "Test".into(), 100, 1)
@@ -2478,9 +2528,16 @@ mod tests {
             );
         }
         assert_eq!(
-            faq.answer_statefully("own", 100, 1, "Wie mache ich das?", &Default::default())
-                .await
-                .expect("Zustandsbehaftete FAQ-Antwort"),
+            faq.answer_statefully(
+                "own",
+                100,
+                1,
+                "Wie mache ich das?",
+                &Default::default(),
+                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+            )
+            .await
+            .expect("Zustandsbehaftete FAQ-Antwort"),
             FaqMessageWrite::Stored
         );
         let requests = brain.requests.lock().unwrap();
@@ -2494,6 +2551,10 @@ mod tests {
         assert_eq!(question, "Wie mache ich das?");
         let texts: Vec<&str> = history.iter().map(|entry| entry.text.as_str()).collect();
         assert!(texts.contains(&"Wie finde ich einen Paten? PRIVATE_CANARY_äöüß"));
+        assert!(history
+            .iter()
+            .any(|entry| entry.text == "ASSISTANT_CANARY Coaching"
+                && entry.speaker == dl_brain::DialogSpeaker::Assistant));
         assert!(!texts.iter().any(|text| text.contains("SYSTEM_CANARY")));
         assert!(!texts.iter().any(|text| text.contains("Fremdnutzer")));
     }
@@ -2501,15 +2562,23 @@ mod tests {
     #[tokio::test]
     async fn faq_sends_the_askers_readable_set_in_every_channel() {
         let brain = ScriptedBrain::answering("Antwort vom Brain");
-        let faq = FaqChat::brain_only(lazy_pool(), ticket_port(), brain.clone());
+        let faq = FaqChat::brain_only(
+            lazy_pool(),
+            ticket_port(),
+            brain.clone(),
+            TEST_ANSWER_TIMEOUT,
+        );
         for (user_id, channel_id) in [(42, 100), (42, 101), (99, 100)] {
             faq.lookup_bound(
-                "Was steht in <#7>?",
-                user_id,
-                channel_id,
-                1,
+                FaqAsk {
+                    question: "Was steht in <#7>?",
+                    user_id,
+                    channel_id,
+                    guild_id: 1,
+                    images: &Default::default(),
+                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                },
                 Vec::new(),
-                &Default::default(),
             )
             .await;
         }
@@ -3649,7 +3718,7 @@ mod tests {
             .create_session("s1".into(), 42, "Nani".into(), 100, 1)
             .await
             .expect("session"));
-        for question in 1..=6 {
+        for question in 1..=14 {
             assert_eq!(
                 faq.store
                     .add_message("s1", "user", &format!("Vorher {question}"))
@@ -3680,7 +3749,9 @@ mod tests {
         server.abort();
         assert_eq!(
             *request_bodies.lock().unwrap(),
-            vec![r#"{"question":"Vorher 3\nVorher 4\nVorher 5\nVorher 6\nstopp"}"#]
+            vec![
+                r#"{"question":"Vorher 5\nVorher 6\nVorher 7\nVorher 8\nVorher 9\nVorher 10\nVorher 11\nVorher 12\nVorher 13\nVorher 14\nstopp"}"#
+            ]
         );
         assert_eq!(*port.sent.lock().unwrap(), vec![(100, "Antwort".into())]);
     }
@@ -4428,7 +4499,7 @@ mod tests {
         .await;
         let ticket_marker = "PRIVATE_TICKET_CLAIM_FAILURE_MARKER";
         let candidate_marker = "PRIVATE_CANDIDATE_CLAIM_FAILURE_MARKER";
-        let faq = FaqChat::brain_only(lazy_pool(), port.clone(), url);
+        let faq = FaqChat::brain_only(lazy_pool(), port.clone(), url, TEST_ANSWER_TIMEOUT);
         let capture = LogCapture::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(capture.clone())

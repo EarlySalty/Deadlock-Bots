@@ -41,6 +41,13 @@ struct State {
     last_reply: Option<Instant>,
 }
 
+impl State {
+    fn reply_gap_open(&self, now: Instant) -> bool {
+        self.last_reply
+            .is_some_and(|at| now.saturating_duration_since(at) < REPLY_GAP)
+    }
+}
+
 pub struct PassiveHelpResponder {
     channel_id: u64,
     command_prefix: String,
@@ -118,6 +125,16 @@ impl PassiveHelpResponder {
     }
 
     pub async fn handle_message(&self, event: &MessageEvent) {
+        if let Some(recent_messages) = self.observe(event).await {
+            self.answer(event, recent_messages, self.deadline()).await;
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.timeout
+    }
+
+    async fn observe(&self, event: &MessageEvent) -> Option<Vec<ChatEntry>> {
         let content = event.content.trim();
         let age = chrono::Utc::now().signed_duration_since(event.message_created_at);
         if age.num_seconds() > CONTEXT_AGE.as_secs() as i64 {
@@ -125,7 +142,7 @@ impl PassiveHelpResponder {
                 message_id = event.message_id,
                 "Automatische Hilfe überspringt eine veraltete Nachricht"
             );
-            return;
+            return None;
         }
         let owner = PassiveHelpOwner {
             channel_id: self.channel_id,
@@ -135,51 +152,55 @@ impl PassiveHelpResponder {
             || content.starts_with(['!', '/'])
             || (!self.command_prefix.is_empty() && content.starts_with(&self.command_prefix))
         {
-            return;
+            return None;
         }
         let now = Instant::now();
-        let recent_messages = {
-            let mut state = self.state.lock().await;
-            state
-                .seen
-                .retain(|(_, at)| now.duration_since(*at) < DEDUP_AGE);
-            if state.seen.iter().any(|(id, _)| *id == event.message_id) {
-                return;
-            }
-            state.seen.push_back((event.message_id, now));
-            while state.seen.len() > 2048 {
-                state.seen.pop_front();
-            }
-            state
-                .recent
-                .retain(|(_, at, _)| now.duration_since(*at) < CONTEXT_AGE);
-            let recent_messages = state
-                .recent
-                .iter()
-                .map(|(author, _, text)| ChatEntry {
-                    author: author.to_string(),
-                    text: text.clone(),
-                })
-                .collect::<Vec<_>>();
-            state.recent.push_back((
-                event.author_id,
-                now.checked_sub(Duration::from_millis(age.num_milliseconds().max(0) as u64))
-                    .unwrap_or(now),
-                content.chars().take(500).collect(),
-            ));
-            while state.recent.len() > 6 {
-                state.recent.pop_front();
-            }
-            if content.chars().count() > 1000
-                || !passes_prefilter(content)
-                || state
-                    .last_reply
-                    .is_some_and(|at| now.duration_since(at) < REPLY_GAP)
-            {
-                return;
-            }
-            recent_messages
-        };
+        let mut state = self.state.lock().await;
+        state
+            .seen
+            .retain(|(_, at)| now.duration_since(*at) < DEDUP_AGE);
+        if state.seen.iter().any(|(id, _)| *id == event.message_id) {
+            return None;
+        }
+        state.seen.push_back((event.message_id, now));
+        while state.seen.len() > 2048 {
+            state.seen.pop_front();
+        }
+        state
+            .recent
+            .retain(|(_, at, _)| now.duration_since(*at) < CONTEXT_AGE);
+        let recent_messages = state
+            .recent
+            .iter()
+            .map(|(author, _, text)| ChatEntry {
+                author: author.to_string(),
+                text: text.clone(),
+            })
+            .collect::<Vec<_>>();
+        state.recent.push_back((
+            event.author_id,
+            now.checked_sub(Duration::from_millis(age.num_milliseconds().max(0) as u64))
+                .unwrap_or(now),
+            content.chars().take(500).collect(),
+        ));
+        while state.recent.len() > 6 {
+            state.recent.pop_front();
+        }
+        if content.chars().count() > 1000 || !passes_prefilter(content) || state.reply_gap_open(now)
+        {
+            return None;
+        }
+        Some(recent_messages)
+    }
+
+    async fn answer(
+        &self,
+        event: &MessageEvent,
+        recent_messages: Vec<ChatEntry>,
+        deadline: tokio::time::Instant,
+    ) {
+        let content = event.content.trim();
+        let now = Instant::now();
         if !self
             .owners
             .may_reply(BrainReplier::PassiveHelp, event)
@@ -203,11 +224,19 @@ impl PassiveHelpResponder {
             }
             None => BTreeSet::new(),
         };
-        let Ok(_permit) = self.admission.try_acquire() else {
+        let Ok(Ok(_permit)) = tokio::time::timeout_at(deadline, self.admission.acquire()).await
+        else {
+            tracing::info!(
+                message_id = event.message_id,
+                "Automatische Hilfe: Antwort hat das Zeitlimit erreicht"
+            );
             return;
         };
         {
             let mut state = self.state.lock().await;
+            if state.reply_gap_open(Instant::now()) {
+                return;
+            }
             state
                 .attempts
                 .retain(|at| now.duration_since(*at) < ATTEMPT_WINDOW);
@@ -243,7 +272,7 @@ impl PassiveHelpResponder {
                 event.image_attachment_urls.clone(),
             ),
         };
-        let result = tokio::time::timeout(self.timeout, self.brain.converse(&request)).await;
+        let result = tokio::time::timeout_at(deadline, self.brain.converse(&request)).await;
         let text = match result {
             Ok(Ok(ConversationReply::Answered { text, .. }))
                 if !text.trim().is_empty()
@@ -395,10 +424,20 @@ pub fn spawn(
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
     let mut messages = dispatcher.subscribe_messages();
+    let queue = crate::user_queue::UserQueue::new("passive_help");
     tokio::spawn(async move {
         loop {
             match messages.recv().await {
-                Ok(event) => responder.handle_message(&event).await,
+                Ok(event) => {
+                    let Some(recent_messages) = responder.observe(&event).await else {
+                        continue;
+                    };
+                    let responder = responder.clone();
+                    queue.push(event.author_id, async move {
+                        let deadline = responder.deadline();
+                        responder.answer(&event, recent_messages, deadline).await;
+                    });
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                     tracing::warn!(count, "Automatische Hilfe hat Nachrichten verpasst")
                 }

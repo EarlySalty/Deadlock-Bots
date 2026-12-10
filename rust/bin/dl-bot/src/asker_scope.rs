@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use dl_core::runtime_config::{self, AiOptions};
@@ -152,6 +152,55 @@ fn remember(guild_id: u64, user_id: u64, until: Instant, readable: BTreeSet<u64>
         return;
     }
     remembered.insert((guild_id, user_id), (until, readable));
+}
+
+pub struct MemberRoles {
+    adapter: Arc<DiscordAdapter>,
+    limits: AskerScopeLimits,
+    guild_id: u64,
+}
+
+impl MemberRoles {
+    pub fn new(adapter: Arc<DiscordAdapter>, limits: AskerScopeLimits, guild_id: u64) -> Self {
+        Self {
+            adapter,
+            limits,
+            guild_id,
+        }
+    }
+
+    fn cached_roles(&self, user_id: u64) -> Option<Vec<u64>> {
+        let guild = self.adapter.cache().guild(GuildId::new(self.guild_id))?;
+        let member = guild.members.get(&UserId::new(user_id))?;
+        Some(member.roles.iter().map(|role| role.get()).collect())
+    }
+}
+
+#[async_trait::async_trait]
+impl dl_community::brain_daily_limit::MemberRoleSource for MemberRoles {
+    async fn roles(&self, user_id: u64) -> Option<Vec<u64>> {
+        if self.guild_id == 0 || user_id == 0 {
+            return None;
+        }
+        if let Some(roles) = self.cached_roles(user_id) {
+            return Some(roles);
+        }
+        let fetch = self
+            .adapter
+            .http
+            .get_member(GuildId::new(self.guild_id), UserId::new(user_id));
+        match tokio::time::timeout(self.limits.fetch_timeout, fetch).await {
+            Ok(Ok(member)) => Some(member.roles.iter().map(|role| role.get()).collect()),
+            Ok(Err(error)) => {
+                tracing::warn!(user_id, error = %error, "brain_daily_limit_role_fetch_failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(user_id, "brain_daily_limit_role_fetch_timed_out");
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

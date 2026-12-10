@@ -2211,17 +2211,10 @@ mod tests {
             )
             .await
             .expect("Autorenbindung");
-        let second = crate::handle_brain_query(
-            "Öffentliche Frage",
-            4,
-            &crate::BrainConfig {
-                max_question_len: 4000,
-                cooldown_secs: 0,
-            },
-            &crate::BrainCooldowns::default(),
-            &answerer,
-        )
-        .await;
+        let second = answerer
+            .answer_for_discord("Öffentliche Frage", 4)
+            .await
+            .expect("Öffentliche Antwort");
         assert_eq!(first, BrainOutcome::Answer("Antwort aus dem Brain".into()));
         assert_eq!(second, first);
         let received = server.join().expect("Testserver");

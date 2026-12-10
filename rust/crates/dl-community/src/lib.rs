@@ -5,6 +5,7 @@
 //! - FAQ, Clips, Leave-Survey, Bug-Reporter folgen.
 
 mod answer_support;
+pub mod brain_daily_limit;
 pub mod brain_reply_owner;
 pub mod coaching;
 pub mod coaching_requests;
@@ -30,4 +31,5 @@ pub mod streamer_suggest;
 pub mod tags;
 pub mod tags_ui;
 pub mod team_applications;
+pub mod user_queue;
 pub mod voice_change_hint;

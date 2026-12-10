@@ -51,8 +51,10 @@ pub const RUNTIME_DELAY_SECONDS_RANGE: RangeInclusive<u64> = 0..=RUNTIME_SPAN_MA
 pub const RUNTIME_SPAN_RANGE: RangeInclusive<i64> = 1..=RUNTIME_SPAN_MAX as i64;
 pub const BROKER_SECONDS_RANGE: RangeInclusive<f64> = 0.001..=RUNTIME_SPAN_MAX as f64;
 pub const BRAIN_API_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 1..=120_000;
+pub const BRAIN_API_DEFAULT_TIMEOUT_MS: u64 = 65_000;
 pub const BROKER_IDEMPOTENCY_MAX_ENTRIES_RANGE: RangeInclusive<usize> = 1..=1_000_000;
 pub const BRAIN_DAILY_USER_LIMIT_RANGE: RangeInclusive<usize> = 1..=i64::MAX as usize;
+pub const BRAIN_DAILY_DEFAULT_USER_LIMIT: usize = 500;
 pub const BRAIN_MAX_QUESTION_LEN_RANGE: RangeInclusive<usize> = 1..=65_536;
 pub const BRAIN_IMAGE_MAX_COUNT_RANGE: RangeInclusive<usize> = 1..=4;
 pub const BRAIN_IMAGE_JPEG_QUALITY_RANGE: RangeInclusive<u64> = 40..=95;
@@ -361,8 +363,8 @@ section!(AiOptions {
     brain_command_enabled: bool => "BRAIN_CMD_ENABLED",
     brain_open_test_mode: bool => "BRAIN_OPEN_TEST_MODE",
     brain_channels: Vec<u64> => "BRAIN_CHANNEL_ALLOWLIST",
-    brain_cooldown_seconds: u64 => "BRAIN_COOLDOWN_SECS",
     brain_daily_user_limit: usize => "BRAIN_DAILY_USER_LIMIT",
+    brain_daily_role_limits: Vec<String> => "BRAIN_DAILY_ROLE_LIMITS",
     brain_max_question_len: usize => "BRAIN_MAX_QUESTION_LEN",
     brain_api_endpoint: String => "BRAIN_API_ENDPOINT",
     brain_api_timeout_ms: u64 => "BRAIN_API_TIMEOUT_MS",
@@ -461,7 +463,6 @@ impl RuntimeConfig {
             self.community.router_auto_move_delay_seconds,
             self.ai.transparency_error_repeat_seconds,
             self.ai.transparency_error_followup_seconds,
-            self.ai.brain_cooldown_seconds,
         ]
         .into_iter()
         .flatten()
@@ -474,6 +475,12 @@ impl RuntimeConfig {
             .ai
             .brain_daily_user_limit
             .is_some_and(|limit| !BRAIN_DAILY_USER_LIMIT_RANGE.contains(&limit))
+            || self
+                .ai
+                .brain_daily_role_limits
+                .iter()
+                .flatten()
+                .any(|entry| parse_brain_daily_role_limit(entry).is_none())
         {
             return Err(invalid());
         }
@@ -1063,6 +1070,14 @@ pub fn lookup(key: &str) -> Option<String> {
     })
 }
 
+pub fn parse_brain_daily_role_limit(entry: &str) -> Option<(u64, usize)> {
+    let (role, limit) = entry.split_once(':')?;
+    let role = role.trim().parse::<u64>().ok()?;
+    let limit = limit.trim().parse::<usize>().ok()?;
+    (DISCORD_ID_RANGE.contains(&role) && BRAIN_DAILY_USER_LIMIT_RANGE.contains(&limit))
+        .then_some((role, limit))
+}
+
 #[cfg(test)]
 mod discord_brain_daily_limit_tests {
     use crate::bot_config::BotConfig;
@@ -1085,6 +1100,24 @@ mod discord_brain_daily_limit_tests {
         assert!(
             BotConfig::parse("schema_version=1\n[runtime.ai]\nbrain_daily_user_limit=0\n").is_err()
         );
+    }
+
+    #[test]
+    fn role_limits_need_a_role_and_a_positive_limit() {
+        let config = BotConfig::parse(
+            "schema_version=1\n[runtime.ai]\nbrain_daily_role_limits=[\"123:1000\"]\n",
+        )
+        .expect("role limit config");
+        assert_eq!(
+            config.runtime.ai.brain_daily_role_limits,
+            Some(vec!["123:1000".to_owned()])
+        );
+        for entry in ["123", "0:10", "123:0", "rolle:5"] {
+            assert!(BotConfig::parse(&format!(
+                "schema_version=1\n[runtime.ai]\nbrain_daily_role_limits=[\"{entry}\"]\n"
+            ))
+            .is_err());
+        }
     }
 }
 

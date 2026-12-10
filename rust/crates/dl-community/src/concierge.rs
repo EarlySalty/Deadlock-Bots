@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -15,35 +15,6 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use crate::answer_support::acquire_stateful_support_turn;
 use crate::concierge_community as community;
 use crate::db::{pg_i64_to_u64, u64_to_i64, CommunityDbResult};
-
-/// Rate-Limit fuer DM-Antworten: max. Aufrufe pro Fenster, Fensterlaenge,
-/// Mindestabstand (Sekunden). Uebernommen aus dem geloeschten DM-Assistenten,
-/// der Concierge war zuletzt der einzige Nutzer.
-const MAX_CALLS_PER_WINDOW: usize = 3;
-const WINDOW_SECONDS: f64 = 60.0;
-const MIN_INTERVAL_SECONDS: f64 = 10.0;
-
-/// Prueft das Rate-Limit: gibt eine Hinweis-Nachricht zurueck, wenn der User
-/// warten muss; sonst `None` und der Zeitstempel wird vermerkt.
-pub(crate) fn check_cooldown(stamps: &mut Vec<f64>, now: f64) -> Option<String> {
-    stamps.retain(|&t| now - t < WINDOW_SECONDS);
-    if let Some(&last) = stamps.last() {
-        if now - last < MIN_INTERVAL_SECONDS {
-            let wait = (MIN_INTERVAL_SECONDS - (now - last)) as i64 + 1;
-            return Some(format!(
-                "Bitte warte noch **{wait} Sekunden**, bevor du mir erneut schreibst. 😊"
-            ));
-        }
-    }
-    if stamps.len() >= MAX_CALLS_PER_WINDOW {
-        return Some(
-            "Du hast mich gerade zu oft angeschrieben. Bitte warte kurz (ca. 1 Minute) und versuche es dann erneut. 😊"
-                .to_string(),
-        );
-    }
-    stamps.push(now);
-    None
-}
 
 pub const CONCIERGE_COMPONENTS_V2_FLAG: u64 = 1 << 15;
 pub const CONCIERGE_ACCENT_GOLD: u64 = 0xC8A86B;
@@ -187,7 +158,6 @@ pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
 pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt – bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief, interne Patenposts – bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Direkte Fragen beantworte ich weiterhin, aber ohne Verlauf und ohne zu speichern – gespeichert wird erst wieder nach `/datenschutz-optin`.";
 pub const FORGET_PERSIST_ERROR_TEXT: &str = "Wir konnten die Löschung gerade nicht bestätigen. Ob deine Daten noch da sind oder schon weg, lässt sich im Moment nicht sicher sagen. Probier es bitte nochmal, und wenn es dabei bleibt, öffne ein Ticket in <#1459628609705738539>.";
 pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf.";
-pub const COOLDOWN_TEXT: &str = "Immer mit der Ruhe, ich bin noch bei deiner letzten Nachricht. Gib mir einen kleinen Moment, dann bin ich wieder ganz für dich da.";
 pub const PATE_CLAIM_FALLBACK_LINE: &str = "Wer Zeit und Lust hat, drückt auf Übernehmen.";
 pub const PATE_CLAIM_BUTTON_LABEL: &str = "Ich übernehme";
 pub const PATE_ROLE_RESERVED_TEXT: &str = "Der Knopf ist für unsere Paten reserviert. Wenn du selbst Pate werden willst, meld dich bei den Mods, wir freuen uns über jeden.";
@@ -231,6 +201,7 @@ pub struct ConciergeConfig {
     pub frischling_lookup_retry: StdDuration,
     pub pate_panel_channel_id: Option<u64>,
     pub pate_help_channel_id: u64,
+    pub answer_timeout: StdDuration,
 }
 
 impl ConciergeConfig {
@@ -263,6 +234,9 @@ impl ConciergeConfig {
             pate_panel_channel_id: env_u64(&lookup, "DL_CONCIERGE_PATE_PANEL_CHANNEL_ID"),
             pate_help_channel_id: env_u64(&lookup, "DL_CONCIERGE_PATE_HELP_CHANNEL_ID")
                 .unwrap_or(FRAG_DIE_COMMUNITY_CHANNEL_ID),
+            answer_timeout: StdDuration::from_millis(
+                dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS,
+            ),
         }
     }
 
@@ -1523,6 +1497,7 @@ struct AnswerOptions<'a> {
     response_components: Option<&'a Value>,
     feedback: Option<&'a BrainFeedback>,
     images: &'a dl_brain::AttachedImages,
+    deadline: tokio::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3581,11 +3556,10 @@ pub struct Concierge {
     port: Arc<dyn ConciergePort>,
     brain: Arc<dyn dl_brain::AiAnswerer>,
     config: ConciergeConfig,
-    cooldowns: Mutex<HashMap<u64, Vec<f64>>>,
     user_actions: Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>,
     steckbrief_revocations: Mutex<HashSet<u64>>,
     twitch_link: OnceLock<Arc<dyn community::TwitchLinkSource>>,
-    start: Instant,
+    daily_limit: OnceLock<Arc<crate::brain_daily_limit::BrainDailyLimit>>,
 }
 
 fn extract_bot_mention_question(content: &str, bot_user_id: Option<u64>) -> Option<String> {
@@ -3611,11 +3585,10 @@ impl Concierge {
             port,
             brain,
             config,
-            cooldowns: Mutex::new(HashMap::new()),
             user_actions: Mutex::new(HashMap::new()),
             steckbrief_revocations: Mutex::new(HashSet::new()),
             twitch_link: OnceLock::new(),
-            start: Instant::now(),
+            daily_limit: OnceLock::new(),
         })
     }
 
@@ -3624,6 +3597,26 @@ impl Concierge {
     /// Liefert `false`, wenn bereits eine Quelle angeschlossen war.
     pub fn install_twitch_link_source(&self, source: Arc<dyn community::TwitchLinkSource>) -> bool {
         self.twitch_link.set(source).is_ok()
+    }
+
+    pub fn install_daily_limit(
+        &self,
+        limit: Arc<crate::brain_daily_limit::BrainDailyLimit>,
+    ) -> bool {
+        self.daily_limit.set(limit).is_ok()
+    }
+
+    async fn daily_limit_exhausted(&self, user_id: u64) -> bool {
+        match self.daily_limit.get() {
+            Some(limit) => {
+                limit.admit(user_id).await == crate::brain_daily_limit::DailyAdmission::Exhausted
+            }
+            None => false,
+        }
+    }
+
+    fn answer_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.config.answer_timeout
     }
 
     fn twitch_link_source(&self) -> Arc<dyn community::TwitchLinkSource> {
@@ -3638,7 +3631,6 @@ impl Concierge {
     }
 
     pub fn clear_user_runtime(&self, user_id: u64) {
-        self.cooldowns.lock().expect("cooldowns").remove(&user_id);
         self.user_actions
             .lock()
             .expect("user actions")
@@ -3659,15 +3651,6 @@ impl Concierge {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         actions.insert(user_id, Arc::downgrade(&lock));
         lock
-    }
-
-    fn user_cooldown_hit(&self, user_id: u64) -> bool {
-        let mut map = self.cooldowns.lock().expect("cooldowns");
-        check_cooldown(
-            map.entry(user_id).or_default(),
-            self.start.elapsed().as_secs_f64(),
-        )
-        .is_some()
     }
 
     fn remember_steckbrief_revocation(&self, user_id: u64) {
@@ -4614,6 +4597,7 @@ impl Concierge {
                 response_components: Some(response_components),
                 feedback: None,
                 images: &no_images,
+                deadline: self.answer_deadline(),
             },
         )
         .await
@@ -4781,6 +4765,7 @@ impl Concierge {
         if !self.config.user_allowed(user_id) {
             return false;
         }
+        let deadline = self.answer_deadline();
         let is_direct_dm = guild_id.is_none();
         let is_public_support = guild_id == Some(self.config.main_guild_id)
             && channel_id == SERVER_BOT_FRAGEN_CHANNEL_ID;
@@ -4809,6 +4794,7 @@ impl Concierge {
                                 response_components: None,
                                 feedback,
                                 images,
+                                deadline,
                             },
                         )
                         .await;
@@ -4845,16 +4831,20 @@ impl Concierge {
             return true;
         }
         if is_public_support {
-            if self.user_cooldown_hit(user_id) {
+            if self.daily_limit_exhausted(user_id).await {
                 let _ = tokio::time::timeout(
                     CONCIERGE_DISCORD_IO_TIMEOUT,
-                    self.port
-                        .send_channel_v2(channel_id, v2_body(COOLDOWN_TEXT, Vec::new())),
+                    self.port.send_channel_v2(
+                        channel_id,
+                        v2_body(dl_brain::BRAIN_DAILY_LIMIT_TEXT, Vec::new()),
+                    ),
                 )
                 .await;
                 return true;
             }
-            let _support_turn = acquire_stateful_support_turn().await;
+            let _support_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
+                .await
+                .ok();
             let _ = self
                 .send_stateless_reply_inner(
                     channel_id,
@@ -4867,6 +4857,7 @@ impl Concierge {
                         response_components: None,
                         feedback,
                         images,
+                        deadline,
                     },
                 )
                 .await;
@@ -4886,6 +4877,7 @@ impl Concierge {
                     response_components: None,
                     feedback,
                     images,
+                    deadline,
                 },
             )
             .await;
@@ -4986,7 +4978,10 @@ impl Concierge {
                     .override_outcome(ConciergeAnswerOutcome::Error);
             }
         };
-        let stateful_turn = acquire_stateful_support_turn().await;
+        let stateful_turn =
+            tokio::time::timeout_at(options.deadline, acquire_stateful_support_turn())
+                .await
+                .ok();
         let (db_user_id, mut delivery_tx) = match self.store.begin_privacy_action(user_id).await {
             Ok(Some(action)) => action,
             Ok(None) => {
@@ -5055,82 +5050,6 @@ impl Concierge {
                 .await
                 .override_outcome(ConciergeAnswerOutcome::Error);
         }
-        let cooldown_hit = self.user_cooldown_hit(user_id);
-        if cooldown_hit {
-            let message_id = match tokio::time::timeout(
-                CONCIERGE_DISCORD_IO_TIMEOUT,
-                self.port.send_channel_v2(
-                    channel_id,
-                    with_response_components(
-                        v2_body(COOLDOWN_TEXT, Vec::new()),
-                        response_components,
-                    ),
-                ),
-            )
-            .await
-            {
-                Ok(Ok(message_id)) => Some(message_id),
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, user_id, channel_id, "Concierge: Cooldown-Zustellung fehlgeschlagen oder unsicher");
-                    None
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        user_id,
-                        channel_id,
-                        timeout_secs = CONCIERGE_DISCORD_IO_TIMEOUT.as_secs(),
-                        "Concierge: Cooldown-Zustellung hat Zeitlimit ueberschritten"
-                    );
-                    None
-                }
-            };
-            let committed = match delivery_tx.commit().await {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!(%err, user_id, channel_id, "Concierge: Cooldown-Transaktion konnte nicht abgeschlossen werden");
-                    false
-                }
-            };
-            drop(stateful_turn);
-            if committed {
-                self.record_journey(
-                    user_id,
-                    effective_guild_id,
-                    dl_activity::journey::JourneyEventType::ConciergeReply,
-                    now,
-                    json!({}),
-                )
-                .await;
-            }
-            if message_id.is_none() {
-                return AnswerTerminal {
-                    source: "cooldown",
-                    knowledge_hit: false,
-                    stateful: true,
-                    outcome: ConciergeAnswerOutcome::Uncertain,
-                    message_id: None,
-                };
-            }
-            if !committed {
-                let notice_id = self
-                    .send_answer_uncertain_notice_inner(channel_id, user_id, response_components)
-                    .await;
-                return AnswerTerminal {
-                    source: "cooldown",
-                    knowledge_hit: false,
-                    stateful: true,
-                    outcome: ConciergeAnswerOutcome::Uncertain,
-                    message_id: notice_id,
-                };
-            }
-            return AnswerTerminal {
-                source: "cooldown",
-                knowledge_hit: false,
-                stateful: true,
-                outcome: ConciergeAnswerOutcome::Answered,
-                message_id,
-            };
-        }
         let history = match recent_dialog_tx(&mut delivery_tx, db_user_id, 12).await {
             Ok(mut history) => {
                 history.pop();
@@ -5154,6 +5073,7 @@ impl Concierge {
                     guild_id: options.guild_id,
                     feedback: options.feedback,
                     images: options.images,
+                    deadline: options.deadline,
                 },
                 trimmed,
                 Some(&history),
@@ -5163,22 +5083,7 @@ impl Concierge {
         let source = answer.source;
         let knowledge_hit = answer.knowledge_hit;
         let answer_outcome = answer.outcome;
-        let Some(reply) = answer.answer.reply else {
-            let outcome = match delivery_tx.commit().await {
-                Ok(()) => answer_outcome,
-                Err(err) => {
-                    tracing::warn!(%err, user_id, "Concierge: unbeantwortete Nutzerfrage konnte nicht gespeichert werden");
-                    ConciergeAnswerOutcome::Error
-                }
-            };
-            return AnswerTerminal {
-                source,
-                knowledge_hit,
-                stateful: true,
-                outcome,
-                message_id: None,
-            };
-        };
+        let reply = answer.answer.reply;
         if let Some(intent) = answer.answer.intent {
             if let Err(err) = sqlx::query(
                 "UPDATE bot.concierge_profiles SET intent = $2, updated_at = $3 WHERE user_id = $1",
@@ -5407,7 +5312,14 @@ impl Concierge {
             },
             images: binding.images.clone(),
         };
-        let request = self.brain.converse(&conversation);
+        let request = async {
+            if tokio::time::Instant::now() >= binding.deadline {
+                return None;
+            }
+            tokio::time::timeout_at(binding.deadline, self.brain.converse(&conversation))
+                .await
+                .ok()
+        };
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -5416,27 +5328,38 @@ impl Concierge {
             }
             None => request.await,
         };
-        if result.is_err() {
+        if !matches!(result, Some(Ok(_))) {
             mark_feedback_failed(binding.feedback);
         }
-        let (reply, hit, outcome) = match result {
-            Ok(dl_brain::ConversationReply::Answered { text, actions, .. })
+        let (text, actions, hit, outcome) = match result {
+            Some(Ok(dl_brain::ConversationReply::Answered { text, actions, .. }))
                 if !text.trim().is_empty() =>
             {
-                (
-                    Some((text, actions)),
-                    true,
-                    ConciergeAnswerOutcome::Answered,
-                )
+                (text, actions, true, ConciergeAnswerOutcome::Answered)
             }
-            Ok(_) => (None, false, ConciergeAnswerOutcome::NoAnswer),
-            Err(_) => (None, false, ConciergeAnswerOutcome::Error),
+            Some(Ok(_)) => (
+                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::NoAnswer,
+            ),
+            Some(Err(_)) => (
+                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::Error,
+            ),
+            None => (
+                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::Timeout,
+            ),
         };
-        let (reply, actions) = reply.unzip();
         let decision = AnswerDecision {
             answer: LlmAnswer {
-                reply,
-                actions: actions.unwrap_or_default(),
+                reply: text,
+                actions,
                 intent: hit.then(|| signalled_intent(question)).flatten(),
                 pate_request: hit && pure_pate_request(question),
             },
@@ -5494,6 +5417,7 @@ impl Concierge {
                     guild_id: options.guild_id,
                     feedback: options.feedback,
                     images: options.images,
+                    deadline: options.deadline,
                 },
                 question,
                 None,
@@ -5505,15 +5429,7 @@ impl Concierge {
         let outcome = decision.outcome;
         let pate_request = decision.answer.pate_request;
         let actions = decision.answer.actions;
-        let Some(reply) = decision.answer.reply else {
-            return AnswerTerminal {
-                source,
-                knowledge_hit,
-                stateful: false,
-                outcome,
-                message_id: None,
-            };
-        };
+        let reply = decision.answer.reply;
         let body = answer_body(
             &actions,
             &reply,
@@ -7520,9 +7436,8 @@ fn short_digest(profile: &ConciergeProfile) -> String {
     }
 }
 
-#[derive(Default)]
 struct LlmAnswer {
-    reply: Option<String>,
+    reply: String,
     actions: Vec<dl_brain::AnswerAction>,
     intent: Option<ConciergeIntent>,
     pate_request: bool,
@@ -7535,6 +7450,7 @@ struct AnswerBinding<'a> {
     guild_id: Option<u64>,
     feedback: Option<&'a BrainFeedback>,
     images: &'a dl_brain::AttachedImages,
+    deadline: tokio::time::Instant,
 }
 
 struct AnswerDecision {
@@ -8163,18 +8079,26 @@ fn spawn_with_message_loop(
     if let Some(owners) = message_loop {
         let mut messages = dispatcher.subscribe_messages();
         let message_concierge = concierge.clone();
+        let queue = crate::user_queue::UserQueue::new("concierge");
         handles.push(tokio::spawn(async move {
             loop {
                 match messages.recv().await {
                     Ok(event) => {
-                        if owners
-                            .may_reply(crate::brain_reply_owner::BrainReplier::Concierge, &event)
-                            .await
-                        {
-                            message_concierge.handle_routed_message(&event).await;
-                        } else {
-                            message_concierge.note_foreign_message(&event).await;
-                        }
+                        let concierge = message_concierge.clone();
+                        let owners = owners.clone();
+                        queue.push(event.author_id, async move {
+                            if owners
+                                .may_reply(
+                                    crate::brain_reply_owner::BrainReplier::Concierge,
+                                    &event,
+                                )
+                                .await
+                            {
+                                concierge.handle_routed_message(&event).await;
+                            } else {
+                                concierge.note_foreign_message(&event).await;
+                            }
+                        });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "Concierge: Message-Events verpasst");
@@ -8358,33 +8282,6 @@ mod tests {
     use std::str::FromStr;
     use std::sync::atomic::Ordering;
 
-    #[test]
-    fn cooldown_min_intervall_und_max_calls() {
-        let mut stamps = Vec::new();
-        // Erster Aufruf ok.
-        assert!(check_cooldown(&mut stamps, 0.0).is_none());
-        // Sofort nochmal (< 10 s Abstand) → Hinweis.
-        assert!(check_cooldown(&mut stamps, 2.0)
-            .unwrap()
-            .contains("Sekunden"));
-        // Nach 11 s wieder ok (2. Aufruf gezählt).
-        assert!(check_cooldown(&mut stamps, 11.0).is_none());
-        // Nach weiteren 11 s der 3. Aufruf ok.
-        assert!(check_cooldown(&mut stamps, 22.0).is_none());
-        // 4. Aufruf im 60-s-Fenster → zu oft.
-        assert!(check_cooldown(&mut stamps, 33.0)
-            .unwrap()
-            .contains("zu oft"));
-    }
-
-    #[test]
-    fn cooldown_fenster_laeuft_ab() {
-        let mut stamps = vec![0.0, 10.0, 20.0];
-        // 85 s später sind alle alten Stempel (Abstand ≥ 60 s) aus dem Fenster.
-        assert!(check_cooldown(&mut stamps, 85.0).is_none());
-        assert_eq!(stamps, vec![85.0]);
-    }
-
     fn test_config(enabled: bool, allowlist: &[u64]) -> ConciergeConfig {
         let allowlist = allowlist
             .iter()
@@ -8425,6 +8322,7 @@ mod tests {
                         guild_id: None,
                         feedback: None,
                         images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
                     },
                     "Hallo",
                     Some(&history),
@@ -8464,6 +8362,7 @@ mod tests {
                         guild_id,
                         feedback: None,
                         images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
                     },
                     "Fass den Kanal zusammen",
                     None,
@@ -8503,6 +8402,7 @@ mod tests {
                         guild_id: None,
                         feedback: Some(&feedback),
                         images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
                     },
                     "Wie funktioniert Parry in Deadlock?",
                     None,
@@ -8532,23 +8432,26 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn concierge_posts_only_answered_brain_replies() {
+    async fn concierge_answers_every_question_and_stores_the_reply_as_its_turn() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("Concierge-Testdatenbank");
+        let hanging = ScriptedBrain::always("Zu spät");
+        let _gate = hanging.gate_first_call();
         let cases = [
-            (ScriptedBrain::always("Brain-Antwort"), true),
-            (ScriptedBrain::replying(Vec::new()), false),
-            (ScriptedBrain::failing(), false),
+            (ScriptedBrain::always("Brain-Antwort"), "Brain-Antwort"),
+            (
+                ScriptedBrain::replying(Vec::new()),
+                dl_brain::BRAIN_NO_ANSWER_TEXT,
+            ),
+            (ScriptedBrain::failing(), dl_brain::BRAIN_UNAVAILABLE_TEXT),
+            (hanging, dl_brain::BRAIN_TIMEOUT_TEXT),
         ];
-        for (brain, answered) in cases {
+        for (brain, expected) in cases {
             let port = mock_port();
-            let concierge = Concierge::brain_only(
-                db.pool().clone(),
-                port.clone(),
-                test_config(true, &[]),
-                brain,
-            );
+            let mut config = test_config(true, &[]);
+            config.answer_timeout = StdDuration::from_millis(200);
+            let concierge = Concierge::brain_only(db.pool().clone(), port.clone(), config, brain);
             assert!(
                 concierge
                     .handle_user_message(10, None, 42, "Wie funktioniert Parry?")
@@ -8556,12 +8459,24 @@ mod tests {
             );
             {
                 let sent = port.sent_channel_v2.lock().expect("Nachrichtenrecorder");
-                assert_eq!(sent.len(), usize::from(answered));
-                if let Some(body) = sent.first() {
-                    assert_eq!(sent_v2_content(body), "Brain-Antwort");
-                    assert_eq!(body["flags"], json!(CONCIERGE_COMPONENTS_V2_FLAG));
-                }
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent_v2_content(&sent[0]), expected);
+                assert_eq!(sent[0]["flags"], json!(CONCIERGE_COMPONENTS_V2_FLAG));
             }
+            let stored: Vec<(String, String)> = sqlx::query_as(
+                "SELECT role, content FROM bot.concierge_conversations
+                  WHERE user_id = 42 ORDER BY id",
+            )
+            .fetch_all(db.pool())
+            .await
+            .expect("Verlauf lesen");
+            assert_eq!(
+                stored,
+                vec![
+                    ("user".to_string(), "Wie funktioniert Parry?".to_string()),
+                    ("assistant".to_string(), expected.to_string()),
+                ]
+            );
             sqlx::query("DELETE FROM bot.concierge_conversations WHERE user_id = 42")
                 .execute(db.pool())
                 .await
@@ -10382,7 +10297,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn oeffentliche_serverfragen_haben_fluechtigen_cooldown_ohne_zweiten_knowledge_call() {
+    async fn oeffentliche_serverfragen_kurz_hintereinander_bekommen_beide_eine_antwort() {
         let (
             brain,
             started,
@@ -10426,13 +10341,12 @@ mod tests {
                 )
                 .await
         );
-        tokio::time::sleep(StdDuration::from_millis(100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         {
             let sent = port.sent_channel_v2.lock().unwrap();
             assert_eq!(sent.len(), 2);
             assert_eq!(sent_v2_content(&sent[0]), "Erste Antwort");
-            assert_eq!(sent_v2_content(&sent[1]), COOLDOWN_TEXT);
+            assert_eq!(sent_v2_content(&sent[1]), "Zweite Antwort");
         }
         server.abort();
         let _ = server.await;
@@ -11238,7 +11152,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn vergessen_loescht_claims_beide_patenschaftsrollen_und_runtime_cooldown() {
+    async fn vergessen_loescht_claims_beide_patenschaftsrollen() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
@@ -11270,7 +11184,6 @@ mod tests {
         .expect("claims");
         let port = Arc::new(MockConciergePort::default());
         let concierge = Concierge::new(pool.clone(), port, test_config(true, &[]));
-        concierge.cooldowns.lock().unwrap().insert(42, vec![1.0]);
 
         assert!(
             concierge
@@ -11279,7 +11192,6 @@ mod tests {
         );
         assert!(concierge.handle_user_message(10, None, 42, "Hallo").await);
 
-        assert!(!concierge.cooldowns.lock().unwrap().contains_key(&42));
         let related_patenschaften = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM bot.concierge_patenschaften WHERE user_id = 42 OR pate_id = 42",
         )
@@ -11513,7 +11425,6 @@ mod tests {
         assert!(chat.await.expect("chat task"));
         assert!(forget.await.expect("forget task"));
         server.await.expect("knowledge server");
-        assert!(!concierge.cooldowns.lock().unwrap().contains_key(&42));
         let profiles = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM bot.concierge_profiles WHERE user_id = 42",
         )
@@ -12128,7 +12039,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn globaler_optout_antwortet_stateless_ohne_neue_daten_oder_cooldown() {
+    async fn globaler_optout_antwortet_stateless_ohne_neue_daten() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
