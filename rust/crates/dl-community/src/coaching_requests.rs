@@ -921,11 +921,22 @@ pub fn claim_components_with_website_link(
 
 pub fn active_session_components(session_id: &str, request_id: i64, author_id: u64) -> Value {
     json!([{ "type": 1, "components": [
+        claimed_release_button(request_id, author_id),
         { "type": 2, "style": 3, "label": "Coaching abgeschlossen",
           "custom_id": format!("coaching_complete_{request_id}") },
-        { "type": 2, "style": 4, "label": "Abbrechen (User meldet sich nicht)",
+        { "type": 2, "style": 2, "label": "Abbrechen (User meldet sich nicht)",
           "custom_id": format!("coach_cancel_{session_id}_{author_id}") },
     ]}])
+}
+
+fn claimed_release_button(request_id: i64, author_id: u64) -> Value {
+    json!({
+        "type": 2,
+        "style": 1,
+        "label": "Coaching freigeben",
+        "emoji": { "name": "🔓" },
+        "custom_id": format!("coach_release_{request_id}_{author_id}")
+    })
 }
 
 pub fn cancel_components(session_id: &str, author_id: u64) -> Value {
@@ -3122,9 +3133,13 @@ impl InteractionHandler for CoachingHandler {
                     .await;
             }
             if status == "matched" {
-                return BridgeReply::ephemeral_text(
-                    "❌ Schon geclaimt – kann nicht mehr freigegeben werden.",
-                );
+                let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
+                    || c.port
+                        .member_is_admin(c.interaction_guild(&interaction), interaction.user_id)
+                        .await;
+                return c
+                    .release_legacy_claim(request_id, interaction.user_id, is_owner)
+                    .await;
             }
             let Some(assigned) = assigned else {
                 return BridgeReply::ephemeral_text(
@@ -3194,7 +3209,6 @@ impl InteractionHandler for CoachingHandler {
                 );
             }
             let now_dt = c.now();
-            let ban_expiry = now_dt + chrono::Duration::days(7);
             let cancelled = sqlx::query(
                 r#"
                 UPDATE coaching.sessions
@@ -3230,39 +3244,17 @@ impl InteractionHandler for CoachingHandler {
                 .execute(&c.pool)
                 .await;
             }
-            if let Ok(author_id_i64) = u64_to_i64(author_id, "author_id") {
-                let _ = sqlx::query!(
-                    r#"
-                    INSERT INTO coaching.bans(discord_user_id, banned_at, expires_at, reason)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT(discord_user_id) DO UPDATE SET
-                      banned_at = excluded.banned_at,
-                      expires_at = excluded.expires_at,
-                      reason = excluded.reason
-                    "#,
-                    author_id_i64,
-                    now_dt,
-                    ban_expiry,
-                    "User hat sich nicht gemeldet / Abbruch durch Coach",
-                )
-                .execute(&c.pool)
-                .await;
-            }
             c.remove_role_logged(
                 interaction.guild_id,
                 author_id,
                 COACHING_ACTIVE_ROLE_ID,
-                "Coaching abgebrochen - 7D Ban",
+                "Coaching abgebrochen",
             )
             .await;
             let coach_name = c
                 .port
                 .member_display_name(interaction.guild_id, interaction.user_id)
                 .await;
-            let expiry_text = ban_expiry
-                .with_timezone(&chrono::Local)
-                .format("%d.%m.%Y %H:%M")
-                .to_string();
             if c.session_delivery_allowed(&session_id)
                 .await
                 .unwrap_or(false)
@@ -3270,11 +3262,8 @@ impl InteractionHandler for CoachingHandler {
                 c.port
                     .send_dm(
                         author_id,
-                        &format!(
-                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                             Du wurdest für **7 Tage** für neue Coaching-Anfragen gesperrt.\n\
-                             Sperre endet am: {expiry_text}"
-                        ),
+                        "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                         Du kannst jederzeit eine neue Anfrage stellen.",
                     )
                     .await;
             }
@@ -3282,7 +3271,7 @@ impl InteractionHandler for CoachingHandler {
                 .send_channel_text(
                     interaction.channel_id,
                     &format!(
-                        "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen. Der User wurde für 7 Tage gesperrt."
+                        "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."
                     ),
                 )
                 .await;
@@ -3307,9 +3296,7 @@ impl InteractionHandler for CoachingHandler {
             } else if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
                 c.close_request_thread(request_id_i32).await;
             }
-            return BridgeReply::ephemeral_text(
-                "✅ Coaching erfolgreich abgebrochen und User für 7 Tage gesperrt.",
-            );
+            return BridgeReply::ephemeral_text("✅ Coaching erfolgreich abgebrochen.");
         }
 
         BridgeReply::ephemeral_text("Unbekannte Aktion.")
@@ -3798,16 +3785,16 @@ mod tests {
     }
 
     #[test]
-    fn active_session_components_enthalten_abschluss_button() {
+    fn laufende_karte_bietet_freigeben_vor_abschluss() {
         let components = active_session_components("sess-1", 7, 42);
 
-        assert_eq!(components[0]["components"][0]["style"], 3);
-        assert_eq!(
-            components[0]["components"][0]["label"],
-            "Coaching abgeschlossen"
-        );
         assert_eq!(
             components[0]["components"][0]["custom_id"],
+            "coach_release_7_42"
+        );
+        assert_eq!(components[0]["components"][0]["style"], 1);
+        assert_eq!(
+            components[0]["components"][1]["custom_id"],
             "coaching_complete_7"
         );
     }
@@ -6328,6 +6315,83 @@ mod pg_tests {
         .await
         .expect("request status");
         assert_eq!(status, "matched");
+    }
+
+    #[tokio::test]
+    async fn laufendes_coaching_alter_karte_laesst_sich_freigeben() {
+        let (db, port, coaching) = test_coaching().await;
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-release", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'analyzed',
+                   message_id = $1,
+                   channel_id = $2,
+                   updated_at = now()
+             WHERE bot_request_id = $3
+            "#,
+        )
+        .bind(88_i64)
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("mark request analyzed");
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((200, vec![COACH_ROLE_ID]));
+        let handler = CoachingHandler { coaching };
+        let click = |custom_id: String, user_id: u64| BridgeInteraction {
+            custom_id,
+            user_id,
+            guild_id: 1,
+            channel_id: 500,
+            ..BridgeInteraction::default()
+        };
+        handler
+            .handle(click(format!("coach_claim_{request_id}"), 200))
+            .await;
+
+        let denied = handler
+            .handle(click(format!("coach_release_{request_id}_100"), 201))
+            .await;
+        assert_eq!(
+            denied.content.as_deref(),
+            Some("❌ Nur der reservierte Coach oder ein Admin kann freigeben.")
+        );
+
+        let released = handler
+            .handle(click(format!("coach_release_{request_id}_100"), 200))
+            .await;
+        assert!(
+            released
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("✅ Coaching freigegeben"),
+            "{released:?}"
+        );
+        let (status, assigned): (String, Option<String>) = sqlx::query_as(
+            "SELECT COALESCE(status, ''), assigned_coach_id::text FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("request row");
+        assert_eq!(status, "analyzed");
+        assert_eq!(assigned, None);
+        let session_status: String =
+            sqlx::query_scalar("SELECT status FROM coaching.sessions WHERE bot_request_id = $1")
+                .bind(request_id)
+                .fetch_one(db.pool())
+                .await
+                .expect("session row");
+        assert_eq!(session_status, "aborted");
     }
 
     pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";

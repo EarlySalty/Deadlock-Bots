@@ -587,8 +587,8 @@ async fn claim_loescht_die_karte_und_oeffnet_thread_mit_panel() {
         .unwrap_or_default()
         .starts_with("<@111> <@900> Hier läuft euer Coaching."));
     let ids = panel_ids(panel);
-    assert_eq!(ids[0], format!("coaching_complete_{request_id}"));
-    assert_eq!(ids[1], format!("coach_release_{request_id}_{PLAYER}"));
+    assert_eq!(ids[0], format!("coach_release_{request_id}_{PLAYER}"));
+    assert_eq!(ids[1], format!("coaching_complete_{request_id}"));
     assert!(ids[2].starts_with("coach_cancel_"));
 
     let late = handler

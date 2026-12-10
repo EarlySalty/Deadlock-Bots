@@ -19,7 +19,7 @@ Alles andere steht hier: https://deutsche-deadlock-community.de/coaching/coach/h
 
 pub const LEGACY_THREAD_MESSAGE: &str = "{coach_mention} {spieler_mention} Hey ihr zwei 👋 Coachings laufen ab jetzt in eigenen Threads, deshalb ist eure Anfrage hierher umgezogen. Hier könnt ihr euch in Ruhe absprechen und einen Termin finden.
 
-Sobald ihr zusammen im Coaching-Voice wart, ist das Coaching erledigt. Und falls es bei dir als Coach doch nicht passt, drück unten auf „Freigeben“, dann bekommt ein anderer Coach die Anfrage. Kein Stress :)";
+Sobald ihr zusammen im Coaching-Voice wart, ist das Coaching erledigt. Und falls es bei dir als Coach doch nicht passt, drück unten auf „Coaching freigeben“, dann bekommt ein anderer Coach die Anfrage. Kein Stress :)";
 
 pub const SUGGESTION_DM: &str = "Neue Coaching-Anfrage von {spieler}
 
@@ -61,7 +61,7 @@ pub const SESSION_NOT_ACTIVE: &str = "Diese Session läuft nicht mehr.";
 
 pub const THREAD_PANEL: &str = "{coach_mention} {spieler_mention} Hier läuft euer Coaching. Sprecht euch ab und findet einen Termin.
 
-Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Freigeben“ an einen anderen Coach weiter.";
+Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Coaching freigeben“ an einen anderen Coach weiter.";
 
 pub const THREAD_NAME: &str = "Coaching {spieler}";
 
@@ -76,7 +76,7 @@ pub const RELEASED_AFTER_CLAIM: &str = "Du hast die Anfrage freigegeben. Sie ist
 pub const COACH_CHAT_FALLBACK: &str =
     "{coach_mention} Ich konnte dir keine DM schicken, deshalb schreibe ich dir hier: {nachricht}";
 
-pub const REMINDER_14: &str = "{coach_mention} {spieler_mention} Euer Coaching ist seit 14 Tagen angenommen, aber ihr wart noch nicht zusammen im Coaching-Voice. Sucht euch am besten gleich einen Termin. Klappt es bei dir als Coach nicht, gib die Anfrage unten mit „Freigeben“ weiter.";
+pub const REMINDER_14: &str = "{coach_mention} {spieler_mention} Euer Coaching ist seit 14 Tagen angenommen, aber ihr wart noch nicht zusammen im Coaching-Voice. Sucht euch am besten gleich einen Termin. Klappt es bei dir als Coach nicht, gib die Anfrage unten mit „Coaching freigeben“ weiter.";
 
 pub const TAKEAWAY_LINK_DM: &str = "Danke für dein Coaching mit {spieler}! Trag hier kurz die wichtigsten Punkte für deinen Spieler ein, das dauert nur ein paar Minuten: {link}";
 

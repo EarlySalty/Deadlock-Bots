@@ -20,7 +20,7 @@ Das Website-Formular speichert die Anfrage; eine Spiegelung postet sie als Embed
 
 ## Grenzen & häufige Fragen
 - Coaching läuft nur im Coaching-Chat auf dem Server. Bitte keine DMs und keine Freundschaftsanfragen an Coaches.
-- Wenn sich ein Coach meldet, solltest du zeitnah reagieren. Wird ein Coaching wegen Nicht-Melden abgebrochen, kann eine 7-Tage-Sperre für neue Anfragen gesetzt werden.
+- Wenn sich ein Coach meldet, solltest du zeitnah reagieren. Wird ein Coaching wegen Nicht-Melden abgebrochen, gibt es derzeit keine Sperre; du kannst jederzeit neu anfragen. Passt es bei deinem Coach nicht mehr, kann er die Anfrage für andere Coaches freigeben.
 - Die aktive Coaching-Phase ist zeitlich begrenzt. Wenn in diesem Fenster keine Session zustande kommt, brauchst du danach eine neue Anfrage.
 - Nach dem Coaching solltest du das Feedback ehrlich ausfüllen. Kurzes positives Feedback ist okay, konstruktive Kritik aber genauso wichtig.
 - Es gibt keine feste Garantie für sofortige Verfügbarkeit. Coaches sind Community-Mitglieder und keine 24/7-Hotline.

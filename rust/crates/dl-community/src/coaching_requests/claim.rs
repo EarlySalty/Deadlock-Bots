@@ -12,11 +12,10 @@ fn db_err(err: impl std::fmt::Display) -> String {
 
 pub(super) fn thread_panel_components(session_id: &str, request_id: i64, player_id: u64) -> Value {
     json!([{ "type": 1, "components": [
+        claimed_release_button(request_id, player_id),
         { "type": 2, "style": 3, "label": "Coaching abgeschlossen",
           "custom_id": format!("coaching_complete_{request_id}") },
-        { "type": 2, "style": 2, "label": "Freigeben",
-          "custom_id": format!("coach_release_{request_id}_{player_id}") },
-        { "type": 2, "style": 4, "label": "Abbrechen (User meldet sich nicht)",
+        { "type": 2, "style": 2, "label": "Abbrechen (User meldet sich nicht)",
           "custom_id": format!("coach_cancel_{session_id}_{player_id}") },
     ]}])
 }
@@ -494,6 +493,134 @@ impl CoachingRequests {
                 )
             }
         }
+    }
+
+    pub(super) async fn release_legacy_claim(
+        &self,
+        request_id: i64,
+        user_id: u64,
+        is_owner: bool,
+    ) -> BridgeReply {
+        let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
+            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+        };
+        let session = match self.active_session(request_id_i32).await {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                return BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen.")
+            }
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar");
+                return BridgeReply::ephemeral_text(
+                    "❌ Session konnte nicht geladen werden. Bitte gleich nochmal versuchen.",
+                );
+            }
+        };
+        if session.coach_id != Some(user_id) && !is_owner {
+            return BridgeReply::ephemeral_text(
+                "❌ Nur der reservierte Coach oder ein Admin kann freigeben.",
+            );
+        }
+        match self.reopen_legacy(request_id_i32, &session.id).await {
+            Ok(Some(player_id)) => {
+                self.drop_legacy_session_role(request_id_i32, player_id)
+                    .await;
+                self.refresh_open_request_message(request_id).await;
+                self.mirror_to_website(MirrorOpts {
+                    request_id,
+                    ..MirrorOpts::default()
+                });
+                BridgeReply::ephemeral_text(
+                    "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.",
+                )
+            }
+            Ok(None) => BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen."),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Coaching-Freigabe konnte nicht gespeichert werden");
+                BridgeReply::ephemeral_text(
+                    "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
+                )
+            }
+        }
+    }
+
+    async fn reopen_legacy(
+        &self,
+        request_id: i32,
+        session_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let now = self.now();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let player_id: Option<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE coaching.sessions
+               SET status = 'aborted',
+                   end_reason = $3,
+                   completed_at = $1
+             WHERE id = $2
+               AND status = 'active'
+            RETURNING discord_user_id
+            "#,
+        )
+        .bind(now)
+        .bind(session_id)
+        .bind(RELEASED_END_REASON)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(player_id) = player_id else {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let reopened = sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'analyzed',
+                   assigned_coach_id = NULL,
+                   reserved_until = NULL,
+                   updated_at = $1
+             WHERE bot_request_id = $2
+               AND status = 'matched'
+            "#,
+        )
+        .bind(now)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if reopened == 0 {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        tx.commit().await.map_err(db_err)?;
+        pg_i64_to_u64(player_id, "discord_user_id")
+            .map(Some)
+            .map_err(db_err)
+    }
+
+    async fn drop_legacy_session_role(&self, request_id: i32, player_id: u64) {
+        let Ok(player_key) = u64_to_i64(player_id, "discord_user_id") else {
+            return;
+        };
+        match self
+            .user_has_other_open_activity(player_key, request_id)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => {
+                tracing::warn!(%err, player_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
+                return;
+            }
+        }
+        self.remove_role_logged(
+            self.guild_id,
+            player_id,
+            COACHING_ACTIVE_ROLE_ID,
+            "Coaching freigegeben",
+        )
+        .await;
     }
 
     async fn reopen_released(
