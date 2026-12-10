@@ -233,8 +233,17 @@ struct Artifact {
     repos: Vec<RepoOut>,
 }
 
+fn git_binary() -> &'static str {
+    let has_path = std::env::var_os("PATH").is_some_and(|v| !v.is_empty());
+    if has_path {
+        "git"
+    } else {
+        "/usr/bin/git"
+    }
+}
+
 fn run_git_log(repo: &str) -> anyhow::Result<String> {
-    let out = Command::new("git")
+    let out = Command::new(git_binary())
         .args([
             "-C",
             repo,
@@ -252,6 +261,64 @@ fn run_git_log(repo: &str) -> anyhow::Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn home_from_passwd(passwd: &str, uid: u32) -> Option<String> {
+    let uid_str = uid.to_string();
+    for line in passwd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let (Some(_), Some(_), Some(field_uid), Some(_), Some(_), Some(home)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let home = home.trim();
+        if field_uid == uid_str && !home.is_empty() {
+            return Some(home.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(euid) = rest.split_whitespace().nth(1).and_then(|v| v.parse().ok()) {
+                    return Some(euid);
+                }
+            }
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn current_user_home() -> Option<String> {
+    if let Some(home) = std::env::var("HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(home);
+    }
+    #[cfg(unix)]
+    if let Some(uid) = current_euid() {
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            return home_from_passwd(&passwd, uid);
+        }
+    }
+    None
 }
 
 fn resolve_paths(
@@ -329,7 +396,7 @@ fn main() -> anyhow::Result<()> {
     let (base, out_path) = resolve_paths(
         std::env::var("REPOSTATS_BASE").ok(),
         std::env::var("REPOSTATS_OUT").ok(),
-        std::env::var("HOME").ok(),
+        current_user_home(),
     )?;
 
     let repos = collect_repos(&base)?;
@@ -444,5 +511,17 @@ mod tests {
         let res = collect_repos(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn home_from_passwd_matches_exact_uid_and_skips_malformed_lines() {
+        let sample = "# comment\nroot:x:0:0:root:/root:/bin/bash\nbroken\nnathanael:x:1000:1000:nathanael:/home/nathanael:/bin/bash\nempty:x:1001:1001:::/bin/false\n";
+        assert_eq!(
+            home_from_passwd(sample, 1000).as_deref(),
+            Some("/home/nathanael")
+        );
+        assert_eq!(home_from_passwd(sample, 0).as_deref(), Some("/root"));
+        assert_eq!(home_from_passwd(sample, 1001), None);
+        assert_eq!(home_from_passwd(sample, 9999), None);
     }
 }
