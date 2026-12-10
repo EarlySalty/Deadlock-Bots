@@ -9316,6 +9316,72 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
+    async fn echte_optout_wege_entscheiden_ueber_den_hinweis_dm() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool();
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("register suppression policy");
+        let store = ConciergeStore::new(pool.clone());
+        let concierge_member = 9_900_301_u64;
+        let deleted_member = 9_900_302_u64;
+        assert!(store
+            .ensure_profile(concierge_member, 1, Utc::now())
+            .await
+            .expect("profile"));
+        assert!(store
+            .set_opted_out(concierge_member, 1, Utc::now())
+            .await
+            .expect("opt out"));
+        assert!(store
+            .ensure_profile(deleted_member, 1, Utc::now())
+            .await
+            .expect("profile"));
+        crate::privacy::delete_user_data(
+            pool,
+            i64::try_from(deleted_member).expect("id"),
+            "test".into(),
+            1_700_000_000,
+        )
+        .await
+        .expect("delete");
+
+        for user_id in [concierge_member, deleted_member] {
+            assert!(
+                dl_central_db::brain_usage::brain_withheld(pool, user_id)
+                    .await
+                    .expect("withheld"),
+                "{user_id} must be hidden"
+            );
+            assert!(matches!(
+                dl_discord::dm_gate::check_dm_allowed(
+                    Some(pool),
+                    user_id,
+                    dl_discord::dm_gate::DmIntent::Proactive("concierge"),
+                )
+                .await,
+                Err(dl_discord::dm_gate::DmError::OptedOut)
+            ));
+        }
+        assert!(matches!(
+            dl_discord::dm_gate::claim_requested_reply(Some(pool), concierge_member).await,
+            Err(dl_discord::dm_gate::DmError::OptedOut)
+        ));
+        assert!(
+            dl_discord::dm_gate::claim_requested_reply(Some(pool), deleted_member)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
     async fn tour_frage_nach_optout_bekommt_nur_den_hinweis_ohne_brain() {
         let db = dl_central_db::testing::test_pool()
             .await

@@ -192,7 +192,7 @@ Finding: both notice senders used a proactive intent (modglue `DmIntent::Proacti
 Rules found:
 
 - `DmIntent::Reply` exists for answers to the member's own action and is not gated (`dm_gate.rs`, contract test `dm_gate_contract.rs`, used by reaction roles). `DM_OPTOUT_CONFIRMATION` promises that answers to the member's own commands still arrive.
-- The privacy opt-out (`/datenschutz`, concierge opt-out) is about storage. Its texts promise that nothing new is stored; they promise nothing about DMs. The proactive DM gate adds privacy-hidden members on top of the DM opt-out, which covers outreach, not answers.
+- The `/datenschutz` texts (`privacy_ui.rs`) are about storage and promise nothing about DMs. The concierge `OPTOUT_TEXT` promises "melde mich nicht mehr von selbst", which rules out proactive messages, not answers to the member's own ask. In practice the concierge opt-out also sets `bot.concierge_profiles.opted_out`, which is a DM opt-out source, so these members get no notice DM at all (see open points).
 - The brief requires that a member with the global DM opt-out still gets no notice DM, which is stricter than plain `Reply`.
 
 Fix:
@@ -208,6 +208,7 @@ Tests:
 
 - `dl-discord` `dm_gate_contract::db::privacy_hidden_members_get_requested_replies_unless_they_stopped_dms` (real DB, runs with `--features dl-discord/testing` and a test DSN): opted-out and deleted members are blocked for proactive DMs but pass the requested-reply claim; a button DM opt-out and a feature DM opt-out (kv) block it; no database means `GateUnavailable`.
 - `dl-community` concierge mock now models the DM gate: `send_dm_v2` returns `OptedOut` for privacy-hidden and DM-opted-out members, `send_privacy_notice_dm` only for DM-opted-out members. The notice tests mark the asker as privacy-hidden, so a notice sent through a proactive path fails them. New `optout_hinweis_respektiert_den_globalen_dm_optout`.
+- `dl-community` `concierge::echte_optout_wege_entscheiden_ueber_den_hinweis_dm` (real DB, real flows): after `ConciergeStore::set_opted_out` with a profile the member is hidden, blocked for proactive DMs and also blocked for the notice DM; after `privacy::delete_user_data` (`/datenschutz`) the member is hidden, blocked for proactive DMs and gets the notice DM.
 - `dl-bot` `modglue::optout_hinweise_laufen_ueber_den_antwort_dm_und_nicht_proaktiv`: source guard that both production notice senders call `deliver_requested_reply_dm` and contain no `Proactive`.
 
 ## Open points
@@ -216,5 +217,7 @@ Tests:
 - An opted-out member who asks in a shared channel and has closed DMs gets no visible reaction at all. This is the integrator's decision (privacy over the visible-reply rule).
 - Brain knowledge pages (Deadlock-Brain `knowledge/public`) may still say that opted-out members get answers. That repo was off limits here; the v2 Brain owner should check.
 - The DM-only lookup (`core.dm_optout_lookup`) is my own choice to meet the brief's "no DM after the global DM opt-out". Plain `DmIntent::Reply` would also reach DM-opted-out members, as `DM_OPTOUT_CONFIRMATION` allows.
-- A member who used the concierge opt-out has `bot.concierge_profiles.opted_out`, which is also a DM opt-out source, so they get no notice DM in shared channels. Private surfaces (bot DM, own channels, `/brain`) still show the notice.
+- **Integrator decision:** a member who used the concierge opt-out button gets nothing in shared channels (#server-bot-fragen, Pate request, Patenschaft, public channels, mentions). That opt-out sets `bot.concierge_profiles.opted_out`, which is a DM opt-out source, so the notice DM is blocked by the brief's "no DM after the global DM opt-out" rule (proved by `echte_optout_wege_entscheiden_ueber_den_hinweis_dm`). Members who opted out via `/datenschutz` deletion do get the notice DM. Private surfaces (bot DM, own channels, FAQ chat, `/brain`) show the notice to everyone. Options: accept, or a neutral public reply that does not reveal the opt-out.
+- `deliver_requested_reply_dm` opens the DM channel before the claim, like `deliver_dm`, so a DM-opted-out member gets a DM channel opened but no message.
+- `core.dm_suppression_lookup` was replaced with the same semantics (it now calls `core.dm_optout_lookup`); the Twitch bot calls it too. `delta_privacy_cutover` 5/5 and `dm_suppression_startup` 1/1 pass with `--include-ignored`.
 - `origin/main` has moved past `40605f763`. Rebase only before merge.
