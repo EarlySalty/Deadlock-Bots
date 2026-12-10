@@ -257,3 +257,15 @@ Ursachen: instance 3, untested 1, regression 1.
 - "Zeitstempel der Nachricht = Empfangszeit": Muster `created_at.*now` im Diff. Nur
   `record_recent` mit `edit_timestamp`/`first_seen_timestamp`; Neuanlagen zählen ab Empfang,
   Edits nach Discord-Zeit. Kein Mitglied offen.
+
+## Gate-Runde 4: ALLOW
+
+Alle offenen Befunde (#11 bis #25) behoben. HOOK-BACKLOG außerhalb des Branches:
+`rust/crates/dl-moderation/src/lib.rs:826` und `:256` (Zwillinge im alten AiModerator-Pfad,
+für das Repo-Review vorgemerkt, nicht blockierend).
+
+Tests (DB, `--features testing --include-ignored`, dl-moderation, dl-discord, dl-ai, dl-bot,
+dl-ai-gateway, dl-core): 967 bestanden, 3 rot. Rot: `clip_studio::auth::tests::rejects_foreign_signature_and_algorithms`
+(Basislinie) sowie die Umgebungstests `privater_discord_snapshot_im_kindprozess` und
+`token_snapshot::tests::child_fifo_contract` (brauchen eine private Infisical-Momentaufnahme,
+Dateien unberührt, gegen main nicht gemessen). Clippy: keine Warnung in geänderten Zeilen.
