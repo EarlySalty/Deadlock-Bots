@@ -8,7 +8,10 @@ use dl_community::coaching_requests::{
 use dl_discord::dm_gate::{DmDelivery, DmError, DmIntent};
 use serde_json::{json, Map, Value};
 
+use crate::serversync::{discord_send_within_wait_budget, DiscordRestResponse, ServerSyncError};
+
 const DISCORD_API: &str = "https://discord.com/api/v10";
+const CARD_RATE_LIMIT_BUDGET: Duration = Duration::from_secs(30);
 const CLOSED_DM_CODES: [isize; 3] = [50007, 10013, 50033];
 pub const UNKNOWN_CHANNEL: isize = 10003;
 pub const UNKNOWN_MESSAGE: isize = 10008;
@@ -186,14 +189,14 @@ pub fn gate_intent(intent: CoachingDmIntent) -> DmIntent {
 
 fn multipart_form(
     body: &Map<String, Value>,
-    files: Vec<RequestAttachment>,
+    files: &[RequestAttachment],
 ) -> Result<reqwest::multipart::Form, String> {
     let payload_text =
         serde_json::to_string(body).map_err(|err| format!("Coaching-Body: {err}"))?;
     let mut form = reqwest::multipart::Form::new().text("payload_json", payload_text);
-    for (id, file) in files.into_iter().enumerate() {
-        let part = reqwest::multipart::Part::bytes(file.bytes)
-            .file_name(file.filename)
+    for (id, file) in files.iter().enumerate() {
+        let part = reqwest::multipart::Part::bytes(file.bytes.clone())
+            .file_name(file.filename.clone())
             .mime_str("image/png")
             .map_err(|err| err.to_string())?;
         form = form.part(format!("files[{id}]"), part);
@@ -214,25 +217,33 @@ impl CardUploader {
         body: &Map<String, Value>,
         files: Vec<RequestAttachment>,
     ) -> Result<String, String> {
-        let form = multipart_form(body, files)?;
-        let response = self
-            .client
-            .request(method, url)
-            .header(reqwest::header::AUTHORIZATION, &self.token)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?;
+        let response = discord_send_within_wait_budget(
+            || {
+                let request = multipart_form(body, &files).map(|form| {
+                    self.client
+                        .request(method.clone(), &url)
+                        .header(reqwest::header::AUTHORIZATION, &self.token)
+                        .multipart(form)
+                });
+                async move {
+                    let request = request.map_err(ServerSyncError::internal)?;
+                    DiscordRestResponse::from_response(request.send().await?).await
+                }
+            },
+            method.as_str(),
+            CARD_RATE_LIMIT_BUDGET,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
         let status = response.status();
-        let text = response.text().await.map_err(|err| err.to_string())?;
         if !status.is_success() {
             return Err(format!(
                 "Coaching-Karte HTTP {}: {}",
                 status.as_u16(),
-                text.chars().take(300).collect::<String>()
+                response.body_preview()
             ));
         }
-        Ok(text)
+        Ok(response.text())
     }
 
     pub async fn post(
@@ -311,6 +322,58 @@ pub fn spawn_coach_role_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn answer_once(listener: &tokio::net::TcpListener, status: &str, body: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.expect("read");
+            request.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let complete = text.split_once("\r\n\r\n").is_some_and(|(head, sent)| {
+                head.lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|length| length.parse::<usize>().ok())
+                    .is_some_and(|length| sent.len() >= length)
+            });
+            if read == 0 || complete {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.expect("write");
+    }
+
+    #[tokio::test]
+    async fn card_edit_waits_out_discords_old_message_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/card", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            answer_once(
+                &listener,
+                "429 Too Many Requests",
+                r#"{"retry_after":0.01,"code":30046}"#,
+            )
+            .await;
+            answer_once(&listener, "200 OK", "edited").await;
+        });
+        let uploader = CardUploader {
+            client: reqwest::Client::new(),
+            token: "Bot test".to_string(),
+        };
+        let reply = uploader
+            .send(reqwest::Method::PATCH, url, &Map::new(), Vec::new())
+            .await;
+        assert_eq!(reply, Ok("edited".to_string()));
+        server.await.expect("server");
+    }
 
     #[test]
     fn nonce_fits_discord_limit_over_whole_domain() {

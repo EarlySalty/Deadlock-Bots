@@ -140,7 +140,7 @@ impl ServerSyncError {
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             kind: ServerSyncErrorKind::Internal,
             message: message.into(),
@@ -5652,14 +5652,14 @@ fn snapshot_output(report: SnapshotImportReport) -> SnapshotOutput {
     }
 }
 
-struct DiscordRestResponse {
+pub(crate) struct DiscordRestResponse {
     status: reqwest::StatusCode,
     headers: reqwest::header::HeaderMap,
     body: Bytes,
 }
 
 impl DiscordRestResponse {
-    async fn from_response(response: reqwest::Response) -> ServerSyncResult<Self> {
+    pub(crate) async fn from_response(response: reqwest::Response) -> ServerSyncResult<Self> {
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.bytes().await?;
@@ -5679,11 +5679,15 @@ impl DiscordRestResponse {
         }
     }
 
-    fn status(&self) -> reqwest::StatusCode {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub(crate) fn status(&self) -> reqwest::StatusCode {
         self.status
     }
 
-    fn body_preview(&self) -> String {
+    pub(crate) fn body_preview(&self) -> String {
         String::from_utf8_lossy(&self.body)
             .chars()
             .take(300)
@@ -5779,7 +5783,7 @@ where
         })?
 }
 
-async fn discord_send_within_wait_budget<S, Fut>(
+pub(crate) async fn discord_send_within_wait_budget<S, Fut>(
     mut send: S,
     method: &str,
     budget: Duration,
@@ -5813,7 +5817,7 @@ where
             method,
             attempt,
             retry_after_ms = retry_after.as_millis(),
-            "Discord Regelwerk REST rate-limited"
+            "Discord REST rate-limited"
         );
         tokio::time::sleep(retry_after).await;
     }
