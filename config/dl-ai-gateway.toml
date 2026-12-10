@@ -1,5 +1,5 @@
 listen = "127.0.0.1:18790"
-max_request_bytes = 33554432
+max_request_bytes = 67108864
 
 [providers.claude_plan]
 kind = "claude_plan"

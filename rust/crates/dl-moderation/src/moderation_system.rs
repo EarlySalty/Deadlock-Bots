@@ -918,6 +918,16 @@ fn auto_delete_targets(
     targets
 }
 
+fn push_unique_image(urls: &mut Vec<String>, url: &str) {
+    let key = crate::behavior_detector::attachment_key(url);
+    if !urls
+        .iter()
+        .any(|seen| crate::behavior_detector::attachment_key(seen) == key)
+    {
+        urls.push(url.to_string());
+    }
+}
+
 fn moderation_input_for_event(
     event: &dl_discord::MessageEvent,
     behavior_signal: Option<&BehaviorSignal>,
@@ -926,23 +936,17 @@ fn moderation_input_for_event(
     if let Some(signal) = behavior_signal {
         for message in &signal.messages {
             if let Some(url) = message.image_urls.first() {
-                if !image_urls.contains(url) {
-                    image_urls.push(url.clone());
-                }
+                push_unique_image(&mut image_urls, url);
             }
         }
         for message in &signal.messages {
             for url in &message.image_urls {
-                if !image_urls.contains(url) {
-                    image_urls.push(url.clone());
-                }
+                push_unique_image(&mut image_urls, url);
             }
         }
     }
     for url in &event.image_attachment_urls {
-        if !image_urls.contains(url) {
-            image_urls.push(url.clone());
-        }
+        push_unique_image(&mut image_urls, url);
     }
     ModerationInput::new(event.content.clone(), image_urls)
 }
@@ -954,15 +958,11 @@ fn evidence_image_urls(
     let mut urls = Vec::new();
     if let Some(signal) = behavior_signal {
         for url in &signal.evidence.image_urls {
-            if !urls.contains(url) {
-                urls.push(url.clone());
-            }
+            push_unique_image(&mut urls, url);
         }
     }
     for url in &event.image_attachment_urls {
-        if !urls.contains(url) {
-            urls.push(url.clone());
-        }
+        push_unique_image(&mut urls, url);
     }
     urls
 }
@@ -1093,7 +1093,7 @@ fn edit_fingerprint(event: &dl_discord::MessageEvent) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     event.content.hash(&mut hasher);
     for attachment in &event.attachments {
-        attachment.filename.hash(&mut hasher);
+        crate::behavior_detector::attachment_key(&attachment.url).hash(&mut hasher);
         attachment.content_type.hash(&mut hasher);
     }
     hasher.finish()
@@ -2502,6 +2502,35 @@ mod tests {
         assert!(versions.is_new(&edit));
         assert!(!versions.is_new(&edit));
         edit.content.push_str(" neu");
+        assert!(versions.is_new(&edit));
+    }
+
+    #[test]
+    fn evidence_images_collapse_resigned_urls_of_one_attachment() {
+        let mut event = burst_text_attachment_event(652, 101, 5002, 0, None);
+        event.image_attachment_urls = vec![
+            "https://cdn.discordapp.com/attachments/101/7001/image.png?hm=a".to_string(),
+            "https://cdn.discordapp.com/attachments/101/7001/image.png?hm=b".to_string(),
+            "https://cdn.discordapp.com/attachments/101/7002/image.png?hm=a".to_string(),
+        ];
+        assert_eq!(evidence_image_urls(&event, None).len(), 2);
+        assert_eq!(moderation_input_for_event(&event, None).image_urls.len(), 2);
+    }
+
+    #[test]
+    fn edit_version_follows_attachment_identity_not_filename_or_signature() {
+        let attachment = |id: u64, query: &str| dl_discord::MessageAttachment {
+            url: format!("https://cdn.discordapp.com/attachments/101/{id}/image.png?{query}"),
+            content_type: "image/png".to_string(),
+            filename: "image.png".to_string(),
+        };
+        let mut versions = EditVersions::default();
+        let mut edit = burst_text_attachment_event(651, 101, 5001, 0, None);
+        edit.attachments = vec![attachment(7001, "ex=1&hm=a")];
+        assert!(versions.is_new(&edit));
+        edit.attachments = vec![attachment(7001, "ex=2&hm=b")];
+        assert!(!versions.is_new(&edit));
+        edit.attachments = vec![attachment(7002, "ex=2&hm=b")];
         assert!(versions.is_new(&edit));
     }
 

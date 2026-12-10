@@ -18,7 +18,8 @@ pub const MODERATION_IMAGE_SLOT: &str = "moderation_image";
 pub const GATEWAY_PROVIDER_LABEL: &str = "dl_ai_gateway";
 const SLOT_HEADER: &str = "x-dl-ai-slot";
 const MAX_GATEWAY_IMAGES: usize = 4;
-const MAX_GATEWAY_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_GATEWAY_IMAGE_BASE64_BYTES: u64 = 10_000_000;
+const MAX_GATEWAY_IMAGE_BYTES: u64 = MAX_GATEWAY_IMAGE_BASE64_BYTES / 4 * 3;
 const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const GATEWAY_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
@@ -258,28 +259,29 @@ impl GatewayVisionClient {
         })
     }
 
-    async fn image_blocks(&self, urls: &[String]) -> Vec<Value> {
+    async fn image_blocks(&self, urls: &[String]) -> Result<Vec<Value>, ChatProviderError> {
         let mut blocks = Vec::new();
-        for url in urls.iter().filter(|url| crate::trusted_image_url(url)) {
-            if blocks.len() == MAX_GATEWAY_IMAGES {
-                break;
-            }
-            match download_image(&self.images, url).await {
-                Some((media_type, data)) => blocks.push(json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": data},
-                })),
-                None => tracing::warn!(slot = %self.slot, "Gateway-Vision: Bild nicht verwendbar"),
-            }
+        for url in urls
+            .iter()
+            .filter(|url| crate::trusted_image_url(url))
+            .take(MAX_GATEWAY_IMAGES)
+        {
+            let (media_type, data) = download_image(&self.images, url).await.ok_or_else(|| {
+                ChatProviderError::Provider("Gateway-Vision: Bild nicht verwendbar".into())
+            })?;
+            blocks.push(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data},
+            }));
         }
-        blocks
+        Ok(blocks)
     }
 
     async fn request(
         &self,
         request: GenerateMultimodalRequest,
     ) -> Result<String, ChatProviderError> {
-        let mut content = self.image_blocks(&request.image_urls).await;
+        let mut content = self.image_blocks(&request.image_urls).await?;
         if content.is_empty() {
             return Err(ChatProviderError::Provider(
                 "Gateway-Vision ohne verwendbares Bild".into(),
@@ -321,7 +323,7 @@ async fn download_image(http: &reqwest::Client, url: &str) -> Option<(String, St
     if let Some(rest) = url.strip_prefix("data:") {
         let (media_type, data) = rest.split_once(";base64,")?;
         let media_type = media_type.to_ascii_lowercase();
-        let fits = data.len() as u64 <= MAX_GATEWAY_IMAGE_BYTES * 4 / 3 + 4;
+        let fits = data.len() as u64 <= MAX_GATEWAY_IMAGE_BASE64_BYTES;
         return (GATEWAY_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()) && fits)
             .then(|| (media_type, data.to_string()));
     }
@@ -537,5 +539,33 @@ mod tests {
             .await;
         assert!(result.is_none());
         assert!(seen.lock().expect("seen").is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_unusable_image_makes_the_whole_vision_verdict_unavailable() {
+        let (base, seen) = serve(200, answer("{}")).await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let oversized = "A".repeat(MAX_GATEWAY_IMAGE_BASE64_BYTES as usize + 4);
+        let result = client
+            .generate_multimodal(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec![
+                    "data:image/png;base64,iVBORw0KGgo=".into(),
+                    format!("data:image/png;base64,{oversized}"),
+                ],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert!(result.is_none());
+        assert!(seen.lock().expect("seen").is_empty());
+    }
+
+    #[test]
+    fn raw_image_cap_stays_inside_the_base64_limit_per_image() {
+        let encoded = (MAX_GATEWAY_IMAGE_BYTES as usize).div_ceil(3) * 4;
+        assert!(encoded as u64 <= MAX_GATEWAY_IMAGE_BASE64_BYTES);
     }
 }

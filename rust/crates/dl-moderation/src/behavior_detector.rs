@@ -511,24 +511,59 @@ fn takeover_signal(
     ))
 }
 
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+pub(crate) fn attachment_key(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+fn attachment_uploaded_at(url: &str) -> Option<i64> {
+    let mut segments = attachment_key(url).split('/');
+    segments.find(|segment| *segment == "attachments")?;
+    segments.next()?;
+    let id: u64 = segments.next()?.parse().ok()?;
+    i64::try_from(((id >> 22) + DISCORD_EPOCH_MS) / 1000).ok()
+}
+
+fn uploaded_recently<'a>(urls: impl IntoIterator<Item = &'a String>, now: i64) -> Option<bool> {
+    let mut fresh = false;
+    for url in urls {
+        fresh |= now - attachment_uploaded_at(url)? <= BURST_WINDOW_SECONDS;
+    }
+    Some(fresh)
+}
+
 fn edit_timestamp(known: &RecentMessage, event: &dl_discord::MessageEvent, now: i64) -> i64 {
-    let new_image = event
+    let new_images: Vec<&String> = event
         .image_attachment_urls
         .iter()
-        .any(|url| !known.image_urls.contains(url));
-    if new_image || event.image_attachment_count > known.image_count {
-        now
-    } else {
-        known.created_at
+        .filter(|url| {
+            !known
+                .image_urls
+                .iter()
+                .any(|seen| attachment_key(seen) == attachment_key(url))
+        })
+        .collect();
+    let more_images = event.image_attachment_count > known.image_count;
+    if new_images.is_empty() && !more_images {
+        return known.created_at;
     }
+    if !new_images.is_empty() && uploaded_recently(new_images, now) == Some(false) {
+        return known.created_at;
+    }
+    now
 }
 
 fn first_seen_timestamp(event: &dl_discord::MessageEvent, now: i64, is_edit: bool) -> i64 {
     let posted_at = event.message_created_at.timestamp();
-    if is_edit && event.image_attachment_count == 0 && now - posted_at > BURST_WINDOW_SECONDS {
-        posted_at
-    } else {
+    if !is_edit || now - posted_at <= BURST_WINDOW_SECONDS {
+        return now;
+    }
+    let images = &event.image_attachment_urls;
+    if !images.is_empty() && uploaded_recently(images, now) == Some(true) {
         now
+    } else {
+        posted_at
     }
 }
 
@@ -1114,55 +1149,93 @@ mod tests {
         assert_eq!(takeover.evidence.image_count, 2);
     }
 
+    fn discord_image_url(channel_id: u64, uploaded_at: i64, seq: u64, query: &str) -> String {
+        let millis = u64::try_from(uploaded_at * 1000).expect("positive time") - DISCORD_EPOCH_MS;
+        let id = (millis << 22) | seq;
+        format!("https://cdn.discordapp.com/attachments/{channel_id}/{id}/image.png?{query}")
+    }
+
+    fn discord_image_event(
+        message_id: u64,
+        posted_at: i64,
+        uploaded_at: i64,
+    ) -> dl_discord::MessageEvent {
+        let mut event = image_event(message_id, message_id, message_id, 0, None);
+        event.message_created_at =
+            chrono::DateTime::from_timestamp(posted_at, 0).expect("timestamp");
+        event.image_attachment_urls = vec![discord_image_url(message_id, uploaded_at, 1, "hm=a")];
+        event
+    }
+
+    #[test]
+    fn attachment_identity_ignores_the_signed_query() {
+        let url = discord_image_url(30, 1_700_000_000, 5, "ex=1&hm=a");
+        assert_eq!(
+            attachment_key(&url),
+            attachment_key(&discord_image_url(30, 1_700_000_000, 5, "ex=2&hm=b"))
+        );
+        assert_ne!(
+            attachment_key(&url),
+            attachment_key(&discord_image_url(30, 1_700_000_000, 6, "ex=1&hm=a"))
+        );
+        assert_eq!(attachment_uploaded_at(&url), Some(1_700_000_000));
+        assert_eq!(attachment_uploaded_at("https://img/1.png"), None);
+    }
+
     #[tokio::test]
     async fn edits_keep_the_posting_time_unless_they_add_images() {
         let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
         let now = chrono::Utc::now().timestamp();
-        let posted = image_event(300, 30, 3000, now - 400 * 24 * 3600, None);
+        let posted = discord_image_event(3000, now - 600, now - 600);
         detector.record_recent(&posted, now - 600, false).await;
 
         let mut typo_fix = posted.clone();
         typo_fix.content = "Slot frei".to_string();
+        typo_fix.image_attachment_urls = vec![discord_image_url(3000, now - 600, 1, "hm=b")];
         let recent = detector.record_recent(&typo_fix, now, true).await;
         assert_eq!(recent[0].created_at, now - 600);
         assert_eq!(recent[0].content, "Slot frei");
 
         let mut more_images = typo_fix.clone();
+        more_images
+            .image_attachment_urls
+            .push(discord_image_url(3000, now, 2, "hm=c"));
         more_images.image_attachment_count = 2;
         let recent = detector.record_recent(&more_images, now, true).await;
         assert_eq!(recent[0].created_at, now);
 
         let mut swapped = more_images.clone();
-        swapped.image_attachment_urls = vec!["https://img/swapped.png".to_string()];
+        swapped.image_attachment_urls = vec![discord_image_url(3000, now + 5, 3, "hm=d")];
         swapped.image_attachment_count = 1;
         let recent = detector.record_recent(&swapped, now + 5, true).await;
         assert_eq!(recent[0].created_at, now + 5);
 
-        let mut old_unknown = image_event(301, 31, 3100, now - 400 * 24 * 3600, None);
-        old_unknown.message_created_at =
-            chrono::DateTime::from_timestamp(now - 1800, 0).expect("timestamp");
+        let old_unknown = discord_image_event(3100, now - 1800, now - 1800);
         let mut old_unknown_text = old_unknown.clone();
         old_unknown_text.image_attachment_count = 0;
         old_unknown_text.image_attachment_urls.clear();
         let recent = detector.record_recent(&old_unknown_text, now, true).await;
         assert_eq!(recent[0].created_at, now - 1800);
         let recent = detector.record_recent(&old_unknown, now, true).await;
-        assert_eq!(recent[0].created_at, now);
+        assert_eq!(recent[0].created_at, now - 1800);
 
-        let mut pruned_dot_now_images = image_event(304, 34, 3400, now - 400 * 24 * 3600, None);
-        pruned_dot_now_images.message_created_at =
-            chrono::DateTime::from_timestamp(now - 2 * 3600, 0).expect("timestamp");
+        let pruned_dot_now_images = discord_image_event(3400, now - 2 * 3600, now - 3);
         let recent = detector
             .record_recent(&pruned_dot_now_images, now, true)
             .await;
         assert_eq!(recent[0].created_at, now);
 
+        let mut unparsed_old = image_event(3500, 35, 3500, 0, None);
+        unparsed_old.message_created_at =
+            chrono::DateTime::from_timestamp(now - 1800, 0).expect("timestamp");
+        let recent = detector.record_recent(&unparsed_old, now, true).await;
+        assert_eq!(recent[0].created_at, now - 1800);
+
         let fresh_unknown = image_event(302, 32, 3200, now - 400 * 24 * 3600, None);
         let recent = detector.record_recent(&fresh_unknown, now, true).await;
         assert_eq!(recent[0].created_at, now);
 
-        let mut delayed_create = image_event(303, 33, 3300, now - 400 * 24 * 3600, None);
-        delayed_create.message_created_at = old_unknown.message_created_at;
+        let delayed_create = discord_image_event(3300, now - 1800, now - 1800);
         let recent = detector.record_recent(&delayed_create, now, false).await;
         assert_eq!(recent[0].created_at, now);
     }

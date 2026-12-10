@@ -66,12 +66,13 @@ Löschen, 24-h-Timeout und DM wurden von Hand erledigt.
 - Gateway: `message_update` mit `edited_timestamp`, nicht-Bot-Autor und guild_id wird über
   `apply_to_message` zur `MessageEvent` und läuft über einen eigenen Kanal
   (`subscribe_message_edits`). Die Moderation hört auf beide Kanäle (`select!`, `biased`,
-  Creates zuerst). Gleiche Edit-Versionen (message_id plus Inhalt plus Dateinamen) werden nur
-  einmal moderiert, damit Pin- oder Embed-Updates keinen zweiten Case erzeugen.
-- Zeitbasis: Der Detector stempelt jede Nachricht mit der Empfangszeit (`event_to_recent`,
-  `created_at: now`). Ein Edit ersetzt den Eintrag per message_id mit neuer Zeit. Ein
-  Angreifer, der Minuten zwischen "." und Edit wartet, fällt deshalb trotzdem in das
-  30-s-Fenster der Edit-Welle.
+  Creates zuerst). Gleiche Edit-Versionen (message_id plus Inhalt plus Anhang-Identität, also
+  die Anhang-URL ohne signierten Query-Teil) werden nur einmal moderiert, damit Pin- oder
+  Embed-Updates keinen zweiten Case erzeugen.
+- Zeitbasis: Neuanlagen zählen ab Empfang. Ein Edit behält die alte Zeit, außer er bringt
+  frisch hochgeladene Bilder (Upload-Zeit aus der Snowflake der Anhang-ID höchstens 60 s alt);
+  dann zählt er ab Empfang. Ein Angreifer, der Minuten zwischen "." und Edit wartet, fällt
+  deshalb trotzdem in das 30-s-Fenster der Edit-Welle. Genaue Regel unter "Gate-Runde 5".
 - Takeover-DM: Der Text aus 7c037ab7 ist wiederhergestellt und wird nach erfolgreichem Timeout
   über `deliver_dm(..., DmIntent::Moderation, ...)` verschickt.
 
@@ -286,3 +287,78 @@ Regel jetzt (`edit_timestamp`, `first_seen_timestamp` in `behavior_detector.rs`)
 Test `edits_keep_the_posting_time_unless_they_add_images` deckt Tausch, unbekannte alte
 Text-Edits und unbekannte alte Bild-Edits ab. Preis: wer mehrere alte Bildnachrichten in drei
 Kanälen binnen 30 s editiert und dabei Bilder tauscht, landet als Takeover-Verdacht bei der KI.
+
+## Gate-Runde 5 (BLOCK, Kritiker)
+
+Befunde: 1 bis 4 (Hook: Ursache-Block deckt die Zwillinge 6 bis 9 nicht), 5 (Bildgröße),
+6, 8, 9 (Edit-Identität per Dateiname), 7 (alte Bilder an unbekannter Nachricht zählen als
+frisch), LOW 10 bis 14.
+
+### Vier Ursachenschichten: Edit-Identität und Bild-Edits
+
+1. Mechanismus (nachgestellt)
+   - `edit_fingerprint` hashte Inhalt, Dateiname und Content-Type. Discord nennt jedes
+     eingefügte Bild `image.png`; ein Edit, der die Bilder tauscht, ergab denselben
+     Fingerabdruck und wurde in `spawn` vor `handle_edit` verworfen.
+   - `first_seen_timestamp` stempelte jeden Bild-Edit einer unbekannten Nachricht mit "jetzt",
+     auch wenn nur der Text geändert wurde und die Bilder Stunden alt waren.
+   - Weg an HEAD: Beide Stellen und `edit_timestamp` nutzen jetzt eine Anhang-Identität
+     (`attachment_key`: URL ohne Query, enthält die Anhang-ID) und die Upload-Zeit aus der
+     Snowflake der Anhang-ID (`attachment_uploaded_at`). Tests:
+     `edit_version_follows_attachment_identity_not_filename_or_signature`,
+     `attachment_identity_ignores_the_signed_query`,
+     `edits_keep_the_posting_time_unless_they_add_images`,
+     `evidence_images_collapse_resigned_urls_of_one_attachment`.
+2. Warum es möglich war
+   - Die Identität eines Anhangs war nirgends definiert; jede Stelle nahm, was im Event lag
+     (Dateiname, volle signierte URL). Die volle URL wechselt ihren Query-Teil bei jeder
+     Neusignierung, der Dateiname ist nicht eindeutig.
+3. Warum es niemand bemerkte
+   - Die Replay-Tests rufen `handle_edit` direkt auf und umgehen den Filter in `spawn`. Die
+     Test-URLs (`https://img/<id>.png`) haben keine Anhang-ID und keinen Query-Teil.
+4. Zwillinge
+   - `moderation_input_for_event` und `evidence_image_urls` deduplizierten per voller URL;
+     dieselbe Datei mit neuer Signatur belegte zwei der vier Bildplätze. Behoben über
+     `push_unique_image` mit derselben Identität.
+   - Außerhalb des Branches: der Legacy-`AiModerator` in `dl-moderation/src/lib.rs` (tot,
+     siehe HOOK-BACKLOG 826/256/1043). Sonst vergleicht kein Moderationspfad Anhänge.
+
+Regel für Bild-Edits jetzt (eigene Entscheidung):
+- bekannte Nachricht: alte Zeit, außer der Edit bringt einen Anhang mit neuer Identität, dessen
+  Upload höchstens 60 s alt ist (oder dessen Upload-Zeit nicht lesbar ist), oder mehr Bilder;
+- unbekannte Nachricht als Edit, älter als 60 s: Empfangszeit nur, wenn ein Anhang frisch
+  hochgeladen ist; sonst, und wenn die Upload-Zeit nicht lesbar ist, der Discord-Zeitpunkt;
+- Neuanlage: Empfangszeit.
+Das schließt Befund 7 (Textkorrektur an alten Screenshot-Posts ist kein Takeover-Signal) und
+hält das Vorfallmuster ("." posten, warten, Bilder hineineditieren) offen für die Erkennung,
+weil neu hochgeladene Bilder eine frische Snowflake tragen.
+
+### Bildgröße (Befund 5, eigene Entscheidung)
+
+Die Prämisse des Befunds stimmt für die erste Partei nicht: Die Claude API erlaubt 10 MB
+base64 je Bild (5 MB gilt für Bedrock und Google-verwaltetes Vertex), 8000 x 8000 px und
+128 MB je Anfrage (platform.claude.com/docs/en/build-with-claude/vision, abgerufen
+2026-12-10). Der Moderationsanbieter ist `api.anthropic.com`. Umgesetzt:
+- Grenze je Bild jetzt 10 000 000 Byte base64 (`MAX_GATEWAY_IMAGE_BASE64_BYTES`), roh 7 500 000
+  Byte; Test `raw_image_cap_stays_inside_the_base64_limit_per_image`. Vorher 5 MiB roh, unter
+  dem alten Fireworks-Wert von 8 MiB; die Grenze sinkt damit nicht.
+- `max_request_bytes` des Gateways von 32 MiB auf 64 MiB, damit vier volle Bilder passen.
+- Ein nicht verwendbares Bild (zu groß, falscher Typ, Download-Fehler) macht das ganze
+  Bildurteil unverfügbar statt still übersprungen zu werden. Vorher konnte ein großes
+  Scam-Bild neben harmlosen Bildern wegfallen und das Urteil "harmlos" lauten. Unverfügbar
+  heißt: Heuristik bleibt scharf, Fall geht an die Mods. Test
+  `one_unusable_image_makes_the_whole_vision_verdict_unavailable`.
+- Bilder über 8000 px lehnt die API mit 400 ab; das endet ebenso als unverfügbar (Heuristik
+  scharf). Kein Herunterskalieren im Bot.
+
+### Zwillingssuche vor Gate-Runde 6
+
+- "Anhang-Identität": Muster `filename|image_urls.contains|contains(url)` in dl-moderation
+  und dl-bot. Treffer: `edit_fingerprint`, `edit_timestamp` (behoben), die zwei
+  Dedup-Funktionen (behoben), `MessageAttachment`-Kopien in Beweisdateien (nur Anzeige),
+  `rang_guide_publish.rs` (eigene Banner, kein Nutzerinhalt). Kein offenes Mitglied.
+- "Teilurteil bei fehlenden Bildern": `image_blocks` war die einzige Stelle, die Bilder
+  einzeln verwirft. Der alte Fireworks-Pfad in `dl-ai/src/lib.rs` ist für die Moderation
+  nicht mehr verdrahtet.
+- LOW 14 (Zeitbasis-Absatz) mitbehoben.
+
