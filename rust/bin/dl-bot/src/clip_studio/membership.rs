@@ -1,6 +1,6 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dl_clip_studio::consent;
 use dl_discord::member_chunks::Membership;
@@ -11,22 +11,37 @@ use tokio::sync::Notify;
 use super::{Shared, Studio};
 
 const RECONCILE_EVERY: Duration = Duration::from_secs(60 * 60);
-const NOT_READY_RETRY: Duration = Duration::from_secs(30);
+const TICK: Duration = Duration::from_secs(30);
+const INCOMPLETE_WARN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct Sync {
+    wake: Notify,
+    epoch: AtomicU64,
+}
+
+impl Sync {
+    fn invalidate(&self, studio: &Studio) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        studio.members_reconciled.store(false, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+}
 
 pub fn spawn(studio: Shared, dispatcher: &Dispatcher) {
-    let wake = Arc::new(Notify::new());
+    let sync = Arc::new(Sync::default());
     tokio::spawn(listen(
         studio.clone(),
         dispatcher.subscribe_members(),
-        wake.clone(),
+        sync.clone(),
     ));
-    tokio::spawn(reconcile_loop(studio, wake));
+    tokio::spawn(reconcile_loop(studio, sync));
 }
 
 async fn listen(
     studio: Shared,
     mut events: tokio::sync::broadcast::Receiver<MemberEvent>,
-    wake: Arc<Notify>,
+    sync: Arc<Sync>,
 ) {
     loop {
         match events.recv().await {
@@ -34,8 +49,7 @@ async fn listen(
                 guild_id, user_id, ..
             }) if guild_id == studio.cfg.guild_id => {
                 if !member_left(&studio, user_id).await {
-                    studio.members_reconciled.store(false, Ordering::SeqCst);
-                    wake.notify_one();
+                    sync.invalidate(&studio);
                 }
             }
             Ok(_) => {}
@@ -44,8 +58,7 @@ async fn listen(
                     missed,
                     "Clip Studio: Member-Events verpasst, Abgleich folgt"
                 );
-                studio.members_reconciled.store(false, Ordering::SeqCst);
-                wake.notify_one();
+                sync.invalidate(&studio);
             }
             Err(RecvError::Closed) => break,
         }
@@ -73,16 +86,32 @@ async fn member_left(studio: &Studio, user_id: u64) -> bool {
     }
 }
 
-async fn reconcile_loop(studio: Shared, wake: Arc<Notify>) {
+async fn reconcile_loop(studio: Shared, sync: Arc<Sync>) {
+    let mut last_run: Option<Instant> = None;
+    let mut incomplete_since: Option<Instant> = None;
+    let mut warned = false;
     loop {
-        let wait = if reconcile(&studio).await {
-            RECONCILE_EVERY
+        if studio.adapter.members_complete(studio.cfg.guild_id) {
+            incomplete_since = None;
+            warned = false;
+            let due = !studio.members_reconciled.load(Ordering::SeqCst)
+                || last_run.is_none_or(|at| at.elapsed() >= RECONCILE_EVERY);
+            if due && reconcile(&studio, &sync).await {
+                last_run = Some(Instant::now());
+            }
         } else {
-            NOT_READY_RETRY
-        };
+            studio.members_reconciled.store(false, Ordering::SeqCst);
+            let since = *incomplete_since.get_or_insert_with(Instant::now);
+            if !warned && since.elapsed() >= INCOMPLETE_WARN_AFTER {
+                warned = true;
+                tracing::warn!(
+                    "Clip Studio: Mitgliederliste seit 10 Minuten unvollständig, Twitch-Importe bleiben gesperrt"
+                );
+            }
+        }
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = wake.notified() => {}
+            () = tokio::time::sleep(TICK) => {}
+            () = sync.wake.notified() => {}
         }
     }
 }
@@ -106,10 +135,8 @@ async fn holder_left(studio: &Studio, discord_ids: &[i64]) -> bool {
     true
 }
 
-async fn reconcile(studio: &Studio) -> bool {
-    if !studio.adapter.members_complete(studio.cfg.guild_id) {
-        return false;
-    }
+async fn reconcile(studio: &Studio, sync: &Sync) -> bool {
+    let epoch = sync.epoch.load(Ordering::SeqCst);
     let holders = match consent::auto_holders(&studio.pool).await {
         Ok(holders) => holders,
         Err(error) => {
@@ -131,8 +158,10 @@ async fn reconcile(studio: &Studio) -> bool {
                     "Clip Studio: Einwilligungen ausgetretener Mitglieder beendet"
                 );
             }
-            studio.members_reconciled.store(true, Ordering::SeqCst);
-            true
+            let current = sync.epoch.load(Ordering::SeqCst) == epoch
+                && studio.adapter.members_complete(studio.cfg.guild_id);
+            studio.members_reconciled.store(current, Ordering::SeqCst);
+            current
         }
         Err(error) => {
             tracing::warn!(%error, "Clip Studio: Einwilligungen nicht beendet");

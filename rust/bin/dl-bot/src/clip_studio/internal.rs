@@ -123,7 +123,9 @@ async fn import_clip(
     if !studio.settings().enabled {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "disabled"));
     }
-    if !studio.members_reconciled.load(Ordering::SeqCst) {
+    if !studio.members_reconciled.load(Ordering::SeqCst)
+        || !studio.adapter.members_complete(studio.cfg.guild_id)
+    {
         return Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "members_not_reconciled",
