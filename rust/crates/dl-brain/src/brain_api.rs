@@ -168,8 +168,7 @@ impl BrainApiAnswerer {
         (user_questions, user_answers): (&[String], &[String]),
         max_units: usize,
     ) -> Result<BrainOutcome, BrainError> {
-        let Reads { allowed, within } = reads;
-        let allow_discord_reads = allowed && within.is_none_or(|readable| !readable.is_empty());
+        let within = reads.within.filter(|readable| !readable.is_empty());
         let user_id = asker.map(|(user_id, _)| user_id);
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == Some(0) {
             return Err(classified_backend_error("anfrage"));
@@ -199,13 +198,14 @@ impl BrainApiAnswerer {
                 query.answer_context = answer_context;
             }
             let response = match (user_id, within) {
-                (Some(user_id), Some(readable)) if allow_discord_reads => {
+                (Some(user_id), Some(readable)) => {
                     self.client
                         .answer_for_discord_scoped(
                             &query,
                             user_id,
                             (user_questions, user_answers),
                             &bounded_readable(readable),
+                            reads.asked_in,
                         )
                         .await
                 }
@@ -216,13 +216,13 @@ impl BrainApiAnswerer {
                             user_id,
                             user_questions,
                             user_answers,
-                            allow_discord_reads,
+                            false,
                         )
                         .await
                 }
                 (Some(user_id), _) => {
                     self.client
-                        .answer_for_discord_with_read_access(&query, user_id, allow_discord_reads)
+                        .answer_for_discord_with_read_access(&query, user_id, false)
                         .await
                 }
                 (None, _) if !user_questions.is_empty() => return Err(backend_error()),
@@ -401,17 +401,15 @@ fn conversation_task(
 
 #[derive(Clone, Copy)]
 struct Reads<'a> {
-    allowed: bool,
     within: Option<&'a BTreeSet<u64>>,
+    asked_in: Option<u64>,
 }
 
 impl Reads<'_> {
-    fn unscoped(allowed: bool) -> Self {
-        Self {
-            allowed,
-            within: None,
-        }
-    }
+    const NONE: Self = Self {
+        within: None,
+        asked_in: None,
+    };
 }
 
 fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
@@ -816,7 +814,7 @@ impl AiAnswerer for BrainApiAnswerer {
         self.answer_query(
             question,
             Some((user_id, &AttachedImages::default())),
-            Reads::unscoped(false),
+            Reads::NONE,
             None,
             (dialog.questions(), dialog.answers()),
             1800,
@@ -825,15 +823,8 @@ impl AiAnswerer for BrainApiAnswerer {
     }
 
     async fn answer(&self, question: &str) -> Result<BrainOutcome, BrainError> {
-        self.answer_query(
-            question,
-            None,
-            Reads::unscoped(true),
-            None,
-            (&[], &[]),
-            3800,
-        )
-        .await
+        self.answer_query(question, None, Reads::NONE, None, (&[], &[]), 3800)
+            .await
     }
 
     fn forget_user(&self, user_id: u64) {
@@ -868,8 +859,10 @@ impl AiAnswerer for BrainApiAnswerer {
             question,
             Some((context.user_id, &context.images)),
             Reads {
-                allowed: context.allow_discord_reads,
-                within: context.readable_channel_ids.as_ref(),
+                within: context
+                    .allow_discord_reads
+                    .then_some(&context.readable_channel_ids),
+                asked_in: context.asked_in_channel_id,
             },
             context.answer_context.clone().map(AnswerContext::Discord),
             (dialog.questions(), dialog.answers()),
@@ -882,12 +875,12 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         question: &str,
         user_id: u64,
-        allow_discord_reads: bool,
+        _allow_discord_reads: bool,
     ) -> Result<BrainOutcome, BrainError> {
         self.answer_query(
             question,
             Some((user_id, &AttachedImages::default())),
-            Reads::unscoped(allow_discord_reads),
+            Reads::NONE,
             None,
             (&[], &[]),
             3800,
@@ -1125,7 +1118,8 @@ mod tests {
                         &DiscordQueryContext {
                             user_id: 3,
                             allow_discord_reads: true,
-                            readable_channel_ids: None,
+                            readable_channel_ids: BTreeSet::new(),
+                            asked_in_channel_id: None,
                             answer_context: Some(crate::DiscordAnswerContext {
                                 topic: Some(
                                     "Dieser Ortskontext bleibt bei privatem Verlauf lokal".into(),
@@ -1622,14 +1616,15 @@ mod tests {
 
     #[tokio::test]
     async fn direct_answers_send_only_the_cached_readable_channels() {
-        for (within, readable_header, reads_disabled) in [
+        for (allow, within, readable_header, reads_disabled) in [
             (
-                Some(BTreeSet::from([7, 8])),
+                true,
+                BTreeSet::from([7, 8]),
                 Some("x-discord-readable-channels: 7,8"),
                 false,
             ),
-            (Some(BTreeSet::new()), None, true),
-            (None, None, false),
+            (true, BTreeSet::new(), None, true),
+            (false, BTreeSet::from([7, 8]), None, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
             let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
@@ -1659,8 +1654,9 @@ mod tests {
                     "Was steht in #regeln?",
                     &DiscordQueryContext {
                         user_id: 3,
-                        allow_discord_reads: true,
+                        allow_discord_reads: allow,
                         readable_channel_ids: within,
+                        asked_in_channel_id: Some(7),
                         answer_context: None,
                         images: crate::AttachedImages::default(),
                     },
@@ -1676,6 +1672,10 @@ mod tests {
             if let Some(expected) = readable_header {
                 assert!(headers.contains(expected));
             }
+            assert_eq!(
+                headers.contains("x-discord-channel-id: 7"),
+                readable_header.is_some()
+            );
             assert_eq!(
                 headers.contains("x-discord-read-access: disabled"),
                 reads_disabled
@@ -2215,7 +2215,8 @@ mod tests {
                 &DiscordQueryContext {
                     user_id: 3,
                     allow_discord_reads: true,
-                    readable_channel_ids: None,
+                    readable_channel_ids: BTreeSet::new(),
+                    asked_in_channel_id: None,
                     answer_context: Some(location.clone()),
                     images: crate::AttachedImages::default(),
                 },

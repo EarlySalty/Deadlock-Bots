@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1#067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
 dependencies = [
  "brain-contracts",
  "reqwest",
@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1#067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3167,7 +3167,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -4990,7 +4990,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.48",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -5028,7 +5028,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -7394,7 +7394,7 @@ dependencies = [
 [[package]]
 name = "uplink-infisical-transport"
 version = "0.1.1"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1#067782d4dd0da989ba99f1e03e4ba1f9cb6aaea1"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
 dependencies = [
  "reqwest",
 ]

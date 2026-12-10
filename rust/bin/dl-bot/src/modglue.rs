@@ -552,11 +552,11 @@ trait BrainDirectReplyPort: Send + Sync {
     ) -> Option<dl_brain::DiscordAnswerContext> {
         None
     }
-    fn readable_channel_ids(
+    async fn readable_channel_ids(
         &self,
         _event: &dl_discord::MessageEvent,
-    ) -> Option<std::collections::BTreeSet<u64>> {
-        None
+    ) -> std::collections::BTreeSet<u64> {
+        std::collections::BTreeSet::new()
     }
     async fn referenced_message(
         &self,
@@ -691,15 +691,16 @@ impl BrainDirectReplyPort for DiscordAdapter {
             .is_some_and(|guild_id| brain_channel_is_public(self, guild_id, event.channel_id))
     }
 
-    fn readable_channel_ids(
+    async fn readable_channel_ids(
         &self,
         event: &dl_discord::MessageEvent,
-    ) -> Option<std::collections::BTreeSet<u64>> {
-        cached_member_readable_channel_ids(
+    ) -> std::collections::BTreeSet<u64> {
+        member_readable_channel_ids(
             self,
             event.guild_id.unwrap_or(crate::serversync::GUILD_ID),
             event.author_id,
         )
+        .await
     }
 
     fn is_direct_message_from_member(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -1284,7 +1285,8 @@ impl BrainHandler {
             allow_discord_reads: true,
             answer_context: replies.answer_context(event),
             images: event_images(event),
-            readable_channel_ids: replies.readable_channel_ids(event),
+            readable_channel_ids: replies.readable_channel_ids(event).await,
+            asked_in_channel_id: Some(event.channel_id),
         };
         self.handle_brain_question(event, &context, &question, replies)
             .await;
@@ -1381,9 +1383,12 @@ impl BrainHandler {
             allow_discord_reads,
             answer_context: replies.answer_context(event),
             images,
-            readable_channel_ids: allow_discord_reads
-                .then(|| replies.readable_channel_ids(event))
-                .flatten(),
+            readable_channel_ids: if allow_discord_reads {
+                replies.readable_channel_ids(event).await
+            } else {
+                std::collections::BTreeSet::new()
+            },
+            asked_in_channel_id: Some(event.channel_id),
         };
         let reservation = self
             .cooldowns
@@ -1573,11 +1578,13 @@ impl InteractionHandler for BrainHandler {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
             ),
-            readable_channel_ids: cached_member_readable_channel_ids(
+            readable_channel_ids: member_readable_channel_ids(
                 self.adapter.as_ref(),
                 interaction.guild_id,
                 interaction.user_id,
-            ),
+            )
+            .await,
+            asked_in_channel_id: Some(interaction.channel_id),
         };
         let Some(outcome) = self
             .outcome_for_question(&question, &context, interaction.channel_id)
@@ -3152,7 +3159,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        member_readable_channel_ids(&self.adapter, guild_id, user_id)
+        member_readable_channel_ids(&self.adapter, guild_id, user_id).await
     }
 
     async fn user_name(&self, user_id: u64) -> String {
@@ -3345,12 +3352,29 @@ impl dl_voice::feedback::FeedbackPort for VoiceFeedbackGlue {
 
 // ── Concierge-Onboarding-Anbindung ─────────────────────────────────────────
 
-fn member_readable_channel_ids(
+async fn member_readable_channel_ids(
     adapter: &DiscordAdapter,
     guild_id: u64,
     user_id: u64,
 ) -> std::collections::BTreeSet<u64> {
-    cached_member_readable_channel_ids(adapter, guild_id, user_id).unwrap_or_default()
+    if guild_id == 0 || user_id == 0 {
+        return std::collections::BTreeSet::new();
+    }
+    if let Some(readable) = cached_member_readable_channel_ids(adapter, guild_id, user_id) {
+        return readable;
+    }
+    match fetched_member_readable_channel_ids(adapter, guild_id, user_id).await {
+        Ok(readable) => readable,
+        Err(error) => {
+            tracing::warn!(
+                guild_id,
+                user_id,
+                error = %error,
+                "brain_readable_channels_fetch_failed"
+            );
+            std::collections::BTreeSet::new()
+        }
+    }
 }
 
 fn cached_member_readable_channel_ids(
@@ -3360,18 +3384,51 @@ fn cached_member_readable_channel_ids(
 ) -> Option<std::collections::BTreeSet<u64>> {
     let guild = adapter.cache().guild(GuildId::new(guild_id))?;
     let member = guild.members.get(&UserId::new(user_id))?;
-    Some(
-        guild
-            .channels
-            .values()
-            .filter(|channel| {
-                guild
-                    .user_permissions_in(channel, member)
-                    .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
-            })
-            .map(|channel| channel.id.get())
-            .collect(),
-    )
+    Some(readable_channels_in(guild.channels.values(), |channel| {
+        guild.user_permissions_in(channel, member)
+    }))
+}
+
+async fn fetched_member_readable_channel_ids(
+    adapter: &DiscordAdapter,
+    guild_id: u64,
+    user_id: u64,
+) -> Result<std::collections::BTreeSet<u64>, Box<serenity::Error>> {
+    let guild_id = GuildId::new(guild_id);
+    let member = adapter
+        .http
+        .get_member(guild_id, UserId::new(user_id))
+        .await
+        .map_err(Box::new)?;
+    if let Some(readable) = adapter.cache().guild(guild_id).map(|guild| {
+        readable_channels_in(guild.channels.values(), |channel| {
+            guild.user_permissions_in(channel, &member)
+        })
+    }) {
+        return Ok(readable);
+    }
+    let guild = adapter.http.get_guild(guild_id).await.map_err(Box::new)?;
+    let channels = adapter
+        .http
+        .get_channels(guild_id)
+        .await
+        .map_err(Box::new)?;
+    Ok(readable_channels_in(channels.iter(), |channel| {
+        guild.user_permissions_in(channel, &member)
+    }))
+}
+
+fn readable_channels_in<'a>(
+    channels: impl Iterator<Item = &'a serenity::all::GuildChannel>,
+    permissions: impl Fn(&serenity::all::GuildChannel) -> Permissions,
+) -> std::collections::BTreeSet<u64> {
+    channels
+        .filter(|channel| {
+            permissions(channel)
+                .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
+        })
+        .map(|channel| channel.id.get())
+        .collect()
 }
 
 pub struct ConciergeGlue {
@@ -3389,7 +3446,7 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        member_readable_channel_ids(&self.adapter, guild_id, user_id)
+        member_readable_channel_ids(&self.adapter, guild_id, user_id).await
     }
 }
 
@@ -3400,7 +3457,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         guild_id: u64,
         user_id: u64,
     ) -> std::collections::BTreeSet<u64> {
-        member_readable_channel_ids(&self.adapter, guild_id, user_id)
+        member_readable_channel_ids(&self.adapter, guild_id, user_id).await
     }
 
     async fn send_dm_v2(
@@ -8468,7 +8525,8 @@ mod tests {
                     allow_discord_reads: true,
                     answer_context: None,
                     images: dl_brain::AttachedImages::default(),
-                    readable_channel_ids: None,
+                    readable_channel_ids: std::collections::BTreeSet::new(),
+                    asked_in_channel_id: None,
                 };
                 let _ = brain.outcome_for_question("Abrams?", &context, 42).await;
             }
