@@ -500,38 +500,40 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
     };
     let failures = failure_entries(&ctx.studio, &failures).await;
     let body = html! {
-        h1 { "Einstellungen" }
-        @if !choices.cached {
-            p class="ccs-callout" role="alert" { "Der Bot hat den Discord-Server gerade nicht geladen. Rollen und Kanäle lassen sich nicht prüfen, deshalb ist Speichern gesperrt. Lade die Seite in ein paar Minuten neu." }
-        }
-        form class="ccs-stack ccs-panel" data-api=(format!("POST {}", api("/settings"))) {
-            input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
-            label class="ccs-check" {
-                input type="checkbox" name="enabled" value="true" checked[settings.enabled];
-                span { "Clip Studio aktiv (Einreichungen, Discord-Posts und Veröffentlichungen)" }
+        div class="ccs-narrow" {
+            h1 { "Einstellungen" }
+            @if !choices.cached {
+                p class="ccs-callout" role="alert" { "Der Bot hat den Discord-Server gerade nicht geladen. Rollen und Kanäle lassen sich nicht prüfen, deshalb ist Speichern gesperrt. Lade die Seite in ein paar Minuten neu." }
             }
-            h2 { "Rollen" }
-            (id_select("cutter_role_id", "Cutter-Rolle", &choices.roles, settings.cutter_role_id))
-            (id_select("mod_role_id", "Moderationsrolle", &choices.roles, settings.mod_role_id))
-            h2 { "Kanäle" }
-            (id_select("submit_channel_id", "Kanal für das Einreichen-Panel", &choices.channels, settings.submit_channel_id))
-            (id_select("announce_channel_id", "Kanal für Ankündigungen und Ergebnisse", &choices.channels, settings.announce_channel_id))
-            (id_select("team_channel_id", "Team-Kanal für neue Clips", &choices.channels, settings.team_channel_id))
-            h2 { "Texte" }
-            label for="community-name" { "Name der Community" }
-            input id="community-name" name="community_name" maxlength="80" value=(settings.community_name.clone().unwrap_or_default());
-            label for="pitch" { "Kurzer Aufruf zum Einreichen" }
-            textarea id="pitch" name="pitch" rows="3" maxlength="500" { (settings.pitch.clone().unwrap_or_default()) }
-            label for="invite-url" { "Einladungslink für die Videobeschreibung" }
-            input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
-            label for="hashtags" { "Hashtags, durch Komma getrennt" }
-            input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
-            p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
-            input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
-            button class="ccs-btn ccs-btn-primary" disabled[!choices.cached] { "Speichern" }
+            form class="ccs-stack ccs-panel" data-api=(format!("POST {}", api("/settings"))) {
+                input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
+                label class="ccs-check" {
+                    input type="checkbox" name="enabled" value="true" checked[settings.enabled];
+                    span { "Clip Studio aktiv (Einreichungen, Discord-Posts und Veröffentlichungen)" }
+                }
+                h2 { "Rollen" }
+                (id_select("cutter_role_id", "Cutter-Rolle", &choices.roles, settings.cutter_role_id))
+                (id_select("mod_role_id", "Moderationsrolle", &choices.roles, settings.mod_role_id))
+                h2 { "Kanäle" }
+                (id_select("submit_channel_id", "Kanal für das Einreichen-Panel", &choices.channels, settings.submit_channel_id))
+                (id_select("announce_channel_id", "Kanal für Ankündigungen und Ergebnisse", &choices.channels, settings.announce_channel_id))
+                (id_select("team_channel_id", "Team-Kanal für neue Clips", &choices.channels, settings.team_channel_id))
+                h2 { "Texte" }
+                label for="community-name" { "Name der Community" }
+                input id="community-name" name="community_name" maxlength="80" value=(settings.community_name.clone().unwrap_or_default());
+                label for="pitch" { "Kurzer Aufruf zum Einreichen" }
+                textarea id="pitch" name="pitch" rows="3" maxlength="500" { (settings.pitch.clone().unwrap_or_default()) }
+                label for="invite-url" { "Einladungslink für die Videobeschreibung" }
+                input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
+                label for="hashtags" { "Hashtags, durch Komma getrennt" }
+                input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
+                p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
+                input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
+                button class="ccs-btn ccs-btn-primary" disabled[!choices.cached] { "Speichern" }
+            }
+            (missing_routes())
+            (failed_jobs(&failures))
         }
-        (missing_routes())
-        (failed_jobs(&failures))
     };
     ctx.page("Einstellungen", Nav::Settings, &here, body)
 }

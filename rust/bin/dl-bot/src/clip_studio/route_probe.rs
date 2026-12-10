@@ -9,6 +9,11 @@ pub const JOIN: &str = "/beitreten/";
 pub const BRAND_TOKENS_CSS: &str = "/brand/tokens.css";
 pub const BRAND_NAV_CSS: &str = "/brand/nav.css";
 pub const BRAND_NAV_JS: &str = "/brand/nav.js";
+pub const BRAND_WORLD_CSS: &str = "/brand/world.css";
+pub const BRAND_FAVICON: &str = "/brand/logo/favicon-64.png";
+pub const BRAND_LOGO: &str = "/brand/logo/logo-192.png";
+pub const BRAND_WORDMARK: &str = "/brand/logo/wordmark.svg";
+pub const WORLD_ALLEY: &str = "/brand/world/alley";
 
 const INTERVAL: Duration = Duration::from_secs(10 * 60);
 const ATTEMPTS: u32 = 3;
@@ -27,7 +32,7 @@ struct Route {
     expect: Expect,
 }
 
-const ROUTES: [Route; 5] = [
+const ROUTES: [Route; 6] = [
     Route {
         path: LOGIN,
         label: "Discord-Anmeldung",
@@ -53,9 +58,15 @@ const ROUTES: [Route; 5] = [
         label: "Navigation (Skript)",
         expect: Expect::Ok,
     },
+    Route {
+        path: BRAND_WORLD_CSS,
+        label: "Seitengestaltung",
+        expect: Expect::Ok,
+    },
 ];
 
-static FAILURES: [AtomicU32; 5] = [
+static FAILURES: [AtomicU32; 6] = [
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),

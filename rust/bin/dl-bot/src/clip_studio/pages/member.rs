@@ -62,7 +62,17 @@ fn hero_action(access: &Access) -> Markup {
         Access::Outsider(_) => ("Server beitreten", route_probe::JOIN.into()),
         Access::Unknown(_) => ("Seite neu laden", path("/")),
     };
-    html! { a class="ccs-btn ccs-btn-primary" href=(href) { (label) } }
+    html! { a class="world-button" href=(href) { (label) } }
+}
+
+fn alley_picture() -> Markup {
+    let alley = route_probe::WORLD_ALLEY;
+    html! {
+        picture class="world-picture" {
+            source type="image/avif" srcset={ (alley) "-960.avif 960w, " (alley) "-1920.avif 1920w" } sizes="(min-width: 1380px) 1380px, 100vw";
+            img src={ (alley) "-1920.webp" } srcset={ (alley) "-960.webp 960w, " (alley) "-1920.webp 1920w" } sizes="(min-width: 1380px) 1380px, 100vw" alt="" width="1920" height="1080" fetchpriority="high";
+        }
+    }
 }
 
 pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response {
@@ -73,20 +83,27 @@ pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response 
     };
     let settings = ctx.studio.settings();
     let body = html! {
-        section class="ccs-hero" {
-            h1 { "Community-Clips" }
-            p class="ccs-lead" {
-                (settings.pitch.clone().unwrap_or_else(|| "Deine besten Deadlock-Momente im nächsten Community-Video. Reich Clips ein, stimm über die Highlights ab und finde dich im Abspann wieder.".into()))
-            }
-            @if !settings.enabled { p class="ccs-callout" { "Einreichungen sind gerade pausiert." } }
-            div class="ccs-inline" {
-                (hero_action(&ctx.access))
-                a class="ccs-btn" href=(path("/abstimmung")) { "Zur Abstimmung" }
+        section class="ccs-hero world-hero world-small-hero" {
+            (alley_picture())
+            div class="world-wrap" {
+                div class="world-copy" {
+                    h1 { "Community-Clips" }
+                    p {
+                        (settings.pitch.clone().unwrap_or_else(|| "Deine besten Deadlock-Momente im nächsten Community-Video. Reich Clips ein, stimm über die Highlights ab und finde dich im Abspann wieder.".into()))
+                    }
+                    @if !settings.enabled { p class="ccs-callout" { "Einreichungen sind gerade pausiert." } }
+                    div class="world-actions" {
+                        (hero_action(&ctx.access))
+                        a class="world-button world-button--outline" href=(path("/abstimmung")) { "Zur Abstimmung" }
+                    }
+                }
             }
         }
-        section class="ccs-panel" {
-            h2 { "Neueste Videos" }
-            (publication_list(&latest.into_iter().take(5).collect::<Vec<_>>(), "Noch ist kein Community-Video erschienen."))
+        section class="ccs-section" aria-labelledby="neueste-videos" {
+            h2 class="ccs-label" id="neueste-videos" { span { "Neueste Videos" } i {} }
+            div class="ccs-panel" {
+                (publication_list(&latest.into_iter().take(5).collect::<Vec<_>>(), "Noch ist kein Community-Video erschienen."))
+            }
         }
     };
     ctx.page("Übersicht", Nav::Home, &path("/"), body)
@@ -183,8 +200,10 @@ pub async fn votes(
     let body = html! {
         h1 { "Abstimmung" }
         p class="ccs-lead" { "Jedes Community-Video ist sieben Tage lang zur Abstimmung offen. Eine Stimme pro Video, du kannst sie jederzeit ändern." }
-        (publication_list(&page.rows, "Gerade läuft keine Abstimmung."))
-        (more_link(page.next_before_id, &base))
+        div class="ccs-panel" {
+            (publication_list(&page.rows, "Gerade läuft keine Abstimmung."))
+            (more_link(page.next_before_id, &base))
+        }
     };
     ctx.page("Abstimmung", Nav::Vote, &base, body)
 }

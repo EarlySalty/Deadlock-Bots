@@ -91,7 +91,11 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
     html! {
         header class="ccs-top" {
             div class="ccs-top-inner" {
-                a class="ccs-brand" href=(path("/")) { "Community-Clips" }
+                a class="ccs-brand" href="/" aria-label="Deutsche Deadlock Community, zur Startseite" {
+                    img class="brand-logo" src=(route_probe::BRAND_LOGO) alt="" width="54" height="54";
+                    img class="brand-wordmark-img" src=(route_probe::BRAND_WORDMARK) alt="" width="220" height="48";
+                }
+                span class="ccs-product" { "Community-Clips" }
                 nav class="ccs-nav" aria-label="Clip Studio" {
                     (nav_link("Übersicht", path("/"), active == Nav::Home))
                     @if matches!(access, Access::Anonymous) || viewer.is_some() {
@@ -144,13 +148,15 @@ pub fn layout(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="robots" content="noindex";
                 title { (title) " · Community-Clips" }
+                link rel="icon" type="image/png" href=(route_probe::BRAND_FAVICON);
                 link rel="stylesheet" href=(route_probe::BRAND_TOKENS_CSS);
                 link rel="stylesheet" href=(route_probe::BRAND_NAV_CSS);
+                link rel="stylesheet" href=(route_probe::BRAND_WORLD_CSS);
                 link rel="stylesheet" href=(studio.assets.css_url());
                 script src=(route_probe::BRAND_NAV_JS) defer data-footer="false" {}
                 script src=(studio.assets.js_url()) defer {}
             }
-            body class="brand-body ccs" data-base=(BASE) {
+            body class="brand-body deadlock-world ccs" data-base=(BASE) {
                 a class="ccs-skip" href="#inhalt" { "Zum Inhalt springen" }
                 (header(access, active, here))
                 main id="inhalt" class="ccs-main" tabindex="-1" { (body) }
