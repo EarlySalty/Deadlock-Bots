@@ -322,3 +322,15 @@ Checked for the new promise: after `/datenschutz-optin` the concierge row keeps 
 Open point: a member who wrote "stopp" has no self-service way to get proactive bot DMs back. That is an existing gap, not built here (no new feature in a fix round). The same stale row also keeps `pending_steckbriefe` from posting an approved Steckbrief for that member after `/datenschutz-optin`; pre-existing, not promised by the new text.
 
 Proof: `test-db-run dlcentral_test_optout_r8 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing,dl-discord/testing` all green (dl-community 698 passed); `cargo fmt --check -p dl-community` clean.
+
+## Gate round 9
+
+Cause: `regression` (the round 8 text fix added the sentence "Dass der Bot dir nicht von selbst schreibt, ist eine eigene Einstellung und bleibt auch danach bestehen"). On the path "vergiss mich" (profile deleted) then "stopp", `set_opted_out` updates no `bot.concierge_profiles` row, so no DM opt-out source exists and the sentence is false after `/datenschutz-optin`.
+
+Class: every user-facing sentence in the branch about what `/datenschutz-optin` does or does not do. Rule: claim only what it does on every path, which is clearing `core.user_privacy`, so storage is allowed again and das Brain answers again. No claim that the DM setting stays or ends.
+
+1. `T0_TEXT`, `OPTOUT_TEXT`: the separate-setting sentence is removed. The stop list keeps "der Bot schreibt dir nicht mehr von selbst": `OPTOUT_TEXT` is sent only when `set_opted_out` stored `core.user_privacy.opted_out = TRUE`, and `core.dm_suppression_lookup` (used by `claim_dm_send`/`check_dm_allowed` for every gated proactive DM) suppresses on that flag, so the item is true when the text is sent on every path, with or without a concierge profile. `T0_TEXT` describes the effect of "stopp", which is the same.
+2. Sweep (pattern: `/datenschutz-optin`, "von selbst", "eigene Einstellung", "aufheben"/"heb" in `git diff origin/main...HEAD -- rust`): `T0_TEXT`, `OPTOUT_TEXT` fixed. Exempt, true on every path because they promise only storage or Brain answers: `FORGET_TEXT`, `STECKBRIEF_PRIVACY_TEXT`, `PATE_REQUEST_PRIVACY_TEXT`, `FAQ_PRIVACY_BLOCK_TEXT` (it lifts the Datenschutz-Opt-out, which is exactly what the command clears), `BRAIN_OPTED_OUT_TEXT`.
+3. Test `sichtbare_texte_erklaeren_den_globalen_optout_vorher_und_nachher` pins the stop-list item and, for the text after `/datenschutz-optin`, requires "die Speicherung" and "das Brain antwortet dir wieder" and rejects both over-promises ("eigene Einstellung", "bleibt auch danach", "bleibt bestehen", "von selbst", "schreibt dir wieder", "alles wieder", "hebst du", "aufheben").
+
+Proof: `cargo fmt --check -p dl-community` clean; `test-db-run dlcentral_test_optout_r9 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing,dl-discord/testing` all green (dl-community 698 passed).
