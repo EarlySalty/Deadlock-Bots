@@ -552,6 +552,12 @@ trait BrainDirectReplyPort: Send + Sync {
     ) -> Option<dl_brain::DiscordAnswerContext> {
         None
     }
+    fn readable_channel_ids(
+        &self,
+        _event: &dl_discord::MessageEvent,
+    ) -> Option<std::collections::BTreeSet<u64>> {
+        None
+    }
     async fn referenced_message(
         &self,
         _event: &dl_discord::MessageEvent,
@@ -683,6 +689,17 @@ impl BrainDirectReplyPort for DiscordAdapter {
         event
             .guild_id
             .is_some_and(|guild_id| brain_channel_is_public(self, guild_id, event.channel_id))
+    }
+
+    fn readable_channel_ids(
+        &self,
+        event: &dl_discord::MessageEvent,
+    ) -> Option<std::collections::BTreeSet<u64>> {
+        cached_member_readable_channel_ids(
+            self,
+            event.guild_id.unwrap_or(crate::serversync::GUILD_ID),
+            event.author_id,
+        )
     }
 
     fn is_direct_message_from_member(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -1267,6 +1284,7 @@ impl BrainHandler {
             allow_discord_reads: true,
             answer_context: replies.answer_context(event),
             images: event_images(event),
+            readable_channel_ids: replies.readable_channel_ids(event),
         };
         self.handle_brain_question(event, &context, &question, replies)
             .await;
@@ -1357,11 +1375,15 @@ impl BrainHandler {
         };
         let is_public = replies.is_public(event);
         let feedback = !proactive && !is_public;
+        let allow_discord_reads = is_public || replies.is_direct_message_from_member(event);
         let context = dl_brain::DiscordQueryContext {
             user_id: event.author_id,
-            allow_discord_reads: is_public || replies.is_direct_message_from_member(event),
+            allow_discord_reads,
             answer_context: replies.answer_context(event),
             images,
+            readable_channel_ids: allow_discord_reads
+                .then(|| replies.readable_channel_ids(event))
+                .flatten(),
         };
         let reservation = self
             .cooldowns
@@ -1550,6 +1572,11 @@ impl InteractionHandler for BrainHandler {
                     .and_then(|value| value.get("url"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+            ),
+            readable_channel_ids: cached_member_readable_channel_ids(
+                self.adapter.as_ref(),
+                interaction.guild_id,
+                interaction.user_id,
             ),
         };
         let Some(outcome) = self
@@ -3323,22 +3350,28 @@ fn member_readable_channel_ids(
     guild_id: u64,
     user_id: u64,
 ) -> std::collections::BTreeSet<u64> {
-    let Some(guild) = adapter.cache().guild(GuildId::new(guild_id)) else {
-        return std::collections::BTreeSet::new();
-    };
-    let Some(member) = guild.members.get(&UserId::new(user_id)) else {
-        return std::collections::BTreeSet::new();
-    };
-    guild
-        .channels
-        .values()
-        .filter(|channel| {
-            guild
-                .user_permissions_in(channel, member)
-                .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
-        })
-        .map(|channel| channel.id.get())
-        .collect()
+    cached_member_readable_channel_ids(adapter, guild_id, user_id).unwrap_or_default()
+}
+
+fn cached_member_readable_channel_ids(
+    adapter: &DiscordAdapter,
+    guild_id: u64,
+    user_id: u64,
+) -> Option<std::collections::BTreeSet<u64>> {
+    let guild = adapter.cache().guild(GuildId::new(guild_id))?;
+    let member = guild.members.get(&UserId::new(user_id))?;
+    Some(
+        guild
+            .channels
+            .values()
+            .filter(|channel| {
+                guild
+                    .user_permissions_in(channel, member)
+                    .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
+            })
+            .map(|channel| channel.id.get())
+            .collect(),
+    )
 }
 
 pub struct ConciergeGlue {
@@ -8420,6 +8453,7 @@ mod tests {
                     allow_discord_reads: true,
                     answer_context: None,
                     images: dl_brain::AttachedImages::default(),
+                    readable_channel_ids: None,
                 };
                 let _ = brain.outcome_for_question("Abrams?", &context, 42).await;
             }

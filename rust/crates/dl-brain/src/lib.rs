@@ -36,6 +36,7 @@ pub struct DiscordQueryContext {
     pub allow_discord_reads: bool,
     pub answer_context: Option<DiscordAnswerContext>,
     pub images: AttachedImages,
+    pub readable_channel_ids: Option<BTreeSet<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +378,7 @@ pub async fn handle_discord_query_with_read_access(
             allow_discord_reads,
             answer_context: None,
             images: AttachedImages::default(),
+            readable_channel_ids: None,
         },
     )
     .await
@@ -423,6 +425,7 @@ pub async fn answer_discord_query_with_read_access(
             allow_discord_reads,
             answer_context: None,
             images: AttachedImages::default(),
+            readable_channel_ids: None,
         },
     )
     .await
