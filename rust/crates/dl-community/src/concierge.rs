@@ -5381,6 +5381,23 @@ impl Concierge {
             .await
     }
 
+    async fn asker_readable_channels(&self, binding: &AnswerBinding<'_>) -> BTreeSet<u64> {
+        let guild_id = match binding.guild_id {
+            None => self.config.main_guild_id,
+            Some(guild_id)
+                if self
+                    .verified_private_fallback(guild_id, binding.channel_id, binding.user_id)
+                    .await =>
+            {
+                guild_id
+            }
+            Some(_) => return BTreeSet::new(),
+        };
+        self.port
+            .readable_channel_ids(guild_id, binding.user_id)
+            .await
+    }
+
     async fn answer_bound_decision(
         &self,
         binding: AnswerBinding<'_>,
@@ -5388,14 +5405,7 @@ impl Concierge {
         history: Option<&[dl_brain::DialogEntry]>,
         route: AnswerRoute,
     ) -> AnswerDecision {
-        let readable_channel_ids = match binding.guild_id {
-            Some(_) => BTreeSet::new(),
-            None => {
-                self.port
-                    .readable_channel_ids(self.config.main_guild_id, binding.user_id)
-                    .await
-            }
-        };
+        let readable_channel_ids = self.asker_readable_channels(&binding).await;
         let conversation = dl_brain::DiscordConversationRequest {
             user_id: binding.user_id,
             channel_id: binding.channel_id,
@@ -8446,7 +8456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_direct_messages_carry_readable_channels() {
+    async fn unverified_guild_channels_carry_no_readable_channels() {
         for (guild_id, expected) in [(None, BTreeSet::from([7, 8])), (Some(1), BTreeSet::new())] {
             let port = mock_port();
             *port.readable_channels.lock().unwrap() = BTreeSet::from([7, 8]);

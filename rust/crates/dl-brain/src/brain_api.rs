@@ -337,17 +337,18 @@ fn conversation_task(
         } => ConversationTask::DiscordConcierge {
             question: question.clone(),
             history: bounded_dialog(history),
-            readable_channel_ids: readable_channel_ids
-                .iter()
-                .copied()
-                .take(MAX_READABLE_CHANNELS)
-                .collect(),
+            readable_channel_ids: bounded_readable(readable_channel_ids),
             member_facts: Vec::new(),
             images,
         },
-        DiscordConversation::Faq { question, history } => ConversationTask::DiscordFaq {
+        DiscordConversation::Faq {
+            question,
+            history,
+            readable_channel_ids,
+        } => ConversationTask::DiscordFaq {
             question: question.clone(),
             history: bounded_dialog(history),
+            readable_channel_ids: bounded_readable(readable_channel_ids),
             images,
         },
         DiscordConversation::PassiveHelp {
@@ -356,6 +357,7 @@ fn conversation_task(
         } => ConversationTask::DiscordPassiveHelp {
             message: message.clone(),
             recent_messages: bounded_chat(recent_messages),
+            readable_channel_ids: BTreeSet::new(),
             images,
         },
         DiscordConversation::VoiceHint { message } => ConversationTask::DiscordVoiceHint {
@@ -371,6 +373,14 @@ fn conversation_task(
             check: bounded_handled(check),
         },
     })
+}
+
+fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
+    readable_channel_ids
+        .iter()
+        .copied()
+        .take(MAX_READABLE_CHANNELS)
+        .collect()
 }
 
 fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, BrainError> {
@@ -897,6 +907,7 @@ mod tests {
                                 question,
                                 user_questions,
                                 user_answers,
+                                ..
                             } = &envelope.task
                             else {
                                 panic!("keine Discord-Antwortaufgabe");

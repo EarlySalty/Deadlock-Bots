@@ -67,6 +67,7 @@ pub enum DiscordConversation {
     Faq {
         question: String,
         history: Vec<DialogEntry>,
+        readable_channel_ids: BTreeSet<u64>,
     },
     PassiveHelp {
         message: String,
