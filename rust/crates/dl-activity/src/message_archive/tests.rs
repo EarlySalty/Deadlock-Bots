@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use super::cipher::ArchiveKeyring;
+use super::export::export_user_messages;
 use super::store::{
     load_version, mark_deleted, record_live_message, record_revision, store_backfill_page,
     BackfillMessage, RevisionOutcome,
@@ -216,5 +217,33 @@ async fn nachholen_zaehlt_vorhandene_metadaten_nicht_doppelt() -> TestResult {
         .await?
         .expect("backfill version");
     assert_eq!(restored.content, "neu");
+    Ok(())
+}
+
+#[tokio::test]
+async fn auskunft_enthaelt_entschluesselte_versionen_nur_des_autors() -> TestResult {
+    let db = dl_central_db::testing::test_pool().await?;
+    let keys = keyring();
+    record_live_message(db.pool(), &keys, &live_event(42, 900, "meine Nachricht")).await?;
+    record_revision(db.pool(), &keys, &revision(900, Some("bearbeitet"), 30)).await?;
+    record_live_message(db.pool(), &keys, &live_event(43, 901, "fremd")).await?;
+
+    let exported = export_user_messages(db.pool(), Some(&keys), 42).await?;
+    assert_eq!(exported.len(), 1);
+    let versions = exported[0]["versions"].as_array().expect("versions");
+    let texts: Vec<&str> = versions
+        .iter()
+        .filter_map(|version| version["inhalt"]["content"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["meine Nachricht", "bearbeitet"]);
+    assert_eq!(
+        versions[0]["inhalt"]["attachments"][0]["filename"],
+        "bild.png"
+    );
+
+    let without_key = export_user_messages(db.pool(), None, 42).await?;
+    let first = &without_key[0]["versions"][0]["inhalt"];
+    assert_eq!(first["status"], "schluessel_fehlt");
+    assert!(first["content"].is_null());
     Ok(())
 }

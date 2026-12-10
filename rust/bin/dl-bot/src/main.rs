@@ -60,6 +60,7 @@ fn spawn_message_archive(
         Ok(Some(keyring)) => {
             let keyring = Arc::new(keyring);
             tracing::info!(key_id = keyring.current_key_id(), "Nachrichtenarchiv aktiv");
+            dl_activity::message_archive::install_keyring(keyring.clone());
             dl_activity::message_archive::spawn_live(
                 pool.clone(),
                 keyring.clone(),
@@ -73,7 +74,9 @@ fn spawn_message_archive(
                 onboardglue::MAIN_GUILD_ID,
             );
         }
-        Ok(None) => tracing::warn!("Nachrichtenarchiv inaktiv: MESSAGE_ARCHIVE_KEY_V1 fehlt"),
+        Ok(None) => {
+            tracing::warn!("Nachrichtenarchiv inaktiv: kein MESSAGE_ARCHIVE_KEY_V<n> gesetzt")
+        }
         Err(err) => tracing::error!(%err, "Nachrichtenarchiv inaktiv: Schlüssel ungültig"),
     }
 }

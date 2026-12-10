@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,9 @@ const PAGE_PAUSE: Duration = Duration::from_millis(250);
 const START_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 5;
+const RUN_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+const MAX_RUN_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
+const MAX_RUNS: u32 = 12;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackfillSummary {
@@ -26,6 +30,7 @@ pub struct BackfillSummary {
     pub metadata_inserted: u64,
     pub opted_out: u64,
     pub skipped_channels: usize,
+    pub transient_failures: usize,
 }
 
 impl BackfillSummary {
@@ -52,6 +57,40 @@ fn classify(err: &serenity::Error) -> FetchFailure {
         }
     }
     FetchFailure::Other(err.to_string())
+}
+
+fn discord_error(label: &str, failure: FetchFailure) -> MessageArchiveError {
+    let reason = match failure {
+        FetchFailure::Forbidden => "forbidden".to_owned(),
+        FetchFailure::Gone => "not_found".to_owned(),
+        FetchFailure::Other(message) => message,
+    };
+    MessageArchiveError::Discord(format!("{label}: {reason}"))
+}
+
+async fn with_retry<T, F, Fut>(
+    label: &'static str,
+    channel_id: u64,
+    call: F,
+) -> Result<T, FetchFailure>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, serenity::Error>>,
+{
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match call().await {
+            Ok(value) => return Ok(value),
+            Err(err) => match classify(&err) {
+                FetchFailure::Other(message) if attempt < MAX_ATTEMPTS => {
+                    tracing::warn!(label, channel_id, attempt, error = %message, "Nachrichtenarchiv: Discord-Abruf wird wiederholt");
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                failure => return Err(failure),
+            },
+        }
+    }
 }
 
 fn readable_messages(kind: ChannelType) -> bool {
@@ -92,6 +131,23 @@ pub fn backfill_message(message: &Message) -> Option<BackfillMessage> {
     })
 }
 
+fn archived_thread_request(
+    channel_id: ChannelId,
+    private: bool,
+    before: Option<&str>,
+) -> Request<'static> {
+    let route = if private {
+        Route::ChannelArchivedPrivateThreads { channel_id }
+    } else {
+        Route::ChannelArchivedPublicThreads { channel_id }
+    };
+    let mut params = vec![("limit", "100".to_owned())];
+    if let Some(before) = before {
+        params.push(("before", before.to_owned()));
+    }
+    Request::new(route, LightMethod::Get).params(Some(params))
+}
+
 async fn archived_threads(
     http: &Http,
     channel_id: ChannelId,
@@ -100,19 +156,14 @@ async fn archived_threads(
     let mut threads = Vec::new();
     let mut before: Option<String> = None;
     loop {
-        let route = if private {
-            Route::ChannelArchivedPrivateThreads { channel_id }
-        } else {
-            Route::ChannelArchivedPublicThreads { channel_id }
-        };
-        let mut params = vec![("limit", "100".to_owned())];
-        if let Some(before) = &before {
-            params.push(("before", before.clone()));
-        }
-        let page: ThreadsData = http
-            .fire(Request::new(route, LightMethod::Get).params(Some(params)))
-            .await
-            .map_err(|err| classify(&err))?;
+        let page: ThreadsData = with_retry("archived_threads", channel_id.get(), || {
+            http.fire(archived_thread_request(
+                channel_id,
+                private,
+                before.as_deref(),
+            ))
+        })
+        .await?;
         let cursor = page
             .threads
             .last()
@@ -131,10 +182,9 @@ async fn archived_threads(
 
 async fn discover(pool: &PgPool, http: &Http, guild_id: u64) -> MessageArchiveResult<usize> {
     let guild = GuildId::new(guild_id);
-    let channels = http
-        .get_channels(guild)
+    let channels = with_retry("channels", 0, || http.get_channels(guild))
         .await
-        .map_err(|err| MessageArchiveError::Discord(err.to_string()))?;
+        .map_err(|failure| discord_error("channels", failure))?;
     let mut registered = 0;
     for channel in &channels {
         if readable_messages(channel.kind) {
@@ -157,16 +207,13 @@ async fn discover(pool: &PgPool, http: &Http, guild_id: u64) -> MessageArchiveRe
                     }
                 }
                 Err(FetchFailure::Forbidden | FetchFailure::Gone) => {}
-                Err(FetchFailure::Other(message)) => {
-                    tracing::warn!(channel_id = channel.id.get(), private, error = %message, "Nachrichtenarchiv: archivierte Threads nicht lesbar");
-                }
+                Err(failure) => return Err(discord_error("archived_threads", failure)),
             }
         }
     }
-    let active = http
-        .get_guild_active_threads(guild)
+    let active = with_retry("active_threads", 0, || http.get_guild_active_threads(guild))
         .await
-        .map_err(|err| MessageArchiveError::Discord(err.to_string()))?;
+        .map_err(|failure| discord_error("active_threads", failure))?;
     for thread in active.threads {
         register_channel(
             pool,
@@ -185,23 +232,10 @@ async fn fetch_page(
     channel_id: u64,
     target: Option<MessagePagination>,
 ) -> Result<Vec<Message>, FetchFailure> {
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        match http
-            .get_messages(ChannelId::new(channel_id), target, Some(PAGE_SIZE))
-            .await
-        {
-            Ok(messages) => return Ok(messages),
-            Err(err) => match classify(&err) {
-                FetchFailure::Other(message) if attempt < MAX_ATTEMPTS => {
-                    tracing::warn!(channel_id, attempt, error = %message, "Nachrichtenarchiv: Seite wird erneut abgerufen");
-                    tokio::time::sleep(RETRY_DELAY).await;
-                }
-                failure => return Err(failure),
-            },
-        }
-    }
+    with_retry("messages", channel_id, || {
+        http.get_messages(ChannelId::new(channel_id), target, Some(PAGE_SIZE))
+    })
+    .await
 }
 
 async fn store_page(
@@ -228,7 +262,8 @@ async fn note_failure(
         FetchFailure::Forbidden => record_channel_error(pool, channel_id, "forbidden", false).await,
         FetchFailure::Gone => record_channel_error(pool, channel_id, "unknown_channel", true).await,
         FetchFailure::Other(message) => {
-            tracing::warn!(channel_id, error = %message, "Nachrichtenarchiv: Kanal übersprungen");
+            summary.transient_failures += 1;
+            tracing::warn!(channel_id, error = %message, "Nachrichtenarchiv: Kanal vorerst übersprungen");
             record_channel_error(pool, channel_id, "fetch_failed", false).await
         }
     }
@@ -315,6 +350,51 @@ pub async fn run_backfill(
     Ok(summary)
 }
 
+fn run_retry_delay(run: u32) -> Duration {
+    RUN_RETRY_DELAY.saturating_mul(run).min(MAX_RUN_RETRY_DELAY)
+}
+
+async fn backfill_until_settled(
+    pool: &PgPool,
+    http: &Http,
+    keyring: &ArchiveKeyring,
+    guild_id: u64,
+) {
+    for run in 1..=MAX_RUNS {
+        tracing::info!(guild_id, run, "Nachrichtenarchiv: Nachholen gestartet");
+        match run_backfill(pool, http, keyring, guild_id).await {
+            Ok(summary) => {
+                tracing::info!(
+                    guild_id,
+                    run,
+                    channels = summary.channels,
+                    pages = summary.pages,
+                    archived = summary.archived,
+                    metadata = summary.metadata_inserted,
+                    opted_out = summary.opted_out,
+                    skipped = summary.skipped_channels,
+                    transient = summary.transient_failures,
+                    "Nachrichtenarchiv: Nachhollauf beendet"
+                );
+                if summary.transient_failures == 0 {
+                    return;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(guild_id, run, %err, "Nachrichtenarchiv: Nachhollauf abgebrochen");
+            }
+        }
+        if run < MAX_RUNS {
+            tokio::time::sleep(run_retry_delay(run)).await;
+        }
+    }
+    tracing::error!(
+        guild_id,
+        runs = MAX_RUNS,
+        "Nachrichtenarchiv: Nachholen nach allen Versuchen unvollständig, nächster Versuch beim nächsten Start"
+    );
+}
+
 pub fn spawn_backfill(
     pool: PgPool,
     http: Arc<Http>,
@@ -323,19 +403,18 @@ pub fn spawn_backfill(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(START_DELAY).await;
-        tracing::info!(guild_id, "Nachrichtenarchiv: Nachholen gestartet");
-        match run_backfill(&pool, &http, &keyring, guild_id).await {
-            Ok(summary) => tracing::info!(
-                guild_id,
-                channels = summary.channels,
-                pages = summary.pages,
-                archived = summary.archived,
-                metadata = summary.metadata_inserted,
-                opted_out = summary.opted_out,
-                skipped = summary.skipped_channels,
-                "Nachrichtenarchiv: Nachholen abgeschlossen"
-            ),
-            Err(err) => tracing::error!(guild_id, %err, "Nachrichtenarchiv: Nachholen abgebrochen"),
-        }
+        backfill_until_settled(&pool, &http, &keyring, guild_id).await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_retry_delay_grows_and_is_capped() {
+        assert_eq!(run_retry_delay(1), Duration::from_secs(300));
+        assert_eq!(run_retry_delay(3), Duration::from_secs(900));
+        assert_eq!(run_retry_delay(MAX_RUNS), MAX_RUN_RETRY_DELAY);
+    }
 }

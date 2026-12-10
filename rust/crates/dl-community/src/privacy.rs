@@ -4326,6 +4326,19 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
             Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
         );
     }
+    if relations.contains("activity.message_archive") {
+        tbl.insert(
+            "message_archive.user_id".into(),
+            Value::Array(
+                dl_activity::message_archive::export_user_messages(
+                    pool,
+                    dl_activity::message_archive::installed_keyring(),
+                    user_id,
+                )
+                .await?,
+            ),
+        );
+    }
 
     for &spec in REDACTED_TEXT_USER_COLUMNS {
         if !relations.contains(spec.relation) || uses_subject_projected_export(spec) {
