@@ -147,7 +147,7 @@ impl ActionPolicy {
             return self.decide_behavior_without_ai(signal);
         }
 
-        if verdict.verification_missing() {
+        if verdict.input_unanalysable() || verdict.verification_missing() {
             return self.review_without_sanction();
         }
 
@@ -666,6 +666,26 @@ mod tests {
             policy.decide_combined(Some(&harassment), Some(&weak_new_behavior)),
             PolicyDecision::Proposal {
                 timeout_minutes: 1440,
+            }
+        );
+    }
+
+    #[test]
+    fn unanalysable_images_on_strong_takeover_propose_instead_of_sanctioning() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let analysis = ContentAnalysis::unanalysable_image_input(3);
+        let unanalysable = ModerationVerdict {
+            verification: VerificationDecision::skipped_because_input_unanalysable(&analysis),
+            analysis,
+            trigger: "[Bild ohne Text]".to_string(),
+        };
+        let strong_takeover = takeover_in_channels(&[10, 11, 12], false);
+        assert!(unanalysable.input_unanalysable());
+        assert!(!unanalysable.ai_unavailable());
+        assert_eq!(
+            policy.decide_combined(Some(&unanalysable), Some(&strong_takeover)),
+            PolicyDecision::Proposal {
+                timeout_minutes: 60,
             }
         );
     }

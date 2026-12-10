@@ -60,18 +60,51 @@ impl ContentVerifier {
             analysis.confidence,
             &analysis.reason,
         );
-        let raw = self
+        match self
             .request(input, prompt, BEHAVIOR_VERIFIER_SYSTEM_PROMPT)
-            .await;
-        if raw.is_none() {
-            tracing::error!(
-                input = %input.trigger_preview(),
-                behavior_trigger,
-                model = %self.config.model,
-                "Moderation: Verifier ohne Provider-Antwort"
-            );
+            .await
+        {
+            VerifyRequestOutcome::Answered(raw) => {
+                parse_verification_decision(Some(&raw), analysis.category.clone())
+            }
+            VerifyRequestOutcome::UnanalysableInput(unanalysed_count) => {
+                tracing::warn!(
+                    input = %input.trigger_preview(),
+                    behavior_trigger,
+                    unanalysed_count,
+                    model = %self.config.model,
+                    "Moderation: Verifier konnte Bilder nicht aufbereiten"
+                );
+                VerificationDecision::unanalysable_image_input(unanalysed_count)
+            }
+            VerifyRequestOutcome::ProviderUnavailable => {
+                tracing::error!(
+                    input = %input.trigger_preview(),
+                    behavior_trigger,
+                    model = %self.config.model,
+                    "Moderation: Verifier ohne Provider-Antwort"
+                );
+                parse_verification_decision(None, analysis.category.clone())
+            }
         }
-        parse_verification_decision(raw.as_deref(), analysis.category.clone())
+    }
+
+    async fn request_text(&self, prompt: String, system_prompt: &str) -> VerifyRequestOutcome {
+        match self
+            .text
+            .generate_text(dl_ai::GenerateRequest {
+                prompt,
+                system_prompt: Some(system_prompt.to_string()),
+                model: Some(self.config.model.clone()),
+                max_output_tokens: Some(300),
+                reasoning_effort: None,
+                temperature: 0.0,
+            })
+            .await
+        {
+            Some(raw) => VerifyRequestOutcome::Answered(raw),
+            None => VerifyRequestOutcome::ProviderUnavailable,
+        }
     }
 
     async fn request(
@@ -79,23 +112,14 @@ impl ContentVerifier {
         input: &ModerationInput,
         prompt: String,
         system_prompt: &str,
-    ) -> Option<String> {
+    ) -> VerifyRequestOutcome {
         if input.image_urls.is_empty() {
-            self.text
-                .generate_text(dl_ai::GenerateRequest {
-                    prompt,
-                    system_prompt: Some(system_prompt.to_string()),
-                    model: Some(self.config.model.clone()),
-                    max_output_tokens: Some(300),
-                    reasoning_effort: None,
-                    temperature: 0.0,
-                })
-                .await
+            self.request_text(prompt, system_prompt).await
         } else if let Some(vision) = &self.vision {
             self.request_images(vision.as_ref(), input, &prompt, system_prompt)
                 .await
         } else {
-            None
+            VerifyRequestOutcome::ProviderUnavailable
         }
     }
 
@@ -105,11 +129,13 @@ impl ContentVerifier {
         input: &ModerationInput,
         prompt: &str,
         system_prompt: &str,
-    ) -> Option<String> {
+    ) -> VerifyRequestOutcome {
+        let (batches, mut unanalysed_count) =
+            crate::content_analyzer::vision_batches(vision, &input.image_urls);
         let mut last = None;
-        for batch in crate::content_analyzer::vision_batches(vision, &input.image_urls)? {
-            let raw = vision
-                .generate_multimodal(dl_ai::GenerateMultimodalRequest {
+        for batch in batches {
+            let response = vision
+                .generate_multimodal_detailed(dl_ai::GenerateMultimodalRequest {
                     prompt: prompt.to_string(),
                     image_urls: batch.to_vec(),
                     system_prompt: Some(system_prompt.to_string()),
@@ -117,15 +143,61 @@ impl ContentVerifier {
                     max_output_tokens: Some(300),
                     temperature: 0.0,
                 })
-                .await?;
+                .await;
+            let raw = match response {
+                dl_ai::VisionResponse::Complete(text) => text,
+                dl_ai::VisionResponse::Partial {
+                    text,
+                    unanalysed_count: missed,
+                } => {
+                    unanalysed_count += missed;
+                    text
+                }
+                dl_ai::VisionResponse::UnanalysableInput {
+                    unanalysed_count: missed,
+                } => {
+                    unanalysed_count += missed.max(1);
+                    continue;
+                }
+                dl_ai::VisionResponse::ProviderUnavailable => {
+                    return VerifyRequestOutcome::ProviderUnavailable;
+                }
+            };
             let decision = parse_verification_decision(Some(&raw), ModerationCategory::Other);
             if decision.is_unavailable() || decision.confirmed {
-                return Some(raw);
+                return VerifyRequestOutcome::Answered(raw);
             }
             last = Some(raw);
         }
-        last
+        if unanalysed_count > 0 {
+            if input.has_text() {
+                match self.request_text(prompt.to_string(), system_prompt).await {
+                    VerifyRequestOutcome::Answered(raw) => {
+                        let decision =
+                            parse_verification_decision(Some(&raw), ModerationCategory::Other);
+                        if decision.is_unavailable() || decision.confirmed {
+                            return VerifyRequestOutcome::Answered(raw);
+                        }
+                    }
+                    VerifyRequestOutcome::ProviderUnavailable => {
+                        return VerifyRequestOutcome::ProviderUnavailable;
+                    }
+                    VerifyRequestOutcome::UnanalysableInput(_) => {}
+                }
+            }
+            return VerifyRequestOutcome::UnanalysableInput(unanalysed_count);
+        }
+        last.map_or(
+            VerifyRequestOutcome::ProviderUnavailable,
+            VerifyRequestOutcome::Answered,
+        )
     }
+}
+
+enum VerifyRequestOutcome {
+    Answered(String),
+    UnanalysableInput(usize),
+    ProviderUnavailable,
 }
 
 pub fn build_behavior_verifier_prompt(

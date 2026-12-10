@@ -21,6 +21,7 @@ use crate::ReviewOutcome;
 
 const FOREIGN_INVITE_NOTICE: &str = "Fremde Discord-Einladungen sind hier nicht erlaubt.";
 const HEURISTIC_DECISION_REASON: &str = "KI nicht erreichbar, Heuristik entschieden";
+const UNANALYSABLE_IMAGE_REVIEW_REASON: &str = "Bilder nicht durch KI prüfbar, nur zur Sichtung";
 const UNVERIFIED_REVIEW_REASON: &str = "Prüf-KI nicht erreichbar, nur zur Sichtung";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -871,6 +872,8 @@ fn policy_source_label(source: Option<PolicyDecisionSource>) -> &'static str {
 fn mark_heuristic_decision(mut verdict: ModerationVerdict) -> ModerationVerdict {
     if verdict.ai_unavailable() {
         verdict.verification.reason = HEURISTIC_DECISION_REASON.to_string();
+    } else if verdict.input_unanalysable() {
+        verdict.verification.reason = UNANALYSABLE_IMAGE_REVIEW_REASON.to_string();
     } else if verdict.verification_missing() {
         verdict.verification.reason = UNVERIFIED_REVIEW_REASON.to_string();
     }
@@ -2950,5 +2953,309 @@ mod tests {
         assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
         assert_eq!(port.posts.load(Ordering::Relaxed), 0);
         assert!(!detector.cleanup_armed(800).await);
+    }
+
+    struct FormatAwareVision {
+        outage: bool,
+        harmful: &'static str,
+        harmless: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_ai::VisionGenerator for FormatAwareVision {
+        async fn generate_multimodal(
+            &self,
+            _request: dl_ai::GenerateMultimodalRequest,
+        ) -> Option<String> {
+            None
+        }
+
+        async fn generate_multimodal_detailed(
+            &self,
+            request: dl_ai::GenerateMultimodalRequest,
+        ) -> dl_ai::VisionResponse {
+            if self.outage {
+                return dl_ai::VisionResponse::ProviderUnavailable;
+            }
+            let mut usable = Vec::new();
+            let mut unanalysed_count = 0usize;
+            for url in &request.image_urls {
+                if url.contains(".heic") || url.contains(".avif") || url.contains(".svg") {
+                    unanalysed_count += 1;
+                } else {
+                    usable.push(url.as_str());
+                }
+            }
+            if usable.is_empty() {
+                return dl_ai::VisionResponse::UnanalysableInput { unanalysed_count };
+            }
+            let text = if usable.iter().any(|url| url.contains("/scam.")) {
+                self.harmful
+            } else {
+                self.harmless
+            }
+            .to_string();
+            if unanalysed_count == 0 {
+                dl_ai::VisionResponse::Complete(text)
+            } else {
+                dl_ai::VisionResponse::Partial {
+                    text,
+                    unanalysed_count,
+                }
+            }
+        }
+
+        fn max_images_per_request(&self) -> usize {
+            2
+        }
+    }
+
+    #[tokio::test]
+    async fn heic_and_avif_wave_with_healthy_ai_proposes_review_without_sanction_or_outage_reason() {
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 100_000 * 3600;
+        let joined_at = Some(now - 3_000 * 3600);
+
+        for ext in ["heic", "avif"] {
+            let port = Arc::new(CountingPort::default());
+            let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ));
+            let moderator = ModerationSystem::new_with_store(
+                MemoryStore::default(),
+                ContentModerationPipeline::new(
+                    ContentAnalyzer::new(
+                        Arc::new(StaticText::default()),
+                        Some(Arc::new(FormatAwareVision {
+                            outage: false,
+                            harmful: r#"{"category":"scam","confidence":0.95,"reason":"Scam"}"#,
+                            harmless: r#"{"category":"game_related_ok","confidence":0.96,"reason":"Harmlos"}"#,
+                        })),
+                        ContentAnalyzerConfig::default(),
+                    ),
+                    ContentVerifier::new(
+                        Arc::new(StaticText::default()),
+                        Some(Arc::new(FormatAwareVision {
+                            outage: false,
+                            harmful: r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Scam"}"#,
+                            harmless: r#"{"confirmed":false,"category":"other","confidence":0.96,"reason":"Harmlos"}"#,
+                        })),
+                        Default::default(),
+                    ),
+                ),
+                Some(detector.clone()),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig {
+                    scan_channel_ids: vec![999],
+                    moderation_channel_id: 99,
+                    enforce: true,
+                },
+            );
+
+            for (idx, channel_id) in [10u64, 11, 12].into_iter().enumerate() {
+                let mut ev = image_event(801, channel_id, 5000 + idx as u64, created_at, joined_at);
+                let url = wave_image_url(channel_id, now, idx as u64, &format!("photo.{ext}"));
+                ev.image_attachment_urls = vec![url.clone()];
+                ev.attachments = vec![dl_discord::MessageAttachment {
+                    url,
+                    content_type: format!("image/{ext}"),
+                    filename: format!("photo.{ext}"),
+                }];
+                moderator.handle_message(&ev).await;
+            }
+
+            assert_eq!(port.timeouts.load(Ordering::Relaxed), 0, "{ext}: no timeout");
+            assert_eq!(port.deletes.load(Ordering::Relaxed), 0, "{ext}: no delete");
+            assert_eq!(port.dms.lock().await.len(), 0, "{ext}: no scam DM");
+            assert!(!detector.cleanup_armed(801).await);
+            let drafts = moderator.store.drafts.lock().await;
+            assert_eq!(drafts.len(), 2, "{ext}: weak + strong takeover proposals persisted");
+            for draft in drafts.iter() {
+                assert_eq!(draft.action, "proposed");
+                assert_eq!(draft.reason, UNANALYSABLE_IMAGE_REVIEW_REASON);
+                assert_ne!(draft.reason, HEURISTIC_DECISION_REASON);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_scam_png_and_heic_still_sanctions_while_genuine_outage_falls_back_to_heuristic() {
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 100_000 * 3600;
+        let joined_at = Some(now - 3_000 * 3600);
+
+        // Case 1: healthy AI, scam.png paired with photo.heic -> scam still caught and sanctioned.
+        let port = Arc::new(CountingPort::default());
+        let moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: false,
+                        harmful: r#"{"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+                        harmless: r#"{"category":"game_related_ok","confidence":0.96,"reason":"Harmlos"}"#,
+                    })),
+                    ContentAnalyzerConfig::default(),
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: false,
+                        harmful: r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+                        harmless: r#"{"confirmed":false,"category":"other","confidence":0.96,"reason":"Harmlos"}"#,
+                    })),
+                    Default::default(),
+                ),
+            ),
+            Some(crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ))),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+        for (idx, channel_id) in [20u64, 21, 22].into_iter().enumerate() {
+            let mut ev = image_event(802, channel_id, 6000 + idx as u64, created_at, joined_at);
+            let scam_url = wave_image_url(channel_id, now, idx as u64 * 2, "scam.png");
+            let heic_url = wave_image_url(channel_id, now, idx as u64 * 2 + 1, "decoy.heic");
+            ev.image_attachment_count = 2;
+            ev.attachment_count = 2;
+            ev.image_attachment_urls = vec![scam_url.clone(), heic_url.clone()];
+            ev.attachments = vec![
+                dl_discord::MessageAttachment {
+                    url: scam_url,
+                    content_type: "image/png".to_string(),
+                    filename: "scam.png".to_string(),
+                },
+                dl_discord::MessageAttachment {
+                    url: heic_url,
+                    content_type: "image/heic".to_string(),
+                    filename: "decoy.heic".to_string(),
+                },
+            ];
+            moderator.handle_message(&ev).await;
+        }
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(port.dms.lock().await.len(), 1);
+
+        // Case 2: healthy AI, harmless.png paired with photo.heic -> Proposal (neither ignored nor auto-sanctioned).
+        let mixed_port = Arc::new(CountingPort::default());
+        let mixed_moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: false,
+                        harmful: r#"{"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+                        harmless: r#"{"category":"game_related_ok","confidence":0.96,"reason":"Harmlos"}"#,
+                    })),
+                    ContentAnalyzerConfig::default(),
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: false,
+                        harmful: r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+                        harmless: r#"{"confirmed":false,"category":"other","confidence":0.96,"reason":"Harmlos"}"#,
+                    })),
+                    Default::default(),
+                ),
+            ),
+            Some(crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ))),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            mixed_port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+        for (idx, channel_id) in [40u64, 41, 42].into_iter().enumerate() {
+            let mut ev = image_event(804, channel_id, 8000 + idx as u64, created_at, joined_at);
+            let ok_url = wave_image_url(channel_id, now, idx as u64 * 2, "ok.png");
+            let heic_url = wave_image_url(channel_id, now, idx as u64 * 2 + 1, "photo.heic");
+            ev.image_attachment_count = 2;
+            ev.attachment_count = 2;
+            ev.image_attachment_urls = vec![ok_url.clone(), heic_url.clone()];
+            ev.attachments = vec![
+                dl_discord::MessageAttachment {
+                    url: ok_url,
+                    content_type: "image/png".to_string(),
+                    filename: "ok.png".to_string(),
+                },
+                dl_discord::MessageAttachment {
+                    url: heic_url,
+                    content_type: "image/heic".to_string(),
+                    filename: "photo.heic".to_string(),
+                },
+            ];
+            mixed_moderator.handle_message(&ev).await;
+        }
+        assert_eq!(mixed_port.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(mixed_port.dms.lock().await.len(), 0);
+        let mixed_drafts = mixed_moderator.store.drafts.lock().await;
+        assert_eq!(mixed_drafts.len(), 2);
+        for draft in mixed_drafts.iter() {
+            assert_eq!(draft.action, "proposed");
+            assert_eq!(draft.reason, UNANALYSABLE_IMAGE_REVIEW_REASON);
+        }
+
+        // Case 3: genuine AI outage -> strong takeover falls back to heuristic timeout + DM.
+        let outage_port = Arc::new(CountingPort::default());
+        let outage_moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: true,
+                        harmful: "",
+                        harmless: "",
+                    })),
+                    ContentAnalyzerConfig::default(),
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    Some(Arc::new(FormatAwareVision {
+                        outage: true,
+                        harmful: "",
+                        harmless: "",
+                    })),
+                    Default::default(),
+                ),
+            ),
+            Some(crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ))),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            outage_port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+        for (idx, channel_id) in [30u64, 31, 32].into_iter().enumerate() {
+            let ev = image_event(803, channel_id, 7000 + idx as u64, created_at, joined_at);
+            outage_moderator.handle_message(&ev).await;
+        }
+        assert_eq!(outage_port.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(outage_port.dms.lock().await.len(), 1);
+        let outage_drafts = outage_moderator.store.drafts.lock().await;
+        assert_eq!(outage_drafts.len(), 2);
+        assert_eq!(outage_drafts[0].action, "proposed");
+        assert_eq!(outage_drafts[1].action, "auto_execute");
+        assert!(outage_drafts
+            .iter()
+            .all(|draft| draft.reason == HEURISTIC_DECISION_REASON));
     }
 }

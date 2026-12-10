@@ -9,7 +9,7 @@ use crate::chat_provider::{
     anbieter_hinweis, ChatMessage, ChatParams, ChatProvider, ChatProviderError, ChatResponse,
     ChatRole, TokenUsage,
 };
-use crate::{GenerateMultimodalRequest, VisionGenerator, DEFAULT_MAX_OUTPUT_TOKENS};
+use crate::{GenerateMultimodalRequest, VisionGenerator, VisionResponse, DEFAULT_MAX_OUTPUT_TOKENS};
 
 pub const DEFAULT_GATEWAY_BASE_URL: &str = "http://127.0.0.1:18790/v1";
 pub const GATEWAY_URL_KEY: &str = "DL_AI_GATEWAY_URL";
@@ -257,30 +257,45 @@ impl GatewayVisionClient {
         })
     }
 
-    async fn image_blocks(&self, urls: &[String]) -> Result<Vec<Value>, ChatProviderError> {
-        let urls =
-            crate::all_images_accepted(urls, GATEWAY_IMAGES_PER_REQUEST, crate::trusted_image_url)
-                .ok_or_else(|| {
-                    ChatProviderError::Provider("Gateway-Vision: Bildliste nicht verwendbar".into())
-                })?;
-        let mut blocks = Vec::new();
-        for url in urls {
-            let (media_type, data) = download_image(&self.images, url).await.ok_or_else(|| {
-                ChatProviderError::Provider("Gateway-Vision: Bild nicht verwendbar".into())
-            })?;
-            blocks.push(json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": data},
-            }));
+    async fn prepare_image_blocks(&self, urls: &[String]) -> (Vec<Value>, usize) {
+        if urls.is_empty() || urls.len() > GATEWAY_IMAGES_PER_REQUEST {
+            return (Vec::new(), urls.len());
         }
-        Ok(blocks)
+        let mut blocks = Vec::new();
+        let mut unanalysed_count = 0usize;
+        for url in urls {
+            if !crate::trusted_image_url(url) {
+                unanalysed_count += 1;
+                continue;
+            }
+            match download_image(&self.images, url).await {
+                Some((media_type, data)) => {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": media_type, "data": data},
+                    }));
+                }
+                None => {
+                    unanalysed_count += 1;
+                }
+            }
+        }
+        (blocks, unanalysed_count)
     }
 
-    async fn request(
-        &self,
-        request: GenerateMultimodalRequest,
-    ) -> Result<String, ChatProviderError> {
-        let mut content = self.image_blocks(&request.image_urls).await?;
+    async fn request_detailed(&self, request: GenerateMultimodalRequest) -> VisionResponse {
+        let (mut content, unanalysed_count) = self.prepare_image_blocks(&request.image_urls).await;
+        if unanalysed_count > 0 {
+            tracing::warn!(
+                slot = %self.slot,
+                unanalysed_count,
+                total = request.image_urls.len(),
+                "Gateway-Vision: Bild(er) konnten nicht für die Vision-API aufbereitet werden"
+            );
+        }
+        if content.is_empty() {
+            return VisionResponse::UnanalysableInput { unanalysed_count };
+        }
         content.push(json!({"type": "text", "text": request.prompt}));
         let body = wire_request(
             &self.slot,
@@ -290,26 +305,46 @@ impl GatewayVisionClient {
             request.system_prompt.as_deref().unwrap_or_default(),
             vec![json!({"role": "user", "content": content})],
         );
-        let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
-        let response = reply_to_response(&reply)?;
-        json_object_text(&response.content)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ChatProviderError::Provider("Gateway-Vision-Antwort ohne JSON-Objekt".into())
-            })
+        let result = async {
+            let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
+            let response = reply_to_response(&reply)?;
+            json_object_text(&response.content)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ChatProviderError::Provider("Gateway-Vision-Antwort ohne JSON-Objekt".into())
+                })
+        }
+        .await;
+        match result {
+            Ok(text) if unanalysed_count == 0 => VisionResponse::Complete(text),
+            Ok(text) => VisionResponse::Partial {
+                text,
+                unanalysed_count,
+            },
+            Err(error) => {
+                tracing::warn!(slot = %self.slot, %error, "Gateway-Vision-Anfrage fehlgeschlagen");
+                VisionResponse::ProviderUnavailable
+            }
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl VisionGenerator for GatewayVisionClient {
     async fn generate_multimodal(&self, request: GenerateMultimodalRequest) -> Option<String> {
-        match self.request(request).await {
-            Ok(text) => Some(text),
-            Err(error) => {
-                tracing::warn!(slot = %self.slot, %error, "Gateway-Vision-Anfrage fehlgeschlagen");
-                None
-            }
+        match self.request_detailed(request).await {
+            VisionResponse::Complete(text) => Some(text),
+            VisionResponse::Partial { .. }
+            | VisionResponse::UnanalysableInput { .. }
+            | VisionResponse::ProviderUnavailable => None,
         }
+    }
+
+    async fn generate_multimodal_detailed(
+        &self,
+        request: GenerateMultimodalRequest,
+    ) -> VisionResponse {
+        self.request_detailed(request).await
     }
 
     fn max_images_per_request(&self) -> usize {
@@ -391,6 +426,7 @@ mod tests {
                     },
                 ),
             )
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -540,49 +576,217 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vision_without_usable_image_returns_none_without_calling_the_gateway() {
+    async fn vision_without_usable_image_reports_unanalysable_input_without_calling_the_gateway() {
         let (base, seen) = serve(200, answer("{}")).await;
         let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
-        let result = client
-            .generate_multimodal(GenerateMultimodalRequest {
-                prompt: "p".into(),
-                image_urls: vec!["data:image/bmp;base64,AAAA".into()],
-                system_prompt: None,
-                model: None,
-                max_output_tokens: None,
-                temperature: 0.0,
-            })
-            .await;
-        assert!(result.is_none());
-        assert!(seen.lock().expect("seen").is_empty());
-    }
-
-    #[tokio::test]
-    async fn one_unusable_image_makes_the_whole_vision_verdict_unavailable() {
-        let (base, seen) = serve(200, answer("{}")).await;
-        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
-        let usable = image_data_uri(image::ImageFormat::Png, "image/png");
-        let broken = format!("data:image/png;base64,{}", "A".repeat(4096));
-        let lists = [
-            vec![usable.clone(), broken],
-            vec![usable.clone(), "https://example.com/fremd.png".to_string()],
-            vec![usable; GATEWAY_IMAGES_PER_REQUEST + 1],
-        ];
-        for image_urls in lists {
-            let result = client
-                .generate_multimodal(GenerateMultimodalRequest {
+        let wrapped = crate::usage::vision(client.clone(), "moderation_image");
+        let avif = format!(
+            "data:image/avif;base64,{}",
+            general_purpose::STANDARD.encode(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf")
+        );
+        let heic = format!(
+            "data:image/heic;base64,{}",
+            general_purpose::STANDARD.encode(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")
+        );
+        for url in [
+            "data:image/bmp;base64,AAAA".to_string(),
+            avif,
+            heic,
+            "https://example.com/fremd.png".to_string(),
+        ] {
+            let detailed = wrapped
+                .generate_multimodal_detailed(GenerateMultimodalRequest {
                     prompt: "p".into(),
-                    image_urls,
+                    image_urls: vec![url.clone()],
                     system_prompt: None,
                     model: None,
                     max_output_tokens: None,
                     temperature: 0.0,
                 })
                 .await;
-            assert!(result.is_none());
+            assert_eq!(
+                detailed,
+                VisionResponse::UnanalysableInput {
+                    unanalysed_count: 1
+                }
+            );
+            let legacy = client
+                .generate_multimodal(GenerateMultimodalRequest {
+                    prompt: "p".into(),
+                    image_urls: vec![url],
+                    system_prompt: None,
+                    model: None,
+                    max_output_tokens: None,
+                    temperature: 0.0,
+                })
+                .await;
+            assert!(legacy.is_none());
         }
         assert!(seen.lock().expect("seen").is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_usable_and_unusable_images_judge_the_usable_ones_and_report_partial() {
+        let (base, seen) = serve(200, answer("{\"category\":\"scam\",\"confidence\":0.9}")).await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let usable = image_data_uri(image::ImageFormat::Png, "image/png");
+        let heic = format!(
+            "data:image/heic;base64,{}",
+            general_purpose::STANDARD.encode(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")
+        );
+        let detailed = client
+            .generate_multimodal_detailed(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec![usable.clone(), heic.clone()],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert_eq!(
+            detailed,
+            VisionResponse::Partial {
+                text: "{\"category\":\"scam\",\"confidence\":0.9}".to_string(),
+                unanalysed_count: 1,
+            }
+        );
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+
+        // Legacy Option<String> callers still refuse partial verdicts as complete.
+        let legacy = client
+            .generate_multimodal(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec![usable.clone(), heic],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert!(legacy.is_none());
+
+        // Lists over GATEWAY_IMAGES_PER_REQUEST are rejected without calling the gateway.
+        let before = seen.lock().expect("seen").len();
+        let too_many = client
+            .generate_multimodal_detailed(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec![usable; GATEWAY_IMAGES_PER_REQUEST + 1],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert_eq!(
+            too_many,
+            VisionResponse::UnanalysableInput {
+                unanalysed_count: GATEWAY_IMAGES_PER_REQUEST + 1,
+            }
+        );
+        assert_eq!(seen.lock().expect("seen").len(), before);
         assert_eq!(client.max_images_per_request(), GATEWAY_IMAGES_PER_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn gateway_outage_on_usable_image_reports_provider_unavailable() {
+        let (base, _) = serve(
+            503,
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "down"}}),
+        )
+        .await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let detailed = client
+            .generate_multimodal_detailed(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec![image_data_uri(image::ImageFormat::Png, "image/png")],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert_eq!(detailed, VisionResponse::ProviderUnavailable);
+    }
+
+    #[tokio::test]
+    async fn bmp_tiff_and_oversized_png_are_judged_while_heic_and_avif_are_unanalysable_not_outage() {
+        let (base, seen) = serve(
+            200,
+            answer("{\"category\":\"game_related_ok\",\"confidence\":0.96}"),
+        )
+        .await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let mut oversized_png_bytes = Vec::new();
+        let noisy = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2200, 1400, |x, y| {
+            let seed = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+            let [a, b, c, _] = seed.to_le_bytes();
+            image::Rgba([a, b, c, 255])
+        }));
+        noisy
+            .write_to(
+                &mut std::io::Cursor::new(&mut oversized_png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode oversized png");
+        assert!(oversized_png_bytes.len() as u64 > MAX_GATEWAY_IMAGE_BYTES);
+        let oversized_png = format!(
+            "data:image/png;base64,{}",
+            general_purpose::STANDARD.encode(oversized_png_bytes)
+        );
+
+        for uri in [
+            image_data_uri(image::ImageFormat::Bmp, "image/bmp"),
+            image_data_uri(image::ImageFormat::Tiff, "image/tiff"),
+            oversized_png,
+        ] {
+            let detailed = client
+                .generate_multimodal_detailed(GenerateMultimodalRequest {
+                    prompt: "p".into(),
+                    image_urls: vec![uri],
+                    system_prompt: None,
+                    model: None,
+                    max_output_tokens: None,
+                    temperature: 0.0,
+                })
+                .await;
+            assert_eq!(
+                detailed,
+                VisionResponse::Complete(
+                    "{\"category\":\"game_related_ok\",\"confidence\":0.96}".to_string()
+                )
+            );
+        }
+        assert_eq!(seen.lock().expect("seen").len(), 3);
+
+        for uri in [
+            format!(
+                "data:image/heic;base64,{}",
+                general_purpose::STANDARD.encode(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")
+            ),
+            format!(
+                "data:image/avif;base64,{}",
+                general_purpose::STANDARD.encode(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf")
+            ),
+        ] {
+            let detailed = client
+                .generate_multimodal_detailed(GenerateMultimodalRequest {
+                    prompt: "p".into(),
+                    image_urls: vec![uri],
+                    system_prompt: None,
+                    model: None,
+                    max_output_tokens: None,
+                    temperature: 0.0,
+                })
+                .await;
+            assert_eq!(
+                detailed,
+                VisionResponse::UnanalysableInput {
+                    unanalysed_count: 1
+                }
+            );
+        }
+        assert_eq!(seen.lock().expect("seen").len(), 3);
     }
 
     #[test]

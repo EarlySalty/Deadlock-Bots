@@ -23,7 +23,9 @@ use crate::dispatcher::{
 use crate::interactions::InteractionRouter;
 use crate::invite_tracker::InviteTracker;
 
-const IMAGE_ATTACHMENT_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"];
+const IMAGE_ATTACHMENT_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".tif", ".tiff", ".heic", ".heif",
+];
 
 pub fn is_user_message(message: &Message) -> bool {
     !message.author.bot
@@ -189,6 +191,12 @@ fn permission_flags(perms: Permissions) -> PermissionFlags {
     }
 }
 
+/// Classifies Discord attachments that carry image media (for takeover wave
+/// detection, evidence mirroring, and Brain context). Whether an attachment can
+/// be sent to the Vision API directly, transcoded/downscaled to JPEG, or must
+/// be routed to human review as unanalysable input is decided by
+/// `dl_ai::vision_image` from the actual file bytes rather than this header
+/// check.
 pub fn is_image_attachment(content_type: Option<&str>, filename: &str) -> bool {
     let content_type_is_image = content_type
         .map(|c| c.to_ascii_lowercase().starts_with("image/"))
@@ -1027,7 +1035,21 @@ mod tests {
             Some("application/octet-stream"),
             "proof.PNG"
         ));
+        for filename in [
+            "photo.heic",
+            "photo.heif",
+            "shot.avif",
+            "frame.bmp",
+            "scan.tiff",
+        ] {
+            assert!(is_image_attachment(
+                Some("application/octet-stream"),
+                filename
+            ));
+        }
         assert!(is_image_attachment(Some("image/jpeg"), "upload.bin"));
+        assert!(is_image_attachment(Some("image/heic"), "upload.bin"));
+        assert!(is_image_attachment(Some("image/svg+xml"), "vector.svg"));
         assert!(!is_image_attachment(Some("application/pdf"), "rules.pdf"));
     }
 

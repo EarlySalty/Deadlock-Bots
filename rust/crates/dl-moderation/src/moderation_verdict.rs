@@ -74,10 +74,27 @@ pub struct ModerationVerdict {
 }
 
 const UNAVAILABLE_REASON: &str = "parse_error";
+const UNANALYSABLE_IMAGE_REASON: &str = "image_input_unanalysable";
 
 impl ContentAnalysis {
     pub fn is_unavailable(&self) -> bool {
         self.category == ModerationCategory::Other && self.reason == UNAVAILABLE_REASON
+    }
+
+    pub fn is_unanalysable_input(&self) -> bool {
+        self.category == ModerationCategory::Other && self.reason == UNANALYSABLE_IMAGE_REASON
+    }
+
+    pub fn unanalysable_image_input(unanalysed_count: usize) -> Self {
+        Self {
+            category: ModerationCategory::Other,
+            confidence: 0.0,
+            reason: UNANALYSABLE_IMAGE_REASON.to_string(),
+            raw_json: serde_json::json!({
+                "unanalysable_images": unanalysed_count,
+            })
+            .to_string(),
+        }
     }
 }
 
@@ -86,6 +103,12 @@ impl VerificationDecision {
         !self.confirmed
             && self.category == ModerationCategory::Other
             && self.reason == UNAVAILABLE_REASON
+    }
+
+    pub fn is_unanalysable_input(&self) -> bool {
+        !self.confirmed
+            && self.category == ModerationCategory::Other
+            && self.reason == UNANALYSABLE_IMAGE_REASON
     }
 
     pub fn skipped_because_analysis_unavailable(analysis: &ContentAnalysis) -> Self {
@@ -97,6 +120,29 @@ impl VerificationDecision {
             raw_json: analysis.raw_json.clone(),
         }
     }
+
+    pub fn skipped_because_input_unanalysable(analysis: &ContentAnalysis) -> Self {
+        Self {
+            confirmed: false,
+            category: ModerationCategory::Other,
+            confidence: 0.0,
+            reason: UNANALYSABLE_IMAGE_REASON.to_string(),
+            raw_json: analysis.raw_json.clone(),
+        }
+    }
+
+    pub fn unanalysable_image_input(unanalysed_count: usize) -> Self {
+        Self {
+            confirmed: false,
+            category: ModerationCategory::Other,
+            confidence: 0.0,
+            reason: UNANALYSABLE_IMAGE_REASON.to_string(),
+            raw_json: serde_json::json!({
+                "unanalysable_images": unanalysed_count,
+            })
+            .to_string(),
+        }
+    }
 }
 
 impl ModerationVerdict {
@@ -105,9 +151,16 @@ impl ModerationVerdict {
             || (self.verification.is_unavailable() && self.analysis.category.is_high_damage())
     }
 
+    pub fn input_unanalysable(&self) -> bool {
+        !self.ai_unavailable()
+            && (self.analysis.is_unanalysable_input()
+                || (self.verification.is_unanalysable_input() && !self.verification.confirmed))
+    }
+
     pub fn verification_missing(&self) -> bool {
         self.verification.is_unavailable()
             && !self.analysis.is_unavailable()
+            && !self.analysis.is_unanalysable_input()
             && !self.analysis.category.is_high_damage()
             && !self.analysis.category.is_harmless()
     }

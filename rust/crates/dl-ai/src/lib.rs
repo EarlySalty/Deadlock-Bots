@@ -152,11 +152,42 @@ pub trait ToolTextGenerator: Send + Sync {
     ) -> ToolGeneration;
 }
 
+/// Ergebnis eines multimodalen Bildaufrufs, das echte Provider-Ausfälle von
+/// lokal nicht prüfbaren Bildeingaben (z. B. AVIF/HEIC/SVG, kaputte Datei,
+/// übergroße Animation) trennt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionResponse {
+    /// Jedes angeforderte Bild wurde von der Vision-KI beurteilt.
+    Complete(String),
+    /// Mindestens ein Bild wurde beurteilt, während `unanalysed_count` weitere
+    /// Bilder nicht aufbereitet werden konnten.
+    Partial {
+        text: String,
+        unanalysed_count: usize,
+    },
+    /// Kein Bild dieser Anfrage konnte für die Vision-API aufbereitet werden.
+    /// Die KI selbst war nicht unerreichbar.
+    UnanalysableInput { unanalysed_count: usize },
+    /// Der KI-Anbieter bzw. das Gateway war nicht erreichbar oder lieferte
+    /// keine verwertbare Antwort.
+    ProviderUnavailable,
+}
+
 /// Bild-/Multimodal-Generierung (analog `TextGenerator`). Eigener Trait, damit
 /// die Moderation gezielt nur diese Fähigkeit mocken/injizieren kann.
 #[async_trait::async_trait]
 pub trait VisionGenerator: Send + Sync {
     async fn generate_multimodal(&self, request: GenerateMultimodalRequest) -> Option<String>;
+
+    async fn generate_multimodal_detailed(
+        &self,
+        request: GenerateMultimodalRequest,
+    ) -> VisionResponse {
+        match self.generate_multimodal(request).await {
+            Some(text) => VisionResponse::Complete(text),
+            None => VisionResponse::ProviderUnavailable,
+        }
+    }
 
     fn max_images_per_request(&self) -> usize {
         MAX_MULTIMODAL_IMAGES

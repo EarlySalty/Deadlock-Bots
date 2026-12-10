@@ -183,6 +183,13 @@ impl ContentAnalyzer {
             let analysis = self.analyze_images(input).await;
             if analysis.is_unavailable() {
                 log_provider_failure(input, "image", &self.config.image_model);
+            } else if analysis.is_unanalysable_input() {
+                tracing::warn!(
+                    input = %input.trigger_preview(),
+                    reason = "unanalysable_image_input",
+                    model = %self.config.image_model,
+                    "Moderation: Bilder konnten für die Vision-KI nicht aufbereitet werden"
+                );
             }
             analyses.push(ModalAnalysis {
                 analysis,
@@ -205,8 +212,13 @@ pub(crate) const MAX_JUDGED_IMAGES: usize = 40;
 pub(crate) fn vision_batches<'a>(
     vision: &dyn dl_ai::VisionGenerator,
     urls: &'a [String],
-) -> Option<std::slice::Chunks<'a, String>> {
-    (urls.len() <= MAX_JUDGED_IMAGES).then(|| urls.chunks(vision.max_images_per_request().max(1)))
+) -> (std::slice::Chunks<'a, String>, usize) {
+    let judged_len = urls.len().min(MAX_JUDGED_IMAGES);
+    let overflow = urls.len() - judged_len;
+    (
+        urls[..judged_len].chunks(vision.max_images_per_request().max(1)),
+        overflow,
+    )
 }
 
 impl ContentAnalyzer {
@@ -214,13 +226,11 @@ impl ContentAnalyzer {
         let Some(vision) = &self.vision else {
             return parse_content_analysis(None);
         };
-        let Some(batches) = vision_batches(vision.as_ref(), &input.image_urls) else {
-            return parse_content_analysis(None);
-        };
+        let (batches, mut unanalysed_count) = vision_batches(vision.as_ref(), &input.image_urls);
         let mut judged: Option<ModalAnalysis> = None;
         for batch in batches {
-            let raw = vision
-                .generate_multimodal(dl_ai::GenerateMultimodalRequest {
+            let response = vision
+                .generate_multimodal_detailed(dl_ai::GenerateMultimodalRequest {
                     prompt: analyzer_prompt("image", &input.prompt_text(), batch.len()),
                     image_urls: batch.to_vec(),
                     system_prompt: Some(ANALYZER_SYSTEM_PROMPT.to_string()),
@@ -229,6 +239,23 @@ impl ContentAnalyzer {
                     temperature: 0.0,
                 })
                 .await;
+            let raw = match response {
+                dl_ai::VisionResponse::Complete(text) => Some(text),
+                dl_ai::VisionResponse::Partial {
+                    text,
+                    unanalysed_count: missed,
+                } => {
+                    unanalysed_count += missed;
+                    Some(text)
+                }
+                dl_ai::VisionResponse::UnanalysableInput {
+                    unanalysed_count: missed,
+                } => {
+                    unanalysed_count += missed.max(1);
+                    continue;
+                }
+                dl_ai::VisionResponse::ProviderUnavailable => None,
+            };
             let analysis = parse_content_analysis(raw.as_deref());
             if analysis.is_unavailable() || analysis.category.is_high_damage() {
                 return analysis;
@@ -241,6 +268,9 @@ impl ContentAnalyzer {
                 Some(current) => choose_more_severe(current, batch),
                 None => batch,
             });
+        }
+        if unanalysed_count > 0 {
+            return ContentAnalysis::unanalysable_image_input(unanalysed_count);
         }
         judged.map_or_else(|| parse_content_analysis(None), |judged| judged.analysis)
     }
@@ -296,15 +326,31 @@ fn choose_more_severe(left: ModalAnalysis, right: ModalAnalysis) -> ModalAnalysi
 }
 
 fn is_more_severe(candidate: &ModalAnalysis, current: &ModalAnalysis) -> bool {
-    let candidate_answered = !candidate.analysis.is_unavailable();
-    if candidate_answered != !current.analysis.is_unavailable() {
-        let answered = if candidate_answered {
-            candidate
-        } else {
+    let candidate_unavailable = candidate.analysis.is_unavailable();
+    let current_unavailable = current.analysis.is_unavailable();
+    if candidate_unavailable != current_unavailable {
+        let other = if candidate_unavailable {
             current
+        } else {
+            candidate
         };
-        return candidate_answered == answer_outweighs_failure(answered);
+        if other.analysis.is_unanalysable_input() {
+            return candidate_unavailable;
+        }
+        return !candidate_unavailable == answer_outweighs_failure(other);
     }
+
+    let candidate_unanalysable = candidate.analysis.is_unanalysable_input();
+    let current_unanalysable = current.analysis.is_unanalysable_input();
+    if candidate_unanalysable != current_unanalysable {
+        let answered = if candidate_unanalysable {
+            current
+        } else {
+            candidate
+        };
+        return !candidate_unanalysable == answered.analysis.category.is_high_damage();
+    }
+
     let candidate_tier = category_tier(&candidate.analysis.category);
     let current_tier = category_tier(&current.analysis.category);
     if candidate_tier != current_tier {
@@ -355,6 +401,8 @@ impl ContentModerationPipeline {
         let analysis = self.analyzer.analyze(input).await;
         let verification = if analysis.is_unavailable() {
             VerificationDecision::skipped_because_analysis_unavailable(&analysis)
+        } else if analysis.is_unanalysable_input() {
+            VerificationDecision::skipped_because_input_unanalysable(&analysis)
         } else {
             self.verifier
                 .verify_behavior_trigger(input, &analysis, behavior_trigger)
@@ -686,5 +734,121 @@ mod tests {
         assert_eq!(verifier_vision.image_counts.lock().await.as_slice(), &[1]);
         assert!(text.models.lock().await.is_empty());
         assert!(verifier_text.models.lock().await.is_empty());
+    }
+
+    struct DetailedVision {
+        responses: Mutex<Vec<dl_ai::VisionResponse>>,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_ai::VisionGenerator for DetailedVision {
+        async fn generate_multimodal(
+            &self,
+            _request: dl_ai::GenerateMultimodalRequest,
+        ) -> Option<String> {
+            None
+        }
+
+        async fn generate_multimodal_detailed(
+            &self,
+            _request: dl_ai::GenerateMultimodalRequest,
+        ) -> dl_ai::VisionResponse {
+            self.responses
+                .lock()
+                .await
+                .pop()
+                .unwrap_or(dl_ai::VisionResponse::ProviderUnavailable)
+        }
+    }
+
+    #[tokio::test]
+    async fn unanalysable_images_do_not_become_ai_unavailable_but_high_damage_text_and_outages_still_win() {
+        let harmless_text = Arc::new(RecordingText::default());
+        harmless_text.responses.lock().await.push(
+            r#"{"category":"game_related_ok","confidence":0.95,"reason":"normal"}"#.to_string(),
+        );
+        let unanalysable = Arc::new(DetailedVision {
+            responses: Mutex::new(vec![dl_ai::VisionResponse::UnanalysableInput {
+                unanalysed_count: 1,
+            }]),
+        });
+        let analyzer = ContentAnalyzer::new(
+            harmless_text,
+            Some(unanalysable),
+            ContentAnalyzerConfig::default(),
+        );
+        let result = analyzer
+            .analyze(&ModerationInput::new(
+                "mein iPhone-Foto",
+                vec!["https://cdn.discordapp.com/attachments/1/2/photo.heic".to_string()],
+            ))
+            .await;
+        assert!(result.is_unanalysable_input());
+        assert!(!result.is_unavailable());
+
+        // High-damage text still beats unanalysable images and is verified via text.
+        let scam_text = Arc::new(RecordingText::default());
+        scam_text.responses.lock().await.push(
+            r#"{"category":"scam","confidence":0.96,"reason":"Fake-Giveaway"}"#.to_string(),
+        );
+        let verifier_text = Arc::new(RecordingText::default());
+        verifier_text.responses.lock().await.push(
+            r#"{"confirmed":true,"category":"scam","confidence":0.97,"reason":"Bestätigter Scam"}"#
+                .to_string(),
+        );
+        let pipeline = ContentModerationPipeline::new(
+            ContentAnalyzer::new(
+                scam_text,
+                Some(Arc::new(DetailedVision {
+                    responses: Mutex::new(vec![dl_ai::VisionResponse::UnanalysableInput {
+                        unanalysed_count: 1,
+                    }]),
+                })),
+                ContentAnalyzerConfig::default(),
+            ),
+            ContentVerifier::new(
+                verifier_text,
+                Some(Arc::new(DetailedVision {
+                    responses: Mutex::new(vec![dl_ai::VisionResponse::UnanalysableInput {
+                        unanalysed_count: 1,
+                    }]),
+                })),
+                ContentVerifierConfig::default(),
+            ),
+        );
+        let eval = pipeline
+            .evaluate_behavior_trigger(
+                &ModerationInput::new(
+                    "Free crypto claim now",
+                    vec!["https://cdn.discordapp.com/attachments/1/2/photo.heic".to_string()],
+                ),
+                "account_takeover",
+            )
+            .await;
+        let verdict = eval.verdict.expect("verdict");
+        assert_eq!(verdict.analysis.category, ModerationCategory::Scam);
+        assert!(verdict.verification.confirmed);
+        assert!(!verdict.ai_unavailable());
+        assert!(!verdict.input_unanalysable());
+
+        // Genuine text AI outage still beats unanalysable image input.
+        let failing_text = Arc::new(RecordingText::default());
+        let outage_analyzer = ContentAnalyzer::new(
+            failing_text,
+            Some(Arc::new(DetailedVision {
+                responses: Mutex::new(vec![dl_ai::VisionResponse::UnanalysableInput {
+                    unanalysed_count: 1,
+                }]),
+            })),
+            ContentAnalyzerConfig::default(),
+        );
+        let outage = outage_analyzer
+            .analyze(&ModerationInput::new(
+                "text",
+                vec!["https://cdn.discordapp.com/attachments/1/2/photo.heic".to_string()],
+            ))
+            .await;
+        assert!(outage.is_unavailable());
+        assert!(!outage.is_unanalysable_input());
     }
 }

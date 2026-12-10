@@ -431,26 +431,85 @@ Nicht angefasst (Testname, Katalogtexte zu Reasoning, "1 Minuten", toter
   dl-bot, zwei Umgebungstests in dl-core).
 - clippy ohne neue Warnungen (nur bestehende async_trait-`must_use`).
 
-## Gate-Runde 7 vorbereitet (BLOCK Runde 6: nur #27 offen)
+## Gate-Runde 7/8 (#27, #28, #29 vollständig behoben)
 
-#27: Zwei Definitionen von "Bild". dl-discord zählt jedes `image/*` und `.avif` als Bild, der
-Gateway-Client nahm nur JPEG, PNG, GIF und WebP bis 7,5 MB roh. Ein HEIC-Foto oder ein
-4K-Screenshot über 7,5 MB machte das Urteil "KI nicht erreichbar", obwohl die KI lief, und der
-starke Takeover sanktionierte dann wegen des Formats.
+#27/#28/#29: Zwei Ursachenschichten zusammen — (a) `dl-discord/src/gateway.rs:26, :192-201`
+(`is_image_attachment`) zählt jedes `image/*` und `.avif` als Bild, während der Gateway-Client
+nur JPEG, PNG, GIF und WebP bis 7,5 MB roh annahm; (b) `VisionGenerator::generate_multimodal`
+gab `Option<String>` zurück und warf nicht aufbereitbare Bilder (`AVIF`, `HEIC`, `SVG`, kaputte
+Dateien, übergroße Animationen, >40 Bilder) in denselben Topf wie einen echten KI-Ausfall
+(`parse_error` -> `ModerationVerdict::ai_unavailable()`). Ein Mitglied mit HEIC-/AVIF-Fotos oder
+einem 4K-Screenshot über 7,5 MB in 3 Kanälen binnen 30 s bekam bei gesunder KI deshalb
+"KI nicht erreichbar, Heuristik entschieden" samt 24-h-Timeout, Wellenlöschung und Scam-DM.
 
-1. Mechanismus: `download_image` verwarf fremde Formate und große Dateien vor dem Gateway.
-2. Warum möglich: Die Annahmeregel der API wurde als Filter übernommen, statt die Bilder
-   anzupassen.
-3. Warum unbemerkt: Tests nutzten nur kleine PNG-Daten-URIs.
-4. Behebung Teil 1 (entscheidungsfrei): `dl-ai/src/vision_image.rs::prepare_for_vision`.
-   Erkennung am Dateiinhalt statt am Header. JPEG, PNG, GIF und WebP bis zur Grenze und
-   8000 px gehen unverändert durch. Alles Dekodierbare darüber und BMP/TIFF wird auf 2048 px
-   verkleinert, auf Weiß gelegt und als JPEG (Qualität 90, 75, 55) unter die Grenze gebracht.
-   Animationen (GIF, APNG, animiertes WebP) werden nicht auf ein Einzelbild reduziert, sondern
-   bleiben nicht beurteilbar. Dekodiergrenzen 30 000 px je Kante und 1 GiB Speicher,
-   Dekodieren in `spawn_blocking`, Quelle bis 64 MiB. Damit ist auch der 8000-px-Zwilling aus
-   "Bildgröße" behoben. Die übrigen Vision-Clients (Fireworks, OpenAI, MiniMax) laufen nicht
-   mehr in der Moderation.
-   Rest, der nicht dekodierbar bleibt: AVIF, HEIC, SVG, kaputte Dateien, übergroße
-   Animationen, mehr als 40 Bilder. Wie dieser Rest entschieden wird, ist eine
-   Produktentscheidung (an den Koordinator gemeldet, offen).
+### Vier Ursachenschichten (an HEAD vollständig geschlossen)
+
+1. Mechanismus (nachgestellt und geschlossen):
+   - Vorher: `download_image` verwarf fremde Formate und große Dateien vor dem Gateway, gab `None`
+     zurück und brach den ganzen Batch ab; `ContentAnalyzer` setzte `parse_error`,
+     `ModerationVerdict::ai_unavailable()` sprang an und `ActionPolicy::decide_behavior` sanktionierte
+     den starken Takeover deterministisch über das Format.
+   - An HEAD behoben in zwei Schritten:
+     (1) Aufbereitung (`dl-ai/src/vision_image.rs::prepare_for_vision`): Format-Erkennung am
+     Dateiinhalt (Magic Bytes) statt am Header. JPEG, PNG, GIF und WebP bis 7,5 MB roh und
+     8000 px gehen unverändert durch. Große Screenshots (>7,5 MB oder >8000 px) sowie BMP und
+     TIFF werden in `spawn_blocking` (Limits 30 000 px / 1 GiB / Quelle 64 MiB) auf 2048 px
+     verkleinert, auf Weiß gelegt und als JPEG (Qualität 90/75/55) unter die Grenze gebracht.
+     Animationen werden nicht auf ein Einzelbild reduziert.
+     (2) Trennung Eingabe vs. KI-Ausfall (`dl_ai::VisionResponse::{Complete, Partial,
+     UnanalysableInput, ProviderUnavailable}`, durchgereicht über `VisionGenerator::generate_multimodal_detailed`
+     und `dl_ai::usage::PurposeVision` in `dl-ai/src/usage.rs:458`): `GatewayVisionClient`
+     bereitet jedes einzelne Bild im Batch auf; gültige Bilder werden weiterhin an die gesunde
+     Vision-KI geschickt (`Partial`), sodass ein Angreifer keinen Scam-PNG neben ein HEIC-Bild
+     verstecken kann. Nur wenn kein Bild aufbereitbar ist, entsteht `UnanalysableInput` ohne
+     Gateway-Aufruf und ohne Provider-Ausfall-Log. Echte Gateway-Fehler (5xx, Timeout, 412,
+     ungültiges JSON) bleiben `ProviderUnavailable`.
+     In `dl-moderation`: `ContentAnalysis::is_unanalysable_input()` / `ModerationVerdict::input_unanalysable()`
+     (`image_input_unanalysable`) ist strikt getrennt von `ai_unavailable()` (`parse_error`).
+     Textanalyse und gültige Bild-Batches laufen weiter; Schadensbefunde aus Text oder gültigen
+     Bildern gewinnen (`ContentVerifier` prüft bei unanalysierbaren Bildern mit Text über den
+     Text-Verifier nach) und sanktionieren normal. Echte KI-Ausfälle der anderen Modalität
+     gewinnen über `UnanalysableInput` und behalten den Ausfall-Fallback. Bleiben ohne
+     Schadensbefund unanalysierbare Bilder übrig (HEIC, AVIF, SVG, kaputte Dateien, übergroße
+     Animationen, >40 Bilder), entscheidet `ActionPolicy::decide_behavior` auf `Proposal`
+     (`"Bilder nicht durch KI prüfbar, nur zur Sichtung"`): kein `"KI nicht erreichbar"`, kein
+     24-h-Timeout, keine Wellenlöschung, keine Scam-DM — und zugleich kein stilles `Ignore`.
+2. Warum möglich:
+   - `dl-discord` erfasst alle Bildanhänge (`is_image_attachment`), die Vision-API akzeptiert
+     jedoch nur eine Teilmenge, und das Interface `Option<String>` kollabierte "Format nicht
+     dekodierbar" mit "KI nicht erreichbar".
+3. Warum unbemerkt:
+   - Tests nutzten nur kleine PNG-Daten-URIs und prüften keinen Fall mit HEIC/AVIF/BMP/TIFF/
+     übergroßem PNG bei gesunder KI gegen echten KI-Ausfall. Jetzt abgedeckt durch:
+     - `dl-ai/src/gateway_chat.rs`: `bmp_tiff_and_oversized_png_are_judged_while_heic_and_avif_are_unanalysable_not_outage`,
+       `vision_without_usable_image_reports_unanalysable_input_without_calling_the_gateway`,
+       `mixed_usable_and_unusable_images_judge_the_usable_ones_and_report_partial`,
+       `gateway_outage_on_usable_image_reports_provider_unavailable`;
+     - `dl-moderation/src/content_analyzer.rs`: `unanalysable_images_do_not_become_ai_unavailable_but_high_damage_text_and_outages_still_win`;
+     - `dl-moderation/src/action_policy.rs`: `unanalysable_images_on_strong_takeover_propose_instead_of_sanctioning`;
+     - `dl-moderation/src/moderation_system.rs`: `heic_and_avif_wave_with_healthy_ai_proposes_review_without_sanction_or_outage_reason`,
+       `mixed_scam_png_and_heic_still_sanctions_while_genuine_outage_falls_back_to_heuristic`.
+4. Zwillinge (vollständiger Sweep über Branch-Diff und Workspace):
+   - `rust/crates/dl-discord/src/gateway.rs:26, :192-201` (`is_image_attachment`): mitabgedeckt.
+     `IMAGE_ATTACHMENT_EXTENSIONS` deckt nun auch `.bmp`, `.tif`, `.tiff`, `.heic`, `.heif` als
+     `application/octet-stream`-Fallback konsistent zu `image/*` ab; die Funktion markiert
+     bewusst alle Discord-Bildanhänge für Takeover-Erkennung, Beweisspiegelung und Brain, während
+     einzig `dl-ai/src/vision_image.rs` anhand der Datei-Bytes über Aufbereitung vs.
+     `UnanalysableInput` entscheidet (keine zweite Format-Whitelist).
+   - `rust/crates/dl-ai/src/usage.rs:458` (`PurposeVision`): delegiert `generate_multimodal_detailed`,
+     damit `dl-bot` die Trennung `UnanalysableInput`/`Partial`/`ProviderUnavailable` nicht über
+     den Usage-Wrapper verliert.
+   - `rust/crates/dl-moderation/src/content_verifier.rs:50-165`: nutzt ebenfalls
+     `generate_multimodal_detailed`, verarbeitet gültige Bilder im gemischten Batch, fällt bei
+     unanalysierbaren Bildern mit Text auf den Text-Verifier zurück und loggt `UnanalysableInput`
+     als Warnung statt Provider-Ausfall.
+   - `rust/crates/dl-moderation/src/content_analyzer.rs`, `moderation_verdict.rs`, `action_policy.rs`,
+     `moderation_system.rs`: alle `is_unavailable`/`ai_unavailable`-Leser geprüft; `input_unanalysable`
+     überall konsistent getrennt behandelt.
+   - HOOK-TWIN-Token-Treffer `image/jpeg` (kein dritter Moderationspfad):
+     `dl-ai/src/lib.rs:366` ist `OpenAiClient::infer_image_media_type` (unbenutzt in der
+     Moderation, die ausschließlich über `GatewayVisionClient` läuft); `dl-ai/src/lib.rs:1457,
+     :1465, :1479` sind Test-Fixtures in `multimodal_content_format`;
+     `dl-discord/src/gateway.rs:1030, :1041` sind Unit-Test-Fixtures für `is_image_attachment`.
+   - Außerhalb des Branches: der tote Legacy-`AiModerator` (`dl-moderation/src/lib.rs:829`,
+     bereits im HOOK-BACKLOG).
