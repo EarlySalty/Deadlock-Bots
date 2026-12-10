@@ -152,11 +152,15 @@ impl BrainApiAnswerer {
         &self,
         question: &str,
         asker: Option<(u64, &AttachedImages)>,
-        allow_discord_reads: bool,
+        reads: Reads<'_>,
         answer_context: Option<AnswerContext>,
         (user_questions, user_answers): (&[String], &[String]),
         max_units: usize,
     ) -> Result<BrainOutcome, BrainError> {
+        let Reads {
+            allowed: allow_discord_reads,
+            within,
+        } = reads;
         let user_id = asker.map(|(user_id, _)| user_id);
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == Some(0) {
             return Err(classified_backend_error("anfrage"));
@@ -185,8 +189,18 @@ impl BrainApiAnswerer {
             if user_questions.is_empty() {
                 query.answer_context = answer_context;
             }
-            let response = match user_id {
-                Some(user_id) if !user_questions.is_empty() => {
+            let response = match (user_id, within) {
+                (Some(user_id), Some(readable)) if allow_discord_reads && !readable.is_empty() => {
+                    self.client
+                        .answer_for_discord_scoped(
+                            &query,
+                            user_id,
+                            (user_questions, user_answers),
+                            &bounded_readable(readable),
+                        )
+                        .await
+                }
+                (Some(user_id), _) if !user_questions.is_empty() => {
                     self.client
                         .answer_for_discord_with_dialog_and_read_access(
                             &query,
@@ -197,13 +211,13 @@ impl BrainApiAnswerer {
                         )
                         .await
                 }
-                Some(user_id) => {
+                (Some(user_id), _) => {
                     self.client
                         .answer_for_discord_with_read_access(&query, user_id, allow_discord_reads)
                         .await
                 }
-                None if !user_questions.is_empty() => return Err(backend_error()),
-                None => self.client.answer(&query).await,
+                (None, _) if !user_questions.is_empty() => return Err(backend_error()),
+                (None, _) => self.client.answer(&query).await,
             }
             .map_err(client_error)?;
             tracing::info!(
@@ -373,6 +387,21 @@ fn conversation_task(
             check: bounded_handled(check),
         },
     })
+}
+
+#[derive(Clone, Copy)]
+struct Reads<'a> {
+    allowed: bool,
+    within: Option<&'a BTreeSet<u64>>,
+}
+
+impl Reads<'_> {
+    fn unscoped(allowed: bool) -> Self {
+        Self {
+            allowed,
+            within: None,
+        }
+    }
 }
 
 fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
@@ -745,7 +774,7 @@ impl AiAnswerer for BrainApiAnswerer {
         self.answer_query(
             question,
             Some((user_id, &AttachedImages::default())),
-            false,
+            Reads::unscoped(false),
             None,
             (dialog.questions(), dialog.answers()),
             1800,
@@ -754,8 +783,15 @@ impl AiAnswerer for BrainApiAnswerer {
     }
 
     async fn answer(&self, question: &str) -> Result<BrainOutcome, BrainError> {
-        self.answer_query(question, None, true, None, (&[], &[]), 3800)
-            .await
+        self.answer_query(
+            question,
+            None,
+            Reads::unscoped(true),
+            None,
+            (&[], &[]),
+            3800,
+        )
+        .await
     }
 
     fn forget_user(&self, user_id: u64) {
@@ -789,7 +825,10 @@ impl AiAnswerer for BrainApiAnswerer {
         self.answer_query(
             question,
             Some((context.user_id, &context.images)),
-            context.allow_discord_reads,
+            Reads {
+                allowed: context.allow_discord_reads,
+                within: context.readable_channel_ids.as_ref(),
+            },
             context.answer_context.clone().map(AnswerContext::Discord),
             (dialog.questions(), dialog.answers()),
             3800,
@@ -806,7 +845,7 @@ impl AiAnswerer for BrainApiAnswerer {
         self.answer_query(
             question,
             Some((user_id, &AttachedImages::default())),
-            allow_discord_reads,
+            Reads::unscoped(allow_discord_reads),
             None,
             (&[], &[]),
             3800,
@@ -1044,6 +1083,7 @@ mod tests {
                         &DiscordQueryContext {
                             user_id: 3,
                             allow_discord_reads: true,
+                            readable_channel_ids: None,
                             answer_context: Some(crate::DiscordAnswerContext {
                                 topic: Some(
                                     "Dieser Ortskontext bleibt bei privatem Verlauf lokal".into(),
@@ -2015,6 +2055,7 @@ mod tests {
                 &DiscordQueryContext {
                     user_id: 3,
                     allow_discord_reads: true,
+                    readable_channel_ids: None,
                     answer_context: Some(location.clone()),
                     images: crate::AttachedImages::default(),
                 },
