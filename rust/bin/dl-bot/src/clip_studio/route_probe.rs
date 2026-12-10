@@ -11,9 +11,6 @@ pub const BRAND_NAV_CSS: &str = "/brand/nav.css";
 pub const BRAND_NAV_JS: &str = "/brand/nav.js";
 pub const BRAND_WORLD_CSS: &str = "/brand/world.css";
 pub const BRAND_FAVICON: &str = "/brand/logo/favicon-64.png";
-pub const BRAND_LOGO: &str = "/brand/logo/logo-192.png";
-pub const BRAND_WORDMARK: &str = "/brand/logo/wordmark.svg";
-pub const WORLD_ALLEY: &str = "/brand/world/alley";
 
 const INTERVAL: Duration = Duration::from_secs(10 * 60);
 const ATTEMPTS: u32 = 3;

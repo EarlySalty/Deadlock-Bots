@@ -95,7 +95,7 @@ pub async fn pool(
         div class="ccs-head" {
             h1 { "Studio" }
             @if viewer.can(Action::BuildProject) {
-                form class="ccs-inline" data-api=(format!("POST {}", api("/projects"))) {
+                form class="ccs-joined" data-api=(format!("POST {}", api("/projects"))) {
                     label class="ccs-sr" for="new-project" { "Titel für neues Projekt" }
                     input id="new-project" name="title" required maxlength="100" placeholder="Projekttitel";
                     button class="ccs-btn ccs-btn-primary" { "Projekt anlegen" }
@@ -115,11 +115,19 @@ pub async fn pool(
                 }
             }
         }
-        form class="ccs-filters" method="get" action=(here) {
+        form class="ccs-toolbar" method="get" action=(here) {
             (select("state", "Status", &STATE_FILTERS, &state))
             (select("source", "Quelle", &SOURCE_FILTERS, &source))
+            label class="ccs-field ccs-field-search" {
+                span { "Auf dieser Seite suchen" }
+                span class="ccs-search" {
+                    (super::icon("search"))
+                    input type="search" placeholder="Name, Notiz oder Tag" autocomplete="off" data-card-search;
+                }
+            }
             button class="ccs-btn" { "Filtern" }
         }
+        p class="ccs-meta ccs-search-empty" data-card-search-empty hidden { "Auf dieser Seite passt kein Clip zur Suche." }
         @if page.rows.is_empty() {
             p class="ccs-empty" { "Keine Clips für diesen Filter." }
         } @else {
@@ -398,20 +406,25 @@ async fn failure_entries(studio: &Studio, failures: &[FailedJob]) -> Vec<Failure
 
 fn failed_jobs(failures: &[FailureEntry]) -> Markup {
     html! {
-        section class="ccs-panel" {
-            h2 { "Abgebrochene Hintergrundaufgaben" }
-            p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die nicht mehr wiederholt werden." }
-            @if failures.is_empty() {
-                p class="ccs-empty" { "Keine abgebrochenen Aufgaben." }
-            } @else {
-                ul class="ccs-list" {
-                    @for entry in failures {
-                        li class="ccs-row" {
-                            div class="ccs-grow" {
-                                strong { (entry.task) ": " a href=(entry.href) { (entry.subject) } }
-                                p class="ccs-meta" { (berlin_date(entry.failed_at)) }
-                                p { (entry.reason) }
-                                p class="ccs-meta" { "Nächster Schritt: " (entry.next) }
+        details class="ccs-system" open[!failures.is_empty()] {
+            summary {
+                span { "Abgebrochene Hintergrundaufgaben" }
+                span class="ccs-count" { (failures.len()) }
+            }
+            div class="ccs-system-body" {
+                p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die nicht mehr wiederholt werden." }
+                @if failures.is_empty() {
+                    p class="ccs-empty" { "Keine abgebrochenen Aufgaben." }
+                } @else {
+                    ul class="ccs-list" {
+                        @for entry in failures {
+                            li class="ccs-row" {
+                                div class="ccs-grow" {
+                                    strong { (entry.task) ": " a href=(entry.href) { (entry.subject) } }
+                                    p class="ccs-meta" { (berlin_date(entry.failed_at)) }
+                                    p { (entry.reason) }
+                                    p class="ccs-meta" { "Nächster Schritt: " (entry.next) }
+                                }
                             }
                         }
                     }
@@ -500,40 +513,63 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
     };
     let failures = failure_entries(&ctx.studio, &failures).await;
     let body = html! {
-        div class="ccs-narrow" {
-            h1 { "Einstellungen" }
-            @if !choices.cached {
-                p class="ccs-callout" role="alert" { "Der Bot hat den Discord-Server gerade nicht geladen. Rollen und Kanäle lassen sich nicht prüfen, deshalb ist Speichern gesperrt. Lade die Seite in ein paar Minuten neu." }
-            }
-            form class="ccs-stack ccs-panel" data-api=(format!("POST {}", api("/settings"))) {
-                input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
-                label class="ccs-check" {
-                    input type="checkbox" name="enabled" value="true" checked[settings.enabled];
-                    span { "Clip Studio aktiv (Einreichungen, Discord-Posts und Veröffentlichungen)" }
+        h1 { "Einstellungen" }
+        @if !choices.cached {
+            p class="ccs-callout" role="alert" { "Der Bot hat den Discord-Server gerade nicht geladen. Rollen und Kanäle lassen sich nicht prüfen, deshalb ist Speichern gesperrt. Lade die Seite in ein paar Minuten neu." }
+        }
+        form class="ccs-settings" data-api=(format!("POST {}", api("/settings"))) data-dirty {
+            input type="hidden" name="rev" value=(settings.revision) data-int data-rev;
+            div class="ccs-settings-grid" {
+                div class="ccs-col" {
+                    section class="ccs-panel" aria-labelledby="set-status" {
+                        h2 id="set-status" { "Status" }
+                        label class="ccs-switch" {
+                            input type="checkbox" role="switch" name="enabled" value="true" checked[settings.enabled];
+                            span class="ccs-switch-track" aria-hidden="true" {}
+                            span class="ccs-switch-text" {
+                                strong { "Clip Studio aktiv" }
+                                span class="ccs-meta" { "Einreichungen, Discord-Posts und Veröffentlichungen" }
+                            }
+                        }
+                    }
+                    section class="ccs-panel ccs-stack" aria-labelledby="set-rollen" {
+                        h2 id="set-rollen" { "Rollen" }
+                        (id_select("cutter_role_id", "Cutter-Rolle", &choices.roles, settings.cutter_role_id))
+                        (id_select("mod_role_id", "Moderationsrolle", &choices.roles, settings.mod_role_id))
+                    }
+                    section class="ccs-panel ccs-stack" aria-labelledby="set-kanaele" {
+                        h2 id="set-kanaele" { "Discord-Kanäle" }
+                        (id_select("submit_channel_id", "Kanal für das Einreichen-Panel", &choices.channels, settings.submit_channel_id))
+                        (id_select("announce_channel_id", "Kanal für Ankündigungen und Ergebnisse", &choices.channels, settings.announce_channel_id))
+                        (id_select("team_channel_id", "Team-Kanal für neue Clips", &choices.channels, settings.team_channel_id))
+                    }
                 }
-                h2 { "Rollen" }
-                (id_select("cutter_role_id", "Cutter-Rolle", &choices.roles, settings.cutter_role_id))
-                (id_select("mod_role_id", "Moderationsrolle", &choices.roles, settings.mod_role_id))
-                h2 { "Kanäle" }
-                (id_select("submit_channel_id", "Kanal für das Einreichen-Panel", &choices.channels, settings.submit_channel_id))
-                (id_select("announce_channel_id", "Kanal für Ankündigungen und Ergebnisse", &choices.channels, settings.announce_channel_id))
-                (id_select("team_channel_id", "Team-Kanal für neue Clips", &choices.channels, settings.team_channel_id))
-                h2 { "Texte" }
-                label for="community-name" { "Name der Community" }
-                input id="community-name" name="community_name" maxlength="80" value=(settings.community_name.clone().unwrap_or_default());
-                label for="pitch" { "Kurzer Aufruf zum Einreichen" }
-                textarea id="pitch" name="pitch" rows="3" maxlength="500" { (settings.pitch.clone().unwrap_or_default()) }
-                label for="invite-url" { "Einladungslink für die Videobeschreibung" }
-                input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
-                label for="hashtags" { "Hashtags, durch Komma getrennt" }
-                input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
-                p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
-                input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
+                div class="ccs-col" {
+                    section class="ccs-panel ccs-stack" aria-labelledby="set-texte" {
+                        h2 id="set-texte" { "Community-Texte" }
+                        label for="community-name" { "Name der Community" }
+                        input id="community-name" name="community_name" maxlength="80" value=(settings.community_name.clone().unwrap_or_default());
+                        label for="pitch" { "Kurzer Aufruf zum Einreichen" }
+                        textarea id="pitch" name="pitch" rows="4" maxlength="500" { (settings.pitch.clone().unwrap_or_default()) }
+                    }
+                    section class="ccs-panel ccs-stack" aria-labelledby="set-einladung" {
+                        h2 id="set-einladung" { "Einladung und Hashtags" }
+                        label for="invite-url" { "Einladungslink für die Videobeschreibung" }
+                        input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
+                        label for="hashtags" { "Hashtags, durch Komma getrennt" }
+                        input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
+                        p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
+                        input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
+                    }
+                }
+            }
+            div class="ccs-savebar" {
+                span class="ccs-dirty-hint" data-dirty-hint hidden { "Ungespeicherte Änderungen" }
                 button class="ccs-btn ccs-btn-primary" disabled[!choices.cached] { "Speichern" }
             }
-            (missing_routes())
-            (failed_jobs(&failures))
         }
+        (missing_routes())
+        (failed_jobs(&failures))
     };
     ctx.page("Einstellungen", Nav::Settings, &here, body)
 }

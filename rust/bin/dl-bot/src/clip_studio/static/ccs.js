@@ -106,7 +106,42 @@
     const data = await call(method, url, body)
     form.removeAttribute('aria-busy')
     apply(data, form)
+    if (data && data.ok) setDirty(form, false)
   }
+
+  function setDirty(form, dirty) {
+    if (!('dirty' in form.dataset)) return
+    form.classList.toggle('is-dirty', dirty)
+    const hint = form.querySelector('[data-dirty-hint]')
+    if (hint) hint.hidden = !dirty
+  }
+
+  function markDirty(event) {
+    const form = event.target.form
+    if (form) setDirty(form, true)
+  }
+
+  document.addEventListener('input', markDirty)
+
+  function searchCards(input) {
+    const needle = input.value.trim().toLowerCase()
+    let shown = 0
+    document.querySelectorAll('.ccs-grid .ccs-card').forEach((card) => {
+      const hit = !needle || card.textContent.toLowerCase().includes(needle)
+      card.hidden = !hit
+      if (hit) shown += 1
+    })
+    const empty = document.querySelector('[data-card-search-empty]')
+    if (empty) empty.hidden = shown > 0 || !needle
+  }
+
+  document.addEventListener('input', (event) => {
+    if ('cardSearch' in event.target.dataset) searchCards(event.target)
+  })
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && 'cardSearch' in event.target.dataset) event.preventDefault()
+  })
 
   async function sha256Hex(buffer) {
     const digest = await crypto.subtle.digest('SHA-256', buffer)
@@ -261,6 +296,7 @@
   }
 
   document.addEventListener('change', (event) => {
+    markDirty(event)
     if (event.target.name === 'ids[]') updateBulk()
     if (event.target.type === 'file') showFileName(event.target)
   })

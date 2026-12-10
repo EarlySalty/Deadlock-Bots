@@ -3,7 +3,9 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::Utc;
 use dl_clip_studio::consent;
-use dl_clip_studio::model::{Action, Publication, PublicationState, SubjectKind};
+use dl_clip_studio::model::{
+    Action, Clip, ClipState, Consent, Publication, PublicationState, SubjectKind,
+};
 use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
 use maud::{html, Markup};
@@ -20,25 +22,47 @@ pub struct PageQuery {
     pub before: Option<i64>,
 }
 
-fn publication_list(rows: &[Publication], empty: &str) -> Markup {
+fn video_card(publication: &Publication) -> Markup {
+    let date = publication.public_at.map(berlin_date).unwrap_or_default();
     html! {
-        @if rows.is_empty() {
-            p class="ccs-empty" { (empty) }
-        } @else {
-            ul class="ccs-list" {
-                @for publication in rows {
-                    li class="ccs-row" {
-                        div class="ccs-grow" {
-                            strong { "Community-Video vom " (publication.public_at.map(berlin_date).unwrap_or_default()) }
-                            @if let Some(closes) = publication.vote_closes_at {
-                                p class="ccs-meta" {
-                                    @if closes > Utc::now() { "Abstimmung offen bis " (berlin_date(closes)) } @else { "Abstimmung beendet" }
-                                }
-                            }
+        li class="ccs-vcard" {
+            a href=(path(&format!("/abstimmung/{}", publication.id))) {
+                span class="ccs-frame" aria-hidden="true" {
+                    (super::icon("film"))
+                    span class="ccs-frame-date" { (date) }
+                }
+                span class="ccs-vcard-body" {
+                    strong { "Community-Video vom " (date) }
+                    @if let Some(closes) = publication.vote_closes_at {
+                        @if closes > Utc::now() {
+                            span class="ccs-badge ccs-badge-open" { "Abstimmung offen bis " (berlin_date(closes)) }
+                        } @else {
+                            span class="ccs-meta" { "Abstimmung beendet" }
                         }
-                        a class="ccs-btn" href=(path(&format!("/abstimmung/{}", publication.id))) { "Öffnen" }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn video_grid(rows: &[Publication]) -> Markup {
+    html! {
+        ul class="ccs-vgrid" {
+            @for publication in rows { (video_card(publication)) }
+        }
+    }
+}
+
+fn video_placeholder() -> Markup {
+    html! {
+        div class="ccs-vgrid-empty" {
+            div class="ccs-ghosts" aria-hidden="true" {
+                @for _ in 0..3 { span class="ccs-frame ccs-ghost" { (super::icon("film")) } }
+            }
+            p class="ccs-ghost-text" {
+                strong { "Noch ist kein Community-Video erschienen." }
+                span class="ccs-meta" { "Das erste Video erscheint hier, sobald das Team es veröffentlicht." }
             }
         }
     }
@@ -62,15 +86,43 @@ fn hero_action(access: &Access) -> Markup {
         Access::Outsider(_) => ("Server beitreten", route_probe::JOIN.into()),
         Access::Unknown(_) => ("Seite neu laden", path("/")),
     };
-    html! { a class="world-button" href=(href) { (label) } }
+    html! { a class="ccs-btn ccs-btn-primary ccs-btn-lg" href=(href) { (label) } }
 }
 
-fn alley_picture() -> Markup {
-    let alley = route_probe::WORLD_ALLEY;
+const STEPS: [(&str, &str); 3] = [
+    (
+        "Clip einreichen",
+        "Lade deinen Deadlock-Moment hoch oder teile einen Link von Twitch, Medal oder YouTube.",
+    ),
+    (
+        "Community stimmt ab",
+        "Zu jedem Community-Video läuft sieben Tage lang eine Abstimmung. Eine Stimme pro Video.",
+    ),
+    (
+        "Highlight-Video und Abspann",
+        "Das Team schneidet die besten Clips zum Video. Dein Name steht im Abspann, außer du reichst ohne Namensnennung ein.",
+    ),
+];
+
+fn steps() -> Markup {
     html! {
-        picture class="world-picture" {
-            source type="image/avif" srcset={ (alley) "-960.avif 960w, " (alley) "-1920.avif 1920w" } sizes="(min-width: 1380px) 1380px, 100vw";
-            img src={ (alley) "-1920.webp" } srcset={ (alley) "-960.webp 960w, " (alley) "-1920.webp 1920w" } sizes="(min-width: 1380px) 1380px, 100vw" alt="" width="1920" height="1080" fetchpriority="high";
+        ol class="ccs-steps" {
+            @for (index, (title, text)) in STEPS.iter().enumerate() {
+                li class="ccs-step" {
+                    span class="ccs-step-num" aria-hidden="true" { (index + 1) }
+                    h3 { (title) }
+                    p { (text) }
+                }
+            }
+        }
+    }
+}
+
+fn status_banner(title: &str, text: &str) -> Markup {
+    html! {
+        div class="ccs-status" role="status" {
+            (super::icon("info"))
+            p { strong { (title) } " " (text) }
         }
     }
 }
@@ -82,28 +134,28 @@ pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response 
         Err(error) => return ctx.fail(error),
     };
     let settings = ctx.studio.settings();
+    let latest: Vec<_> = latest.into_iter().take(6).collect();
     let body = html! {
-        section class="ccs-hero world-hero world-small-hero" {
-            (alley_picture())
-            div class="world-wrap" {
-                div class="world-copy" {
-                    h1 { "Community-Clips" }
-                    p {
-                        (settings.pitch.clone().unwrap_or_else(|| "Deine besten Deadlock-Momente im nächsten Community-Video. Reich Clips ein, stimm über die Highlights ab und finde dich im Abspann wieder.".into()))
-                    }
-                    @if !settings.enabled { p class="ccs-callout" { "Einreichungen sind gerade pausiert." } }
-                    div class="world-actions" {
-                        (hero_action(&ctx.access))
-                        a class="world-button world-button--outline" href=(path("/abstimmung")) { "Zur Abstimmung" }
-                    }
-                }
+        section class="ccs-hero" {
+            h1 { "Community-Clips" }
+            p class="ccs-lead" {
+                (settings.pitch.clone().unwrap_or_else(|| "Deine besten Deadlock-Momente im nächsten Community-Video. Reich Clips ein, stimm über die Highlights ab und finde dich im Abspann wieder.".into()))
+            }
+            @if !settings.enabled {
+                (status_banner("Einreichungen pausiert.", "Das Team nimmt gerade keine neuen Clips an."))
+            }
+            div class="ccs-actions" {
+                (hero_action(&ctx.access))
+                a class="ccs-btn ccs-btn-lg" href=(path("/abstimmung")) { "Zur Abstimmung" }
             }
         }
+        section class="ccs-section" aria-labelledby="ablauf" {
+            (super::section_head("ablauf", "So läuft es ab"))
+            (steps())
+        }
         section class="ccs-section" aria-labelledby="neueste-videos" {
-            h2 class="ccs-label" id="neueste-videos" { span { "Neueste Videos" } i {} }
-            div class="ccs-panel" {
-                (publication_list(&latest.into_iter().take(5).collect::<Vec<_>>(), "Noch ist kein Community-Video erschienen."))
-            }
+            (super::section_head("neueste-videos", "Neueste Videos"))
+            @if latest.is_empty() { (video_placeholder()) } @else { (video_grid(&latest)) }
         }
     };
     ctx.page("Übersicht", Nav::Home, &path("/"), body)
@@ -125,7 +177,7 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
     let body = html! {
         h1 { "Clip einreichen" }
         @if !settings.enabled {
-            (super::notice("Einreichungen pausiert", "Gerade nimmt das Team keine neuen Clips an. Schau bald wieder vorbei.", None))
+            (super::empty_state(&ctx.studio, "pause", "Einreichungen pausiert", "Gerade nimmt das Team keine neuen Clips an.", "Sobald es weitergeht, sagt das Team im Ankündigungskanal Bescheid."))
         } @else if let Some((version, text)) = license {
             section class="ccs-panel" {
                 h2 { "Nutzungsbedingungen" }
@@ -162,7 +214,7 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
                 }
             }
         } @else {
-            (super::notice("Noch nicht bereit", "Die Nutzungsbedingungen fehlen noch. Das Team richtet sie gerade ein.", None))
+            (super::empty_state(&ctx.studio, "info", "Noch nicht bereit", "Die Nutzungsbedingungen fehlen noch. Das Team richtet sie gerade ein.", "Sobald sie stehen, kannst du hier Clips einreichen."))
         }
     };
     ctx.page("Einreichen", Nav::Submit, &here, body)
@@ -200,8 +252,10 @@ pub async fn votes(
     let body = html! {
         h1 { "Abstimmung" }
         p class="ccs-lead" { "Jedes Community-Video ist sieben Tage lang zur Abstimmung offen. Eine Stimme pro Video, du kannst sie jederzeit ändern." }
-        div class="ccs-panel" {
-            (publication_list(&page.rows, "Gerade läuft keine Abstimmung."))
+        @if page.rows.is_empty() && query.before.is_none() {
+            (super::empty_state(&ctx.studio, "vote", "Gerade läuft keine Abstimmung", "Im Moment ist kein Community-Video zur Abstimmung offen.", "Sobald ein neues Video erscheint, startet hier die Abstimmung für sieben Tage."))
+        } @else {
+            (video_grid(&page.rows))
             (more_link(page.next_before_id, &base))
         }
     };
@@ -294,33 +348,44 @@ pub async fn mine(
         Err(error) => return ctx.fail(error),
     };
     let active = consents.iter().find(|row| row.revoked_at.is_none());
+    let first_page = query.before.is_none();
     let body = html! {
         h1 { "Meine Clips" }
-        section class="ccs-panel" {
-            h2 { "Eingereichte Clips" }
-            @if page.rows.is_empty() {
-                p class="ccs-empty" { "Du hast noch keine Clips eingereicht. " a href=(path("/einreichen")) { "Jetzt einreichen" } }
-            } @else {
-                ul class="ccs-list" { @for clip in &page.rows { (fragments::my_clip_row(clip)) } }
-                (more_link(page.next_before_id, &here))
-            }
+        @if first_page {
+            (stats(&page.rows, page.next_before_id.is_some(), active))
         }
-        section class="ccs-panel" id="consent" {
-            h2 { "Zustimmung" }
-            @match active {
-                Some(row) => {
-                    p { "Du hast den Nutzungsbedingungen (Version " (row.license_version) ") am " (berlin_date(row.granted_at)) " zugestimmt." }
-                    form data-api=(format!("POST {}", api("/me/consent/revoke"))) data-confirm="Zustimmung widerrufen? Deine noch nicht verwendeten Clips werden zurückgezogen. Bereits veröffentlichte Videos prüft das Team." {
-                        button class="ccs-btn ccs-btn-danger" { "Zustimmung widerrufen" }
-                    }
+        section class="ccs-section" aria-labelledby="eingereicht" {
+            (super::section_head("eingereicht", "Eingereichte Clips"))
+            div class="ccs-panel" {
+                @if page.rows.is_empty() {
+                    p class="ccs-empty" { "Du hast noch keine Clips eingereicht. " a href=(path("/einreichen")) { "Jetzt einreichen" } }
+                } @else {
+                    ul class="ccs-list" { @for clip in &page.rows { (fragments::my_clip_row(clip)) } }
+                    (more_link(page.next_before_id, &here))
                 }
-                None => p { "Es liegt keine aktive Zustimmung vor." }
             }
         }
-        section class="ccs-panel" {
-            h2 { "Deine Daten" }
-            p { "Lade alle gespeicherten Daten zu deinem Konto herunter oder lösche sie vollständig." }
-            div class="ccs-inline" {
+        section class="ccs-section" id="consent" aria-labelledby="zustimmung" {
+            (super::section_head("zustimmung", "Zustimmung"))
+            div class="ccs-panel" {
+                @match active {
+                    Some(row) => {
+                        p { "Du hast den Nutzungsbedingungen (Version " (row.license_version) ") am " (berlin_date(row.granted_at)) " zugestimmt." }
+                        form data-api=(format!("POST {}", api("/me/consent/revoke"))) data-confirm="Zustimmung widerrufen? Deine noch nicht verwendeten Clips werden zurückgezogen. Bereits veröffentlichte Videos prüft das Team." {
+                            button class="ccs-btn" { "Zustimmung widerrufen" }
+                        }
+                    }
+                    None => p { "Es liegt keine aktive Zustimmung vor." }
+                }
+            }
+        }
+        section class="ccs-privacy" aria-labelledby="deine-daten" {
+            div class="ccs-privacy-head" {
+                (super::icon("shield"))
+                h2 id="deine-daten" { "Deine Daten" }
+            }
+            p { "Lade alle gespeicherten Daten zu deinem Konto herunter oder lösche sie vollständig. Das Löschen lässt sich nicht rückgängig machen." }
+            div class="ccs-actions" {
                 a class="ccs-btn" href=(api("/me/export")) { "Daten herunterladen" }
                 form data-api=(format!("POST {}", api("/me/erase"))) data-confirm="Alle deine Clip-Studio-Daten endgültig löschen? Das lässt sich nicht rückgängig machen." {
                     input type="hidden" name="confirm" value="true";
@@ -330,4 +395,46 @@ pub async fn mine(
         }
     };
     ctx.page("Meine Clips", Nav::Mine, &here, body)
+}
+
+fn count_label(count: usize, more: bool) -> String {
+    if more {
+        format!("{count}+")
+    } else {
+        count.to_string()
+    }
+}
+
+fn stats(rows: &[Clip], more: bool, consent: Option<&Consent>) -> Markup {
+    let published = rows
+        .iter()
+        .filter(|clip| ClipState::parse(&clip.state) == Some(ClipState::Published))
+        .count();
+    html! {
+        ul class="ccs-stats" {
+            li class="ccs-stat" {
+                span class="ccs-stat-label" { "Eingereicht" }
+                strong class="ccs-stat-value" { (count_label(rows.len(), more)) }
+                span class="ccs-meta" { "Clips insgesamt" }
+            }
+            li class="ccs-stat" {
+                span class="ccs-stat-label" { "Im Video" }
+                strong class="ccs-stat-value" { (count_label(published, more)) }
+                span class="ccs-meta" { "Clips in einem Community-Video" }
+            }
+            li class="ccs-stat" {
+                span class="ccs-stat-label" { "Zustimmung" }
+                @match consent {
+                    Some(row) => {
+                        strong class="ccs-stat-value ccs-stat-ok" { "Aktiv" }
+                        span class="ccs-meta" { "Version " (row.license_version) " seit " (berlin_date(row.granted_at)) }
+                    }
+                    None => {
+                        strong class="ccs-stat-value" { "Keine" }
+                        span class="ccs-meta" { "Wird beim ersten Einreichen erteilt" }
+                    }
+                }
+            }
+        }
+    }
 }
