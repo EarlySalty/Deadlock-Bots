@@ -1232,17 +1232,11 @@ impl BrainHandler {
         )
         .await;
         let sent = matches!(delivery, Ok(Ok(())));
-        tracing::info!(user_id, sent, "brain_privacy_notice_dm");
-        if sent {
-            return;
-        }
-        let neutral = direct_brain_reply_body(event, dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
-        let replied = replies.reply(event, &neutral).await.is_ok();
         tracing::info!(
             user_id,
             channel_id = event.channel_id,
-            replied,
-            "brain_privacy_neutral_reply"
+            sent,
+            "brain_privacy_notice_dm"
         );
     }
 
@@ -6888,39 +6882,8 @@ mod tests {
         }
     }
 
-    async fn assert_one_neutral_reply(
-        replies: &RecordingBrainReplies,
-        channel_id: u64,
-        ask_message_id: u64,
-    ) {
-        let sent = replies.sent.lock().await;
-        let neutral: Vec<&Map<String, Value>> = sent
-            .iter()
-            .filter(|(channel, _, _)| *channel == channel_id)
-            .map(|(_, _, body)| body)
-            .filter(|body| brain_v2_text(body) == dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT)
-            .collect();
-        assert_eq!(neutral.len(), 1);
-        let reference = &neutral[0]["message_reference"];
-        assert_eq!(reference["message_id"], ask_message_id.to_string());
-        assert_eq!(reference["channel_id"], channel_id.to_string());
-        for text in sent.iter().map(|(_, _, body)| brain_v2_text(body)) {
-            let lower = text.to_lowercase();
-            for revealing in [
-                "opt-out",
-                "optout",
-                "opt-in",
-                "optin",
-                "abgemeldet",
-                "gelöscht",
-            ] {
-                assert!(!lower.contains(revealing), "{revealing} in {text}");
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn gesperrter_hinweis_dm_wird_einmal_am_tag_zur_neutralen_antwort() {
+    async fn gesperrte_hinweis_dm_bleibt_im_kanal_still_und_kommt_einmal_am_tag() {
         let (handler, answerer, toggle) = privacy_toggled_handler();
         let replies = RecordingBrainReplies {
             fail_notice_dms: true,
@@ -6958,9 +6921,13 @@ mod tests {
 
         assert_eq!(answerer.calls.lock().await.len(), 1);
         assert_eq!(replies.notice_dms.lock().await.len(), 1);
-        assert_eq!(replies.sent.lock().await.len(), 2);
-        assert_eq!(replies.sent.lock().await[1].1, 60);
-        assert_one_neutral_reply(&replies, 1, 60).await;
+        assert_eq!(replies.sent.lock().await.len(), 1);
+        assert!(replies
+            .sent
+            .lock()
+            .await
+            .iter()
+            .all(|(_, message_id, _)| *message_id < 50));
         assert!(replies
             .reactions
             .lock()
@@ -6970,7 +6937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn neutrale_antwort_nach_gesperrter_hinweis_dm_raeumt_die_augen_ab() {
+    async fn gesperrte_hinweis_dm_bleibt_still_und_raeumt_die_augen_ab() {
         let eyes = vec![
             (1, 2, "👀".to_owned(), true),
             (1, 2, "👀".to_owned(), false),
@@ -6995,8 +6962,7 @@ mod tests {
                 .await;
             assert!(answerer.calls.lock().await.is_empty());
             assert_eq!(replies.notice_dms.lock().await.len(), 1);
-            assert_eq!(replies.sent.lock().await.len(), 1);
-            assert_one_neutral_reply(&replies, 1, event.message_id).await;
+            assert!(replies.sent.lock().await.is_empty(), "{content} {private}");
             assert_eq!(
                 *replies.reactions.lock().await,
                 expected_reactions,

@@ -214,15 +214,17 @@ Tests:
 ## Open points
 
 - Change 1 is blocked on the Brain contract field described above (v2 Brain orchestrator).
-- Resolved (user decision, see "Neutral fallback reply" below): an opted-out member whose notice DM cannot go out gets one neutral reply in the channel instead of nothing.
+- Resolved (decision changed after gate round 6, see "Gate round 6" below): an opted-out member whose notice DM cannot go out gets nothing in the channel, no text and no reaction.
 - Brain knowledge pages (Deadlock-Brain `knowledge/public`) may still say that opted-out members get answers. That repo was off limits here; the v2 Brain owner should check.
 - The DM-only lookup (`core.dm_optout_lookup`) is my own choice to meet the brief's "no DM after the global DM opt-out". Plain `DmIntent::Reply` would also reach DM-opted-out members, as `DM_OPTOUT_CONFIRMATION` allows.
-- Resolved (user decision, see "Neutral fallback reply" below): a member who used the concierge opt-out button or the global DM opt-out gets the neutral channel reply once a day instead of nothing.
+- Resolved (decision changed after gate round 6, see "Gate round 6" below): a member who used the concierge opt-out button or the global DM opt-out gets nothing in the channel; their notice DM is blocked by the DM opt-out.
 - `deliver_requested_reply_dm` opens the DM channel before the claim, like `deliver_dm`, so a DM-opted-out member gets a DM channel opened but no message.
 - `core.dm_suppression_lookup` was replaced with the same semantics (it now calls `core.dm_optout_lookup`); the Twitch bot calls it too. `delta_privacy_cutover` 5/5 and `dm_suppression_startup` 1/1 pass with `--include-ignored`.
 - `origin/main` has moved past `40605f763`. Rebase only before merge.
 
-## Neutral fallback reply (user decision after gate round 3)
+## Neutral fallback reply (user decision after gate round 3, superseded after gate round 6)
+
+Superseded on 2026-12-10 by silence, see "Gate round 6" below. Kept as history; the code, constant and tests named here are gone.
 
 Decision record: [DECISION-optout-neutral-reply.md](DECISION-optout-neutral-reply.md) (question, answer, date, why it discloses nothing).
 
@@ -267,3 +269,37 @@ LOW items:
 Tests changed: `assert_one_neutral_reply` in modglue now asserts the `message_reference` to the ask; the concierge neutral-reply tests use routed messages and assert `reply_to_message` to the ask message and no free-standing `send_channel_v2`.
 
 Proof: `test-db-run dlcentral_test_optout_r5b -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 696 passed (two new daily-limit tests), dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain -p dl-discord` clean.
+
+## Gate round 6: the neutral reply is replaced by silence
+
+Decision changed on 2026-12-10 after gate round 6: findings 1 to 3 stood again, and the neutral channel reply was withdrawn. When the notice DM cannot go out (DM opt-out, closed DMs, gate unavailable, timeout, any other failure), the bot stays silent in the channel: no text and no reaction. Opted-out members get no Brain answer on any path; the notice DM still goes out once per Berlin day when it can be delivered. The neutral reply may return later only through the gate's user-approval path. Record: [DECISION-optout-neutral-reply.md](DECISION-optout-neutral-reply.md).
+
+Causes: findings 1 to 3 `instance` (one class, two senders), finding 4 obsolete with the removal.
+
+Class "an opted-out or withheld Brain answer produces a channel post". Search over `git diff origin/main...HEAD` and the touched senders: every `BrainOutcome::OptedOut`, `BrainError::Withheld`, `BrainRefusal::Withheld`, `DailyAdmission::OptedOut`, `BRAIN_OPTED_OUT_TEXT`, `privacy_notice` and `deliver_withheld`. Members:
+
+| Member | State |
+|---|---|
+| modglue `send_privacy_notice` (`!brain` limit and gate layer, mention/reply limit and gate layer) | fixed: only the notice DM, no channel reply after a failed DM |
+| concierge `privacy_notice` from `deliver_withheld` (Pate request, Patenschaft, #server-bot-fragen gate layer) and from the #server-bot-fragen limit layer | fixed: only the notice DM; the `ask` parameter is gone |
+| modglue `answer_discord_event` non-addressed asks with a refusal or `OptedOut` | exempt: already silent, they return before the notice |
+| modglue `answer_discord_event` `OptedOut` in a bot DM (`event.guild_id` is `None`) | exempt: the notice goes to the asker's own DM channel |
+| modglue slash command `/brain` (`brain_ephemeral_reply(BRAIN_OPTED_OUT)`) | exempt: ephemeral, only the asker sees it |
+| concierge `deliver_withheld` with `shared_channel: false` (bot DM, own fallback channel, onboarding tour) | exempt: private to the asker |
+| faq `FaqChat` `BrainError::Withheld` | exempt: the member's own private FAQ chat channel |
+| faq ticket lookup `OptedOut` (`KnowledgeLookup::Unanswerable`) | exempt: unchanged from `origin/main`, private ticket channel, no opt-out text |
+| passive_help `BrainError::Withheld` | exempt: already silent, log only |
+
+Removed remnants: `dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT`, the log events `brain_privacy_neutral_reply` and `brain_privacy_neutral_reply_without_ask`, the test helpers `assert_one_neutral_reply` and `assert_neutral_withheld_reply`, and the mock field `replied_contents` that only recorded the neutral text.
+
+👀 reaction: on the normal path it never appears for opted-out askers. modglue checks the daily limit (which returns `OptedOut`) before it adds 👀, and adds 👀 only in non-public channels. 👀 shows briefly and is removed only when the daily counter fails or times out and the privacy gate inside the Brain call catches the opt-out, and on concierge Pate request and Patenschaft channels, where no limit check runs before the Brain call. Removing those would need an extra privacy DB read before every question, so they stay; no text appears and no ❌ is added.
+
+Tests changed to assert silence:
+
+- `dl-bot` `modglue::gesperrte_hinweis_dm_bleibt_im_kanal_still_und_kommt_einmal_am_tag` (was `gesperrter_hinweis_dm_wird_einmal_am_tag_zur_neutralen_antwort`): notice DM blocked; mention, `!brain` and a second mention the same day: one DM attempt, nothing sent to the channel after opt-out, no reaction, no Brain call.
+- `dl-bot` `modglue::gesperrte_hinweis_dm_bleibt_still_und_raeumt_die_augen_ab` (was `neutrale_antwort_nach_gesperrter_hinweis_dm_raeumt_die_augen_ab`): gate layer, public and non-public channels: no channel send, 👀 added and removed only in non-public channels.
+- `dl-community` `concierge::optout_hinweis_respektiert_den_globalen_dm_optout`: no `send_channel_v2`, no `reply_to_message`.
+- `dl-community` `concierge::optout_aus_der_tageszaehlung_bleibt_bei_dm_fehler_still` (was `optout_aus_der_tageszaehlung_bekommt_bei_dm_fehler_eine_neutrale_antwort`): no `send_channel_v2`, no `reply_to_message`.
+
+
+Proof: `test-db-run dlcentral_test_optout_r6 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 696 passed, dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. The concierge reaction assertion was rerun on its own (`test-db-run dlcentral_test_optout_r6c ... --lib concierge::tests::optout_`): 41 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain -p dl-discord` clean.

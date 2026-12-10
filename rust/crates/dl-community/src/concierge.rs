@@ -3709,7 +3709,7 @@ impl Concierge {
         }
     }
 
-    async fn privacy_notice(&self, channel_id: u64, user_id: u64, ask: Option<&BrainFeedback>) {
+    async fn privacy_notice(&self, channel_id: u64, user_id: u64) {
         if !self.privacy_notices().claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
@@ -3723,32 +3723,7 @@ impl Concierge {
         )
         .await;
         let sent = matches!(delivery, Ok(ConciergeDmDelivery::Sent { .. }));
-        tracing::info!(user_id, sent, "brain_privacy_notice_dm");
-        if sent {
-            return;
-        }
-        let Some(ask) = ask else {
-            tracing::info!(
-                user_id,
-                channel_id,
-                "brain_privacy_neutral_reply_without_ask"
-            );
-            return;
-        };
-        let replied = matches!(
-            tokio::time::timeout(
-                CONCIERGE_DISCORD_IO_TIMEOUT,
-                self.port.reply_to_message(
-                    channel_id,
-                    ask.message_id,
-                    dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT,
-                    None,
-                ),
-            )
-            .await,
-            Ok(Ok(_))
-        );
-        tracing::info!(user_id, channel_id, replied, "brain_privacy_neutral_reply");
+        tracing::info!(user_id, channel_id, sent, "brain_privacy_notice_dm");
     }
 
     async fn deliver_withheld(
@@ -3773,8 +3748,7 @@ impl Concierge {
                 )
                 .await;
         }
-        self.privacy_notice(channel_id, user_id, options.feedback)
-            .await;
+        self.privacy_notice(channel_id, user_id).await;
         AnswerTerminal::without_answer(ConciergeAnswerOutcome::PrivacyStateless, source)
     }
 
@@ -5009,7 +4983,7 @@ impl Concierge {
                     return true;
                 }
                 Some(BrainRefusal::Withheld) => {
-                    self.privacy_notice(channel_id, user_id, feedback).await;
+                    self.privacy_notice(channel_id, user_id).await;
                     return true;
                 }
                 None => {}
@@ -8801,7 +8775,6 @@ mod tests {
         existing_pate_request_cards_error: std::sync::Mutex<Option<String>>,
         sent_channel_text: std::sync::Mutex<Vec<(u64, String)>>,
         replied_messages: std::sync::Mutex<Vec<(u64, u64)>>,
-        replied_contents: std::sync::Mutex<Vec<String>>,
         reply_hangs: std::sync::Mutex<bool>,
         deleted_channels: std::sync::Mutex<Vec<u64>>,
         delete_channel_fails: std::sync::Mutex<bool>,
@@ -8999,7 +8972,7 @@ mod tests {
             &self,
             channel_id: u64,
             message_id: u64,
-            content: &str,
+            _content: &str,
             _allowed_role_id: Option<u64>,
         ) -> Result<u64, String> {
             if *self.reply_hangs.lock().unwrap() {
@@ -9009,10 +8982,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((channel_id, message_id));
-            self.replied_contents
-                .lock()
-                .unwrap()
-                .push(content.to_owned());
             Ok(MOCK_REPLY_MESSAGE_ID)
         }
 
@@ -9583,27 +9552,9 @@ mod tests {
         }
     }
 
-    fn assert_neutral_withheld_reply(port: &MockConciergePort, channel_id: u64, message_id: u64) {
+    fn assert_silent_in_channel(port: &MockConciergePort) {
         assert!(port.sent_channel_v2.lock().unwrap().is_empty());
-        assert_eq!(
-            *port.replied_messages.lock().unwrap(),
-            vec![(channel_id, message_id)]
-        );
-        let replied = port.replied_contents.lock().unwrap();
-        assert_eq!(replied.len(), 1);
-        let text = replied[0].as_str();
-        assert_eq!(text, dl_brain::BRAIN_WITHHELD_NEUTRAL_TEXT);
-        let lower = text.to_lowercase();
-        for revealing in [
-            "opt-out",
-            "optout",
-            "opt-in",
-            "optin",
-            "abgemeldet",
-            "gelöscht",
-        ] {
-            assert!(!lower.contains(revealing), "{revealing} in {text}");
-        }
+        assert!(port.replied_messages.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -9627,11 +9578,11 @@ mod tests {
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
         assert!(port.sent_notice_dms.lock().unwrap().is_empty());
-        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID, 501);
+        assert_silent_in_channel(&port);
     }
 
     #[tokio::test]
-    async fn optout_aus_der_tageszaehlung_bekommt_bei_dm_fehler_eine_neutrale_antwort() {
+    async fn optout_aus_der_tageszaehlung_bleibt_bei_dm_fehler_still() {
         let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(false));
         concierge.install_daily_limit(Arc::new(crate::brain_daily_limit::BrainDailyLimit::new(
             5,
@@ -9653,7 +9604,7 @@ mod tests {
         assert_eq!(brain.call_count(), 0);
         assert!(port.dm_attempts.lock().unwrap().is_empty());
         assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
-        assert_neutral_withheld_reply(&port, SERVER_BOT_FRAGEN_CHANNEL_ID, 601);
+        assert_silent_in_channel(&port);
     }
 
     #[tokio::test]
