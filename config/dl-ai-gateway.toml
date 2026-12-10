@@ -42,6 +42,16 @@ retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
 
+[slots.brain_core_v2_shadow]
+provider = "anthropic_api"
+model = "claude-haiku-5-5"
+timeout_ms = 180000
+max_tokens = 16384
+attempts = 4
+retry_backoff_ms = 2000
+deadline_ms = 240000
+fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+
 [slots.brain_bot_task]
 provider = "anthropic_api"
 model = "claude-haiku-5-5"

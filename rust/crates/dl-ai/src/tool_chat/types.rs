@@ -293,11 +293,40 @@ pub struct ToolSpec {
     pub cache_control: Option<CacheControl>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Any,
+    Tool {
+        name: String,
+    },
+}
+
+impl ToolChoice {
+    pub fn forces_tool(&self) -> bool {
+        matches!(self, Self::Any | Self::Tool { .. })
+    }
+
+    pub fn check_against(&self, tools: &[ToolSpec]) -> Result<(), &'static str> {
+        match self {
+            Self::Any if tools.is_empty() => Err("tool_choice any needs at least one tool"),
+            Self::Tool { name } if !tools.iter().any(|tool| &tool.name == name) => {
+                Err("tool_choice names a tool that is not in tools")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolChatRequest {
     pub system: SystemPrompt,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    pub tool_choice: ToolChoice,
     pub max_tokens: Option<u32>,
     pub output_schema: Option<Value>,
 }
@@ -326,7 +355,9 @@ impl ToolChatRequest {
             }
             let lifetime = marker.lifetime()?;
             if lifetime > longest_allowed {
-                return Err("a cache_control with ttl \"1h\" must not follow a 5m breakpoint (tools, system, messages order)");
+                return Err(
+                    "a cache_control with ttl \"1h\" must not follow a 5m breakpoint (tools, system, messages order)",
+                );
             }
             longest_allowed = lifetime;
         }

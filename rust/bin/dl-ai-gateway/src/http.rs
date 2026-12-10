@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,13 +9,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dl_ai::tool_chat::{
     FailureKind, Message, RouteError, Routed, SlotRouter, StopReason, SystemPrompt,
-    ToolChatRequest, ToolSpec,
+    ToolChatRequest, ToolChoice, ToolSpec,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::Instrument;
 
 pub const SLOT_HEADER: &str = "x-dl-ai-slot";
+pub const TIMEOUT_HEADER: &str = "x-dl-ai-timeout-ms";
 
 static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -37,13 +38,6 @@ struct WireRequest {
     output_schema: Option<Value>,
     #[serde(default)]
     cache_control: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ToolChoice {
-    Auto,
-    None,
 }
 
 pub fn app(router: Arc<SlotRouter>, max_request_bytes: usize) -> Router {
@@ -82,6 +76,19 @@ fn slot_of(headers: &HeaderMap, body: Option<&str>) -> Result<String, &'static s
     }
 }
 
+fn budget_of(headers: &HeaderMap) -> Result<Option<Duration>, &'static str> {
+    let Some(value) = headers.get(TIMEOUT_HEADER) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(|millis| Some(Duration::from_millis(millis)))
+        .ok_or("timeout header must be a positive number of milliseconds")
+}
+
 fn into_request(wire: WireRequest) -> Result<ToolChatRequest, &'static str> {
     if wire.stream {
         return Err("streaming is not supported");
@@ -89,17 +96,16 @@ fn into_request(wire: WireRequest) -> Result<ToolChatRequest, &'static str> {
     if wire.messages.is_empty() {
         return Err("messages must not be empty");
     }
-    let tools = match wire.tool_choice {
-        Some(ToolChoice::None) => Vec::new(),
-        Some(ToolChoice::Auto) | None => wire.tools,
-    };
+    let tool_choice = wire.tool_choice.unwrap_or_default();
+    tool_choice.check_against(&wire.tools)?;
     if wire.cache_control.is_some() {
         return Err("top-level cache_control is not supported; mark the content blocks instead");
     }
     let request = ToolChatRequest {
         system: wire.system.unwrap_or_default(),
         messages: wire.messages,
-        tools,
+        tools: wire.tools,
+        tool_choice,
         max_tokens: wire.max_tokens,
         output_schema: wire.output_schema,
     };
@@ -187,11 +193,18 @@ async fn messages(
         Ok(request) => request,
         Err(reason) => return invalid(reason),
     };
+    let budget = match budget_of(&headers) {
+        Ok(budget) => budget,
+        Err(reason) => return invalid(reason),
+    };
     let started = Instant::now();
     let observation_id = message_id();
     let span =
         tracing::info_span!("ai_gateway_call", gateway_observation = %observation_id, slot = %slot);
-    let outcome = router.complete(&slot, &request).instrument(span).await;
+    let outcome = router
+        .complete_within(&slot, &request, budget)
+        .instrument(span)
+        .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut response = match outcome {
         Ok(routed) => {
@@ -237,7 +250,6 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::time::Duration;
     use tower::ServiceExt;
 
     struct ToolThenAnswer {
@@ -246,6 +258,10 @@ mod tests {
 
     #[async_trait]
     impl ToolBackend for ToolThenAnswer {
+        fn forwards_tool_choice(&self) -> bool {
+            true
+        }
+
         async fn complete(
             &self,
             request: &ToolChatRequest,
@@ -318,6 +334,10 @@ mod tests {
         let backend = Arc::new(ToolThenAnswer {
             seen: Mutex::new(Vec::new()),
         });
+        (app_over(backend.clone()), backend)
+    }
+
+    fn app_over(backend: Arc<dyn ToolBackend>) -> Router {
         let router = SlotRouter::new(
             BTreeMap::from([(
                 "brain_answer".to_owned(),
@@ -334,17 +354,29 @@ mod tests {
             )]),
             BTreeMap::from([(
                 "fake".to_owned(),
-                ProviderHandle::new(backend.clone(), 1, Duration::from_secs(1)),
+                ProviderHandle::new(backend, 1, Duration::from_secs(1)),
             )]),
             Arc::new(NoLedger),
         );
-        (app(Arc::new(router), 1 << 20), backend)
+        app(Arc::new(router), 1 << 20)
     }
 
     async fn post(app: &Router, slot: Option<&str>, body: Value) -> (StatusCode, HeaderMap, Value) {
+        post_with(app, slot, &[], body).await
+    }
+
+    async fn post_with(
+        app: &Router,
+        slot: Option<&str>,
+        extra: &[(&str, &str)],
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::post("/v1/messages").header("content-type", "application/json");
         if let Some(slot) = slot {
             request = request.header(SLOT_HEADER, slot);
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
         }
         let response = app
             .clone()
@@ -623,6 +655,164 @@ mod tests {
         assert_eq!(wire["system"][0]["cache_control"], marker);
         assert_eq!(wire["tools"][1]["cache_control"], marker);
         assert_eq!(wire["messages"][1]["content"][0]["cache_control"], marker);
+    }
+
+    #[tokio::test]
+    async fn tool_choice_is_validated_and_reaches_the_backend_unchanged() {
+        let (app, backend) = test_app();
+        let tools = json!([
+            {"name": "first", "input_schema": {"type": "object"}},
+            {"name": "lookup", "input_schema": {"type": "object"}}
+        ]);
+        let ask = |choice: Value, tools: Value| json!({"max_tokens": 5, "tools": tools, "tool_choice": choice, "messages": [{"role": "user", "content": "q"}]});
+        for (choice, expected) in [
+            (json!({"type": "auto"}), ToolChoice::Auto),
+            (json!({"type": "none"}), ToolChoice::None),
+            (json!({"type": "any"}), ToolChoice::Any),
+            (
+                json!({"type": "tool", "name": "lookup"}),
+                ToolChoice::Tool {
+                    name: "lookup".into(),
+                },
+            ),
+        ] {
+            let (status, _, reply) = post(
+                &app,
+                Some("brain_answer"),
+                ask(choice.clone(), tools.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{choice} {reply}");
+            let seen = backend.seen.lock().map(|s| s.clone()).unwrap_or_default();
+            let last = seen.last().expect("request");
+            assert_eq!(last.tool_choice, expected);
+            assert_eq!(last.tools.len(), 2);
+        }
+        for (choice, tools, expected) in [
+            (
+                json!({"type": "tool", "name": "ghost"}),
+                tools.clone(),
+                "tool_choice names a tool that is not in tools",
+            ),
+            (
+                json!({"type": "any"}),
+                json!([]),
+                "tool_choice any needs at least one tool",
+            ),
+        ] {
+            let (status, message) = rejection(&app, ask(choice, tools)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(message, expected);
+        }
+        let (status, _) = rejection(&app, ask(json!({"type": "sometimes"}), tools)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    struct Stalled {
+        started: Arc<AtomicU64>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    struct DropCount(Arc<AtomicU64>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ToolBackend for Stalled {
+        async fn complete(
+            &self,
+            _request: &ToolChatRequest,
+            _target: &CallTarget,
+        ) -> Result<ToolChatResponse, BackendError> {
+            let _guard = DropCount(self.dropped.clone());
+            self.started.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    fn stalled() -> (Arc<Stalled>, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let started = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let backend = Arc::new(Stalled {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        });
+        (backend, started, dropped)
+    }
+
+    #[tokio::test]
+    async fn the_timeout_header_caps_the_whole_call_and_bad_values_are_rejected() {
+        let (backend, started, dropped) = stalled();
+        let app = app_over(backend);
+        let body = json!({"max_tokens": 5, "messages": [{"role": "user", "content": "q"}]});
+        let began = Instant::now();
+        let (status, _, reply) = post_with(
+            &app,
+            Some("brain_answer"),
+            &[(TIMEOUT_HEADER, "150")],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{reply}");
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        for bad in ["0", "-5", "soon", "1.5", ""] {
+            let (status, _, _) = post_with(
+                &app,
+                Some("brain_answer"),
+                &[(TIMEOUT_HEADER, bad)],
+                body.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_disconnect_drops_the_upstream_call() {
+        use tokio::io::AsyncWriteExt;
+        let (backend, started, dropped) = stalled();
+        let app = app_over(backend);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let payload =
+            json!({"max_tokens": 5, "messages": [{"role": "user", "content": "q"}]}).to_string();
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let head = format!(
+            "POST /v1/messages HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/json\r\nx-dl-ai-slot: brain_answer\r\ncontent-length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        client.write_all(head.as_bytes()).await.expect("send");
+        for _ in 0..100 {
+            if started.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(client);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]

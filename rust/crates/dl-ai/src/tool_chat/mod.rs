@@ -25,7 +25,7 @@ pub use router::{
 pub use types::{
     CacheControl, CacheKind, CacheTtl, ContentBlock, ImageSource, ImageSourceKind, Message,
     ResultBlock, Role, StopReason, SystemBlock, SystemPrompt, ToolChatRequest, ToolChatResponse,
-    ToolResultContent, ToolSpec, Usage, MAX_CACHE_BREAKPOINTS,
+    ToolChoice, ToolResultContent, ToolSpec, Usage, MAX_CACHE_BREAKPOINTS,
 };
 
 use crate::{ChatProvider, OpenAiChatProvider, RetryConfig};

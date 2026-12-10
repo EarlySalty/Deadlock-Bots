@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,9 +9,31 @@ use tokio::time::Instant;
 
 use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
 use super::config::Target;
-use super::types::{ToolChatRequest, ToolChatResponse, Usage};
+use super::types::{ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
 
 const LEDGER_FINISH_BUDGET: Duration = Duration::from_secs(2);
+const TOOL_CHOICE_UNSUPPORTED: &str = "tool_choice_unsupported";
+
+fn adapt_tool_choice(
+    request: &ToolChatRequest,
+    forwarded: bool,
+) -> Result<Cow<'_, ToolChatRequest>, BackendError> {
+    if forwarded {
+        return Ok(Cow::Borrowed(request));
+    }
+    match request.tool_choice {
+        ToolChoice::Auto => Ok(Cow::Borrowed(request)),
+        ToolChoice::None => Ok(Cow::Owned(ToolChatRequest {
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            ..request.clone()
+        })),
+        ToolChoice::Any | ToolChoice::Tool { .. } => Err(BackendError::new(
+            FailureKind::InvalidRequest,
+            TOOL_CHOICE_UNSUPPORTED,
+        )),
+    }
+}
 
 pub struct LedgerOutcome<'a> {
     pub usage: Option<Usage>,
@@ -89,11 +112,31 @@ impl SlotRouter {
         slot: &str,
         request: &ToolChatRequest,
     ) -> Result<Routed, RouteError> {
-        let targets = self.slots.get(slot).ok_or(RouteError::UnknownSlot)?;
-        let deadline = Instant::now()
-            + targets
-                .first()
-                .map_or(Duration::ZERO, |target| target.deadline);
+        self.complete_within(slot, request, None).await
+    }
+
+    pub async fn complete_within(
+        &self,
+        slot: &str,
+        request: &ToolChatRequest,
+        budget: Option<Duration>,
+    ) -> Result<Routed, RouteError> {
+        let configured = self.slots.get(slot).ok_or(RouteError::UnknownSlot)?;
+        let slot_deadline = configured
+            .first()
+            .map_or(Duration::ZERO, |target| target.deadline);
+        let deadline =
+            Instant::now() + budget.map_or(slot_deadline, |asked| asked.min(slot_deadline));
+        let targets: Vec<&Target> = configured
+            .iter()
+            .filter(|target| self.can_serve(target, request))
+            .collect();
+        if targets.is_empty() {
+            return Err(RouteError::Failed {
+                last: BackendError::new(FailureKind::InvalidRequest, TOOL_CHOICE_UNSUPPORTED),
+                attempts: 0,
+            });
+        }
         let mut last = BackendError::new(FailureKind::Unavailable, "no_target");
         for (index, target) in targets.iter().enumerate() {
             match self
@@ -141,6 +184,14 @@ impl SlotRouter {
             last,
             attempts: targets.len(),
         })
+    }
+
+    fn can_serve(&self, target: &Target, request: &ToolChatRequest) -> bool {
+        !request.tool_choice.forces_tool()
+            || self
+                .providers
+                .get(&target.provider)
+                .is_none_or(|handle| handle.backend.forwards_tool_choice())
     }
 
     async fn attempt_with_retries(
@@ -195,6 +246,7 @@ impl SlotRouter {
                 FailureKind::Unavailable,
                 "unknown_provider",
             ))?;
+        let request = &*adapt_tool_choice(request, handle.backend.forwards_tool_choice())?;
         let attempt_started = Instant::now();
         let queue_deadline = deadline.min(attempt_started + handle.queue_timeout);
         let permit =
@@ -317,14 +369,30 @@ mod tests {
     struct FakeBackend {
         outcomes: Mutex<Vec<Result<ToolChatResponse, BackendError>>>,
         calls: Mutex<Vec<CallTarget>>,
+        requests: Mutex<Vec<ToolChatRequest>>,
+        forwards: bool,
     }
 
     impl FakeBackend {
         fn new(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
+            Self::build(outcomes, false)
+        }
+        fn forwarding(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
+            Self::build(outcomes, true)
+        }
+        fn build(
+            outcomes: Vec<Result<ToolChatResponse, BackendError>>,
+            forwards: bool,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 outcomes: Mutex::new(outcomes),
                 calls: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                forwards,
             })
+        }
+        fn requests(&self) -> Vec<ToolChatRequest> {
+            self.requests.lock().map(|r| r.clone()).unwrap_or_default()
         }
         fn calls(&self) -> Vec<CallTarget> {
             self.calls.lock().map(|c| c.clone()).unwrap_or_default()
@@ -333,13 +401,20 @@ mod tests {
 
     #[async_trait]
     impl ToolBackend for FakeBackend {
+        fn forwards_tool_choice(&self) -> bool {
+            self.forwards
+        }
+
         async fn complete(
             &self,
-            _request: &ToolChatRequest,
+            request: &ToolChatRequest,
             target: &CallTarget,
         ) -> Result<ToolChatResponse, BackendError> {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(target.clone());
+            }
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push(request.clone());
             }
             let mut outcomes = self
                 .outcomes
@@ -484,6 +559,7 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens,
+            tool_choice: Default::default(),
             output_schema: None,
         }
     }
@@ -677,6 +753,156 @@ mod tests {
         assert!(router.complete("slot_a", &request(None)).await.is_err());
         assert_eq!(backend.calls().len(), 2);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_budget_caps_retries_below_the_slot_deadline() {
+        let chain = || {
+            vec![Target {
+                attempts: 8,
+                retry_backoff: Duration::from_secs(1),
+                ..target("plan", "m1")
+            }]
+        };
+        let overloaded = || {
+            (0..8)
+                .map(|_| {
+                    Err(BackendError::new(
+                        FailureKind::Overloaded,
+                        "upstream_overloaded",
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let capped = FakeBackend::new(overloaded());
+        let uncapped = FakeBackend::new(overloaded());
+        let started = Instant::now();
+        let capped_router = router(
+            chain(),
+            vec![("plan", capped.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        assert!(capped_router
+            .complete_within("slot_a", &request(None), Some(Duration::from_millis(2500)))
+            .await
+            .is_err());
+        assert_eq!(capped.calls().len(), 2);
+        assert!(started.elapsed() <= Duration::from_millis(2500));
+        let uncapped_router = router(
+            chain(),
+            vec![("plan", uncapped.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        assert!(uncapped_router
+            .complete_within("slot_a", &request(None), Some(Duration::MAX))
+            .await
+            .is_err());
+        assert!(uncapped.calls().len() > 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_budget_cuts_a_stalled_backend_call_short() {
+        struct Stalled;
+        #[async_trait]
+        impl ToolBackend for Stalled {
+            async fn complete(
+                &self,
+                _request: &ToolChatRequest,
+                _target: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                std::future::pending().await
+            }
+        }
+        let providers = BTreeMap::from([(
+            "plan".to_owned(),
+            ProviderHandle::new(Arc::new(Stalled), 1, Duration::from_millis(50)),
+        )]);
+        let router = SlotRouter::new(
+            BTreeMap::from([("slot_a".to_owned(), vec![target("plan", "m1")])]),
+            providers,
+            Arc::new(FakeLedger::default()),
+        );
+        let started = Instant::now();
+        let failure = router
+            .complete_within("slot_a", &request(None), Some(Duration::from_secs(2)))
+            .await
+            .err();
+        assert_eq!(
+            failure,
+            Some(RouteError::Failed {
+                last: BackendError::new(FailureKind::Timeout, "slot_timeout"),
+                attempts: 1
+            })
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn forced_tool_choice_skips_backends_that_cannot_honour_it_and_none_strips_their_tools() {
+        let tool = || crate::tool_chat::types::ToolSpec {
+            name: "lookup".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+        };
+        let forced = ToolChatRequest {
+            tools: vec![tool()],
+            tool_choice: ToolChoice::Tool {
+                name: "lookup".into(),
+            },
+            ..request(None)
+        };
+        let plain = FakeBackend::new(vec![Ok(answer("plain"))]);
+        let api = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "down")),
+            Ok(answer("api")),
+        ]);
+        let mixed = router(
+            vec![target("api", "m1"), target("plan", "m2")],
+            vec![("api", api.clone()), ("plan", plain.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        assert_eq!(
+            mixed.complete("slot_a", &forced).await.err(),
+            Some(RouteError::Failed {
+                last: BackendError::new(FailureKind::Unavailable, "down"),
+                attempts: 1
+            })
+        );
+        assert!(plain.calls().is_empty());
+        assert_eq!(api.requests()[0].tool_choice, forced.tool_choice);
+        assert_eq!(api.requests()[0].tools.len(), 1);
+
+        let only_plain = router(
+            vec![target("plan", "m2")],
+            vec![("plan", plain.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        assert_eq!(
+            only_plain.complete("slot_a", &forced).await.err(),
+            Some(RouteError::Failed {
+                last: BackendError::new(FailureKind::InvalidRequest, TOOL_CHOICE_UNSUPPORTED),
+                attempts: 0
+            })
+        );
+        assert!(plain.calls().is_empty());
+
+        let none = ToolChatRequest {
+            tools: vec![tool()],
+            tool_choice: ToolChoice::None,
+            ..request(None)
+        };
+        assert!(only_plain.complete("slot_a", &none).await.is_ok());
+        let seen = plain.requests();
+        assert!(seen[0].tools.is_empty());
+        assert_eq!(seen[0].tool_choice, ToolChoice::Auto);
+        assert!(mixed.complete("slot_a", &none).await.is_ok());
+        let seen = api.requests();
+        assert_eq!(seen.last().map(|r| r.tools.len()), Some(1));
+        assert_eq!(
+            seen.last().map(|r| r.tool_choice.clone()),
+            Some(ToolChoice::None)
+        );
     }
 
     #[tokio::test(start_paused = true)]

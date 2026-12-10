@@ -347,6 +347,7 @@ mod tests {
             }],
             tools: vec![tool()],
             max_tokens: None,
+            tool_choice: Default::default(),
             output_schema: Some(output_schema.clone()),
         };
         let rendered = prompt(&request).expect("valid structured output");
@@ -481,6 +482,7 @@ mod tests {
                     ..tool()
                 }],
                 max_tokens: None,
+                tool_choice: Default::default(),
                 output_schema: None,
             }
         }
@@ -508,6 +510,7 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens: None,
+            tool_choice: Default::default(),
             output_schema: None,
         };
         let rendered = prompt(&single).expect("prompt");

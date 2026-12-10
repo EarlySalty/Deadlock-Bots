@@ -87,4 +87,8 @@ pub trait ToolBackend: Send + Sync {
     fn records_own_usage(&self) -> bool {
         false
     }
+
+    fn forwards_tool_choice(&self) -> bool {
+        false
+    }
 }

@@ -140,6 +140,7 @@ mod tests {
             }],
             tools: Vec::new(),
             max_tokens: None,
+            tool_choice: Default::default(),
             output_schema: None,
         };
         let error = backend
@@ -188,6 +189,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: None,
+            tool_choice: Default::default(),
             output_schema: None,
         };
         let response = backend

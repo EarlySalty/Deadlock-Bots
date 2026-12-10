@@ -7,7 +7,9 @@ use reqwest::header::HeaderValue;
 
 use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
 use super::config::ConfigError;
-use super::types::{ContentBlock, StopReason, ToolChatRequest, ToolChatResponse, Usage};
+use super::types::{
+    ContentBlock, StopReason, ToolChatRequest, ToolChatResponse, ToolChoice, Usage,
+};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -15,19 +17,25 @@ pub struct AnthropicHttpBackend {
     http: reqwest::Client,
     messages_url: String,
     api_key: Option<HeaderValue>,
+    forwards_tool_choice: bool,
 }
 
 impl AnthropicHttpBackend {
     pub fn new(base_url: &str, timeout: Duration) -> Self {
-        Self::build(base_url, timeout, None)
+        Self::build(base_url, timeout, None, false)
     }
 
     pub fn with_api_key(base_url: &str, timeout: Duration, key: &str) -> Result<Self, ConfigError> {
         let api_key = sensitive_header(key, "API key")?;
-        Ok(Self::build(base_url, timeout, Some(api_key)))
+        Ok(Self::build(base_url, timeout, Some(api_key), true))
     }
 
-    fn build(base_url: &str, timeout: Duration, api_key: Option<HeaderValue>) -> Self {
+    fn build(
+        base_url: &str,
+        timeout: Duration,
+        api_key: Option<HeaderValue>,
+        forwards_tool_choice: bool,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -37,6 +45,7 @@ impl AnthropicHttpBackend {
             http,
             messages_url: format!("{}/messages", base_url.trim_end_matches('/')),
             api_key,
+            forwards_tool_choice,
         }
     }
 
@@ -71,6 +80,9 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools);
+        if request.tool_choice != ToolChoice::Auto {
+            body["tool_choice"] = json!(request.tool_choice);
+        }
     }
     if let Some(schema) = &request.output_schema {
         body["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
@@ -185,6 +197,10 @@ async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, Backen
 
 #[async_trait]
 impl ToolBackend for AnthropicHttpBackend {
+    fn forwards_tool_choice(&self) -> bool {
+        self.forwards_tool_choice
+    }
+
     async fn complete(
         &self,
         request: &ToolChatRequest,
@@ -219,6 +235,9 @@ impl ToolBackend for AnthropicHttpBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_chat::types::{
+        CacheControl, CacheKind, CacheTtl, SystemBlock, SystemPrompt, ToolSpec,
+    };
 
     #[test]
     fn messages_response_maps_blocks_stop_reason_and_usage() {
@@ -284,6 +303,7 @@ mod tests {
             system: "sys".into(),
             messages: Vec::new(),
             tools: Vec::new(),
+            tool_choice: Default::default(),
             max_tokens: None,
             output_schema,
         }
@@ -315,6 +335,88 @@ mod tests {
     }
 
     #[test]
+    fn tool_choice_maps_to_the_anthropic_wire_only_when_it_is_not_auto() {
+        let target = CallTarget {
+            model: "m".into(),
+            max_tokens: 7,
+            temperature: None,
+        };
+        let tool = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+            cache_control: None,
+        };
+        let with = |tool_choice: ToolChoice, tools: Vec<ToolSpec>| ToolChatRequest {
+            tools,
+            tool_choice,
+            ..plain_request(None)
+        };
+        let wire = |request: &ToolChatRequest| wire_request(request, &target);
+        assert!(wire(&with(ToolChoice::Auto, vec![tool("a")]))
+            .get("tool_choice")
+            .is_none());
+        for (choice, expected) in [
+            (ToolChoice::None, json!({"type": "none"})),
+            (ToolChoice::Any, json!({"type": "any"})),
+            (
+                ToolChoice::Tool { name: "a".into() },
+                json!({"type": "tool", "name": "a"}),
+            ),
+        ] {
+            let body = wire(&with(choice.clone(), vec![tool("a")]));
+            assert_eq!(body["tool_choice"], expected);
+            assert_eq!(body["tools"][0]["name"], "a");
+            assert!(wire(&with(choice, Vec::new())).get("tool_choice").is_none());
+        }
+    }
+
+    #[test]
+    fn system_blocks_keep_their_cache_control_on_the_anthropic_wire() {
+        let target = CallTarget {
+            model: "m".into(),
+            max_tokens: 7,
+            temperature: None,
+        };
+        let request = ToolChatRequest {
+            system: SystemPrompt::Blocks(vec![
+                SystemBlock::Text {
+                    text: "persona".into(),
+                    cache_control: Some(CacheControl {
+                        kind: CacheKind::Ephemeral,
+                        ttl: Some(CacheTtl::OneHour),
+                    }),
+                },
+                SystemBlock::Text {
+                    text: "per request".into(),
+                    cache_control: None,
+                },
+            ]),
+            ..plain_request(None)
+        };
+        assert_eq!(
+            wire_request(&request, &target)["system"],
+            json!([
+                {"type": "text", "text": "persona", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "text", "text": "per request"}
+            ])
+        );
+    }
+
+    #[test]
+    fn only_the_direct_api_backend_forwards_tool_choice() {
+        let local = AnthropicHttpBackend::new("http://127.0.0.1:1/v1", Duration::from_secs(1));
+        assert!(!local.forwards_tool_choice());
+        let direct = AnthropicHttpBackend::with_api_key(
+            "https://api.example/v1",
+            Duration::from_secs(1),
+            "sk-test",
+        )
+        .expect("backend");
+        assert!(direct.forwards_tool_choice());
+    }
+
+    #[test]
     fn api_key_backend_sends_key_and_version_headers() {
         let backend = AnthropicHttpBackend::with_api_key(
             "https://api.example/v1/",
@@ -327,6 +429,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: None,
+            tool_choice: Default::default(),
             output_schema: None,
         };
         let target = CallTarget {
