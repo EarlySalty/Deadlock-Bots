@@ -264,6 +264,10 @@ fn choose_more_severe(left: ModalAnalysis, right: ModalAnalysis) -> ModalAnalysi
 }
 
 fn is_more_severe(candidate: &ModalAnalysis, current: &ModalAnalysis) -> bool {
+    let candidate_answered = !candidate.analysis.is_unavailable();
+    if candidate_answered != !current.analysis.is_unavailable() {
+        return candidate_answered;
+    }
     let candidate_tier = category_tier(&candidate.analysis.category);
     let current_tier = category_tier(&current.analysis.category);
     if candidate_tier != current_tier {
@@ -423,6 +427,34 @@ mod tests {
         assert!(logs.contains("input=free crypto"), "{logs}");
         assert!(logs.contains("verdict=error"), "{logs}");
         assert!(logs.contains("reason=provider_timeout_or_error"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn answered_modality_wins_over_a_failed_one() {
+        let text = Arc::new(RecordingText::default());
+        let vision = Arc::new(RecordingVision::default());
+        vision.responses.lock().await.push(
+            r#"{"category":"game_related_ok","confidence":0.9,"reason":"Spielszene"}"#.to_string(),
+        );
+        let analyzer = ContentAnalyzer::new(
+            text.clone(),
+            Some(vision.clone()),
+            ContentAnalyzerConfig::default(),
+        );
+        let input = ModerationInput::new("schaut mal", vec!["https://example.test/i.png".into()]);
+
+        let only_image = analyzer.analyze(&input).await;
+        assert_eq!(only_image.category, ModerationCategory::GameRelatedOk);
+
+        text.responses
+            .lock()
+            .await
+            .push(r#"{"category":"scam","confidence":0.8,"reason":"Bonus"}"#.to_string());
+        let only_text = analyzer.analyze(&input).await;
+        assert_eq!(only_text.category, ModerationCategory::Scam);
+
+        let none = analyzer.analyze(&input).await;
+        assert!(none.is_unavailable());
     }
 
     #[tokio::test]

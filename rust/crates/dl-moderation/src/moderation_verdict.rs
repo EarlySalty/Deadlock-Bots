@@ -102,7 +102,14 @@ impl VerificationDecision {
 impl ModerationVerdict {
     pub fn ai_unavailable(&self) -> bool {
         self.analysis.is_unavailable()
-            || (self.verification.is_unavailable() && !self.analysis.category.is_harmless())
+            || (self.verification.is_unavailable() && self.analysis.category.is_high_damage())
+    }
+
+    pub fn verification_missing(&self) -> bool {
+        self.verification.is_unavailable()
+            && !self.analysis.is_unavailable()
+            && !self.analysis.category.is_high_damage()
+            && !self.analysis.category.is_harmless()
     }
 }
 

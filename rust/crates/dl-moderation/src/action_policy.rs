@@ -147,6 +147,10 @@ impl ActionPolicy {
             return self.decide_behavior_without_ai(signal);
         }
 
+        if verdict.verification_missing() {
+            return self.review_without_sanction(signal);
+        }
+
         if signal.trigger_type == BehaviorTriggerType::AccountTakeover {
             let matching_high_damage = verdict.analysis.category.is_high_damage()
                 && verdict.verification.category.is_high_damage()
@@ -208,8 +212,19 @@ impl ActionPolicy {
                 timeout_minutes: self.config.timeout_minutes,
             };
         }
-        PolicyDecision::Proposal {
-            timeout_minutes: self.config.behavior_proposal_timeout_minutes,
+        self.review_without_sanction(signal)
+    }
+
+    fn review_without_sanction(&self, signal: &BehaviorSignal) -> PolicyDecision {
+        if matches!(
+            signal.trigger_type,
+            BehaviorTriggerType::AccountTakeover | BehaviorTriggerType::BurstRate
+        ) {
+            PolicyDecision::Proposal {
+                timeout_minutes: self.config.behavior_proposal_timeout_minutes,
+            }
+        } else {
+            PolicyDecision::Ignore
         }
     }
 }
@@ -569,6 +584,80 @@ mod tests {
             ),
             PolicyDecision::Ignore
         );
+    }
+
+    fn verifier_failed(category: ModerationCategory) -> ModerationVerdict {
+        let mut failed = verdict_with_confidence(category, 0.9, 0.0);
+        failed.verification = parse_verification_decision(None, failed.analysis.category.clone());
+        failed
+    }
+
+    #[test]
+    fn failed_verifier_sanctions_only_when_the_analyzer_saw_high_damage() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let strong = takeover_in_channels(&[1, 2, 3], false);
+        let timeout = PolicyDecision::AutoExecute {
+            action: ModerationAction::Timeout,
+            timeout_minutes: 1440,
+        };
+        let review = PolicyDecision::Proposal {
+            timeout_minutes: 60,
+        };
+
+        let scam = verifier_failed(ModerationCategory::Scam);
+        assert!(scam.verification.is_unavailable());
+        assert_eq!(policy.decide_combined(Some(&scam), Some(&strong)), timeout);
+
+        let other = verifier_failed(ModerationCategory::Other);
+        assert!(other.verification_missing());
+        assert!(!other.ai_unavailable());
+        assert_eq!(policy.decide_combined(Some(&other), Some(&strong)), review);
+
+        let harmless = verifier_failed(ModerationCategory::GameRelatedOk);
+        assert_eq!(
+            policy.decide_combined(Some(&harmless), Some(&strong)),
+            PolicyDecision::Ignore
+        );
+
+        assert_eq!(
+            policy.decide_combined(Some(&unavailable_verdict()), Some(&strong)),
+            timeout
+        );
+    }
+
+    #[test]
+    fn outage_proposes_only_for_burst_and_takeover_signals() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let unavailable = unavailable_verdict();
+        let other = verifier_failed(ModerationCategory::Other);
+        for trigger in [
+            BehaviorTriggerType::Keyword,
+            BehaviorTriggerType::ImageMultichannel,
+            BehaviorTriggerType::YoungAccountBurst,
+            BehaviorTriggerType::ForeignInvite,
+        ] {
+            let signal = behavior_signal(trigger, BehaviorActionHint::Proposal, false);
+            for verdict in [&unavailable, &other] {
+                assert_eq!(
+                    policy.decide_combined(Some(verdict), Some(&signal)),
+                    PolicyDecision::Ignore,
+                    "{trigger:?}"
+                );
+            }
+        }
+        let burst = behavior_signal(
+            BehaviorTriggerType::BurstRate,
+            BehaviorActionHint::Proposal,
+            false,
+        );
+        for verdict in [&unavailable, &other] {
+            assert_eq!(
+                policy.decide_combined(Some(verdict), Some(&burst)),
+                PolicyDecision::Proposal {
+                    timeout_minutes: 60
+                }
+            );
+        }
     }
 
     #[test]

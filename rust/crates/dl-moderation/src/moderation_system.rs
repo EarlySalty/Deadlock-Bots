@@ -21,6 +21,7 @@ use crate::ReviewOutcome;
 
 const FOREIGN_INVITE_NOTICE: &str = "Fremde Discord-Einladungen sind hier nicht erlaubt.";
 const HEURISTIC_DECISION_REASON: &str = "KI nicht erreichbar, Heuristik entschieden";
+const UNVERIFIED_REVIEW_REASON: &str = "Prüf-KI nicht erreichbar, nur zur Sichtung";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModerationSystemConfig {
@@ -864,6 +865,8 @@ fn policy_source_label(source: Option<PolicyDecisionSource>) -> &'static str {
 fn mark_heuristic_decision(mut verdict: ModerationVerdict) -> ModerationVerdict {
     if verdict.ai_unavailable() {
         verdict.verification.reason = HEURISTIC_DECISION_REASON.to_string();
+    } else if verdict.verification_missing() {
+        verdict.verification.reason = UNVERIFIED_REVIEW_REASON.to_string();
     }
     verdict
 }

@@ -63,6 +63,14 @@ impl ContentVerifier {
         let raw = self
             .request(input, prompt, BEHAVIOR_VERIFIER_SYSTEM_PROMPT)
             .await;
+        if raw.is_none() {
+            tracing::error!(
+                input = %input.trigger_preview(),
+                behavior_trigger,
+                model = %self.config.model,
+                "Moderation: Verifier ohne Provider-Antwort"
+            );
+        }
         parse_verification_decision(raw.as_deref(), analysis.category.clone())
     }
 
