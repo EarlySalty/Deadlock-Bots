@@ -2505,6 +2505,17 @@ transparency_enabled=false
             assert!(!source.contains(legacy), "Aktiver Altpfad: {legacy}");
         }
         assert!(source.contains("discord_brain_answerer("));
+        assert_eq!(source.matches("discord_brain_answerer(").count(), 3);
+        assert_eq!(source.matches("community_brain_for_answers(").count(), 2);
+        for gated in [
+            "PrivacyGatedAnswerer::wrap(\n        community_brain_for_answers(",
+            "PrivacyGatedAnswerer::wrap(\n                discord_brain_answerer(",
+        ] {
+            assert!(
+                source.contains(gated),
+                "Brain ohne Datenschutz-Sperre: {gated}"
+            );
+        }
         assert!(source.contains("secret_value(\"DISCORD_BRAIN_CLIENT_TOKEN\")"));
         assert!(!source.contains("SharedBrainAnswerer"));
         assert!(source.contains("passive_help::PassiveHelpResponder::new("));

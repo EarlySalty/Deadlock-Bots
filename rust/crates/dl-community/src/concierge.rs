@@ -9201,7 +9201,7 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn tour_frage_optout_bleibt_stateless_ohne_persistenz() {
+    async fn tour_frage_nach_optout_bekommt_nur_den_hinweis_ohne_brain() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
@@ -9216,8 +9216,13 @@ mod tests {
         .await;
         let config = test_config(true, &[]);
         let port = mock_port();
-        let concierge =
-            Concierge::brain_only(db.pool().clone(), port.clone(), config, brain.clone());
+        let gated = crate::brain_privacy::PrivacyGatedAnswerer::wrap(
+            brain.clone(),
+            Arc::new(crate::brain_privacy::PgBrainPrivacyGate::new(
+                db.pool().clone(),
+            )),
+        );
+        let concierge = Concierge::brain_only(db.pool().clone(), port.clone(), config, gated);
 
         let outcome = concierge
             .answer_tour_dm_question(
@@ -9231,6 +9236,11 @@ mod tests {
         server.await.expect("knowledge server");
 
         assert_eq!(outcome, ConciergeAnswerOutcome::PrivacyStateless);
+        assert_eq!(brain.call_count(), 0);
+        assert_eq!(
+            sent_v2_content(&port.sent_channel_v2.lock().unwrap()[0]),
+            dl_brain::BRAIN_OPTED_OUT_TEXT
+        );
         let conversations = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM bot.concierge_conversations WHERE user_id = 9900003",
         )

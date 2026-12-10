@@ -1671,6 +1671,9 @@ impl InteractionHandler for BrainHandler {
         else {
             return brain_ephemeral_reply(dl_brain::BRAIN_TIMEOUT_TEXT);
         };
+        if outcome == dl_brain::BrainOutcome::OptedOut {
+            return brain_ephemeral_reply(BRAIN_OPTED_OUT);
+        }
         let fallback = brain_failure_text(&outcome);
         match self.public_bodies_for_outcome(&question, outcome).pop() {
             Some(body) => brain_bridge_reply_from_body(body, false),
