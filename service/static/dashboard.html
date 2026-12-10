@@ -4,9 +4,6 @@
     <meta charset="utf-8">
     <title>Discord-Verwaltung · Deutsche Deadlock Community</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js" integrity="sha384-Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3" crossorigin="anonymous"></script>
     <style>
         :root {
@@ -2365,7 +2362,8 @@
             }
         }
         @media (min-width: 1250px) {
-            .scrim-block-card, .scrim-manual-card {
+            .scrim-grid > .scrim-block-card,
+            .scrim-grid > .scrim-manual-card {
                 width: calc(50% - 8px);
             }
         }
@@ -3684,8 +3682,8 @@
 <script>
     const DASHBOARD_CHART_THEME = Object.freeze({
         text: '#e8e5dd', ticks: '#c8c5bd', grid: 'rgba(255,255,255,0.14)',
-        tooltip: '#202126', tooltipText: '#f5f2eb', surface: '#121212',
-        font: '"Inter", "Manrope", "Segoe UI", system-ui, sans-serif',
+        tooltip: '#202126', tooltipText: '#f5f2eb', surface: '#111216',
+        font: 'system-ui, -apple-system, "Segoe UI", sans-serif',
     });
     const DASHBOARD_CHART_COLORS = Object.freeze({
         blue: '#00D9FF', orange: '#E8A33D', teal: '#43B581',

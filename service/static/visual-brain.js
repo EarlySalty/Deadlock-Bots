@@ -451,7 +451,7 @@
                     font: {
                         color: '#f2eee6',
                         size: cluster ? 15 : 13,
-                        face: 'Inter, system-ui, sans-serif',
+                        face: 'system-ui',
                         vadjust: -6,
                         strokeWidth: 5,
                         strokeColor: '#0d0d0d'
