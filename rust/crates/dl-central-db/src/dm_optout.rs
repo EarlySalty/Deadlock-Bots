@@ -129,20 +129,42 @@ async fn lock(tx: &mut Transaction<'_, Postgres>, user_id: i64) -> Result<(), Ce
         .await?;
     Ok(())
 }
+#[derive(Clone, Copy)]
+enum Suppression {
+    DmOrPrivacy,
+    DmOnly,
+}
+
+impl Suppression {
+    fn query(self) -> &'static str {
+        match self {
+            Suppression::DmOrPrivacy => "SELECT core.dm_suppression_lookup($1,$2,$3)",
+            Suppression::DmOnly => "SELECT core.dm_optout_lookup($1,$2,$3)",
+        }
+    }
+}
+
 async fn lookup(
     tx: &mut Transaction<'_, Postgres>,
     user_id: i64,
     keys: &SuppressionKeys,
 ) -> Result<bool, CentralDbError> {
+    lookup_scope(tx, user_id, keys, Suppression::DmOrPrivacy).await
+}
+
+async fn lookup_scope(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: i64,
+    keys: &SuppressionKeys,
+    scope: Suppression,
+) -> Result<bool, CentralDbError> {
     let (versions, tags) = keys.tags(user_id);
-    Ok(
-        sqlx::query_scalar("SELECT core.dm_suppression_lookup($1,$2,$3)")
-            .bind(user_id)
-            .bind(versions)
-            .bind(tags)
-            .fetch_one(&mut **tx)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(scope.query())
+        .bind(user_id)
+        .bind(versions)
+        .bind(tags)
+        .fetch_one(&mut **tx)
+        .await?)
 }
 pub async fn lookup_dm_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
@@ -165,11 +187,24 @@ pub async fn claim_dm_send(
     pool: &PgPool,
     user_id: u64,
 ) -> Result<Option<Transaction<'static, Postgres>>, CentralDbError> {
+    claim(pool, user_id, Suppression::DmOrPrivacy).await
+}
+pub async fn claim_requested_dm_send(
+    pool: &PgPool,
+    user_id: u64,
+) -> Result<Option<Transaction<'static, Postgres>>, CentralDbError> {
+    claim(pool, user_id, Suppression::DmOnly).await
+}
+async fn claim(
+    pool: &PgPool,
+    user_id: u64,
+    scope: Suppression,
+) -> Result<Option<Transaction<'static, Postgres>>, CentralDbError> {
     let user_id = db_user_id(user_id)?;
     let keys = KEYS.get().ok_or_else(unavailable)?;
     let mut tx = pool.begin().await?;
     lock(&mut tx, user_id).await?;
-    if lookup(&mut tx, user_id, keys).await? {
+    if lookup_scope(&mut tx, user_id, keys, scope).await? {
         return Ok(None);
     }
     Ok(Some(tx))

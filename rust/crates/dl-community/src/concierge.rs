@@ -1551,6 +1551,11 @@ enum SteckbriefPostOutcome {
 pub trait ConciergePort: Send + Sync {
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
     async fn send_dm_v2(&self, user_id: u64, body: Map<String, Value>) -> ConciergeDmDelivery;
+    async fn send_privacy_notice_dm(
+        &self,
+        user_id: u64,
+        body: Map<String, Value>,
+    ) -> ConciergeDmDelivery;
     async fn create_private_channel(
         &self,
         guild_id: u64,
@@ -3711,8 +3716,10 @@ impl Concierge {
         }
         let delivery = tokio::time::timeout(
             self.privacy_notices().dm_timeout(),
-            self.port
-                .send_dm_v2(user_id, v2_body(dl_brain::BRAIN_OPTED_OUT_TEXT, Vec::new())),
+            self.port.send_privacy_notice_dm(
+                user_id,
+                v2_body(dl_brain::BRAIN_OPTED_OUT_TEXT, Vec::new()),
+            ),
         )
         .await;
         let sent = matches!(delivery, Ok(ConciergeDmDelivery::Sent { .. }));
@@ -8744,6 +8751,10 @@ mod tests {
         dm_attempts: std::sync::Mutex<Vec<u64>>,
         sent_dm_v2: std::sync::Mutex<Vec<u64>>,
         sent_dm_v2_bodies: std::sync::Mutex<Vec<CapturedDm>>,
+        privacy_hidden: std::sync::Mutex<HashSet<u64>>,
+        dm_opted_out: std::sync::Mutex<HashSet<u64>>,
+        notice_dm_attempts: std::sync::Mutex<Vec<u64>>,
+        sent_notice_dms: std::sync::Mutex<Vec<CapturedDm>>,
         edited_channels: std::sync::Mutex<Vec<CapturedEdit>>,
         pinned_messages: std::sync::Mutex<Vec<(u64, u64)>>,
         missing_messages: std::sync::Mutex<HashSet<(u64, u64)>>,
@@ -8800,6 +8811,11 @@ mod tests {
 
         async fn send_dm_v2(&self, user_id: u64, body: Map<String, Value>) -> ConciergeDmDelivery {
             self.dm_attempts.lock().unwrap().push(user_id);
+            if self.privacy_hidden.lock().unwrap().contains(&user_id)
+                || self.dm_opted_out.lock().unwrap().contains(&user_id)
+            {
+                return ConciergeDmDelivery::OptedOut;
+            }
             self.sent_dm_v2_bodies.lock().unwrap().push((user_id, body));
             self.wait_at_port_gate().await;
             if *self.dm_cannot_send.lock().unwrap() {
@@ -8809,6 +8825,25 @@ mod tests {
                 return ConciergeDmDelivery::Failed("dm transport failed".to_string());
             }
             self.sent_dm_v2.lock().unwrap().push(user_id);
+            ConciergeDmDelivery::Sent {
+                channel_id: 1,
+                message_id: 1,
+            }
+        }
+
+        async fn send_privacy_notice_dm(
+            &self,
+            user_id: u64,
+            body: Map<String, Value>,
+        ) -> ConciergeDmDelivery {
+            self.notice_dm_attempts.lock().unwrap().push(user_id);
+            if self.dm_opted_out.lock().unwrap().contains(&user_id) {
+                return ConciergeDmDelivery::OptedOut;
+            }
+            if *self.dm_fails.lock().unwrap() {
+                return ConciergeDmDelivery::Failed("dm transport failed".to_string());
+            }
+            self.sent_notice_dms.lock().unwrap().push((user_id, body));
             ConciergeDmDelivery::Sent {
                 channel_id: 1,
                 message_id: 1,
@@ -9386,6 +9421,7 @@ mod tests {
             ),
         );
         let concierge = Concierge::brain_only(lazy_pool(), port.clone(), config, gated);
+        port.privacy_hidden.lock().unwrap().insert(42);
         (concierge, port, brain, guild_id)
     }
 
@@ -9411,11 +9447,36 @@ mod tests {
 
         assert_eq!(brain.call_count(), 0);
         assert!(port.sent_channel_v2.lock().unwrap().is_empty());
-        let dms = port.sent_dm_v2_bodies.lock().unwrap();
+        assert!(port.dm_attempts.lock().unwrap().is_empty());
+        let dms = port.sent_notice_dms.lock().unwrap();
         assert_eq!(dms.len(), 1);
         assert_eq!(dms[0].0, 42);
         assert_eq!(sent_v2_content(&dms[0].1), dl_brain::BRAIN_OPTED_OUT_TEXT);
         assert!(!notices.claim_today(42));
+    }
+
+    #[tokio::test]
+    async fn optout_hinweis_respektiert_den_globalen_dm_optout() {
+        let (concierge, port, brain, guild_id) = privacy_gated_concierge(Ok(true));
+        port.dm_opted_out.lock().unwrap().insert(42);
+        for _ in 0..2 {
+            assert!(
+                concierge
+                    .handle_user_message(
+                        SERVER_BOT_FRAGEN_CHANNEL_ID,
+                        Some(guild_id),
+                        42,
+                        "Wo stehen die Regeln?",
+                    )
+                    .await
+            );
+        }
+
+        assert_eq!(brain.call_count(), 0);
+        assert!(port.sent_channel_v2.lock().unwrap().is_empty());
+        assert!(port.dm_attempts.lock().unwrap().is_empty());
+        assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
+        assert!(port.sent_notice_dms.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -9443,7 +9504,8 @@ mod tests {
 
         assert_eq!(brain.call_count(), 0);
         assert!(port.sent_channel_v2.lock().unwrap().is_empty());
-        assert_eq!(*port.dm_attempts.lock().unwrap(), vec![42]);
+        assert!(port.dm_attempts.lock().unwrap().is_empty());
+        assert_eq!(*port.notice_dm_attempts.lock().unwrap(), vec![42]);
     }
 
     #[tokio::test]

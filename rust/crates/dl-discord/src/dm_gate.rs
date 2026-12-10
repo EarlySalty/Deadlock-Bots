@@ -154,6 +154,17 @@ pub async fn check_dm_allowed(
     }
 }
 
+pub async fn claim_requested_reply(
+    pool: Option<&PgPool>,
+    user_id: u64,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, DmError> {
+    let pool = pool.ok_or_else(|| DmError::GateUnavailable("DM suppression unavailable".into()))?;
+    dl_central_db::dm_optout::claim_requested_dm_send(pool, user_id)
+        .await
+        .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
+        .ok_or(DmError::OptedOut)
+}
+
 impl DiscordAdapter {
     pub fn link_dm_gate(&self, pool: PgPool) {
         let _ = self.dm_gate.set(pool);
@@ -191,6 +202,21 @@ impl DiscordAdapter {
                 .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
                 .ok_or(DmError::OptedOut)?,
         ))
+    }
+
+    pub async fn deliver_requested_reply_dm(
+        &self,
+        user_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<DmDelivery, DmError> {
+        let channel_id = self.open_dm_channel(user_id, DmIntent::Reply).await?;
+        let claim = claim_requested_reply(self.dm_gate.get(), user_id).await?;
+        let message = self.http.send_message(channel_id, Vec::new(), body).await?;
+        drop(claim);
+        Ok(DmDelivery {
+            channel_id: channel_id.get(),
+            message_id: message.id.get(),
+        })
     }
 
     pub async fn deliver_dm(

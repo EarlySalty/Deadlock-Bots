@@ -710,7 +710,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         user_id: u64,
         body: &Map<String, Value>,
     ) -> Result<(), String> {
-        self.deliver_dm(user_id, DmIntent::Proactive("brain_privacy_notice"), body)
+        self.deliver_requested_reply_dm(user_id, body)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -3580,6 +3580,30 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 message_id,
             },
             Err(err) if is_discord_cannot_send_messages(&err) => {
+                ConciergeDmDelivery::CannotSend50007
+            }
+            Err(err) => ConciergeDmDelivery::Failed(err.to_string()),
+        }
+    }
+
+    async fn send_privacy_notice_dm(
+        &self,
+        user_id: u64,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> dl_community::concierge::ConciergeDmDelivery {
+        use dl_community::concierge::ConciergeDmDelivery;
+
+        match self
+            .adapter
+            .deliver_requested_reply_dm(user_id, &body)
+            .await
+        {
+            Ok(delivery) => ConciergeDmDelivery::Sent {
+                channel_id: delivery.channel_id,
+                message_id: delivery.message_id,
+            },
+            Err(DmError::OptedOut) => ConciergeDmDelivery::OptedOut,
+            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
                 ConciergeDmDelivery::CannotSend50007
             }
             Err(err) => ConciergeDmDelivery::Failed(err.to_string()),
@@ -6818,6 +6842,34 @@ mod tests {
         assert_eq!(brain_v2_text(&sent[0].2), dl_brain::BRAIN_OPTED_OUT_TEXT);
         assert!(direct.notice_dms.lock().await.is_empty());
         assert_eq!(answerer.calls.lock().await.len(), 1);
+    }
+
+    fn production_fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("Funktion fehlt: {signature}"));
+        let rest = &source[start..];
+        let end = rest.find("\n    }\n").expect("Funktionsende");
+        &rest[..end]
+    }
+
+    #[test]
+    fn optout_hinweise_laufen_ueber_den_antwort_dm_und_nicht_proaktiv() {
+        let source = include_str!("modglue.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("Quelldatei enthält Produktionsbereich");
+        for signature in [
+            "    async fn privacy_notice_dm(\n        &self,\n        user_id: u64,\n        body: &Map<String, Value>,\n    ) -> Result<(), String> {\n",
+            "    async fn send_privacy_notice_dm(\n        &self,",
+        ] {
+            let body = production_fn_body(source, signature);
+            assert!(
+                body.contains(".deliver_requested_reply_dm(user_id,"),
+                "Hinweis-DM ohne Antwort-Gate: {signature}"
+            );
+            assert!(!body.contains("Proactive"), "Hinweis-DM proaktiv: {signature}");
+        }
     }
 
     #[tokio::test]

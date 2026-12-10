@@ -79,7 +79,7 @@ fn optout_button_is_attached_once() {
 #[cfg(feature = "testing")]
 mod db {
     use dl_central_db::testing::test_pool;
-    use dl_discord::dm_gate::{check_dm_allowed, DmError, DmIntent};
+    use dl_discord::dm_gate::{check_dm_allowed, claim_requested_reply, DmError, DmIntent};
 
     async fn setup_keys(pool: &sqlx::PgPool) {
         static INIT: std::sync::Once = std::sync::Once::new();
@@ -153,6 +153,79 @@ mod db {
         assert!(matches!(
             check_dm_allowed(Some(pool), other, DmIntent::Proactive("router_intro")).await,
             Err(DmError::OptedOut)
+        ));
+    }
+
+    async fn requested_reply_allowed(pool: &sqlx::PgPool, user_id: u64) -> bool {
+        match claim_requested_reply(Some(pool), user_id).await {
+            Ok(claim) => {
+                drop(claim);
+                true
+            }
+            Err(DmError::OptedOut) => false,
+            Err(err) => panic!("requested reply gate failed: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_hidden_members_get_requested_replies_unless_they_stopped_dms() {
+        if !has_dsn() {
+            eprintln!(
+                "skipping: CENTRAL_TEST_DSN, DATABASE_URL or DEADLOCK_CENTRAL_DSN is required"
+            );
+            return;
+        }
+        let db = test_pool().await.expect("create migrated test pool");
+        let pool = db.pool();
+        setup_keys(pool).await;
+        let opted_out_member = 5_101_u64;
+        let deleted_member = 5_102_u64;
+        let stopped_dms = 5_103_u64;
+        let feature_stop = 5_104_u64;
+        let ordinary = 5_105_u64;
+
+        for user_id in [opted_out_member, stopped_dms, feature_stop] {
+            exec(
+                pool,
+                "INSERT INTO core.user_privacy(user_id, opted_out, reason) VALUES($1, TRUE, 'test')",
+                user_id,
+            )
+            .await;
+        }
+        exec(
+            pool,
+            "INSERT INTO core.user_privacy(user_id, opted_out, deleted_at, reason) VALUES($1, TRUE, now(), 'test')",
+            deleted_member,
+        )
+        .await;
+        dl_central_db::set_dm_opted_out(pool, stopped_dms, "dm_optout_button")
+            .await
+            .expect("button opt-out");
+        sqlx::query(
+            "INSERT INTO bot.kv_store (ns, k, v) VALUES ('solo_lfg_never_ask', $1, 'true')",
+        )
+        .bind(feature_stop.to_string())
+        .execute(pool)
+        .await
+        .expect("feature opt-out");
+
+        for user_id in [opted_out_member, deleted_member, stopped_dms, feature_stop] {
+            assert!(
+                matches!(
+                    check_dm_allowed(Some(pool), user_id, DmIntent::Proactive("brain")).await,
+                    Err(DmError::OptedOut)
+                ),
+                "proactive DM to hidden member {user_id}"
+            );
+        }
+        assert!(requested_reply_allowed(pool, opted_out_member).await);
+        assert!(requested_reply_allowed(pool, deleted_member).await);
+        assert!(requested_reply_allowed(pool, ordinary).await);
+        assert!(!requested_reply_allowed(pool, stopped_dms).await);
+        assert!(!requested_reply_allowed(pool, feature_stop).await);
+        assert!(matches!(
+            claim_requested_reply(None, opted_out_member).await,
+            Err(DmError::GateUnavailable(_))
         ));
     }
 
