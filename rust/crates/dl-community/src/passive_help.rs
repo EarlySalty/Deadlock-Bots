@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,6 +12,11 @@ use tokio::sync::Mutex;
 
 use crate::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use crate::voice_change_hint::VoiceHintReplyPort;
+
+#[async_trait::async_trait]
+pub trait ReadableChannels: Send + Sync {
+    async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
+}
 
 const CONTEXT_AGE: Duration = Duration::from_secs(5 * 60);
 const REPLY_GAP: Duration = Duration::from_secs(90);
@@ -38,6 +43,7 @@ pub struct PassiveHelpResponder {
     command_prefix: String,
     brain: Arc<dyn AiAnswerer>,
     port: Arc<dyn VoiceHintReplyPort>,
+    readable: Arc<dyn ReadableChannels>,
     state: Mutex<State>,
     admission: tokio::sync::Semaphore,
     timeout: Duration,
@@ -71,6 +77,7 @@ impl PassiveHelpResponder {
         command_prefix: String,
         brain: Arc<dyn AiAnswerer>,
         port: Arc<dyn VoiceHintReplyPort>,
+        readable: Arc<dyn ReadableChannels>,
         timeout: Duration,
         owners: Arc<BrainReplyOwners>,
     ) -> Self {
@@ -79,6 +86,7 @@ impl PassiveHelpResponder {
             command_prefix,
             brain,
             port,
+            readable,
             state: Mutex::new(State::default()),
             admission: tokio::sync::Semaphore::new(1),
             timeout,
@@ -193,6 +201,14 @@ impl PassiveHelpResponder {
                 return;
             }
         }
+        let readable_channel_ids = match event.guild_id {
+            Some(guild_id) => {
+                self.readable
+                    .readable_channel_ids(guild_id, event.author_id)
+                    .await
+            }
+            None => BTreeSet::new(),
+        };
         let request = DiscordConversationRequest {
             user_id: event.author_id,
             channel_id: event.channel_id,
@@ -200,6 +216,7 @@ impl PassiveHelpResponder {
             task: DiscordConversation::PassiveHelp {
                 message: content.to_string(),
                 recent_messages,
+                readable_channel_ids,
             },
             images: dl_brain::AttachedImages::new(
                 event.channel_id,
@@ -393,6 +410,13 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl ReadableChannels for Port {
+        async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
+            BTreeSet::from([7, 8])
+        }
+    }
+
     fn responder(brain: Arc<ScriptedBrain>) -> (PassiveHelpResponder, Arc<Port>) {
         let port = Arc::new(Port::default());
         let owners = BrainReplyOwners::new();
@@ -400,6 +424,7 @@ mod tests {
             123,
             "!".into(),
             brain,
+            port.clone(),
             port.clone(),
             Duration::from_secs(55),
             owners.clone(),
@@ -476,6 +501,7 @@ mod tests {
             123,
             "!".into(),
             brain.clone(),
+            port.clone(),
             port.clone(),
             Duration::from_secs(55),
             owners.clone(),
@@ -561,11 +587,14 @@ mod tests {
         assert_eq!(brain.call_count(), 1);
         let requests = brain.requests.lock().expect("requests");
         let dl_brain::DiscordConversation::PassiveHelp {
-            recent_messages, ..
+            recent_messages,
+            readable_channel_ids,
+            ..
         } = &requests[0].task
         else {
             panic!("Passive Hilfe erwartet");
         };
+        assert_eq!(readable_channel_ids, &BTreeSet::from([7, 8]));
         assert!(recent_messages
             .iter()
             .any(|line| line.text == "server call?"));

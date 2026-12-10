@@ -3378,6 +3378,21 @@ pub struct ConciergeGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
 
+pub struct MemberReadableChannels {
+    pub adapter: Arc<DiscordAdapter>,
+}
+
+#[async_trait::async_trait]
+impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
+    async fn readable_channel_ids(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> std::collections::BTreeSet<u64> {
+        member_readable_channel_ids(&self.adapter, guild_id, user_id)
+    }
+}
+
 #[async_trait::async_trait]
 impl dl_community::concierge::ConciergePort for ConciergeGlue {
     async fn readable_channel_ids(

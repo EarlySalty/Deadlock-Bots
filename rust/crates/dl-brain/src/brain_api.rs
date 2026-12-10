@@ -112,6 +112,7 @@ impl BrainApiAnswerer {
         user_id: u64,
         task: &crate::DiscordAnswerTask,
         dialog: &crate::UserDialog,
+        readable_channel_ids: &BTreeSet<u64>,
     ) -> Result<BrainOutcome, BrainError> {
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == 0 {
             return Err(classified_backend_error("anfrage"));
@@ -123,7 +124,17 @@ impl BrainApiAnswerer {
                 .await
                 .map_err(|_| backend_error())?;
             let query = self.query(question)?;
-            let response = if dialog.is_empty() {
+            let response = if !readable_channel_ids.is_empty() {
+                self.client
+                    .answer_discord_task_scoped(
+                        &query,
+                        user_id,
+                        task,
+                        (dialog.questions(), dialog.answers()),
+                        &bounded_readable(readable_channel_ids),
+                    )
+                    .await
+            } else if dialog.is_empty() {
                 self.client.answer_discord_task(&query, user_id, task).await
             } else {
                 self.client
@@ -366,10 +377,11 @@ fn conversation_task(
         DiscordConversation::PassiveHelp {
             message,
             recent_messages,
+            readable_channel_ids,
         } => ConversationTask::DiscordPassiveHelp {
             message: message.clone(),
             recent_messages: bounded_chat(recent_messages),
-            readable_channel_ids: BTreeSet::new(),
+            readable_channel_ids: bounded_readable(readable_channel_ids),
             images,
         },
         DiscordConversation::VoiceHint { message } => ConversationTask::DiscordVoiceHint {
@@ -756,6 +768,36 @@ impl AiAnswerer for BrainApiAnswerer {
         .await
     }
 
+    async fn answer_discord_task_within(
+        &self,
+        question: &str,
+        user_id: u64,
+        task: &crate::DiscordAnswerTask,
+        readable_channel_ids: &BTreeSet<u64>,
+    ) -> Result<BrainOutcome, BrainError> {
+        if !task.valid() {
+            return Err(classified_backend_error("anfrage"));
+        }
+        if task.capability != crate::DiscordAnswerCapability::Ticket {
+            return self
+                .answer_discord_task_with_history(
+                    question,
+                    user_id,
+                    task,
+                    &crate::UserDialog::default(),
+                )
+                .await;
+        }
+        self.answer_ticket(
+            question,
+            user_id,
+            task,
+            &crate::UserDialog::default(),
+            readable_channel_ids,
+        )
+        .await
+    }
+
     async fn answer_discord_task_with_history(
         &self,
         question: &str,
@@ -767,7 +809,9 @@ impl AiAnswerer for BrainApiAnswerer {
             return Err(classified_backend_error("anfrage"));
         }
         if task.capability == crate::DiscordAnswerCapability::Ticket {
-            return self.answer_ticket(question, user_id, task, dialog).await;
+            return self
+                .answer_ticket(question, user_id, task, dialog, &BTreeSet::new())
+                .await;
         }
         self.answer_query(
             question,
@@ -1128,6 +1172,7 @@ mod tests {
             DiscordConversation::PassiveHelp {
                 message: "Frage".into(),
                 recent_messages,
+                readable_channel_ids: (1..=1500).collect(),
             },
         ];
         for task in &tasks {
@@ -1635,6 +1680,60 @@ mod tests {
                 headers.contains("x-discord-read-access: disabled"),
                 reads_disabled
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn ticket_answers_carry_the_askers_readable_channels() {
+        for (readable, sent) in [(BTreeSet::from([7, 8]), true), (BTreeSet::new(), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
+            let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("Testanfrage");
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let read = stream.read(&mut chunk).expect("Testanfrage lesen");
+                    if read == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                String::from_utf8_lossy(&seen).into_owned()
+            });
+            let answerer = BrainApiAnswerer::new(
+                &endpoint,
+                "fixture-brain-bearer",
+                Duration::from_secs(3),
+                "discord-ticket".into(),
+                BTreeSet::from(["bot.public".into()]),
+            )
+            .expect("Testconsumer");
+            let _ = answerer
+                .answer_discord_task_within(
+                    "Was gilt hier?",
+                    3,
+                    &crate::DiscordAnswerTask {
+                        capability: crate::DiscordAnswerCapability::Ticket,
+                        channel_id: 10,
+                    },
+                    &readable,
+                )
+                .await;
+            let request = server.join().expect("Testserver");
+            assert!(request.starts_with("POST /v1/task "), "{request}");
+            assert_eq!(request.contains("\"readable_channel_ids\":[7,8]"), sent);
         }
     }
 

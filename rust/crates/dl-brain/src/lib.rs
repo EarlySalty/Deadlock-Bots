@@ -73,6 +73,7 @@ pub enum DiscordConversation {
     PassiveHelp {
         message: String,
         recent_messages: Vec<ChatEntry>,
+        readable_channel_ids: BTreeSet<u64>,
     },
     VoiceHint {
         message: String,
@@ -270,6 +271,17 @@ pub trait AiAnswerer: Send + Sync {
         _task: &DiscordAnswerTask,
     ) -> Result<BrainOutcome, BrainError> {
         Err(BrainError::Backend("Bot-Aufgabe nicht verfügbar".into()))
+    }
+
+    async fn answer_discord_task_within(
+        &self,
+        question: &str,
+        user_id: u64,
+        task: &DiscordAnswerTask,
+        _readable_channel_ids: &BTreeSet<u64>,
+    ) -> Result<BrainOutcome, BrainError> {
+        self.answer_discord_task_with_history(question, user_id, task, &UserDialog::default())
+            .await
     }
 
     async fn answer(&self, question: &str) -> Result<BrainOutcome, BrainError>;

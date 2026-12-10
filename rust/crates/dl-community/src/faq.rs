@@ -786,22 +786,6 @@ impl FaqChat {
         })
     }
 
-    async fn asker_readable_channels(
-        &self,
-        user_id: u64,
-        channel_id: u64,
-        guild_id: u64,
-    ) -> BTreeSet<u64> {
-        if !self
-            .port
-            .private_faq_channel_owned_by_user(guild_id, channel_id, user_id)
-            .await
-        {
-            return BTreeSet::new();
-        }
-        self.port.readable_channel_ids(guild_id, user_id).await
-    }
-
     async fn lookup_bound(
         &self,
         question: &str,
@@ -811,9 +795,7 @@ impl FaqChat {
         history: Vec<dl_brain::DialogEntry>,
         images: &dl_brain::AttachedImages,
     ) -> KnowledgeLookup {
-        let readable_channel_ids = self
-            .asker_readable_channels(user_id, channel_id, guild_id)
-            .await;
+        let readable_channel_ids = self.port.readable_channel_ids(guild_id, user_id).await;
         let request = dl_brain::DiscordConversationRequest {
             user_id,
             channel_id,
@@ -843,19 +825,16 @@ impl FaqChat {
         question: &str,
         user_id: u64,
         channel_id: u64,
+        guild_id: u64,
     ) -> KnowledgeLookup {
         let task = dl_brain::DiscordAnswerTask {
             capability: dl_brain::DiscordAnswerCapability::Ticket,
             channel_id,
         };
+        let readable_channel_ids = self.port.readable_channel_ids(guild_id, user_id).await;
         match self
             .brain
-            .answer_discord_task_with_history(
-                question,
-                user_id,
-                &task,
-                &dl_brain::UserDialog::default(),
-            )
+            .answer_discord_task_within(question, user_id, &task, &readable_channel_ids)
             .await
         {
             Ok(dl_brain::BrainOutcome::Answer(text)) => KnowledgeLookup::Answer(KnowledgeAnswer {
@@ -920,7 +899,7 @@ impl FaqChat {
 
     async fn evaluate_ticket_opening(
         self: &Arc<Self>,
-        _guild_id: u64,
+        guild_id: u64,
         channel_id: u64,
         author_id: u64,
         shadow_channel_id: u64,
@@ -928,7 +907,8 @@ impl FaqChat {
     ) {
         let question_chars = question.chars().count();
         let outcome = ticket_auto_outcome_from_knowledge(
-            self.lookup_ticket(&question, author_id, channel_id).await,
+            self.lookup_ticket(&question, author_id, channel_id, guild_id)
+                .await,
         );
         if outcome.answer.is_none() {
             tracing::info!(channel_id, author_id, question_chars, verdict = %outcome.decision, "FAQ-Ticket: Brain hat keine belegte Antwort");
@@ -2519,7 +2499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn faq_sends_the_readable_set_only_in_the_askers_own_channel() {
+    async fn faq_sends_the_askers_readable_set_in_every_channel() {
         let brain = ScriptedBrain::answering("Antwort vom Brain");
         let faq = FaqChat::brain_only(lazy_pool(), ticket_port(), brain.clone());
         for (user_id, channel_id) in [(42, 100), (42, 101), (99, 100)] {
@@ -2546,10 +2526,7 @@ mod tests {
                 _ => panic!("FAQ-Aufgabe erwartet"),
             })
             .collect();
-        assert_eq!(
-            sets,
-            vec![BTreeSet::from([7, 8]), BTreeSet::new(), BTreeSet::new()]
-        );
+        assert_eq!(sets, vec![BTreeSet::from([7, 8]); 3]);
     }
 
     #[test]

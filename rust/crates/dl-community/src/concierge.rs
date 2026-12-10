@@ -5382,17 +5382,7 @@ impl Concierge {
     }
 
     async fn asker_readable_channels(&self, binding: &AnswerBinding<'_>) -> BTreeSet<u64> {
-        let guild_id = match binding.guild_id {
-            None => self.config.main_guild_id,
-            Some(guild_id)
-                if self
-                    .verified_private_fallback(guild_id, binding.channel_id, binding.user_id)
-                    .await =>
-            {
-                guild_id
-            }
-            Some(_) => return BTreeSet::new(),
-        };
+        let guild_id = binding.guild_id.unwrap_or(self.config.main_guild_id);
         self.port
             .readable_channel_ids(guild_id, binding.user_id)
             .await
@@ -8456,8 +8446,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverified_guild_channels_carry_no_readable_channels() {
-        for (guild_id, expected) in [(None, BTreeSet::from([7, 8])), (Some(1), BTreeSet::new())] {
+    async fn every_binding_carries_the_askers_readable_channels() {
+        for (guild_id, expected) in [
+            (None, BTreeSet::from([7, 8])),
+            (Some(1), BTreeSet::from([7, 8])),
+        ] {
             let port = mock_port();
             *port.readable_channels.lock().unwrap() = BTreeSet::from([7, 8]);
             let brain = ScriptedBrain::answering("Antwort");

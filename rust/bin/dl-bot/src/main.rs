@@ -1275,6 +1275,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
                 community_brain.clone(),
                 adapter.clone(),
+                Arc::new(modglue::MemberReadableChannels {
+                    adapter: adapter.clone(),
+                }),
                 std::time::Duration::from_secs(operating.concierge.timeout_seconds),
                 brain_reply_owners.clone(),
             ))
