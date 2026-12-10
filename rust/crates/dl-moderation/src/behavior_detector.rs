@@ -242,6 +242,7 @@ impl BehaviorDetector {
         self: &Arc<Self>,
         guild_id: u64,
         event: &dl_discord::MessageEvent,
+        is_edit: bool,
     ) -> DetectOutcome {
         if !event.author_staff_status_known || event.author_is_staff {
             return DetectOutcome::Ignore;
@@ -250,7 +251,7 @@ impl BehaviorDetector {
         if self.in_cleanup(event.author_id, now).await {
             return DetectOutcome::Cleanup;
         }
-        let recent = self.record_recent(event, now).await;
+        let recent = self.record_recent(event, now, is_edit).await;
         let suppressed = self.suppressed_level(event.author_id, now).await;
         if !self.try_claim(event.author_id).await {
             return DetectOutcome::Ignore;
@@ -275,18 +276,24 @@ impl BehaviorDetector {
         &self,
         event: &dl_discord::MessageEvent,
         now: i64,
+        is_edit: bool,
     ) -> Vec<RecentMessage> {
         let mut history = self.history.lock().await;
         prune_history(&mut history, now, event.author_id);
         let recent = {
             let entry = history.entry(event.author_id).or_default();
-            let message = event_to_recent(event, now);
             match entry
                 .iter_mut()
-                .find(|known| known.message_id == message.message_id)
+                .find(|known| known.message_id == event.message_id)
             {
-                Some(known) => *known = message,
-                None => entry.push_back(message),
+                Some(known) => {
+                    let created_at = edit_timestamp(known, event, now);
+                    *known = event_to_recent(event, created_at);
+                }
+                None => entry.push_back(event_to_recent(
+                    event,
+                    first_seen_timestamp(event, now, is_edit),
+                )),
             }
             while entry.len() > HISTORY_MAX {
                 entry.pop_front();
@@ -504,11 +511,28 @@ fn takeover_signal(
     ))
 }
 
-fn event_to_recent(event: &dl_discord::MessageEvent, now: i64) -> RecentMessage {
+fn edit_timestamp(known: &RecentMessage, event: &dl_discord::MessageEvent, now: i64) -> i64 {
+    if event.image_attachment_count > known.image_count {
+        now
+    } else {
+        known.created_at
+    }
+}
+
+fn first_seen_timestamp(event: &dl_discord::MessageEvent, now: i64, is_edit: bool) -> i64 {
+    let posted_at = event.message_created_at.timestamp();
+    if is_edit && now - posted_at > BURST_WINDOW_SECONDS {
+        posted_at
+    } else {
+        now
+    }
+}
+
+fn event_to_recent(event: &dl_discord::MessageEvent, created_at: i64) -> RecentMessage {
     RecentMessage {
         channel_id: event.channel_id,
         message_id: event.message_id,
-        created_at: now,
+        created_at,
         content: event.content.clone(),
         attachment_count: event.attachment_count,
         image_count: event.image_attachment_count,
@@ -1011,12 +1035,12 @@ mod tests {
 
         assert_eq!(
             detector
-                .detect(1, &image_event(100, 10, 1000, created_at, joined_at))
+                .detect(1, &image_event(100, 10, 1000, created_at, joined_at), false)
                 .await,
             DetectOutcome::Ignore
         );
         let signal = detector
-            .detect(1, &image_event(100, 11, 1001, created_at, joined_at))
+            .detect(1, &image_event(100, 11, 1001, created_at, joined_at), false)
             .await
             .into_signal()
             .expect("takeover signal");
@@ -1028,7 +1052,7 @@ mod tests {
         assert_eq!(signal.evidence.image_count, 2);
         assert!(!signal.is_strong_takeover());
         let escalated = detector
-            .detect(1, &image_event(100, 12, 1002, created_at, joined_at))
+            .detect(1, &image_event(100, 12, 1002, created_at, joined_at), false)
             .await
             .into_signal()
             .expect("escalated takeover signal");
@@ -1036,14 +1060,14 @@ mod tests {
         assert_eq!(escalated.evidence.message_ids, vec![1000, 1001, 1002]);
         assert_eq!(
             detector
-                .detect(1, &image_event(100, 13, 1003, created_at, joined_at))
+                .detect(1, &image_event(100, 13, 1003, created_at, joined_at), false)
                 .await,
             DetectOutcome::Ignore
         );
         detector.arm_takeover_cleanup(100).await;
         assert_eq!(
             detector
-                .detect(1, &image_event(100, 14, 1004, created_at, joined_at))
+                .detect(1, &image_event(100, 14, 1004, created_at, joined_at), false)
                 .await,
             DetectOutcome::Cleanup
         );
@@ -1063,7 +1087,7 @@ mod tests {
             plain.image_attachment_count = 0;
             plain.image_attachment_urls.clear();
             plain.attachments.clear();
-            outcomes.push(detector.detect(1, &plain).await);
+            outcomes.push(detector.detect(1, &plain, false).await);
         }
         let burst = outcomes
             .pop()
@@ -1072,18 +1096,52 @@ mod tests {
         assert_eq!(burst.trigger_type, BehaviorTriggerType::BurstRate);
         assert_eq!(
             detector
-                .detect(1, &image_event(200, 20, 2000, created_at, joined_at))
+                .detect(1, &image_event(200, 20, 2000, created_at, joined_at), false)
                 .await,
             DetectOutcome::Ignore
         );
         let takeover = detector
-            .detect(1, &image_event(200, 21, 2001, created_at, joined_at))
+            .detect(1, &image_event(200, 21, 2001, created_at, joined_at), false)
             .await
             .into_signal()
             .expect("takeover after edits");
         assert_eq!(takeover.trigger_type, BehaviorTriggerType::AccountTakeover);
         assert_eq!(takeover.evidence.message_ids, vec![2000, 2001, 2002]);
         assert_eq!(takeover.evidence.image_count, 2);
+    }
+
+    #[tokio::test]
+    async fn edits_keep_the_posting_time_unless_they_add_images() {
+        let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
+        let now = chrono::Utc::now().timestamp();
+        let posted = image_event(300, 30, 3000, now - 400 * 24 * 3600, None);
+        detector.record_recent(&posted, now - 600, false).await;
+
+        let mut typo_fix = posted.clone();
+        typo_fix.content = "Slot frei".to_string();
+        let recent = detector.record_recent(&typo_fix, now, true).await;
+        assert_eq!(recent[0].created_at, now - 600);
+        assert_eq!(recent[0].content, "Slot frei");
+
+        let mut more_images = typo_fix.clone();
+        more_images.image_attachment_count = 2;
+        let recent = detector.record_recent(&more_images, now, true).await;
+        assert_eq!(recent[0].created_at, now);
+
+        let mut old_unknown = image_event(301, 31, 3100, now - 400 * 24 * 3600, None);
+        old_unknown.message_created_at =
+            chrono::DateTime::from_timestamp(now - 1800, 0).expect("timestamp");
+        let recent = detector.record_recent(&old_unknown, now, true).await;
+        assert_eq!(recent[0].created_at, now - 1800);
+
+        let fresh_unknown = image_event(302, 32, 3200, now - 400 * 24 * 3600, None);
+        let recent = detector.record_recent(&fresh_unknown, now, true).await;
+        assert_eq!(recent[0].created_at, now);
+
+        let mut delayed_create = image_event(303, 33, 3300, now - 400 * 24 * 3600, None);
+        delayed_create.message_created_at = old_unknown.message_created_at;
+        let recent = detector.record_recent(&delayed_create, now, false).await;
+        assert_eq!(recent[0].created_at, now);
     }
 
     #[tokio::test]
@@ -1107,6 +1165,7 @@ mod tests {
                         created_at,
                         joined_at,
                     ),
+                    false,
                 )
                 .await;
         }
@@ -1138,6 +1197,7 @@ mod tests {
                         created_at,
                         joined_at,
                     ),
+                    false,
                 )
                 .await;
         }
@@ -1167,6 +1227,7 @@ mod tests {
                         created_at,
                         joined_at,
                     ),
+                    false,
                 )
                 .await;
         }

@@ -162,7 +162,7 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
   - Tests: `answered_modality_wins_over_a_failed_one`,
     `failed_verifier_sanctions_only_when_the_analyzer_saw_high_damage`.
 - Befund 7 (Vorschlagsflut bei Keyword-Treffern im Ausfall): per Nutzerentscheidung beantwortet,
-  jeder Treffer bleibt ein Vorschlag. Test `outage_proposes_every_signal_including_a_keyword_hit`.
+  jeder Treffer bleibt ein Vorschlag. Test `missing_ai_verdict_proposes_every_signal_including_a_keyword_hit`.
   Der Verifier loggt einen Ausfall als ERROR (`content_verifier.rs`).
 - Startinventar-Test (`aiglue.rs`): erwartet für die zwei Gateway-Use-Cases keine
   Schlüsselwarnung mehr.
@@ -178,9 +178,9 @@ Ursachen: spec 2 (Modellwahl, Signalumfang), untested 1 (Teilausfall).
 - Befund 8: Datenschutztext in `assets/regelwerk_texts.toml` angepasst.
   Zwilling: der Button "Datenschutz" antwortet mit der Compile-Konstante
   `REGELWERK_SECTION_DATENSCHUTZ` (`dl-bot/src/serversync/regelwerk_publish.rs`), nicht mit der
-  TOML. Beide Texte sind gleich angepasst; der Fireworks-AVV-Link bleibt, weil weitere
-  KI-Funktionen des Bots weiter über Fireworks laufen. Ein AVV-Dokument für Anthropic liegt
-  nicht vor (offener Punkt für den Betreiber).
+  TOML. Beide Texte sind gleich angepasst (Runde 3: Test
+  `datenschutz_button_zeigt_denselben_text_wie_die_regelwerk_datei`). Ein AVV-Dokument für
+  Anthropic liegt nicht vor (offener Punkt für den Betreiber).
 
 ## Modellwahl Moderation (entschieden: Option A)
 
@@ -197,3 +197,63 @@ KI, bis die Abrechnung geklärt ist.
   und das Fireworks-Konto muss wieder laufen. Bis dahin entscheidet nur die Heuristik.
 - Option C: Moderation bleibt direkt auf Fireworks (Gateway-Teil zurückbauen), nur Heuristik,
   Edit-Pfad und DM gehen live. KI bleibt bis zur Kontoklärung aus.
+
+## Gate-Runde 3 (BLOCK, Kritiker)
+
+Ursachen: instance 3, untested 1, regression 1.
+
+- Klasse "Aufrufparameter, die der Gateway-Weg verwirft" (Befunde 8, 13, 9, 10, 11, 14, 1-4).
+  Suchmuster: jedes Feld von `ChatParams` und `GenerateMultimodalRequest`, das
+  `gateway_chat.rs` nicht in den Wire-Body schreibt, und jede Katalogzeile
+  `llm.use_cases.moderation_*`. Mitglieder:
+  - temperature: Brain sendet eigene Temperaturen ans Gateway, die bisher verworfen werden.
+    Den Aufrufer-Wert durchzureichen hätte das Brain-Verhalten geändert. Deshalb legt der
+    Gateway-Slot die Temperatur fest (`temperature` in `SlotConfig`, `Target`, `CallTarget`,
+    Bereich 0 bis 1 bei der Validierung). `anthropic_api` und der Fireworks-Chat-Backend
+    senden sie; `claude_plan` (CLI) kann keine Temperatur setzen. Moderations-Slots: 0.0.
+    Tests `shipped_moderation_slots_do_not_queue_behind_brain_on_the_api`,
+    `slot_temperature_outside_the_api_range_is_rejected`,
+    `wire_request_adds_output_config_only_when_schema_is_set`.
+  - reasoning_effort: Gateway nutzt ihn nicht, Katalogzeilen geschützt mit Hinweis.
+  - model: `Overrides` verwirft Modell-Pins jetzt auch für den Gateway-Weg (LOW 16/29).
+  - max_output_tokens: wirkt, gedeckelt durch den Slot; Katalogtext sagt das.
+  - request_timeout_seconds: Gesamtzeit des Gateway-Aufrufs inklusive Ausweichweg, gilt auch
+    für die Bildprüfung; Katalogtext sagt das. Default 45 s liegt über der Deadline 40 s.
+  - Katalogtext "tägliche Auswahl gilt für alle Text- und Bildaufrufe" (30 Zeilen) nennt jetzt
+    die Ausnahme KI-Gateway (LOW 20).
+- Klasse "kein KI-Urteil wird zu Ignore" (Befunde 15, 5, 6). Suchmuster: jedes
+  `content else { return PolicyDecision::Ignore` und jede Verdict-Auswahl nach `source`.
+  `decide_behavior` ohne Inhaltsurteil geht jetzt in `decide_behavior_without_ai`; die
+  Verdict-Auswahl in `moderation_system.rs` nimmt für Behavior-Entscheidungen ohne
+  Inhaltsurteil das Heuristik-Urteil, sonst endete der Vorschlag als "decision_unresolved".
+  Test `missing_ai_verdict_proposes_every_signal_including_a_keyword_hit`; der alte Test, der
+  `decide_combined(None, takeover) == Ignore` festschrieb, prüft jetzt Gleichheit mit dem
+  Ausfallpfad. Zwillinge in `dl-moderation/src/lib.rs` (813, 826, 1047) liegen außerhalb des
+  Branches und stehen im Hook-Backlog.
+- Befund 12 (regression): Edits stempelten Nachrichten neu. `record_recent` behält beim Edit
+  den alten Zeitpunkt, außer der Edit fügt Bilder hinzu. Unbekannte Nachrichten, die als Edit
+  ankommen und älter als 60 s sind, bekommen ihren Discord-Erstellzeitpunkt. Neue Nachrichten
+  (MESSAGE_CREATE) zählen immer ab Empfang, damit eine verspätet zugestellte Welle nicht aus
+  dem 30-s-Fenster fällt; `ModerationSystem::handle_edit` reicht dafür `is_edit` bis
+  `BehaviorDetector::detect` durch. Test
+  `edits_keep_the_posting_time_unless_they_add_images`. Restlücke: ein Edit, der Bilder an eine
+  Nachricht hängt, die vor einem Bot-Neustart gepostet wurde, zählt nicht als frisch.
+- Befund 7 (instance): der Datenschutz-Button verlinkte auf `/dokus/...pdf`, das live 404
+  liefert. Link entfernt, Fireworks bleibt als Dienst genannt.
+- LOW 28: doppelter Satz in der Takeover-DM entfernt.
+
+### Zwillingssuche vor Gate-Runde 4 (über `git diff origin/main`, 6086 Zeilen)
+
+- "kein KI-Urteil wird Ignore": Muster `^+.*Ignore` im Diff und alle `Ignore`-Rückgaben in
+  `action_policy.rs` (Zeilen 90, 94, 98, 116, 129, 163, 187). 3 Diff-Treffer, alle in Tests
+  mit vorhandenem, harmlosem KI-Urteil. Produktivpfade: 90 (Takeover-Kontext, Behavior
+  entscheidet), 94/98 (kein Signal vorhanden), 116/129 (Inhaltspfad ohne Heuristik-Treffer;
+  Keyword-Treffer laufen als Behavior-Signal), 163/187 (KI hat geprüft und verneint). Kein
+  offenes Mitglied.
+- "Gateway verwirft Aufrufparameter": Felder von `ChatParams` gegen `gateway_chat.rs`:
+  model, temperature, reasoning_effort, max_tokens, timeout. Alle behandelt (siehe oben).
+- "toter Link": Muster `dokus|https://` im Diff. Übrig: Anthropic-API-URL (Config),
+  discord.com/terms und /guidelines (bestehend), Test-URLs. Kein Mitglied offen.
+- "Zeitstempel der Nachricht = Empfangszeit": Muster `created_at.*now` im Diff. Nur
+  `record_recent` mit `edit_timestamp`/`first_seen_timestamp`; Neuanlagen zählen ab Empfang,
+  Edits nach Discord-Zeit. Kein Mitglied offen.

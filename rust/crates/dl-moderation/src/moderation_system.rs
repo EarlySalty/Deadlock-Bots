@@ -166,6 +166,14 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
     }
 
     pub async fn handle_message(self: &Arc<Self>, event: &dl_discord::MessageEvent) {
+        self.handle_event(event, false).await;
+    }
+
+    pub async fn handle_edit(self: &Arc<Self>, event: &dl_discord::MessageEvent) {
+        self.handle_event(event, true).await;
+    }
+
+    async fn handle_event(self: &Arc<Self>, event: &dl_discord::MessageEvent, is_edit: bool) {
         let Some(guild_id) = event.guild_id else {
             return;
         };
@@ -185,7 +193,7 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         }
 
         let behavior_outcome = if let Some(detector) = &self.behavior_detector {
-            detector.detect(guild_id, event).await
+            detector.detect(guild_id, event, is_edit).await
         } else {
             DetectOutcome::Ignore
         };
@@ -292,10 +300,8 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         };
 
         let verdict = match source {
-            Some(PolicyDecisionSource::Behavior) | Some(PolicyDecisionSource::Content) => {
-                content_verdict.cloned()
-            }
-            None => content_verdict
+            Some(PolicyDecisionSource::Content) => content_verdict.cloned(),
+            Some(PolicyDecisionSource::Behavior) | None => content_verdict
                 .cloned()
                 .or_else(|| behavior_signal.as_ref().map(behavior_verdict)),
         };
@@ -873,7 +879,7 @@ fn mark_heuristic_decision(mut verdict: ModerationVerdict) -> ModerationVerdict 
 
 fn takeover_dm_text(timeout_minutes: i64, case_id: &str) -> String {
     format!(
-        "Du wurdest auf der Deutschen Deadlock Community vorübergehend stummgeschaltet ({}).\nGrund: Auf deinem Account wurde eine verdächtige Scam-Nachricht erkannt. Falls dein Account gehackt wurde, melde dich bitte beim Mod-Team, sobald du ihn zurück hast.\nCase: {case_id}\nWende dich an das Mod-Team, sobald dein Account wieder sicher ist.",
+        "Du wurdest auf der Deutschen Deadlock Community vorübergehend stummgeschaltet ({}).\nGrund: Auf deinem Account wurde eine verdächtige Scam-Nachricht erkannt. Falls dein Account gehackt wurde, melde dich bitte beim Mod-Team, sobald du ihn zurück hast.\nCase: {case_id}",
         timeout_duration_label(timeout_minutes)
     )
 }
@@ -1052,6 +1058,7 @@ pub fn spawn(
             };
             match received {
                 Ok(event) if is_edit && !edit_versions.is_new(&event) => continue,
+                Ok(event) if is_edit => moderator.handle_edit(&event).await,
                 Ok(event) => moderator.handle_message(&event).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2451,7 +2458,7 @@ mod tests {
             edit.image_attachment_urls = (0..4)
                 .map(|image| format!("https://img/{}-{image}.png", message_id(index)))
                 .collect();
-            moderator.handle_message(&edit).await;
+            moderator.handle_edit(&edit).await;
         }
     }
 

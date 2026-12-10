@@ -33,7 +33,10 @@ impl Overrides {
             })
             .filter(|value| !value.trim().is_empty());
         Self {
-            model: if provider == LlmProviderKind::Fireworks {
+            model: if matches!(
+                provider,
+                LlmProviderKind::Fireworks | LlmProviderKind::Gateway
+            ) {
                 None
             } else {
                 model

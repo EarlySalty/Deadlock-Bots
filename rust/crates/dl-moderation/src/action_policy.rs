@@ -140,7 +140,7 @@ impl ActionPolicy {
         content: Option<&ModerationVerdict>,
     ) -> PolicyDecision {
         let Some(verdict) = content else {
-            return PolicyDecision::Ignore;
+            return self.decide_behavior_without_ai(signal);
         };
 
         if verdict.ai_unavailable() {
@@ -460,7 +460,7 @@ mod tests {
 
         assert_eq!(
             policy.decide_combined(None, Some(&new_takeover)),
-            PolicyDecision::Ignore
+            policy.decide_combined(Some(&unavailable_verdict()), Some(&new_takeover))
         );
 
         let benign = verdict(ModerationCategory::Other, 0.95);
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn outage_proposes_every_signal_including_a_keyword_hit() {
+    fn missing_ai_verdict_proposes_every_signal_including_a_keyword_hit() {
         let policy = ActionPolicy::new(ActionPolicyConfig::default());
         let unavailable = unavailable_verdict();
         let other = verifier_failed(ModerationCategory::Other);
@@ -631,9 +631,9 @@ mod tests {
             BehaviorTriggerType::ForeignInvite,
         ] {
             let signal = behavior_signal(trigger, BehaviorActionHint::Proposal, false);
-            for verdict in [&unavailable, &other] {
+            for verdict in [Some(&unavailable), Some(&other), None] {
                 assert_eq!(
-                    policy.decide_combined(Some(verdict), Some(&signal)),
+                    policy.decide_combined(verdict, Some(&signal)),
                     PolicyDecision::Proposal {
                         timeout_minutes: 60
                     },

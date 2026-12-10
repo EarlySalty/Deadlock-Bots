@@ -209,6 +209,7 @@ impl SlotRouter {
             max_tokens: request
                 .max_tokens
                 .map_or(target.max_tokens, |asked| asked.min(target.max_tokens)),
+            temperature: target.temperature,
         };
         let ledger_started = Instant::now();
         let entry = if handle.backend.records_own_usage() {
@@ -496,6 +497,7 @@ mod tests {
             attempts: 1,
             retry_backoff: Duration::ZERO,
             deadline: Duration::from_secs(60),
+            temperature: None,
         }
     }
 

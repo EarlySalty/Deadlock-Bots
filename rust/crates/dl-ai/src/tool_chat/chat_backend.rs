@@ -67,6 +67,13 @@ impl ToolBackend for ChatProviderBackend {
             system_prompt: Some(system),
             ..ChatParams::default()
         };
+        let params = match target.temperature {
+            Some(temperature) => ChatParams {
+                temperature,
+                ..params
+            },
+            None => params,
+        };
         let response = self
             .inner
             .chat(&[ChatMessage::user(prompt.user)], params)
@@ -141,6 +148,7 @@ mod tests {
                 &CallTarget {
                     model: "configured-model".into(),
                     max_tokens: 99,
+                    temperature: None,
                 },
             )
             .await
@@ -188,6 +196,7 @@ mod tests {
                 &CallTarget {
                     model: "configured-model".into(),
                     max_tokens: 99,
+                    temperature: None,
                 },
             )
             .await

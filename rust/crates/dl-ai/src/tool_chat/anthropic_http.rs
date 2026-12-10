@@ -75,6 +75,9 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
     if let Some(schema) = &request.output_schema {
         body["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
     }
+    if let Some(temperature) = target.temperature {
+        body["temperature"] = json!(temperature);
+    }
     body
 }
 
@@ -291,6 +294,7 @@ mod tests {
         let target = CallTarget {
             model: "m".into(),
             max_tokens: 7,
+            temperature: None,
         };
         let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"], "additionalProperties": false});
         let body = wire_request(&plain_request(Some(schema.clone())), &target);
@@ -299,6 +303,15 @@ mod tests {
         assert_eq!(body["system"], "sys");
         let plain = wire_request(&plain_request(None), &target);
         assert!(plain.get("output_config").is_none());
+        assert!(plain.get("temperature").is_none());
+        let pinned = CallTarget {
+            temperature: Some(0.0),
+            ..target
+        };
+        assert_eq!(
+            wire_request(&plain_request(None), &pinned)["temperature"],
+            json!(0.0)
+        );
     }
 
     #[test]
@@ -319,6 +332,7 @@ mod tests {
         let target = CallTarget {
             model: "m".into(),
             max_tokens: 1,
+            temperature: None,
         };
         let built = backend.request(&request, &target).build().expect("request");
         assert_eq!(built.url().as_str(), "https://api.example/v1/messages");

@@ -636,6 +636,7 @@ mod tests {
                 &CallTarget {
                     model: MODEL.into(),
                     max_tokens: 321,
+                    temperature: None,
                 },
             )
             .await

@@ -67,6 +67,8 @@ pub struct SlotConfig {
     pub deadline_ms: Option<u64>,
     #[serde(default)]
     pub fallback: Vec<FallbackConfig>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
 }
 
 fn single_attempt() -> u32 {
@@ -82,7 +84,7 @@ pub struct FallbackConfig {
     pub max_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub provider: String,
     pub model: String,
@@ -91,6 +93,7 @@ pub struct Target {
     pub attempts: u32,
     pub retry_backoff: Duration,
     pub deadline: Duration,
+    pub temperature: Option<f64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +135,12 @@ impl GatewayConfig {
             if !valid_name(name) {
                 return invalid(format!("slot name {name} is invalid"));
             }
+            if slot
+                .temperature
+                .is_some_and(|temperature| !(0.0..=1.0).contains(&temperature))
+            {
+                return invalid(format!("slot {name} temperature must be between 0 and 1"));
+            }
             if slot.deadline_ms == Some(0) {
                 return invalid(format!("slot {name} needs a positive deadline_ms"));
             }
@@ -171,6 +180,7 @@ impl GatewayConfig {
             attempts: slot.attempts,
             retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
             deadline,
+            temperature: slot.temperature,
         };
         std::iter::once(primary)
             .chain(slot.fallback.iter().map(|fallback| Target {
@@ -181,6 +191,7 @@ impl GatewayConfig {
                 attempts: slot.attempts,
                 retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
                 deadline,
+                temperature: slot.temperature,
             }))
             .collect()
     }
@@ -387,6 +398,21 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
                 "{name}"
             );
             assert_eq!(slot.model, "claude-haiku-5-5", "{name}");
+            assert!(config
+                .targets(slot)
+                .iter()
+                .all(|target| target.temperature == Some(0.0)));
         }
+    }
+
+    #[test]
+    fn slot_temperature_outside_the_api_range_is_rejected() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        for bad in ["-0.1", "1.5"] {
+            let broken = shipped.replacen("temperature = 0.0", &format!("temperature = {bad}"), 1);
+            assert!(GatewayConfig::parse(&broken).is_err(), "{bad}");
+        }
+        let edge = shipped.replacen("temperature = 0.0", "temperature = 1.0", 1);
+        assert!(GatewayConfig::parse(&edge).is_ok());
     }
 }

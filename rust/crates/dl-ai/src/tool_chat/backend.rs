@@ -69,10 +69,11 @@ impl std::fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CallTarget {
     pub model: String,
     pub max_tokens: u32,
+    pub temperature: Option<f64>,
 }
 
 #[async_trait]
