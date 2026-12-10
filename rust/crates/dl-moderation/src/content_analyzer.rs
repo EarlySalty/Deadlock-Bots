@@ -180,26 +180,12 @@ impl ContentAnalyzer {
         }
 
         if !input.image_urls.is_empty() {
-            let raw = if let Some(vision) = &self.vision {
-                let prompt = analyzer_prompt("image", &input.prompt_text(), input.image_urls.len());
-                vision
-                    .generate_multimodal(dl_ai::GenerateMultimodalRequest {
-                        prompt,
-                        image_urls: input.image_urls.clone(),
-                        system_prompt: Some(ANALYZER_SYSTEM_PROMPT.to_string()),
-                        model: Some(self.config.image_model.clone()),
-                        max_output_tokens: Some(300),
-                        temperature: 0.0,
-                    })
-                    .await
-            } else {
-                None
-            };
-            if raw.is_none() {
+            let analysis = self.analyze_images(input).await;
+            if analysis.is_unavailable() {
                 log_provider_failure(input, "image", &self.config.image_model);
             }
             analyses.push(ModalAnalysis {
-                analysis: parse_content_analysis(raw.as_deref()),
+                analysis,
                 modality: AnalysisModality::Image,
             });
         }
@@ -211,6 +197,52 @@ impl ContentAnalyzer {
                 analysis: parse_content_analysis(None),
                 modality: AnalysisModality::Text,
             })
+    }
+}
+
+pub(crate) const MAX_JUDGED_IMAGES: usize = 40;
+
+pub(crate) fn vision_batches<'a>(
+    vision: &dyn dl_ai::VisionGenerator,
+    urls: &'a [String],
+) -> Option<std::slice::Chunks<'a, String>> {
+    (urls.len() <= MAX_JUDGED_IMAGES).then(|| urls.chunks(vision.max_images_per_request().max(1)))
+}
+
+impl ContentAnalyzer {
+    async fn analyze_images(&self, input: &ModerationInput) -> ContentAnalysis {
+        let Some(vision) = &self.vision else {
+            return parse_content_analysis(None);
+        };
+        let Some(batches) = vision_batches(vision.as_ref(), &input.image_urls) else {
+            return parse_content_analysis(None);
+        };
+        let mut judged: Option<ModalAnalysis> = None;
+        for batch in batches {
+            let raw = vision
+                .generate_multimodal(dl_ai::GenerateMultimodalRequest {
+                    prompt: analyzer_prompt("image", &input.prompt_text(), batch.len()),
+                    image_urls: batch.to_vec(),
+                    system_prompt: Some(ANALYZER_SYSTEM_PROMPT.to_string()),
+                    model: Some(self.config.image_model.clone()),
+                    max_output_tokens: Some(300),
+                    temperature: 0.0,
+                })
+                .await;
+            let analysis = parse_content_analysis(raw.as_deref());
+            if analysis.is_unavailable() || analysis.category.is_high_damage() {
+                return analysis;
+            }
+            let batch = ModalAnalysis {
+                analysis,
+                modality: AnalysisModality::Image,
+            };
+            judged = Some(match judged {
+                Some(current) => choose_more_severe(current, batch),
+                None => batch,
+            });
+        }
+        judged.map_or_else(|| parse_content_analysis(None), |judged| judged.analysis)
     }
 }
 

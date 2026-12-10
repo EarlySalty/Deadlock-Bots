@@ -1046,25 +1046,49 @@ pub fn spawn(
     moderator: Arc<ModerationSystem>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut creates = dispatcher.subscribe_messages();
-    let mut edits = dispatcher.subscribe_message_edits();
+    let creates = dispatcher.subscribe_messages();
+    let edits = dispatcher.subscribe_message_edits();
+    let (queue, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(drain_gateway(creates, edits, queue));
     tokio::spawn(async move {
         let mut edit_versions = EditVersions::default();
-        loop {
-            let (received, is_edit) = tokio::select! {
-                biased;
-                received = creates.recv() => (received, false),
-                received = edits.recv() => (received, true),
-            };
-            match received {
-                Ok(event) if is_edit && !edit_versions.is_new(&event) => continue,
-                Ok(event) if is_edit => moderator.handle_edit(&event).await,
-                Ok(event) => moderator.handle_message(&event).await,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        while let Some((event, is_edit)) = pending.recv().await {
+            if !is_edit {
+                moderator.handle_message(&event).await;
+            } else if edit_versions.is_new(&event) {
+                moderator.handle_edit(&event).await;
             }
         }
     })
+}
+
+async fn drain_gateway(
+    mut creates: tokio::sync::broadcast::Receiver<dl_discord::MessageEvent>,
+    mut edits: tokio::sync::broadcast::Receiver<dl_discord::MessageEvent>,
+    queue: tokio::sync::mpsc::UnboundedSender<(dl_discord::MessageEvent, bool)>,
+) {
+    loop {
+        let (received, is_edit) = tokio::select! {
+            biased;
+            received = creates.recv() => (received, false),
+            received = edits.recv() => (received, true),
+        };
+        match received {
+            Ok(event) => {
+                if queue.send((event, is_edit)).is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::error!(
+                    skipped,
+                    is_edit,
+                    "Moderation: Gateway-Ereignisse verloren, Empfang kam nicht hinterher"
+                );
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
 }
 
 const EDIT_VERSIONS_MAX: usize = 4096;
@@ -1608,8 +1632,7 @@ mod tests {
             author_is_staff: false,
             author_staff_status_known: true,
             content: "free crypto".into(),
-            message_created_at: chrono::DateTime::from_timestamp(1_000, 0)
-                .expect("fixture timestamp"),
+            message_created_at: chrono::Utc::now(),
             is_reply: false,
             reply_message_id: None,
             reply_channel_id: None,
@@ -2532,6 +2555,105 @@ mod tests {
         assert!(!versions.is_new(&edit));
         edit.attachments = vec![attachment(7002, "ex=2&hm=b")];
         assert!(versions.is_new(&edit));
+    }
+
+    struct DecoyAwareVision {
+        harmful: &'static str,
+        harmless: &'static str,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_ai::VisionGenerator for DecoyAwareVision {
+        async fn generate_multimodal(
+            &self,
+            request: dl_ai::GenerateMultimodalRequest,
+        ) -> Option<String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if request.image_urls.len() > self.max_images_per_request() {
+                return None;
+            }
+            let scam = request
+                .image_urls
+                .iter()
+                .any(|url| url.contains("/scam.png"));
+            Some(if scam { self.harmful } else { self.harmless }.to_string())
+        }
+
+        fn max_images_per_request(&self) -> usize {
+            2
+        }
+    }
+
+    fn wave_image_url(channel_id: u64, uploaded_at: i64, seq: u64, name: &str) -> String {
+        let millis = u64::try_from(uploaded_at * 1000).expect("positive time") - 1_420_070_400_000;
+        let id = (millis << 22) | seq;
+        format!("https://cdn.discordapp.com/attachments/{channel_id}/{id}/{name}?ex=1&hm=a")
+    }
+
+    #[tokio::test]
+    async fn decoy_images_in_front_do_not_hide_the_scam_images_behind_them() {
+        let analyzer_vision = Arc::new(DecoyAwareVision {
+            harmful: r#"{"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+            harmless: r#"{"category":"game_related_ok","confidence":0.97,"reason":"Spielszene"}"#,
+            calls: AtomicUsize::new(0),
+        });
+        let verifier_vision = Arc::new(DecoyAwareVision {
+            harmful: r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Fake-Giveaway"}"#,
+            harmless: r#"{"confirmed":false,"category":"other","confidence":0.95,"reason":"Spielszene"}"#,
+            calls: AtomicUsize::new(0),
+        });
+        let port = Arc::new(CountingPort::default());
+        let moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    Some(analyzer_vision.clone()),
+                    ContentAnalyzerConfig {
+                        text_model: "gateway".to_string(),
+                        image_model: "gateway".to_string(),
+                    },
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    Some(verifier_vision),
+                    Default::default(),
+                ),
+            ),
+            Some(crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ))),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 3 * 365 * 24 * 3600;
+        let joined_at = Some(now - 2 * 365 * 24 * 3600);
+        for (index, channel_id) in [121u64, 122].into_iter().enumerate() {
+            let mut post = image_event(660, channel_id, 6600 + index as u64, created_at, joined_at);
+            post.attachment_count = 5;
+            post.image_attachment_count = 5;
+            post.image_attachment_urls = (0..5)
+                .map(|seq| {
+                    let name = if seq < 3 { "decoy.png" } else { "scam.png" };
+                    wave_image_url(channel_id, now, seq, name)
+                })
+                .collect();
+            moderator.handle_message(&post).await;
+        }
+
+        assert!(analyzer_vision.calls.load(Ordering::Relaxed) >= 3);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+        let drafts = moderator.store.drafts.lock().await;
+        assert!(drafts.iter().any(
+            |draft| draft.action == "auto_execute" && draft.reason != HEURISTIC_DECISION_REASON
+        ));
     }
 
     #[tokio::test]

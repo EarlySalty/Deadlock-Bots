@@ -454,6 +454,10 @@ impl crate::VisionGenerator for PurposeVision {
     ) -> Option<String> {
         with_purpose(self.purpose, self.inner.generate_multimodal(request)).await
     }
+
+    fn max_images_per_request(&self) -> usize {
+        self.inner.max_images_per_request()
+    }
 }
 
 #[cfg(test)]

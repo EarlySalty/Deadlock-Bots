@@ -53,8 +53,8 @@ Löschen, 24-h-Timeout und DM wurden von Hand erledigt.
   base64) gegen `POST /v1/messages` mit Slot-Header. `ModerationText` und `ModerationVerify`
   laufen über das Gateway (`LlmProviderKind::Gateway`), die Bildanalyse und -prüfung ebenfalls.
 - `config/dl-ai-gateway.toml`: drei neue Slots `moderation_text`, `moderation_verify` und
-  `moderation_image`. `max_request_bytes` liegt jetzt bei 32 MiB (4 Bilder à bis zu 5 MB in
-  base64).
+  `moderation_image`. `max_request_bytes` liegt bei 64 MiB (siehe "Bildgröße"); eine
+  Vision-Anfrage trägt höchstens 2 Bilder à 10 MB base64.
 - Moderation: `ModerationVerdict::ai_unavailable()`. Ist die KI nicht erreichbar, entscheidet
   die Heuristik. Ein starker Takeover (Bilder in mindestens 3 Kanälen in 30 s) führt zu
   Timeout und Löschen der Welle, nie zu einem Bann. Burst und schwacher Takeover werden zu
@@ -337,12 +337,15 @@ weil neu hochgeladene Bilder eine frische Snowflake tragen.
 
 Die Prämisse des Befunds stimmt für die erste Partei nicht: Die Claude API erlaubt 10 MB
 base64 je Bild (5 MB gilt für Bedrock und Google-verwaltetes Vertex), 8000 x 8000 px und
-128 MB je Anfrage (platform.claude.com/docs/en/build-with-claude/vision, abgerufen
-2026-12-10). Der Moderationsanbieter ist `api.anthropic.com`. Umgesetzt:
+(platform.claude.com/docs/en/build-with-claude/vision, abgerufen 2026-12-10). Für die
+Anfragegröße gilt konservativ die 32-MB-Grenze der Messages API; die frühere Angabe "128 MB"
+war zu hoch gegriffen. Deshalb seit Runde 6 höchstens 2 Bilder je Anfrage (2 x 10 MB = 20 MB,
+Test prüft <= 24 MB). Der Moderationsanbieter ist `api.anthropic.com`. Umgesetzt:
 - Grenze je Bild jetzt 10 000 000 Byte base64 (`MAX_GATEWAY_IMAGE_BASE64_BYTES`), roh 7 500 000
   Byte; Test `raw_image_cap_stays_inside_the_base64_limit_per_image`. Vorher 5 MiB roh, unter
   dem alten Fireworks-Wert von 8 MiB; die Grenze sinkt damit nicht.
-- `max_request_bytes` des Gateways von 32 MiB auf 64 MiB, damit vier volle Bilder passen.
+- `max_request_bytes` des Gateways von 32 MiB auf 64 MiB (eingehende Grenze des Gateways,
+  bleibt; die Bildzahl je Anfrage ist seit Runde 6 die eigentliche Schranke).
 - Ein nicht verwendbares Bild (zu groß, falscher Typ, Download-Fehler) macht das ganze
   Bildurteil unverfügbar statt still übersprungen zu werden. Vorher konnte ein großes
   Scam-Bild neben harmlosen Bildern wegfallen und das Urteil "harmlos" lauten. Unverfügbar
@@ -357,8 +360,73 @@ base64 je Bild (5 MB gilt für Bedrock und Google-verwaltetes Vertex), 8000 x 80
   und dl-bot. Treffer: `edit_fingerprint`, `edit_timestamp` (behoben), die zwei
   Dedup-Funktionen (behoben), `MessageAttachment`-Kopien in Beweisdateien (nur Anzeige),
   `rang_guide_publish.rs` (eigene Banner, kein Nutzerinhalt). Kein offenes Mitglied.
-- "Teilurteil bei fehlenden Bildern": `image_blocks` war die einzige Stelle, die Bilder
-  einzeln verwirft. Der alte Fireworks-Pfad in `dl-ai/src/lib.rs` ist für die Moderation
-  nicht mehr verdrahtet.
+- "Teilurteil bei fehlenden Bildern": damals nur `image_blocks` behoben. Das war falsch
+  abgegrenzt, siehe Gate-Runde 6: Fireworks, OpenAI und MiniMax in `dl-ai/src/lib.rs` hatten
+  dasselbe Muster.
 - LOW 14 (Zeitbasis-Absatz) mitbehoben.
 
+## Gate-Runde 6 (BLOCK aus Runde 5, Kritiker, 19 Befunde)
+
+### Klasse A: Bildurteil über einen Teil der Bilder (Befunde 1 bis 3, 9, 13, 15, 16)
+
+1. Mechanismus: Jeder Vision-Client filterte still (Präfix, Herkunft), kappte per `.take(4)`
+   und übersprang fehlgeschlagene Downloads. Eine Nachricht mit Köderbildern vorn und Scam
+   dahinter wurde nur über die Köder beurteilt ("harmlos"). Nachgestellt im Test
+   `decoy_images_in_front_do_not_hide_the_scam_images_behind_them` (3 Köder, 2 Scam je Post);
+   ohne Stapelung schlägt er fehl (Mutation geprüft: Stapelgröße = ganze Liste, Test rot).
+2. Warum möglich: Der Vertrag "beurteilt genau die übergebenen Bilder" war nirgends
+   festgelegt; die Kappung stammt aus dem Python-Original (`valid_images[:4]`).
+3. Warum unbemerkt: Tests prüften die Kappung als gewolltes Verhalten
+   (`multimodal_filtert_und_kappt`), der Moderations-Stub sah immer alle URLs.
+4. Zwillinge und Behebung: `all_images_accepted` in `dl-ai/src/lib.rs` gilt für Fireworks
+   (`vision_messages`), OpenAI und MiniMax `generate_multimodal` und das Gateway
+   (`image_blocks`): ganze Liste oder `None`, Download-Fehler beendet per `?`. Neue
+   Trait-Methode `max_images_per_request` (Gateway 2, sonst 4); Analyzer und Verifier teilen
+   in Stapel (`vision_batches`), höchstens 40 Bilder je Nachricht (`MAX_JUDGED_IMAGES`),
+   darüber unverfügbar. Analyzer nimmt das schwerste Stapelurteil und bricht bei unverfügbar
+   oder hohem Schaden ab; Verifier bricht bei unverfügbar oder bestätigt ab. Außerhalb: der
+   tote Legacy-`AiModerator` (`dl-moderation/src/lib.rs:829`, HOOK-BACKLOG).
+
+### Klasse B: Erkennung mit Verarbeitungszeit statt Discord-Zeit (Befunde 10, 11, 12, 14, 17)
+
+1. Mechanismus: Die Erkennung lief seriell hinter den KI-Aufrufen und stempelte Ereignisse mit
+   der Verarbeitungszeit. Hängt die KI, liegen die Edits der Welle zeitlich auseinander
+   (Fenster 30 s verfehlt) oder ein Rückstau wird auf einmal abgearbeitet und wirkt wie ein
+   Burst. Nachgestellt in `edit_wave_processed_late_still_reaches_the_strong_takeover` und
+   `backlog_drained_at_once_keeps_the_real_spacing_of_posts` (über `detect_at` mit
+   Verarbeitungszeit getrennt von Discord-Zeit).
+2. Warum möglich: `detect` nahm `Utc::now()` als einzige Uhr; die Discord-Zeitstempel im
+   Event wurden nur für unbekannte Edits genutzt.
+3. Warum unbemerkt: Tests riefen `detect` ohne Verzögerung auf, Verarbeitung und Post fielen
+   zusammen.
+4. Behebung und Zwillinge: Erkennung nutzt die Discord-Uhr (`message_time`, `event_clock`):
+   Neuanlage = `message_created_at`, Edit = jüngster Upload seiner neuen Anhänge (Snowflake),
+   nicht lesbar bei bekannter Nachricht = Empfangszeit. Aufräumfenster und Unterdrückung
+   bleiben auf der Wanduhr. Zwilling: Broadcast-`Lagged` verwarf Ereignisse still, während die
+   KI hing. Jetzt nimmt `drain_gateway` beide Broadcasts sofort in eine unbegrenzte Queue,
+   `Lagged` wird als Fehler geloggt.
+
+### Klasse C: Hook-Ursachenprüfung (Befunde 4, 7, 8, LOW 19)
+
+Ursache-Blöcke oben und die Zwillingsliste vor Runde 6 nannten `image_blocks` als einzige
+Stelle; korrigiert. Angabe "32 MiB" in "Umsetzung" und "128 MB" in "Bildgröße" korrigiert.
+
+### Befund 18 (eigene Entscheidung, offen für den Nutzer)
+
+Nicht beurteilbare Bilder (Format, Größe, mehr als 40) machen das KI-Urteil unverfügbar,
+dann entscheidet die Heuristik; ein starker Takeover wird so durchgesetzt. Begründung: Ein
+Angreifer darf einen starken Takeover nicht über die Bildwahl auf "harmlos" drücken. Das
+entspricht der Nutzerregel ohne KI. Fläche verkleinert durch 40er-Grenze, 2 Bilder je Anfrage,
+10 MB je Bild.
+
+### LOW-Befunde
+
+Nicht angefasst (Testname, Katalogtexte zu Reasoning, "1 Minuten", toter
+`fireworks_vision_from_lookup`); außerhalb des Auftrags.
+
+### Prüfung
+
+- `cargo-slot test` (dl-moderation, dl-discord, dl-ai, dl-bot, dl-ai-gateway, dl-core,
+  `--include-ignored`): 975 bestanden, 0 ignoriert, 3 rot = Basislinie (`clip_studio` in
+  dl-bot, zwei Umgebungstests in dl-core).
+- clippy ohne neue Warnungen (nur bestehende async_trait-`must_use`).

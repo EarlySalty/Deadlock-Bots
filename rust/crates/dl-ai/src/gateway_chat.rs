@@ -17,7 +17,7 @@ pub const GATEWAY_URL_KEY: &str = "DL_AI_GATEWAY_URL";
 pub const MODERATION_IMAGE_SLOT: &str = "moderation_image";
 pub const GATEWAY_PROVIDER_LABEL: &str = "dl_ai_gateway";
 const SLOT_HEADER: &str = "x-dl-ai-slot";
-const MAX_GATEWAY_IMAGES: usize = 4;
+const GATEWAY_IMAGES_PER_REQUEST: usize = 2;
 const MAX_GATEWAY_IMAGE_BASE64_BYTES: u64 = 10_000_000;
 const MAX_GATEWAY_IMAGE_BYTES: u64 = MAX_GATEWAY_IMAGE_BASE64_BYTES / 4 * 3;
 const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -260,12 +260,13 @@ impl GatewayVisionClient {
     }
 
     async fn image_blocks(&self, urls: &[String]) -> Result<Vec<Value>, ChatProviderError> {
+        let urls =
+            crate::all_images_accepted(urls, GATEWAY_IMAGES_PER_REQUEST, crate::trusted_image_url)
+                .ok_or_else(|| {
+                    ChatProviderError::Provider("Gateway-Vision: Bildliste nicht verwendbar".into())
+                })?;
         let mut blocks = Vec::new();
-        for url in urls
-            .iter()
-            .filter(|url| crate::trusted_image_url(url))
-            .take(MAX_GATEWAY_IMAGES)
-        {
+        for url in urls {
             let (media_type, data) = download_image(&self.images, url).await.ok_or_else(|| {
                 ChatProviderError::Provider("Gateway-Vision: Bild nicht verwendbar".into())
             })?;
@@ -282,11 +283,6 @@ impl GatewayVisionClient {
         request: GenerateMultimodalRequest,
     ) -> Result<String, ChatProviderError> {
         let mut content = self.image_blocks(&request.image_urls).await?;
-        if content.is_empty() {
-            return Err(ChatProviderError::Provider(
-                "Gateway-Vision ohne verwendbares Bild".into(),
-            ));
-        }
         content.push(json!({"type": "text", "text": request.prompt}));
         let body = wire_request(
             &self.slot,
@@ -316,6 +312,10 @@ impl VisionGenerator for GatewayVisionClient {
                 None
             }
         }
+    }
+
+    fn max_images_per_request(&self) -> usize {
+        GATEWAY_IMAGES_PER_REQUEST
     }
 }
 
@@ -498,10 +498,7 @@ mod tests {
         let text = client
             .generate_multimodal(GenerateMultimodalRequest {
                 prompt: "Bild pruefen".into(),
-                image_urls: vec![
-                    "data:image/png;base64,iVBORw0KGgo=".into(),
-                    "https://example.com/fremd.png".into(),
-                ],
+                image_urls: vec!["data:image/png;base64,iVBORw0KGgo=".into()],
                 system_prompt: Some("System".into()),
                 model: Some("ignoriert".into()),
                 max_output_tokens: Some(300),
@@ -545,27 +542,38 @@ mod tests {
     async fn one_unusable_image_makes_the_whole_vision_verdict_unavailable() {
         let (base, seen) = serve(200, answer("{}")).await;
         let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
-        let oversized = "A".repeat(MAX_GATEWAY_IMAGE_BASE64_BYTES as usize + 4);
-        let result = client
-            .generate_multimodal(GenerateMultimodalRequest {
-                prompt: "p".into(),
-                image_urls: vec![
-                    "data:image/png;base64,iVBORw0KGgo=".into(),
-                    format!("data:image/png;base64,{oversized}"),
-                ],
-                system_prompt: None,
-                model: None,
-                max_output_tokens: None,
-                temperature: 0.0,
-            })
-            .await;
-        assert!(result.is_none());
+        let usable = "data:image/png;base64,iVBORw0KGgo=".to_string();
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_GATEWAY_IMAGE_BASE64_BYTES as usize + 4)
+        );
+        let lists = [
+            vec![usable.clone(), oversized],
+            vec![usable.clone(), "https://example.com/fremd.png".to_string()],
+            vec![usable; GATEWAY_IMAGES_PER_REQUEST + 1],
+        ];
+        for image_urls in lists {
+            let result = client
+                .generate_multimodal(GenerateMultimodalRequest {
+                    prompt: "p".into(),
+                    image_urls,
+                    system_prompt: None,
+                    model: None,
+                    max_output_tokens: None,
+                    temperature: 0.0,
+                })
+                .await;
+            assert!(result.is_none());
+        }
         assert!(seen.lock().expect("seen").is_empty());
+        assert_eq!(client.max_images_per_request(), GATEWAY_IMAGES_PER_REQUEST);
     }
 
     #[test]
     fn raw_image_cap_stays_inside_the_base64_limit_per_image() {
         let encoded = (MAX_GATEWAY_IMAGE_BYTES as usize).div_ceil(3) * 4;
         assert!(encoded as u64 <= MAX_GATEWAY_IMAGE_BASE64_BYTES);
+        let request_images = MAX_GATEWAY_IMAGE_BASE64_BYTES * GATEWAY_IMAGES_PER_REQUEST as u64;
+        assert!(request_images <= 24_000_000);
     }
 }

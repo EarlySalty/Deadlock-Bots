@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::content_analyzer::ModerationInput;
 use crate::moderation_verdict::{
-    parse_verification_decision, ContentAnalysis, VerificationDecision,
+    parse_verification_decision, ContentAnalysis, ModerationCategory, VerificationDecision,
 };
 
 pub const BEHAVIOR_VERIFIER_SYSTEM_PROMPT: &str = r#"Du bist die unabhängige zweite Moderationsinstanz für einen technischen Heuristik-Treffer.
@@ -92,19 +92,39 @@ impl ContentVerifier {
                 })
                 .await
         } else if let Some(vision) = &self.vision {
-            vision
+            self.request_images(vision.as_ref(), input, &prompt, system_prompt)
+                .await
+        } else {
+            None
+        }
+    }
+
+    async fn request_images(
+        &self,
+        vision: &dyn dl_ai::VisionGenerator,
+        input: &ModerationInput,
+        prompt: &str,
+        system_prompt: &str,
+    ) -> Option<String> {
+        let mut last = None;
+        for batch in crate::content_analyzer::vision_batches(vision, &input.image_urls)? {
+            let raw = vision
                 .generate_multimodal(dl_ai::GenerateMultimodalRequest {
-                    prompt,
-                    image_urls: input.image_urls.clone(),
+                    prompt: prompt.to_string(),
+                    image_urls: batch.to_vec(),
                     system_prompt: Some(system_prompt.to_string()),
                     model: Some(self.config.model.clone()),
                     max_output_tokens: Some(300),
                     temperature: 0.0,
                 })
-                .await
-        } else {
-            None
+                .await?;
+            let decision = parse_verification_decision(Some(&raw), ModerationCategory::Other);
+            if decision.is_unavailable() || decision.confirmed {
+                return Some(raw);
+            }
+            last = Some(raw);
         }
+        last
     }
 }
 

@@ -156,6 +156,19 @@ pub trait ToolTextGenerator: Send + Sync {
 #[async_trait::async_trait]
 pub trait VisionGenerator: Send + Sync {
     async fn generate_multimodal(&self, request: GenerateMultimodalRequest) -> Option<String>;
+
+    fn max_images_per_request(&self) -> usize {
+        MAX_MULTIMODAL_IMAGES
+    }
+}
+
+pub(crate) fn all_images_accepted(
+    urls: &[String],
+    max_images: usize,
+    accepted: impl Fn(&str) -> bool,
+) -> Option<&[String]> {
+    (!urls.is_empty() && urls.len() <= max_images && urls.iter().all(|url| accepted(url)))
+        .then_some(urls)
 }
 
 /// Zentraler Bildpfad mit demselben Zugang und Modellvertrag wie Textaufrufe.
@@ -172,10 +185,8 @@ pub fn fireworks_vision_from_lookup(
     Some((FireworksClient::from_env(lookup)?, model))
 }
 
-/// Gültige Bild-URL-Präfixe (Original: `valid_prefixes` in `generate_multimodal`).
 const VALID_IMAGE_PREFIXES: [&str; 3] = ["http://", "https://", "data:image/"];
-/// Maximale Bildanzahl pro Request (Original: `valid_images[:4]`).
-const MAX_MULTIMODAL_IMAGES: usize = 4;
+pub const MAX_MULTIMODAL_IMAGES: usize = 4;
 
 pub struct MiniMaxClient {
     http: reqwest::Client,
@@ -660,18 +671,14 @@ impl FireworksClient {
 
     async fn vision_messages(&self, request: &GenerateMultimodalRequest) -> Option<Vec<Value>> {
         let mut content = vec![json!({ "type": "text", "text": request.prompt })];
-        for image_url in request
-            .image_urls
-            .iter()
-            .filter(|url| trusted_image_url(url))
-            .take(MAX_MULTIMODAL_IMAGES)
-        {
-            if let Some(data_uri) = OpenAiClient::image_data_uri(&self.http, image_url).await {
-                content.push(json!({"type": "image_url", "image_url": {"url": data_uri}}));
-            }
-        }
-        if content.len() == 1 {
-            return None;
+        let images = all_images_accepted(
+            &request.image_urls,
+            MAX_MULTIMODAL_IMAGES,
+            trusted_image_url,
+        )?;
+        for image_url in images {
+            let data_uri = OpenAiClient::image_data_uri(&self.http, image_url).await?;
+            content.push(json!({"type": "image_url", "image_url": {"url": data_uri}}));
         }
         let mut messages = Vec::new();
         if let Some(system) = &request.system_prompt {
@@ -709,25 +716,17 @@ impl VisionGenerator for OpenAiClient {
         let max_tokens = request
             .max_output_tokens
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-        let images: Vec<String> = request
-            .image_urls
-            .iter()
-            .filter(|url| VALID_IMAGE_PREFIXES.iter().any(|p| url.starts_with(p)))
-            .take(MAX_MULTIMODAL_IMAGES)
-            .cloned()
-            .collect();
+        let images = all_images_accepted(&request.image_urls, MAX_MULTIMODAL_IMAGES, |url| {
+            VALID_IMAGE_PREFIXES.iter().any(|p| url.starts_with(p))
+        })?;
 
         let mut content = vec![json!({ "type": "text", "text": request.prompt })];
         for image_url in images {
-            if let Some(data_uri) = Self::image_data_uri(&self.http, &image_url).await {
-                content.push(json!({
-                    "type": "image_url",
-                    "image_url": { "url": data_uri },
-                }));
-            }
-        }
-        if content.len() == 1 {
-            return None;
+            let data_uri = Self::image_data_uri(&self.http, image_url).await?;
+            content.push(json!({
+                "type": "image_url",
+                "image_url": { "url": data_uri },
+            }));
         }
 
         let mut messages = Vec::new();
@@ -1178,14 +1177,10 @@ impl VisionGenerator for MiniMaxClient {
             .max_output_tokens
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
 
-        // Wie das Original: nur valide Präfixe, auf die ersten 4 kappen.
-        let images: Vec<String> = request
-            .image_urls
-            .iter()
-            .filter(|url| VALID_IMAGE_PREFIXES.iter().any(|p| url.starts_with(p)))
-            .take(MAX_MULTIMODAL_IMAGES)
-            .cloned()
-            .collect();
+        let images = all_images_accepted(&request.image_urls, MAX_MULTIMODAL_IMAGES, |url| {
+            VALID_IMAGE_PREFIXES.iter().any(|p| url.starts_with(p))
+        })?
+        .to_vec();
 
         let response = if self.token_plan {
             self.http
@@ -1781,9 +1776,8 @@ mod tests {
         assert_eq!(captured[2]["reasoning_effort"], "high");
     }
 
-    /// Filter (valide Präfixe) + Kappung auf 4 gegen einen Mock beweisen.
     #[tokio::test]
-    async fn multimodal_filtert_und_kappt() {
+    async fn multimodal_judges_all_images_or_none() {
         use axum::{routing::post, Json, Router};
         let captured: Arc<std::sync::Mutex<Vec<Value>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1808,29 +1802,33 @@ mod tests {
         let base = format!("http://{addr}");
 
         let client = MiniMaxClient::new(&base, "tp-key", true, "MiniMax-M3");
-        let text = client
-            .generate_multimodal(GenerateMultimodalRequest {
-                prompt: "p".into(),
-                image_urls: vec![
-                    "ftp://nope".into(), // ungültiges Präfix → gefiltert
-                    "https://1".into(),
-                    "https://2".into(),
-                    "https://3".into(),
-                    "https://4".into(),
-                    "https://5".into(), // > 4 → gekappt
-                ],
-                system_prompt: Some("sys".into()),
-                model: None,
-                max_output_tokens: Some(300),
-                temperature: 0.2,
-            })
-            .await;
+        let request = |image_urls: Vec<String>| GenerateMultimodalRequest {
+            prompt: "p".into(),
+            image_urls,
+            system_prompt: Some("sys".into()),
+            model: None,
+            max_output_tokens: Some(300),
+            temperature: 0.2,
+        };
+        let four: Vec<String> = (1..=4).map(|n| format!("https://{n}")).collect();
+        let mut five = four.clone();
+        five.push("https://5".into());
+        let mut foreign = four[..3].to_vec();
+        foreign.insert(0, "ftp://nope".into());
+        for rejected in [five, foreign] {
+            assert!(client
+                .generate_multimodal(request(rejected))
+                .await
+                .is_none());
+        }
+        assert!(captured.lock().expect("lock").is_empty());
+
+        let text = client.generate_multimodal(request(four)).await;
         assert_eq!(text.as_deref(), Some("Scam"));
         let captured = captured.lock().expect("lock");
         let content = captured[0]["messages"][0]["content"]
             .as_array()
             .expect("array");
-        // 1 Text-Block + genau 4 Bild-Blöcke (5./ungültige gefiltert).
         assert_eq!(content.len(), 5);
         assert_eq!(content[1]["source"]["url"], "https://1");
         assert_eq!(content[4]["source"]["url"], "https://4");
