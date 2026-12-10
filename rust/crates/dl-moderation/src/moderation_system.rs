@@ -20,6 +20,7 @@ use crate::store::{CaseAttachment, CaseDraft, CaseRecord, ModerationStore};
 use crate::ReviewOutcome;
 
 const FOREIGN_INVITE_NOTICE: &str = "Fremde Discord-Einladungen sind hier nicht erlaubt.";
+const HEURISTIC_DECISION_REASON: &str = "KI nicht erreichbar, Heuristik entschieden";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModerationSystemConfig {
@@ -46,6 +47,7 @@ pub trait ModerationPort: Send + Sync {
     async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64, reason: &str)
         -> bool;
     async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
+    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool;
     async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
     async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
     async fn post_moderation_case(
@@ -181,16 +183,11 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             return;
         }
 
-        // Verhaltens-Erkennung (Takeover/Burst) laeuft serverweit: uebernommene Konten
-        // koennen in jedem Kanal posten. Bei Verhaltenstreffern laeuft Content-AI als
-        // Richter nach, damit reine Heuristiken keine Fake-Konfidenz erzeugen.
         let behavior_outcome = if let Some(detector) = &self.behavior_detector {
             detector.detect(guild_id, event).await
         } else {
             DetectOutcome::Ignore
         };
-        // Restwelle eines bereits geahndeten Takeover-Kontos: nur loeschen, kein Case,
-        // keine Sanktion, kein Spiegeln. Im Shadow-Modus wird nichts geloescht.
         if let DetectOutcome::Cleanup = behavior_outcome {
             if self.config.enforce {
                 let deleted = self
@@ -201,9 +198,6 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                         "Automatische Moderation: Restwelle entfernt",
                     )
                     .await;
-                // Jede Cleanup-Loeschung nachvollziehbar machen: sie erzeugt keinen Case
-                // und erscheint sonst nirgends. Der Zaehler haelt fest, wie viele
-                // Wellennachrichten nach dem Haupt-Case zusaetzlich entfernt wurden.
                 let wave_deleted = if let Some(detector) = &self.behavior_detector {
                     detector.note_cleanup_delete(event.author_id, deleted).await
                 } else {
@@ -228,12 +222,6 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                         "Moderation: Restwelle-Nachricht konnte nicht entfernt werden"
                     );
                 }
-                // TODO(scam-takeover): den urspruenglichen Takeover-Case nachtraeglich um
-                // "zusaetzlich N Wellennachrichten entfernt" ergaenzen. Das erfordert, die
-                // Case-Message-ID je Konto vorzuhalten und das bereits gepostete Embed zu
-                // editieren (neue Port-Faehigkeit), was ausserhalb des im Contract erlaubten
-                // Datei-Bereichs liegt. Bis dahin macht das tracing oben die Zusatzloeschung
-                // nachvollziehbar.
             }
             return;
         }
@@ -310,6 +298,7 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                 .cloned()
                 .or_else(|| behavior_signal.as_ref().map(behavior_verdict)),
         };
+        let verdict = verdict.map(mark_heuristic_decision);
         let Some(verdict) = verdict else {
             let input =
                 ModerationInput::new(event.content.clone(), event.image_attachment_urls.clone())
@@ -474,6 +463,17 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                             "timeout:{}",
                             if timed_out { "ok" } else { "failed" }
                         ));
+                        if timed_out && is_takeover {
+                            let dm_sent = self
+                                .port
+                                .send_takeover_dm(
+                                    event.author_id,
+                                    &takeover_dm_text(timeout_minutes, &case_id),
+                                )
+                                .await;
+                            executed_actions
+                                .push(format!("dm:{}", if dm_sent { "ok" } else { "failed" }));
+                        }
                         timed_out
                     }
                     ModerationAction::Ban => {
@@ -496,11 +496,6 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                     (ModerationAction::Ban, false) => "auto_ban_failed",
                 };
                 self.store.update_case_action(&case_id, final_action).await;
-                // Cleanup-Fenster erst JETZT armieren: Case ist persistiert, enforce ist
-                // aktiv und die Sanktion/Delete-Runde war erfolgreich. Nur so werden noch in
-                // der Queue liegende Wellennachrichten desselben Kontos ohne zweiten Case
-                // geloescht, ohne dass Shadow-Modus oder ein gescheiterter Case spurlos
-                // loeschen.
                 if is_takeover && enforcement_ok {
                     if let Some(detector) = &self.behavior_detector {
                         detector.arm_takeover_cleanup(event.author_id).await;
@@ -866,6 +861,30 @@ fn policy_source_label(source: Option<PolicyDecisionSource>) -> &'static str {
     }
 }
 
+fn mark_heuristic_decision(mut verdict: ModerationVerdict) -> ModerationVerdict {
+    if verdict.ai_unavailable() {
+        verdict.verification.reason = HEURISTIC_DECISION_REASON.to_string();
+    }
+    verdict
+}
+
+fn takeover_dm_text(timeout_minutes: i64, case_id: &str) -> String {
+    format!(
+        "Du wurdest auf der Deutschen Deadlock Community vorübergehend stummgeschaltet ({}).\nGrund: Auf deinem Account wurde eine verdächtige Scam-Nachricht erkannt. Falls dein Account gehackt wurde, melde dich bitte beim Mod-Team, sobald du ihn zurück hast.\nCase: {case_id}\nWende dich an das Mod-Team, sobald dein Account wieder sicher ist.",
+        timeout_duration_label(timeout_minutes)
+    )
+}
+
+fn timeout_duration_label(minutes: i64) -> String {
+    match minutes {
+        1440 => "24 Stunden".to_string(),
+        60 => "1 Stunde".to_string(),
+        minutes if minutes % 1440 == 0 => format!("{} Tage", minutes / 1440),
+        minutes if minutes % 60 == 0 => format!("{} Stunden", minutes / 60),
+        minutes => format!("{minutes} Minuten"),
+    }
+}
+
 fn auto_delete_targets(
     event: &dl_discord::MessageEvent,
     behavior_signal: Option<&BehaviorSignal>,
@@ -896,8 +915,6 @@ fn moderation_input_for_event(
 ) -> ModerationInput {
     let mut image_urls = Vec::new();
     if let Some(signal) = behavior_signal {
-        // Der Vision-Client begrenzt Bilder pro Request. Deshalb zuerst je
-        // Wellennachricht ein Bild aufnehmen, danach die restlichen Anhänge.
         for message in &signal.messages {
             if let Some(url) = message.image_urls.first() {
                 if !image_urls.contains(url) {
@@ -1020,16 +1037,56 @@ pub fn spawn(
     moderator: Arc<ModerationSystem>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_messages();
+    let mut creates = dispatcher.subscribe_messages();
+    let mut edits = dispatcher.subscribe_message_edits();
     tokio::spawn(async move {
+        let mut edit_versions = EditVersions::default();
         loop {
-            match events.recv().await {
+            let (received, is_edit) = tokio::select! {
+                biased;
+                received = creates.recv() => (received, false),
+                received = edits.recv() => (received, true),
+            };
+            match received {
+                Ok(event) if is_edit && !edit_versions.is_new(&event) => continue,
                 Ok(event) => moderator.handle_message(&event).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     })
+}
+
+const EDIT_VERSIONS_MAX: usize = 4096;
+
+#[derive(Default)]
+struct EditVersions {
+    seen: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl EditVersions {
+    fn is_new(&mut self, event: &dl_discord::MessageEvent) -> bool {
+        let version = (event.message_id, edit_fingerprint(event));
+        if self.seen.contains(&version) {
+            return false;
+        }
+        if self.seen.len() >= EDIT_VERSIONS_MAX {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(version);
+        true
+    }
+}
+
+fn edit_fingerprint(event: &dl_discord::MessageEvent) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    event.content.hash(&mut hasher);
+    for attachment in &event.attachments {
+        attachment.filename.hash(&mut hasher);
+        attachment.content_type.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -1112,6 +1169,7 @@ mod tests {
         posted_file_counts: Mutex<Vec<usize>>,
         timeout_minutes: Mutex<Vec<i64>>,
         posted_embeds: Mutex<Vec<Value>>,
+        dms: Mutex<Vec<(u64, String)>>,
     }
 
     #[async_trait::async_trait]
@@ -1162,6 +1220,11 @@ mod tests {
             self.timeouts.fetch_add(1, Ordering::Relaxed);
             self.timeout_minutes.lock().await.push(minutes);
             !self.fail_timeouts.load(Ordering::Relaxed)
+        }
+
+        async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+            self.dms.lock().await.push((user_id, text.to_string()));
+            true
         }
 
         async fn ban_member(&self, _guild_id: u64, _user_id: u64, _reason: &str) -> bool {
@@ -1249,8 +1312,6 @@ mod tests {
         }
     }
 
-    /// Store, dessen Case-Persistenz immer scheitert (insert_case -> None). Damit laesst
-    /// sich pruefen, dass ohne persistierten Case kein Cleanup-Fenster armiert wird.
     #[derive(Default)]
     struct FailingInsertStore {
         actions: Mutex<Vec<String>>,
@@ -1881,7 +1942,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_content_verdict_is_logged_and_persisted_without_discord_action() {
+    async fn missing_content_verdict_turns_a_burst_into_a_review_proposal_without_sanction() {
         let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
         let (moderator, port) = memory_moderator(&[], &[], Some(detector), vec![42], true).await;
         let now = chrono::Utc::now().timestamp();
@@ -1909,17 +1970,16 @@ mod tests {
 
         let drafts = moderator.store.drafts.lock().await;
         assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].action, "ignored");
+        assert_eq!(drafts[0].action, "proposed");
         assert_eq!(drafts[0].category, "other");
-        assert_eq!(drafts[0].reason, "parse_error");
-        assert_eq!(port.posts.load(Ordering::Relaxed), 0);
+        assert_eq!(drafts[0].reason, HEURISTIC_DECISION_REASON);
+        assert_eq!(port.posts.load(Ordering::Relaxed), 1);
         assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
         assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 0);
         let logs = capture.text();
         assert!(logs.contains("ERROR"), "{logs}");
         assert!(logs.contains("input=lfg wer hat bock auf ranked"), "{logs}");
-        assert!(logs.contains("verdict=ignore"), "{logs}");
-        assert!(logs.contains("reason=parse_error"), "{logs}");
     }
 
     #[tokio::test]
@@ -2270,11 +2330,6 @@ mod tests {
 
     #[tokio::test]
     async fn takeover_wave_deletes_all_messages_with_one_case_and_one_timeout() {
-        // Eine Welle: vier Nachrichten in vier Kanaelen, alle im selben Sekundenfenster,
-        // sequenziell durch handle_message. Nach dem Trigger stehen Nachricht 3 und 4
-        // bereits in der Queue. Erwartung: ALLE vier werden geloescht, aber es entsteht
-        // genau EIN Case und genau EIN Timeout. Vor dem Fix bricht detect() fuer die
-        // unterdrueckten Nachrichten 3/4 mit None ab, es werden nur zwei geloescht.
         let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
         let (moderator, port) = memory_image_moderator(
             &[r#"{"category":"scam","confidence":0.91,"reason":"Phishing im Bild"}"#],
@@ -2285,7 +2340,6 @@ mod tests {
         )
         .await;
         let now = chrono::Utc::now().timestamp();
-        // Etabliertes Konto -> Takeover-Aktion ist Timeout, nicht Ban.
         let created_at = now - 100_000 * 3600;
         let joined_at = Some(now - 3_000 * 3600);
 
@@ -2309,6 +2363,152 @@ mod tests {
             port.delete_targets.lock().await.as_slice(),
             &[(10, 1000), (11, 1001), (12, 1002), (13, 1003)]
         );
+    }
+
+    async fn incident_moderator(
+        analysis: Option<&str>,
+        verification: Option<&str>,
+    ) -> (Arc<ModerationSystem<MemoryStore>>, Arc<CountingPort>) {
+        let analyzer_text = Arc::new(StaticText::default());
+        let analyzer_vision = Arc::new(StaticVision::default());
+        let verifier_text = Arc::new(StaticText::default());
+        let verifier_vision = Arc::new(StaticVision::default());
+        for _ in 0..32 {
+            if let Some(analysis) = analysis {
+                analyzer_text
+                    .responses
+                    .lock()
+                    .await
+                    .push(analysis.to_string());
+                analyzer_vision
+                    .responses
+                    .lock()
+                    .await
+                    .push(analysis.to_string());
+            }
+            if let Some(verification) = verification {
+                verifier_text
+                    .responses
+                    .lock()
+                    .await
+                    .push(verification.to_string());
+                verifier_vision
+                    .responses
+                    .lock()
+                    .await
+                    .push(verification.to_string());
+            }
+        }
+        let port = Arc::new(CountingPort::default());
+        let moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    analyzer_text,
+                    Some(analyzer_vision),
+                    ContentAnalyzerConfig {
+                        text_model: "gateway".to_string(),
+                        image_model: "gateway".to_string(),
+                    },
+                ),
+                ContentVerifier::new(verifier_text, Some(verifier_vision), Default::default()),
+            ),
+            Some(crate::behavior_detector::BehaviorDetector::new(Arc::new(
+                FakeBehaviorPort,
+            ))),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+        (moderator, port)
+    }
+
+    async fn replay_dot_then_scam_edit_incident(moderator: &Arc<ModerationSystem<MemoryStore>>) {
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 3 * 365 * 24 * 3600;
+        let joined_at = Some(now - 2 * 365 * 24 * 3600);
+        let channels = [101u64, 102, 103, 104, 105, 106, 107];
+        let message_id = |index: usize| 5000 + index as u64;
+        for (index, channel_id) in channels.iter().enumerate() {
+            let mut dot = image_event(650, *channel_id, message_id(index), created_at, joined_at);
+            dot.content = ".".to_string();
+            dot.attachment_count = 0;
+            dot.image_attachment_count = 0;
+            dot.image_attachment_urls.clear();
+            moderator.handle_message(&dot).await;
+        }
+        for (index, channel_id) in channels.iter().enumerate() {
+            let mut edit = image_event(650, *channel_id, message_id(index), created_at, joined_at);
+            edit.attachment_count = 4;
+            edit.image_attachment_count = 4;
+            edit.image_attachment_urls = (0..4)
+                .map(|image| format!("https://img/{}-{image}.png", message_id(index)))
+                .collect();
+            moderator.handle_message(&edit).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn incident_replay_with_failing_ai_deletes_wave_times_out_once_and_sends_dm() {
+        let (moderator, port) = incident_moderator(None, None).await;
+        replay_dot_then_scam_edit_incident(&moderator).await;
+
+        let deleted = port
+            .delete_targets
+            .lock()
+            .await
+            .iter()
+            .map(|(_, message_id)| *message_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(deleted, (5000..5007).collect());
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(port.timeout_minutes.lock().await.as_slice(), &[1440]);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 0);
+        let dms = port.dms.lock().await;
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].0, 650);
+        let drafts = moderator.store.drafts.lock().await;
+        let enforced = drafts
+            .iter()
+            .filter(|draft| draft.action == "auto_execute")
+            .collect::<Vec<_>>();
+        assert_eq!(enforced.len(), 1);
+        assert_eq!(enforced[0].reason, HEURISTIC_DECISION_REASON);
+        assert_eq!(
+            dms[0].1,
+            takeover_dm_text(1440, &format!("case-{}", enforced[0].message_id))
+        );
+        assert!(drafts.iter().all(|draft| draft.action != "ignored"));
+    }
+
+    #[test]
+    fn repeated_edit_version_is_moderated_once() {
+        let mut versions = EditVersions::default();
+        let mut edit = burst_text_attachment_event(650, 101, 5000, 0, None);
+        assert!(versions.is_new(&edit));
+        assert!(!versions.is_new(&edit));
+        edit.content.push_str(" neu");
+        assert!(versions.is_new(&edit));
+    }
+
+    #[tokio::test]
+    async fn incident_replay_with_benign_ai_takes_no_action() {
+        let (moderator, port) = incident_moderator(
+            Some(r#"{"category":"game_related_ok","confidence":0.97,"reason":"Normales Bild"}"#),
+            Some(r#"{"confirmed":false,"category":"other","confidence":0.95,"reason":"Kein schädlicher Inhalt"}"#),
+        )
+        .await;
+        replay_dot_then_scam_edit_incident(&moderator).await;
+
+        assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 0);
+        assert_eq!(port.posts.load(Ordering::Relaxed), 0);
+        assert!(port.dms.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -2471,10 +2671,6 @@ mod tests {
 
     #[tokio::test]
     async fn takeover_mirrors_exactly_one_complete_message() {
-        // Welle mit zwei Nachrichten a vier Bildern. Als Beweis wird genau EINE
-        // Nachricht vollstaendig gespiegelt (die ausloesende Event-Nachricht), nicht ein
-        // Vier-Bild-Mix aus beiden Nachrichten. Vor dem Fix flacht build_evidence beide
-        // Nachrichten zusammen und mischt.
         let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
         let (moderator, port) = memory_image_moderator(
             &[r#"{"category":"scam","confidence":0.91,"reason":"Phishing im Bild"}"#],
@@ -2509,10 +2705,6 @@ mod tests {
 
     #[tokio::test]
     async fn shadow_mode_does_not_arm_takeover_cleanup() {
-        // Shadow-Modus (enforce=false): der Takeover-Treffer darf KEIN Cleanup-Fenster
-        // armieren. Vor dem Fix armiert detect() das Fenster schon beim Erkennen, sodass
-        // Folgenachrichten spurlos verschwinden koennten und die Shadow-Auswertung
-        // schlechter wird als der bisherige Suppression-Pfad.
         let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
         let (moderator, port) = memory_image_moderator(
             &[r#"{"category":"scam","confidence":0.91,"reason":"Phishing im Bild"}"#],
@@ -2533,19 +2725,12 @@ mod tests {
             .handle_message(&image_event(700, 11, 3001, created_at, joined_at))
             .await;
 
-        // Shadow loescht nie.
         assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
-        // Und ohne Durchsetzung wird auch kein Cleanup-Fenster armiert.
         assert!(!detector.cleanup_armed(700).await);
     }
 
     #[tokio::test]
     async fn failed_case_persist_does_not_arm_takeover_cleanup() {
-        // Scheitert die Case-Persistenz, gibt es keine Sanktion. Dann darf auch kein
-        // Cleanup-Fenster armiert werden, sonst verschwinden 120 s lang alle
-        // Folgenachrichten des Kontos spurlos, obwohl nichts geahndet wurde. Vor dem Fix
-        // armiert detect() unabhaengig von insert_case, sodass die dritte Nachricht als
-        // Restwelle geloescht wird.
         let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
         let analyzer_text = Arc::new(StaticText::default());
         let analyzer_vision = Arc::new(StaticVision::default());
@@ -2591,15 +2776,12 @@ mod tests {
         let created_at = now - 100_000 * 3600;
         let joined_at = Some(now - 3_000 * 3600);
 
-        // Trigger: zwei Bild-Nachrichten in zwei Kanaelen. insert_case scheitert, daher
-        // keine Sanktion und kein Case.
         moderator
             .handle_message(&image_event(800, 10, 4000, created_at, joined_at))
             .await;
         moderator
             .handle_message(&image_event(800, 11, 4001, created_at, joined_at))
             .await;
-        // Dritte Wellennachricht: darf NICHT als Restwelle geloescht werden.
         moderator
             .handle_message(&image_event(800, 12, 4002, created_at, joined_at))
             .await;

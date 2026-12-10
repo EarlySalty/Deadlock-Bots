@@ -2267,6 +2267,22 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .is_ok()
     }
 
+    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+        let mut body = serde_json::Map::new();
+        body.insert("content".into(), json!(text));
+        match self
+            .adapter
+            .deliver_dm(user_id, DmIntent::Moderation, &body)
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Takeover-DM nicht zugestellt");
+                false
+            }
+        }
+    }
+
     async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
         self.adapter
             .http

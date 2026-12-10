@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::content_verifier::ContentVerifier;
 use crate::moderation_verdict::{
     parse_content_analysis, ContentAnalysis, ModerationCategory, ModerationVerdict,
+    VerificationDecision,
 };
 
 #[cfg(test)]
@@ -306,10 +307,13 @@ impl ContentModerationPipeline {
         behavior_trigger: &str,
     ) -> ContentModerationEvaluation {
         let analysis = self.analyzer.analyze(input).await;
-        let verification = self
-            .verifier
-            .verify_behavior_trigger(input, &analysis, behavior_trigger)
-            .await;
+        let verification = if analysis.is_unavailable() {
+            VerificationDecision::skipped_because_analysis_unavailable(&analysis)
+        } else {
+            self.verifier
+                .verify_behavior_trigger(input, &analysis, behavior_trigger)
+                .await
+        };
         ContentModerationEvaluation {
             analysis: analysis.clone(),
             verdict: Some(ModerationVerdict {

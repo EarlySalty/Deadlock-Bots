@@ -1,14 +1,5 @@
-//! Der zentrale Event-Dispatcher.
-//!
-//! Kernstück des Querschnitts-Redesigns: Im Python-Original hören 5 Cogs
-//! unkoordiniert auf `voice_state_update` und 6 auf `message`. Hier
-//! normalisiert GENAU EINE Stelle die Gateway-Events, Domänen subscriben
-//! über tokio-broadcast-Kanäle. Lahme Subscriber verlieren alte Events
-//! (Lagged) statt den Bot zu blockieren.
-
 use tokio::sync::broadcast;
 
-/// Normalisiertes Voice-Ereignis (aus `voice_state_update` abgeleitet).
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     Join {
@@ -27,8 +18,6 @@ pub enum VoiceEvent {
         from_channel_id: u64,
         to_channel_id: u64,
     },
-    /// Zustandsänderung im selben Kanal (Mute/Deaf) — der Tracker braucht
-    /// das für die Grace-Period-Logik.
     Update {
         guild_id: u64,
         user_id: u64,
@@ -70,9 +59,6 @@ pub struct PresenceEvent {
     pub user_id: u64,
 }
 
-/// Normalisierte Interaction-Metadaten. Optionen, Modal-Felder und Message-
-/// Inhalte werden bewusst nicht gespeichert; `route` ist Command-Name oder
-/// custom_id fuer stille Klick-/Interaktionsmetriken.
 #[derive(Debug, Clone)]
 pub struct InteractionEvent {
     pub guild_id: Option<u64>,
@@ -85,7 +71,6 @@ pub struct InteractionEvent {
     pub occurred_at: i64,
 }
 
-/// Normalisiertes Nachrichten-Ereignis (Bots bereits herausgefiltert).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageAttachment {
     pub url: String,
@@ -100,56 +85,33 @@ pub struct MessageEvent {
     pub message_id: u64,
     pub author_id: u64,
     pub author_display_name: String,
-    /// Aus dem Gateway-Cache berechnet; ohne Cache false.
     pub author_is_admin: bool,
-    /// AI-Moderator-Staff-Skip wie Python: manage_messages.
     pub author_can_manage_messages: bool,
-    /// Serverstats-Paritaet: administrator || manage_guild.
     pub author_can_manage_guild: bool,
-    /// Staff-Schutz fuer Moderationspfade: administrator || manage_messages || manage_guild.
     pub author_is_staff: bool,
-    /// `true`, wenn der Gateway-Cache den Member enthielt und Staff-Rechte
-    /// berechnet werden konnten. SecurityGuard nutzt `false` fail-closed.
     pub author_staff_status_known: bool,
     pub content: String,
-    /// Nachrichtenerstellung mit voller Discord-Präzision in UTC.
     pub message_created_at: chrono::DateTime<chrono::Utc>,
-    /// Ist die Nachricht eine Antwort (`message_reference` gesetzt)? Für den
-    /// einmaligen Reply-Bonus der Text-Gamification.
     pub is_reply: bool,
-    /// Ziel der Reply, falls vorhanden. Wird von der AI-Moderation fuer
-    /// `is_reply_to`-Kontext aufgeloest.
     pub reply_message_id: Option<u64>,
     pub reply_channel_id: Option<u64>,
-    /// Anhänge gesamt / davon Bilder (für Spam-/Takeover-Detektion).
     pub attachment_count: u32,
     pub image_attachment_count: u32,
-    /// URLs der Bild-Anhänge (gleiche Filterung wie `image_attachment_count`)
-    /// — für die Vision-Klassifikation der Moderation.
     pub image_attachment_urls: Vec<String>,
-    /// Metadaten aller Anhänge für Moderations-Cases/Logs.
     pub attachments: Vec<MessageAttachment>,
-    /// Account-Erstellung (Unix, aus der Snowflake) und Guild-Join (Cache).
     pub author_created_at: i64,
     pub author_joined_at: Option<i64>,
 }
 
-/// Mitglieder-Ereignisse — Konsumenten: steam-bridge, Onboarding (Phase 7),
-/// Aktivitäts-Analytik (Phase 5), Leave-Survey.
 #[derive(Debug, Clone)]
 pub enum MemberEvent {
     Join {
         guild_id: u64,
         user_id: u64,
         display_name: String,
-        /// Account-Erstellung (Unix-Sekunden, aus der Snowflake).
         account_created_at: i64,
-        /// Mitgliederzahl der Gilde zum Join-Zeitpunkt (aus dem Cache).
         join_position: Option<i64>,
         is_bot: bool,
-        /// Roh-Detektion der Beitrittsquelle (`join_source_*` + `invite_*` +
-        /// `avatar_url`/`is_pending`) als JSON; der Writer verfeinert sie über
-        /// `classify` (Twitch-/Website-Override) und persistiert sie.
         metadata: serde_json::Value,
     },
     Remove {
@@ -170,17 +132,16 @@ pub enum MemberEvent {
         display_name: String,
         is_bot: bool,
     },
-    /// Discord Member Screening wurde abgeschlossen (`pending: true -> false`).
-    ScreeningCompleted { guild_id: u64, user_id: u64 },
-    /// Native Discord-Onboarding wurde abgeschlossen (`GuildMemberFlags::COMPLETED_ONBOARDING`).
-    ///
-    /// Discord liefert kein vorheriges Flag im Gateway-Payload; Dedupe muss
-    /// deshalb persistent in der konsumierenden Domäne passieren.
-    NativeOnboardingCompleted { guild_id: u64, user_id: u64 },
+    ScreeningCompleted {
+        guild_id: u64,
+        user_id: u64,
+    },
+    NativeOnboardingCompleted {
+        guild_id: u64,
+        user_id: u64,
+    },
 }
 
-/// Rollenänderung eines Mitglieds (aus `guild_member_update` diffiert) —
-/// Konsumenten: Onboarding-Verifikations-Abschluss, Coaching-Roster-Sync.
 #[derive(Debug, Clone)]
 pub enum RoleEvent {
     Gained {
@@ -248,6 +209,7 @@ const CHANNEL_CAPACITY: usize = 1024;
 pub struct Dispatcher {
     voice_tx: broadcast::Sender<VoiceEvent>,
     message_tx: broadcast::Sender<MessageEvent>,
+    message_edit_tx: broadcast::Sender<MessageEvent>,
     member_tx: broadcast::Sender<MemberEvent>,
     role_tx: broadcast::Sender<RoleEvent>,
     channel_tx: broadcast::Sender<ChannelEvent>,
@@ -266,6 +228,7 @@ impl Dispatcher {
     pub fn new() -> Self {
         let (voice_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (message_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        let (message_edit_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (member_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (role_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (channel_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -275,6 +238,7 @@ impl Dispatcher {
         Self {
             voice_tx,
             message_tx,
+            message_edit_tx,
             member_tx,
             role_tx,
             channel_tx,
@@ -290,6 +254,10 @@ impl Dispatcher {
 
     pub fn subscribe_messages(&self) -> broadcast::Receiver<MessageEvent> {
         self.message_tx.subscribe()
+    }
+
+    pub fn subscribe_message_edits(&self) -> broadcast::Receiver<MessageEvent> {
+        self.message_edit_tx.subscribe()
     }
 
     pub fn subscribe_members(&self) -> broadcast::Receiver<MemberEvent> {
@@ -317,12 +285,15 @@ impl Dispatcher {
     }
 
     pub fn publish_voice(&self, event: VoiceEvent) {
-        // send schlägt nur fehl, wenn niemand subscribed ist — kein Fehler.
         let _ = self.voice_tx.send(event);
     }
 
     pub fn publish_message(&self, event: MessageEvent) {
         let _ = self.message_tx.send(event);
+    }
+
+    pub fn publish_message_edit(&self, event: MessageEvent) {
+        let _ = self.message_edit_tx.send(event);
     }
 
     pub fn publish_member(&self, event: MemberEvent) {

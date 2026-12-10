@@ -1,0 +1,538 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{engine::general_purpose, Engine as _};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+use crate::chat_provider::{
+    anbieter_hinweis, ChatMessage, ChatParams, ChatProvider, ChatProviderError, ChatResponse,
+    ChatRole, TokenUsage,
+};
+use crate::{GenerateMultimodalRequest, VisionGenerator, DEFAULT_MAX_OUTPUT_TOKENS};
+
+pub const DEFAULT_GATEWAY_BASE_URL: &str = "http://127.0.0.1:18790/v1";
+pub const GATEWAY_URL_KEY: &str = "DL_AI_GATEWAY_URL";
+pub const MODERATION_IMAGE_SLOT: &str = "moderation_image";
+pub const GATEWAY_PROVIDER_LABEL: &str = "dl_ai_gateway";
+const SLOT_HEADER: &str = "x-dl-ai-slot";
+const MAX_GATEWAY_IMAGES: usize = 4;
+const MAX_GATEWAY_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+const GATEWAY_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
+pub fn gateway_base_url(lookup: &impl Fn(&str) -> Option<String>) -> String {
+    lookup(GATEWAY_URL_KEY)
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_GATEWAY_BASE_URL.to_string())
+}
+
+fn http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+pub struct GatewayChatProvider {
+    http: reqwest::Client,
+    base_url: String,
+    slot: String,
+}
+
+impl GatewayChatProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        slot: impl Into<String>,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            http: http_client(timeout),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            slot: slot.into(),
+        })
+    }
+
+    fn wire_body(&self, messages: &[ChatMessage], params: &ChatParams) -> Value {
+        let system = params
+            .system_prompt
+            .iter()
+            .map(String::as_str)
+            .chain(
+                messages
+                    .iter()
+                    .filter(|message| message.role == ChatRole::System)
+                    .map(|message| message.content.as_str()),
+            )
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let turns = messages
+            .iter()
+            .filter_map(|message| {
+                let role = match message.role {
+                    ChatRole::System => return None,
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                Some(json!({"role": role, "content": [{"type": "text", "text": message.content}]}))
+            })
+            .collect::<Vec<_>>();
+        wire_request(
+            &self.slot,
+            params.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+            &system,
+            turns,
+        )
+    }
+}
+
+fn wire_request(slot: &str, max_tokens: u32, system: &str, messages: Vec<Value>) -> Value {
+    let mut body = json!({
+        "slot": slot,
+        "max_tokens": max_tokens,
+        "messages": messages,
+    });
+    if !system.trim().is_empty() {
+        body["system"] = json!(system);
+    }
+    body
+}
+
+#[async_trait::async_trait]
+impl ChatProvider for GatewayChatProvider {
+    async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        params: ChatParams,
+    ) -> Result<ChatResponse, ChatProviderError> {
+        if !messages
+            .iter()
+            .any(|message| message.role != ChatRole::System)
+        {
+            return Err(ChatProviderError::Provider(
+                "Gateway-Anfrage ohne Nutzernachricht".into(),
+            ));
+        }
+        let body = self.wire_body(messages, &params);
+        let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
+        let response = reply_to_response(&reply)?;
+        if params.json_mode {
+            let Some(object) = json_object_text(&response.content) else {
+                return Err(ChatProviderError::Provider(
+                    "Gateway-Antwort enthaelt kein JSON-Objekt".into(),
+                ));
+            };
+            return Ok(ChatResponse {
+                content: object.to_string(),
+                ..response
+            });
+        }
+        Ok(response)
+    }
+
+    fn effective_model(&self, _params: &ChatParams) -> Option<String> {
+        Some(format!("{GATEWAY_PROVIDER_LABEL}/{}", self.slot))
+    }
+}
+
+async fn post(
+    http: &reqwest::Client,
+    base_url: &str,
+    slot: &str,
+    body: &Value,
+) -> Result<Value, ChatProviderError> {
+    let response = http
+        .post(format!("{base_url}/messages"))
+        .header(SLOT_HEADER, slot)
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                ChatProviderError::Timeout
+            } else {
+                ChatProviderError::Provider(format!("Gateway nicht erreichbar (Slot {slot})"))
+            }
+        })?;
+    let status = response.status();
+    let bytes = crate::bounded_response(response, MAX_GATEWAY_RESPONSE_BYTES)
+        .await
+        .ok_or_else(|| {
+            ChatProviderError::Provider(format!("Gateway-Antwort unlesbar (Slot {slot})"))
+        })?;
+    if !status.is_success() {
+        return Err(status_error(status, &String::from_utf8_lossy(&bytes)));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| {
+        ChatProviderError::Provider(format!("Gateway-Antwort ist kein JSON (Slot {slot})"))
+    })
+}
+
+fn status_error(status: StatusCode, text: &str) -> ChatProviderError {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => ChatProviderError::RateLimit,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChatProviderError::Auth,
+        StatusCode::GATEWAY_TIMEOUT => ChatProviderError::Timeout,
+        _ => ChatProviderError::Provider(anbieter_hinweis(status.as_u16(), text)),
+    }
+}
+
+fn reply_to_response(reply: &Value) -> Result<ChatResponse, ChatProviderError> {
+    let content = reply
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    if content.trim().is_empty() {
+        return Err(ChatProviderError::Provider(
+            "Gateway-Antwort ohne Text".into(),
+        ));
+    }
+    let tokens = |key: &str| {
+        reply
+            .get("usage")
+            .and_then(|usage| usage.get(key))
+            .and_then(Value::as_u64)
+    };
+    let prompt_tokens = tokens("input_tokens");
+    let completion_tokens = tokens("output_tokens");
+    Ok(ChatResponse {
+        content: content.trim().to_string(),
+        model: reply
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        usage: TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.zip(completion_tokens).map(|(a, b)| a + b),
+        },
+    })
+}
+
+fn json_object_text(text: &str) -> Option<&str> {
+    let open = text.find('{')?;
+    let close = text.rfind('}')?;
+    if close <= open {
+        return None;
+    }
+    let candidate = &text[open..=close];
+    serde_json::from_str::<Value>(candidate)
+        .ok()
+        .filter(Value::is_object)
+        .map(|_| candidate)
+}
+
+pub struct GatewayVisionClient {
+    http: reqwest::Client,
+    images: reqwest::Client,
+    base_url: String,
+    slot: String,
+}
+
+impl GatewayVisionClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        slot: impl Into<String>,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            http: http_client(timeout),
+            images: http_client(IMAGE_DOWNLOAD_TIMEOUT),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            slot: slot.into(),
+        })
+    }
+
+    async fn image_blocks(&self, urls: &[String]) -> Vec<Value> {
+        let mut blocks = Vec::new();
+        for url in urls.iter().filter(|url| crate::trusted_image_url(url)) {
+            if blocks.len() == MAX_GATEWAY_IMAGES {
+                break;
+            }
+            match download_image(&self.images, url).await {
+                Some((media_type, data)) => blocks.push(json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data},
+                })),
+                None => tracing::warn!(slot = %self.slot, "Gateway-Vision: Bild nicht verwendbar"),
+            }
+        }
+        blocks
+    }
+
+    async fn request(
+        &self,
+        request: GenerateMultimodalRequest,
+    ) -> Result<String, ChatProviderError> {
+        let mut content = self.image_blocks(&request.image_urls).await;
+        if content.is_empty() {
+            return Err(ChatProviderError::Provider(
+                "Gateway-Vision ohne verwendbares Bild".into(),
+            ));
+        }
+        content.push(json!({"type": "text", "text": request.prompt}));
+        let body = wire_request(
+            &self.slot,
+            request
+                .max_output_tokens
+                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+            request.system_prompt.as_deref().unwrap_or_default(),
+            vec![json!({"role": "user", "content": content})],
+        );
+        let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
+        let response = reply_to_response(&reply)?;
+        json_object_text(&response.content)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ChatProviderError::Provider("Gateway-Vision-Antwort ohne JSON-Objekt".into())
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl VisionGenerator for GatewayVisionClient {
+    async fn generate_multimodal(&self, request: GenerateMultimodalRequest) -> Option<String> {
+        match self.request(request).await {
+            Ok(text) => Some(text),
+            Err(error) => {
+                tracing::warn!(slot = %self.slot, %error, "Gateway-Vision-Anfrage fehlgeschlagen");
+                None
+            }
+        }
+    }
+}
+
+async fn download_image(http: &reqwest::Client, url: &str) -> Option<(String, String)> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (media_type, data) = rest.split_once(";base64,")?;
+        let media_type = media_type.to_ascii_lowercase();
+        let fits = data.len() as u64 <= MAX_GATEWAY_IMAGE_BYTES * 4 / 3 + 4;
+        return (GATEWAY_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()) && fits)
+            .then(|| (media_type, data.to_string()));
+    }
+    let response = http.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let media_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|media_type| GATEWAY_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()))?;
+    let bytes = crate::bounded_response(response, MAX_GATEWAY_IMAGE_BYTES).await?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((media_type, general_purpose::STANDARD.encode(bytes)))
+}
+
+pub fn gateway_vision_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+    slot: &str,
+    timeout: Duration,
+) -> (Arc<dyn VisionGenerator>, String) {
+    let client = GatewayVisionClient::new(gateway_base_url(&lookup), slot, timeout);
+    (client, format!("{GATEWAY_PROVIDER_LABEL}/{slot}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_chat::{ContentBlock, Message, SystemPrompt};
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post as axum_post;
+    use axum::{Json, Router};
+    use std::sync::Mutex;
+
+    type Seen = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+    async fn serve(status: u16, reply: Value) -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                axum_post(
+                    move |State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<Value>| {
+                        let reply = reply.clone();
+                        async move {
+                            let slot = headers
+                                .get(SLOT_HEADER)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_string);
+                            seen.lock().expect("seen").push((slot, body));
+                            (
+                                axum::http::StatusCode::from_u16(status)
+                                    .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                                Json(reply),
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    fn answer(text: &str) -> Value {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 5},
+        })
+    }
+
+    #[tokio::test]
+    async fn text_request_uses_slot_header_and_the_gateway_wire_format() {
+        let (base, seen) = serve(200, answer("```json\n{\"category\":\"scam\"}\n```")).await;
+        let provider = GatewayChatProvider::new(base, "moderation_text", Duration::from_secs(5));
+        let response = provider
+            .chat(
+                &[ChatMessage::user("synthetischer Test")],
+                ChatParams {
+                    json_mode: true,
+                    system_prompt: Some("System".into()),
+                    max_tokens: Some(300),
+                    ..ChatParams::default()
+                },
+            )
+            .await
+            .expect("Antwort");
+        assert_eq!(response.content, "{\"category\":\"scam\"}");
+        assert_eq!(response.usage.total_tokens, Some(17));
+        let seen = seen.lock().expect("seen");
+        let (slot, body) = &seen[0];
+        assert_eq!(slot.as_deref(), Some("moderation_text"));
+        assert_eq!(body["slot"], "moderation_text");
+        assert_eq!(body["max_tokens"], 300);
+        assert!(body.get("model").is_none());
+        let system: SystemPrompt =
+            serde_json::from_value(body["system"].clone()).expect("System-Prompt");
+        assert_eq!(system, SystemPrompt::Text("System".into()));
+        let messages: Vec<Message> =
+            serde_json::from_value(body["messages"].clone()).expect("Gateway-Nachrichten");
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn json_mode_without_json_object_is_an_error_not_a_benign_answer() {
+        let (base, _) = serve(200, answer("Ich kann das nicht beurteilen.")).await;
+        let provider = GatewayChatProvider::new(base, "moderation_text", Duration::from_secs(5));
+        let result = provider
+            .chat(
+                &[ChatMessage::user("x")],
+                ChatParams {
+                    json_mode: true,
+                    ..ChatParams::default()
+                },
+            )
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_failures_map_to_provider_errors() {
+        let overloaded =
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}});
+        for (status, expected) in [
+            (429, ChatProviderError::RateLimit),
+            (504, ChatProviderError::Timeout),
+        ] {
+            let (base, _) = serve(status, overloaded.clone()).await;
+            let provider = GatewayChatProvider::new(base, "faq", Duration::from_secs(5));
+            let error = provider
+                .chat(&[ChatMessage::user("x")], ChatParams::default())
+                .await
+                .expect_err("Fehler");
+            assert_eq!(error, expected);
+        }
+        let (base, _) = serve(529, overloaded).await;
+        let provider = GatewayChatProvider::new(base, "faq", Duration::from_secs(5));
+        assert!(matches!(
+            provider
+                .chat(&[ChatMessage::user("x")], ChatParams::default())
+                .await,
+            Err(ChatProviderError::Provider(_))
+        ));
+        let unreachable =
+            GatewayChatProvider::new("http://127.0.0.1:9/v1", "faq", Duration::from_secs(2));
+        assert!(unreachable
+            .chat(&[ChatMessage::user("x")], ChatParams::default())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn vision_request_sends_base64_image_blocks_the_gateway_accepts() {
+        let (base, seen) = serve(200, answer("{\"category\":\"scam\",\"confidence\":0.9}")).await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let text = client
+            .generate_multimodal(GenerateMultimodalRequest {
+                prompt: "Bild pruefen".into(),
+                image_urls: vec![
+                    "data:image/png;base64,iVBORw0KGgo=".into(),
+                    "https://example.com/fremd.png".into(),
+                ],
+                system_prompt: Some("System".into()),
+                model: Some("ignoriert".into()),
+                max_output_tokens: Some(300),
+                temperature: 0.0,
+            })
+            .await
+            .expect("Antwort");
+        assert_eq!(text, "{\"category\":\"scam\",\"confidence\":0.9}");
+        let seen = seen.lock().expect("seen");
+        let (slot, body) = &seen[0];
+        assert_eq!(slot.as_deref(), Some(MODERATION_IMAGE_SLOT));
+        let messages: Vec<Message> =
+            serde_json::from_value(body["messages"].clone()).expect("Gateway-Nachrichten");
+        let blocks = &messages[0].content;
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            matches!(&blocks[0], ContentBlock::Image { source, .. } if source.media_type == "image/png")
+        );
+        assert!(matches!(&blocks[1], ContentBlock::Text { text, .. } if text == "Bild pruefen"));
+    }
+
+    #[tokio::test]
+    async fn vision_without_usable_image_returns_none_without_calling_the_gateway() {
+        let (base, seen) = serve(200, answer("{}")).await;
+        let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
+        let result = client
+            .generate_multimodal(GenerateMultimodalRequest {
+                prompt: "p".into(),
+                image_urls: vec!["data:image/bmp;base64,AAAA".into()],
+                system_prompt: None,
+                model: None,
+                max_output_tokens: None,
+                temperature: 0.0,
+            })
+            .await;
+        assert!(result.is_none());
+        assert!(seen.lock().expect("seen").is_empty());
+    }
+}

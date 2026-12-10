@@ -73,6 +73,39 @@ pub struct ModerationVerdict {
     pub trigger: String,
 }
 
+const UNAVAILABLE_REASON: &str = "parse_error";
+
+impl ContentAnalysis {
+    pub fn is_unavailable(&self) -> bool {
+        self.category == ModerationCategory::Other && self.reason == UNAVAILABLE_REASON
+    }
+}
+
+impl VerificationDecision {
+    pub fn is_unavailable(&self) -> bool {
+        !self.confirmed
+            && self.category == ModerationCategory::Other
+            && self.reason == UNAVAILABLE_REASON
+    }
+
+    pub fn skipped_because_analysis_unavailable(analysis: &ContentAnalysis) -> Self {
+        Self {
+            confirmed: false,
+            category: ModerationCategory::Other,
+            confidence: 0.0,
+            reason: UNAVAILABLE_REASON.to_string(),
+            raw_json: analysis.raw_json.clone(),
+        }
+    }
+}
+
+impl ModerationVerdict {
+    pub fn ai_unavailable(&self) -> bool {
+        self.analysis.is_unavailable()
+            || (self.verification.is_unavailable() && !self.analysis.category.is_harmless())
+    }
+}
+
 fn raw_envelope(raw_text: Option<&str>, parsed: Option<Value>) -> String {
     let mut envelope = serde_json::Map::new();
     envelope.insert("response_text".to_string(), serde_json::json!(raw_text));
@@ -132,7 +165,7 @@ pub fn parse_content_analysis(raw_text: Option<&str>) -> ContentAnalysis {
         return ContentAnalysis {
             category: ModerationCategory::Other,
             confidence: 0.0,
-            reason: "parse_error".to_string(),
+            reason: UNAVAILABLE_REASON.to_string(),
             raw_json: raw_envelope(raw_text, None),
         };
     };
@@ -158,7 +191,7 @@ pub fn parse_verification_decision(
             confirmed: false,
             category: ModerationCategory::Other,
             confidence: 0.0,
-            reason: "parse_error".to_string(),
+            reason: UNAVAILABLE_REASON.to_string(),
             raw_json: raw_envelope(raw_text, None),
         };
     };

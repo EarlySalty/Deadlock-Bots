@@ -252,6 +252,16 @@ enum MatcherProviderChoice {
     Off(String),
 }
 
+fn moderation_vision_client(
+    lookup: impl Fn(&str) -> Option<String>,
+    slot: &str,
+    purpose: &'static str,
+) -> (Arc<dyn dl_ai::VisionGenerator>, String) {
+    let (client, model) =
+        dl_ai::gateway_vision_from_lookup(lookup, slot, MODERATION_VISION_TIMEOUT);
+    (dl_ai::usage::vision(client, purpose), model)
+}
+
 fn matcher_provider_choice(raw: Option<String>) -> MatcherProviderChoice {
     let Some(raw) = raw
         .map(|value| value.trim().to_string())
@@ -483,6 +493,8 @@ impl dl_broker::ChannelInfoPort for BrokerChannelInfoGlue {
         Err(dl_broker::PortError::ChannelNotFound)
     }
 }
+
+const MODERATION_VISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 const BRD10_CHANGELOG_COMMAND_DESC: &str = "Changelog-Eintrag in Discord posten";
 const BRD10_CHANGELOG_POST_DESC: &str = "Changelog-Eintrag in Discord posten";
@@ -1108,8 +1120,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let moderation_scan_channel_ids =
         dl_moderation::moderation_channel::scan_channel_ids_from_lookup(operating_value);
 
-    // Text und Bildanalyse nutzen dieselbe gemeinsame Flash-Modellauswahl.
-    // Die Vision-Aufrufe behalten ihren Bildvertrag und den separaten Trait.
     let moderation_text_analyze_client =
         chat_text_generator(dl_ai::LlmUseCase::ModerationText, true);
     let moderation_text_analyze_model = model_from_lookup(
@@ -1117,20 +1127,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         "MOD_TEXT_ANALYZE_MODEL",
         dl_ai::DEFAULT_FIREWORKS_MODEL,
     );
-    let moderation_image_analyze_client =
-        dl_ai::fireworks_vision_from_lookup(env).map(|(client, model)| {
-            (
-                dl_ai::usage::vision(client, "moderation.image_analyze"),
-                model,
-            )
-        });
-    let moderation_verify_vision_client =
-        dl_ai::fireworks_vision_from_lookup(env).map(|(client, model)| {
-            (
-                dl_ai::usage::vision(client, "moderation.image_verify"),
-                model,
-            )
-        });
+    let moderation_image_analyze_client = Some(moderation_vision_client(
+        env,
+        dl_ai::MODERATION_IMAGE_SLOT,
+        "moderation.image_analyze",
+    ));
+    let moderation_verify_vision_client = Some(moderation_vision_client(
+        env,
+        dl_ai::LlmUseCase::ModerationVerify.as_str(),
+        "moderation.image_verify",
+    ));
     let moderation_verify_text_client =
         chat_text_generator(dl_ai::LlmUseCase::ModerationVerify, false);
     tracing::info!(
@@ -2542,8 +2548,10 @@ transparency_enabled=false
             !main_source.contains(vision_client.as_str()),
             "auch Vision muss über den zentralen Connector laufen"
         );
-        let shared_vision = ["dl_ai::fireworks_vision_", "from_lookup(env)"].concat();
-        assert_eq!(main_source.matches(shared_vision.as_str()).count(), 2);
+        let direct_vision = ["dl_ai::fireworks_vision_", "from_lookup("].concat();
+        assert!(!main_source.contains(direct_vision.as_str()));
+        let gateway_vision = ["dl_ai::gateway_vision_", "from_lookup("].concat();
+        assert_eq!(main_source.matches(gateway_vision.as_str()).count(), 1);
     }
 
     /// Der Kern des Transparenz-Logs lag einmal vollstaendig im Baum, ohne dass

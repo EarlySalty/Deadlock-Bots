@@ -1,15 +1,11 @@
-//! Gateway-Aufbau (serenity-Client). Start ist user-gated: Bis zum Cutover
-//! hält der Python-Bot die Discord-Session; zwei aktive Handler würden
-//! Events doppelt verarbeiten.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serenity::all::{
     CommandDataOption, CommandDataOptionValue, Context, EventHandler, GatewayIntents, GuildChannel,
     GuildId, GuildMemberFlags, GuildMemberUpdateEvent, Interaction, InviteCreateEvent,
-    InviteDeleteEvent, Member, Message, MessageType, OnlineStatus, Permissions, Reaction,
-    ReactionType, Ready, User, UserId, VoiceState,
+    InviteDeleteEvent, Member, Message, MessageType, MessageUpdateEvent, OnlineStatus, Permissions,
+    Reaction, ReactionType, Ready, User, UserId, VoiceState,
 };
 use serenity::async_trait;
 use serenity::gateway::ActivityData;
@@ -29,9 +25,6 @@ use crate::invite_tracker::InviteTracker;
 
 const IMAGE_ATTACHMENT_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"];
 
-// Discord-Systemmeldungen tragen teilweise einen menschlichen Autor (z. B.
-// MemberJoin). Sie sind keine Nachricht dieses Mitglieds. Inhalt darf leer sein:
-// Sticker, Anhänge und Weiterleitungen bleiben reguläre Nutzernachrichten.
 pub fn is_user_message(message: &Message) -> bool {
     !message.author.bot
         && message.webhook_id.is_none()
@@ -39,6 +32,115 @@ pub fn is_user_message(message: &Message) -> bool {
             message.kind,
             MessageType::Regular | MessageType::InlineReply
         )
+}
+
+async fn message_event(ctx: &Context, message: &Message) -> Option<MessageEvent> {
+    let Some(message_created_at) = chrono::DateTime::from_timestamp(
+        message.timestamp.unix_timestamp(),
+        message.timestamp.nanosecond(),
+    ) else {
+        tracing::error!("Discord-Nachricht enthält keinen gültigen UTC-Zeitpunkt");
+        return None;
+    };
+    let (
+        author_is_admin,
+        author_can_manage_messages,
+        author_can_manage_guild,
+        author_is_staff,
+        author_joined_at,
+        author_staff_status_known,
+    ) = message
+        .guild_id
+        .and_then(|guild_id| {
+            let guild = ctx.cache.guild(guild_id)?;
+            if let Some(member) = guild.members.get(&message.author.id) {
+                let flags = permission_flags(guild.member_permissions(member));
+                return Some((
+                    flags.author_is_admin,
+                    flags.author_can_manage_messages,
+                    flags.author_can_manage_guild,
+                    flags.author_is_staff,
+                    member.joined_at.map(|t| t.unix_timestamp()),
+                    true,
+                ));
+            }
+            let member = message.member.as_deref()?;
+            let flags =
+                permission_flags(guild.partial_member_permissions(message.author.id, member));
+            Some((
+                flags.author_is_admin,
+                flags.author_can_manage_messages,
+                flags.author_can_manage_guild,
+                flags.author_is_staff,
+                member.joined_at.map(|t| t.unix_timestamp()),
+                true,
+            ))
+        })
+        .unwrap_or((false, false, false, false, None, false));
+    let image_attachment_urls: Vec<String> = message
+        .attachments
+        .iter()
+        .filter(|a| is_image_attachment(a.content_type.as_deref(), &a.filename))
+        .map(|a| a.url.clone())
+        .collect();
+    let attachments: Vec<MessageAttachment> = message
+        .attachments
+        .iter()
+        .map(|attachment| MessageAttachment {
+            url: attachment.url.clone(),
+            content_type: attachment.content_type.clone().unwrap_or_default(),
+            filename: attachment.filename.clone(),
+        })
+        .collect();
+    let image_attachment_count = image_attachment_urls.len() as u32;
+    let reply_message_id = message
+        .message_reference
+        .as_ref()
+        .and_then(|reference| reference.message_id)
+        .map(|id| id.get());
+    let reply_channel_id = message
+        .message_reference
+        .as_ref()
+        .map(|reference| reference.channel_id.get());
+    Some(MessageEvent {
+        guild_id: message.guild_id.map(|g| g.get()),
+        channel_id: message.channel_id.get(),
+        message_id: message.id.get(),
+        author_id: message.author.id.get(),
+        author_display_name: message
+            .author_nick(ctx)
+            .await
+            .unwrap_or_else(|| message.author.name.to_string()),
+        author_is_admin,
+        author_can_manage_messages,
+        author_can_manage_guild,
+        author_is_staff,
+        author_staff_status_known,
+        content: message.content.clone(),
+        message_created_at,
+        is_reply: message.message_reference.is_some(),
+        reply_message_id,
+        reply_channel_id,
+        attachment_count: message.attachments.len() as u32,
+        image_attachment_count,
+        image_attachment_urls,
+        attachments,
+        author_created_at: message.author.id.created_at().unix_timestamp(),
+        author_joined_at,
+    })
+}
+
+fn edited_user_message(event: &MessageUpdateEvent) -> Option<Message> {
+    event.edited_timestamp?;
+    event.author.as_ref()?;
+    event.timestamp?;
+    event.guild_id?;
+    if event.content.is_none() && event.attachments.is_none() {
+        return None;
+    }
+    let mut message = Message::default();
+    event.apply_to_message(&mut message);
+    is_user_message(&message).then_some(message)
 }
 
 fn ready_contains_guild(guild_ids: impl IntoIterator<Item = u64>, guild_id: u64) -> bool {
@@ -110,11 +212,6 @@ fn screening_completed_from_member_update(
     before_pending: bool,
     after_pending: Option<bool>,
 ) -> Option<MemberEvent> {
-    // Serenity 0.12.5 modelliert `pending` als `bool` mit `#[serde(default)]`;
-    // Feld-Präsenz aus dem Gateway-Payload ist hier nicht mehr rekonstruierbar.
-    // Deshalb nie auf `event.pending` zurückfallen. Restrisiko: Wenn Serenity
-    // den Cache bereits mit einem defaulteten `false` überschrieben hat, bleibt
-    // nur die Auto-Start-Guard-Schicht in `dl-community` als Schadensbegrenzung.
     let after_pending = after_pending?;
     member_screening_completed_event(guild_id, user_id, before_pending, after_pending)
 }
@@ -396,8 +493,6 @@ impl EventHandler for Handler {
         self.dispatcher.publish_gateway(GatewayEvent::CacheReady {
             guild_ids: guilds.iter().map(|gid| gid.get()).collect(),
         });
-        // Invite-Snapshots primen, damit der erste Join nach Start klassifiziert
-        // werden kann (sonst „baseline_missing"). Joins treffen erst nach READY ein.
         for gid in &guilds {
             if let Err(error) = self.invite_tracker.prime(&ctx.http, gid.get()).await {
                 tracing::debug!(guild_id = gid.get(), %error, "Invite-Snapshot konnte nicht gespeichert werden");
@@ -481,105 +576,28 @@ impl EventHandler for Handler {
         if !is_user_message(&message) {
             return;
         }
-        let Some(message_created_at) = chrono::DateTime::from_timestamp(
-            message.timestamp.unix_timestamp(),
-            message.timestamp.nanosecond(),
-        ) else {
-            tracing::error!("Discord-Nachricht enthält keinen gültigen UTC-Zeitpunkt");
-            return;
-        };
         self.record_core_user(
             CoreUserEventKind::MessageCreate,
             profile_from_user(&message.author),
         );
-        // Admin-Flag bleibt eng fuer Admin-Commands; Staff-Schutz fuer
-        // Moderation folgt Python: administrator || manage_messages || manage_guild.
-        let (
-            author_is_admin,
-            author_can_manage_messages,
-            author_can_manage_guild,
-            author_is_staff,
-            author_joined_at,
-            author_staff_status_known,
-        ) = message
-            .guild_id
-            .and_then(|guild_id| {
-                let guild = ctx.cache.guild(guild_id)?;
-                if let Some(member) = guild.members.get(&message.author.id) {
-                    let flags = permission_flags(guild.member_permissions(member));
-                    return Some((
-                        flags.author_is_admin,
-                        flags.author_can_manage_messages,
-                        flags.author_can_manage_guild,
-                        flags.author_is_staff,
-                        member.joined_at.map(|t| t.unix_timestamp()),
-                        true,
-                    ));
-                }
-                let member = message.member.as_deref()?;
-                let flags =
-                    permission_flags(guild.partial_member_permissions(message.author.id, member));
-                Some((
-                    flags.author_is_admin,
-                    flags.author_can_manage_messages,
-                    flags.author_can_manage_guild,
-                    flags.author_is_staff,
-                    member.joined_at.map(|t| t.unix_timestamp()),
-                    true,
-                ))
-            })
-            .unwrap_or((false, false, false, false, None, false));
-        let image_attachment_urls: Vec<String> = message
-            .attachments
-            .iter()
-            .filter(|a| is_image_attachment(a.content_type.as_deref(), &a.filename))
-            .map(|a| a.url.clone())
-            .collect();
-        let attachments: Vec<MessageAttachment> = message
-            .attachments
-            .iter()
-            .map(|attachment| MessageAttachment {
-                url: attachment.url.clone(),
-                content_type: attachment.content_type.clone().unwrap_or_default(),
-                filename: attachment.filename.clone(),
-            })
-            .collect();
-        let image_attachment_count = image_attachment_urls.len() as u32;
-        let reply_message_id = message
-            .message_reference
-            .as_ref()
-            .and_then(|reference| reference.message_id)
-            .map(|id| id.get());
-        let reply_channel_id = message
-            .message_reference
-            .as_ref()
-            .map(|reference| reference.channel_id.get());
-        self.dispatcher.publish_message(MessageEvent {
-            guild_id: message.guild_id.map(|g| g.get()),
-            channel_id: message.channel_id.get(),
-            message_id: message.id.get(),
-            author_id: message.author.id.get(),
-            author_display_name: message
-                .author_nick(&ctx)
-                .await
-                .unwrap_or_else(|| message.author.name.to_string()),
-            author_is_admin,
-            author_can_manage_messages,
-            author_can_manage_guild,
-            author_is_staff,
-            author_staff_status_known,
-            content: message.content.clone(),
-            message_created_at,
-            is_reply: message.message_reference.is_some(),
-            reply_message_id,
-            reply_channel_id,
-            attachment_count: message.attachments.len() as u32,
-            image_attachment_count,
-            image_attachment_urls,
-            attachments,
-            author_created_at: message.author.id.created_at().unix_timestamp(),
-            author_joined_at,
-        });
+        if let Some(event) = message_event(&ctx, &message).await {
+            self.dispatcher.publish_message(event);
+        }
+    }
+
+    async fn message_update(
+        &self,
+        ctx: Context,
+        _old_if_available: Option<Message>,
+        _new: Option<Message>,
+        event: MessageUpdateEvent,
+    ) {
+        let Some(message) = edited_user_message(&event) else {
+            return;
+        };
+        if let Some(event) = message_event(&ctx, &message).await {
+            self.dispatcher.publish_message_edit(event);
+        }
     }
 
     async fn guild_member_addition(&self, ctx: Context, member: Member) {
@@ -587,7 +605,6 @@ impl EventHandler for Handler {
             CoreUserEventKind::GuildMemberAdd,
             profile_from_user(&member.user),
         );
-        // Beitrittsquelle per Invite-uses-Delta erkennen (rohe Metadaten).
         let metadata = match self.invite_tracker.on_join(&ctx.http, &member).await {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -643,8 +660,6 @@ impl EventHandler for Handler {
         let guild_id = event.guild_id.get();
         let user_id = event.user.id.get();
 
-        // Rollen und Member-Screening diffen. Vorher-Zustand kommt aus dem
-        // Cache (old); ohne Cache kein sicherer Übergang möglich.
         let Some(old) = old else {
             return;
         };
@@ -829,8 +844,6 @@ pub struct GatewayClientOptions {
     pub recording_guild_id: u64,
 }
 
-/// Baut den serenity-Client. Aufrufer entscheidet über den Start
-/// (DL_BOT_GATEWAY=1) und besitzt die Laufzeit-Task.
 pub async fn build_client(
     token: &str,
     adapter: Arc<DiscordAdapter>,
@@ -911,7 +924,6 @@ pub async fn build_loopback_gateway(
     Ok(client)
 }
 
-/// Baut die zweite, auf Voice-Aufnahme beschränkte Gateway-Identität.
 pub async fn build_voice_worker_client(
     token: &str,
     manager: Arc<Songbird>,
@@ -1109,5 +1121,45 @@ mod tests {
             UserId::new(10),
             Some(20)
         ));
+    }
+
+    fn scam_edit_payload(edited_timestamp: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": "5000",
+            "channel_id": "101",
+            "guild_id": "1289721245281292288",
+            "author": {"id": "650", "username": "kompromittiert", "discriminator": "0", "avatar": null},
+            "content": "",
+            "timestamp": "2026-12-10T10:00:00.000000+00:00",
+            "edited_timestamp": edited_timestamp,
+            "type": 0,
+            "attachments": [{
+                "id": "9000",
+                "filename": "scam.png",
+                "size": 1,
+                "url": "https://cdn.discordapp.com/attachments/101/9000/scam.png",
+                "proxy_url": "https://media.discordapp.net/attachments/101/9000/scam.png",
+                "content_type": "image/png"
+            }]
+        })
+    }
+
+    #[test]
+    fn edit_with_added_images_becomes_a_user_message() {
+        let event: serenity::all::MessageUpdateEvent =
+            serde_json::from_value(scam_edit_payload(Some("2026-12-10T10:00:20.000000+00:00")))
+                .expect("payload");
+        let message = super::edited_user_message(&event).expect("edit is moderated");
+        assert_eq!(message.id.get(), 5000);
+        assert_eq!(message.author.id.get(), 650);
+        assert!(message.content.is_empty());
+        assert_eq!(message.attachments.len(), 1);
+    }
+
+    #[test]
+    fn update_without_edit_timestamp_is_ignored() {
+        let event: serenity::all::MessageUpdateEvent =
+            serde_json::from_value(scam_edit_payload(None)).expect("payload");
+        assert!(super::edited_user_message(&event).is_none());
     }
 }

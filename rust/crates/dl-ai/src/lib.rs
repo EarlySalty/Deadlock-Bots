@@ -1,9 +1,3 @@
-//! Zentrale KI-Anbindung für Bot-Flows.
-//!
-//! Produktive Text- und Bildfactorys nutzen Fireworks mit der gemeinsamen,
-//! täglich geprüften DeepSeek-Flash-Auswahl. Der Reader wird vor jedem Aufruf
-//! erneut gelesen; Zugangsdaten bleiben im bestehenden Secret-Speicher.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +8,7 @@ use serde_json::{json, Value};
 mod chat_provider;
 mod chat_text;
 mod configured_chat;
+mod gateway_chat;
 mod selected_chat;
 pub mod tool_chat;
 mod transparency;
@@ -22,6 +17,7 @@ pub mod usage;
 pub use chat_provider::*;
 pub use chat_text::*;
 pub use fireworks_model_selection::selected_model as selected_flash_model;
+pub use gateway_chat::*;
 pub use transparency::*;
 pub use transparency_log::*;
 

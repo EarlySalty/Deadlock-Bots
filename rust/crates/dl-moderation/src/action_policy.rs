@@ -143,6 +143,10 @@ impl ActionPolicy {
             return PolicyDecision::Ignore;
         };
 
+        if verdict.ai_unavailable() {
+            return self.decide_behavior_without_ai(signal);
+        }
+
         if signal.trigger_type == BehaviorTriggerType::AccountTakeover {
             let matching_high_damage = verdict.analysis.category.is_high_damage()
                 && verdict.verification.category.is_high_damage()
@@ -192,6 +196,18 @@ impl ActionPolicy {
             };
         }
 
+        PolicyDecision::Proposal {
+            timeout_minutes: self.config.behavior_proposal_timeout_minutes,
+        }
+    }
+
+    fn decide_behavior_without_ai(&self, signal: &BehaviorSignal) -> PolicyDecision {
+        if signal.is_strong_takeover() {
+            return PolicyDecision::AutoExecute {
+                action: ModerationAction::Timeout,
+                timeout_minutes: self.config.timeout_minutes,
+            };
+        }
         PolicyDecision::Proposal {
             timeout_minutes: self.config.behavior_proposal_timeout_minutes,
         }
@@ -468,6 +484,90 @@ mod tests {
                 action: ModerationAction::Timeout,
                 timeout_minutes: 1440,
             }
+        );
+    }
+
+    fn unavailable_verdict() -> ModerationVerdict {
+        let analysis = crate::moderation_verdict::parse_content_analysis(None);
+        ModerationVerdict {
+            verification: VerificationDecision::skipped_because_analysis_unavailable(&analysis),
+            analysis,
+            trigger: "account_takeover".to_string(),
+        }
+    }
+
+    fn takeover_in_channels(channels: &[u64], account_is_new: bool) -> BehaviorSignal {
+        let mut signal = behavior_signal(
+            BehaviorTriggerType::AccountTakeover,
+            if account_is_new {
+                BehaviorActionHint::Ban
+            } else {
+                BehaviorActionHint::Timeout
+            },
+            account_is_new,
+        );
+        signal.messages = channels
+            .iter()
+            .enumerate()
+            .map(
+                |(index, channel_id)| crate::behavior_detector::RecentMessage {
+                    channel_id: *channel_id,
+                    message_id: 100 + index as u64,
+                    created_at: 1_000 + index as i64,
+                    content: String::new(),
+                    attachment_count: 4,
+                    image_count: 4,
+                    image_urls: vec![format!("https://img/{index}.png")],
+                },
+            )
+            .collect();
+        signal
+    }
+
+    #[test]
+    fn unavailable_ai_lets_a_strong_takeover_heuristic_time_out_but_never_ban() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let unavailable = unavailable_verdict();
+        for account_is_new in [false, true] {
+            assert_eq!(
+                policy.decide_combined(
+                    Some(&unavailable),
+                    Some(&takeover_in_channels(&[1, 2, 3], account_is_new))
+                ),
+                PolicyDecision::AutoExecute {
+                    action: ModerationAction::Timeout,
+                    timeout_minutes: 1440,
+                }
+            );
+        }
+        assert_eq!(
+            policy.decide_combined(
+                Some(&unavailable),
+                Some(&takeover_in_channels(&[1, 2], false))
+            ),
+            PolicyDecision::Proposal {
+                timeout_minutes: 60
+            }
+        );
+        let burst = behavior_signal(
+            BehaviorTriggerType::BurstRate,
+            BehaviorActionHint::Proposal,
+            false,
+        );
+        assert_eq!(
+            policy.decide_combined(Some(&unavailable), Some(&burst)),
+            PolicyDecision::Proposal {
+                timeout_minutes: 60
+            }
+        );
+        let mut benign = verdict(ModerationCategory::GameRelatedOk, 0.95);
+        benign.verification.confirmed = false;
+        assert_eq!(
+            policy.decide_combined(
+                Some(&benign),
+                Some(&takeover_in_channels(&[1, 2, 3], false))
+            ),
+            PolicyDecision::Ignore
         );
     }
 

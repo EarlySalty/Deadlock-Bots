@@ -1,10 +1,3 @@
-//! Stateful behavior detection for the unified moderation pipeline.
-//!
-//! This module keeps the non-LLM SecurityGuard heuristics: account takeover
-//! image spread, burst/rate windows, young accounts, image multichannel,
-//! foreign invites and keyword hits. It returns a signal only; content
-//! classification and enforcement happen in `ModerationSystem`.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
@@ -20,13 +13,8 @@ pub const IMAGE_CHANNEL_THRESHOLD: usize = 2;
 pub const IMAGE_MULTICHANNEL_WINDOW_SECONDS: i64 = 300;
 pub const TAKEOVER_WINDOW_SECONDS: i64 = 30;
 pub const TAKEOVER_IMAGE_CHANNELS: usize = 2;
-/// Fenster, aus dem beim Takeover-Treffer alle Wellennachrichten als Loesch- und
-/// Beweisziel eingesammelt werden. Der 30-s-Trigger bleibt das Ausloesekriterium; die
-/// Welle selbst laeuft laenger, deshalb ein breiteres Loeschfenster.
+pub const TAKEOVER_HEURISTIC_IMAGE_CHANNELS: usize = 3;
 pub const TAKEOVER_WAVE_SECONDS: i64 = 120;
-/// Nach einem Takeover-Treffer noch offene Wellennachrichten desselben Kontos, die
-/// bereits in der Broadcast-Queue lagen, werden in diesem Fenster nur geloescht, ohne
-/// neuen Case und ohne neue Sanktion.
 pub const TAKEOVER_CLEANUP_SECONDS: i64 = 120;
 pub const TIMEOUT_MINUTES: i64 = 1440;
 pub const PROPOSAL_TIMEOUT_MINUTES: i64 = 60;
@@ -154,11 +142,38 @@ impl BehaviorSignal {
     pub fn trigger_label(&self) -> &'static str {
         self.trigger_type.as_label()
     }
+
+    pub fn is_strong_takeover(&self) -> bool {
+        self.trigger_type == BehaviorTriggerType::AccountTakeover
+            && self
+                .messages
+                .iter()
+                .map(|message| message.created_at)
+                .max()
+                .is_some_and(|latest| {
+                    takeover_image_channels(&self.messages, latest)
+                        >= TAKEOVER_HEURISTIC_IMAGE_CHANNELS
+                })
+    }
+
+    fn suppression_level(&self) -> SuppressionLevel {
+        if self.is_strong_takeover() {
+            SuppressionLevel::StrongTakeover
+        } else if self.trigger_type == BehaviorTriggerType::AccountTakeover {
+            SuppressionLevel::Takeover
+        } else {
+            SuppressionLevel::Behavior
+        }
+    }
 }
 
-/// Ergebnis einer Detektor-Pruefung. `Cleanup` markiert eine Nachricht, die zu einer
-/// bereits geahndeten Welle gehoert und nur noch geloescht werden soll: kein Case, keine
-/// Sanktion, kein Spiegeln.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SuppressionLevel {
+    Behavior,
+    Takeover,
+    StrongTakeover,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectOutcome {
     Ignore,
@@ -198,7 +213,7 @@ pub struct BehaviorDetector {
     config: BehaviorDetectorConfig,
     history: tokio::sync::Mutex<HashMap<u64, VecDeque<RecentMessage>>>,
     active: tokio::sync::Mutex<HashSet<u64>>,
-    suppressed_until: tokio::sync::Mutex<HashMap<u64, i64>>,
+    suppressed_until: tokio::sync::Mutex<HashMap<u64, (i64, SuppressionLevel)>>,
     cleanup_until: tokio::sync::Mutex<HashMap<u64, i64>>,
     cleanup_deleted: tokio::sync::Mutex<HashMap<u64, u32>>,
 }
@@ -232,32 +247,24 @@ impl BehaviorDetector {
             return DetectOutcome::Ignore;
         }
         let now = chrono::Utc::now().timestamp();
-        // Restwelle: nach einem Takeover-Treffer bereits geposteten Nachrichten desselben
-        // Kontos werden nur noch geloescht, ohne neuen Case oder neue Sanktion. Diese
-        // Pruefung liegt vor is_suppressed, weil der Treffer beide Fenster setzt und das
-        // Cleanup-Fenster das kuerzere ist.
         if self.in_cleanup(event.author_id, now).await {
             return DetectOutcome::Cleanup;
         }
-        if self.is_suppressed(event.author_id, now).await {
-            return DetectOutcome::Ignore;
-        }
-
         let recent = self.record_recent(event, now).await;
+        let suppressed = self.suppressed_level(event.author_id, now).await;
         if !self.try_claim(event.author_id).await {
             return DetectOutcome::Ignore;
         }
-        let signal = self.run_detection(guild_id, event, &recent, now).await;
+        let signal = match suppressed {
+            None => self.run_detection(guild_id, event, &recent, now).await,
+            Some(level) => takeover_signal(event, &recent, now)
+                .filter(|signal| signal.suppression_level() > level),
+        };
         self.release(event.author_id).await;
         match signal {
             Some(signal) => {
-                // Das Cleanup-Fenster wird bewusst NICHT hier beim Erkennen armiert.
-                // moderation_system armiert es erst nach erfolgreicher Durchsetzung
-                // (Case persistiert, enforce aktiv, Sanktion/Delete gelaufen) ueber
-                // arm_takeover_cleanup. So verschwindet im Shadow-Modus oder bei
-                // gescheitertem Case keine Folgenachricht spurlos.
-                self.history.lock().await.remove(&event.author_id);
-                self.suppress_user(event.author_id, now).await;
+                self.suppress_user(event.author_id, now, signal.suppression_level())
+                    .await;
                 DetectOutcome::Signal(Box::new(signal))
             }
             None => DetectOutcome::Ignore,
@@ -273,15 +280,14 @@ impl BehaviorDetector {
         prune_history(&mut history, now, event.author_id);
         let recent = {
             let entry = history.entry(event.author_id).or_default();
-            entry.push_back(RecentMessage {
-                channel_id: event.channel_id,
-                message_id: event.message_id,
-                created_at: now,
-                content: event.content.clone(),
-                attachment_count: event.attachment_count,
-                image_count: event.image_attachment_count,
-                image_urls: event.image_attachment_urls.clone(),
-            });
+            let message = event_to_recent(event, now);
+            match entry
+                .iter_mut()
+                .find(|known| known.message_id == message.message_id)
+            {
+                Some(known) => *known = message,
+                None => entry.push_back(message),
+            }
             while entry.len() > HISTORY_MAX {
                 entry.pop_front();
             }
@@ -305,20 +311,20 @@ impl BehaviorDetector {
         self.active.lock().await.remove(&user_id);
     }
 
-    async fn is_suppressed(&self, user_id: u64, now: i64) -> bool {
+    async fn suppressed_level(&self, user_id: u64, now: i64) -> Option<SuppressionLevel> {
         let mut suppressed = self.suppressed_until.lock().await;
-        suppressed.retain(|_, until| *until > now);
-        suppressed.get(&user_id).is_some_and(|until| *until > now)
+        suppressed.retain(|_, (until, _)| *until > now);
+        suppressed.get(&user_id).map(|(_, level)| *level)
     }
 
-    async fn suppress_user(&self, user_id: u64, now: i64) {
+    async fn suppress_user(&self, user_id: u64, now: i64, level: SuppressionLevel) {
         let mut suppressed = self.suppressed_until.lock().await;
-        suppressed.retain(|_, until| *until > now);
-        suppressed.insert(user_id, now + self.config.case_cooldown_seconds);
+        suppressed.retain(|_, (until, _)| *until > now);
+        suppressed.insert(user_id, (now + self.config.case_cooldown_seconds, level));
         while suppressed.len() > SUPPRESSED_USER_MAX {
             let Some(victim) = suppressed
                 .iter()
-                .min_by_key(|(user_id, until)| (*until, *user_id))
+                .min_by_key(|(user_id, (until, _))| (*until, *user_id))
                 .map(|(user_id, _)| *user_id)
             else {
                 break;
@@ -333,11 +339,6 @@ impl BehaviorDetector {
         cleanup.get(&user_id).is_some_and(|until| *until > now)
     }
 
-    /// Armiert das Cleanup-Fenster fuer ein Konto, dessen Takeover gerade durchgesetzt
-    /// wurde. Wird bewusst NICHT vom Detektor beim Erkennen aufgerufen, sondern erst von
-    /// moderation_system nach erfolgreicher Durchsetzung (Case persistiert, enforce aktiv,
-    /// Sanktion/Delete gelaufen). So verschwinden bei gescheitertem Case oder im
-    /// Shadow-Modus keine Folgenachrichten spurlos.
     pub async fn arm_takeover_cleanup(&self, user_id: u64) {
         let now = chrono::Utc::now().timestamp();
         let mut cleanup = self.cleanup_until.lock().await;
@@ -353,15 +354,11 @@ impl BehaviorDetector {
             };
             cleanup.remove(&victim);
         }
-        // Zaehler der Welle zuruecksetzen und auf die noch aktiven Konten eindampfen.
         let mut deleted = self.cleanup_deleted.lock().await;
         deleted.retain(|user, _| cleanup.contains_key(user));
         deleted.insert(user_id, 0);
     }
 
-    /// Zaehlt eine erfolgte Cleanup-Loeschung dieser Welle und liefert den laufenden Stand.
-    /// Nur erfolgreiche Loeschungen erhoehen den Zaehler, damit die Zahl die real
-    /// entfernten Nachrichten der Welle widerspiegelt.
     pub async fn note_cleanup_delete(&self, user_id: u64, deleted_ok: bool) -> u32 {
         let mut deleted = self.cleanup_deleted.lock().await;
         let entry = deleted.entry(user_id).or_insert(0);
@@ -413,18 +410,8 @@ impl BehaviorDetector {
         recent: &[RecentMessage],
         now: i64,
     ) -> Option<BehaviorSignal> {
-        if let Some((_reason, burst)) = detect_takeover(recent, now) {
-            return Some(build_signal(
-                event,
-                now,
-                BehaviorTriggerType::AccountTakeover,
-                BehaviorSeverity::Critical,
-                takeover_action_hint(event.author_created_at, event.author_joined_at, now),
-                "behavior:account_takeover",
-                TAKEOVER_WINDOW_SECONDS,
-                burst,
-                None,
-            ));
+        if let Some(signal) = takeover_signal(event, recent, now) {
+            return Some(signal);
         }
 
         if let Some(code) = self.foreign_invite_code(guild_id, &event.content).await {
@@ -442,10 +429,6 @@ impl BehaviorDetector {
         }
 
         if should_trigger(recent, now).is_some() {
-            // A burst is only spam when it happens fast: many channels within a
-            // short window. should_trigger already restricts to BURST_WINDOW_SECONDS,
-            // so any hit here is a genuine fast multi-channel burst. Established
-            // and possibly compromised accounts count too, not just new ones.
             let burst_cutoff = now - BURST_WINDOW_SECONDS;
             let burst_window: Vec<RecentMessage> = recent
                 .iter()
@@ -500,6 +483,25 @@ impl BehaviorDetector {
 
         None
     }
+}
+
+fn takeover_signal(
+    event: &dl_discord::MessageEvent,
+    recent: &[RecentMessage],
+    now: i64,
+) -> Option<BehaviorSignal> {
+    let (_reason, wave) = detect_takeover(recent, now)?;
+    Some(build_signal(
+        event,
+        now,
+        BehaviorTriggerType::AccountTakeover,
+        BehaviorSeverity::Critical,
+        takeover_action_hint(event.author_created_at, event.author_joined_at, now),
+        "behavior:account_takeover",
+        TAKEOVER_WINDOW_SECONDS,
+        wave,
+        None,
+    ))
 }
 
 fn event_to_recent(event: &dl_discord::MessageEvent, now: i64) -> RecentMessage {
@@ -634,10 +636,6 @@ fn build_evidence(
     }
 }
 
-/// Bilder GENAU EINER Nachricht als Beweis. Bevorzugt die ausloesende Event-Nachricht;
-/// hat sie keine Bilder, die bildreichste Wellennachricht. So entsteht kein Mix ueber
-/// mehrere Nachrichten. moderation_system haengt die Anhaenge der Event-Nachricht ohnehin
-/// an, deshalb bleibt es bei der Wahl der Event-Nachricht genau eine Nachricht.
 fn single_message_image_urls(messages: &[RecentMessage], event_message_id: u64) -> Vec<String> {
     let chosen = messages
         .iter()
@@ -725,24 +723,16 @@ pub fn detect_takeover(
     messages: &[RecentMessage],
     now: i64,
 ) -> Option<(String, Vec<RecentMessage>)> {
-    // Ausloesekriterium bleibt eng: Bilder in mindestens zwei Kanaelen innerhalb von 30 s.
     let trigger_cutoff = now - TAKEOVER_WINDOW_SECONDS;
-    let mut image_channels: HashMap<u64, u32> = HashMap::new();
-    let mut image_count = 0u32;
-    for message in messages
+    let image_count: u32 = messages
         .iter()
         .filter(|message| message.created_at >= trigger_cutoff)
-    {
-        if message.image_count > 0 {
-            *image_channels.entry(message.channel_id).or_default() += message.image_count;
-            image_count += message.image_count;
-        }
-    }
-    if image_channels.len() < TAKEOVER_IMAGE_CHANNELS {
+        .map(|message| message.image_count)
+        .sum();
+    let image_channels = takeover_image_channels(messages, now);
+    if image_channels < TAKEOVER_IMAGE_CHANNELS {
         return None;
     }
-    // Loesch- und Beweisziel ist die ganze erfasste Welle, nicht nur das 30-s-Fenster:
-    // die Welle postet ueber laenger als 30 s, und alle diese Nachrichten sollen weg.
     let wave_cutoff = now - TAKEOVER_WAVE_SECONDS;
     let wave = messages
         .iter()
@@ -750,12 +740,19 @@ pub fn detect_takeover(
         .cloned()
         .collect::<Vec<_>>();
     Some((
-        format!(
-            "account_takeover:{image_count}:{}:{TAKEOVER_WINDOW_SECONDS}",
-            image_channels.len()
-        ),
+        format!("account_takeover:{image_count}:{image_channels}:{TAKEOVER_WINDOW_SECONDS}"),
         wave,
     ))
+}
+
+fn takeover_image_channels(messages: &[RecentMessage], now: i64) -> usize {
+    let trigger_cutoff = now - TAKEOVER_WINDOW_SECONDS;
+    messages
+        .iter()
+        .filter(|message| message.created_at >= trigger_cutoff && message.image_count > 0)
+        .map(|message| message.channel_id)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 pub fn should_trigger(messages: &[RecentMessage], now: i64) -> Option<(String, [i64; 4])> {
@@ -1029,24 +1026,64 @@ mod tests {
         assert_eq!(signal.action_hint, BehaviorActionHint::Ban);
         assert_eq!(signal.evidence.channel_ids, vec![10, 11]);
         assert_eq!(signal.evidence.image_count, 2);
-        // Folgenachricht derselben Welle: solange die Durchsetzung das Cleanup-Fenster
-        // NICHT armiert hat, bleibt sie schlicht unterdrueckt (Ignore). Der Detektor
-        // armiert nicht mehr selbst beim Erkennen.
-        assert_eq!(
-            detector
-                .detect(1, &image_event(100, 12, 1002, created_at, joined_at))
-                .await,
-            DetectOutcome::Ignore
-        );
-        // Erst nachdem moderation_system den Takeover durchgesetzt und das Fenster
-        // armiert hat, wird die Restwelle geloescht (Cleanup), kein neuer Case.
-        detector.arm_takeover_cleanup(100).await;
+        assert!(!signal.is_strong_takeover());
+        let escalated = detector
+            .detect(1, &image_event(100, 12, 1002, created_at, joined_at))
+            .await
+            .into_signal()
+            .expect("escalated takeover signal");
+        assert!(escalated.is_strong_takeover());
+        assert_eq!(escalated.evidence.message_ids, vec![1000, 1001, 1002]);
         assert_eq!(
             detector
                 .detect(1, &image_event(100, 13, 1003, created_at, joined_at))
                 .await,
+            DetectOutcome::Ignore
+        );
+        detector.arm_takeover_cleanup(100).await;
+        assert_eq!(
+            detector
+                .detect(1, &image_event(100, 14, 1004, created_at, joined_at))
+                .await,
             DetectOutcome::Cleanup
         );
+    }
+
+    #[tokio::test]
+    async fn edit_adding_images_updates_the_recorded_message_and_escalates_after_a_burst() {
+        let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 400 * 24 * 3600;
+        let joined_at = Some(now - 300 * 24 * 3600);
+        let mut outcomes = Vec::new();
+        for index in 0..3u64 {
+            let mut plain = image_event(200, 20 + index, 2000 + index, created_at, joined_at);
+            plain.content = ".".to_string();
+            plain.attachment_count = 0;
+            plain.image_attachment_count = 0;
+            plain.image_attachment_urls.clear();
+            plain.attachments.clear();
+            outcomes.push(detector.detect(1, &plain).await);
+        }
+        let burst = outcomes
+            .pop()
+            .and_then(DetectOutcome::into_signal)
+            .expect("burst signal");
+        assert_eq!(burst.trigger_type, BehaviorTriggerType::BurstRate);
+        assert_eq!(
+            detector
+                .detect(1, &image_event(200, 20, 2000, created_at, joined_at))
+                .await,
+            DetectOutcome::Ignore
+        );
+        let takeover = detector
+            .detect(1, &image_event(200, 21, 2001, created_at, joined_at))
+            .await
+            .into_signal()
+            .expect("takeover after edits");
+        assert_eq!(takeover.trigger_type, BehaviorTriggerType::AccountTakeover);
+        assert_eq!(takeover.evidence.message_ids, vec![2000, 2001, 2002]);
+        assert_eq!(takeover.evidence.image_count, 2);
     }
 
     #[tokio::test]

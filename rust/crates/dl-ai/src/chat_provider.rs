@@ -299,6 +299,7 @@ impl LlmDataClass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LlmProviderKind {
+    Gateway,
     OpenAi,
     Fireworks,
     MiniMax,
@@ -309,6 +310,7 @@ pub enum LlmProviderKind {
 impl LlmProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Gateway => crate::gateway_chat::GATEWAY_PROVIDER_LABEL,
             Self::OpenAi => "openai",
             Self::Fireworks => "fireworks",
             Self::MiniMax => "minimax",
@@ -323,6 +325,7 @@ impl std::str::FromStr for LlmProviderKind {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match normalize_provider_name(value).as_str() {
+            "dl_ai_gateway" | "gateway" => Ok(Self::Gateway),
             "openai" => Ok(Self::OpenAi),
             "fireworks" => Ok(Self::Fireworks),
             "minimax" => Ok(Self::MiniMax),
@@ -454,32 +457,24 @@ impl LlmProviderConfig {
         use_case: LlmUseCase,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Arc<dyn ChatProvider>, ChatProviderInitError> {
-        // Sämtliche Textpfade benutzen den freigegebenen zentralen Anbieter.
-        // Bild- und Audioclients werden außerhalb dieser Textfactory gebaut.
-        let provider = LlmProviderKind::Fireworks;
+        let provider = default_provider_for(use_case);
         let overrides = crate::configured_chat::Overrides::from_lookup(use_case, provider, &lookup);
-        let lookup = model_key_lookup(use_case, lookup);
         let mut retry = retry_for_use_case(use_case);
         if let Some(timeout) = overrides.request_timeout {
             retry.request_timeout = timeout;
         }
         let built = match provider {
-            LlmProviderKind::OpenAi => OpenAiChatProvider::from_env(lookup, retry)
-                .map(|provider| provider as Arc<dyn ChatProvider>),
-            LlmProviderKind::Fireworks => OpenAiChatProvider::from_fireworks_env(lookup, retry)
-                .map(|provider| provider as Arc<dyn ChatProvider>),
-            LlmProviderKind::MiniMax => MiniMaxChatProvider::from_env(lookup, retry)
-                .map(|provider| provider as Arc<dyn ChatProvider>),
-            LlmProviderKind::Mistral => MistralChatProvider::from_env(lookup, retry)
-                .map(|provider| provider as Arc<dyn ChatProvider>),
-            LlmProviderKind::Mock => Err(ChatProviderInitError::MockProviderMustBeInjected),
-        }?;
-        let built =
-            Arc::new(crate::selected_chat::SelectedChat::new(built)) as Arc<dyn ChatProvider>;
-        // Die einzige Fabrik ist auch die einzige Stelle, an der das
-        // Transparenz-Log haengt: damit ist jeder der vierzehn
-        // Anwendungsfaelle erfasst, ohne dass eine Aufrufstelle etwas tun
-        // muss. Ohne registrierte Senke reicht der Wrapper unveraendert durch.
+            LlmProviderKind::Gateway => crate::gateway_chat::GatewayChatProvider::new(
+                crate::gateway_chat::gateway_base_url(&lookup),
+                use_case.as_str(),
+                retry.request_timeout,
+            ) as Arc<dyn ChatProvider>,
+            direct => Arc::new(crate::selected_chat::SelectedChat::new(build_direct(
+                direct,
+                model_key_lookup(use_case, lookup),
+                retry,
+            )?)) as Arc<dyn ChatProvider>,
+        };
         Ok(crate::transparency::wrap_with_transparency(
             crate::usage::wrap(overrides.wrap(built), format!("{use_case:?}")),
             use_case,
@@ -496,7 +491,7 @@ impl LlmProviderConfig {
         LlmUseCase::all()
             .iter()
             .map(|use_case| {
-                let provider = Some(LlmProviderKind::Fireworks);
+                let provider = Some(default_provider_for(*use_case));
                 let error = self
                     .build_provider_for_env(*use_case, lookup)
                     .err()
@@ -558,6 +553,26 @@ impl AiPathStatus {
 /// damit nicht ein einziger Wert das Modell aller Anwendungsfaelle setzt.
 const PROVIDER_MODEL_LOOKUP_KEY: &str = "DL_LLM_MODEL_BOT_PATE";
 
+fn build_direct(
+    provider: LlmProviderKind,
+    lookup: impl Fn(&str) -> Option<String>,
+    retry: RetryConfig,
+) -> Result<Arc<dyn ChatProvider>, ChatProviderInitError> {
+    match provider {
+        LlmProviderKind::OpenAi => OpenAiChatProvider::from_env(lookup, retry)
+            .map(|provider| provider as Arc<dyn ChatProvider>),
+        LlmProviderKind::Fireworks => OpenAiChatProvider::from_fireworks_env(lookup, retry)
+            .map(|provider| provider as Arc<dyn ChatProvider>),
+        LlmProviderKind::MiniMax => MiniMaxChatProvider::from_env(lookup, retry)
+            .map(|provider| provider as Arc<dyn ChatProvider>),
+        LlmProviderKind::Mistral => MistralChatProvider::from_env(lookup, retry)
+            .map(|provider| provider as Arc<dyn ChatProvider>),
+        LlmProviderKind::Gateway | LlmProviderKind::Mock => {
+            Err(ChatProviderInitError::MockProviderMustBeInjected)
+        }
+    }
+}
+
 /// Wie lange ein einzelner HTTP-Versuch dauern darf, siehe
 /// [`BOT_PATE_REQUEST_TIMEOUT`].
 fn retry_for_use_case(use_case: LlmUseCase) -> RetryConfig {
@@ -583,24 +598,18 @@ fn model_key_lookup(
     }
 }
 
-// KI-Compliance-Gate (§5.6): MiniMax darf nur per explizitem Dev-Override und
-// ausschliesslich mit synthetischen Daten genutzt werden.
-//
-// Ein Default darf nur auf einen Anbieter zeigen, fuer den auch ein Zugang
-// hinterlegt ist. Fuenf Anwendungsfaelle standen auf Mistral, obwohl es keinen
-// Mistral-Schluessel gibt: FAQ, LFG-Freitext, AI-Onboarding, Coaching-Anfrage
-// und Streamer-Matcher liefen dadurch still ohne KI auf ihren Templates
-// weiter. Der Anbieter der uebrigen nutzerzugewandten Texte ist Fireworks
-// (deepseek-v4-flash), dorthin gehoeren sie.
-fn default_provider_for(_use_case: LlmUseCase) -> LlmProviderKind {
-    LlmProviderKind::Fireworks
+fn default_provider_for(use_case: LlmUseCase) -> LlmProviderKind {
+    match use_case {
+        LlmUseCase::ModerationText | LlmUseCase::ModerationVerify => LlmProviderKind::Gateway,
+        _ => LlmProviderKind::Fireworks,
+    }
 }
 
-/// Anbieter, fuer die im Betrieb ein Zugang hinterlegt ist. Ein Default
-/// ausserhalb dieser Menge bedeutet: der Pfad bekommt keinen Provider und
-/// faellt kommentarlos auf sein Template zurueck.
-pub const PROVIDERS_WITH_CONFIGURED_ACCESS: &[LlmProviderKind] =
-    &[LlmProviderKind::Fireworks, LlmProviderKind::OpenAi];
+pub const PROVIDERS_WITH_CONFIGURED_ACCESS: &[LlmProviderKind] = &[
+    LlmProviderKind::Gateway,
+    LlmProviderKind::Fireworks,
+    LlmProviderKind::OpenAi,
+];
 
 fn default_data_classes() -> HashMap<LlmUseCase, LlmDataClass> {
     LlmUseCase::all()
@@ -1832,7 +1841,7 @@ mod tests {
         for use_case in LlmUseCase::all() {
             assert_eq!(
                 cfg.provider_for(*use_case, |_| None).expect("provider"),
-                LlmProviderKind::Fireworks
+                default_provider_for(*use_case)
             );
             assert_eq!(cfg.data_class_for(*use_case), LlmDataClass::UserContent);
         }
@@ -1857,18 +1866,49 @@ mod tests {
     }
 
     #[test]
-    fn inventory_requires_only_the_existing_fireworks_key_for_all_text_paths() {
+    fn inventory_routes_moderation_through_the_gateway_and_keeps_fireworks_elsewhere() {
         let cfg = LlmProviderConfig::default();
         let ready = cfg.inventory(|key| (key == "FIREWORK_API_KEY").then(|| "fw-key".into()));
-        assert!(ready
-            .iter()
-            .all(|status| status.usable() && status.provider == Some(LlmProviderKind::Fireworks)));
+        assert!(ready.iter().all(|status| status.usable()));
         let missing = cfg.inventory(|_| None);
-        assert!(missing.iter().all(|status| !status.usable()
-            && status
-                .error
-                .as_ref()
-                .is_some_and(|e| e.contains("FIREWORK_API_KEY"))));
+        for status in missing {
+            if status.provider == Some(LlmProviderKind::Gateway) {
+                assert!(status.usable());
+            } else {
+                assert_eq!(status.provider, Some(LlmProviderKind::Fireworks));
+                assert!(status
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.contains("FIREWORK_API_KEY")));
+            }
+        }
+        assert_eq!(
+            default_provider_for(LlmUseCase::ModerationText),
+            LlmProviderKind::Gateway
+        );
+        assert_eq!(
+            default_provider_for(LlmUseCase::ModerationVerify),
+            LlmProviderKind::Gateway
+        );
+    }
+
+    #[test]
+    fn every_gateway_use_case_has_a_slot_in_the_shipped_gateway_config() {
+        let config: toml::Value =
+            toml::from_str(include_str!("../../../../config/dl-ai-gateway.toml"))
+                .expect("Gateway-Konfiguration");
+        let slots = config
+            .get("slots")
+            .and_then(toml::Value::as_table)
+            .expect("Slots");
+        let wanted = LlmUseCase::all()
+            .iter()
+            .filter(|use_case| default_provider_for(**use_case) == LlmProviderKind::Gateway)
+            .map(|use_case| use_case.as_str())
+            .chain([crate::gateway_chat::MODERATION_IMAGE_SLOT]);
+        for slot in wanted {
+            assert!(slots.contains_key(slot), "Gateway-Slot {slot} fehlt");
+        }
     }
 
     #[test]

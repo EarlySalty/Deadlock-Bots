@@ -1,5 +1,5 @@
 listen = "127.0.0.1:18790"
-max_request_bytes = 8388608
+max_request_bytes = 33554432
 
 [providers.claude_plan]
 kind = "claude_plan"
@@ -43,3 +43,33 @@ attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+
+[slots.moderation_text]
+provider = "anthropic_api"
+model = "claude-haiku-5-5"
+timeout_ms = 15000
+max_tokens = 4096
+attempts = 2
+retry_backoff_ms = 1000
+deadline_ms = 40000
+fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
+
+[slots.moderation_verify]
+provider = "anthropic_api"
+model = "claude-haiku-5-5"
+timeout_ms = 15000
+max_tokens = 4096
+attempts = 2
+retry_backoff_ms = 1000
+deadline_ms = 40000
+fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
+
+[slots.moderation_image]
+provider = "anthropic_api"
+model = "claude-haiku-5-5"
+timeout_ms = 15000
+max_tokens = 4096
+attempts = 2
+retry_backoff_ms = 1000
+deadline_ms = 40000
+fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
