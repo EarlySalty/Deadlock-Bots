@@ -97,6 +97,7 @@ impl BrainDailyLimit {
         let limit = tokio::time::timeout_at(admission_deadline, self.limit_for(user_id))
             .await
             .ok();
+        let closed = limit.unwrap_or(self.default_limit) == 0;
         let taken = match limit {
             Some(limit) => {
                 tokio::time::timeout_at(admission_deadline, self.counter.take(user_id, limit))
@@ -109,7 +110,7 @@ impl BrainDailyLimit {
             Ok(DailyUse::Exhausted) => DailyAdmission::Exhausted,
             Ok(DailyUse::OptedOut) => DailyAdmission::OptedOut,
             Ok(DailyUse::Counted { .. }) => DailyAdmission::Answer,
-            Err(error) if limit == Some(0) => {
+            Err(error) if closed => {
                 tracing::warn!(user_id, %error, "brain_daily_limit_unavailable_limit_zero");
                 DailyAdmission::Exhausted
             }
@@ -311,6 +312,39 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert_eq!(limit.admit(5, far_deadline()).await, DailyAdmission::Answer);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    struct HangingRoles;
+
+    #[async_trait]
+    impl MemberRoleSource for HangingRoles {
+        async fn roles(&self, _: u64) -> Option<Vec<u64>> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_role_lookup_keeps_a_zero_default_closed() {
+        let limit = BrainDailyLimit::new(
+            0,
+            vec![(10, 5)],
+            Arc::new(Counted::default()),
+            Arc::new(HangingRoles),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        assert_eq!(limit.admit(5, deadline).await, DailyAdmission::Exhausted);
+    }
+
+    #[tokio::test]
+    async fn a_held_role_lookup_answers_with_a_positive_default() {
+        let limit = BrainDailyLimit::new(
+            1,
+            vec![(10, 5)],
+            Arc::new(Counted::default()),
+            Arc::new(HangingRoles),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        assert_eq!(limit.admit(5, deadline).await, DailyAdmission::Answer);
     }
 
     #[tokio::test]

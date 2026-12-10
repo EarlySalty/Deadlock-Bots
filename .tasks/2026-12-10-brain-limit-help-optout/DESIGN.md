@@ -45,7 +45,7 @@ The notice is only ever shown privately (integrator decision, gate round 1):
 
 A non-addressed ask stays silent. The earlier rules still hold: admission stays bounded by the answer deadline.
 
-The opt-out check fails closed (user decision, gate round 1). If `brain_withheld` errors or takes longer than its 2 s budget, the gate returns `BrainError::Backend` and the Brain is not called. Addressed asks get the existing `BRAIN_UNAVAILABLE_TEXT` (it discloses nothing, so it may appear in a public channel); non-addressed asks stay silent. The daily limit stays fail-open for its own errors, because every Brain call still has to pass the gate, which only proceeds on a positive "not withheld" result.
+The opt-out check fails closed (user decision, gate round 1). If `brain_withheld` errors or takes longer than its 2 s budget, the gate returns `BrainError::Backend` and the Brain is not called. Addressed asks get the existing `BRAIN_UNAVAILABLE_TEXT` (it discloses nothing, so it may appear in a public channel); non-addressed asks stay silent. The daily limit stays fail-open for its own errors when the effective limit is above zero, because every Brain call still has to pass the gate, which only proceeds on a positive "not withheld" result. With an effective limit of zero it fails closed (see gate round 8).
 
 ### Mechanism (two layers, one predicate)
 
@@ -128,7 +128,7 @@ Class 2, "an unreadable privacy state reaches the Brain". Search: every `Err(` a
 |---|---|
 | `PrivacyGatedAnswerer::admit` error arm | fixed: `BrainError::Backend`, no Brain call |
 | `PrivacyGatedAnswerer::admit` held check | fixed: configured budget (default 2 s), then `BrainError::Backend` |
-| `BrainDailyLimit::admit` error arm | exempt: may stay fail-open, every Brain call still passes the gate |
+| `BrainDailyLimit::admit` error arm | fail-open only when the effective limit is above zero; zero (including a timed-out role lookup with default 0) stays closed since gate round 8 |
 | modglue mention/DM `BackendError` | unavailable text for addressed asks, silence otherwise |
 | modglue `!brain` and `/brain` `BackendError` | unavailable text |
 | concierge `answer_bound_decision` `Err(_)` | unavailable text |
@@ -303,3 +303,20 @@ Tests changed to assert silence:
 
 
 Proof: `test-db-run dlcentral_test_optout_r6 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing --features dl-discord/testing`: dl-bot 538 passed, dl-community 696 passed, dl-brain 36 passed, dl-discord 81 passed, `dm_gate_contract` 5 passed. The concierge reaction assertion was rerun on its own (`test-db-run dlcentral_test_optout_r6c ... --lib concierge::tests::optout_`): 41 passed. `cargo fmt --check -p dl-bot -p dl-community -p dl-brain -p dl-discord` clean.
+
+## Gate round 8
+
+Causes: finding 1 `regression` (zero-limit closure added in e405a9bd covered the counter error, not the role-lookup timeout), finding 2 `regression` (text rewrite in this branch widened the `/datenschutz-optin` promise).
+
+1. `brain_daily_limit.rs` `admit`: the closed check is now `limit.unwrap_or(self.default_limit) == 0`. A role lookup that misses the admission deadline resolves to `default_limit`, the same rule as a role source that returns `None`. With `default_limit = 0` the question stays closed (`Exhausted`); with `default_limit > 0` the behaviour is unchanged (answer without count). Also covers LOW 3. Tests: `a_held_role_lookup_keeps_a_zero_default_closed`, `a_held_role_lookup_answers_with_a_positive_default`.
+   - Class sweep (pattern: every arm that answers when a limit is unknown): `git diff origin/main...HEAD` has one such arm, `BrainDailyLimit::admit`. Fixed.
+2. Concierge texts. How a member lifts the "stopp" DM opt-out, from the code: `/datenschutz-optin` (`privacy.rs` `set_opt_in`) only clears `core.user_privacy`. Nothing in the repo resets `bot.concierge_profiles.opted_out` to FALSE. The "Doch wieder Nachrichten erhalten" button (`dm_gate.rs`, `core.dm_suppression_confirm`) refuses while `core.dm_optout_active_source` is non-null, which the concierge row keeps true, so it only yields `DM_OPTIN_STALE`. There is no self-service way. `T0_TEXT` and `OPTOUT_TEXT` now say: `/datenschutz-optin` allows storage again and das Brain answers again; that the bot does not write on its own is a separate setting and stays after that. The list item now says "der Bot schreibt dir nicht mehr von selbst", because the concierge source suppresses every gated proactive bot DM, not only the concierge.
+   - Text sweep (pattern: every user-facing text in the branch with `/datenschutz-optin`, "hebst du", "aufheben"): `T0_TEXT`, `OPTOUT_TEXT` fixed. Exempt, they promise only storage or Brain answers: `FORGET_TEXT`, `STECKBRIEF_PRIVACY_TEXT`, `PATE_REQUEST_PRIVACY_TEXT`, `FAQ_PRIVACY_BLOCK_TEXT` (faq.rs), `BRAIN_OPTED_OUT_TEXT` (dl-brain). `privacy_ui.rs` `DELETE_SUCCESS_TAIL` is not in the branch diff.
+   - Test `sichtbare_texte_erklaeren_den_globalen_optout_vorher_und_nachher` now also rejects "hebst du das" and requires the separate-setting sentence in both texts.
+3. LOW 6: `unlesbarer_datenschutzstatus_fragt_das_brain_nicht` now asserts on `dm_attempts` and `notice_dm_attempts`, which count before any early return.
+
+Left: LOW 4, 7, 8, 9 (no user meets a wrong outcome); LOW 5 speculative.
+
+Open point: a member who wrote "stopp" has no self-service way to get proactive bot DMs back. That is an existing gap, not built here (no new feature in a fix round).
+
+Proof: `test-db-run dlcentral_test_optout_r8 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing,dl-discord/testing` all green (dl-community 698 passed); `cargo fmt --check -p dl-community` clean.

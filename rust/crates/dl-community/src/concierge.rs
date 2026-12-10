@@ -48,7 +48,7 @@ const CONCIERGE_DISCORD_CLEANUP_TIMEOUT: StdDuration = StdDuration::from_secs(3)
 const SCHEDULER_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 
 pub const PLAY_TEXT: &str = "Läuft. Stell dir in <#1513468476365209670> kurz dein Preset ein, also was und wie du spielen willst. Danach joinst du <#1513468587195633674>, den Deadlock Router, der packt dich automatisch in eine passende Lane oder macht dir eine eigene auf. Viel Spaß, und wenn was hakt, schreib mir :)";
-pub const T0_TEXT: &str = "Hey, schön dass du da bist. Ich bin der Concierge hier auf dem Server, ich helf dir beim Ankommen.\n\nErzähl mir kurz, was du hier vorhast, dann zeig ich dir den schnellsten Weg dahin. Egal ob du Mitspieler suchst, besser werden willst oder dich erstmal nur umschauen magst, schreib es mir einfach in deinen Worten.\n\nWas du mir schreibst, merke ich mir nur, damit ich im Gespräch nicht bei null anfange. Wenn du \"stopp\" schreibst, setzt das deinen globalen Datenschutz-Opt-out: Ich speichere dann keinen neuen Gesprächsverlauf mehr, melde mich nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin hebst du das später jederzeit wieder auf.";
+pub const T0_TEXT: &str = "Hey, schön dass du da bist. Ich bin der Concierge hier auf dem Server, ich helf dir beim Ankommen.\n\nErzähl mir kurz, was du hier vorhast, dann zeig ich dir den schnellsten Weg dahin. Egal ob du Mitspieler suchst, besser werden willst oder dich erstmal nur umschauen magst, schreib es mir einfach in deinen Worten.\n\nWas du mir schreibst, merke ich mir nur, damit ich im Gespräch nicht bei null anfange. Wenn du \"stopp\" schreibst, setzt das deinen globalen Datenschutz-Opt-out: Ich speichere dann keinen neuen Gesprächsverlauf mehr, der Bot schreibt dir nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin erlaubst du später jederzeit wieder die Speicherung, und das Brain antwortet dir wieder. Dass der Bot dir nicht von selbst schreibt, ist eine eigene Einstellung und bleibt auch danach bestehen.";
 pub const T0_RANK_LINE: &str = "Deinen Rang hab ich schon gesehen, das macht es gleich einfacher.";
 pub const T0_BUTTON_TOUR: &str = "Zeig mir den Server";
 pub const T0_BUTTON_PLAY: &str = "Ich will direkt spielen";
@@ -150,7 +150,7 @@ pub const CONGRATS_MESSAGE_TEXT: &str =
     "Hab gesehen, du bist angekommen. Schön, dich hier zu lesen :)";
 pub const CONGRATS_VOICE_TEXT: &str = "Na also, erste Lane. Viel Spaß da drin, die Leute sind gut.";
 pub const OPTOUT_TEXT: &str =
-    "Alles klar, dein globaler Datenschutz-Opt-out ist gesetzt. Ich lege ab jetzt keinen neuen Gesprächsverlauf mehr an, melde mich nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin hebst du das wieder auf.";
+    "Alles klar, dein globaler Datenschutz-Opt-out ist gesetzt. Ich lege ab jetzt keinen neuen Gesprächsverlauf mehr an, der Bot schreibt dir nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin erlaubst du die Speicherung wieder, und das Brain antwortet dir wieder. Dass der Bot dir nicht von selbst schreibt, ist eine eigene Einstellung und bleibt auch danach bestehen.";
 /// Fail-closed-Antwort, wenn die Opt-out-Einstellung gerade nicht zuverlässig gespeichert werden
 /// konnte. Ehrlich, ohne falsche Zusage: erneuter Versuch oder der sichtbare Supportweg.
 pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
@@ -11370,6 +11370,10 @@ mod tests {
             assert!(text.contains("/datenschutz-optin"));
             assert!(text.contains("das Brain beantwortet dir keine Fragen"));
             assert!(!text.contains("ohne Verlauf"));
+            assert!(!text.contains("hebst du das"));
+        }
+        for text in [T0_TEXT, OPTOUT_TEXT] {
+            assert!(text.contains("eine eigene Einstellung und bleibt auch danach bestehen"));
         }
     }
 
