@@ -306,7 +306,7 @@ Proof: `test-db-run dlcentral_test_optout_r6 -- cargo-slot test -p dl-community 
 
 ## Gate round 8
 
-Causes: finding 1 `regression` (zero-limit closure added in e405a9bd covered the counter error, not the role-lookup timeout), finding 2 `regression` (text rewrite in this branch widened the `/datenschutz-optin` promise).
+Causes: finding 1 `instance` (the zero-limit closure from the commit "neutral opt-out reply answers the asker's message" covered the counter error, not its sibling, the role-lookup timeout), finding 2 `regression` (text rewrite in this branch widened the `/datenschutz-optin` promise).
 
 1. `brain_daily_limit.rs` `admit`: the closed check is now `limit.unwrap_or(self.default_limit) == 0`. A role lookup that misses the admission deadline resolves to `default_limit`, the same rule as a role source that returns `None`. With `default_limit = 0` the question stays closed (`Exhausted`); with `default_limit > 0` the behaviour is unchanged (answer without count). Also covers LOW 3. Tests: `a_held_role_lookup_keeps_a_zero_default_closed`, `a_held_role_lookup_answers_with_a_positive_default`.
    - Class sweep (pattern: every arm that answers when a limit is unknown): `git diff origin/main...HEAD` has one such arm, `BrainDailyLimit::admit`. Fixed.
@@ -317,6 +317,8 @@ Causes: finding 1 `regression` (zero-limit closure added in e405a9bd covered the
 
 Left: LOW 4, 7, 8, 9 (no user meets a wrong outcome); LOW 5 speculative.
 
-Open point: a member who wrote "stopp" has no self-service way to get proactive bot DMs back. That is an existing gap, not built here (no new feature in a fix round).
+Checked for the new promise: after `/datenschutz-optin` the concierge row keeps `opted_out = TRUE` and `funnel_status = 'opted_out'`. No reader of the funnel status exists; `profile.opted_out` is read only by `cadence_due` (proactive cadence, covered by the separate-setting sentence) and `pending_steckbriefe` (presence-gated posting of an approved Steckbrief). Storage and Brain answers depend only on `core.user_privacy`, so the text holds. Catalog entries for the limit and admission timeout make no answer-on-timeout claim.
+
+Open point: a member who wrote "stopp" has no self-service way to get proactive bot DMs back. That is an existing gap, not built here (no new feature in a fix round). The same stale row also keeps `pending_steckbriefe` from posting an approved Steckbrief for that member after `/datenschutz-optin`; pre-existing, not promised by the new text.
 
 Proof: `test-db-run dlcentral_test_optout_r8 -- cargo-slot test -p dl-community -p dl-bot -p dl-brain -p dl-discord --features dl-community/testing,dl-discord/testing` all green (dl-community 698 passed); `cargo fmt --check -p dl-community` clean.
