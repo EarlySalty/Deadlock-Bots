@@ -575,6 +575,15 @@ fn build_direct(
 
 /// Wie lange ein einzelner HTTP-Versuch dauern darf, siehe
 /// [`BOT_PATE_REQUEST_TIMEOUT`].
+pub fn request_timeout_for(
+    use_case: LlmUseCase,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Duration {
+    crate::configured_chat::Overrides::from_lookup(use_case, default_provider_for(use_case), lookup)
+        .request_timeout
+        .unwrap_or(retry_for_use_case(use_case).request_timeout)
+}
+
 fn retry_for_use_case(use_case: LlmUseCase) -> RetryConfig {
     RetryConfig {
         request_timeout: match use_case {
@@ -1889,6 +1898,24 @@ mod tests {
         assert_eq!(
             default_provider_for(LlmUseCase::ModerationVerify),
             LlmProviderKind::Gateway
+        );
+    }
+
+    #[test]
+    fn moderation_vision_timeout_follows_the_use_case_configuration() {
+        let key = format!(
+            "DL_LLM_REQUEST_TIMEOUT_SECONDS_{}",
+            LlmUseCase::ModerationVerify.env_suffix()
+        );
+        assert_eq!(
+            request_timeout_for(LlmUseCase::ModerationVerify, &|_: &str| None),
+            retry_for_use_case(LlmUseCase::ModerationVerify).request_timeout
+        );
+        assert_eq!(
+            request_timeout_for(LlmUseCase::ModerationVerify, &|name: &str| {
+                (name == key).then(|| "7".to_string())
+            }),
+            Duration::from_secs(7)
         );
     }
 

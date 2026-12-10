@@ -20,7 +20,6 @@ const SLOT_HEADER: &str = "x-dl-ai-slot";
 const MAX_GATEWAY_IMAGES: usize = 4;
 const MAX_GATEWAY_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_GATEWAY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
-const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const GATEWAY_IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
 pub fn gateway_base_url(lookup: &impl Fn(&str) -> Option<String>) -> String {
@@ -249,7 +248,7 @@ impl GatewayVisionClient {
     ) -> Arc<Self> {
         Arc::new(Self {
             http: http_client(timeout),
-            images: http_client(IMAGE_DOWNLOAD_TIMEOUT),
+            images: http_client(timeout),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             slot: slot.into(),
         })

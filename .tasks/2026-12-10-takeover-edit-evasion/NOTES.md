@@ -116,3 +116,14 @@ ein Slot in der Gateway-Config.
 2. Danach dl-bot deployen und neu starten.
 3. Live-Prüfung: Log `dl_ai_gateway/<slot>` bei einer Moderationsentscheidung. Im
    Gateway-Ledger erscheinen die Slots `moderation_text` und `moderation_image`.
+
+## Gate-Runde 1 (BLOCK, mechanisch)
+
+- Klasse: Duration-Literal in einer produktiven Timeout-Zeile. Suchmuster:
+  `git diff origin/main...HEAD -- '*.rs' | grep -E '^\+.*Duration::from_'`.
+- Treffer im Produktivcode: 2, beide behoben (`MODERATION_VISION_TIMEOUT` in dl-bot main.rs,
+  `IMAGE_DOWNLOAD_TIMEOUT` in gateway_chat.rs). Der Timeout kommt jetzt aus
+  `dl_ai::request_timeout_for(use_case, lookup)`, also aus der bestehenden Use-Case-
+  Konfiguration (`DL_LLM_REQUEST_TIMEOUT_SECONDS_<USE_CASE>`, sonst Default der Fabrik).
+  Bilddownloads nutzen denselben Timeout.
+- Übrige Treffer: 7, alle in `#[cfg(test)]` (Fake-Server-Tests), ausgenommen.

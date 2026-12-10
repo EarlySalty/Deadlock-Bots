@@ -257,8 +257,8 @@ fn moderation_vision_client(
     slot: &str,
     purpose: &'static str,
 ) -> (Arc<dyn dl_ai::VisionGenerator>, String) {
-    let (client, model) =
-        dl_ai::gateway_vision_from_lookup(lookup, slot, MODERATION_VISION_TIMEOUT);
+    let timeout = dl_ai::request_timeout_for(dl_ai::LlmUseCase::ModerationVerify, &lookup);
+    let (client, model) = dl_ai::gateway_vision_from_lookup(&lookup, slot, timeout);
     (dl_ai::usage::vision(client, purpose), model)
 }
 
@@ -493,8 +493,6 @@ impl dl_broker::ChannelInfoPort for BrokerChannelInfoGlue {
         Err(dl_broker::PortError::ChannelNotFound)
     }
 }
-
-const MODERATION_VISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 const BRD10_CHANGELOG_COMMAND_DESC: &str = "Changelog-Eintrag in Discord posten";
 const BRD10_CHANGELOG_POST_DESC: &str = "Changelog-Eintrag in Discord posten";
