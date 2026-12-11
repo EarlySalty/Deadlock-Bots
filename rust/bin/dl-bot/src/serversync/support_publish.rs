@@ -90,8 +90,10 @@ pub const SUPPORT_FREE: &str = "## Was natürlich kostenlos bleibt\n\nDer ganze 
 pub const SUPPORT_FUNDING: &str = "\
 **Monatsziel:** {stand} / {ziel}\n\
 {balken}";
-pub const SUPPORT_PAY: &str = "## So kannst du unterstützen\n\n**Monatlich.** {stufen} im Monat, jederzeit kündbar.\n**Einmalig.** Betrag frei wählbar, ganz ohne Abo.\n**Server-Boost.** Ein Boost für den Server zählt genauso und schaltet dir alle Vorteile frei.\n**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile direkt mit dazu und brauchst kein zweites Abo.\n\n**Unterstützen heißt übrigens nicht immer Geld.** Du hilfst uns genauso riesig, wenn du aktiv im Chat und Voice unterwegs bist, neuen Spielern den Einstieg leicht machst, Streamer zu uns holst oder bei Turnieren und Events mit anpackst.";
-pub const SUPPORT_TWITCH: &str = "";
+pub const SUPPORT_PAY: &str = "## So kannst du unterstützen\n\n**Monatlich.** {stufen} im Monat, jederzeit kündbar.\n**Einmalig.** Betrag frei wählbar, ganz ohne Abo.\n**Server-Boost.** Ein Boost für den Server zählt genauso und schaltet dir alle Vorteile frei.";
+pub const SUPPORT_TWITCH: &str = "**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile direkt mit dazu und brauchst kein zweites Abo.";
+pub const SUPPORT_TWITCH_MANUAL: &str = "**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile ebenfalls mit dazu (Freischaltung aktuell kurz über das Team, bis die automatische Abo-Prüfung aktiv ist). Dein Twitch-Konto kannst du unten schon global verknüpfen.";
+pub const SUPPORT_COMMUNITY_HELP: &str = "**Unterstützen heißt übrigens nicht immer Geld.** Du hilfst uns genauso riesig, wenn du aktiv im Chat und Voice unterwegs bist, neuen Spielern den Einstieg leicht machst, Streamer zu uns holst oder bei Turnieren und Events mit anpackst.";
 pub const SUPPORT_THANKS: &str = "Danke an jeden Einzelnen, der den Server und die Projekte mitträgt ❤️\n\n-# Hinweis: Als Unterstützer bist du auch ein Stück weit Aushängeschild unserer Community. Bei Fehlverhalten (z. B. Verstößen gegen unsere Serverregeln oder Twitch-TOS) können die Vorteile und Zugänge wieder entzogen werden.";
 pub const SUPPORT_BECOME_BUTTON_LABEL: &str = "Supporter werden";
 pub const SUPPORT_TIP_BUTTON_LABEL: &str = "Einmalig unterstützen";
@@ -820,7 +822,10 @@ impl<'a> SupportBlocks<'a> {
     ) -> Self {
         Self {
             intro: SupportBlock::fixed("intro", &texts.intro),
-            perks: SupportBlock::fixed("perks", &texts.perks),
+            perks: SupportBlock {
+                shown: options.role_grant,
+                ..SupportBlock::fixed("perks", &texts.perks)
+            },
             steam: SupportBlock::fixed("steam", &texts.steam),
             planned: SupportBlock::fixed("planned", &texts.planned),
             free: SupportBlock::fixed("free", &texts.free),
@@ -830,8 +835,12 @@ impl<'a> SupportBlocks<'a> {
                 ..SupportBlock::fixed("pay", &texts.pay)
             },
             twitch: SupportBlock {
-                shown: options.twitch && !texts.twitch.is_empty(),
-                values: vec![(PLACEHOLDER_CHANNELS, twitch_channel_list())],
+                shown: options.twitch,
+                values: if texts.twitch.contains("{kanaele}") {
+                    vec![(PLACEHOLDER_CHANNELS, twitch_channel_list())]
+                } else {
+                    Vec::new()
+                },
                 ..SupportBlock::fixed("twitch", &texts.twitch)
             },
             thanks: SupportBlock::fixed("thanks", &texts.thanks),
@@ -952,11 +961,15 @@ fn main_message(
 }
 
 fn render_pay_text(blocks: &SupportBlocks<'_>) -> String {
-    [blocks.pay.rendered(), blocks.twitch.rendered()]
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let twitch = if blocks.twitch.shown {
+        blocks.twitch.rendered()
+    } else {
+        SUPPORT_TWITCH_MANUAL.to_string()
+    };
+    format!(
+        "{}\n{twitch}\n\n{SUPPORT_COMMUNITY_HELP}",
+        blocks.pay.rendered()
+    )
 }
 
 fn pay_message(config: &ResolvedSupportConfig, blocks: &SupportBlocks<'_>) -> SupportBuiltMessage {
@@ -993,7 +1006,11 @@ fn pay_message(config: &ResolvedSupportConfig, blocks: &SupportBlocks<'_>) -> Su
             SUPPORT_COMPONENT_ID_TWITCH_BUTTON,
             2,
             &config.buttons.twitch,
-            super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID,
+            if blocks.twitch.shown {
+                SUPPORT_BUTTON_TWITCH
+            } else {
+                super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
+            },
         ));
     }
     children.push(action_row(SUPPORT_COMPONENT_ID_ACTION_ROW, row));
@@ -1358,14 +1375,16 @@ mod tests {
     #[test]
     fn panel_omits_twitch_channel_names() {
         let texts = ResolvedSupportConfig::from_defaults().texts;
-        let with_twitch = SupportPanelOptions {
-            twitch: true,
-            ..options()
-        };
-        let blocks = SupportBlocks::new(&texts, funding(0), &with_twitch);
-        assert!(blocks.twitch.rendered().is_empty());
-        for channel in SUPPORTER_TWITCH_CHANNELS {
-            assert!(!blocks.pay.rendered().contains(channel));
+        for twitch in [false, true] {
+            let mode = SupportPanelOptions {
+                twitch,
+                ..options()
+            };
+            let blocks = SupportBlocks::new(&texts, funding(0), &mode);
+            let pay = render_pay_text(&blocks);
+            for channel in SUPPORTER_TWITCH_CHANNELS {
+                assert!(!pay.contains(channel));
+            }
         }
     }
 
@@ -1576,7 +1595,12 @@ enabled = false
         );
         assert_eq!(
             pay_text[1],
-            SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €")
+            format!(
+                "{}\n{}\n\n{}",
+                SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €"),
+                SUPPORT_TWITCH_MANUAL,
+                SUPPORT_COMMUNITY_HELP
+            )
         );
         assert!(!pay_text[1].contains("Steam Plus"));
         assert!(!pay_text[1].contains("Tage"));
@@ -1636,14 +1660,14 @@ enabled = false
                 .expect("output");
                 let rendered = rendered_copy(&output);
                 assert!(rendered.contains("Twitch-Abo"));
-                assert!(rendered.contains("Rolle Server Unterstützer"));
+                assert_eq!(rendered.contains("Rolle Server Unterstützer"), role_grant);
                 assert_no_banned_copy(&output, &format!("twitch={twitch} role_grant={role_grant}"));
             }
         }
     }
 
     #[test]
-    fn global_twitch_button_is_independent_of_legacy_connector() {
+    fn twitch_copy_and_button_match_the_subscription_mode() {
         let temp = tempfile::tempdir().expect("tempdir");
         let full = SupportPanelOptions {
             twitch: true,
@@ -1661,7 +1685,12 @@ enabled = false
         let pay_text = text_contents(pay);
         assert_eq!(
             pay_text[1],
-            SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €")
+            format!(
+                "{}\n{}\n\n{}",
+                SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €"),
+                SUPPORT_TWITCH,
+                SUPPORT_COMMUNITY_HELP
+            )
         );
         let custom_ids: Vec<String> = buttons(pay)
             .iter()
@@ -1669,7 +1698,7 @@ enabled = false
             .collect();
         assert_eq!(
             custom_ids.last().map(String::as_str),
-            Some(super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID)
+            Some(SUPPORT_BUTTON_TWITCH)
         );
         let default = build_support_publish_output(
             temp.path(),
@@ -1679,7 +1708,23 @@ enabled = false
             true,
         )
         .expect("default output");
-        assert_eq!(default.payload_hash, output.payload_hash);
+        assert_ne!(default.payload_hash, output.payload_hash);
+        let manual = &default.messages[2].payload;
+        assert_eq!(
+            buttons(manual).last().expect("global button")["custom_id"],
+            super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
+        );
+        let manual_text = text_contents(manual)[1].clone();
+        assert!(manual_text.contains(SUPPORT_TWITCH_MANUAL));
+        assert!(!manual_text.contains(SUPPORT_TWITCH));
+        for text in [pay_text[1].as_str(), manual_text.as_str()] {
+            assert!(
+                text.find("**Twitch-Abo.").expect("Twitch line")
+                    < text
+                        .find("**Unterstützen heißt")
+                        .expect("community paragraph")
+            );
+        }
     }
 
     #[test]
@@ -2131,7 +2176,7 @@ enabled = false
     }
 
     #[test]
-    fn approved_perks_are_visible_for_all_panel_options() {
+    fn role_perks_require_enabled_role_grants() {
         let granted = pay_text_for(&options());
         assert!(!granted.contains("Rolle"), "{granted}");
         assert!(!granted.contains('{'), "{granted}");
@@ -2153,11 +2198,11 @@ enabled = false
         };
         assert!(rendered(&options()).contains(&SUPPORT_PERKS.to_string()));
         let manual_texts = rendered(&manual_options);
-        assert!(manual_texts.contains(&SUPPORT_PERKS.to_string()));
+        assert!(!manual_texts.contains(&SUPPORT_PERKS.to_string()));
         assert!(
             manual_texts
                 .iter()
-                .any(|text| text.contains("Rolle Server Unterstützer")),
+                .all(|text| !text.contains("Rolle Server Unterstützer")),
             "{manual_texts:?}"
         );
     }
@@ -2222,12 +2267,9 @@ enabled = false
             &SupportBlocks::new(&texts, funding(0), &with_twitch),
             &mut warnings,
         );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning
-                    .contains("[texts].twitch enthält keinen Platzhalter {kanaele}"))
-        );
+        assert!(!warnings
+            .iter()
+            .any(|warning| warning.contains("[texts].twitch")));
         assert_eq!(
             placeholder_names(
                 "{a} {B} {} {x_y} {stufe2} {Stufen} {mit leer} { stufen} {kanaele-} {{a} {ä} {"
@@ -2267,7 +2309,7 @@ enabled = false
             &SupportBlocks::new(&texts, funding(0), &hidden),
             &mut warnings,
         );
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
         warnings.clear();
         placeholder_warnings(
             &SupportBlocks::new(&texts, funding(0), &options()),

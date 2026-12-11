@@ -12,16 +12,6 @@ Hinter der Deutschen Deadlock Community stecken jede Menge Arbeit und eigene Pro
 
 ---
 
-## Deine Vorteile
-
-**Rolle Server Unterstützer.** Zeig auf dem Server, dass du Teil der Leute bist, die diese Community und ihre Projekte erst möglich machen.
-**Exklusiver VIP & Supporter Bereich.** Du bekommst Zugang zu einem eigenen Rückzugsort abseits vom großen Trubel, um entspannt mit anderen Unterstützern und dem Team zu quatschen, zu zocken und dich auszutauschen.
-**Direkter Zugang zur Streamer-Area.** Als Unterstützer bist du bei uns ein vertrauenswürdiges Mitglied. Du kannst direkt mit unseren Streamern im Voice zusammen zocken, dich im Streamer-Bereich austauschen und live mitverfolgen, was wir für die Streamer aufbauen.
-**Mittendrin im Turniergeschehen.** Du bekommst Zugang zum Turnier- und Caster-Chat und kannst rund um unsere Turniere direkt mitlesen, mitfiebern und mitschreiben.
-**Blick hinter die Kulissen & früher Zugang.** Neue Features, Community-Projekte oder Clip-Ideen siehst du vor allen anderen, kannst sie vorab testen und direkt mitgestalten.
-
----
-
 ## Steam Bot
 
 **Vollständige Match-Daten direkt von Steam.** Als Unterstützer holt unser Steam Bot deine Matches bevorzugt ab. So bekommst du deine komplette Match-Historie und deinen genauen Rang direkt über Steam, statt nur auf verzögerte Daten von außen zu warten.
@@ -53,7 +43,7 @@ Der ganze Kern vom Server bleibt für alle offen. Mitspieler suchen, normale Voi
 **Monatlich.** 5 €, 10 €, 20 € oder 50 € im Monat, jederzeit kündbar.
 **Einmalig.** Betrag frei wählbar, ganz ohne Abo.
 **Server-Boost.** Ein Boost für den Server zählt genauso und schaltet dir alle Vorteile frei.
-**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile direkt mit dazu und brauchst kein zweites Abo.
+**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile ebenfalls mit dazu (Freischaltung aktuell kurz über das Team, bis die automatische Abo-Prüfung aktiv ist). Dein Twitch-Konto kannst du unten schon global verknüpfen.
 
 **Unterstützen heißt übrigens nicht immer Geld.** Du hilfst uns genauso riesig, wenn du aktiv im Chat und Voice unterwegs bist, neuen Spielern den Einstieg leicht machst, Streamer zu uns holst oder bei Turnieren und Events mit anpackst.
 
