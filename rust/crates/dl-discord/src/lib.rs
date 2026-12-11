@@ -26,11 +26,12 @@ pub mod voice_cache;
 pub use adapter::DiscordAdapter;
 pub use dispatcher::{
     ChannelEvent, Dispatcher, GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment,
-    MessageEvent, PresenceEvent, RoleEvent, VoiceEvent,
+    MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent, VoiceEvent,
 };
 pub use interactions::{
     BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec,
     InteractionHandler, InteractionRouter, ModalField, ModalSpec, ResponseMessageHook,
+    MAX_ATTACHMENT_BYTES,
 };
 pub use invite_tracker::InviteTracker;
 

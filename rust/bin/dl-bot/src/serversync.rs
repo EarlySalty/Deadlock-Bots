@@ -52,7 +52,7 @@ const ROLLBACK_VERSION: &str = "serversync.rollback_export.v2";
 const ROLLBACK_VERSION_V1: &str = "serversync.rollback_export.v1";
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const MAX_DISCORD_CONTENT_CHARS: usize = 1800;
-const MAX_BRIDGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+use dl_discord::MAX_ATTACHMENT_BYTES as MAX_BRIDGE_ATTACHMENT_BYTES;
 const ONBOARDING_DIFF_MESSAGE_KEY: &str = "native-onboarding";
 const ONBOARDING_DIFF_OBJECT_ID: u64 = GUILD_ID;
 const SERVERSYNC_KV_NS: &str = "serversync";

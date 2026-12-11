@@ -337,6 +337,13 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "message_archive",
+        "user_id",
+        "activity.message_archive",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "voice_metadata_events",
         "user_id",
         "activity.voice_metadata_events",
@@ -4324,6 +4331,19 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         tbl.insert(
             spec.count_key(),
             Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
+        );
+    }
+    if relations.contains("activity.message_archive") {
+        tbl.insert(
+            "message_archive.user_id".into(),
+            Value::Array(
+                dl_activity::message_archive::export_user_messages(
+                    pool,
+                    dl_activity::message_archive::installed_keyring(),
+                    user_id,
+                )
+                .await?,
+            ),
         );
     }
 
@@ -10202,6 +10222,26 @@ mod tests {
         .expect("message_metadata_events");
         sqlx::query(
             r#"
+            INSERT INTO activity.message_archive(guild_id, message_id, channel_id, user_id, created_at, source)
+            VALUES (1, 420, 10, 42, now(), 'live'), (1, 990, 10, 99, now(), 'live')
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("message_archive");
+        sqlx::query(
+            r#"
+            INSERT INTO activity.message_archive_versions(guild_id, message_id, version, kind, recorded_at, key_id, nonce, ciphertext)
+            VALUES (1, 420, 0, 'original', now(), 'v1', decode(repeat('00', 24), 'hex'), decode(repeat('11', 32), 'hex')),
+                   (1, 420, 1, 'edit', now(), 'v1', decode(repeat('01', 24), 'hex'), decode(repeat('12', 32), 'hex')),
+                   (1, 990, 0, 'original', now(), 'v1', decode(repeat('02', 24), 'hex'), decode(repeat('13', 32), 'hex'))
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("message_archive_versions");
+        sqlx::query(
+            r#"
             INSERT INTO activity.voice_metadata_events(user_id, guild_id, channel_id, event_type)
             VALUES (42, 1, 20, 'join'), (99, 1, 20, 'join')
             "#,
@@ -10326,6 +10366,14 @@ mod tests {
             s.counts.get("message_metadata_events.user_id").copied(),
             Some(1)
         );
+        assert_eq!(s.counts.get("message_archive.user_id").copied(), Some(1));
+        let archive_left: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM activity.message_archive), (SELECT COUNT(*) FROM activity.message_archive_versions)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("archive left");
+        assert_eq!(archive_left, (1, 1));
         assert_eq!(
             s.counts.get("voice_metadata_events.user_id").copied(),
             Some(1)

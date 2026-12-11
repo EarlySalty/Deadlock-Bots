@@ -79,6 +79,26 @@ pub struct MessageAttachment {
 }
 
 #[derive(Debug, Clone)]
+pub struct MessageRevisionEvent {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub author_id: Option<u64>,
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub edited_at: chrono::DateTime<chrono::Utc>,
+    pub content: Option<String>,
+    pub attachments: Option<Vec<MessageAttachment>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageDeleteEvent {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub message_ids: Vec<u64>,
+    pub deleted_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MessageEvent {
     pub guild_id: Option<u64>,
     pub channel_id: u64,
@@ -210,6 +230,8 @@ pub struct Dispatcher {
     voice_tx: broadcast::Sender<VoiceEvent>,
     message_tx: broadcast::Sender<MessageEvent>,
     message_edit_tx: broadcast::Sender<MessageEvent>,
+    message_revision_tx: broadcast::Sender<MessageRevisionEvent>,
+    message_delete_tx: broadcast::Sender<MessageDeleteEvent>,
     member_tx: broadcast::Sender<MemberEvent>,
     role_tx: broadcast::Sender<RoleEvent>,
     channel_tx: broadcast::Sender<ChannelEvent>,
@@ -229,6 +251,8 @@ impl Dispatcher {
         let (voice_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (message_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (message_edit_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        let (message_revision_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        let (message_delete_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (member_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (role_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let (channel_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -239,6 +263,8 @@ impl Dispatcher {
             voice_tx,
             message_tx,
             message_edit_tx,
+            message_revision_tx,
+            message_delete_tx,
             member_tx,
             role_tx,
             channel_tx,
@@ -258,6 +284,14 @@ impl Dispatcher {
 
     pub fn subscribe_message_edits(&self) -> broadcast::Receiver<MessageEvent> {
         self.message_edit_tx.subscribe()
+    }
+
+    pub fn subscribe_message_revisions(&self) -> broadcast::Receiver<MessageRevisionEvent> {
+        self.message_revision_tx.subscribe()
+    }
+
+    pub fn subscribe_message_deletes(&self) -> broadcast::Receiver<MessageDeleteEvent> {
+        self.message_delete_tx.subscribe()
     }
 
     pub fn subscribe_members(&self) -> broadcast::Receiver<MemberEvent> {
@@ -294,6 +328,14 @@ impl Dispatcher {
 
     pub fn publish_message_edit(&self, event: MessageEvent) {
         let _ = self.message_edit_tx.send(event);
+    }
+
+    pub fn publish_message_revision(&self, event: MessageRevisionEvent) {
+        let _ = self.message_revision_tx.send(event);
+    }
+
+    pub fn publish_message_delete(&self, event: MessageDeleteEvent) {
+        let _ = self.message_delete_tx.send(event);
     }
 
     pub fn publish_member(&self, event: MemberEvent) {
