@@ -178,7 +178,7 @@ impl HttpSupporterLinks {
         tracing::info!(
             steam_base = %self.steam_base,
             twitch_base = ?self.twitch_base,
-            twitch_button = self.panel.twitch,
+            legacy_twitch_connect = self.panel.twitch,
             "Server-Unterstützer: Knöpfe eingerichtet"
         );
         if let Some(missing) = FundingSource::missing_config(self) {
@@ -190,7 +190,7 @@ impl HttpSupporterLinks {
         if self.twitch_base.is_some() && self.twitch_token.is_none() {
             tracing::warn!(
                 missing = TWITCH_DASHBOARD.missing_token,
-                "Server-Unterstützer: Twitch-Knopf bleibt im Panel ausgeblendet"
+                "Server-Unterstützer: alter Twitch-Abo-Verknüpfungsdienst nicht eingerichtet; globale Twitch-Verknüpfung bleibt verfügbar"
             );
         }
     }

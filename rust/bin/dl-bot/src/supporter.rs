@@ -17,8 +17,7 @@ use dl_core::runtime_config::{
 use crate::serversync::support_publish::{SupportFunding, SupportPanelOptions};
 use crate::serversync::{FundingRefresh, ServerSyncService};
 
-pub const SUPPORTER_ROLE_ID: u64 = 1_483_135_384_098_570_363;
-pub const BOOSTER_ROLE_ID: u64 = 1_414_182_925_460_836_443;
+pub use dl_discord::supporter_welcome::{BOOSTER_ROLE_ID, SUPPORTER_ROLE_ID};
 const GRANT_REASON: &str = "Server-Unterstützer: aktive Unterstützung";
 const REVOKE_REASON: &str = "Server-Unterstützer: keine aktive Unterstützung mehr";
 

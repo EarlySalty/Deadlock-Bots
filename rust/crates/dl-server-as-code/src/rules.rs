@@ -111,7 +111,7 @@ const DOCUMENTED_STRUCTURE_MOVES: &[(&str, &str)] = &[
     ("ankündigungen", CATEGORY_INFORMATION),
     ("patchnotes", CATEGORY_INFORMATION),
     ("dev-updates", CATEGORY_INFORMATION),
-    ("streamer-updates", CATEGORY_MEDIEN),
+    ("streamer-updates", CATEGORY_STREAMER),
     ("twitch", CATEGORY_INFORMATION),
     ("deadlock-streamer", CATEGORY_MEDIEN),
     ("guides-und-tipps", CATEGORY_INFORMATION),
@@ -2644,6 +2644,7 @@ mod tests {
             .insert(10, category(10, "vip & supporter"));
         actual.categories.insert(11, category(11, "streamer"));
         actual.categories.insert(12, category(12, "moderation"));
+        actual.categories.insert(13, category(13, "medien"));
         for (id, name, parent) in [
             (20, "🥇vip-lounge", 10),
             (21, "🥇vip lounge", 10),
@@ -2658,11 +2659,17 @@ mod tests {
             }
             actual.channels.insert(id, spec);
         }
-        let mut desired = actual.clone();
-        let mut ctx = RuleContext::new(&actual, DesiredModelOptions::default());
-        apply_vip(&mut desired, &mut ctx, 10);
-        apply_streamer(&mut desired, &mut ctx, 11);
-        apply_moderation(&mut desired, &mut ctx, 12);
+        let desired = derive_desired_model(&actual)
+            .expect("full derivation")
+            .desired;
+        assert_eq!(
+            desired
+                .channels
+                .get(&23)
+                .expect("updates")
+                .parent_category_id,
+            Some(11)
+        );
         let get = |channel_id, target_id| {
             desired
                 .overwrites
@@ -2682,10 +2689,27 @@ mod tests {
                 Permissions::VIEW_CHANNEL.bits()
             );
         }
+        assert_eq!(
+            get(23, GUILD_ID).allow_bits,
+            Permissions::READ_MESSAGE_HISTORY.bits()
+        );
+        assert_eq!(
+            get(23, GUILD_ID).deny_bits,
+            (Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES
+                | Permissions::CREATE_PUBLIC_THREADS
+                | Permissions::SEND_MESSAGES_IN_THREADS)
+                .bits()
+        );
         for role in [3001, 3002, 3003, 3004] {
+            assert_eq!(
+                get(23, role).allow_bits,
+                (Permissions::VIEW_CHANNEL | Permissions::CONNECT).bits()
+            );
             assert!(
                 Permissions::from_bits_truncate(get(23, role).deny_bits).contains(
                     Permissions::SEND_MESSAGES
+                        | Permissions::EMBED_LINKS
                         | Permissions::CREATE_PUBLIC_THREADS
                         | Permissions::SEND_MESSAGES_IN_THREADS
                 )
@@ -3583,6 +3607,9 @@ mod tests {
     fn dokumentierte_struktur_umzuege_setzen_parent_und_neue_klasse() -> anyhow::Result<()> {
         let mut actual = documented_categories_model();
         actual
+            .categories
+            .insert(STREAMER_CATEGORY, category(STREAMER_CATEGORY, "Streamer"));
+        actual
             .roles
             .insert(DL_RANG_ROLE, role(DL_RANG_ROLE, ROLE_DL_RANG, 0));
         actual.channels.insert(
@@ -3639,14 +3666,23 @@ mod tests {
             .get(&STREAM_UPDATES)
             .expect("stream");
         assert_eq!(stream.name, "🎥streamer-updates");
-        assert_eq!(stream.parent_category_id, Some(MEDIEN_CATEGORY));
-        assert!(
-            !derived.desired.overwrites.contains_key(&OverwriteKey {
-                channel_id: STREAM_UPDATES,
-                target_kind: TargetKind::Role,
-                target_id: actual.guild_id,
-            }),
-            "stream-updates erbt die P1-Rechte aus INFORMATION"
+        assert_eq!(stream.parent_category_id, Some(STREAMER_CATEGORY));
+        assert_eq!(
+            derived
+                .desired
+                .overwrites
+                .get(&OverwriteKey {
+                    channel_id: STREAM_UPDATES,
+                    target_kind: TargetKind::Role,
+                    target_id: actual.guild_id,
+                })
+                .expect("private updates overwrite")
+                .deny_bits,
+            (Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES
+                | Permissions::CREATE_PUBLIC_THREADS
+                | Permissions::SEND_MESSAGES_IN_THREADS)
+                .bits()
         );
 
         let invite = derived.desired.channels.get(&BETA_ZUGANG).expect("invite");

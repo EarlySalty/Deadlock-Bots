@@ -1643,7 +1643,7 @@ enabled = false
     }
 
     #[test]
-    fn twitch_erscheint_nur_wenn_eingerichtet() {
+    fn global_twitch_button_is_independent_of_legacy_connector() {
         let temp = tempfile::tempdir().expect("tempdir");
         let full = SupportPanelOptions {
             twitch: true,
