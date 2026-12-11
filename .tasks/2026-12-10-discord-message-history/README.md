@@ -66,3 +66,13 @@ Ursachen: spec 2 (Datenschutztext, Auskunft), untested 1 (Discover ohne Wiederho
 | Sichtbarer Datenschutzhinweis entspricht den gespeicherten Daten | `git grep -iE "(keine\|nicht).{0,40}(nachrichten\|inhalt).{0,40}gespeichert"`, `nur Metadaten`, `ohne Inhalt` in assets und rust | 2 (assets/regelwerk_texts.toml, REGELWERK_SECTION_DATENSCHUTZ) | beide angepasst, Gleichheitstest grün |
 | Jeder Discord-REST-Aufruf im Langläufer wiederholt begrenzt | `http\.` in message_archive/backfill.rs und live.rs | 4 (channels, active_threads, archived_threads, messages) | alle über `with_retry` (5 Versuche, 30 s); Läufe mit Übergangsfehlern werden bis zu 12 Mal mit wachsender Pause wiederholt |
 | Auskunft enthält verschlüsselte persönliche Daten entschlüsselt | Tabellen mit `ciphertext` und `user_id` in USER_TABLES | 1 (activity.message_archive, Versionen per Join) | `export_user_messages` in der Auskunft, Test `auskunft_enthaelt_entschluesselte_versionen_nur_des_autors` |
+
+## Gate Runde 2: BLOCK, Ursache und Zwillingssuche
+
+Ursache: regression 1 (die Auskunft aus Runde 1 hängt das ganze Archiv ungebunden an eine Discord-Datei).
+
+| Klasse | Suchmuster | Mitglieder | Stand |
+|---|---|---|---|
+| Jeder Datei-Anhang einer Antwort ist größenbegrenzt und meldet Fehler sichtbar | `BridgeAttachment {` und `attachments:` im Branch-Diff und in den Aufrufern von `export_user_data` | 1 (privacy_ui::export_reply, einziger Produktionsaufrufer) | Export als ZIP mit Deflate, Prüfung gegen `dl_discord::MAX_ATTACHMENT_BYTES` (eine Quelle, auch von serversync genutzt), zu groß ergibt einen Hinweistext, abgelehnter Upload ergibt den Fallback-Text; Tests `erfolgreicher_export_enthaelt_lokale_und_remote_daten`, `zu_grosser_export_meldet_sich_statt_still_zu_scheitern` |
+
+LOW 2 (Abbruch bei dauerhaftem Fehler der archivierten Threads) bleibt bewusst: ein unvollständiges Kanalverzeichnis soll nicht still als vollständig gelten; der Lauf zählt als Übergangsfehler und wird bis zu 12 Mal wiederholt.

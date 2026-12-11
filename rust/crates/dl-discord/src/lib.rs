@@ -30,6 +30,7 @@ pub use dispatcher::{
 pub use interactions::{
     BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec,
     InteractionHandler, InteractionRouter, ModalField, ModalSpec, ResponseMessageHook,
+    MAX_ATTACHMENT_BYTES,
 };
 pub use invite_tracker::InviteTracker;
 

@@ -144,7 +144,8 @@ pub trait ResponseMessageHook: Send + Sync {
     async fn on_response_message(&self, message_id: u64);
 }
 
-/// Ein Datei-Anhang für eine Interaction-Antwort (In-Memory-Bytes).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct BridgeAttachment {
     pub filename: String,

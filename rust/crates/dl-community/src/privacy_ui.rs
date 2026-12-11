@@ -1,17 +1,9 @@
-//! Discord-Oberfläche `/datenschutz` (Port von `cogs/privacy_controls.py`).
-//!
-//! v1: Slash `/datenschutz` (Ein-Klick-Bestätigung über einen Danger-Button
-//! statt des 2-Schritt-Edit-Flows) + `/datenschutz-optin`. Der Daten-Download
-//! („Daten herunterladen") liefert den Export als JSON-Datei-Anhang
-//! (`BridgeReply::attachments` → serenity-Multipart). Löschung (DSGVO-Löschrecht),
-//! Export (Auskunftsrecht) und Opt-in funktionieren. Der globale Opt-out-Vermerk
-//! wird von den angebundenen Schreibpfaden fail-closed geprüft.
-
+use std::io::Write;
 use std::sync::Arc;
 
 use dl_discord::{
     BridgeAttachment, BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler,
-    InteractionRouter,
+    InteractionRouter, MAX_ATTACHMENT_BYTES,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -156,6 +148,21 @@ impl InteractionHandler for PrivacyHandler {
     }
 }
 
+const EXPORT_ARCHIVE_NAME: &str = "deine-daten.zip";
+const EXPORT_FILE_NAME: &str = "deine-daten.json";
+const EXPORT_TOO_LARGE: &str = "Dein Datenexport ist zu groß für einen Discord-Anhang. Bitte melde dich bei einem Moderator/Owner, dann bekommst du ihn auf anderem Weg.";
+const EXPORT_UPLOAD_FAILED: &str = "Discord hat die Exportdatei nicht angenommen. Bitte versuche es später erneut oder melde dich bei einem Moderator/Owner.";
+
+fn pack_export(json: &[u8]) -> zip::result::ZipResult<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+    archive.start_file(EXPORT_FILE_NAME, options)?;
+    archive.write_all(json)?;
+    Ok(archive.finish()?.into_inner())
+}
+
 fn export_reply(
     mut value: serde_json::Value,
     remote: Result<serde_json::Value, String>,
@@ -171,22 +178,34 @@ fn export_reply(
             });
         }
     }
-    let bytes = match serde_json::to_vec_pretty(&value) {
+    let packed = serde_json::to_vec_pretty(&value)
+        .map_err(|error| error.to_string())
+        .and_then(|json| pack_export(&json).map_err(|error| error.to_string()));
+    let bytes = match packed {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(error) => {
+            tracing::error!(%error, "Datenexport konnte nicht gepackt werden");
             return BridgeReply::ephemeral_text(
                 "Konnte den Datenexport nicht erstellen. Bitte später erneut versuchen.",
-            )
+            );
         }
     };
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        tracing::error!(
+            bytes = bytes.len(),
+            "Datenexport überschreitet das Discord-Uploadlimit"
+        );
+        return BridgeReply::ephemeral_text(EXPORT_TOO_LARGE);
+    }
     BridgeReply {
         content: Some(if incomplete {
-            "Hier sind deine lokal erfassten Daten als JSON-Datei. Der Export ist unvollständig: Die Twitch-Community-Vorschlagskopien sind gerade nicht verfügbar. Ihr fehlender Teil ist in der Datei gekennzeichnet. Bitte den Export später erneut anfordern. Personenbezogene Fremd-IDs sind geschwärzt."
+            "Hier sind deine lokal erfassten Daten als ZIP-Datei mit einer JSON-Datei. Der Export ist unvollständig: Die Twitch-Community-Vorschlagskopien sind gerade nicht verfügbar. Ihr fehlender Teil ist in der Datei gekennzeichnet. Bitte den Export später erneut anfordern. Personenbezogene Fremd-IDs sind geschwärzt."
         } else {
-            "Hier sind die von diesem Ablauf erfassten Daten als JSON-Datei. Personenbezogene Fremd-IDs sind geschwärzt."
+            "Hier sind die von diesem Ablauf erfassten Daten als ZIP-Datei mit einer JSON-Datei. Personenbezogene Fremd-IDs sind geschwärzt."
         }.to_string()),
         ephemeral: true,
-        attachments: vec![BridgeAttachment { filename: "deine-daten.json".to_string(), data: bytes }],
+        attachments: vec![BridgeAttachment { filename: EXPORT_ARCHIVE_NAME.to_string(), data: bytes }],
+        fallback: Some(Box::new(BridgeReply::ephemeral_text(EXPORT_UPLOAD_FAILED))),
         ..Default::default()
     }
 }
@@ -294,6 +313,12 @@ mod tests {
             .connect_lazy_with(options)
     }
 
+    fn unpack(bytes: &[u8]) -> serde_json::Value {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("ZIP-Export");
+        let file = archive.by_name(EXPORT_FILE_NAME).expect("JSON im ZIP");
+        serde_json::from_reader(file).expect("Exportdatei")
+    }
+
     #[test]
     fn erfolgreicher_export_enthaelt_lokale_und_remote_daten() {
         let reply = export_reply(
@@ -305,13 +330,26 @@ mod tests {
             .as_ref()
             .expect("Antwort")
             .contains("unvollständig"));
-        let value: serde_json::Value =
-            serde_json::from_slice(&reply.attachments[0].data).expect("Exportdatei");
+        let value: serde_json::Value = unpack(&reply.attachments[0].data);
         assert_eq!(value["tables"]["fixture"][0]["value"], "lokal");
         assert_eq!(
             value["twitch_community_scout"]["suggestions"][0]["reason"],
             "eigener Grund"
         );
+        assert_eq!(reply.attachments[0].filename, EXPORT_ARCHIVE_NAME);
+        assert_eq!(
+            reply.fallback.as_ref().and_then(|f| f.content.as_deref()),
+            Some(EXPORT_UPLOAD_FAILED)
+        );
+    }
+
+    #[test]
+    fn zu_grosser_export_meldet_sich_statt_still_zu_scheitern() {
+        use rand::distributions::{Alphanumeric, DistString};
+        let noise = Alphanumeric.sample_string(&mut rand::thread_rng(), 3 * MAX_ATTACHMENT_BYTES);
+        let reply = export_reply(json!({"user_id":42,"noise":noise}), Ok(json!({})));
+        assert!(reply.attachments.is_empty());
+        assert_eq!(reply.content.as_deref(), Some(EXPORT_TOO_LARGE));
     }
 
     #[cfg(feature = "testing")]
@@ -357,8 +395,7 @@ mod tests {
                 .expect("Antwort")
                 .contains("unvollständig"));
             assert_eq!(reply.attachments.len(), 1);
-            let value: serde_json::Value =
-                serde_json::from_slice(&reply.attachments[0].data).expect("Lokale Exportdatei");
+            let value: serde_json::Value = unpack(&reply.attachments[0].data);
             assert_eq!(value["user_id"], 42);
             assert!(value["tables"].is_object());
             assert_eq!(value["twitch_community_scout"]["status"], "unavailable");
