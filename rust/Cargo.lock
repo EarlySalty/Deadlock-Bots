@@ -1691,6 +1691,7 @@ dependencies = [
  "chrono",
  "dl-broker",
  "dl-central-db",
+ "dl-core",
  "dl-changelog",
  "http",
  "reqwest",

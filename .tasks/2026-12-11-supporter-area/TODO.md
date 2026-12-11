@@ -16,3 +16,5 @@ Parent decision: seed only privacy-permitted records from the existing initial D
 Checks in progress: Rust 1.97.1 clippy, DB supporter tests. Initial default-toolchain strict clippy hit dependency warnings on Rust 1.99 and was stopped. Rust review fixed category-child syncing and two-connection pool exhaustion.
 
 Remaining: finish tests, gate, merge/push, migrate/seed, deploy/live proof, cleanup, parent report and settle.
+
+Verification update: 67 supporter tests passed. Mechanical gate blocked one inline Duration timeout literal before critic review. The welcome deadline now uses dl-core DISCORD_CALL_TIMEOUT_MS, the existing Discord budget. Twin sweep: all changed production timeout calls use named durations; the only explicit Duration test deadline is a test outer guard.

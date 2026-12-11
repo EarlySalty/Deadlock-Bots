@@ -81,7 +81,9 @@ async fn send_inner(
     if !present {
         return Ok(());
     }
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let timeout =
+        std::time::Duration::from_millis(dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS);
+    let outcome = tokio::time::timeout(timeout, async {
         let channel = crate::dm_gate::open_proactive_dm_under_lock(&mut tx, http, user_id).await?;
         let mut body = serde_json::json!({"content": WELCOME, "allowed_mentions": {"parse": []}})
             .as_object()
