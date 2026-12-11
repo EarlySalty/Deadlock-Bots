@@ -13263,8 +13263,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(support_perks_shown(&fake, 9801), Some(true));
         let options_only = service.support_funding_refresh().await.expect("refresh");
         assert_eq!(options_only, FundingRefresh::Updated);
-        assert!(!patches_since(&fake, before).is_empty());
-        assert_eq!(support_perks_shown(&fake, 9801), Some(false));
+        assert!(patches_since(&fake, before).is_empty());
+        assert_eq!(support_perks_shown(&fake, 9801), Some(true));
         assert_eq!(
             get_serversync_kv(db.pool(), support_publish::SUPPORT_PANEL_OPTIONS_KEY).await,
             without_role.to_kv().ok()
@@ -13302,7 +13302,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let before = patch_count(&fake);
         let restored = service.support_funding_refresh().await.expect("refresh");
         assert_eq!(restored, FundingRefresh::Updated);
-        assert!(!patches_since(&fake, before).is_empty());
+        assert!(patches_since(&fake, before).is_empty());
         assert_eq!(support_perks_shown(&fake, 9801), Some(true));
 
         std::fs::write(

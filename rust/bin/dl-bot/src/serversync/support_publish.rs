@@ -82,46 +82,21 @@ pub(crate) const SUPPORT_BANNED_COPY: [&str; 6] = [
     "\u{2014}",
 ];
 
-pub const SUPPORT_INTRO: &str = "\
-# Server unterstützen\n\
-\n\
-Damit trägst du den Server und unsere Projekte mit.";
-pub const SUPPORT_PERKS: &str = "\
-## Das bekommst du\n\
-\n\
-**Streamer-VC.** Zock mit den Streamern zusammen.\n\
-**Rolle Server Unterstützer.** Jeder sieht, dass du den Server mitträgst.";
-pub const SUPPORT_STEAM: &str = "\
-## Als Nächstes\n\
-\n\
-**Steam Bot.** Holt deine Matches bevorzugt ab, mit ganzer Historie und Rang direkt von Steam.";
-pub const SUPPORT_PLANNED: &str = "\
-## Was noch kommt\n\
-\n\
-**Patch-Watchlist.** Du erfährst, wenn ein Patch deine Helden oder Items ändert.\n\
-**Build-Helfer im Deadlock Brain.** Passende Items für deinen Helden, auch gegen bestimmte Gegner.\n\
-**Turniere.** Neue Turnierfunktionen zuerst testen, dazu Fun-Turniere.\n\
-**Coaching-Material.** Nur für Unterstützer.\n\
-**Mitbestimmen.** Du stimmst ab, was als Nächstes gebaut wird.";
-pub const SUPPORT_FREE: &str = "\
-## Bleibt kostenlos\n\
-\n\
-Mitspieler suchen, Voice-Channels, Community-Abende, reguläre Turniere, Scrims und Coaching.";
+pub const SUPPORT_INTRO: &str = "# Server unterstützen\n\nHinter der Deutschen Deadlock Community stecken jede Menge Arbeit und eigene Projekte: unsere Bots, die Website, Turnier-Software, das Deadlock Brain und laufende Server-Infrastruktur. Alles davon entsteht direkt für die Community, und mit deiner Unterstützung hilfst du dabei, das Ganze am Laufen zu halten und weiter auszubauen.";
+pub const SUPPORT_PERKS: &str = "## Deine Vorteile\n\n**Rolle Server Unterstützer.** Zeig auf dem Server, dass du Teil der Leute bist, die diese Community und ihre Projekte erst möglich machen.\n**Exklusiver VIP & Supporter Bereich.** Du bekommst Zugang zu einem eigenen Rückzugsort abseits vom großen Trubel, um entspannt mit anderen Unterstützern und dem Team zu quatschen, zu zocken und dich auszutauschen.\n**Direkter Zugang zur Streamer-Area.** Als Unterstützer bist du bei uns ein vertrauenswürdiges Mitglied. Du kannst direkt mit unseren Streamern im Voice zusammen zocken, dich im Streamer-Bereich austauschen und live mitverfolgen, was wir für die Streamer aufbauen.\n**Mittendrin im Turniergeschehen.** Du bekommst Zugang zum Turnier- und Caster-Chat und kannst rund um unsere Turniere direkt mitlesen, mitfiebern und mitschreiben.\n**Blick hinter die Kulissen & früher Zugang.** Neue Features, Community-Projekte oder Clip-Ideen siehst du vor allen anderen, kannst sie vorab testen und direkt mitgestalten.";
+pub const SUPPORT_STEAM: &str = "## Steam Bot\n\n**Vollständige Match-Daten direkt von Steam.** Als Unterstützer holt unser Steam Bot deine Matches bevorzugt ab. So bekommst du deine komplette Match-Historie und deinen genauen Rang direkt über Steam, statt nur auf verzögerte Daten von außen zu warten.";
+pub const SUPPORT_PLANNED: &str = "## Woran wir noch bauen\n\n**Patch-Watchlist.** Du hinterlegst deine Lieblingshelden und Items und bekommst bei neuen Patches gezielt genau die Änderungen, die für dich wichtig sind.\n**Deadlock Brain & Build-Helfer.** Nicht einfach nur irgendein Build hingeworfen, sondern echte Erklärungen, welche Items zu deinem Spielstil und gegen bestimmte Gegner passen.\n**Coaching-Material.** Zusätzliche Guides, Übungspläne und Lernmaterial speziell für Unterstützer.\n**Mitbestimmen.** Du entscheidest mit, welche Features und Projekte wir als Nächstes angehen.";
+pub const SUPPORT_FREE: &str = "## Was natürlich kostenlos bleibt\n\nDer ganze Kern vom Server bleibt für alle offen. Mitspieler suchen, normale Voice-Channels, Community-Abende, reguläre Turniere, Scrims und das normale Coaching bleiben kostenlos und ohne Pay-to-Win.";
 pub const SUPPORT_FUNDING: &str = "\
 **Monatsziel:** {stand} / {ziel}\n\
 {balken}";
-pub const SUPPORT_PAY: &str = "\
-## So unterstützt du\n\
-\n\
-**Monatlich.** {stufen} im Monat, jederzeit kündbar.\n\
-**Einmalig.** Betrag frei wählbar.\n\
-**Server-Boost.** Zählt auch.";
-pub const SUPPORT_TWITCH: &str = "**Twitch-Sub.** Ein Abo bei {kanaele} zählt auch.";
-pub const SUPPORT_THANKS: &str = "Danke, dass du den Server und die Projekte mitträgst ❤️";
+pub const SUPPORT_PAY: &str = "## So kannst du unterstützen\n\n**Monatlich.** {stufen} im Monat, jederzeit kündbar.\n**Einmalig.** Betrag frei wählbar, ganz ohne Abo.\n**Server-Boost.** Ein Boost für den Server zählt genauso und schaltet dir alle Vorteile frei.\n**Twitch-Abo.** Mit einem passenden Twitch-Abo bekommst du die Discord-Unterstützer-Vorteile direkt mit dazu und brauchst kein zweites Abo.\n\n**Unterstützen heißt übrigens nicht immer Geld.** Du hilfst uns genauso riesig, wenn du aktiv im Chat und Voice unterwegs bist, neuen Spielern den Einstieg leicht machst, Streamer zu uns holst oder bei Turnieren und Events mit anpackst.";
+pub const SUPPORT_TWITCH: &str = "";
+pub const SUPPORT_THANKS: &str = "Danke an jeden Einzelnen, der den Server und die Projekte mitträgt ❤️\n\n-# Hinweis: Als Unterstützer bist du auch ein Stück weit Aushängeschild unserer Community. Bei Fehlverhalten (z. B. Verstößen gegen unsere Serverregeln oder Twitch-TOS) können die Vorteile und Zugänge wieder entzogen werden.";
 pub const SUPPORT_BECOME_BUTTON_LABEL: &str = "Supporter werden";
 pub const SUPPORT_TIP_BUTTON_LABEL: &str = "Einmalig unterstützen";
 pub const SUPPORT_MANAGE_BUTTON_LABEL: &str = "Abo verwalten oder kündigen";
-pub const SUPPORT_TWITCH_BUTTON_LABEL: &str = "Twitch verbinden";
+pub const SUPPORT_TWITCH_BUTTON_LABEL: &str = "Twitch verknüpfen";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct SupportFunding {
@@ -845,10 +820,7 @@ impl<'a> SupportBlocks<'a> {
     ) -> Self {
         Self {
             intro: SupportBlock::fixed("intro", &texts.intro),
-            perks: SupportBlock {
-                shown: options.role_grant,
-                ..SupportBlock::fixed("perks", &texts.perks)
-            },
+            perks: SupportBlock::fixed("perks", &texts.perks),
             steam: SupportBlock::fixed("steam", &texts.steam),
             planned: SupportBlock::fixed("planned", &texts.planned),
             free: SupportBlock::fixed("free", &texts.free),
@@ -858,7 +830,7 @@ impl<'a> SupportBlocks<'a> {
                 ..SupportBlock::fixed("pay", &texts.pay)
             },
             twitch: SupportBlock {
-                shown: options.twitch,
+                shown: options.twitch && !texts.twitch.is_empty(),
                 values: vec![(PLACEHOLDER_CHANNELS, twitch_channel_list())],
                 ..SupportBlock::fixed("twitch", &texts.twitch)
             },
@@ -1016,12 +988,12 @@ fn pay_message(config: &ResolvedSupportConfig, blocks: &SupportBlocks<'_>) -> Su
             SUPPORT_BUTTON_MANAGE,
         ),
     ];
-    if blocks.twitch.shown {
+    {
         row.push(interactive_button(
             SUPPORT_COMPONENT_ID_TWITCH_BUTTON,
             2,
             &config.buttons.twitch,
-            SUPPORT_BUTTON_TWITCH,
+            super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID,
         ));
     }
     children.push(action_row(SUPPORT_COMPONENT_ID_ACTION_ROW, row));
@@ -1384,17 +1356,17 @@ mod tests {
     }
 
     #[test]
-    fn twitch_karte_nennt_die_kanaele_aus_dem_code() {
+    fn panel_omits_twitch_channel_names() {
         let texts = ResolvedSupportConfig::from_defaults().texts;
         let with_twitch = SupportPanelOptions {
             twitch: true,
             ..options()
         };
         let blocks = SupportBlocks::new(&texts, funding(0), &with_twitch);
-        assert!(blocks
-            .twitch
-            .rendered()
-            .contains(&format!("bei {} zählt", twitch_channel_list())));
+        assert!(blocks.twitch.rendered().is_empty());
+        for channel in SUPPORTER_TWITCH_CHANNELS {
+            assert!(!blocks.pay.rendered().contains(channel));
+        }
     }
 
     #[test]
@@ -1519,7 +1491,8 @@ enabled = false
             vec![
                 SUPPORT_BECOME_BUTTON_LABEL.to_string(),
                 SUPPORT_TIP_BUTTON_LABEL.to_string(),
-                SUPPORT_MANAGE_BUTTON_LABEL.to_string()
+                SUPPORT_MANAGE_BUTTON_LABEL.to_string(),
+                SUPPORT_TWITCH_BUTTON_LABEL.to_string()
             ]
         );
         assert!(output
@@ -1607,7 +1580,7 @@ enabled = false
         );
         assert!(!pay_text[1].contains("Steam Plus"));
         assert!(!pay_text[1].contains("Tage"));
-        assert!(!pay_text[1].contains("Twitch"));
+        assert!(pay_text[1].contains("Twitch-Abo"));
         assert_eq!(pay_text[2], SUPPORT_THANKS);
         let pay_buttons = buttons(pay);
         let custom_ids: Vec<&str> = pay_buttons
@@ -1619,7 +1592,8 @@ enabled = false
             vec![
                 SUPPORT_BUTTON_BECOME,
                 SUPPORT_BUTTON_TIP,
-                SUPPORT_BUTTON_MANAGE
+                SUPPORT_BUTTON_MANAGE,
+                super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
             ]
         );
         assert!(pay_buttons.iter().all(|button| button.get("url").is_none()));
@@ -1661,12 +1635,8 @@ enabled = false
                 )
                 .expect("output");
                 let rendered = rendered_copy(&output);
-                assert_eq!(rendered.contains("Twitch"), twitch, "twitch={twitch}");
-                assert_eq!(
-                    rendered.contains("Rolle"),
-                    role_grant,
-                    "role_grant={role_grant}"
-                );
+                assert!(rendered.contains("Twitch-Abo"));
+                assert!(rendered.contains("Rolle Server Unterstützer"));
                 assert_no_banned_copy(&output, &format!("twitch={twitch} role_grant={role_grant}"));
             }
         }
@@ -1689,17 +1659,17 @@ enabled = false
         );
         let pay = &output.messages[2].payload;
         let pay_text = text_contents(pay);
-        assert!(pay_text[1].ends_with(&format!(
-            "\n{}",
-            SUPPORT_TWITCH.replace("{kanaele}", "earlysalty oder dach_lock")
-        )));
+        assert_eq!(
+            pay_text[1],
+            SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €")
+        );
         let custom_ids: Vec<String> = buttons(pay)
             .iter()
             .filter_map(|button| button["custom_id"].as_str().map(str::to_string))
             .collect();
         assert_eq!(
             custom_ids.last().map(String::as_str),
-            Some(SUPPORT_BUTTON_TWITCH)
+            Some(super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID)
         );
         let default = build_support_publish_output(
             temp.path(),
@@ -1709,7 +1679,7 @@ enabled = false
             true,
         )
         .expect("default output");
-        assert_ne!(default.payload_hash, output.payload_hash);
+        assert_eq!(default.payload_hash, output.payload_hash);
     }
 
     #[test]
@@ -1722,7 +1692,7 @@ enabled = false
             "5 €, 10 €, 20 € oder 50 €"
         );
         assert_eq!(format_tier_list(&[5, 1000]), "5 € oder 1.000 €");
-        assert_eq!(twitch_channel_list(), "earlysalty oder dach_lock");
+        assert_eq!(twitch_channel_list(), "earlysalty, dach_lock oder zro_dl");
         assert_eq!(tier_button_id(50), "support:tier:50");
     }
 
@@ -2161,7 +2131,7 @@ enabled = false
     }
 
     #[test]
-    fn rollenzusage_haengt_am_vergabeschalter() {
+    fn approved_perks_are_visible_for_all_panel_options() {
         let granted = pay_text_for(&options());
         assert!(!granted.contains("Rolle"), "{granted}");
         assert!(!granted.contains('{'), "{granted}");
@@ -2183,9 +2153,11 @@ enabled = false
         };
         assert!(rendered(&options()).contains(&SUPPORT_PERKS.to_string()));
         let manual_texts = rendered(&manual_options);
-        assert!(!manual_texts.contains(&SUPPORT_PERKS.to_string()));
+        assert!(manual_texts.contains(&SUPPORT_PERKS.to_string()));
         assert!(
-            manual_texts.iter().all(|text| !text.contains("Rolle")),
+            manual_texts
+                .iter()
+                .any(|text| text.contains("Rolle Server Unterstützer")),
             "{manual_texts:?}"
         );
     }
@@ -2295,7 +2267,8 @@ enabled = false
             &SupportBlocks::new(&texts, funding(0), &hidden),
             &mut warnings,
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        warnings.clear();
         placeholder_warnings(
             &SupportBlocks::new(&texts, funding(0), &options()),
             &mut warnings,

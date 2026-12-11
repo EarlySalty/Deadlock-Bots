@@ -31,7 +31,7 @@ const CATEGORY_MEDIEN: &str = "📺 ─ MEDIEN ─";
 const CATEGORY_COMMUNITY: &str = "💬 ─ COMMUNITY ─";
 const CATEGORY_DEADLOCK: &str = "🎮 ─ DEADLOCK ─";
 const CATEGORY_COACHING: &str = "🎓 ─ COACHING ─";
-const CATEGORY_VIP: &str = "💎 ─ VIP ─";
+const CATEGORY_VIP: &str = "💎 ─ VIP & SUPPORTER ─";
 const CATEGORY_STREAMER: &str = "🎥 ─ STREAMER ─";
 const CATEGORY_CHILL: &str = "Chill";
 const CATEGORY_RANKED: &str = "Ranked";
@@ -156,6 +156,7 @@ const CATEGORY_MATCH_ALIASES: &[(&str, &str)] = &[
     ("deadlock", CATEGORY_DEADLOCK),
     ("coaching", CATEGORY_COACHING),
     ("vip", CATEGORY_VIP),
+    ("vip & supporter", CATEGORY_VIP),
     ("streamer", CATEGORY_STREAMER),
     ("streamer only", CATEGORY_STREAMER),
     ("chill lanes", CATEGORY_CHILL),
@@ -872,15 +873,29 @@ fn apply_moderation(desired: &mut GuildModel, ctx: &mut RuleContext<'_>, categor
                 ROLE_DEADLOCK_PATCHNOTES,
                 allow(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
             );
-        } else if name == "caster-chat" {
-            for role in [ROLE_TURNIER_CASTER, ROLE_TURNIER_MODERATION, ROLE_COACH] {
+        } else if channel_id == 1_474_543_558_793_887_937
+            || channel_matches(name, &["turnier-chat", "caster-chat"])
+        {
+            overwrites.push(everyone_overwrite(
+                desired.guild_id,
+                channel_id,
+                f_everyone_hidden_profile(),
+            ));
+            for role in [
+                ROLE_VIP,
+                ROLE_SERVER_BOOSTER,
+                ROLE_SERVER_UNTERSTUETZER,
+                ROLE_TURNIER_CASTER,
+                ROLE_TURNIER_MODERATION,
+                "Turnier Organisation",
+            ] {
                 push_role_overwrite(
                     &mut overwrites,
                     desired.guild_id,
                     channel_id,
                     ctx,
                     role,
-                    allow(Permissions::VIEW_CHANNEL),
+                    allow(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
                 );
             }
         }
@@ -1065,7 +1080,9 @@ fn apply_vip(desired: &mut GuildModel, ctx: &mut RuleContext<'_>, category_id: D
         );
     }
     set_exact_overwrites(desired, ctx, category_id, overwrites);
-    clear_children(desired, ctx, category_id);
+    for channel_id in child_channel_ids(desired, category_id) {
+        sync_channel_to_category_overwrites(desired, category_id, channel_id);
+    }
 }
 
 fn apply_streamer(desired: &mut GuildModel, ctx: &mut RuleContext<'_>, category_id: DiscordId) {
@@ -1074,40 +1091,75 @@ fn apply_streamer(desired: &mut GuildModel, ctx: &mut RuleContext<'_>, category_
         category_id,
         f_everyone_hidden_profile(),
     )];
-    push_role_overwrite(
-        &mut overwrites,
-        desired.guild_id,
-        category_id,
-        ctx,
+    for role in [
         ROLE_STREAMER,
-        f_role_visibility_profile(),
-    );
+        ROLE_VIP,
+        ROLE_SERVER_BOOSTER,
+        ROLE_SERVER_UNTERSTUETZER,
+    ] {
+        push_role_overwrite(
+            &mut overwrites,
+            desired.guild_id,
+            category_id,
+            ctx,
+            role,
+            f_role_visibility_profile(),
+        );
+    }
     set_exact_overwrites(desired, ctx, category_id, overwrites);
-
     for channel_id in child_channel_ids(desired, category_id) {
         let channel = ctx.actual.channels.get(&channel_id);
-        if channel.is_some_and(|channel| {
-            channel.kind == ChannelKind::Voice && channel.name.contains("Streamer VC")
-        }) {
-            let mut overwrites = Vec::new();
+        let voice =
+            channel.is_some_and(|c| c.kind == ChannelKind::Voice && c.name.contains("Streamer VC"));
+        let updates = channel.is_some_and(|c| channel_matches(&c.name, &["streamer-updates"]));
+        let mut overwrites = Vec::new();
+        if voice || updates {
+            let everyone = if voice {
+                PermissionOverwriteProfile::new(Permissions::VIEW_CHANNEL, Permissions::CONNECT)
+            } else {
+                PermissionOverwriteProfile::new(
+                    Permissions::READ_MESSAGE_HISTORY,
+                    Permissions::VIEW_CHANNEL
+                        | Permissions::SEND_MESSAGES
+                        | Permissions::CREATE_PUBLIC_THREADS
+                        | Permissions::SEND_MESSAGES_IN_THREADS,
+                )
+            };
+            overwrites.push(everyone_overwrite(desired.guild_id, channel_id, everyone));
             for role in [
-                ROLE_STREAMER_VC_ZUGRIFF,
+                ROLE_STREAMER,
                 ROLE_VIP,
                 ROLE_SERVER_BOOSTER,
                 ROLE_SERVER_UNTERSTUETZER,
-            ] {
+            ]
+            .into_iter()
+            .chain(voice.then_some(ROLE_STREAMER_VC_ZUGRIFF))
+            {
+                let profile = if voice {
+                    f_role_visibility_profile()
+                } else {
+                    PermissionOverwriteProfile::new(
+                        Permissions::VIEW_CHANNEL | Permissions::CONNECT,
+                        Permissions::SEND_MESSAGES
+                            | Permissions::EMBED_LINKS
+                            | Permissions::CREATE_PUBLIC_THREADS
+                            | Permissions::SEND_MESSAGES_IN_THREADS,
+                    )
+                };
                 push_role_overwrite(
                     &mut overwrites,
                     desired.guild_id,
                     channel_id,
                     ctx,
                     role,
-                    f_role_visibility_profile(),
+                    profile,
                 );
             }
+        }
+        if voice || updates {
             set_exact_overwrites(desired, ctx, channel_id, overwrites);
         } else {
-            set_exact_overwrites(desired, ctx, channel_id, Vec::new());
+            sync_channel_to_category_overwrites(desired, category_id, channel_id);
         }
     }
 }
@@ -2569,6 +2621,91 @@ mod tests {
             .categories
             .insert(COACHING_CATEGORY, category(COACHING_CATEGORY, "Coaching"));
         model
+    }
+
+    #[test]
+    fn supporter_permissions_match_live_contract() {
+        let mut actual = GuildModel::new(GUILD_ID);
+        for (id, name) in [
+            (GUILD_ID, "@everyone"),
+            (3001, ROLE_VIP),
+            (3002, ROLE_SERVER_BOOSTER),
+            (3003, ROLE_SERVER_UNTERSTUETZER),
+            (3004, ROLE_STREAMER),
+            (3005, ROLE_STREAMER_VC_ZUGRIFF),
+            (3006, ROLE_TURNIER_CASTER),
+            (3007, ROLE_TURNIER_MODERATION),
+            (3008, "Turnier Organisation"),
+        ] {
+            actual.roles.insert(id, role(id, name, 0));
+        }
+        actual
+            .categories
+            .insert(10, category(10, "vip & supporter"));
+        actual.categories.insert(11, category(11, "streamer"));
+        actual.categories.insert(12, category(12, "moderation"));
+        for (id, name, parent) in [
+            (20, "🥇vip-lounge", 10),
+            (21, "🥇vip lounge", 10),
+            (22, "🎥streamer-austausch", 11),
+            (23, "🎥streamer-updates", 11),
+            (24, "🎥Streamer VC", 11),
+            (25, "📹-turnier-chat", 12),
+        ] {
+            let mut spec = channel(id, name, Some(parent));
+            if id == 21 || id == 24 {
+                spec.kind = ChannelKind::Voice;
+            }
+            actual.channels.insert(id, spec);
+        }
+        let mut desired = actual.clone();
+        let mut ctx = RuleContext::new(&actual, DesiredModelOptions::default());
+        apply_vip(&mut desired, &mut ctx, 10);
+        apply_streamer(&mut desired, &mut ctx, 11);
+        apply_moderation(&mut desired, &mut ctx, 12);
+        let get = |channel_id, target_id| {
+            desired
+                .overwrites
+                .values()
+                .find(|o| o.key.channel_id == channel_id && o.key.target_id == target_id)
+                .expect("overwrite")
+        };
+        for id in [20, 21, 22] {
+            for role in [3001, 3002, 3003] {
+                assert_eq!(
+                    get(id, role).allow_bits,
+                    (Permissions::VIEW_CHANNEL | Permissions::CONNECT).bits()
+                );
+            }
+            assert_eq!(
+                get(id, GUILD_ID).deny_bits,
+                Permissions::VIEW_CHANNEL.bits()
+            );
+        }
+        for role in [3001, 3002, 3003, 3004] {
+            assert!(
+                Permissions::from_bits_truncate(get(23, role).deny_bits).contains(
+                    Permissions::SEND_MESSAGES
+                        | Permissions::CREATE_PUBLIC_THREADS
+                        | Permissions::SEND_MESSAGES_IN_THREADS
+                )
+            );
+            assert_eq!(
+                get(24, role).allow_bits,
+                (Permissions::VIEW_CHANNEL | Permissions::CONNECT).bits()
+            );
+        }
+        assert_eq!(get(24, GUILD_ID).deny_bits, Permissions::CONNECT.bits());
+        for role in [3001, 3002, 3003, 3006, 3007, 3008] {
+            assert_eq!(
+                get(25, role).allow_bits,
+                (Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES).bits()
+            );
+            assert!(!desired
+                .overwrites
+                .values()
+                .any(|o| o.key.channel_id == 12 && o.key.target_id == role));
+        }
     }
 
     #[test]

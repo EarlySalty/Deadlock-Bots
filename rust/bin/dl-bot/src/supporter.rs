@@ -234,16 +234,36 @@ impl SupporterSync {
             if !apply {
                 continue;
             }
-            if let Err(error) = roles::apply_roles(
-                &self.http,
-                self.guild_id,
-                users,
-                grant,
-                self.config.discord_timeout,
-            )
-            .await
-            {
-                failures.extend([error]);
+            for user in users {
+                match roles::apply_roles(
+                    &self.http,
+                    self.guild_id,
+                    &[*user],
+                    grant,
+                    self.config.discord_timeout,
+                )
+                .await
+                {
+                    Err(error) => failures.push(error),
+                    Ok(())
+                        if grant
+                            && members
+                                .iter()
+                                .any(|m| m.id == *user && !m.vip && !m.booster) =>
+                    {
+                        if let Err(error) = dl_discord::supporter_welcome::send(
+                            &self.pool,
+                            &self.http,
+                            *user,
+                            SUPPORTER_ROLE_ID,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "Supporter welcome failed");
+                        }
+                    }
+                    Ok(()) => {}
+                }
             }
         }
         if failures.is_empty() {

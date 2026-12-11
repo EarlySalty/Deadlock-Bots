@@ -20,6 +20,7 @@ pub mod gateway;
 pub mod interactions;
 pub mod invite_tracker;
 pub mod member_chunks;
+pub mod supporter_welcome;
 pub mod voice_cache;
 
 pub use adapter::DiscordAdapter;

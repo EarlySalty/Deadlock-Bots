@@ -10,6 +10,7 @@ pub struct MemberSnapshot {
     pub id: u64,
     pub has_role: bool,
     pub booster: bool,
+    pub vip: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -62,6 +63,9 @@ pub async fn fetch_members(
         .map(|member| MemberSnapshot {
             id: member.user.id.get(),
             has_role: member.roles.contains(&supporter_role),
+            vip: member
+                .roles
+                .contains(&RoleId::new(dl_discord::supporter_welcome::VIP_ROLE_ID)),
             booster: member.premium_since.is_some() || member.roles.contains(&booster_role),
         })
         .collect())
@@ -500,11 +504,69 @@ mod tests {
         assert_eq!(taken, super::super::store::TABLE_LOCKS_PER_TICK);
     }
 
+    #[tokio::test]
+    async fn supporter_welcome_claim_is_once_and_respects_optouts() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let db = dl_central_db::testing::test_pool().await.expect("database");
+        let pool = db.pool();
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)))
+            .ok();
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("policy");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/api/v10/users/@me/channels", axum::routing::post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"code": 50007, "message": "Cannot send messages to this user"})))
+            }
+        }));
+        let (http, server) = discord(app).await;
+        let send = || dl_discord::supporter_welcome::send(pool, &http, 42, SUPPORTER_ROLE_ID);
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(send(), send())
+        })
+        .await
+        .expect("no deadlock");
+        a.expect("first delivery");
+        b.expect("concurrent delivery");
+        send().await.expect("restart retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM core.supporter_welcome_dms WHERE user_id=42")
+                .fetch_one(pool)
+                .await
+                .expect("status");
+        assert_eq!(status, "dm_closed");
+        dl_central_db::set_dm_opted_out(pool, 43, "dm_optout_button")
+            .await
+            .expect("optout");
+        sqlx::query("INSERT INTO core.user_privacy(user_id,opted_out) VALUES(44,true)")
+            .execute(pool)
+            .await
+            .expect("privacy");
+        for id in [43, 44] {
+            dl_discord::supporter_welcome::send(pool, &http, id, SUPPORTER_ROLE_ID)
+                .await
+                .expect("suppressed");
+            let written = sqlx::query("INSERT INTO core.supporter_welcome_dms(user_id,trigger_role,status) VALUES($1,'test','sent')").bind(id as i64).execute(pool).await.expect("trigger").rows_affected();
+            assert_eq!(written, 0);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
     fn member(id: u64, has_role: bool) -> MemberSnapshot {
         MemberSnapshot {
             id,
             has_role,
             booster: false,
+            vip: false,
         }
     }
 

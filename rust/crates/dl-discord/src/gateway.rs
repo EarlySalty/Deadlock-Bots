@@ -688,6 +688,22 @@ impl EventHandler for Handler {
             .as_ref()
             .map(|m| m.roles.as_slice())
             .unwrap_or(&event.roles);
+        if guild_id == self.recording_guild_id && !event.user.bot {
+            if let Some(role) = crate::supporter_welcome::newly_supporting(&old.roles, after_roles)
+            {
+                if let Some(pool) = self.adapter.dm_gate.get() {
+                    let pool = pool.clone();
+                    let http = self.adapter.http.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            crate::supporter_welcome::send(&pool, &http, user_id, role).await
+                        {
+                            tracing::warn!(%error, "Supporter welcome failed");
+                        }
+                    });
+                }
+            }
+        }
         let before_roles: Vec<u64> = old.roles.iter().map(|role| role.get()).collect();
         let after_roles: Vec<u64> = after_roles.iter().map(|role| role.get()).collect();
         for event in role_events_from_diff(guild_id, user_id, &before_roles, &after_roles) {

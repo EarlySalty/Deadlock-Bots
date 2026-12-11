@@ -839,6 +839,13 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::Text,
     ),
     TableSpec::new(
+        "supporter_welcome_dms",
+        "user_id",
+        "core.supporter_welcome_dms",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "supporter_sources",
         "discord_id",
         "core.supporter_sources",
@@ -5708,10 +5715,20 @@ mod tests {
         .execute(pool)
         .await
         .expect("Quellen");
+        sqlx::query("INSERT INTO core.supporter_welcome_dms(user_id,trigger_role,status) VALUES (42,'test','sent'),(43,'test','excluded')")
+            .execute(pool).await.expect("welcome claims");
         let deleted = delete_user_data(pool, 42, "test".into(), 2000)
             .await
             .expect("Löschung");
         assert_eq!(deleted.counts["supporter_sources.discord_id"], 2);
+        assert_eq!(deleted.counts["supporter_welcome_dms.user_id"], 1);
+        let remaining_welcomes: Vec<i64> =
+            sqlx::query_scalar("SELECT user_id FROM core.supporter_welcome_dms ORDER BY user_id")
+                .fetch_all(pool)
+                .await
+                .expect("remaining welcomes");
+        assert_eq!(remaining_welcomes, vec![43]);
+
         let remaining: Vec<i64> =
             sqlx::query_scalar("SELECT discord_id FROM core.supporter_sources ORDER BY discord_id")
                 .fetch_all(pool)
