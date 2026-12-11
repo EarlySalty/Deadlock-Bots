@@ -585,7 +585,10 @@ async fn respond(
         .create_followup_message(token, &message_data(&reply), build_files(&reply))
         .await
     {
-        Ok(message) => run_response_hook(&reply, message.id.get()).await,
+        Ok(message) => {
+            run_response_hook(&reply, message.id.get()).await;
+            send_followups(&http, token, &reply.followups).await;
+        }
         Err(err) => {
             tracing::warn!(%err, "Followup fehlgeschlagen");
             if let Some(fallback) = &reply.fallback {
@@ -597,6 +600,27 @@ async fn respond(
                 }
             }
         }
+    }
+}
+
+async fn send_followups(http: &Http, token: &str, followups: &[BridgeReply]) {
+    for followup in followups {
+        let Err(err) = http
+            .create_followup_message(token, &message_data(followup), build_files(followup))
+            .await
+        else {
+            continue;
+        };
+        tracing::warn!(%err, "Folgenachricht fehlgeschlagen");
+        if let Some(fallback) = &followup.fallback {
+            if let Err(fallback_err) = http
+                .create_followup_message(token, &message_data(fallback), build_files(fallback))
+                .await
+            {
+                tracing::warn!(%fallback_err, "Fallback der Folgenachricht fehlgeschlagen");
+            }
+        }
+        return;
     }
 }
 
@@ -663,6 +687,7 @@ async fn send_initial(
                     }
                 }
             }
+            send_followups(http, token, &reply.followups).await;
         }
         Err(err) => {
             tracing::warn!(%err, "Interaction-Response fehlgeschlagen");

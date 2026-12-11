@@ -115,6 +115,7 @@ pub struct BridgeReply {
     /// bekommt. Domain-Code nutzt das fuer persistente View-KV, ohne dass der
     /// Discord-Dispatch Domänendetails kennen muss.
     pub response_message_hook: Option<Arc<dyn ResponseMessageHook>>,
+    pub followups: Vec<BridgeReply>,
 }
 
 impl fmt::Debug for BridgeReply {
@@ -135,6 +136,7 @@ impl fmt::Debug for BridgeReply {
                 "response_message_hook",
                 &self.response_message_hook.as_ref().map(|_| "<hook>"),
             )
+            .field("followups", &self.followups)
             .finish()
     }
 }

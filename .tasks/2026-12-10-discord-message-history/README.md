@@ -76,3 +76,11 @@ Ursache: regression 1 (die Auskunft aus Runde 1 hängt das ganze Archiv ungebund
 | Jeder Datei-Anhang einer Antwort ist größenbegrenzt und meldet Fehler sichtbar | `BridgeAttachment {` und `attachments:` im Branch-Diff und in den Aufrufern von `export_user_data` | 1 (privacy_ui::export_reply, einziger Produktionsaufrufer) | Export als ZIP mit Deflate, Prüfung gegen `dl_discord::MAX_ATTACHMENT_BYTES` (eine Quelle, auch von serversync genutzt), zu groß ergibt einen Hinweistext, abgelehnter Upload ergibt den Fallback-Text; Tests `erfolgreicher_export_enthaelt_lokale_und_remote_daten`, `zu_grosser_export_meldet_sich_statt_still_zu_scheitern` |
 
 LOW 2 (Abbruch bei dauerhaftem Fehler der archivierten Threads) bleibt bewusst: ein unvollständiges Kanalverzeichnis soll nicht still als vollständig gelten; der Lauf zählt als Übergangsfehler und wird bis zu 12 Mal wiederholt.
+
+## Gate Runde 3: BLOCK, Ursache und Zwillingssuche
+
+Ursache: regression 1 (der Hinweis aus Runde 2 versprach einen zweiten Lieferweg, den es nicht gibt).
+
+| Klasse | Suchmuster | Mitglieder | Stand |
+|---|---|---|---|
+| Ein Nutzerhinweis verspricht nur, was der Code liefert; jede Auskunft kommt vollständig an | Texte mit `Moderator/Owner` und `auf anderem Weg` im Branch-Diff; Aufrufer von `export_user_data` | 1 Text (entfernt), 1 Aufrufer (privacy_ui::export_reply) | Export wird nach Tabellenzeilen in Teile unter `MAX_ATTACHMENT_BYTES` zerlegt (privacy_export_parts.rs); Teil 1 ist die Antwort, weitere Teile gehen als Folgenachrichten (`BridgeReply::followups`, dispatch `send_followups`); jede Nachricht hat einen Fallback-Text ohne Versprechen |

@@ -23,6 +23,7 @@ pub mod leave_survey;
 pub mod onboarding;
 pub mod passive_help;
 pub mod privacy;
+mod privacy_export_parts;
 pub mod privacy_ui;
 pub mod reaction_roles;
 pub mod retention;
