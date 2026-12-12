@@ -1064,6 +1064,7 @@ impl LaneRouter {
                         self.port.as_ref(),
                         user_id,
                         pending,
+                        ROUTER_INTRO_DM_TIMEOUT,
                     )
                     .await;
                 }

@@ -16,7 +16,6 @@ use crate::router::{
 pub const ROUTER_FEEDBACK_START_CUSTOM_ID: &str = "router_automove_feedback:start";
 pub const ROUTER_FEEDBACK_MODAL_CUSTOM_ID: &str = "router_automove_feedback:modal";
 pub const ROUTER_FEEDBACK_FORWARD_USER_ID: u64 = FORWARD_USER_ID;
-pub const ROUTER_FEEDBACK_DM_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ROUTER_PENDING_FEEDBACK_TTL: Duration = Duration::from_secs(12 * 3600);
 const ROUTER_PENDING_FEEDBACK_MAX_ENTRIES: usize = 4096;
 const MAX_ANSWER_CHARS: usize = 400;
@@ -205,6 +204,7 @@ pub async fn send_post_automove_feedback_dm(
     port: &dyn RouterPort,
     user_id: u64,
     pending: PendingAutoMoveFeedback,
+    dm_wait: Duration,
 ) {
     let Ok(db_user_id) = u64_to_i64("router_automove_feedback.user_id", user_id) else {
         return;
@@ -300,11 +300,7 @@ pub async fn send_post_automove_feedback_dm(
     }
 
     let body = router_automove_feedback_dm_body(pending.lane_id);
-    let delivery = tokio::time::timeout(
-        ROUTER_FEEDBACK_DM_TIMEOUT,
-        port.send_feedback_dm(user_id, body),
-    )
-    .await;
+    let delivery = tokio::time::timeout(dm_wait, port.send_feedback_dm(user_id, body)).await;
 
     let (next_status, dm_channel_id, dm_message_id) = match delivery {
         Ok(Ok((channel_id, message_id))) => {
@@ -646,8 +642,9 @@ mod tests {
             moved_at_mono: Instant::now(),
         };
 
-        send_post_automove_feedback_dm(pool, &port, 42, pending.clone()).await;
-        send_post_automove_feedback_dm(pool, &port, 42, pending).await;
+        send_post_automove_feedback_dm(pool, &port, 42, pending.clone(), Duration::from_secs(3))
+            .await;
+        send_post_automove_feedback_dm(pool, &port, 42, pending, Duration::from_secs(3)).await;
         assert_eq!(port.sent_dms.lock().expect("dms").len(), 1);
 
         let start = BridgeInteraction {
@@ -721,8 +718,9 @@ mod tests {
             moved_at_utc: Utc::now(),
             moved_at_mono: Instant::now(),
         };
-        send_post_automove_feedback_dm(pool, &port, 51, pending.clone()).await;
-        send_post_automove_feedback_dm(pool, &port, 52, pending).await;
+        send_post_automove_feedback_dm(pool, &port, 51, pending.clone(), Duration::from_secs(3))
+            .await;
+        send_post_automove_feedback_dm(pool, &port, 52, pending, Duration::from_secs(3)).await;
 
         assert!(port.sent_dms.lock().expect("dms").is_empty());
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM voice.router_automove_feedback")
