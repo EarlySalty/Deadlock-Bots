@@ -3,6 +3,70 @@ use crate::moderation_verdict::{ModerationCategory, ModerationVerdict};
 
 const SOFT_CONTENT_PROPOSAL_CONFIDENCE_FLOOR: f64 = 0.80;
 
+/// Mindest-Nachrichtenzahl für den Schutz als aktives Community-Mitglied.
+pub const ACTIVE_MEMBER_MIN_MESSAGES: u64 = 5;
+/// Mindest-Voice-Zeit (15 Minuten) für den Schutz als aktives Community-Mitglied.
+pub const ACTIVE_MEMBER_MIN_VOICE_SECONDS: u64 = 15 * 60;
+
+/// Aktivitäts- und Vorstrafenprofil eines Mitglieds für die Wahl zwischen
+/// Timeout (aktives Community-Mitglied beim 1. Mal) und Bann (AFK-Bot oder 2. Verstoß).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberTrustProfile {
+    pub total_messages: u64,
+    pub voice_seconds: u64,
+    pub prior_confirmed_offenses: u64,
+    /// False bei DB-Fehler: fail-safe wie aktives Mitglied behandeln (kein Blind-Bann).
+    pub lookup_known: bool,
+}
+
+impl MemberTrustProfile {
+    pub const fn unknown() -> Self {
+        Self {
+            total_messages: 0,
+            voice_seconds: 0,
+            prior_confirmed_offenses: 0,
+            lookup_known: false,
+        }
+    }
+
+    pub const fn known(
+        total_messages: u64,
+        voice_seconds: u64,
+        prior_confirmed_offenses: u64,
+    ) -> Self {
+        Self {
+            total_messages,
+            voice_seconds,
+            prior_confirmed_offenses,
+            lookup_known: true,
+        }
+    }
+
+    pub const fn is_active_community_member(&self) -> bool {
+        if !self.lookup_known {
+            return true;
+        }
+        self.total_messages >= ACTIVE_MEMBER_MIN_MESSAGES
+            || self.voice_seconds >= ACTIVE_MEMBER_MIN_VOICE_SECONDS
+    }
+
+    pub const fn is_repeat_offender(&self) -> bool {
+        self.lookup_known && self.prior_confirmed_offenses >= 1
+    }
+
+    /// Bestimmt die Sanktion für einen bestätigten Scam-/Takeover-Fall (KI oder bekannter Hash):
+    /// - 2. bestätigter Verstoß -> Bann
+    /// - AFK-/Schläfer-Account (< 5 Nachrichten UND < 15 min Voice) -> Bann
+    /// - Aktives Community-Mitglied beim 1. Vorfall (oder unbekannte DB-Abfrage) -> Timeout
+    pub const fn sanction_for_confirmed_scam(&self) -> ModerationAction {
+        if self.is_repeat_offender() || !self.is_active_community_member() {
+            ModerationAction::Ban
+        } else {
+            ModerationAction::Timeout
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionPolicyConfig {
     pub auto_execute_verified_confidence: f64,
@@ -218,6 +282,44 @@ impl ActionPolicy {
     fn review_without_sanction(&self) -> PolicyDecision {
         PolicyDecision::Proposal {
             timeout_minutes: self.config.behavior_proposal_timeout_minutes,
+        }
+    }
+
+    /// Wendet die Community-Aktivitäts- und Wiederholungstäter-Regel auf eine bereits
+    /// bestätigte (KI- oder Hash-geprüfte) `AutoExecute`-Entscheidung an.
+    /// Ein reiner KI-Ausfall-Fallback (`allow_ban = false`) darf niemals zum Bann eskalieren.
+    pub fn apply_member_trust(
+        &self,
+        decision: PolicyDecision,
+        profile: &MemberTrustProfile,
+        allow_ban: bool,
+    ) -> PolicyDecision {
+        match decision {
+            PolicyDecision::AutoExecute {
+                action: ModerationAction::Timeout | ModerationAction::Ban,
+                timeout_minutes,
+            } => {
+                if !allow_ban {
+                    return PolicyDecision::AutoExecute {
+                        action: ModerationAction::Timeout,
+                        timeout_minutes,
+                    };
+                }
+                if !profile.lookup_known {
+                    return PolicyDecision::AutoExecute {
+                        action: match decision {
+                            PolicyDecision::AutoExecute { action, .. } => action,
+                            _ => ModerationAction::Timeout,
+                        },
+                        timeout_minutes,
+                    };
+                }
+                PolicyDecision::AutoExecute {
+                    action: profile.sanction_for_confirmed_scam(),
+                    timeout_minutes,
+                }
+            }
+            other => other,
         }
     }
 }
@@ -687,6 +789,62 @@ mod tests {
             PolicyDecision::Proposal {
                 timeout_minutes: 60,
             }
+        );
+    }
+
+    #[test]
+    fn member_trust_bans_afk_and_repeat_offenders_but_protects_first_time_active_members() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let timeout = PolicyDecision::AutoExecute {
+            action: ModerationAction::Timeout,
+            timeout_minutes: 1440,
+        };
+        let ban = PolicyDecision::AutoExecute {
+            action: ModerationAction::Ban,
+            timeout_minutes: 1440,
+        };
+
+        // AFK sleeper account (0 messages, 0 voice) -> Ban even if policy started at Timeout.
+        let afk = MemberTrustProfile::known(0, 0, 0);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &afk, true),
+            ban
+        );
+        // Below threshold (4 messages, 14m59s voice) -> still AFK -> Ban.
+        let barely_inactive = MemberTrustProfile::known(4, 15 * 60 - 1, 0);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &barely_inactive, true),
+            ban
+        );
+
+        // Active member via text (5 messages), 1st offense -> Timeout (even if account was new).
+        let active_text = MemberTrustProfile::known(5, 0, 0);
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &active_text, true),
+            timeout
+        );
+        // Active member via voice (15 min), 1st offense -> Timeout.
+        let active_voice = MemberTrustProfile::known(0, 15 * 60, 0);
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &active_voice, true),
+            timeout
+        );
+
+        // Active member on 2nd confirmed offense -> Ban!
+        let repeat_active = MemberTrustProfile::known(200, 36000, 1);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &repeat_active, true),
+            ban
+        );
+
+        // AI-outage fallback (allow_ban = false) NEVER bans even an AFK or repeat account.
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &afk, false),
+            timeout
+        );
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &repeat_active, false),
+            timeout
         );
     }
 }

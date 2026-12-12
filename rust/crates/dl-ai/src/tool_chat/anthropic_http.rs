@@ -165,6 +165,33 @@ fn is_billing_error(body: &[u8]) -> bool {
     .any(|marker| message.contains(marker))
 }
 
+fn sanitize_error_snippet(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(240)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn extract_anthropic_error_summary(body: &[u8]) -> (String, String) {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+        let error = &parsed["error"];
+        let kind = error["type"]
+            .as_str()
+            .map(sanitize_error_snippet)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = error["message"]
+            .as_str()
+            .map(sanitize_error_snippet)
+            .unwrap_or_default();
+        return (kind, message);
+    }
+    let text = sanitize_error_snippet(&String::from_utf8_lossy(body));
+    ("raw".to_string(), text)
+}
+
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, BackendError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -207,6 +234,14 @@ impl ToolBackend for AnthropicHttpBackend {
         let status = response.status();
         if !status.is_success() {
             let body = bounded_body(response).await.unwrap_or_default();
+            let (error_type, error_message) = extract_anthropic_error_summary(&body);
+            tracing::warn!(
+                status = status.as_u16(),
+                model = %target.model,
+                error_type = %error_type,
+                error_message = %error_message,
+                "Anthropic API HTTP error"
+            );
             return Err(status_error(status, &body));
         }
         let body = bounded_body(response).await?;

@@ -1,10 +1,14 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::PgPool;
 
-use crate::action_policy::{ActionPolicy, ModerationAction, PolicyDecision, PolicyDecisionSource};
+use crate::action_policy::{
+    ActionPolicy, MemberTrustProfile, ModerationAction, PolicyDecision, PolicyDecisionSource,
+};
 use crate::behavior_detector::{
     BehaviorDetector, BehaviorSignal, BehaviorTriggerType, DetectOutcome,
 };
@@ -12,17 +16,23 @@ use crate::case_embed::{build_case_components, build_compact_case_embed, Compact
 use crate::content_analyzer::{
     ContentModerationEvaluation, ContentModerationPipeline, ModerationInput,
 };
+use crate::image_hash::{
+    compute_image_fingerprint, find_best_match, HashMatch, HashMatchKind, ImageFingerprint,
+    ScamImageHashRecord, CURRENT_HASH_VERSION,
+};
 use crate::moderation_channel::{DEFAULT_MODERATION_CHANNEL_ID, DEFAULT_SCAN_CHANNEL_IDS};
 use crate::moderation_verdict::{
     ContentAnalysis, ModerationCategory, ModerationVerdict, VerificationDecision,
 };
-use crate::store::{CaseAttachment, CaseDraft, CaseRecord, ModerationStore};
+use crate::store::{CaseAttachment, CaseDraft, CaseRecord, ModerationStore, NewScamImageHash};
 use crate::ReviewOutcome;
 
 const FOREIGN_INVITE_NOTICE: &str = "Fremde Discord-Einladungen sind hier nicht erlaubt.";
 const HEURISTIC_DECISION_REASON: &str = "KI nicht erreichbar, Heuristik entschieden";
 const UNANALYSABLE_IMAGE_REVIEW_REASON: &str = "Bilder nicht durch KI prüfbar, nur zur Sichtung";
 const UNVERIFIED_REVIEW_REASON: &str = "Prüf-KI nicht erreichbar, nur zur Sichtung";
+const KNOWN_SCAM_HASH_TRIGGER: &str = "known_scam_image_hash";
+const SCAM_HASH_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModerationSystemConfig {
@@ -75,6 +85,25 @@ pub trait ModerationCaseStore: Send + Sync {
     async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord>;
     async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64);
     async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str);
+    async fn fetch_member_trust_profile(&self, guild_id: u64, user_id: u64) -> MemberTrustProfile {
+        let _ = (guild_id, user_id);
+        MemberTrustProfile::unknown()
+    }
+    async fn load_active_scam_image_hashes(&self, hash_version: i16) -> Vec<ScamImageHashRecord> {
+        let _ = hash_version;
+        Vec::new()
+    }
+    async fn insert_scam_image_hashes(&self, entries: &[NewScamImageHash]) -> usize {
+        let _ = entries;
+        0
+    }
+    async fn record_scam_image_hash_hit(&self, hash_id: i64) {
+        let _ = hash_id;
+    }
+    async fn revoke_scam_image_hashes_for_case(&self, case_id: &str) -> usize {
+        let _ = case_id;
+        0
+    }
 }
 
 #[async_trait]
@@ -102,6 +131,32 @@ impl ModerationCaseStore for ModerationStore {
     async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) {
         ModerationStore::resolve_case_denied(self, case_id, mod_id, reason).await;
     }
+
+    async fn fetch_member_trust_profile(&self, guild_id: u64, user_id: u64) -> MemberTrustProfile {
+        ModerationStore::fetch_member_trust_profile(self, guild_id, user_id).await
+    }
+
+    async fn load_active_scam_image_hashes(&self, hash_version: i16) -> Vec<ScamImageHashRecord> {
+        ModerationStore::load_active_scam_image_hashes(self, hash_version).await
+    }
+
+    async fn insert_scam_image_hashes(&self, entries: &[NewScamImageHash]) -> usize {
+        ModerationStore::insert_scam_image_hashes(self, entries).await
+    }
+
+    async fn record_scam_image_hash_hit(&self, hash_id: i64) {
+        ModerationStore::record_scam_image_hash_hit(self, hash_id).await;
+    }
+
+    async fn revoke_scam_image_hashes_for_case(&self, case_id: &str) -> usize {
+        ModerationStore::revoke_scam_image_hashes_for_case(self, case_id).await
+    }
+}
+
+#[derive(Default)]
+struct ScamHashCache {
+    loaded_at: Option<Instant>,
+    records: Vec<ScamImageHashRecord>,
 }
 
 pub struct ModerationSystem<S: ModerationCaseStore = ModerationStore> {
@@ -111,6 +166,7 @@ pub struct ModerationSystem<S: ModerationCaseStore = ModerationStore> {
     policy: ActionPolicy,
     port: Arc<dyn ModerationPort>,
     config: ModerationSystemConfig,
+    scam_hash_cache: tokio::sync::Mutex<ScamHashCache>,
 }
 
 impl ModerationSystem {
@@ -159,7 +215,102 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             policy,
             port,
             config,
+            scam_hash_cache: tokio::sync::Mutex::new(ScamHashCache::default()),
         })
+    }
+
+    async fn active_scam_image_hashes(&self) -> Vec<ScamImageHashRecord> {
+        {
+            let cache = self.scam_hash_cache.lock().await;
+            if cache
+                .loaded_at
+                .is_some_and(|at| at.elapsed() < SCAM_HASH_CACHE_TTL)
+            {
+                return cache.records.clone();
+            }
+        }
+        let records = self
+            .store
+            .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+            .await;
+        let mut cache = self.scam_hash_cache.lock().await;
+        cache.loaded_at = Some(Instant::now());
+        cache.records = records.clone();
+        records
+    }
+
+    async fn invalidate_scam_hash_cache(&self) {
+        self.scam_hash_cache.lock().await.loaded_at = None;
+    }
+
+    async fn match_known_scam_images(
+        &self,
+        event: &dl_discord::MessageEvent,
+    ) -> Option<(HashMatch, ImageFingerprint, Vec<ModerationEvidenceFile>)> {
+        if event.image_attachment_urls.is_empty() {
+            return None;
+        }
+        let known = self.active_scam_image_hashes().await;
+        if known.is_empty() {
+            return None;
+        }
+        let files = self
+            .port
+            .mirror_evidence_images(&event.image_attachment_urls)
+            .await;
+        if files.is_empty() {
+            return None;
+        }
+        for file in &files {
+            if let Some(fp) = compute_image_fingerprint(&file.data) {
+                if let Some(matched) = find_best_match(&fp, &known) {
+                    return Some((matched, fp, files));
+                }
+            }
+        }
+        None
+    }
+
+    async fn persist_learned_image_hashes(
+        &self,
+        case_id: &str,
+        category: &str,
+        source: &str,
+        files: &[ModerationEvidenceFile],
+    ) {
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for file in files {
+            let Some(fp) = compute_image_fingerprint(&file.data) else {
+                continue;
+            };
+            if !seen.insert(fp.sha256.clone()) {
+                continue;
+            }
+            entries.push(NewScamImageHash {
+                hash_version: fp.hash_version,
+                sha256: fp.sha256,
+                phash: fp.phash,
+                dhash: fp.dhash,
+                case_id: case_id.to_string(),
+                category: category.to_string(),
+                source: source.to_string(),
+            });
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let inserted = self.store.insert_scam_image_hashes(&entries).await;
+        if inserted > 0 {
+            self.invalidate_scam_hash_cache().await;
+            tracing::info!(
+                case_id,
+                inserted,
+                hash_version = CURRENT_HASH_VERSION,
+                source,
+                "Moderation: Scam-Bild-Hashes gespeichert"
+            );
+        }
     }
 
     pub fn config(&self) -> &ModerationSystemConfig {
@@ -255,8 +406,56 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                 None,
                 behavior_signal.as_ref(),
             );
-            self.persist_execute_and_post(guild_id, event, verdict, behavior_signal, decision)
+            self.persist_execute_and_post(
+                guild_id,
+                event,
+                verdict,
+                behavior_signal,
+                decision,
+                None,
+                None,
+            )
+            .await;
+            return;
+        }
+
+        if let Some((matched, _fp, evidence_files)) = self.match_known_scam_images(event).await {
+            self.store.record_scam_image_hash_hit(matched.record.id).await;
+            let profile = self
+                .store
+                .fetch_member_trust_profile(guild_id, event.author_id)
                 .await;
+            let action = if profile.lookup_known {
+                profile.sanction_for_confirmed_scam()
+            } else {
+                ModerationAction::Timeout
+            };
+            let decision = PolicyDecision::AutoExecute {
+                action,
+                timeout_minutes: self.policy.config().timeout_minutes,
+            };
+            let verdict = known_scam_hash_verdict(&matched);
+            let hash_learning_source = match matched.kind {
+                HashMatchKind::ExactSha256 => None,
+                HashMatchKind::Perceptual { .. } => Some("hash_match_variant"),
+            };
+            log_judge_decision(
+                event,
+                &decision,
+                Some(PolicyDecisionSource::Content),
+                None,
+                behavior_signal.as_ref(),
+            );
+            self.persist_execute_and_post(
+                guild_id,
+                event,
+                verdict,
+                behavior_signal,
+                decision,
+                Some(evidence_files),
+                hash_learning_source,
+            )
+            .await;
             return;
         }
 
@@ -280,7 +479,31 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             .policy
             .decide_combined_outcome(content_verdict, behavior_signal.as_ref());
         let source = outcome.source;
-        let decision = outcome.decision;
+        let ai_confirmed = content_verdict.is_some_and(|v| !v.ai_unavailable());
+        let decision = if matches!(
+            outcome.decision,
+            PolicyDecision::AutoExecute {
+                action: ModerationAction::Timeout | ModerationAction::Ban,
+                ..
+            }
+        ) {
+            if ai_confirmed {
+                let profile = self
+                    .store
+                    .fetch_member_trust_profile(guild_id, event.author_id)
+                    .await;
+                self.policy
+                    .apply_member_trust(outcome.decision, &profile, true)
+            } else {
+                self.policy.apply_member_trust(
+                    outcome.decision,
+                    &MemberTrustProfile::unknown(),
+                    false,
+                )
+            }
+        } else {
+            outcome.decision
+        };
         log_judge_decision(
             event,
             &decision,
@@ -333,8 +556,29 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             .await;
             return;
         };
-        self.persist_execute_and_post(guild_id, event, verdict, behavior_signal, decision)
-            .await;
+        let hash_learning_source = if ai_confirmed
+            && verdict.verification.category.is_high_damage()
+            && matches!(
+                decision,
+                PolicyDecision::AutoExecute {
+                    action: ModerationAction::Timeout | ModerationAction::Ban,
+                    ..
+                }
+            ) {
+            Some("ai_verified")
+        } else {
+            None
+        };
+        self.persist_execute_and_post(
+            guild_id,
+            event,
+            verdict,
+            behavior_signal,
+            decision,
+            None,
+            hash_learning_source,
+        )
+        .await;
     }
 
     async fn persist_non_action_decision(
@@ -368,6 +612,7 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_execute_and_post(
         &self,
         guild_id: u64,
@@ -375,16 +620,20 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         verdict: ModerationVerdict,
         behavior_signal: Option<BehaviorSignal>,
         decision: PolicyDecision,
+        prefetched_evidence: Option<Vec<ModerationEvidenceFile>>,
+        hash_learning_source: Option<&'static str>,
     ) {
         let action = match decision {
             PolicyDecision::AutoExecute { .. } => "auto_execute",
             PolicyDecision::Proposal { .. } => "proposed",
             PolicyDecision::Ignore => "ignored",
         };
-        let is_takeover = behavior_signal
-            .as_ref()
-            .map(|signal| signal.trigger_type == BehaviorTriggerType::AccountTakeover)
-            .unwrap_or(false);
+        let is_hash_match = verdict.trigger == KNOWN_SCAM_HASH_TRIGGER;
+        let is_takeover = is_hash_match
+            || behavior_signal
+                .as_ref()
+                .map(|signal| signal.trigger_type == BehaviorTriggerType::AccountTakeover)
+                .unwrap_or(false);
         let draft = self.case_draft(
             guild_id,
             event,
@@ -393,6 +642,7 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             action,
             &decision,
         );
+        let case_category = draft.category.clone();
         let Some(case_id) = self.store.insert_case(draft).await else {
             tracing::warn!(
                 guild_id,
@@ -405,11 +655,21 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             return;
         };
 
-        let evidence_files = self
-            .port
-            .mirror_evidence_images(&evidence_image_urls(event, behavior_signal.as_ref()))
-            .await;
+        let evidence_files = match prefetched_evidence {
+            Some(files) => files,
+            None => {
+                self.port
+                    .mirror_evidence_images(&evidence_image_urls(event, behavior_signal.as_ref()))
+                    .await
+            }
+        };
         let evidence_file_count = evidence_files.len();
+        if self.config.enforce {
+            if let Some(source) = hash_learning_source {
+                self.persist_learned_image_hashes(&case_id, &case_category, source, &evidence_files)
+                    .await;
+            }
+        }
         let mut executed_actions = Vec::new();
         if let PolicyDecision::AutoExecute {
             action,
@@ -561,11 +821,16 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                 "behavior"
             }
             Some(_) => "content+behavior",
+            None if verdict.trigger == KNOWN_SCAM_HASH_TRIGGER => "image_hash",
             None => "content",
         };
-        let trigger_type = behavior_signal
-            .map(|signal| signal.trigger_label().to_string())
-            .or_else(|| Some("content".to_string()));
+        let trigger_type = if verdict.trigger == KNOWN_SCAM_HASH_TRIGGER {
+            Some(KNOWN_SCAM_HASH_TRIGGER.to_string())
+        } else {
+            behavior_signal
+                .map(|signal| signal.trigger_label().to_string())
+                .or_else(|| Some("content".to_string()))
+        };
         CaseDraft {
             guild_id,
             channel_id: event.channel_id,
@@ -622,27 +887,62 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
         }
-        let _deleted = self
-            .port
-            .delete_message(
-                case.channel_id,
-                case.message_id,
-                "Von Moderator bestätigt: Nachricht entfernt",
-            )
-            .await;
-        let _timed_out = self
+        let targets = case_delete_targets(&case);
+        let mut deleted_count = 0usize;
+        for (channel_id, message_id) in &targets {
+            if self
+                .port
+                .delete_message(
+                    *channel_id,
+                    *message_id,
+                    "Von Moderator bestätigt: Nachricht entfernt",
+                )
+                .await
+            {
+                deleted_count += 1;
+            }
+        }
+        let is_takeover = case.trigger_type.as_deref() == Some("account_takeover");
+        let timeout_minutes = if is_takeover {
+            self.policy.config().timeout_minutes
+        } else {
+            case.timeout_minutes
+                .filter(|minutes| *minutes > 0)
+                .unwrap_or_else(|| self.policy.config().timeout_minutes)
+        };
+        let timed_out = self
             .port
             .timeout_member(
                 case.guild_id,
                 case.user_id,
-                case.timeout_minutes
-                    .filter(|minutes| *minutes > 0)
-                    .unwrap_or_else(|| self.policy.config().timeout_minutes),
+                timeout_minutes,
                 "Von Moderator bestätigt: Timeout",
             )
             .await;
+        if timed_out && is_takeover {
+            let _ = self
+                .port
+                .send_takeover_dm(case.user_id, &takeover_dm_text(timeout_minutes, case_id))
+                .await;
+            if let Some(detector) = &self.behavior_detector {
+                detector.arm_takeover_cleanup(case.user_id).await;
+            }
+        }
+        if is_hashable_mod_confirmed_case(&case) {
+            let files = self.port.mirror_evidence_images(&case.image_urls).await;
+            let category = hash_category_for_case(&case);
+            self.persist_learned_image_hashes(case_id, category, "mod_accepted", &files)
+                .await;
+        }
         self.store.resolve_case(case_id, "accepted", mod_id).await;
-        ReviewOutcome::Done("Übernommen — Nachricht gelöscht und Timeout gesetzt.".to_string())
+        if targets.len() > 1 {
+            ReviewOutcome::Done(format!(
+                "Übernommen — {deleted_count}/{} Nachrichten gelöscht und Timeout gesetzt.",
+                targets.len()
+            ))
+        } else {
+            ReviewOutcome::Done("Übernommen — Nachricht gelöscht und Timeout gesetzt.".to_string())
+        }
     }
 
     pub async fn ban_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
@@ -652,20 +952,45 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
         }
-        let _deleted = self
-            .port
-            .delete_message(
-                case.channel_id,
-                case.message_id,
-                "Von Moderator bestätigt: Nachricht entfernt (Bann)",
-            )
-            .await;
-        let _banned = self
+        let targets = case_delete_targets(&case);
+        let mut deleted_count = 0usize;
+        for (channel_id, message_id) in &targets {
+            if self
+                .port
+                .delete_message(
+                    *channel_id,
+                    *message_id,
+                    "Von Moderator bestätigt: Nachricht entfernt (Bann)",
+                )
+                .await
+            {
+                deleted_count += 1;
+            }
+        }
+        let banned = self
             .port
             .ban_member(case.guild_id, case.user_id, "Von Moderator bestätigt: Bann")
             .await;
+        if banned && case.trigger_type.as_deref() == Some("account_takeover") {
+            if let Some(detector) = &self.behavior_detector {
+                detector.arm_takeover_cleanup(case.user_id).await;
+            }
+        }
+        if is_hashable_mod_confirmed_case(&case) {
+            let files = self.port.mirror_evidence_images(&case.image_urls).await;
+            let category = hash_category_for_case(&case);
+            self.persist_learned_image_hashes(case_id, category, "mod_banned", &files)
+                .await;
+        }
         self.store.resolve_case(case_id, "banned", mod_id).await;
-        ReviewOutcome::Done("Gebannt — Nachricht gelöscht.".to_string())
+        if targets.len() > 1 {
+            ReviewOutcome::Done(format!(
+                "Gebannt — {deleted_count}/{} Nachrichten gelöscht.",
+                targets.len()
+            ))
+        } else {
+            ReviewOutcome::Done("Gebannt — Nachricht gelöscht.".to_string())
+        }
     }
 
     pub async fn deny_case(&self, case_id: &str, mod_id: u64, reason: &str) -> ReviewOutcome {
@@ -674,6 +999,14 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
         };
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
+        }
+        if self
+            .store
+            .revoke_scam_image_hashes_for_case(case_id)
+            .await
+            > 0
+        {
+            self.invalidate_scam_hash_cache().await;
         }
         self.store
             .resolve_case_denied(case_id, mod_id, reason)
@@ -713,6 +1046,14 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
                 .clear_user_after_moderator_reversal(case.user_id)
                 .await;
         }
+        if self
+            .store
+            .revoke_scam_image_hashes_for_case(case_id)
+            .await
+            > 0
+        {
+            self.invalidate_scam_hash_cache().await;
+        }
         self.store
             .resolve_case(case_id, "timeout_reversed", mod_id)
             .await;
@@ -750,6 +1091,14 @@ impl<S: ModerationCaseStore> ModerationSystem<S> {
             detector
                 .clear_user_after_moderator_reversal(case.user_id)
                 .await;
+        }
+        if self
+            .store
+            .revoke_scam_image_hashes_for_case(case_id)
+            .await
+            > 0
+        {
+            self.invalidate_scam_hash_cache().await;
         }
         self.store.resolve_case(case_id, "unbanned", mod_id).await;
         ReviewOutcome::Done("Entbannt.".to_string())
@@ -1015,6 +1364,16 @@ fn policy_timeout_minutes(decision: &PolicyDecision) -> Option<i64> {
 }
 
 fn behavior_signal_raw(signal: &BehaviorSignal) -> Value {
+    let messages: Vec<Value> = signal
+        .messages
+        .iter()
+        .map(|message| {
+            serde_json::json!({
+                "channel_id": message.channel_id,
+                "message_id": message.message_id,
+            })
+        })
+        .collect();
     serde_json::json!({
         "source": signal.source_label(),
         "trigger_type": signal.trigger_label(),
@@ -1022,6 +1381,7 @@ fn behavior_signal_raw(signal: &BehaviorSignal) -> Value {
         "action_hint": signal.action_hint.as_label(),
         "reason_code": &signal.reason_code,
         "account_is_new": signal.account_is_new,
+        "messages": messages,
         "evidence": {
             "window_seconds": signal.evidence.window_seconds,
             "channel_ids": &signal.evidence.channel_ids,
@@ -1036,6 +1396,80 @@ fn behavior_signal_raw(signal: &BehaviorSignal) -> Value {
             "image_urls": &signal.evidence.image_urls,
         }
     })
+}
+
+fn known_scam_hash_verdict(matched: &HashMatch) -> ModerationVerdict {
+    let category = match ModerationCategory::from_label(&matched.record.category) {
+        cat if cat.is_high_damage() => cat,
+        _ => ModerationCategory::Scam,
+    };
+    let reason = format!(
+        "Bekanntes Scam-Bild erkannt ({}, Hash v{}, Referenz-Case {})",
+        matched.kind.label(),
+        matched.record.hash_version,
+        matched.record.case_id
+    );
+    let raw = serde_json::json!({
+        "hash_id": matched.record.id,
+        "hash_version": matched.record.hash_version,
+        "matched_sha256": matched.record.sha256,
+        "match_kind": matched.kind.label(),
+        "reference_case_id": matched.record.case_id,
+    })
+    .to_string();
+    ModerationVerdict {
+        analysis: ContentAnalysis {
+            category: category.clone(),
+            confidence: 1.0,
+            reason: reason.clone(),
+            raw_json: raw.clone(),
+        },
+        verification: VerificationDecision {
+            confirmed: true,
+            category,
+            confidence: 1.0,
+            reason,
+            raw_json: raw,
+        },
+        trigger: KNOWN_SCAM_HASH_TRIGGER.to_string(),
+    }
+}
+
+fn case_delete_targets(case: &CaseRecord) -> Vec<(u64, u64)> {
+    let mut targets = Vec::new();
+    for &(channel_id, message_id) in &case.wave_messages {
+        if !targets.iter().any(|(_, existing)| *existing == message_id) {
+            targets.push((channel_id, message_id));
+        }
+    }
+    if !targets
+        .iter()
+        .any(|(_, existing)| *existing == case.message_id)
+    {
+        targets.push((case.channel_id, case.message_id));
+    }
+    targets
+}
+
+fn is_hashable_mod_confirmed_case(case: &CaseRecord) -> bool {
+    if case.image_urls.is_empty() {
+        return false;
+    }
+    let high_damage = ModerationCategory::from_label(&case.category).is_high_damage();
+    let image_trigger = matches!(
+        case.trigger_type.as_deref(),
+        Some("account_takeover" | "image_multichannel" | "burst_rate" | "young_account_burst")
+    );
+    high_damage || image_trigger
+}
+
+fn hash_category_for_case(case: &CaseRecord) -> &'static str {
+    let parsed = ModerationCategory::from_label(&case.category);
+    if parsed.is_high_damage() {
+        parsed.as_label()
+    } else {
+        ModerationCategory::Scam.as_label()
+    }
 }
 
 fn case_already_handled(action: &str) -> bool {
@@ -1203,6 +1637,7 @@ mod tests {
         delete_targets: Mutex<Vec<(u64, u64)>>,
         notice_payloads: Mutex<Vec<(u64, u64, String)>>,
         mirrored_urls: Mutex<Vec<String>>,
+        image_payloads: Mutex<HashMap<String, Vec<u8>>>,
         posted_file_counts: Mutex<Vec<usize>>,
         timeout_minutes: Mutex<Vec<i64>>,
         posted_embeds: Mutex<Vec<Value>>,
@@ -1237,12 +1672,19 @@ mod tests {
                 .lock()
                 .await
                 .extend(image_urls.iter().cloned());
+            let payloads = self.image_payloads.lock().await;
             image_urls
                 .iter()
                 .enumerate()
-                .map(|(idx, _)| ModerationEvidenceFile {
-                    filename: format!("evidence-{idx}.png"),
-                    data: vec![idx as u8],
+                .map(|(idx, url)| {
+                    let data = payloads
+                        .get(url)
+                        .cloned()
+                        .unwrap_or_else(|| vec![idx as u8]);
+                    ModerationEvidenceFile {
+                        filename: format!("evidence-{idx}.png"),
+                        data,
+                    }
                 })
                 .collect()
         }
@@ -1299,12 +1741,25 @@ mod tests {
         actions: Mutex<Vec<String>>,
         review_messages: Mutex<Vec<u64>>,
         records: Mutex<HashMap<String, CaseRecord>>,
+        trust_profiles: Mutex<HashMap<u64, MemberTrustProfile>>,
+        scam_hashes: Mutex<Vec<(ScamImageHashRecord, bool)>>,
+        hash_hits: Mutex<Vec<i64>>,
     }
 
     #[async_trait::async_trait]
     impl ModerationCaseStore for MemoryStore {
         async fn insert_case(&self, draft: CaseDraft) -> Option<String> {
             let case_id = format!("case-{}", draft.message_id);
+            let attachments_json = serde_json::to_string(&draft.attachments).ok();
+            let wave_messages = crate::store::wave_messages_from_ai_raw(
+                Some(&draft.ai_raw_json),
+                draft.channel_id,
+                draft.message_id,
+            );
+            let image_urls = crate::store::image_urls_from_case_json(
+                Some(&draft.ai_raw_json),
+                attachments_json.as_deref(),
+            );
             self.records.lock().await.insert(
                 case_id.clone(),
                 CaseRecord {
@@ -1319,6 +1774,9 @@ mod tests {
                     reason: draft.reason.clone(),
                     action: draft.action.clone(),
                     timeout_minutes: draft.timeout_minutes,
+                    trigger_type: draft.trigger_type.clone(),
+                    wave_messages,
+                    image_urls,
                 },
             );
             self.drafts.lock().await.push(draft);
@@ -1346,6 +1804,88 @@ mod tests {
 
         async fn resolve_case_denied(&self, case_id: &str, _mod_id: u64, _reason: &str) {
             self.update_case_action(case_id, "denied").await;
+        }
+
+        async fn fetch_member_trust_profile(
+            &self,
+            guild_id: u64,
+            user_id: u64,
+        ) -> MemberTrustProfile {
+            let Some(mut profile) = self.trust_profiles.lock().await.get(&user_id).copied() else {
+                return MemberTrustProfile::unknown();
+            };
+            if profile.lookup_known {
+                let confirmed = self
+                    .records
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|r| {
+                        r.guild_id == guild_id
+                            && r.user_id == user_id
+                            && matches!(
+                                r.action.as_str(),
+                                "auto_timeout" | "auto_ban" | "accepted" | "banned"
+                            )
+                    })
+                    .count() as u64;
+                profile.prior_confirmed_offenses = profile.prior_confirmed_offenses.max(confirmed);
+            }
+            profile
+        }
+
+        async fn load_active_scam_image_hashes(&self, hash_version: i16) -> Vec<ScamImageHashRecord> {
+            self.scam_hashes
+                .lock()
+                .await
+                .iter()
+                .filter(|(rec, active)| *active && rec.hash_version == hash_version)
+                .map(|(rec, _)| rec.clone())
+                .collect()
+        }
+
+        async fn insert_scam_image_hashes(&self, entries: &[NewScamImageHash]) -> usize {
+            let mut hashes = self.scam_hashes.lock().await;
+            let mut inserted = 0usize;
+            for entry in entries {
+                let duplicate = hashes.iter().any(|(rec, _)| {
+                    rec.hash_version == entry.hash_version && rec.sha256 == entry.sha256
+                });
+                if duplicate {
+                    continue;
+                }
+                let next_id = (hashes.len() + 1) as i64;
+                hashes.push((
+                    ScamImageHashRecord {
+                        id: next_id,
+                        hash_version: entry.hash_version,
+                        sha256: entry.sha256.clone(),
+                        phash: entry.phash,
+                        dhash: entry.dhash,
+                        case_id: entry.case_id.clone(),
+                        category: entry.category.clone(),
+                    },
+                    true,
+                ));
+                inserted += 1;
+            }
+            inserted
+        }
+
+        async fn record_scam_image_hash_hit(&self, hash_id: i64) {
+            self.hash_hits.lock().await.push(hash_id);
+        }
+
+        async fn revoke_scam_image_hashes_for_case(&self, case_id: &str) -> usize {
+            let mut hashes = self.scam_hashes.lock().await;
+            let mut revoked = 0usize;
+            for (rec, active) in hashes.iter_mut() {
+                if rec.case_id == case_id && *active {
+                    *active = false;
+                    revoked += 1;
+                }
+            }
+            revoked
         }
     }
 
@@ -3257,5 +3797,231 @@ mod tests {
         assert!(outage_drafts
             .iter()
             .all(|draft| draft.reason == HEURISTIC_DECISION_REASON));
+    }
+
+    fn test_scam_image_bytes(domain_variant: u8, format: image::ImageFormat) -> Vec<u8> {
+        let mut img = image::RgbImage::new(256, 256);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let value = if y < 40 {
+                image::Rgb([20, 20, 28])
+            } else if (48..104).contains(&y) && (24..80).contains(&x) {
+                image::Rgb([40, 140, 230])
+            } else if (120..210).contains(&y) && (20..236).contains(&x) {
+                let stripe = if (160..170).contains(&y) && (60..190).contains(&x) {
+                    domain_variant
+                } else if y % 12 < 5 {
+                    220
+                } else {
+                    15
+                };
+                image::Rgb([stripe, stripe, stripe])
+            } else {
+                image::Rgb([8, 8, 12])
+            };
+            *pixel = value;
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, format).expect("encode test image");
+        buf.into_inner()
+    }
+
+    #[tokio::test]
+    async fn first_scam_learns_hash_via_ai_and_subsequent_variant_hits_immediately_by_member_trust()
+    {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let analyze_vision = Arc::new(StaticVision {
+            responses: Mutex::new(vec![
+                r#"{"category":"scam","confidence":0.94,"reason":"MrBeast Crypto Scam"}"#
+                    .to_string(),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let verify_vision = Arc::new(StaticVision {
+            responses: Mutex::new(vec![
+                r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Bestaetigter Crypto-Scam"}"#
+                    .to_string(),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let port = Arc::new(CountingPort::default());
+        let moderator = ModerationSystem::new_with_store(
+            MemoryStore::default(),
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    Some(analyze_vision.clone()),
+                    ContentAnalyzerConfig::default(),
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    Some(verify_vision.clone()),
+                    Default::default(),
+                ),
+            ),
+            Some(detector.clone()),
+            ActionPolicy::new(ActionPolicyConfig::default()),
+            port.clone(),
+            ModerationSystemConfig {
+                scan_channel_ids: vec![999],
+                moderation_channel_id: 99,
+                enforce: true,
+            },
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        let old_created = now - 30_000 * 3600;
+        let old_joined = Some(now - 5_000 * 3600);
+
+        // User 901: AFK sleeper (0 msgs, 0 voice) — even though account is old!
+        // User 902: Active community member (25 msgs, 0 voice) — 1st offense = Timeout, 2nd = Ban!
+        // User 903: AFK sleeper posting rotated-domain variant in Channel 1 only -> immediate Ban!
+        {
+            let mut profiles = moderator.store.trust_profiles.lock().await;
+            profiles.insert(901, MemberTrustProfile::known(0, 0, 0));
+            profiles.insert(902, MemberTrustProfile::known(25, 0, 0));
+            profiles.insert(903, MemberTrustProfile::known(2, 120, 0));
+        }
+
+        let original_png = test_scam_image_bytes(210, image::ImageFormat::Png);
+        let variant_jpg = test_scam_image_bytes(140, image::ImageFormat::Jpeg);
+        {
+            let mut payloads = port.image_payloads.lock().await;
+            payloads.insert("https://img/9100.png".to_string(), original_png.clone());
+            payloads.insert("https://img/9101.png".to_string(), original_png.clone());
+            payloads.insert("https://img/9200.png".to_string(), variant_jpg.clone());
+            payloads.insert("https://img/9201.png".to_string(), variant_jpg.clone());
+            payloads.insert("https://img/9300.png".to_string(), variant_jpg.clone());
+        }
+
+        // 1. First-ever wave (User 901, AFK sleeper): goes through AI analyzer + verifier,
+        //    gets Auto-Banned (AFK!), and saves the image hash (version 1).
+        moderator
+            .handle_message(&image_event(901, 10, 9100, old_created, old_joined))
+            .await;
+        moderator
+            .handle_message(&image_event(901, 11, 9101, old_created, old_joined))
+            .await;
+        assert_eq!(analyze_vision.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(verify_vision.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 1);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .len(),
+            1
+        );
+
+        // 2. Second scammer (User 903, AFK sleeper) posts rotated-domain JPEG variant in ONE
+        //    single channel -> caught immediately via perceptual pHash WITHOUT any AI call -> Auto-Ban!
+        moderator
+            .handle_message(&image_event(903, 12, 9300, old_created, old_joined))
+            .await;
+        assert_eq!(analyze_vision.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(verify_vision.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 2);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        assert!(detector.cleanup_armed(903).await);
+        assert_eq!(moderator.store.hash_hits.lock().await.len(), 1);
+        // Variant SHA-256 was also learned alongside original hash.
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .len(),
+            2
+        );
+
+        // 3. Active community member (User 902), 1st offense -> 24h Timeout + DM (NOT banned!).
+        moderator
+            .handle_message(&image_event(902, 13, 9200, old_created, old_joined))
+            .await;
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 2);
+        assert_eq!(port.dms.lock().await.len(), 1);
+        // Clear cleanup so we can simulate a 2nd offense after the member returned.
+        detector.clear_user_after_moderator_reversal(902).await;
+
+        // 4. Same active community member (User 902), 2nd offense -> Auto-Ban!
+        moderator
+            .handle_message(&image_event(902, 14, 9201, old_created, old_joined))
+            .await;
+        assert_eq!(port.bans.load(Ordering::Relaxed), 3);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn accept_case_deletes_all_wave_messages_sets_24h_timeout_learns_hashes_and_reversal_revokes()
+    {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        // AI outage -> 2-channel takeover becomes a Proposal (just like DarkJ3oom!).
+        let (moderator, port) = memory_image_moderator(
+            &[],
+            &[],
+            Some(detector.clone()),
+            vec![999],
+            true,
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let old_created = now - 30_000 * 3600;
+        let old_joined = Some(now - 5_000 * 3600);
+        let scam_png = test_scam_image_bytes(210, image::ImageFormat::Png);
+        {
+            let mut payloads = port.image_payloads.lock().await;
+            payloads.insert("https://img/9400.png".to_string(), scam_png.clone());
+            payloads.insert("https://img/9401.png".to_string(), scam_png.clone());
+        }
+
+        moderator
+            .handle_message(&image_event(904, 10, 9400, old_created, old_joined))
+            .await;
+        moderator
+            .handle_message(&image_event(904, 11, 9401, old_created, old_joined))
+            .await;
+        assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        // Outage fallback MUST NOT auto-learn hashes before moderator confirms.
+        assert!(moderator
+            .store
+            .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+            .await
+            .is_empty());
+
+        // Mod clicks "Übernehmen" on case-9401 -> deletes BOTH wave messages, 24h timeout, DM, learns hash!
+        let outcome = moderator.accept_case("case-9401", 777).await;
+        assert_eq!(
+            outcome,
+            ReviewOutcome::Done(
+                "Übernommen — 2/2 Nachrichten gelöscht und Timeout gesetzt.".to_string()
+            )
+        );
+        assert_eq!(
+            port.delete_targets.lock().await.as_slice(),
+            &[(10, 9400), (11, 9401)]
+        );
+        assert_eq!(port.timeout_minutes.lock().await.as_slice(), &[1440]);
+        assert_eq!(port.dms.lock().await.len(), 1);
+        assert!(detector.cleanup_armed(904).await);
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .len(),
+            1
+        );
+
+        // If a moderator later reverses the timeout, learned hashes for that case are revoked too.
+        let reversed = moderator.untimeout_case("case-9401", 777).await;
+        assert_eq!(reversed, ReviewOutcome::Done("Timeout aufgehoben.".to_string()));
+        assert!(moderator
+            .store
+            .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+            .await
+            .is_empty());
     }
 }
