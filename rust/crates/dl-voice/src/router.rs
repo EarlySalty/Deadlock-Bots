@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::Utc;
 use dl_central_db::kv;
 use dl_discord::{
     BridgeAttachment, BridgeInteraction, BridgeReply, Dispatcher, InteractionHandler,
@@ -29,6 +30,15 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::db::u64_to_i64;
+use crate::router_feedback::{
+    handle_feedback_modal_submit, handle_feedback_start_button, send_post_automove_feedback_dm,
+    PendingAutoMoveFeedback, PendingFeedbackTracker, ROUTER_FEEDBACK_MODAL_CUSTOM_ID,
+    ROUTER_FEEDBACK_START_CUSTOM_ID,
+};
+use crate::router_lobby_fill::{
+    load_lobby_db_signals, select_lobby_fill_target, BreakoutTracker, LobbyCandidate,
+    LobbyFillChoice, RouterLaneSnapshot,
+};
 use crate::tempvoice::store::DefaultPresetRecord;
 use crate::tempvoice::TempVoiceEngine;
 
@@ -310,7 +320,7 @@ pub fn default_preset_for_mode(user_id: u64, mode: &str) -> DefaultPresetRecord 
     }
 }
 
-const STAGING_IDS: [u64; 3] = [
+pub(crate) const STAGING_IDS: [u64; 3] = [
     1501089974093873232,
     1412804671432818890,
     1357422958544420944,
@@ -577,20 +587,43 @@ pub fn voice_guide_detail_reply() -> BridgeReply {
 
 #[async_trait::async_trait]
 pub trait RouterPort: Send + Sync {
-    /// Voice-Kanäle einer Kategorie mit ihren Mitglieder-IDs.
     async fn category_lanes(&self, guild_id: u64, category_id: u64) -> Vec<(u64, Vec<u64>)>;
+    async fn category_lane_snapshots(
+        &self,
+        guild_id: u64,
+        category_id: u64,
+        _user_id: u64,
+    ) -> Vec<RouterLaneSnapshot> {
+        self.category_lanes(guild_id, category_id)
+            .await
+            .into_iter()
+            .map(|(channel_id, members)| RouterLaneSnapshot {
+                channel_id,
+                members,
+                user_limit: None,
+                user_can_connect: true,
+            })
+            .collect()
+    }
     async fn channel_members(&self, guild_id: u64, channel_id: u64) -> Vec<u64>;
     async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64>;
     async fn member_voice_channel(&self, guild_id: u64, user_id: u64) -> Option<u64>;
     async fn move_member(&self, guild_id: u64, user_id: u64, channel_id: u64)
         -> Result<(), String>;
     async fn send_dm(&self, user_id: u64, text: String);
-    /// Volle Components-V2-DM (flags + components) roh an den User senden.
     async fn send_dm_components(
         &self,
         user_id: u64,
         body: serde_json::Value,
     ) -> Result<(u64, u64), String>;
+    async fn send_feedback_dm(
+        &self,
+        user_id: u64,
+        body: serde_json::Value,
+    ) -> Result<(u64, u64), String> {
+        self.send_dm_components(user_id, body).await
+    }
+    async fn forward_feedback_to_owner(&self, _owner_id: u64, _text: String) {}
     async fn delete_dm_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
 }
 
@@ -914,6 +947,9 @@ pub struct LaneRouter {
     spawn_history: tokio::sync::Mutex<HashMap<u64, Vec<Instant>>>,
     auto_move: RouterAutoMoveConfig,
     auto_move_entries: tokio::sync::Mutex<HashMap<(u64, u64), Instant>>,
+    auto_move_origins: tokio::sync::Mutex<HashMap<(u64, u64), Option<u64>>>,
+    breakout_tracker: tokio::sync::Mutex<BreakoutTracker>,
+    pending_feedback: tokio::sync::Mutex<PendingFeedbackTracker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -957,6 +993,9 @@ impl LaneRouter {
             spawn_history: tokio::sync::Mutex::new(HashMap::new()),
             auto_move,
             auto_move_entries: tokio::sync::Mutex::new(HashMap::new()),
+            auto_move_origins: tokio::sync::Mutex::new(HashMap::new()),
+            breakout_tracker: tokio::sync::Mutex::new(BreakoutTracker::default()),
+            pending_feedback: tokio::sync::Mutex::new(PendingFeedbackTracker::default()),
         })
     }
 
@@ -1012,33 +1051,191 @@ impl LaneRouter {
 
     pub async fn handle_event(self: &Arc<Self>, event: VoiceEvent) {
         self.update_auto_move_timer(&event).await;
-        let (guild_id, user_id, channel_id) = match event {
+        match event {
+            VoiceEvent::Leave { user_id, .. } => {
+                let pending = self
+                    .pending_feedback
+                    .lock()
+                    .await
+                    .take_if_fresh(user_id, Instant::now());
+                if let Some(pending) = pending {
+                    send_post_automove_feedback_dm(
+                        &self.pool,
+                        self.port.as_ref(),
+                        user_id,
+                        pending,
+                    )
+                    .await;
+                }
+            }
             VoiceEvent::Join {
                 guild_id,
                 user_id,
                 channel_id,
-            } => (guild_id, user_id, channel_id),
+            } => {
+                if channel_id != ROUTER_VC_ID {
+                    return;
+                }
+                self.route_router_entry(guild_id, user_id, None).await;
+            }
             VoiceEvent::Move {
                 guild_id,
                 user_id,
+                from_channel_id,
                 to_channel_id,
-                ..
-            } => (guild_id, user_id, to_channel_id),
-            _ => return,
-        };
-        if channel_id != ROUTER_VC_ID {
+            } => {
+                if to_channel_id != ROUTER_VC_ID {
+                    return;
+                }
+                let origin = (from_channel_id != ROUTER_VC_ID).then_some(from_channel_id);
+                self.route_router_entry(guild_id, user_id, origin).await;
+            }
+            VoiceEvent::Update { .. } => {}
+        }
+    }
+
+    async fn route_router_entry(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+        origin_channel_id: Option<u64>,
+    ) {
+        let default = self.default_preset(user_id).await;
+        let target_mode = default
+            .as_ref()
+            .map(|preset| preset.mode.as_str())
+            .unwrap_or(ROUTER_FALLBACK_MODE);
+
+        if origin_channel_id.is_some() {
+            self.breakout_tracker.lock().await.clear(user_id);
+            tracing::info!(
+                guild_id,
+                user_id,
+                origin_channel_id,
+                mode = target_mode,
+                decision = "created_breakout_origin",
+                "Router-Lobby-Fill: Entscheidung"
+            );
+            self.create_lane_on_router_entry(guild_id, user_id, default.as_ref())
+                .await;
             return;
         }
-        let default = match self.default_preset(user_id).await {
-            Some(default) => default,
-            None => {
-                // Erst-Join ohne Standard: niemand bleibt im Router hängen.
-                // Es gibt sofort eine Casual-Lane, die Onboarding-DM erklärt
-                // danach, wie man den eigenen Standard setzt.
-                self.spawn_fallback_lane_and_onboard(guild_id, user_id)
-                    .await;
+
+        let breakout_lane = self
+            .breakout_tracker
+            .lock()
+            .await
+            .consume_if_active(user_id, Instant::now());
+        if let Some(previous_lane_id) = breakout_lane {
+            tracing::info!(
+                guild_id,
+                user_id,
+                previous_lane_id,
+                mode = target_mode,
+                decision = "created_breakout_window",
+                "Router-Lobby-Fill: Entscheidung"
+            );
+            self.create_lane_on_router_entry(guild_id, user_id, default.as_ref())
+                .await;
+            return;
+        }
+
+        let choice = self
+            .select_lobby_fill_candidate(guild_id, user_id, target_mode, origin_channel_id)
+            .await;
+        if let Some(lane_id) = choice.lane_id() {
+            let still_in_router = match self.port.member_voice_channel(guild_id, user_id).await {
+                Some(current) => current == ROUTER_VC_ID,
+                None => true,
+            };
+            if !still_in_router {
+                tracing::info!(
+                    guild_id,
+                    user_id,
+                    lane_id,
+                    mode = target_mode,
+                    decision = "skipped_left_router",
+                    "Router-Lobby-Fill: Entscheidung"
+                );
                 return;
             }
+            match self.port.move_member(guild_id, user_id, lane_id).await {
+                Ok(()) => {
+                    let move_reason = choice.move_reason().unwrap_or("fill");
+                    let decision = match choice {
+                        LobbyFillChoice::Affinity { .. } => "moved_affinity",
+                        LobbyFillChoice::Fill { .. } => "moved_fill",
+                        LobbyFillChoice::CreateNew => "moved_fill",
+                    };
+                    let now_mono = Instant::now();
+                    self.breakout_tracker
+                        .lock()
+                        .await
+                        .record(user_id, lane_id, now_mono);
+                    self.pending_feedback.lock().await.record(
+                        user_id,
+                        PendingAutoMoveFeedback {
+                            guild_id,
+                            lane_id,
+                            mode: target_mode.to_string(),
+                            move_reason: move_reason.to_string(),
+                            moved_at_utc: Utc::now(),
+                            moved_at_mono: now_mono,
+                        },
+                    );
+                    tracing::info!(
+                        guild_id,
+                        user_id,
+                        lane_id,
+                        mode = target_mode,
+                        decision,
+                        "Router-Lobby-Fill: Entscheidung"
+                    );
+                    if default.is_none() {
+                        self.maybe_send_intro_dm_with_placement(
+                            user_id,
+                            IntroDmPlacement::JoinedExisting(lane_id),
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        guild_id,
+                        user_id,
+                        lane_id,
+                        mode = target_mode,
+                        decision = "move_failed_fallback_create",
+                        "Router-Lobby-Fill: Entscheidung"
+                    );
+                }
+            }
+        } else {
+            tracing::info!(
+                guild_id,
+                user_id,
+                mode = target_mode,
+                decision = "created_no_candidate",
+                "Router-Lobby-Fill: Entscheidung"
+            );
+        }
+
+        self.create_lane_on_router_entry(guild_id, user_id, default.as_ref())
+            .await;
+    }
+
+    async fn create_lane_on_router_entry(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+        default: Option<&DefaultPresetRecord>,
+    ) {
+        let Some(default) = default else {
+            self.spawn_fallback_lane_and_onboard(guild_id, user_id)
+                .await;
+            return;
         };
         if !self.flood_guard_allows(user_id).await {
             return;
@@ -1051,6 +1248,83 @@ impl LaneRouter {
         {
             self.mark_spawn_created(user_id).await;
         }
+    }
+
+    async fn select_lobby_fill_candidate(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        target_mode: &str,
+        origin_channel_id: Option<u64>,
+    ) -> LobbyFillChoice {
+        let snapshots = self
+            .port
+            .category_lane_snapshots(guild_id, ROUTER_CATEGORY_CHILL, user_id)
+            .await;
+        if snapshots.is_empty() {
+            return LobbyFillChoice::CreateNew;
+        }
+
+        let mut candidates = Vec::with_capacity(snapshots.len());
+        let mut owner_ids = Vec::new();
+        let mut member_ids = Vec::new();
+
+        for snapshot in snapshots {
+            if STAGING_IDS.contains(&snapshot.channel_id)
+                || NON_LANE_CHANNEL_IDS.contains(&snapshot.channel_id)
+                || snapshot.members.is_empty()
+            {
+                continue;
+            }
+            let Some(lane_mode) = self.engine.lane_mode(snapshot.channel_id).await else {
+                continue;
+            };
+            if lane_mode != target_mode {
+                continue;
+            }
+            let owner_id = self.engine.lane_owner(snapshot.channel_id).await;
+            if let Some(owner) = owner_id {
+                owner_ids.push(owner);
+            }
+            member_ids.extend(snapshot.members.iter().copied());
+            candidates.push(LobbyCandidate {
+                channel_id: snapshot.channel_id,
+                members: snapshot.members,
+                mode: lane_mode.to_string(),
+                owner_id,
+                user_limit: snapshot.user_limit,
+                user_can_connect: snapshot.user_can_connect,
+            });
+        }
+
+        if candidates.is_empty() {
+            return LobbyFillChoice::CreateNew;
+        }
+
+        owner_ids.sort_unstable();
+        owner_ids.dedup();
+        member_ids.sort_unstable();
+        member_ids.dedup();
+
+        let signals = match load_lobby_db_signals(&self.pool, user_id, &owner_ids, &member_ids)
+            .await
+        {
+            Ok(signals) => signals,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Router-Lobby-Fill: Sicherheitsabfrage fehlgeschlagen, erstelle eigene Lane");
+                return LobbyFillChoice::CreateNew;
+            }
+        };
+
+        select_lobby_fill_target(
+            user_id,
+            target_mode,
+            origin_channel_id,
+            &candidates,
+            &signals.banned_by_owners,
+            &signals.blocked_members,
+            &signals.affinities,
+        )
     }
 
     /// Router-Join ohne gespeicherten Standard: erst die Fallback-Lane bauen
@@ -1137,16 +1411,24 @@ impl LaneRouter {
                 guild_id,
                 user_id,
                 channel_id: ROUTER_VC_ID,
-            }
-            | VoiceEvent::Move {
+            } => Some((*guild_id, *user_id, None)),
+            VoiceEvent::Move {
                 guild_id,
                 user_id,
+                from_channel_id,
                 to_channel_id: ROUTER_VC_ID,
-                ..
-            } => Some((*guild_id, *user_id)),
+            } => Some((
+                *guild_id,
+                *user_id,
+                (*from_channel_id != ROUTER_VC_ID).then_some(*from_channel_id),
+            )),
             _ => None,
         };
-        if let Some((guild_id, user_id)) = entered {
+        if let Some((guild_id, user_id, origin)) = entered {
+            self.auto_move_origins
+                .lock()
+                .await
+                .insert((guild_id, user_id), origin);
             self.arm_auto_move(guild_id, user_id).await;
             return;
         }
@@ -1167,6 +1449,7 @@ impl LaneRouter {
         };
         if let Some(key) = left {
             self.auto_move_entries.lock().await.remove(&key);
+            self.auto_move_origins.lock().await.remove(&key);
         }
     }
 
@@ -1177,21 +1460,52 @@ impl LaneRouter {
         } else {
             Vec::new()
         };
-        let casual_lanes = if router_members == [user_id] {
-            self.port
-                .category_lanes(guild_id, ROUTER_CATEGORY_CHILL)
+        let origin_channel = self
+            .auto_move_origins
+            .lock()
+            .await
+            .remove(&(guild_id, user_id))
+            .flatten();
+
+        if !self.auto_move.enabled {
+            log_auto_move_decision(guild_id, user_id, None, "skipped", "disabled");
+            return;
+        }
+        if current_channel != Some(ROUTER_VC_ID) {
+            log_auto_move_decision(guild_id, user_id, None, "skipped", "left_router");
+            return;
+        }
+        if router_members != [user_id] {
+            log_auto_move_decision(guild_id, user_id, None, "skipped", "not_alone");
+            return;
+        }
+
+        let breakout_active = origin_channel.is_some()
+            || self
+                .breakout_tracker
+                .lock()
                 .await
+                .is_active(user_id, Instant::now());
+        let target_mode = self
+            .default_preset(user_id)
+            .await
+            .map(|preset| preset.mode)
+            .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string());
+
+        let (decision, move_reason) = if breakout_active {
+            (AutoMoveDecision::CreateCasual, "fill")
         } else {
-            Vec::new()
+            let choice = self
+                .select_lobby_fill_candidate(guild_id, user_id, &target_mode, origin_channel)
+                .await;
+            let reason = choice.move_reason().unwrap_or("fill");
+            match choice.lane_id() {
+                Some(lane_id) => (AutoMoveDecision::MoveExisting { lane_id }, reason),
+                None => (AutoMoveDecision::CreateCasual, reason),
+            }
         };
 
-        match decide_auto_move(
-            self.auto_move.enabled,
-            user_id,
-            current_channel,
-            &router_members,
-            &casual_lanes,
-        ) {
+        match decision {
             AutoMoveDecision::SkipDisabled => {
                 log_auto_move_decision(guild_id, user_id, None, "skipped", "disabled")
             }
@@ -1215,13 +1529,31 @@ impl LaneRouter {
                     return;
                 }
                 match self.port.move_member(guild_id, user_id, lane_id).await {
-                    Ok(()) => log_auto_move_decision(
-                        guild_id,
-                        user_id,
-                        Some(lane_id),
-                        "moved",
-                        "existing_casual_lane",
-                    ),
+                    Ok(()) => {
+                        let now_mono = Instant::now();
+                        self.breakout_tracker
+                            .lock()
+                            .await
+                            .record(user_id, lane_id, now_mono);
+                        self.pending_feedback.lock().await.record(
+                            user_id,
+                            PendingAutoMoveFeedback {
+                                guild_id,
+                                lane_id,
+                                mode: target_mode,
+                                move_reason: move_reason.to_string(),
+                                moved_at_utc: Utc::now(),
+                                moved_at_mono: now_mono,
+                            },
+                        );
+                        log_auto_move_decision(
+                            guild_id,
+                            user_id,
+                            Some(lane_id),
+                            "moved",
+                            "existing_casual_lane",
+                        );
+                    }
                     Err(err) => log_auto_move_error(
                         guild_id,
                         user_id,
@@ -1234,7 +1566,7 @@ impl LaneRouter {
             AutoMoveDecision::CreateCasual => {
                 match self
                     .engine
-                    .create_router_lane_if_alone(guild_id, user_id, "casual", ROUTER_VC_ID)
+                    .create_router_lane_if_alone(guild_id, user_id, &target_mode, ROUTER_VC_ID)
                     .await
                 {
                     Ok(Some(lane_id)) => log_auto_move_decision(
@@ -1263,6 +1595,15 @@ impl LaneRouter {
     /// `lane_id` ist die eben gebaute Fallback-Lane (None, wenn das nicht klappte).
     /// Jede Entscheidung wird geloggt (Privacy / gesendet / schon gesendet / Marker-Fehler).
     async fn maybe_send_intro_dm(&self, user_id: u64, lane_id: Option<u64>) {
+        let placement = match lane_id {
+            Some(id) => IntroDmPlacement::Created(id),
+            None => IntroDmPlacement::Failed,
+        };
+        self.maybe_send_intro_dm_with_placement(user_id, placement)
+            .await;
+    }
+
+    async fn maybe_send_intro_dm_with_placement(&self, user_id: u64, placement: IntroDmPlacement) {
         let db_user_id = match u64_to_i64("core.user_privacy.user_id", user_id) {
             Ok(user_id) => user_id,
             Err(err) => {
@@ -1319,7 +1660,7 @@ impl LaneRouter {
                 let delivery = match tokio::time::timeout(
                     ROUTER_INTRO_DM_TIMEOUT,
                     self.port
-                        .send_dm_components(user_id, router_intro_dm_body(lane_id)),
+                        .send_dm_components(user_id, router_intro_dm_body_for_placement(placement)),
                 )
                 .await
                 {
@@ -1678,13 +2019,34 @@ pub fn intro_dm_decision(already_sent: bool) -> IntroDmDecision {
 /// `lane_id` ist die beim Join automatisch gebaute Casual-Lane. Ohne sie (die
 /// Erstellung ist fehlgeschlagen) erklärt die DM stattdessen den Weg über den
 /// Fertig-Button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntroDmPlacement {
+    Created(u64),
+    JoinedExisting(u64),
+    Failed,
+}
+
 pub fn router_intro_dm_body(lane_id: Option<u64>) -> Value {
-    let (headline, situation) = match lane_id {
-        Some(_) => (
+    let placement = match lane_id {
+        Some(id) => IntroDmPlacement::Created(id),
+        None => IntroDmPlacement::Failed,
+    };
+    router_intro_dm_body_for_placement(placement)
+}
+
+pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value {
+    let (headline, situation) = match placement {
+        IntroDmPlacement::Created(_) => (
             dm_headline(ROUTER_EMOJI_CASUAL, "Deine Lane steht"),
             "Schön, dass du da bist. Deinen Lieblingsmodus kenne ich noch nicht, also hab ich dir kurzerhand eine **Casual**-Lane gebaut. 🥰".to_string(),
         ),
-        None => (
+        IntroDmPlacement::JoinedExisting(lane_id) => (
+            dm_headline(ROUTER_EMOJI_CASUAL, "Du sitzt in einer offenen Lane"),
+            format!(
+                "Schön, dass du da bist. Deinen Lieblingsmodus kenne ich noch nicht, also hab ich dich direkt in eine offene **Casual**-Lane (<#{lane_id}>) gesetzt. Wenn du lieber eine eigene Lane möchtest, geh einfach kurz nochmal in <#{ROUTER_VC_ID}>."
+            ),
+        ),
+        IntroDmPlacement::Failed => (
             dm_headline(ROUTER_EMOJI_MODE, "Willkommen im Deadlock Router"),
             format!(
                 "Schön, dass du da bist. Mit der Lane hat es gerade leider nicht geklappt. Sag mir unten, was du spielen willst, dann baue ich sie dir sofort, solange du im <#{ROUTER_VC_ID}> sitzt."
@@ -1780,6 +2142,17 @@ impl InteractionHandler for RouterPanelHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         if interaction.custom_id == "voice:guide:detail" {
             return voice_guide_detail_reply();
+        }
+        if interaction.custom_id == ROUTER_FEEDBACK_START_CUSTOM_ID {
+            return handle_feedback_start_button(&self.router.pool, &interaction).await;
+        }
+        if interaction.custom_id == ROUTER_FEEDBACK_MODAL_CUSTOM_ID {
+            return handle_feedback_modal_submit(
+                &self.router.pool,
+                self.router.port.as_ref(),
+                &interaction,
+            )
+            .await;
         }
         if interaction.custom_id == "router_dm_done" {
             // Fertig aus der Onboarding-DM: DM hat guild_id 0 → auf die Guild
@@ -1928,6 +2301,8 @@ pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>) {
     router_panel.on_prefix("router_mode_", handler.clone());
     router_panel.on_custom_id("router_autojoin_toggle", handler.clone());
     router_panel.on_custom_id("router_dm_done", handler.clone());
+    router_panel.on_custom_id(ROUTER_FEEDBACK_START_CUSTOM_ID, handler.clone());
+    router_panel.on_custom_id(ROUTER_FEEDBACK_MODAL_CUSTOM_ID, handler.clone());
     router_panel.on_custom_id("voice:guide:detail", handler);
 }
 
@@ -3764,5 +4139,260 @@ mod tests {
                 .mode,
             "ranked"
         );
+    }
+
+    #[derive(Default)]
+    struct LobbyFillMockPort {
+        snapshots: StdMutex<Vec<RouterLaneSnapshot>>,
+        voice_channels: StdMutex<HashMap<u64, u64>>,
+        moves: StdMutex<Vec<(u64, u64)>>,
+        feedback_dms: StdMutex<Vec<(u64, Value)>>,
+        intro_dms: StdMutex<Vec<(u64, Value)>>,
+        forwards: StdMutex<Vec<(u64, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RouterPort for LobbyFillMockPort {
+        async fn category_lanes(&self, _guild_id: u64, _category_id: u64) -> Vec<(u64, Vec<u64>)> {
+            self.snapshots
+                .lock()
+                .expect("snapshots")
+                .iter()
+                .map(|s| (s.channel_id, s.members.clone()))
+                .collect()
+        }
+        async fn category_lane_snapshots(
+            &self,
+            _guild_id: u64,
+            _category_id: u64,
+            _user_id: u64,
+        ) -> Vec<RouterLaneSnapshot> {
+            self.snapshots.lock().expect("snapshots").clone()
+        }
+        async fn channel_members(&self, _guild_id: u64, channel_id: u64) -> Vec<u64> {
+            self.voice_channels
+                .lock()
+                .expect("vc")
+                .iter()
+                .filter_map(|(uid, cid)| (*cid == channel_id).then_some(*uid))
+                .collect()
+        }
+        async fn member_role_ids(&self, _guild_id: u64, _user_id: u64) -> Vec<u64> {
+            Vec::new()
+        }
+        async fn member_voice_channel(&self, _guild_id: u64, user_id: u64) -> Option<u64> {
+            self.voice_channels
+                .lock()
+                .expect("vc")
+                .get(&user_id)
+                .copied()
+        }
+        async fn move_member(
+            &self,
+            _guild_id: u64,
+            user_id: u64,
+            channel_id: u64,
+        ) -> Result<(), String> {
+            self.moves
+                .lock()
+                .expect("moves")
+                .push((user_id, channel_id));
+            self.voice_channels
+                .lock()
+                .expect("vc")
+                .insert(user_id, channel_id);
+            Ok(())
+        }
+        async fn send_dm(&self, _user_id: u64, _text: String) {}
+        async fn send_dm_components(
+            &self,
+            user_id: u64,
+            body: Value,
+        ) -> Result<(u64, u64), String> {
+            self.intro_dms.lock().expect("intro").push((user_id, body));
+            Ok((701, 702))
+        }
+        async fn send_feedback_dm(&self, user_id: u64, body: Value) -> Result<(u64, u64), String> {
+            self.feedback_dms
+                .lock()
+                .expect("feedback")
+                .push((user_id, body));
+            Ok((801, 802))
+        }
+        async fn forward_feedback_to_owner(&self, owner_id: u64, text: String) {
+            self.forwards
+                .lock()
+                .expect("forwards")
+                .push((owner_id, text));
+        }
+        async fn delete_dm_message(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    async fn register_existing_lane(
+        engine: &Arc<TempVoiceEngine>,
+        channel_id: u64,
+        owner_id: u64,
+        mode: &str,
+    ) {
+        engine
+            .store
+            .upsert_lane(crate::tempvoice::store::LaneRecord {
+                channel_id,
+                guild_id: 1,
+                owner_id,
+                initial_owner_id: Some(owner_id),
+                base_name: "Chill Lane".to_string(),
+                category_id: ROUTER_CATEGORY_CHILL,
+                source_staging_id: Some(mode_to_staging(mode)),
+            })
+            .await
+            .expect("upsert lane");
+        engine.rehydrate().await;
+    }
+
+    #[tokio::test]
+    async fn lobby_fill_prefers_co_player_waits_for_voice_leave_and_allows_five_min_breakout() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "44".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(&pool)
+            .await
+            .expect("suppression policy");
+
+        let engine = test_engine(pool.clone());
+        engine
+            .store
+            .save_default_preset(default_preset_for_mode(42, "casual"))
+            .await
+            .expect("default");
+        register_existing_lane(&engine, 8100, 10, "casual").await;
+        register_existing_lane(&engine, 8200, 20, "casual").await;
+
+        sqlx::query(
+            "INSERT INTO activity.user_co_players (user_id, co_player_id, sessions_together, total_minutes_together, last_played_together, user_display_name, co_player_display_name)
+             VALUES (42, 20, 5, 240, NOW() - INTERVAL '1 day', 'U42', 'U20')",
+        )
+        .execute(&pool)
+        .await
+        .expect("co_player");
+
+        let port = Arc::new(LobbyFillMockPort::default());
+        *port.snapshots.lock().expect("snap") = vec![
+            RouterLaneSnapshot {
+                channel_id: 8100,
+                members: vec![10, 11, 12],
+                user_limit: Some(6),
+                user_can_connect: true,
+            },
+            RouterLaneSnapshot {
+                channel_id: 8200,
+                members: vec![20],
+                user_limit: Some(6),
+                user_can_connect: true,
+            },
+        ];
+        port.voice_channels
+            .lock()
+            .expect("vc")
+            .insert(42, ROUTER_VC_ID);
+
+        let router = LaneRouter::new(pool.clone(), port.clone(), engine.clone(), None);
+        router
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: ROUTER_VC_ID,
+            })
+            .await;
+
+        assert_eq!(*port.moves.lock().expect("moves"), vec![(42, 8200)]);
+        assert!(port.feedback_dms.lock().expect("fb").is_empty());
+
+        router
+            .handle_event(VoiceEvent::Move {
+                guild_id: 1,
+                user_id: 42,
+                from_channel_id: 8200,
+                to_channel_id: 8100,
+            })
+            .await;
+        assert!(port.feedback_dms.lock().expect("fb").is_empty());
+
+        router
+            .handle_event(VoiceEvent::Leave {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: 8100,
+            })
+            .await;
+        assert_eq!(port.feedback_dms.lock().expect("fb").len(), 1);
+
+        port.voice_channels
+            .lock()
+            .expect("vc")
+            .insert(42, ROUTER_VC_ID);
+        router
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: ROUTER_VC_ID,
+            })
+            .await;
+        let lanes = engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 3);
+        assert!(lanes.iter().any(|l| l.owner_id == 42));
+    }
+
+    #[tokio::test]
+    async fn direct_move_from_existing_lane_to_router_creates_own_lane() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        engine
+            .store
+            .save_default_preset(default_preset_for_mode(42, "casual"))
+            .await
+            .expect("default");
+        register_existing_lane(&engine, 8300, 10, "casual").await;
+
+        let port = Arc::new(LobbyFillMockPort::default());
+        *port.snapshots.lock().expect("snap") = vec![RouterLaneSnapshot {
+            channel_id: 8300,
+            members: vec![10, 11],
+            user_limit: Some(6),
+            user_can_connect: true,
+        }];
+        port.voice_channels
+            .lock()
+            .expect("vc")
+            .insert(42, ROUTER_VC_ID);
+
+        let router = LaneRouter::new(pool.clone(), port.clone(), engine.clone(), None);
+        router
+            .handle_event(VoiceEvent::Move {
+                guild_id: 1,
+                user_id: 42,
+                from_channel_id: 8300,
+                to_channel_id: ROUTER_VC_ID,
+            })
+            .await;
+
+        assert!(port.moves.lock().expect("moves").is_empty());
+        let lanes = engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes.iter().any(|l| l.owner_id == 42));
     }
 }

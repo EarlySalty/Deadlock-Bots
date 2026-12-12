@@ -785,6 +785,13 @@ const USER_TABLES: &[TableSpec] = &[
         "user_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "router_automove_feedback",
+        "user_id",
+        "voice.router_automove_feedback",
+        "user_id",
+        ColumnType::I64,
+    ),
     // Offener `/invite`-Request, adressiert über die Discord-ID des
     // Eingeladenen. MUSS hier stehen und nicht nur in STEAM_SIDE_TABLES:
     // eingeladen wird jemand, der noch KEINEN core.steam_links-Eintrag hat,
@@ -5737,11 +5744,27 @@ mod tests {
         .expect("Quellen");
         sqlx::query("INSERT INTO core.supporter_welcome_dms(user_id,trigger_role,status) VALUES (42,'test','sent'),(43,'test','excluded')")
             .execute(pool).await.expect("welcome claims");
+        sqlx::query(
+            "INSERT INTO voice.router_automove_feedback(user_id,guild_id,lane_id,mode,move_reason,status,moved_at,answer_lobby)
+             VALUES (42,1,100,'casual','fill','responded',NOW(),'Super'),
+                    (43,1,101,'ranked','affinity','sent',NOW(),NULL)",
+        )
+        .execute(pool)
+        .await
+        .expect("router automove feedback");
         let deleted = delete_user_data(pool, 42, "test".into(), 2000)
             .await
             .expect("Löschung");
         assert_eq!(deleted.counts["supporter_sources.discord_id"], 2);
         assert_eq!(deleted.counts["supporter_welcome_dms.user_id"], 1);
+        assert_eq!(deleted.counts["router_automove_feedback.user_id"], 1);
+        let remaining_feedback: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM voice.router_automove_feedback ORDER BY user_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("remaining router feedback");
+        assert_eq!(remaining_feedback, vec![43]);
         let remaining_welcomes: Vec<i64> =
             sqlx::query_scalar("SELECT user_id FROM core.supporter_welcome_dms ORDER BY user_id")
                 .fetch_all(pool)
