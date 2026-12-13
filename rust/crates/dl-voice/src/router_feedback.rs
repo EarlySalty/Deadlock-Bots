@@ -2,19 +2,21 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use dl_discord::{BridgeInteraction, BridgeReply, ModalField, ModalSpec};
+use dl_discord::dm_gate::{optin_button_row, DM_OPTOUT_CONFIRMATION, DM_OPTOUT_FAILED};
+use dl_discord::{BridgeAttachment, BridgeInteraction, BridgeReply, ModalField, ModalSpec};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 use crate::db::u64_to_i64;
 use crate::feedback::FORWARD_USER_ID;
 use crate::router::{
-    dm_headline, dm_width_attachments, dm_width_divider, RouterPort, ROUTER_ACCENT_GOLD,
-    ROUTER_COMPONENTS_V2_FLAG, ROUTER_EMOJI_CASUAL,
+    dm_headline, dm_width_attachments, dm_width_divider, RouterPort, DM_WIDTH_IMAGE,
+    DM_WIDTH_IMAGE_BYTES, ROUTER_ACCENT_GOLD, ROUTER_COMPONENTS_V2_FLAG, ROUTER_EMOJI_CASUAL,
 };
 
 pub const ROUTER_FEEDBACK_START_CUSTOM_ID: &str = "router_automove_feedback:start";
 pub const ROUTER_FEEDBACK_MODAL_CUSTOM_ID: &str = "router_automove_feedback:modal";
+pub const ROUTER_FEEDBACK_OPTOUT_CUSTOM_ID: &str = "router_automove_feedback:dm_optout:global";
 pub const ROUTER_FEEDBACK_FORWARD_USER_ID: u64 = FORWARD_USER_ID;
 pub const ROUTER_PENDING_FEEDBACK_TTL: Duration = Duration::from_secs(12 * 3600);
 const ROUTER_PENDING_FEEDBACK_MAX_ENTRIES: usize = 4096;
@@ -22,6 +24,7 @@ const MAX_ANSWER_CHARS: usize = 400;
 const MAX_FORWARD_CHARS: usize = 1950;
 
 pub const ROUTER_FEEDBACK_BUTTON_LABEL: &str = "Feedback ausfüllen";
+pub const ROUTER_FEEDBACK_OPTOUT_LABEL: &str = "Nicht mehr fragen";
 pub const ROUTER_FEEDBACK_CLOSED_TEXT: &str =
     "Diese Feedback-Anfrage ist nicht mehr offen. Trotzdem danke!";
 pub const ROUTER_FEEDBACK_ALREADY_RESPONDED_TEXT: &str =
@@ -97,13 +100,21 @@ pub fn router_automove_feedback_dm_body(lane_id: u64) -> Value {
                 { "type": 14, "divider": false, "spacing": 2 },
                 {
                     "type": 1,
-                    "components": [{
-                        "type": 2,
-                        "style": 1,
-                        "label": ROUTER_FEEDBACK_BUTTON_LABEL,
-                        "custom_id": ROUTER_FEEDBACK_START_CUSTOM_ID,
-                        "emoji": { "name": "📝" }
-                    }]
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 1,
+                            "label": ROUTER_FEEDBACK_BUTTON_LABEL,
+                            "custom_id": ROUTER_FEEDBACK_START_CUSTOM_ID,
+                            "emoji": { "name": "📝" }
+                        },
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": ROUTER_FEEDBACK_OPTOUT_LABEL,
+                            "custom_id": ROUTER_FEEDBACK_OPTOUT_CUSTOM_ID
+                        }
+                    ]
                 }
             ]
         }]
@@ -359,6 +370,54 @@ pub async fn send_post_automove_feedback_dm(
     }
 }
 
+fn feedback_optout_card(generation: Option<&str>) -> BridgeReply {
+    let mut card = vec![
+        dm_width_divider(),
+        json!({ "type": 10, "content": DM_OPTOUT_CONFIRMATION }),
+    ];
+    if let Some(generation) = generation {
+        card.push(json!({ "type": 14, "divider": false, "spacing": 2 }));
+        card.push(optin_button_row(generation));
+    }
+    BridgeReply {
+        components: Some(json!([{
+            "type": 17,
+            "accent_color": ROUTER_ACCENT_GOLD,
+            "components": card,
+        }])),
+        attachments: vec![BridgeAttachment {
+            filename: DM_WIDTH_IMAGE.to_string(),
+            data: DM_WIDTH_IMAGE_BYTES.to_vec(),
+        }],
+        update_message: true,
+        message_flags: Some(ROUTER_COMPONENTS_V2_FLAG),
+        allowed_mentions: Some(json!({ "parse": Vec::<String>::new() })),
+        ..BridgeReply::default()
+    }
+}
+
+pub async fn handle_feedback_optout_button(
+    pool: &PgPool,
+    interaction: &BridgeInteraction,
+) -> BridgeReply {
+    let user_id = interaction.user_id;
+    if let Err(err) =
+        dl_central_db::set_dm_opted_out(pool, user_id, "router_automove_feedback").await
+    {
+        tracing::warn!(%err, user_id, "Router-Feedback: globaler DM-Opt-out fehlgeschlagen");
+        return BridgeReply::ephemeral_text(DM_OPTOUT_FAILED);
+    }
+    tracing::info!(user_id, "Router-Feedback: globaler DM-Opt-out gesetzt");
+    let generation = match dl_central_db::dm_optout::consent_generation(pool, user_id).await {
+        Ok(generation) => generation,
+        Err(err) => {
+            tracing::warn!(%err, user_id, "Router-Feedback: Rücknahme-Knopf nicht verfügbar");
+            None
+        }
+    };
+    feedback_optout_card(generation.as_deref())
+}
+
 pub async fn handle_feedback_start_button(
     pool: &PgPool,
     interaction: &BridgeInteraction,
@@ -507,9 +566,17 @@ pub async fn handle_feedback_modal_submit(
             &answer_improve,
         ],
     );
-    port.forward_feedback_to_owner(ROUTER_FEEDBACK_FORWARD_USER_ID, forward)
-        .await;
-    tracing::info!(user_id, lane_id, mode = %mode, "Router-Feedback: Antwort gespeichert und weitergeleitet");
+    match port
+        .forward_feedback_to_owner(ROUTER_FEEDBACK_FORWARD_USER_ID, forward)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(user_id, lane_id, mode = %mode, "Router-Feedback: Antwort gespeichert und weitergeleitet")
+        }
+        Err(err) => {
+            tracing::warn!(%err, user_id, lane_id, mode = %mode, "Router-Feedback: Antwort gespeichert, Weiterleitung fehlgeschlagen")
+        }
+    }
 
     BridgeReply::ephemeral_text(ROUTER_FEEDBACK_ACK_TEXT)
 }
@@ -563,11 +630,16 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
-        async fn forward_feedback_to_owner(&self, owner_id: u64, text: String) {
+        async fn forward_feedback_to_owner(
+            &self,
+            owner_id: u64,
+            text: String,
+        ) -> Result<(), String> {
             self.forwards
                 .lock()
                 .expect("forwards")
                 .push((owner_id, text));
+            Ok(())
         }
     }
 
@@ -578,11 +650,19 @@ mod tests {
         assert!(!dm_json.contains('—'));
         assert!(dm_json.contains(ROUTER_FEEDBACK_START_CUSTOM_ID));
         assert!(dm_json.contains("attachment://dm-breite.png"));
+        let mut delivered = dm.as_object().expect("body").clone();
+        dl_discord::dm_gate::attach_optout_button(&mut delivered);
+        let buttons = &delivered["components"][0]["components"][5]["components"];
+        assert_eq!(buttons[0]["label"], "Feedback ausfüllen");
+        assert_eq!(buttons[1]["label"], "Nicht mehr fragen");
+        assert_eq!(delivered["components"].as_array().map(Vec::len), Some(1));
 
         let modal = router_automove_feedback_modal();
         assert_eq!(modal.fields.len(), 4);
         assert!(!modal.title.contains('—'));
         for field in &modal.fields {
+            assert!(field.label.chars().count() <= 45);
+            assert!(field.placeholder.chars().count() <= 100);
             assert!(!field.label.contains('—'));
             assert!(!field.placeholder.contains('—'));
         }
@@ -685,6 +765,38 @@ mod tests {
             repeat.content.as_deref(),
             Some(ROUTER_FEEDBACK_ALREADY_RESPONDED_TEXT)
         );
+    }
+
+    #[tokio::test]
+    async fn optout_button_sets_global_optout_and_updates_card_with_divider() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool();
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "55".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(pool)
+            .await
+            .expect("suppression policy");
+        let click = BridgeInteraction {
+            custom_id: ROUTER_FEEDBACK_OPTOUT_CUSTOM_ID.to_string(),
+            user_id: 61,
+            ..BridgeInteraction::default()
+        };
+        let reply = handle_feedback_optout_button(pool, &click).await;
+        assert!(dl_central_db::is_dm_opted_out(pool, 61)
+            .await
+            .expect("optout"));
+        assert!(reply.update_message);
+        assert!(reply.content.is_none());
+        assert_eq!(reply.message_flags, Some(ROUTER_COMPONENTS_V2_FLAG));
+        assert_eq!(reply.attachments[0].filename, DM_WIDTH_IMAGE);
+        let card = serde_json::to_string(&reply.components).expect("json");
+        assert!(card.contains("attachment://dm-breite.png"));
+        assert!(card.contains("dm_optout:undo:"));
+        assert!(!card.contains('—'));
     }
 
     #[tokio::test]

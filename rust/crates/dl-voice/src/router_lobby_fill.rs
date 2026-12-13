@@ -181,27 +181,9 @@ impl BreakoutTracker {
         self.entries.insert(user_id, (lane_id, now));
     }
 
-    pub fn is_active(&mut self, user_id: u64, now: Instant) -> bool {
+    pub fn active_lane(&mut self, user_id: u64, now: Instant) -> Option<u64> {
         self.prune(now);
-        self.entries.get(&user_id).is_some_and(|(_, moved_at)| {
-            now.saturating_duration_since(*moved_at) <= ROUTER_BREAKOUT_WINDOW
-        })
-    }
-
-    pub fn consume_if_active(&mut self, user_id: u64, now: Instant) -> Option<u64> {
-        self.prune(now);
-        let entry = self.entries.get(&user_id).copied()?;
-        if now.saturating_duration_since(entry.1) <= ROUTER_BREAKOUT_WINDOW {
-            self.entries.remove(&user_id);
-            Some(entry.0)
-        } else {
-            self.entries.remove(&user_id);
-            None
-        }
-    }
-
-    pub fn clear(&mut self, user_id: u64) {
-        self.entries.remove(&user_id);
+        self.entries.get(&user_id).map(|(lane_id, _)| *lane_id)
     }
 
     fn prune(&mut self, now: Instant) {
@@ -479,22 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn breakout_tracker_respects_five_minute_window_and_consumes_once() {
+    fn breakout_tracker_respects_five_minute_window() {
         let mut tracker = BreakoutTracker::default();
         let t0 = Instant::now();
         tracker.record(42, 500, t0);
-        assert!(tracker.is_active(42, t0 + Duration::from_secs(60)));
-        assert_eq!(
-            tracker.consume_if_active(42, t0 + Duration::from_secs(299)),
-            Some(500)
-        );
-        assert_eq!(
-            tracker.consume_if_active(42, t0 + Duration::from_secs(300)),
-            None
-        );
-
-        tracker.record(43, 501, t0);
-        assert!(!tracker.is_active(43, t0 + Duration::from_secs(301)));
+        for secs in [60, 299, 300] {
+            assert_eq!(
+                tracker.active_lane(42, t0 + Duration::from_secs(secs)),
+                Some(500)
+            );
+        }
+        assert_eq!(tracker.active_lane(42, t0 + Duration::from_secs(301)), None);
+        assert_eq!(tracker.active_lane(43, t0), None);
     }
 
     #[test]

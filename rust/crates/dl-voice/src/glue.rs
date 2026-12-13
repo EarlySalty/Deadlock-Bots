@@ -2451,20 +2451,18 @@ impl crate::router::RouterPort for RouterGlue {
         send_dm_body(&self.adapter, user_id, "router_automove_feedback", map).await
     }
 
-    async fn forward_feedback_to_owner(&self, owner_id: u64, text: String) {
+    async fn forward_feedback_to_owner(&self, owner_id: u64, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         body.insert(
             "allowed_mentions".into(),
             json!({ "parse": Vec::<String>::new() }),
         );
-        if let Err(err) = self
-            .adapter
+        self.adapter
             .deliver_dm(owner_id, DmIntent::Internal, &body)
             .await
-        {
-            tracing::warn!(%err, owner_id, "Router-Feedback: Weiterleitung an Owner fehlgeschlagen");
-        }
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     async fn delete_dm_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
