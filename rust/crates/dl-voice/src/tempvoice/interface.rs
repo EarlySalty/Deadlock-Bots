@@ -51,7 +51,7 @@ const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
 const TV_GUIDE_TEXT: &str = "## 📖 So funktionieren die Sprachkanäle\n\
 **Lane erstellen:** Geh in einen der (+)-Einstiegskanäle (Casual, Ranked oder Street Brawl), und der Bot erstellt dir sofort eine eigene Lane und zieht dich rein. Du bist automatisch der Owner und steuerst alles über das Panel.\n\n\
-**Router-Kanal:** Hier landest du meistens in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Wechselst du aus einem anderen Sprachkanal in den Router oder gehst innerhalb von fünf Minuten nochmal rein, gibt es immer eine eigene Lane.\n\n\
+**Router-Kanal:** Hier landest du meistens in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst.\n\n\
 **Alles in einer Kategorie:** Alle Lanes stehen jetzt zusammen — oben Ranked (nach Rang sortiert, klein → groß), darunter Casual, unten Street Brawl. Der Name sagt dir, was drin läuft: *Ranked Phantom 3*, *Chill Lane 2 · Oracle*, *Street Brawl 1*.\n\n\
 **🎯 Mein Rang:** Damit stellst du im Panel ein, mit welchem Rang deine Lanes benannt werden. Bei Ranked ist dein Rang zusätzlich die Vorgabe fürs Rang-Gate.\n\n\
 **Ranked ist offen:** Zum Erstellen und Joinen von Ranked-Lanes brauchst du keine Verifizierung mehr.\n\n\
