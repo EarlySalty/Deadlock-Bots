@@ -201,7 +201,7 @@ struct PromptFile(PathBuf);
 
 impl PromptFile {
     async fn write(dir: &Path, text: &str) -> Result<Self, BackendError> {
-        let failed = |_| BackendError::new(FailureKind::Unavailable, "prompt_file");
+        let failed = |_| BackendError::new(FailureKind::Permanent, "prompt_file");
         let id = PROMPT_FILES.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("system-{}-{id}.txt", std::process::id()));
         let mut file = tokio::fs::OpenOptions::new()
@@ -299,6 +299,7 @@ impl ClaudePlanBackend {
         observation: &mut CliObservation,
     ) -> Result<Outcome, BackendError> {
         let unavailable = |reason| BackendError::new(FailureKind::Unavailable, reason);
+        let permanent = |reason| BackendError::new(FailureKind::Permanent, reason);
         let schema = serde_json::to_string(&prompt.schema)
             .map_err(|_| BackendError::new(FailureKind::InvalidRequest, "schema"))?;
         let mut content: Vec<Value> = prompt
@@ -327,13 +328,10 @@ impl ClaudePlanBackend {
         let mut child = self
             .command(model, &system.0, &schema, max_tokens)
             .spawn()
-            .map_err(|_| unavailable("spawn_failed"))?;
+            .map_err(|_| permanent("spawn_failed"))?;
         observation.stage("process_spawned");
-        let mut stdin = child.stdin.take().ok_or_else(|| unavailable("no_stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| unavailable("no_stdout"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| permanent("no_stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| permanent("no_stdout"))?;
         let call_id = observation.id;
         let started = observation.started;
         let feed = async move {

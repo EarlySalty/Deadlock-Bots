@@ -28,7 +28,7 @@ fn provider_error(error: ChatProviderError) -> BackendError {
         ChatProviderError::RateLimit => {
             BackendError::new(FailureKind::Limit, "provider_rate_limit")
         }
-        ChatProviderError::Auth => BackendError::new(FailureKind::Unavailable, "provider_auth"),
+        ChatProviderError::Auth => BackendError::new(FailureKind::Permanent, "provider_auth"),
         ChatProviderError::Provider(_) => {
             BackendError::new(FailureKind::Unavailable, "provider_error")
         }
@@ -52,7 +52,7 @@ impl ToolBackend for ChatProviderBackend {
         let prompt = emulation::prompt(request)?;
         if !prompt.images.is_empty() {
             return Err(BackendError::new(
-                FailureKind::Unavailable,
+                FailureKind::Permanent,
                 "image_input_unsupported",
             ));
         }
@@ -154,8 +154,9 @@ mod tests {
             )
             .await
             .expect_err("image input must fail");
-        assert_eq!(error.kind, FailureKind::Unavailable);
+        assert_eq!(error.kind, FailureKind::Permanent);
         assert!(error.kind.allows_fallback());
+        assert!(!error.kind.retryable_without_fallback());
         assert_eq!(error.reason, "image_input_unsupported");
         assert!(mock.requests().is_empty());
     }

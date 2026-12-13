@@ -149,8 +149,11 @@ fn status_error(status: reqwest::StatusCode, body: &[u8]) -> BackendError {
         400 | 402 | 403 if is_billing_error(body) => {
             BackendError::new(FailureKind::Billing, "billing")
         }
-        400 | 404 | 413 | 422 => BackendError::new(FailureKind::InvalidRequest, "http_4xx"),
-        _ => BackendError::new(FailureKind::Unavailable, "http_status"),
+        402 => BackendError::new(FailureKind::Billing, "billing"),
+        401 | 403 => BackendError::new(FailureKind::Permanent, "http_auth"),
+        408 | 500..=599 => BackendError::new(FailureKind::Unavailable, "http_status"),
+        400..=499 => BackendError::new(FailureKind::InvalidRequest, "http_4xx"),
+        _ => BackendError::new(FailureKind::Permanent, "http_status"),
     }
 }
 
@@ -295,6 +298,29 @@ mod tests {
                 code,
                 "{status}"
             );
+        }
+        for code in [408, 500, 502, 503, 504, 529] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            let error = status_error(status, b"");
+            assert_eq!(error.kind, FailureKind::Unavailable, "{code}");
+            assert!(!error.kind.retryable(), "{code}");
+            assert!(error.kind.retryable_without_fallback(), "{code}");
+        }
+        for (code, body) in [
+            (302, &b""[..]),
+            (400, b""),
+            (401, b""),
+            (402, b""),
+            (403, b""),
+            (404, b""),
+            (405, b""),
+            (429, b""),
+            (400, billing),
+        ] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            let error = status_error(status, body);
+            assert!(!error.kind.retryable(), "{code}");
+            assert!(!error.kind.retryable_without_fallback(), "{code}");
         }
     }
 

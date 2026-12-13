@@ -127,7 +127,9 @@ fn failure_response(failure: RouteError) -> Response {
                 ),
                 FailureKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout_error"),
                 FailureKind::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request_error"),
-                FailureKind::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "api_error"),
+                FailureKind::Unavailable | FailureKind::Permanent => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "api_error")
+                }
                 FailureKind::InvalidOutput => (StatusCode::BAD_GATEWAY, "api_error"),
             };
             error(status, kind, &last.to_string())

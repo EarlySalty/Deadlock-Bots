@@ -139,8 +139,9 @@ impl SlotRouter {
         }
         let mut last = BackendError::new(FailureKind::Unavailable, "no_target");
         for (index, target) in targets.iter().enumerate() {
+            let last_target = index + 1 == targets.len();
             match self
-                .attempt_with_retries(slot, target, request, deadline)
+                .attempt_with_retries(slot, target, request, deadline, last_target)
                 .await
             {
                 Ok(response) => {
@@ -200,7 +201,15 @@ impl SlotRouter {
         target: &Target,
         request: &ToolChatRequest,
         deadline: Instant,
+        last_target: bool,
     ) -> Result<ToolChatResponse, BackendError> {
+        let retryable = |kind: FailureKind| {
+            if last_target {
+                kind.retryable_without_fallback()
+            } else {
+                kind.retryable()
+            }
+        };
         let mut tries = 1;
         loop {
             let wait = target
@@ -208,9 +217,11 @@ impl SlotRouter {
                 .saturating_mul(2u32.saturating_pow(tries - 1));
             match self.attempt(slot, target, request, deadline).await {
                 Err(error)
-                    if error.kind.retryable()
+                    if retryable(error.kind)
                         && tries < target.attempts
-                        && Instant::now() + wait < deadline =>
+                        && Instant::now()
+                            .checked_add(wait)
+                            .is_some_and(|resume| resume < deadline) =>
                 {
                     tracing::warn!(
                         slot,
@@ -243,7 +254,7 @@ impl SlotRouter {
             .providers
             .get(&target.provider)
             .ok_or(BackendError::new(
-                FailureKind::Unavailable,
+                FailureKind::Permanent,
                 "unknown_provider",
             ))?;
         let request = &*adapt_tool_choice(request, handle.backend.forwards_tool_choice())?;
@@ -253,7 +264,7 @@ impl SlotRouter {
             tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned())
                 .await
                 .map_err(|_| BackendError::new(FailureKind::Busy, "queue_timeout"))?
-                .map_err(|_| BackendError::new(FailureKind::Unavailable, "pool_closed"))?;
+                .map_err(|_| BackendError::new(FailureKind::Permanent, "pool_closed"))?;
         let queued_ms = attempt_started.elapsed().as_millis();
         let deadline = deadline.min(Instant::now() + target.timeout);
         let call = CallTarget {
@@ -1030,5 +1041,204 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
             .expect("handover");
         assert_eq!(routed.provider, "fake");
         drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_tool_choice_retries_transient_529_on_the_last_usable_target() {
+        let tool = crate::tool_chat::types::ToolSpec {
+            name: "lookup".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+        };
+        let forced = ToolChatRequest {
+            tools: vec![tool],
+            tool_choice: ToolChoice::Any,
+            ..request(None)
+        };
+        let api = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Err(BackendError::new(FailureKind::Unavailable, "http_status")),
+            Ok(answer("served")),
+        ]);
+        let plan = FakeBackend::new(vec![Ok(answer("plan"))]);
+        let primary = Target {
+            attempts: 4,
+            retry_backoff: Duration::from_millis(100),
+            ..target("api", "m1")
+        };
+        let fallback = Target {
+            attempts: 4,
+            retry_backoff: Duration::from_millis(100),
+            ..target("plan", "m2")
+        };
+        let routed_router = router(
+            vec![primary, fallback],
+            vec![("api", api.clone()), ("plan", plan.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        let started = Instant::now();
+        let routed = routed_router
+            .complete("slot_a", &forced)
+            .await
+            .expect("transient 529 retried on last usable target");
+        assert_eq!(routed.provider, "api");
+        assert_eq!(routed.attempts, 1);
+        assert_eq!(api.calls().len(), 3);
+        assert!(plan.calls().is_empty());
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+
+        let capped_api = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Ok(answer("too late")),
+        ]);
+        let capped_router = router(
+            vec![
+                Target {
+                    attempts: 4,
+                    retry_backoff: Duration::from_secs(1),
+                    ..target("api", "m1")
+                },
+                target("plan", "m2"),
+            ],
+            vec![("api", capped_api.clone()), ("plan", plan.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        let budget_started = Instant::now();
+        let err = capped_router
+            .complete_within("slot_a", &forced, Some(Duration::from_millis(2500)))
+            .await
+            .err();
+        assert_eq!(
+            err,
+            Some(RouteError::Failed {
+                last: BackendError::new(FailureKind::Unavailable, "http_529"),
+                attempts: 1,
+            })
+        );
+        assert_eq!(capped_api.calls().len(), 2);
+        assert_eq!(budget_started.elapsed(), Duration::from_secs(1));
+
+        for permanent in [
+            BackendError::new(FailureKind::Permanent, "http_auth"),
+            BackendError::new(FailureKind::Billing, "billing"),
+            BackendError::new(FailureKind::InvalidRequest, "http_4xx"),
+            BackendError::new(FailureKind::Limit, "http_429"),
+            BackendError::new(FailureKind::InvalidOutput, "invalid_json"),
+            BackendError::new(FailureKind::Timeout, "http_timeout"),
+            BackendError::new(FailureKind::Busy, "queue_timeout"),
+        ] {
+            let backend = FakeBackend::forwarding(vec![Err(permanent), Ok(answer("never"))]);
+            let single = router(
+                vec![
+                    Target {
+                        attempts: 4,
+                        retry_backoff: Duration::from_millis(100),
+                        ..target("api", "m1")
+                    },
+                    target("plan", "m2"),
+                ],
+                vec![("api", backend.clone()), ("plan", plan.clone())],
+                Arc::new(FakeLedger::default()),
+            );
+            assert_eq!(
+                single.complete("slot_a", &forced).await.err(),
+                Some(RouteError::Failed {
+                    last: permanent,
+                    attempts: 1,
+                })
+            );
+            assert_eq!(backend.calls().len(), 1, "{permanent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_failure_hands_over_immediately_when_a_fallback_target_can_serve() {
+        let api = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Ok(answer("must not retry before fallback")),
+        ]);
+        let plan = FakeBackend::new(vec![Ok(answer("from plan"))]);
+        let primary = Target {
+            attempts: 4,
+            retry_backoff: Duration::from_secs(2),
+            ..target("api", "m1")
+        };
+        let fallback = Target {
+            attempts: 4,
+            retry_backoff: Duration::from_secs(2),
+            ..target("plan", "m2")
+        };
+        let routed_router = router(
+            vec![primary.clone(), fallback.clone()],
+            vec![("api", api.clone()), ("plan", plan.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        let started = Instant::now();
+        let routed = routed_router
+            .complete("slot_a", &request(None))
+            .await
+            .expect("fallback serves immediately");
+        assert_eq!(routed.provider, "plan");
+        assert_eq!(routed.attempts, 2);
+        assert_eq!(api.calls().len(), 1);
+        assert_eq!(plan.calls().len(), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        let tool = crate::tool_chat::types::ToolSpec {
+            name: "lookup".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+        };
+        let forced = ToolChatRequest {
+            tools: vec![tool],
+            tool_choice: ToolChoice::Tool {
+                name: "lookup".into(),
+            },
+            ..request(None)
+        };
+        let api_first = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Ok(answer("never retried")),
+        ]);
+        let api_second = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Unavailable, "http_529")),
+            Ok(answer("second api on retry")),
+        ]);
+        let multi = router(
+            vec![
+                Target {
+                    attempts: 4,
+                    retry_backoff: Duration::from_millis(100),
+                    ..target("api_first", "m1")
+                },
+                Target {
+                    attempts: 4,
+                    retry_backoff: Duration::from_millis(100),
+                    ..target("api_second", "m2")
+                },
+                fallback,
+            ],
+            vec![
+                ("api_first", api_first.clone()),
+                ("api_second", api_second.clone()),
+                ("plan", plan.clone()),
+            ],
+            Arc::new(FakeLedger::default()),
+        );
+        let started = Instant::now();
+        let routed = multi
+            .complete("slot_a", &forced)
+            .await
+            .expect("second forwarding target retries as last usable target");
+        assert_eq!(routed.provider, "api_second");
+        assert_eq!(routed.attempts, 2);
+        assert_eq!(api_first.calls().len(), 1);
+        assert_eq!(api_second.calls().len(), 2);
+        assert_eq!(plan.calls().len(), 1);
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
     }
 }

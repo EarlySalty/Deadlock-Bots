@@ -364,7 +364,12 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
     fn shipped_gateway_config_serves_brain_slots_over_api_with_plan_fallback() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
-        for name in ["brain_answer", "brain_bot_task", "brain_core_v2_shadow"] {
+        for name in [
+            "brain_answer",
+            "brain_bot_task",
+            "brain_core_v2",
+            "brain_core_v2_shadow",
+        ] {
             let slot = &config.slots[name];
             let targets = config.targets(slot);
             let kinds: Vec<_> = targets
@@ -385,13 +390,15 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
     }
 
     #[test]
-    fn the_core_v2_shadow_slot_mirrors_the_brain_answer_slot() {
+    fn the_core_v2_slots_mirror_the_brain_answer_slot() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
-        assert_eq!(
-            config.targets(&config.slots["brain_core_v2_shadow"]),
-            config.targets(&config.slots["brain_answer"])
-        );
+        let answer = config.targets(&config.slots["brain_answer"]);
+        for name in ["brain_core_v2", "brain_core_v2_shadow"] {
+            assert_eq!(config.targets(&config.slots[name]), answer, "{name}");
+        }
+        assert!(config.slots.contains_key("brain_core_v2"));
+        assert!(config.slots.contains_key("brain_core_v2_shadow"));
     }
 
     #[test]

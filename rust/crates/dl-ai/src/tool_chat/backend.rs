@@ -7,6 +7,7 @@ pub enum FailureKind {
     Limit,
     Billing,
     Unavailable,
+    Permanent,
     Busy,
     Overloaded,
     Timeout,
@@ -20,6 +21,7 @@ impl FailureKind {
             Self::Limit => "limit",
             Self::Billing => "billing",
             Self::Unavailable => "unavailable",
+            Self::Permanent => "permanent",
             Self::Busy => "busy",
             Self::Overloaded => "overloaded",
             Self::Timeout => "timeout",
@@ -32,6 +34,10 @@ impl FailureKind {
         matches!(self, Self::Overloaded)
     }
 
+    pub fn retryable_without_fallback(self) -> bool {
+        matches!(self, Self::Overloaded | Self::Unavailable)
+    }
+
     pub fn allows_fallback(self) -> bool {
         !matches!(self, Self::InvalidRequest)
     }
@@ -40,7 +46,7 @@ impl FailureKind {
         match self {
             Self::Limit => "rate_limited",
             Self::Billing => "billing",
-            Self::Unavailable => "transport",
+            Self::Unavailable | Self::Permanent => "transport",
             Self::Busy | Self::Overloaded => "busy",
             Self::Timeout => "timeout",
             Self::InvalidRequest => "invalid_request",
