@@ -66,3 +66,8 @@ usage::Attempt::drop.
   this shell, file untouched); dl-ai-gateway 11 passed.
 - TESTNACHWEIS[TW-1]: 194 passed, 0 ignored | Baseline: 1 rot (CENTRAL_TEST_DSN fehlt)
 - git diff --check clean; gitleaks on the staged diff: no leaks.
+
+## Integrator addition 2026-12-13
+
+Slot `brain_core_v2` ships next to `brain_core_v2_shadow`: same provider, model and limits as `brain_answer`.
+`brain-serve` refuses equal names for the serving and the shadow slot and its example config names both, so served and shadow traffic stay separately measurable.
