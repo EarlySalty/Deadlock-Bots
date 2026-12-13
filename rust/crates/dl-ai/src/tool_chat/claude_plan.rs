@@ -366,6 +366,10 @@ impl ClaudePlanBackend {
 
 #[async_trait]
 impl ToolBackend for ClaudePlanBackend {
+    fn supports_forced_tool_choice(&self) -> bool {
+        true
+    }
+
     async fn complete(
         &self,
         request: &ToolChatRequest,
@@ -380,6 +384,7 @@ impl ToolBackend for ClaudePlanBackend {
         let (content, stop_reason) = emulation::decision(
             &outcome.structured_output,
             &request.tools,
+            &request.tool_choice,
             request.output_schema.as_ref(),
         )?;
         observation.stage("decision_validated");
@@ -654,6 +659,105 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("system-"))
             .count();
         assert_eq!(leftover, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn claude_plan_serves_forced_tool_choices_with_the_forced_schema() {
+        let dir =
+            std::env::temp_dir().join(format!("dl-ai-claude-plan-forced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("claude");
+        let schema_dump = dir.join("schema.json");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprev=\nfor a in \"$@\"; do if [ \"$prev\" = --json-schema ]; then printf '%s' \"$a\" > \"{}\"; fi; prev=\"$a\"; done\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"structured_output\":{{\"tool_calls\":[{{\"name\":\"submit_answer\",\"input\":{{\"text\":\"fertig\\n</answer>\"}}}}]}},\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}},\"modelUsage\":{{\"{MODEL}\":{{}}}}}}'\n",
+                schema_dump.display()
+            ),
+        )
+        .expect("script");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let backend = ClaudePlanBackend::new(script, dir.clone(), 1 << 20);
+        assert!(!backend.forwards_tool_choice());
+        assert!(backend.supports_forced_tool_choice());
+        let tools = vec![
+            super::super::types::ToolSpec {
+                name: "lookup".into(),
+                description: "Lookup".into(),
+                input_schema: json!({"type": "object"}),
+                cache_control: None,
+            },
+            super::super::types::ToolSpec {
+                name: "submit_answer".into(),
+                description: "Submit".into(),
+                input_schema: json!({"type": "object"}),
+                cache_control: None,
+            },
+        ];
+        for (choice, expected_enum) in [
+            (
+                super::super::types::ToolChoice::Any,
+                json!(["lookup", "submit_answer"]),
+            ),
+            (
+                super::super::types::ToolChoice::Tool {
+                    name: "submit_answer".into(),
+                },
+                json!(["submit_answer"]),
+            ),
+        ] {
+            let request = ToolChatRequest {
+                system: "sys".into(),
+                messages: vec![super::super::types::Message {
+                    role: super::super::types::Role::User,
+                    content: vec![super::super::types::ContentBlock::Text {
+                        text: "hi".into(),
+                        cache_control: None,
+                    }],
+                }],
+                tools: tools.clone(),
+                max_tokens: None,
+                tool_choice: choice,
+                output_schema: None,
+            };
+            let response = backend
+                .complete(
+                    &request,
+                    &CallTarget {
+                        model: MODEL.into(),
+                        max_tokens: 100,
+                        temperature: None,
+                    },
+                )
+                .await
+                .expect("forced cli answer");
+            assert_eq!(
+                response.stop_reason,
+                super::super::types::StopReason::ToolUse
+            );
+            let [super::super::types::ContentBlock::ToolUse { name, input, .. }] =
+                response.content.as_slice()
+            else {
+                panic!("expected tool use block")
+            };
+            assert_eq!(name, "submit_answer");
+            assert_eq!(input["text"], "fertig");
+            let seen_schema: Value =
+                serde_json::from_str(&std::fs::read_to_string(&schema_dump).expect("schema"))
+                    .expect("json");
+            assert!(seen_schema["properties"].get("answer").is_none());
+            assert_eq!(seen_schema["required"], json!(["tool_calls"]));
+            assert_eq!(
+                seen_schema["properties"]["tool_calls"]["minItems"],
+                json!(1)
+            );
+            assert_eq!(
+                seen_schema["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"],
+                expected_enum
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -97,4 +97,8 @@ pub trait ToolBackend: Send + Sync {
     fn forwards_tool_choice(&self) -> bool {
         false
     }
+
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.forwards_tool_choice()
+    }
 }

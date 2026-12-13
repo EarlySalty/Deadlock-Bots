@@ -14,11 +14,11 @@ use super::types::{ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
 const LEDGER_FINISH_BUDGET: Duration = Duration::from_secs(2);
 const TOOL_CHOICE_UNSUPPORTED: &str = "tool_choice_unsupported";
 
-fn adapt_tool_choice(
-    request: &ToolChatRequest,
-    forwarded: bool,
-) -> Result<Cow<'_, ToolChatRequest>, BackendError> {
-    if forwarded {
+fn adapt_tool_choice<'a>(
+    request: &'a ToolChatRequest,
+    backend: &dyn ToolBackend,
+) -> Result<Cow<'a, ToolChatRequest>, BackendError> {
+    if backend.forwards_tool_choice() {
         return Ok(Cow::Borrowed(request));
     }
     match request.tool_choice {
@@ -28,6 +28,9 @@ fn adapt_tool_choice(
             tool_choice: ToolChoice::Auto,
             ..request.clone()
         })),
+        ToolChoice::Any | ToolChoice::Tool { .. } if backend.supports_forced_tool_choice() => {
+            Ok(Cow::Borrowed(request))
+        }
         ToolChoice::Any | ToolChoice::Tool { .. } => Err(BackendError::new(
             FailureKind::InvalidRequest,
             TOOL_CHOICE_UNSUPPORTED,
@@ -192,7 +195,7 @@ impl SlotRouter {
             || self
                 .providers
                 .get(&target.provider)
-                .is_none_or(|handle| handle.backend.forwards_tool_choice())
+                .is_none_or(|handle| handle.backend.supports_forced_tool_choice())
     }
 
     async fn attempt_with_retries(
@@ -257,7 +260,7 @@ impl SlotRouter {
                 FailureKind::Permanent,
                 "unknown_provider",
             ))?;
-        let request = &*adapt_tool_choice(request, handle.backend.forwards_tool_choice())?;
+        let request = &*adapt_tool_choice(request, handle.backend.as_ref())?;
         let attempt_started = Instant::now();
         let queue_deadline = deadline.min(attempt_started + handle.queue_timeout);
         let permit =
@@ -382,24 +385,30 @@ mod tests {
         calls: Mutex<Vec<CallTarget>>,
         requests: Mutex<Vec<ToolChatRequest>>,
         forwards: bool,
+        supports_forced: bool,
     }
 
     impl FakeBackend {
         fn new(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
-            Self::build(outcomes, false)
+            Self::build(outcomes, false, false)
         }
         fn forwarding(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
-            Self::build(outcomes, true)
+            Self::build(outcomes, true, true)
+        }
+        fn emulating_forced(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
+            Self::build(outcomes, false, true)
         }
         fn build(
             outcomes: Vec<Result<ToolChatResponse, BackendError>>,
             forwards: bool,
+            supports_forced: bool,
         ) -> Arc<Self> {
             Arc::new(Self {
                 outcomes: Mutex::new(outcomes),
                 calls: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 forwards,
+                supports_forced,
             })
         }
         fn requests(&self) -> Vec<ToolChatRequest> {
@@ -414,6 +423,10 @@ mod tests {
     impl ToolBackend for FakeBackend {
         fn forwards_tool_choice(&self) -> bool {
             self.forwards
+        }
+
+        fn supports_forced_tool_choice(&self) -> bool {
+            self.supports_forced
         }
 
         async fn complete(
@@ -1240,5 +1253,117 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
         assert_eq!(api_second.calls().len(), 2);
         assert_eq!(plan.calls().len(), 1);
         assert_eq!(started.elapsed(), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn forced_tool_choice_falls_back_to_emulated_plan_while_incapable_backends_stay_refused()
+    {
+        let tool = crate::tool_chat::types::ToolSpec {
+            name: "submit_answer".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+        };
+        let api = FakeBackend::forwarding(vec![
+            Err(BackendError::new(FailureKind::Billing, "billing")),
+            Err(BackendError::new(FailureKind::Billing, "billing")),
+            Err(BackendError::new(FailureKind::Billing, "billing")),
+        ]);
+        let plan = FakeBackend::emulating_forced(vec![
+            Ok(answer("any_served")),
+            Ok(answer("named_served")),
+            Ok(answer("none_served")),
+        ]);
+        let routed = router(
+            vec![target("api", "m1"), target("plan", "m2")],
+            vec![("api", api.clone()), ("plan", plan.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        for choice in [
+            ToolChoice::Any,
+            ToolChoice::Tool {
+                name: "submit_answer".into(),
+            },
+        ] {
+            let forced = ToolChatRequest {
+                tools: vec![tool.clone()],
+                tool_choice: choice.clone(),
+                ..request(None)
+            };
+            let reply = routed
+                .complete("slot_a", &forced)
+                .await
+                .expect("plan fallback serves forced tool_choice");
+            assert_eq!(reply.provider, "plan");
+            assert_eq!(reply.attempts, 2);
+            let seen = plan.requests();
+            let last = seen.last().expect("recorded request");
+            assert_eq!(last.tool_choice, choice);
+            assert_eq!(last.tools.len(), 1);
+        }
+
+        let none = ToolChatRequest {
+            tools: vec![tool.clone()],
+            tool_choice: ToolChoice::None,
+            ..request(None)
+        };
+        let reply = routed
+            .complete("slot_a", &none)
+            .await
+            .expect("plan fallback strips tools for none");
+        assert_eq!(reply.provider, "plan");
+        let seen = plan.requests();
+        let last = seen.last().expect("recorded none request");
+        assert!(last.tools.is_empty());
+        assert_eq!(last.tool_choice, ToolChoice::Auto);
+
+        let local_proxy: Arc<dyn ToolBackend> =
+            Arc::new(crate::tool_chat::AnthropicHttpBackend::new(
+                "http://127.0.0.1:1/v1",
+                Duration::from_secs(1),
+            ));
+        let chat_backend: Arc<dyn ToolBackend> =
+            Arc::new(crate::tool_chat::ChatProviderBackend::new(
+                crate::MockChatProvider::new(Vec::new()),
+                true,
+            ));
+        assert!(!local_proxy.supports_forced_tool_choice());
+        assert!(!chat_backend.supports_forced_tool_choice());
+        let refused_router = SlotRouter::new(
+            BTreeMap::from([(
+                "slot_a".to_owned(),
+                vec![target("codex", "m1"), target("chat", "m2")],
+            )]),
+            BTreeMap::from([
+                (
+                    "codex".to_owned(),
+                    ProviderHandle::new(local_proxy, 1, Duration::from_millis(50)),
+                ),
+                (
+                    "chat".to_owned(),
+                    ProviderHandle::new(chat_backend, 1, Duration::from_millis(50)),
+                ),
+            ]),
+            Arc::new(FakeLedger::default()),
+        );
+        for choice in [
+            ToolChoice::Any,
+            ToolChoice::Tool {
+                name: "submit_answer".into(),
+            },
+        ] {
+            let forced = ToolChatRequest {
+                tools: vec![tool.clone()],
+                tool_choice: choice,
+                ..request(None)
+            };
+            assert_eq!(
+                refused_router.complete("slot_a", &forced).await.err(),
+                Some(RouteError::Failed {
+                    last: BackendError::new(FailureKind::InvalidRequest, TOOL_CHOICE_UNSUPPORTED),
+                    attempts: 0,
+                })
+            );
+        }
     }
 }
