@@ -102,7 +102,7 @@ pub const ROUTER_BUTTON_BAN: &str = "Ban";
 pub const ROUTER_BUTTON_UNBAN: &str = "Unban";
 pub const ROUTER_BUTTON_MODE: &str = "Modus wechseln";
 pub const VOICE_GUIDE_TITLE: &str = "**🎙️ So funktionieren unsere Voice-Lanes**";
-pub const VOICE_GUIDE_BODY: &str = "Bei uns joinst du nicht in volle Kanäle — du bekommst deine eigene Lane:\n1. Join ➕Deadlock Router oder klick unten einen Modus-Button. Beim **ersten Mal** wählst du, was du spielen willst (Casual, Ranked, Street Brawl) — der Bot merkt sich das als deinen Standard.\n2. **Ab dann** geht's beim Router-Join sofort in deine eigene Lane — ohne Extra-Klick. Standard ändern? ⚙️ Voreinstellungen, jederzeit, auch ohne in einer Voice zu sein.\n3. Deine Lane gehört dir: Name, Limit, Kick — alles über „Lane verwalten\" steuerbar.\n4. Mitspieler findest du über „Mitspieler finden\" — oder lass dich mit 🔔 benachrichtigen, sobald ein passendes Gesuch reinkommt.";
+pub const VOICE_GUIDE_BODY: &str = "So kommst du zu deiner Runde:\n1. Join ➕Deadlock Router oder klick unten einen Modus-Button. Beim **ersten Mal** wählst du, was du spielen willst (Casual, Ranked, Street Brawl), der Bot merkt sich das als deinen Standard.\n2. **Ab dann** geht's beim Router-Join ohne Extra-Klick weiter: Meistens landest du in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Du willst sicher eine eigene? Wechsle aus einem anderen Sprachkanal in den Router oder geh innerhalb von fünf Minuten nochmal rein. Standard ändern? ⚙️ Voreinstellungen, jederzeit, auch ohne in einer Voice zu sein.\n3. Eine eigene Lane gehört dir: Name, Limit, Kick, alles über „Lane verwalten\" steuerbar.\n4. Mitspieler findest du über „Mitspieler finden\" oder lass dich mit 🔔 benachrichtigen, sobald ein passendes Gesuch reinkommt.";
 pub const VOICE_GUIDE_DETAIL_BUTTON: &str = "📖 Ausführliche Anleitung";
 pub const VOICE_PREFS_BUTTON: &str = "⚙️ Voreinstellungen";
 
@@ -530,7 +530,7 @@ fn router_emoji_button(label: &str, style: u8, custom_id: &str, emoji: (&str, &s
 
 pub fn voice_guide_detail_text() -> String {
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\nRouter-VC-Join: erst Modus wählen, dann Verschiebung.\nRanked ist offen für alle. Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).\n{}\n{}\n**⚙️ Voreinstellungen:** Name, Limit (und Rang-Bereich) jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        "**📖 Voice-Lanes im Detail**\n{}\nRouter-VC-Join: Meistens landest du in einer offenen Lane, die zu deinem Modus passt, sonst bekommst du eine eigene. Wechselst du aus einem anderen Sprachkanal in den Router oder gehst innerhalb von fünf Minuten nochmal rein, gibt es immer eine eigene Lane.\nRanked ist offen für alle. Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).\n{}\n{}\n**⚙️ Voreinstellungen:** Name, Limit (und Rang-Bereich) jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         ROUTER_PANEL_GUIDE_CREATE,
         ROUTER_PANEL_GUIDE_OWNER,
         ROUTER_PANEL_GUIDE_BUTTONS,
@@ -585,6 +585,7 @@ pub trait RouterPort: Send + Sync {
             .into_iter()
             .map(|(channel_id, members)| RouterLaneSnapshot {
                 channel_id,
+                occupants: members.len(),
                 members,
                 user_limit: None,
                 user_can_connect: true,
@@ -1257,6 +1258,18 @@ impl LaneRouter {
             if lane_mode != target_mode {
                 continue;
             }
+            match self
+                .engine
+                .tag_filter_rejects(snapshot.channel_id, user_id)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(err) => {
+                    tracing::warn!(%err, guild_id, user_id, lane_id = snapshot.channel_id, "Router-Lobby-Fill: Tag-Filter nicht lesbar, Lane wird übersprungen");
+                    continue;
+                }
+            }
             let owner_id = self.engine.lane_owner(snapshot.channel_id).await;
             if let Some(owner) = owner_id {
                 owner_ids.push(owner);
@@ -1265,6 +1278,7 @@ impl LaneRouter {
             candidates.push(LobbyCandidate {
                 channel_id: snapshot.channel_id,
                 members: snapshot.members,
+                occupants: snapshot.occupants,
                 mode: lane_mode.to_string(),
                 owner_id,
                 user_limit: snapshot.user_limit,
@@ -1296,8 +1310,7 @@ impl LaneRouter {
             target_mode,
             origin_channel_id,
             &candidates,
-            &signals.banned_by_owners,
-            &signals.blocked_members,
+            &signals.blocked_users,
             &signals.affinities,
         )
     }
@@ -1904,6 +1917,15 @@ impl LaneRouter {
         }
     }
 
+    async fn current_foreign_lane(&self, guild_id: u64, user_id: u64) -> Option<u64> {
+        let lane_id = self.port.member_voice_channel(guild_id, user_id).await?;
+        (self.engine.is_managed_lane(guild_id, lane_id).await
+            && !self
+                .user_owns_tempvoice_lane(guild_id, lane_id, user_id)
+                .await)
+            .then_some(lane_id)
+    }
+
     async fn user_owns_tempvoice_lane(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
         if let Some(owner_id) = self.engine.lane_owner(channel_id).await {
             return owner_id == user_id;
@@ -2005,7 +2027,7 @@ pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value 
         IntroDmPlacement::JoinedExisting(lane_id) => (
             dm_headline(ROUTER_EMOJI_CASUAL, "Du sitzt in einer offenen Lane"),
             format!(
-                "Schön, dass du da bist. Deinen Lieblingsmodus kenne ich noch nicht, also hab ich dich direkt in eine offene **Casual**-Lane (<#{lane_id}>) gesetzt. Wenn du lieber eine eigene Lane möchtest, geh einfach kurz nochmal in <#{ROUTER_VC_ID}>."
+                "Schön, dass du da bist. Deinen Lieblingsmodus kenne ich noch nicht, also hab ich dich direkt in eine offene **Casual**-Lane (<#{lane_id}>) gesetzt. Wenn du lieber eine eigene Lane möchtest, wechsle einfach von dort nochmal in den <#{ROUTER_VC_ID}>."
             ),
         ),
         IntroDmPlacement::Failed => (
@@ -2076,6 +2098,15 @@ fn router_dm_hint(text: impl Into<String>) -> BridgeReply {
     }
 }
 
+fn router_dm_stay_reply(mode: &str, lane_id: u64) -> BridgeReply {
+    let label = router_mode(mode)
+        .map(|mode| mode.label)
+        .unwrap_or(ROUTER_BUTTON_CASUAL);
+    router_dm_reply(format!(
+        "Passt, **{label}** ist jetzt dein Standard. Du bleibst in <#{lane_id}>. Wenn du lieber eine eigene Lane möchtest, wechsle einfach von dort in den <#{ROUTER_VC_ID}>."
+    ))
+}
+
 /// Mappt das Spawn-Ergebnis des Fertig-Buttons auf die DM-Antwort (rein testbar).
 fn router_dm_done_reply(outcome: &RouterSpawnOutcome) -> BridgeReply {
     match outcome {
@@ -2086,7 +2117,7 @@ fn router_dm_done_reply(outcome: &RouterSpawnOutcome) -> BridgeReply {
             router_dm_reply(format!("Du bist schon in deiner Lane <#{lane_id}>."))
         }
         RouterSpawnOutcome::NotInVoice => router_dm_hint(format!(
-            "Geh in den <#{ROUTER_VC_ID}>, dann bau ich dir deine Lane. Dein Standard ist gespeichert."
+            "Dein Standard ist gespeichert. Geh in den <#{ROUTER_VC_ID}>, dann bringe ich dich in eine passende Lane."
         )),
         RouterSpawnOutcome::FloodLimited => router_dm_hint(ROUTER_REPLY_FLOOD_GUARD),
         RouterSpawnOutcome::UnknownMode => router_dm_hint(ROUTER_REPLY_UNKNOWN_MODE),
@@ -2130,6 +2161,13 @@ impl InteractionHandler for RouterPanelHandler {
             let Some(default) = self.router.default_preset(interaction.user_id).await else {
                 return router_dm_hint("Wähl oben zuerst einen Modus, dann klappt Fertig.");
             };
+            if let Some(lane_id) = self
+                .router
+                .current_foreign_lane(guild_id, interaction.user_id)
+                .await
+            {
+                return router_dm_stay_reply(&default.mode, lane_id);
+            }
             let outcome = self
                 .router
                 .spawn_lane_from_current_voice_with_role_ids(
@@ -4242,12 +4280,14 @@ mod tests {
             RouterLaneSnapshot {
                 channel_id: 8100,
                 members: vec![10, 11, 12],
+                occupants: 3,
                 user_limit: Some(6),
                 user_can_connect: true,
             },
             RouterLaneSnapshot {
                 channel_id: 8200,
                 members: vec![20],
+                occupants: 1,
                 user_limit: Some(6),
                 user_can_connect: true,
             },
@@ -4316,6 +4356,105 @@ mod tests {
             .is_some());
     }
 
+    fn open_lane(channel_id: u64, members: Vec<u64>) -> RouterLaneSnapshot {
+        RouterLaneSnapshot {
+            channel_id,
+            occupants: members.len(),
+            members,
+            user_limit: Some(6),
+            user_can_connect: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn lobby_fill_skips_lanes_whose_tag_filter_would_remove_the_user() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        register_existing_lane(&engine, 8500, 10, "casual").await;
+        register_existing_lane(&engine, 8600, 20, "casual").await;
+        engine
+            .store
+            .set_lane_tag_filter(
+                8500,
+                crate::tempvoice::store::LaneTagFilter {
+                    min_age_tag: Some("25+".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("filter");
+        let port = Arc::new(LobbyFillMockPort::default());
+        *port.snapshots.lock().expect("snap") =
+            vec![open_lane(8500, vec![10, 11]), open_lane(8600, vec![20])];
+        let router = LaneRouter::new(pool.clone(), port, engine.clone(), None);
+
+        assert_eq!(
+            router
+                .select_lobby_fill_candidate(1, 42, "casual", None)
+                .await,
+            LobbyFillChoice::Fill { lane_id: 8500 }
+        );
+
+        engine
+            .set_tag_service(dl_community::tags::TagService::new(pool.clone()))
+            .await;
+        assert_eq!(
+            router
+                .select_lobby_fill_candidate(1, 42, "casual", None)
+                .await,
+            LobbyFillChoice::Fill { lane_id: 8600 }
+        );
+
+        sqlx::query("ALTER TABLE voice.tempvoice_lane_tag_filter RENAME TO tag_filter_unreadable")
+            .execute(&pool)
+            .await
+            .expect("rename");
+        assert_eq!(
+            router
+                .select_lobby_fill_candidate(1, 42, "casual", None)
+                .await,
+            LobbyFillChoice::CreateNew
+        );
+    }
+
+    #[tokio::test]
+    async fn router_dm_done_keeps_user_in_foreign_lane() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        engine
+            .store
+            .save_default_preset(default_preset_for_mode(42, "ranked"))
+            .await
+            .expect("default");
+        register_existing_lane(&engine, 8700, 10, "casual").await;
+        let port = Arc::new(LobbyFillMockPort::default());
+        port.voice_channels.lock().expect("vc").insert(42, 8700);
+        let router = LaneRouter::new(pool, port.clone(), engine.clone(), None);
+        let handler = RouterPanelHandler { router };
+
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: "router_dm_done".to_string(),
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+
+        let text = reply.components.expect("components").to_string();
+        assert!(text.contains("**Ranked** ist jetzt dein Standard"));
+        assert!(text.contains("Du bleibst in <#8700>"));
+        assert!(text.contains(&format!("<#{ROUTER_VC_ID}>")));
+        assert!(port.moves.lock().expect("moves").is_empty());
+        assert_eq!(engine.store.all_lanes().await.expect("lanes").len(), 1);
+        assert_eq!(engine.lane_mode(8700).await, Some("casual"));
+    }
+
     async fn run_fallback_with_origin(origin: Option<u64>, breakout: bool) -> Vec<(u64, u64)> {
         let db = dl_central_db::testing::test_pool()
             .await
@@ -4327,6 +4466,7 @@ mod tests {
         *port.snapshots.lock().expect("snap") = vec![RouterLaneSnapshot {
             channel_id: 8400,
             members: vec![10],
+            occupants: 1,
             user_limit: Some(6),
             user_can_connect: true,
         }];
@@ -4390,6 +4530,7 @@ mod tests {
         *port.snapshots.lock().expect("snap") = vec![RouterLaneSnapshot {
             channel_id: 8300,
             members: vec![10, 11],
+            occupants: 2,
             user_limit: Some(6),
             user_can_connect: true,
         }];

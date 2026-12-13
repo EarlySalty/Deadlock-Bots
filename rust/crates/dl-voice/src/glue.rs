@@ -2346,14 +2346,16 @@ impl crate::router::RouterPort for RouterGlue {
                     && c.parent_id == Some(ChannelId::new(category_id))
             })
             .map(|c| {
-                let members: Vec<u64> = guild
+                let occupant_ids: Vec<UserId> = guild
                     .voice_states
                     .iter()
-                    .filter(|(uid, vs)| {
-                        vs.channel_id == Some(c.id)
-                            && !guild.members.get(uid).is_some_and(|m| m.user.bot)
-                    })
-                    .map(|(uid, _)| uid.get())
+                    .filter(|(_, vs)| vs.channel_id == Some(c.id))
+                    .map(|(uid, _)| *uid)
+                    .collect();
+                let members: Vec<u64> = occupant_ids
+                    .iter()
+                    .filter(|uid| !guild.members.get(*uid).is_some_and(|m| m.user.bot))
+                    .map(|uid| uid.get())
                     .collect();
                 let user_can_connect = member_ref.is_some_and(|member| {
                     guild
@@ -2363,6 +2365,7 @@ impl crate::router::RouterPort for RouterGlue {
                 crate::router_lobby_fill::RouterLaneSnapshot {
                     channel_id: c.id.get(),
                     members,
+                    occupants: occupant_ids.len(),
                     user_limit: c.user_limit.map(u64::from),
                     user_can_connect,
                 }

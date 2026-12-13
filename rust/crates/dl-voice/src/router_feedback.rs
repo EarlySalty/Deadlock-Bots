@@ -80,10 +80,10 @@ impl PendingFeedbackTracker {
     }
 }
 
-pub fn router_automove_feedback_dm_body(lane_id: u64) -> Value {
+pub fn router_automove_feedback_dm_body() -> Value {
     let headline = dm_headline(ROUTER_EMOJI_CASUAL, "Kurzes Feedback zur Lobby-Findung");
     let text = format!(
-        "Hey, ich habe dich eben beim Einstieg direkt in eine offene Voice-Lane (<#{lane_id}>) gesetzt, damit bestehende Runden zuerst voll werden. Wie fandest du das? Mit einem Klick kannst du uns in vier kurzen Fragen sagen, wie Lobby-Findung, Mitspieler und Community-Feeling für dich waren. Diese Frage kommt nur einmalig."
+        "Hey, ich habe dich vorhin beim Einstieg direkt in eine offene Voice-Lane gesetzt, damit bestehende Runden zuerst voll werden. Wie fandest du das? Mit einem Klick kannst du uns in vier kurzen Fragen sagen, wie Lobby-Findung, Mitspieler und Community-Feeling für dich waren. Diese Frage kommt nur einmalig.\n\nMit „{ROUTER_FEEDBACK_OPTOUT_LABEL}“ schaltest du alle Nachrichten ab, die der Bot dir von sich aus schickt."
     );
     json!({
         "flags": ROUTER_COMPONENTS_V2_FLAG,
@@ -195,7 +195,7 @@ pub fn format_router_feedback_forward(
     answers: [&Option<String>; 4],
 ) -> String {
     let text = format!(
-        "Neues Router-Lobby-Fill-Feedback\nVon: {author_name} ({user_id})\nModus: {mode} | Grund: {} | Lane: <#{lane_id}>\n\n1) Automatisches Reinpacken / Lobby-Findung:\n{}\n\n2) Mitspieler / Personen:\n{}\n\n3) Community-Feeling:\n{}\n\n4) Verbesserungswünsche:\n{}",
+        "Neues Router-Lobby-Fill-Feedback\nVon: {author_name} ({user_id})\nModus: {mode} | Grund: {} | Lane-ID: {lane_id}\n\n1) Automatisches Reinpacken / Lobby-Findung:\n{}\n\n2) Mitspieler / Personen:\n{}\n\n3) Community-Feeling:\n{}\n\n4) Verbesserungswünsche:\n{}",
         move_reason_label(move_reason),
         format_answer(answers[0]),
         format_answer(answers[1]),
@@ -310,7 +310,7 @@ pub async fn send_post_automove_feedback_dm(
         return;
     }
 
-    let body = router_automove_feedback_dm_body(pending.lane_id);
+    let body = router_automove_feedback_dm_body();
     let delivery = tokio::time::timeout(dm_wait, port.send_feedback_dm(user_id, body)).await;
 
     let (next_status, dm_channel_id, dm_message_id) = match delivery {
@@ -645,9 +645,13 @@ mod tests {
 
     #[test]
     fn feedback_texts_have_zero_em_dashes_and_valid_v2_structure() {
-        let dm = router_automove_feedback_dm_body(555);
+        let dm = router_automove_feedback_dm_body();
         let dm_json = serde_json::to_string(&dm).expect("json");
         assert!(!dm_json.contains('—'));
+        assert!(!dm_json.contains("<#"));
+        assert!(dm_json.contains(
+            "Mit „Nicht mehr fragen“ schaltest du alle Nachrichten ab, die der Bot dir von sich aus schickt."
+        ));
         assert!(dm_json.contains(ROUTER_FEEDBACK_START_CUSTOM_ID));
         assert!(dm_json.contains("attachment://dm-breite.png"));
         let mut delivered = dm.as_object().expect("body").clone();
@@ -682,6 +686,8 @@ mod tests {
         );
         assert!(!fwd.contains('—'));
         assert!(fwd.contains("Bekannte Mitspieler"));
+        assert!(fwd.contains("Lane-ID: 555"));
+        assert!(!fwd.contains("<#"));
         assert!(!ROUTER_FEEDBACK_ACK_TEXT.contains('—'));
         assert!(!ROUTER_FEEDBACK_CLOSED_TEXT.contains('—'));
         assert!(!ROUTER_FEEDBACK_ALREADY_RESPONDED_TEXT.contains('—'));

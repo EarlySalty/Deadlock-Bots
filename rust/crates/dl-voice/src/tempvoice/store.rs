@@ -228,10 +228,14 @@ impl TempVoiceStore {
     // ── Lane-Tag-Filter (tempvoice_lane_tag_filter) ─────────────────────────
 
     pub async fn lane_tag_filter(&self, channel_id: u64) -> LaneTagFilter {
-        let Ok(channel_id) = u64_to_i64("tempvoice_lane_tag_filter.channel_id", channel_id) else {
-            return LaneTagFilter::default();
-        };
-        sqlx::query!(
+        self.try_lane_tag_filter(channel_id)
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn try_lane_tag_filter(&self, channel_id: u64) -> VoiceDbResult<LaneTagFilter> {
+        let channel_id = u64_to_i64("tempvoice_lane_tag_filter.channel_id", channel_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT min_age_tag, required_tone_tag,
                    COALESCE(deny_ragebaiter, FALSE) AS "deny_ragebaiter!"
@@ -241,15 +245,14 @@ impl TempVoiceStore {
             channel_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| LaneTagFilter {
-            min_age_tag: row.min_age_tag,
-            required_tone_tag: row.required_tone_tag,
-            deny_ragebaiter: row.deny_ragebaiter,
-        })
-        .unwrap_or_default()
+        .await?;
+        Ok(row
+            .map(|row| LaneTagFilter {
+                min_age_tag: row.min_age_tag,
+                required_tone_tag: row.required_tone_tag,
+                deny_ragebaiter: row.deny_ragebaiter,
+            })
+            .unwrap_or_default())
     }
 
     pub async fn set_lane_tag_filter(

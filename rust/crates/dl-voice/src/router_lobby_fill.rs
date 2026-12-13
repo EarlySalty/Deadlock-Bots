@@ -16,6 +16,7 @@ const ROUTER_BREAKOUT_MAX_ENTRIES: usize = 4096;
 pub struct RouterLaneSnapshot {
     pub channel_id: u64,
     pub members: Vec<u64>,
+    pub occupants: usize,
     pub user_limit: Option<u64>,
     pub user_can_connect: bool,
 }
@@ -24,6 +25,7 @@ pub struct RouterLaneSnapshot {
 pub struct LobbyCandidate {
     pub channel_id: u64,
     pub members: Vec<u64>,
+    pub occupants: usize,
     pub mode: String,
     pub owner_id: Option<u64>,
     pub user_limit: Option<u64>,
@@ -94,8 +96,7 @@ pub fn select_lobby_fill_target(
     target_mode: &str,
     origin_channel_id: Option<u64>,
     candidates: &[LobbyCandidate],
-    banned_by_owners: &HashSet<u64>,
-    blocked_members: &HashSet<u64>,
+    blocked_users: &HashSet<u64>,
     affinities: &HashMap<u64, i64>,
 ) -> LobbyFillChoice {
     let cap = mode_lane_capacity(target_mode);
@@ -110,14 +111,14 @@ pub fn select_lobby_fill_target(
                 && candidate.mode == target_mode
                 && !candidate.members.is_empty()
                 && !candidate.members.contains(&user_id)
-                && candidate.members.len() < cap
-                && has_voice_capacity(candidate.members.len(), candidate.user_limit)
+                && candidate.occupants < cap
+                && has_voice_capacity(candidate.occupants, candidate.user_limit)
                 && candidate.user_can_connect
                 && candidate
                     .owner_id
-                    .is_none_or(|owner| !banned_by_owners.contains(&owner))
+                    .is_none_or(|owner| !blocked_users.contains(&owner))
                 && !candidate.members.iter().any(|member| {
-                    blocked_members.contains(member) || Some(*member) == pair_counterpart
+                    blocked_users.contains(member) || Some(*member) == pair_counterpart
                 })
         })
         .collect();
@@ -194,9 +195,46 @@ impl BreakoutTracker {
 }
 
 pub struct LobbyExclusionAndAffinityData {
-    pub banned_by_owners: HashSet<u64>,
-    pub blocked_members: HashSet<u64>,
+    pub blocked_users: HashSet<u64>,
     pub affinities: HashMap<u64, i64>,
+}
+
+async fn load_ban_counterparts(
+    pool: &PgPool,
+    user_id: u64,
+    owner_ids: &[u64],
+    member_ids: &[u64],
+) -> Result<HashSet<u64>, String> {
+    let db_user_id = u64_to_i64("tempvoice_bans.user_id", user_id).map_err(|e| e.to_string())?;
+    let others = owner_ids
+        .iter()
+        .chain(member_ids)
+        .filter(|id| **id != user_id)
+        .map(|id| u64_to_i64("tempvoice_bans.other_id", *id))
+        .collect::<Result<Vec<i64>, _>>()
+        .map_err(|e| e.to_string())?;
+    if others.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = sqlx::query_scalar::<_, i64>(
+        "SELECT owner_id
+           FROM voice.tempvoice_bans
+          WHERE banned_id = $1
+            AND owner_id = ANY($2)
+         UNION
+         SELECT banned_id
+           FROM voice.tempvoice_bans
+          WHERE owner_id = $1
+            AND banned_id = ANY($2)",
+    )
+    .bind(db_user_id)
+    .bind(&others)
+    .fetch_all(pool)
+    .await
+    .map_err(|err| format!("tempvoice_bans query failed: {err}"))?;
+    rows.into_iter()
+        .map(|raw| i64_to_u64("tempvoice_bans.other_id", raw).map_err(|e| e.to_string()))
+        .collect()
 }
 
 pub async fn load_lobby_db_signals(
@@ -206,39 +244,14 @@ pub async fn load_lobby_db_signals(
     member_ids: &[u64],
 ) -> Result<LobbyExclusionAndAffinityData, String> {
     let db_user_id = u64_to_i64("router_lobby_fill.user_id", user_id).map_err(|e| e.to_string())?;
-    let db_owners: Vec<i64> = owner_ids
-        .iter()
-        .filter_map(|id| u64_to_i64("tempvoice_bans.owner_id", *id).ok())
-        .collect();
-    let db_members: Vec<i64> = member_ids
+    let db_members = member_ids
         .iter()
         .filter(|id| **id != user_id)
-        .filter_map(|id| u64_to_i64("router_lobby_fill.member_id", *id).ok())
-        .collect();
+        .map(|id| u64_to_i64("router_lobby_fill.member_id", *id))
+        .collect::<Result<Vec<i64>, _>>()
+        .map_err(|e| e.to_string())?;
 
-    let mut banned_by_owners = HashSet::new();
-    if !db_owners.is_empty() {
-        let rows = sqlx::query(
-            "SELECT owner_id
-               FROM voice.tempvoice_bans
-              WHERE banned_id = $1
-                AND owner_id = ANY($2)",
-        )
-        .bind(db_user_id)
-        .bind(&db_owners)
-        .fetch_all(pool)
-        .await
-        .map_err(|err| format!("tempvoice_bans query failed: {err}"))?;
-        for row in rows {
-            if let Ok(raw) = row.try_get::<i64, _>("owner_id") {
-                if let Ok(owner_id) = i64_to_u64("tempvoice_bans.owner_id", raw) {
-                    banned_by_owners.insert(owner_id);
-                }
-            }
-        }
-    }
-
-    let mut blocked_members = HashSet::new();
+    let mut blocked_users = load_ban_counterparts(pool, user_id, owner_ids, member_ids).await?;
     let mut rated_again = HashSet::new();
     if !db_members.is_empty() {
         let rating_rows = sqlx::query(
@@ -258,21 +271,15 @@ pub async fn load_lobby_db_signals(
         .map_err(|err| format!("voice_mate_ratings query failed: {err}"))?;
 
         for row in rating_rows {
-            let Ok(rater) = row.try_get::<i64, _>("rater_user_id") else {
-                continue;
-            };
-            let Ok(mate) = row.try_get::<i64, _>("mate_user_id") else {
-                continue;
-            };
-            let Ok(rating) = row.try_get::<String, _>("rating") else {
-                continue;
-            };
+            let read = |err: sqlx::Error| format!("voice_mate_ratings row failed: {err}");
+            let rater = row.try_get::<i64, _>("rater_user_id").map_err(read)?;
+            let mate = row.try_get::<i64, _>("mate_user_id").map_err(read)?;
+            let rating = row.try_get::<String, _>("rating").map_err(read)?;
             let other_raw = if rater == db_user_id { mate } else { rater };
-            let Ok(other_id) = i64_to_u64("voice_mate_ratings.other_id", other_raw) else {
-                continue;
-            };
+            let other_id = i64_to_u64("voice_mate_ratings.other_id", other_raw)
+                .map_err(|err| err.to_string())?;
             if rating == "rather_not" {
-                blocked_members.insert(other_id);
+                blocked_users.insert(other_id);
             } else if rating == "again" {
                 rated_again.insert(other_id);
             }
@@ -329,7 +336,7 @@ pub async fn load_lobby_db_signals(
 
     let mut affinities = HashMap::new();
     for member_id in member_ids {
-        if *member_id == user_id || blocked_members.contains(member_id) {
+        if *member_id == user_id || blocked_users.contains(member_id) {
             continue;
         }
         let score =
@@ -340,8 +347,7 @@ pub async fn load_lobby_db_signals(
     }
 
     Ok(LobbyExclusionAndAffinityData {
-        banned_by_owners,
-        blocked_members,
+        blocked_users,
         affinities,
     })
 }
@@ -360,6 +366,7 @@ mod tests {
     ) -> LobbyCandidate {
         LobbyCandidate {
             channel_id,
+            occupants: members.len(),
             members,
             mode: mode.to_string(),
             owner_id,
@@ -382,7 +389,6 @@ mod tests {
             "casual",
             None,
             &candidates,
-            &HashSet::new(),
             &HashSet::new(),
             &affinities,
         );
@@ -408,7 +414,6 @@ mod tests {
             None,
             &candidates,
             &HashSet::new(),
-            &HashSet::new(),
             &HashMap::new(),
         );
         assert_eq!(choice, LobbyFillChoice::Fill { lane_id: 202 });
@@ -427,19 +432,40 @@ mod tests {
             candidate(307, "casual", vec![16], Some(16), Some(6), true),
             candidate(308, "casual", vec![17], Some(17), Some(6), true),
         ];
-        let banned_by_owners = HashSet::from([14]);
-        let blocked_members = HashSet::from([15]);
+        let blocked_users = HashSet::from([14, 15]);
 
         let choice = select_lobby_fill_target(
             voice_pair_guard::USER_A,
             "casual",
             Some(307),
             &candidates,
-            &banned_by_owners,
-            &blocked_members,
+            &blocked_users,
             &HashMap::new(),
         );
         assert_eq!(choice, LobbyFillChoice::Fill { lane_id: 308 });
+    }
+
+    #[test]
+    fn bots_take_slots_but_do_not_make_a_lane_attractive() {
+        let mut full = candidate(411, "casual", vec![1, 2], Some(1), Some(3), true);
+        full.occupants = 3;
+        let mut capped = candidate(412, "street_brawl", vec![3, 4, 5], Some(3), None, true);
+        capped.occupants = 4;
+        let mut only_bot = candidate(413, "casual", Vec::new(), None, Some(6), true);
+        only_bot.occupants = 1;
+        for mode in ["casual", "street_brawl"] {
+            assert_eq!(
+                select_lobby_fill_target(
+                    99,
+                    mode,
+                    None,
+                    &[full.clone(), capped.clone(), only_bot.clone()],
+                    &HashSet::new(),
+                    &HashMap::new(),
+                ),
+                LobbyFillChoice::CreateNew
+            );
+        }
     }
 
     #[test]
@@ -453,7 +479,6 @@ mod tests {
             "street_brawl",
             None,
             &candidates,
-            &HashSet::new(),
             &HashSet::new(),
             &HashMap::new(),
         );
@@ -507,7 +532,7 @@ mod tests {
             .expect("test_pool");
         let pool = db.pool();
 
-        sqlx::query("INSERT INTO voice.tempvoice_bans (owner_id, banned_id) VALUES (10, 42)")
+        sqlx::query("INSERT INTO voice.tempvoice_bans (owner_id, banned_id) VALUES (10, 42), (42, 11), (42, 12), (13, 42), (14, 15)")
             .execute(pool)
             .await
             .expect("insert ban");
@@ -528,11 +553,10 @@ mod tests {
         .await
         .expect("insert co_players");
 
-        let signals = load_lobby_db_signals(pool, 42, &[10, 20, 30], &[10, 20, 30])
+        let signals = load_lobby_db_signals(pool, 42, &[10, 11, 14], &[12, 13, 15, 20, 30])
             .await
             .expect("signals");
-        assert!(signals.banned_by_owners.contains(&10));
-        assert!(signals.blocked_members.contains(&20));
+        assert_eq!(signals.blocked_users, HashSet::from([10, 11, 12, 13, 20]));
         assert!(!signals.affinities.contains_key(&20));
         assert!(signals.affinities.get(&30).copied().unwrap_or(0) > 100);
     }
