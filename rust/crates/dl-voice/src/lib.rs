@@ -21,6 +21,8 @@ pub mod nudge;
 pub mod rank;
 pub mod rename_queue;
 pub mod router;
+pub mod router_feedback;
+pub mod router_lobby_fill;
 pub mod scrim_record;
 pub mod stats;
 pub mod status;

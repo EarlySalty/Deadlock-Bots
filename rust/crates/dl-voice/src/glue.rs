@@ -2311,6 +2311,68 @@ impl crate::router::RouterPort for RouterGlue {
             .collect()
     }
 
+    async fn category_lane_snapshots(
+        &self,
+        guild_id: u64,
+        category_id: u64,
+        user_id: u64,
+    ) -> Vec<crate::router_lobby_fill::RouterLaneSnapshot> {
+        let guild_id_new = GuildId::new(guild_id);
+        let user_id_new = UserId::new(user_id);
+        let needs_fetch = {
+            let Some(guild) = self.adapter.cache().guild(guild_id_new) else {
+                return Vec::new();
+            };
+            !guild.members.contains_key(&user_id_new)
+        };
+        let fetched_member = if needs_fetch {
+            self.adapter
+                .http
+                .get_member(guild_id_new, user_id_new)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let Some(guild) = self.adapter.cache().guild(guild_id_new) else {
+            return Vec::new();
+        };
+        let member_ref = guild.members.get(&user_id_new).or(fetched_member.as_ref());
+        guild
+            .channels
+            .values()
+            .filter(|c| {
+                c.kind == serenity::all::ChannelType::Voice
+                    && c.parent_id == Some(ChannelId::new(category_id))
+            })
+            .map(|c| {
+                let occupant_ids: Vec<UserId> = guild
+                    .voice_states
+                    .iter()
+                    .filter(|(_, vs)| vs.channel_id == Some(c.id))
+                    .map(|(uid, _)| *uid)
+                    .collect();
+                let members: Vec<u64> = occupant_ids
+                    .iter()
+                    .filter(|uid| !guild.members.get(*uid).is_some_and(|m| m.user.bot))
+                    .map(|uid| uid.get())
+                    .collect();
+                let user_can_connect = member_ref.is_some_and(|member| {
+                    guild
+                        .user_permissions_in(c, member)
+                        .contains(Permissions::VIEW_CHANNEL | Permissions::CONNECT)
+                });
+                crate::router_lobby_fill::RouterLaneSnapshot {
+                    channel_id: c.id.get(),
+                    members,
+                    occupants: occupant_ids.len(),
+                    user_limit: c.user_limit.map(u64::from),
+                    user_can_connect,
+                }
+            })
+            .collect()
+    }
+
     async fn channel_members(&self, guild_id: u64, channel_id: u64) -> Vec<u64> {
         let Some(guild) = self.adapter.cache().guild(GuildId::new(guild_id)) else {
             return Vec::new();
@@ -2379,6 +2441,31 @@ impl crate::router::RouterPort for RouterGlue {
             .as_object()
             .ok_or_else(|| "Router: Intro-DM-Body ist kein JSON-Objekt".to_string())?;
         send_dm_body(&self.adapter, user_id, "router_intro", map).await
+    }
+
+    async fn send_feedback_dm(
+        &self,
+        user_id: u64,
+        body: serde_json::Value,
+    ) -> Result<(u64, u64), String> {
+        let map = body
+            .as_object()
+            .ok_or_else(|| "Router: Feedback-DM-Body ist kein JSON-Objekt".to_string())?;
+        send_dm_body(&self.adapter, user_id, "router_automove_feedback", map).await
+    }
+
+    async fn forward_feedback_to_owner(&self, owner_id: u64, text: String) -> Result<(), String> {
+        let mut body = serde_json::Map::new();
+        body.insert("content".into(), json!(text));
+        body.insert(
+            "allowed_mentions".into(),
+            json!({ "parse": Vec::<String>::new() }),
+        );
+        self.adapter
+            .deliver_dm(owner_id, DmIntent::Internal, &body)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     async fn delete_dm_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {

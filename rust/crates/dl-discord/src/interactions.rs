@@ -115,6 +115,7 @@ pub struct BridgeReply {
     /// bekommt. Domain-Code nutzt das fuer persistente View-KV, ohne dass der
     /// Discord-Dispatch Domänendetails kennen muss.
     pub response_message_hook: Option<Arc<dyn ResponseMessageHook>>,
+    pub followups: Vec<BridgeReply>,
 }
 
 impl fmt::Debug for BridgeReply {
@@ -135,6 +136,7 @@ impl fmt::Debug for BridgeReply {
                 "response_message_hook",
                 &self.response_message_hook.as_ref().map(|_| "<hook>"),
             )
+            .field("followups", &self.followups)
             .finish()
     }
 }
@@ -144,7 +146,8 @@ pub trait ResponseMessageHook: Send + Sync {
     async fn on_response_message(&self, message_id: u64);
 }
 
-/// Ein Datei-Anhang für eine Interaction-Antwort (In-Memory-Bytes).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct BridgeAttachment {
     pub filename: String,

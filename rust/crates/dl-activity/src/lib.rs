@@ -11,6 +11,7 @@ pub mod join_source;
 pub mod journey;
 pub mod lfg;
 pub mod lfg_freetext;
+pub mod message_archive;
 pub mod outbox;
 pub mod player_finder;
 pub mod qualified_invite_voice;

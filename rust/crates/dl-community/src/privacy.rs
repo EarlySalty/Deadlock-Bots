@@ -337,6 +337,13 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "message_archive",
+        "user_id",
+        "activity.message_archive",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "voice_metadata_events",
         "user_id",
         "activity.voice_metadata_events",
@@ -778,6 +785,13 @@ const USER_TABLES: &[TableSpec] = &[
         "user_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "router_automove_feedback",
+        "user_id",
+        "voice.router_automove_feedback",
+        "user_id",
+        ColumnType::I64,
+    ),
     // Offener `/invite`-Request, adressiert über die Discord-ID des
     // Eingeladenen. MUSS hier stehen und nicht nur in STEAM_SIDE_TABLES:
     // eingeladen wird jemand, der noch KEINEN core.steam_links-Eintrag hat,
@@ -837,6 +851,13 @@ const USER_TABLES: &[TableSpec] = &[
         "coaching.coach_onboarding",
         "coach_discord_id",
         ColumnType::Text,
+    ),
+    TableSpec::new(
+        "supporter_welcome_dms",
+        "user_id",
+        "core.supporter_welcome_dms",
+        "user_id",
+        ColumnType::I64,
     ),
     TableSpec::new(
         "supporter_sources",
@@ -4319,6 +4340,19 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
             Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
         );
     }
+    if relations.contains("activity.message_archive") {
+        tbl.insert(
+            "message_archive.user_id".into(),
+            Value::Array(
+                dl_activity::message_archive::export_user_messages(
+                    pool,
+                    dl_activity::message_archive::installed_keyring(),
+                    user_id,
+                )
+                .await?,
+            ),
+        );
+    }
 
     for &spec in REDACTED_TEXT_USER_COLUMNS {
         if !relations.contains(spec.relation) || uses_subject_projected_export(spec) {
@@ -5708,10 +5742,36 @@ mod tests {
         .execute(pool)
         .await
         .expect("Quellen");
+        sqlx::query("INSERT INTO core.supporter_welcome_dms(user_id,trigger_role,status) VALUES (42,'test','sent'),(43,'test','excluded')")
+            .execute(pool).await.expect("welcome claims");
+        sqlx::query(
+            "INSERT INTO voice.router_automove_feedback(user_id,guild_id,lane_id,mode,move_reason,status,moved_at,answer_lobby)
+             VALUES (42,1,100,'casual','fill','responded',NOW(),'Super'),
+                    (43,1,101,'ranked','affinity','sent',NOW(),NULL)",
+        )
+        .execute(pool)
+        .await
+        .expect("router automove feedback");
         let deleted = delete_user_data(pool, 42, "test".into(), 2000)
             .await
             .expect("Löschung");
         assert_eq!(deleted.counts["supporter_sources.discord_id"], 2);
+        assert_eq!(deleted.counts["supporter_welcome_dms.user_id"], 1);
+        assert_eq!(deleted.counts["router_automove_feedback.user_id"], 1);
+        let remaining_feedback: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM voice.router_automove_feedback ORDER BY user_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("remaining router feedback");
+        assert_eq!(remaining_feedback, vec![43]);
+        let remaining_welcomes: Vec<i64> =
+            sqlx::query_scalar("SELECT user_id FROM core.supporter_welcome_dms ORDER BY user_id")
+                .fetch_all(pool)
+                .await
+                .expect("remaining welcomes");
+        assert_eq!(remaining_welcomes, vec![43]);
+
         let remaining: Vec<i64> =
             sqlx::query_scalar("SELECT discord_id FROM core.supporter_sources ORDER BY discord_id")
                 .fetch_all(pool)
@@ -10185,6 +10245,26 @@ mod tests {
         .expect("message_metadata_events");
         sqlx::query(
             r#"
+            INSERT INTO activity.message_archive(guild_id, message_id, channel_id, user_id, created_at, source)
+            VALUES (1, 420, 10, 42, now(), 'live'), (1, 990, 10, 99, now(), 'live')
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("message_archive");
+        sqlx::query(
+            r#"
+            INSERT INTO activity.message_archive_versions(guild_id, message_id, version, kind, recorded_at, key_id, nonce, ciphertext)
+            VALUES (1, 420, 0, 'original', now(), 'v1', decode(repeat('00', 24), 'hex'), decode(repeat('11', 32), 'hex')),
+                   (1, 420, 1, 'edit', now(), 'v1', decode(repeat('01', 24), 'hex'), decode(repeat('12', 32), 'hex')),
+                   (1, 990, 0, 'original', now(), 'v1', decode(repeat('02', 24), 'hex'), decode(repeat('13', 32), 'hex'))
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("message_archive_versions");
+        sqlx::query(
+            r#"
             INSERT INTO activity.voice_metadata_events(user_id, guild_id, channel_id, event_type)
             VALUES (42, 1, 20, 'join'), (99, 1, 20, 'join')
             "#,
@@ -10309,6 +10389,14 @@ mod tests {
             s.counts.get("message_metadata_events.user_id").copied(),
             Some(1)
         );
+        assert_eq!(s.counts.get("message_archive.user_id").copied(), Some(1));
+        let archive_left: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM activity.message_archive), (SELECT COUNT(*) FROM activity.message_archive_versions)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("archive left");
+        assert_eq!(archive_left, (1, 1));
         assert_eq!(
             s.counts.get("voice_metadata_events.user_id").copied(),
             Some(1)

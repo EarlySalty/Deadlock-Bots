@@ -45,10 +45,14 @@ Sobald du drin bist, wird **deine** Lane erstellt und du wirst hineingezogen. Du
 bist automatisch der **Owner** dieser Lane und darfst sie steuern.
 
 **Alternative: der Router-Kanal.** Statt eines festen Einstiegs kannst du auch
-den Router-Voice betreten. Dort wählst du per Panel `Casual`, `Ranked`,
-`Street Brawl` oder `Auto-Join`. Bei Auto-Join sucht dir der Bot eine passende
-offene Lane — bevorzugt eine mit Leuten, mit denen du öfter spielst, und mit
-1–5 Mitgliedern. Über den Router erstellte Casual-Lanes starten mit 6 Plätzen.
+den Router-Voice betreten. Der Bot merkt sich deinen Modus (`Casual`, `Ranked`
+oder `Street Brawl`) und setzt dich meistens in eine offene Lane, die dazu
+passt: zuerst zu Leuten, mit denen du öfter spielst, sonst in die vollste Lane
+mit freiem Platz. Passt gerade keine, bekommst du eine eigene. Lieber gleich
+eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat
+dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von
+fünf Minuten danach nochmal in den Router gehst. Über den Router erstellte
+Casual-Lanes starten mit 6 Plätzen.
 
 ## 3. Das Steuerungs-Panel
 

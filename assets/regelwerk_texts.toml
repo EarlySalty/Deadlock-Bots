@@ -28,10 +28,10 @@ datenschutz = """**🔒 Datenschutz & KI-Moderation**
 Nachrichten in moderierten Kanälen werden automatisch auf Regelverstöße geprüft. Fällt eine Nachricht auf, gehen ihr Text und angehängte Bilder zur Prüfung an Claude, den KI-Dienst von Anthropic. Weitere KI-Funktionen des Bots laufen über Fireworks AI.
 
 **Speicherung**
-Normale Nachrichten werden nicht gespeichert, nur im Moment geprüft. Nur bei einem Verstoß speichern wir einen Moderationsfall (Inhalt, User-ID, Zeitpunkt, Ergebnis). Der Nachrichteninhalt wird nach 90 Tagen automatisch gelöscht.
+Wir speichern deine Nachrichten auf diesem Server dauerhaft: Text, jede Bearbeitung und Angaben zu Anhängen (Dateiname, Typ, Link). Der Inhalt liegt verschlüsselt in unserer Datenbank und geht an keine KI. Gelöschte Nachrichten bleiben mit Löschvermerk erhalten. Das Archiv dient der Moderation und deiner Jahresstatistik. Fällt eine Nachricht bei der Moderation auf, legen wir zusätzlich einen Moderationsfall an (Inhalt, User-ID, Zeitpunkt, Ergebnis), dessen Inhalt nach 90 Tagen gelöscht wird.
 
 **Rechte, Discord-ToS & Kontakt**
-Auskunft, Löschung und Opt-out jederzeit über /datenschutz oder einen Moderator/Owner. Zusätzlich gelten die Discord-Nutzungsbedingungen (https://discord.com/terms) und Community-Richtlinien (https://discord.com/guidelines). Fragen: <#1459628609705738539> oder an einen Moderator/Owner."""
+Auskunft (inklusive deiner gespeicherten Nachrichten), Löschung und Opt-out jederzeit über /datenschutz oder einen Moderator/Owner. Nach einem Opt-out speichern wir keine neuen Nachrichten mehr von dir, eine Löschung entfernt auch dein Archiv. Zusätzlich gelten die Discord-Nutzungsbedingungen (https://discord.com/terms) und Community-Richtlinien (https://discord.com/guidelines). Fragen: <#1459628609705738539> oder an einen Moderator/Owner."""
 
 [buttons]
 verhalten = "🤝 Verhalten"

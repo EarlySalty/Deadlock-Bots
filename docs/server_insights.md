@@ -96,4 +96,7 @@ Sprachminuten) · `/audience` (Mitgliedsdauer, Kontoalter der Neuzugänge) ·
 - Manueller Nachzug: Portal → CSVs → Dropzone auf `/insights`.
 - Grenzen: Länder/Geräte/Referrer liefert die API nicht (nur via CSV-Import);
   Besucher ist eine Presence-Näherung, nicht Discords Kanal-View-Definition;
-  Retention-Rohdaten reichen 180 Tage zurück.
+  Retention-Rohdaten für Voice, Interaktionen und Presence reichen 180 Tage zurück;
+  `activity.message_metadata_events` wird seit 2026-12 nicht mehr verdichtet und
+  bleibt dauerhaft erhalten (Nachrichtenarchiv, siehe
+  `rust/crates/dl-activity/src/message_archive`).

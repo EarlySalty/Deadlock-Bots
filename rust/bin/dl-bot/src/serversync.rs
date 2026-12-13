@@ -52,7 +52,7 @@ const ROLLBACK_VERSION: &str = "serversync.rollback_export.v2";
 const ROLLBACK_VERSION_V1: &str = "serversync.rollback_export.v1";
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const MAX_DISCORD_CONTENT_CHARS: usize = 1800;
-const MAX_BRIDGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+use dl_discord::MAX_ATTACHMENT_BYTES as MAX_BRIDGE_ATTACHMENT_BYTES;
 const ONBOARDING_DIFF_MESSAGE_KEY: &str = "native-onboarding";
 const ONBOARDING_DIFF_OBJECT_ID: u64 = GUILD_ID;
 const SERVERSYNC_KV_NS: &str = "serversync";
@@ -13328,9 +13328,9 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
 
         std::fs::write(
             repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
-            "[texts]\nthanks = \"Danke fürs Mittragen\"\ntwitch = \"**Twitch-Sub.** Zählt auch.\"\n",
+            "[texts]\nthanks = \"Danke fürs Mittragen\"\ntwitch = \"**Twitch-Sub.** {unbekannt}\"\n",
         )
-        .expect("hidden twitch text without placeholder");
+        .expect("hidden twitch text with unknown placeholder");
         let mut with_twitch = changed_tiers_for_twitch;
         with_twitch.twitch = true;
         source.set(Ok(with_new_goal), with_twitch);

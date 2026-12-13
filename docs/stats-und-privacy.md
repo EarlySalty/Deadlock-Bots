@@ -18,7 +18,7 @@ Im Discord selbst gibt es diese Stats-Kommandos:
 
 Zusätzlich kann der Server merken, wann du typischerweise aktiv bist und mit wem du oft zusammen spielst, damit Auswertungen und Empfehlungen sinnvoller werden.
 
-Für Datenschutz und Kontrolle gibt es zwei Ebenen. `/datenschutz` zeigt dir zwei unabhängige Buttons: `Daten herunterladen` (Datenauszug als Datei, personenbezogene Fremd-IDs darin geschwärzt) und `Endgültig löschen` — du kannst also exportieren, löschen oder beides. Das Löschen setzt zugleich ein globales Opt-out, sodass neue Speicherung blockiert wird, bis du sie mit `/datenschutz-optin` wieder aktivierst.
+Für Datenschutz und Kontrolle gibt es zwei Ebenen. `/datenschutz` zeigt dir zwei unabhängige Buttons: `Daten herunterladen` (Datenauszug als ZIP-Datei mit einer JSON-Datei, bei großem Umfang in mehreren Teilen, mit deinen archivierten Nachrichten; personenbezogene Fremd-IDs darin geschwärzt) und `Endgültig löschen` — du kannst also exportieren, löschen oder beides. Das Löschen setzt zugleich ein globales Opt-out, sodass neue Speicherung blockiert wird, bis du sie mit `/datenschutz-optin` wieder aktivierst.
 
 Bei qualifizierten Twitch-Einladungen löscht der Antrag deine Nachrichten-, Voice- und persönlichen Zuordnungskopien. Ein getrennter Hash deiner Discord-ID mit Guildbezug und dem Merkmal einer früheren Mitgliedschaft bleibt als personenbezogenes Sperrmerkmal erhalten und erscheint im Datenauszug. Er verhindert einen zweiten Erstmitgliedschaftscredit; er enthält keine Namen, Joinzeiten, Voicekanäle oder Invitecodes. `/datenschutz-optin` erlaubt neue Aktivität wieder, hebt diesen Erstcredit-Nachweis aber nicht auf und stellt gelöschte Altwerte nicht wieder her. Für neue Twitchdaten musst du dein Konto anschließend selbst erneut verknüpfen.
 
@@ -36,15 +36,20 @@ kostenlos
 ## Was passiert technisch (kurz)?
 Die öffentliche Stats-Seite liefert aggregierte Daten aus Voice-, Text- und Aktivitätslogs (Heatmap, Rang-Verteilung, Lane-Präferenzen, Timeline, Bestzeiten, Voice-Historie, öffentliche Leaderboards). Für persönliche Web-Daten brauchst du eine Discord-Anmeldung, damit nur du deinen eigenen Verlauf siehst. Das Privacy-System exportiert oder löscht deine Daten tabellenübergreifend — inklusive Turnierdaten — und stoppt bei Opt-out auch künftige Erfassung für betroffene Features.
 
+Außerdem speichert der Bot deine Nachrichten auf dem Server dauerhaft: Text, Bearbeitungen und Angaben zu Anhängen. Der Inhalt liegt verschlüsselt in der Datenbank, gelöschte Nachrichten bleiben mit Löschvermerk erhalten. Ein Löschantrag über `/datenschutz` entfernt auch dein Archiv, und bei aktivem Opt-out wird nichts Neues von dir archiviert.
+
 ## Grenzen & häufige Fragen
 - Öffentliche Leaderboards können Anzeigenamen zeigen. Persönliche Detaildaten sind getrennt und nur nach Login sichtbar.
 - `/datenschutz` löscht nicht nur Leaderboard-Daten, sondern auch viele zusammenhängende Tracking-Einträge aus anderen Features, bis hin zu Turnier-Anmeldedaten.
 - Der Export ist keine Pflicht vor dem Löschen — beide Buttons sind unabhängig.
 - `/retention-optout` betrifft nur die „Wir vermissen dich"-Nachrichten, nicht automatisch jede andere Datenspeicherung. Dafür ist `/datenschutz` zuständig.
-- Wenn du global opt-out bist, können einige Komfortfunktionen weniger gut funktionieren, etwa persönliche Analysen oder Aktivitätsmuster.
+- Wenn du global opt-out bist, können einige Komfortfunktionen weniger gut funktionieren, etwa persönliche Analysen oder Aktivitätsmuster. Fragen an das Brain beantwortet der Bot dann nicht, auch nicht im FAQ-Chat. Einen Hinweis dazu bekommst du, wenn überhaupt, privat.
 - Retention-DMs sind selten und an Aktivitätsregeln gebunden (früher regelmäßig aktiv, dann mindestens 2 Wochen weg; maximal eine solche DM pro Person, frühestens 30 Tage nach der letzten). Nicht jeder inaktive User bekommt automatisch eine Nachricht.
 - Join-Quellen, Website-Zugänge und ähnliche Herkunftsdaten können ebenfalls analytisch erfasst werden, solange kein Opt-out gesetzt ist.
 
 ## Für Devs (knapp)
 - Rust live: Public-Stats-Service `dl-stats` (Web-API inkl. `/api/public/me/*` + Discord-OAuth), Prefix-Stats in `dl-activity/src/stats_cmd.rs` + `text_stats.rs`, Privacy in `dl-community/src/privacy_ui.rs` + `privacy.rs` (Export mit Schwärzung, Erasure inkl. Turnier-Scope, Opt-out-Tombstone `core.user_privacy`), Retention in `dl-community/src/retention.rs`
 - Voice- und Steam-Systeme respektieren das Privacy-Opt-out beim Schreiben (`dl-voice/src/tracker.rs`, Steam-Leave-Cleanup)
+- Nachrichtenarchiv: `dl-activity/src/message_archive` (Opt-out-Prüfung `store.rs:179`, `:331`, `:479`). Aktiv nur mit Schlüssel `MESSAGE_ARCHIVE_KEY_V<n>` (`rust/bin/dl-bot/src/main.rs:56-80`), Default nicht gesetzt, Live-Stand 2026-12-11 aktiv (`.tasks/2026-12-10-discord-message-history/PROOF.md:8`)
+- Export als ZIP in Teilen: `dl-community/src/privacy_ui.rs:151-227`, Archiv in Export und Löschung: `privacy.rs:4329` und `:339`
+- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1218-1240`

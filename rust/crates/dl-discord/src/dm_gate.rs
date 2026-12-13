@@ -154,6 +154,30 @@ pub async fn check_dm_allowed(
     }
 }
 
+pub(crate) async fn open_proactive_dm_under_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    http: &serenity::http::Http,
+    user_id: u64,
+) -> Result<ChannelId, DmError> {
+    let id =
+        i64::try_from(user_id).map_err(|_| DmError::GateUnavailable("Invalid user id".into()))?;
+    sqlx::query("SELECT core.dm_suppression_lock($1)")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?;
+    if dl_central_db::dm_optout::lookup_dm_in_transaction(tx, id)
+        .await
+        .map_err(|_| DmError::GateUnavailable("DM suppression unavailable".into()))?
+    {
+        return Err(DmError::OptedOut);
+    }
+    Ok(serenity::all::UserId::new(user_id)
+        .create_dm_channel(http)
+        .await?
+        .id)
+}
+
 pub async fn claim_requested_reply(
     pool: Option<&PgPool>,
     user_id: u64,

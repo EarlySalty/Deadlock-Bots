@@ -18,7 +18,7 @@ const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 /// Discord erwartet die Interaction-Antwort binnen 3 Sekunden.
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(2_500);
 
-pub const TWITCH_LINK_INTRO: &str = "Hier verknüpfst du dein Twitch-Konto mit dem Server. Discord fragt dich gleich, ob wir sehen dürfen, welche Konten du mit Discord verbunden hast. Wir merken uns davon nur dein Twitch-Konto, damit dich der Bot in Partner-Streams erkennt.\n-# Der Link ist ein paar Stunden gültig.";
+pub const TWITCH_LINK_INTRO: &str = "Hier verknüpfst du dein Twitch-Konto mit dem Server. Discord fragt dich gleich, ob wir sehen dürfen, welche Konten du mit Discord verbunden hast. Wir merken uns davon nur dein Twitch-Konto, damit dich der Bot in Partner-Streams und für Deadlock Wrapped erkennt und wir künftige Unterstützer-Funktionen damit verbinden können. Die automatische Abo-Prüfung ist hier noch nicht aktiv.\n-# Der Link ist ein paar Stunden gültig.";
 pub const TWITCH_LINK_FAILED: &str =
     "Das hat gerade nicht geklappt. Versuch es bitte in einer Minute noch einmal.";
 pub const TWITCH_LINK_BUTTON_LABEL: &str = "Twitch verknüpfen";
@@ -230,6 +230,14 @@ mod tests {
                 assert!(!text.contains(word), "{word} in {text}");
             }
         }
+    }
+
+    #[test]
+    fn global_link_explains_current_scope_without_subscription_claims() {
+        assert!(TWITCH_LINK_INTRO.contains("Partner-Streams"));
+        assert!(TWITCH_LINK_INTRO.contains("Deadlock Wrapped"));
+        assert!(TWITCH_LINK_INTRO.contains("künftige Unterstützer-Funktionen"));
+        assert!(TWITCH_LINK_INTRO.contains("Abo-Prüfung ist hier noch nicht aktiv"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
 
 pub const STRIPE_MAX_UNIT_AMOUNT_CENTS: i64 = 99_999_999;
 pub const SUPPORTER_MIN_CENTS: i64 = 500;
-pub const SUPPORTER_TWITCH_CHANNELS: &[&str] = &["earlysalty", "dach_lock"];
+pub const SUPPORTER_TWITCH_CHANNELS: &[&str] = &["earlysalty", "dach_lock", "zro_dl"];
 pub const SUPPORTER_TIER_MIN_EUR: u64 = SUPPORTER_MIN_CENTS as u64 / 100;
 pub const SUPPORTER_TIER_MAX_EUR: u64 = STRIPE_MAX_UNIT_AMOUNT_CENTS as u64 / 100;
 pub const SUPPORTER_MAX_TIERS: usize = 5;

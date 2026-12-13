@@ -50,7 +50,8 @@ const TV_RANK_GATE_INVALID: &str = "Rang-Gate hat nicht geklappt";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
 const TV_GUIDE_TEXT: &str = "## 📖 So funktionieren die Sprachkanäle\n\
-**Lane erstellen:** Geh in einen der (+)-Einstiegskanäle (Casual, Ranked oder Street Brawl) oder in den Router-Kanal — der Bot erstellt dir sofort eine eigene Lane und zieht dich rein. Du bist automatisch der Owner und steuerst alles über das Panel.\n\n\
+**Lane erstellen:** Geh in einen der (+)-Einstiegskanäle (Casual, Ranked oder Street Brawl), und der Bot erstellt dir sofort eine eigene Lane und zieht dich rein. Du bist automatisch der Owner und steuerst alles über das Panel.\n\n\
+**Router-Kanal:** Hier landest du meistens in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst.\n\n\
 **Alles in einer Kategorie:** Alle Lanes stehen jetzt zusammen — oben Ranked (nach Rang sortiert, klein → groß), darunter Casual, unten Street Brawl. Der Name sagt dir, was drin läuft: *Ranked Phantom 3*, *Chill Lane 2 · Oracle*, *Street Brawl 1*.\n\n\
 **🎯 Mein Rang:** Damit stellst du im Panel ein, mit welchem Rang deine Lanes benannt werden. Bei Ranked ist dein Rang zusätzlich die Vorgabe fürs Rang-Gate.\n\n\
 **Ranked ist offen:** Zum Erstellen und Joinen von Ranked-Lanes brauchst du keine Verifizierung mehr.\n\n\
@@ -2952,14 +2953,17 @@ mod tests {
             role_id: u64,
             connect: Option<bool>,
         ) -> Result<(), String> {
-            if self.region_update_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .region_update_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err("Discord verweigert den Sprachfilter".to_string());
             }
             if role_id == crate::tempvoice::engine::ENGLISH_ONLY_ROLE_ID {
-                self.channel_regions
-                    .lock()
-                    .expect("test mutex")
-                    .insert(channel_id, if connect == Some(false) { "DE" } else { "EU" }.to_string());
+                self.channel_regions.lock().expect("test mutex").insert(
+                    channel_id,
+                    if connect == Some(false) { "DE" } else { "EU" }.to_string(),
+                );
             }
             Ok(())
         }
