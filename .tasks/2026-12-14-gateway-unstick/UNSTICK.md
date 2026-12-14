@@ -26,7 +26,7 @@ Acceptance: four people in the router channel at reload end up in one new lane.
 
 ## Known limit
 
-A member whose move is rejected by Discord stays in the channel until they rejoin or the next reload. There is no retry.
+A member whose move is rejected by Discord stays in the channel until they rejoin or the next reload. There is no retry. If lane creation fails for every member of a group, the whole group stays until then.
 
 ## Proof
 
