@@ -3,6 +3,74 @@ use crate::moderation_verdict::{ModerationCategory, ModerationVerdict};
 
 const SOFT_CONTENT_PROPOSAL_CONFIDENCE_FLOOR: f64 = 0.80;
 
+pub const ACTIVE_MEMBER_MIN_MESSAGES: u64 = 5;
+pub const ACTIVE_MEMBER_MIN_VOICE_SECONDS: u64 = 15 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberTrustProfile {
+    pub total_messages: u64,
+    pub voice_seconds: u64,
+    pub prior_confirmed_offenses: u64,
+    pub activity_known: bool,
+    pub offenses_known: bool,
+}
+
+impl MemberTrustProfile {
+    pub const fn unknown() -> Self {
+        Self {
+            total_messages: 0,
+            voice_seconds: 0,
+            prior_confirmed_offenses: 0,
+            activity_known: false,
+            offenses_known: false,
+        }
+    }
+
+    pub const fn known(
+        total_messages: u64,
+        voice_seconds: u64,
+        prior_confirmed_offenses: u64,
+    ) -> Self {
+        Self {
+            total_messages,
+            voice_seconds,
+            prior_confirmed_offenses,
+            activity_known: true,
+            offenses_known: true,
+        }
+    }
+
+    pub const fn activity_hidden(prior_confirmed_offenses: u64) -> Self {
+        Self {
+            total_messages: 0,
+            voice_seconds: 0,
+            prior_confirmed_offenses,
+            activity_known: false,
+            offenses_known: true,
+        }
+    }
+
+    pub const fn is_active_community_member(&self) -> bool {
+        if !self.activity_known {
+            return true;
+        }
+        self.total_messages >= ACTIVE_MEMBER_MIN_MESSAGES
+            || self.voice_seconds >= ACTIVE_MEMBER_MIN_VOICE_SECONDS
+    }
+
+    pub const fn is_repeat_offender(&self) -> bool {
+        self.offenses_known && self.prior_confirmed_offenses >= 1
+    }
+
+    pub const fn sanction_for_confirmed_scam(&self) -> ModerationAction {
+        if self.is_repeat_offender() || !self.is_active_community_member() {
+            ModerationAction::Ban
+        } else {
+            ModerationAction::Timeout
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionPolicyConfig {
     pub auto_execute_verified_confidence: f64,
@@ -218,6 +286,32 @@ impl ActionPolicy {
     fn review_without_sanction(&self) -> PolicyDecision {
         PolicyDecision::Proposal {
             timeout_minutes: self.config.behavior_proposal_timeout_minutes,
+        }
+    }
+
+    pub fn apply_member_trust(
+        &self,
+        decision: PolicyDecision,
+        profile: &MemberTrustProfile,
+        allow_ban: bool,
+    ) -> PolicyDecision {
+        match decision {
+            PolicyDecision::AutoExecute {
+                action: ModerationAction::Timeout | ModerationAction::Ban,
+                timeout_minutes,
+            } => {
+                if !allow_ban {
+                    return PolicyDecision::AutoExecute {
+                        action: ModerationAction::Timeout,
+                        timeout_minutes,
+                    };
+                }
+                PolicyDecision::AutoExecute {
+                    action: profile.sanction_for_confirmed_scam(),
+                    timeout_minutes,
+                }
+            }
+            other => other,
         }
     }
 }
@@ -687,6 +781,73 @@ mod tests {
             PolicyDecision::Proposal {
                 timeout_minutes: 60,
             }
+        );
+    }
+
+    #[test]
+    fn member_trust_bans_afk_and_repeat_offenders_but_protects_first_time_active_members() {
+        let policy = ActionPolicy::new(ActionPolicyConfig::default());
+        let timeout = PolicyDecision::AutoExecute {
+            action: ModerationAction::Timeout,
+            timeout_minutes: 1440,
+        };
+        let ban = PolicyDecision::AutoExecute {
+            action: ModerationAction::Ban,
+            timeout_minutes: 1440,
+        };
+
+        let afk = MemberTrustProfile::known(0, 0, 0);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &afk, true),
+            ban
+        );
+        let barely_inactive = MemberTrustProfile::known(4, 15 * 60 - 1, 0);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &barely_inactive, true),
+            ban
+        );
+
+        let active_text = MemberTrustProfile::known(5, 0, 0);
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &active_text, true),
+            timeout
+        );
+        let active_voice = MemberTrustProfile::known(0, 15 * 60, 0);
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &active_voice, true),
+            timeout
+        );
+
+        let repeat_active = MemberTrustProfile::known(200, 36000, 1);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &repeat_active, true),
+            ban
+        );
+
+        let unknown = MemberTrustProfile::unknown();
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &unknown, true),
+            timeout
+        );
+
+        let opted_out_first = MemberTrustProfile::activity_hidden(0);
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &opted_out_first, true),
+            timeout
+        );
+        let opted_out_repeat = MemberTrustProfile::activity_hidden(1);
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &opted_out_repeat, true),
+            ban
+        );
+
+        assert_eq!(
+            policy.apply_member_trust(timeout.clone(), &afk, false),
+            timeout
+        );
+        assert_eq!(
+            policy.apply_member_trust(ban.clone(), &repeat_active, false),
+            timeout
         );
     }
 }

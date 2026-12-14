@@ -107,7 +107,13 @@ impl ModerationInput {
                     .image_urls
                     .iter()
                     .take(3)
-                    .cloned()
+                    .map(|url| {
+                        if url.starts_with("data:") {
+                            "[eingebettetes Bild]".to_string()
+                        } else {
+                            url.clone()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
@@ -131,6 +137,7 @@ impl Default for ContentAnalyzerConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct ContentAnalyzer {
     text: Arc<dyn dl_ai::TextGenerator>,
     vision: Option<Arc<dyn dl_ai::VisionGenerator>>,
@@ -151,11 +158,12 @@ impl ContentAnalyzer {
     }
 
     pub async fn analyze(&self, input: &ModerationInput) -> ContentAnalysis {
-        self.analyze_modal(input).await.analysis
+        self.analyze_modal(input).await.0.analysis
     }
 
-    async fn analyze_modal(&self, input: &ModerationInput) -> ModalAnalysis {
+    async fn analyze_modal(&self, input: &ModerationInput) -> (ModalAnalysis, bool) {
         let mut analyses = Vec::new();
+        let mut image_high_damage = false;
 
         if input.has_text() {
             let prompt = analyzer_prompt("text", input.content.trim(), 0);
@@ -190,6 +198,8 @@ impl ContentAnalyzer {
                     model = %self.config.image_model,
                     "Moderation: Bilder konnten für die Vision-KI nicht aufbereitet werden"
                 );
+            } else if analysis.category.is_high_damage() {
+                image_high_damage = true;
             }
             analyses.push(ModalAnalysis {
                 analysis,
@@ -197,13 +207,14 @@ impl ContentAnalyzer {
             });
         }
 
-        analyses
+        let selected = analyses
             .into_iter()
             .reduce(choose_more_severe)
             .unwrap_or(ModalAnalysis {
                 analysis: parse_content_analysis(None),
                 modality: AnalysisModality::Text,
-            })
+            });
+        (selected, image_high_damage)
     }
 }
 
@@ -292,6 +303,7 @@ struct ModalAnalysis {
 pub(crate) struct ContentModerationEvaluation {
     pub analysis: ContentAnalysis,
     pub verdict: Option<ModerationVerdict>,
+    pub image_modality_high_damage: bool,
 }
 
 fn log_provider_failure(input: &ModerationInput, modality: &str, model: &str) {
@@ -383,9 +395,17 @@ fn category_tier(category: &ModerationCategory) -> u8 {
     }
 }
 
+#[derive(Clone)]
 pub struct ContentModerationPipeline {
     analyzer: ContentAnalyzer,
     verifier: ContentVerifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SingleImageConfirmOutcome {
+    Confirmed(ModerationCategory),
+    NotHighDamage,
+    ProviderUnavailable,
 }
 
 impl ContentModerationPipeline {
@@ -398,7 +418,8 @@ impl ContentModerationPipeline {
         input: &ModerationInput,
         behavior_trigger: &str,
     ) -> ContentModerationEvaluation {
-        let analysis = self.analyzer.analyze(input).await;
+        let (modal, image_modality_high_damage) = self.analyzer.analyze_modal(input).await;
+        let analysis = modal.analysis;
         let verification = if analysis.is_unavailable() {
             VerificationDecision::skipped_because_analysis_unavailable(&analysis)
         } else if analysis.is_unanalysable_input() {
@@ -415,6 +436,41 @@ impl ContentModerationPipeline {
                 verification,
                 trigger: input.trigger_preview(),
             }),
+            image_modality_high_damage,
+        }
+    }
+
+    pub(crate) async fn confirm_single_image_high_damage(
+        &self,
+        image_source: &str,
+        min_confidence: f64,
+    ) -> SingleImageConfirmOutcome {
+        let input = ModerationInput::new(String::new(), vec![image_source.to_string()]);
+        let analysis = self.analyzer.analyze(&input).await;
+        if analysis.is_unavailable() {
+            return SingleImageConfirmOutcome::ProviderUnavailable;
+        }
+        if analysis.is_unanalysable_input()
+            || !analysis.category.is_high_damage()
+            || analysis.confidence < min_confidence
+        {
+            return SingleImageConfirmOutcome::NotHighDamage;
+        }
+        let verification = self
+            .verifier
+            .verify_behavior_trigger(&input, &analysis, "image_hash_confirm")
+            .await;
+        if verification.is_unavailable() {
+            return SingleImageConfirmOutcome::ProviderUnavailable;
+        }
+        if verification.confirmed
+            && verification.category.is_high_damage()
+            && verification.category == analysis.category
+            && verification.confidence >= min_confidence
+        {
+            SingleImageConfirmOutcome::Confirmed(verification.category)
+        } else {
+            SingleImageConfirmOutcome::NotHighDamage
         }
     }
 }

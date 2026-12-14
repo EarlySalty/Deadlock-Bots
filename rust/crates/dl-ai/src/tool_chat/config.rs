@@ -415,10 +415,13 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
                 "{name}"
             );
             assert_eq!(slot.model, "claude-haiku-5-5", "{name}");
-            assert!(config
-                .targets(slot)
-                .iter()
-                .all(|target| target.temperature == Some(0.0)));
+            assert!(
+                config
+                    .targets(slot)
+                    .iter()
+                    .all(|target| target.temperature.is_none()),
+                "{name}: claude-haiku-5-5 rejects explicit temperature"
+            );
         }
     }
 
@@ -426,10 +429,18 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
     fn slot_temperature_outside_the_api_range_is_rejected() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         for bad in ["-0.1", "1.5"] {
-            let broken = shipped.replacen("temperature = 0.0", &format!("temperature = {bad}"), 1);
+            let broken = shipped.replacen(
+                "[slots.moderation_text]\n",
+                &format!("[slots.moderation_text]\ntemperature = {bad}\n"),
+                1,
+            );
             assert!(GatewayConfig::parse(&broken).is_err(), "{bad}");
         }
-        let edge = shipped.replacen("temperature = 0.0", "temperature = 1.0", 1);
+        let edge = shipped.replacen(
+            "[slots.moderation_text]\n",
+            "[slots.moderation_text]\ntemperature = 1.0\n",
+            1,
+        );
         assert!(GatewayConfig::parse(&edge).is_ok());
     }
 }

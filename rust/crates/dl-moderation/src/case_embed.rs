@@ -89,6 +89,12 @@ pub fn build_compact_case_embed(input: &CompactCaseEmbedInput) -> Value {
                 "inline": false,
             }));
         }
+    } else if input.mirrored_image_count > 0 {
+        fields.push(json!({
+            "name": "Bilder",
+            "value": format!("{} Bild(er) als Anhang gespiegelt", input.mirrored_image_count),
+            "inline": false,
+        }));
     }
     if !input.executed_actions.is_empty() {
         fields.push(json!({

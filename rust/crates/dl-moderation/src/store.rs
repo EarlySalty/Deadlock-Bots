@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgRow, Decode, PgPool, Postgres, Row, Transaction, Type};
 
+use crate::action_policy::MemberTrustProfile;
+use crate::image_hash::ScamImageHashRecord;
+
 const RAGEBAIT_HITS_ID_LOCK_KEY: i64 = 0x5241_4745_4241_4954;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +35,6 @@ pub struct CaseDraft {
     pub escalated_with_context: bool,
 }
 
-/// Persistierter Case (für den Review-Flow: löschen/timeouten/bannen).
 #[derive(Debug, Clone)]
 pub struct CaseRecord {
     pub case_id: String,
@@ -46,6 +48,22 @@ pub struct CaseRecord {
     pub reason: String,
     pub action: String,
     pub timeout_minutes: Option<i64>,
+    pub trigger_type: Option<String>,
+    pub wave_messages: Vec<(u64, u64)>,
+    pub image_urls: Vec<String>,
+    pub mod_review_message_id: Option<u64>,
+    pub matched_hash_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewScamImageHash {
+    pub hash_version: i16,
+    pub sha256: String,
+    pub phash: u64,
+    pub dhash: u64,
+    pub case_id: String,
+    pub category: String,
+    pub source: String,
 }
 
 #[derive(Clone)]
@@ -188,11 +206,11 @@ impl ModerationStore {
         }
     }
 
-    pub async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) {
+    pub async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool {
         let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return;
+            return false;
         };
-        if let Err(err) = sqlx::query!(
+        match sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET action = $1, mod_id = $2, mod_action_at = now()
@@ -205,17 +223,21 @@ impl ModerationStore {
         .execute(&self.pool)
         .await
         {
-            tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
+                false
+            }
         }
     }
 
     /// Wie `resolve_case`, aber mit Pflicht-Begründung (`mod_deny_reason`) -
     /// für den Deny-Flow (Original: `_mark_case_denied_sync`).
-    pub async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) {
+    pub async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool {
         let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return;
+            return false;
         };
-        if let Err(err) = sqlx::query!(
+        match sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET action = 'denied',
@@ -231,7 +253,11 @@ impl ModerationStore {
         .execute(&self.pool)
         .await
         {
-            tracing::warn!(%err, case_id, "Moderation: Case-Deny konnte nicht gespeichert werden");
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, case_id, "Moderation: Case-Deny konnte nicht gespeichert werden");
+                false
+            }
         }
     }
 
@@ -250,6 +276,9 @@ impl ModerationStore {
                 ai_confidence,
                 ai_reason,
                 ai_raw::text AS ai_raw,
+                attachments::text AS attachments,
+                trigger_type,
+                mod_review_message_id,
                 action
             FROM moderation.ai_moderation_cases
             WHERE case_id = $1
@@ -272,6 +301,17 @@ impl ModerationStore {
         let message_id = db_id_to_u64(row_get::<i64>(&row, "message_id")?, "message_id")?;
         let user_id = db_id_to_u64(row_get::<i64>(&row, "user_id")?, "user_id")?;
         let ai_raw: Option<String> = row_get(&row, "ai_raw")?;
+        let attachments_raw: Option<String> = row_get(&row, "attachments").unwrap_or_default();
+        let trigger_type: Option<String> = row_get(&row, "trigger_type").unwrap_or_default();
+        let mod_review_message_id = row
+            .try_get::<Option<i64>, _>("mod_review_message_id")
+            .ok()
+            .flatten()
+            .and_then(|value| db_id_to_u64(value, "mod_review_message_id"));
+        let wave_messages = wave_messages_from_ai_raw(ai_raw.as_deref(), channel_id, message_id);
+        let image_urls =
+            image_urls_from_case_json(ai_raw.as_deref(), attachments_raw.as_deref());
+        let matched_hash_id = matched_hash_id_from_ai_raw(ai_raw.as_deref());
 
         Some(CaseRecord {
             case_id,
@@ -295,7 +335,274 @@ impl ModerationStore {
                 .unwrap_or_default()
                 .unwrap_or_default(),
             timeout_minutes: timeout_minutes_from_ai_raw(ai_raw.as_deref()),
+            trigger_type,
+            wave_messages,
+            image_urls,
+            mod_review_message_id,
+            matched_hash_id,
         })
+    }
+
+    pub async fn fetch_member_trust_profile(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        recent_wave_messages: u64,
+    ) -> MemberTrustProfile {
+        let (Some(guild_id_i64), Some(user_id_i64)) = (
+            discord_id_to_i64(guild_id, "guild_id"),
+            discord_id_to_i64(user_id, "user_id"),
+        ) else {
+            return MemberTrustProfile::unknown();
+        };
+        let wave_messages_i64 = i64::try_from(recent_wave_messages).unwrap_or(i64::MAX);
+        let result = sqlx::query(
+            r#"
+            SELECT
+                EXISTS(
+                    SELECT 1
+                    FROM core.user_privacy
+                    WHERE user_id = $2
+                      AND (opted_out = TRUE OR deleted_at IS NOT NULL)
+                ) AS privacy_hidden,
+                GREATEST(
+                    COALESCE((SELECT total_messages FROM activity.text_stats WHERE user_id = $2), 0),
+                    (
+                        SELECT COUNT(*)
+                        FROM activity.message_metadata_events
+                        WHERE guild_id = $1
+                          AND user_id = $2
+                          AND occurred_at < now() - interval '2 minutes'
+                    ),
+                    COALESCE((
+                        SELECT CASE
+                            WHEN first_message_at IS NOT NULL
+                                 AND first_message_at >= now() - interval '2 minutes'
+                                THEN 0
+                            WHEN last_message_at IS NOT NULL
+                                 AND last_message_at >= now() - interval '2 minutes'
+                                THEN GREATEST(
+                                    COALESCE(message_count, 0) - GREATEST(
+                                        (
+                                            SELECT COUNT(*)
+                                            FROM activity.message_metadata_events
+                                            WHERE guild_id = $1
+                                              AND user_id = $2
+                                              AND occurred_at >= now() - interval '2 minutes'
+                                        ),
+                                        $3::bigint
+                                    ),
+                                    0
+                                )
+                            ELSE COALESCE(message_count, 0)
+                        END
+                        FROM activity.message_activity
+                        WHERE guild_id = $1 AND user_id = $2
+                    ), 0)
+                )::bigint AS total_messages,
+                COALESCE((SELECT total_seconds FROM voice.voice_stats WHERE user_id = $2), 0)::bigint AS voice_seconds,
+                (
+                    SELECT COUNT(*)
+                    FROM moderation.ai_moderation_cases
+                    WHERE guild_id = $1
+                      AND user_id = $2
+                      AND (
+                          (
+                              action IN ('auto_timeout', 'auto_ban')
+                              AND ai_category IN ('scam', 'csam', 'nsfw_explicit')
+                              AND COALESCE(source, '') <> 'behavior'
+                              AND COALESCE(ai_reason, '') <> 'KI nicht erreichbar, Heuristik entschieden'
+                              AND COALESCE(ai_raw->'verification'->>'confirmed', 'false') = 'true'
+                          )
+                          OR (
+                              action IN ('accepted', 'banned')
+                              AND (
+                                  ai_category IN ('scam', 'csam', 'nsfw_explicit')
+                                  OR (
+                                      trigger_type = 'account_takeover'
+                                      AND COALESCE(ai_category, '') NOT IN (
+                                          'harassment', 'hate_speech', 'ragebait_ok', 'game_related_ok'
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                )::bigint AS prior_confirmed_offenses
+            "#,
+        )
+        .bind(guild_id_i64)
+        .bind(user_id_i64)
+        .bind(wave_messages_i64)
+        .fetch_one(&self.pool)
+        .await;
+
+        match result {
+            Ok(row) => {
+                let privacy_hidden = row
+                    .try_get::<bool, _>("privacy_hidden")
+                    .unwrap_or(false);
+                let prior_confirmed_offenses = row
+                    .try_get::<i64, _>("prior_confirmed_offenses")
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                if privacy_hidden {
+                    return MemberTrustProfile::activity_hidden(prior_confirmed_offenses);
+                }
+                let total_messages = row
+                    .try_get::<i64, _>("total_messages")
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                let voice_seconds = row
+                    .try_get::<i64, _>("voice_seconds")
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                MemberTrustProfile::known(total_messages, voice_seconds, prior_confirmed_offenses)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    guild_id,
+                    user_id,
+                    "Moderation: Member-Aktivitätsprofil konnte nicht geladen werden; fail-safe als aktives Mitglied"
+                );
+                MemberTrustProfile::unknown()
+            }
+        }
+    }
+
+    pub async fn load_active_scam_image_hashes(
+        &self,
+        hash_version: i16,
+    ) -> Result<Vec<ScamImageHashRecord>, String> {
+        let rows = match sqlx::query(
+            r#"
+            SELECT id, hash_version, sha256, phash, dhash, case_id, category
+            FROM moderation.scam_image_hashes
+            WHERE active = true AND hash_version = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(hash_version)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, hash_version, "Moderation: Scam-Bild-Hashes konnten nicht geladen werden");
+                return Err(err.to_string());
+            }
+        };
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(ScamImageHashRecord {
+                    id: row_get::<i64>(&row, "id")?,
+                    hash_version: row_get::<i16>(&row, "hash_version")?,
+                    sha256: row_get::<String>(&row, "sha256")?,
+                    phash: row_get::<i64>(&row, "phash")? as u64,
+                    dhash: row_get::<i64>(&row, "dhash")? as u64,
+                    case_id: row_get::<String>(&row, "case_id")?,
+                    category: row_get::<String>(&row, "category")?,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn insert_scam_image_hashes(&self, entries: &[NewScamImageHash]) -> usize {
+        let mut inserted = 0usize;
+        for entry in entries {
+            let result = sqlx::query(
+                r#"
+                INSERT INTO moderation.scam_image_hashes(
+                    hash_version, sha256, phash, dhash, case_id, category, source, active, revoked_at, created_at
+                )
+                VALUES($1, $2, $3, $4, $5, $6, $7, true, NULL, now())
+                ON CONFLICT (hash_version, sha256) DO UPDATE
+                SET phash = EXCLUDED.phash,
+                    dhash = EXCLUDED.dhash,
+                    case_id = EXCLUDED.case_id,
+                    category = EXCLUDED.category,
+                    source = EXCLUDED.source,
+                    active = true,
+                    revoked_at = NULL
+                WHERE moderation.scam_image_hashes.active = false
+                "#,
+            )
+            .bind(entry.hash_version)
+            .bind(&entry.sha256)
+            .bind(entry.phash as i64)
+            .bind(entry.dhash as i64)
+            .bind(&entry.case_id)
+            .bind(&entry.category)
+            .bind(&entry.source)
+            .execute(&self.pool)
+            .await;
+
+            match result {
+                Ok(done) => {
+                    if done.rows_affected() > 0 {
+                        inserted += 1;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        case_id = %entry.case_id,
+                        sha256 = %entry.sha256,
+                        "Moderation: Scam-Bild-Hash konnte nicht gespeichert werden"
+                    );
+                }
+            }
+        }
+        inserted
+    }
+
+    pub async fn record_scam_image_hash_hit(&self, hash_id: i64) {
+        if let Err(err) = sqlx::query(
+            r#"
+            UPDATE moderation.scam_image_hashes
+            SET hit_count = hit_count + 1,
+                last_matched_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(hash_id)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(%err, hash_id, "Moderation: Scam-Bild-Hash-Treffer konnte nicht gezählt werden");
+        }
+    }
+
+    pub async fn revoke_scam_image_hashes_for_case(
+        &self,
+        case_id: &str,
+        matched_hash_id: Option<i64>,
+    ) -> Result<usize, String> {
+        match sqlx::query(
+            r#"
+            UPDATE moderation.scam_image_hashes
+            SET active = false,
+                revoked_at = now()
+            WHERE active = true
+              AND (case_id = $1 OR ($2::bigint IS NOT NULL AND id = $2))
+            "#,
+        )
+        .bind(case_id)
+        .bind(matched_hash_id)
+        .execute(&self.pool)
+        .await
+        {
+            Ok(done) => Ok(usize::try_from(done.rows_affected()).unwrap_or(0)),
+            Err(err) => {
+                tracing::warn!(%err, case_id, ?matched_hash_id, "Moderation: Scam-Bild-Hashes konnten nicht widerrufen werden");
+                Err(err.to_string())
+            }
+        }
     }
 
     /// Hit zählen → (Anzahl im 120-min-Fenster, Previews ältester→neuester).
@@ -459,6 +766,123 @@ fn json_i64(value: &serde_json::Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+}
+
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+}
+
+pub(crate) fn matched_hash_id_from_ai_raw(raw: Option<&str>) -> Option<i64> {
+    let value = serde_json::from_str::<serde_json::Value>(raw?).ok()?;
+    if let Some(id) = value.pointer("/hash_match/hash_id").and_then(json_i64) {
+        return Some(id);
+    }
+    value
+        .pointer("/verification/raw")
+        .and_then(|v| v.as_str())
+        .and_then(|inner| serde_json::from_str::<serde_json::Value>(inner).ok())
+        .and_then(|inner| inner.get("hash_id").and_then(json_i64))
+}
+
+pub(crate) fn wave_messages_from_ai_raw(
+    raw: Option<&str>,
+    fallback_channel_id: u64,
+    fallback_message_id: u64,
+) -> Vec<(u64, u64)> {
+    let mut targets = Vec::new();
+    if let Some(value) = raw.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) {
+        if let Some(messages) = value.pointer("/behavior/messages").and_then(|v| v.as_array()) {
+            for item in messages {
+                if let (Some(ch), Some(msg)) = (
+                    item.get("channel_id").and_then(json_u64),
+                    item.get("message_id").and_then(json_u64),
+                ) {
+                    if !targets.iter().any(|(_, existing)| *existing == msg) {
+                        targets.push((ch, msg));
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            let channels = value
+                .pointer("/behavior/evidence/channel_ids")
+                .and_then(|v| v.as_array());
+            let messages = value
+                .pointer("/behavior/evidence/message_ids")
+                .and_then(|v| v.as_array());
+            if let (Some(channels), Some(messages)) = (channels, messages) {
+                if channels.len() == 1 {
+                    if let Some(single_channel) = json_u64(&channels[0]) {
+                        for msg_val in messages {
+                            if let Some(msg) = json_u64(msg_val) {
+                                if !targets.iter().any(|(_, existing)| *existing == msg) {
+                                    targets.push((single_channel, msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !targets
+        .iter()
+        .any(|(_, existing)| *existing == fallback_message_id)
+    {
+        targets.push((fallback_channel_id, fallback_message_id));
+    }
+    targets
+}
+
+pub(crate) fn image_urls_from_case_json(
+    ai_raw: Option<&str>,
+    attachments_raw: Option<&str>,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut push_unique = |url: &str| {
+        if url.trim().is_empty() {
+            return;
+        }
+        let key = crate::behavior_detector::attachment_key(url);
+        if !urls
+            .iter()
+            .any(|seen: &String| crate::behavior_detector::attachment_key(seen) == key)
+        {
+            urls.push(url.to_string());
+        }
+    };
+    if let Some(value) =
+        ai_raw.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    {
+        if let Some(list) = value
+            .pointer("/behavior/evidence/image_urls")
+            .and_then(|v| v.as_array())
+        {
+            for item in list {
+                if let Some(url) = item.as_str() {
+                    push_unique(url);
+                }
+            }
+        }
+    }
+    if let Some(attachments) = attachments_raw
+        .and_then(|text| serde_json::from_str::<Vec<CaseAttachment>>(text).ok())
+    {
+        for attachment in attachments {
+            if attachment.content_type.starts_with("image/")
+                || attachment.filename.ends_with(".png")
+                || attachment.filename.ends_with(".jpg")
+                || attachment.filename.ends_with(".jpeg")
+                || attachment.filename.ends_with(".webp")
+                || attachment.filename.ends_with(".gif")
+            {
+                push_unique(&attachment.url);
+            }
+        }
+    }
+    urls
 }
 
 #[cfg(all(test, feature = "testing"))]
@@ -689,5 +1113,55 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(previews, vec!["knapp drin".to_string(), "neu".to_string()]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_multichannel_evidence_never_zips_sorted_channels_with_posting_order_messages() {
+        let legacy_raw = serde_json::json!({
+            "behavior": {
+                "evidence": {
+                    "channel_ids": [10, 20],
+                    "message_ids": [2001, 1002]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            wave_messages_from_ai_raw(Some(&legacy_raw), 10, 1002),
+            vec![(10, 1002)]
+        );
+    }
+
+    #[test]
+    fn single_channel_legacy_evidence_preserves_all_messages_in_that_channel() {
+        let legacy_raw = serde_json::json!({
+            "behavior": {
+                "evidence": {
+                    "channel_ids": [10],
+                    "message_ids": [1001, 1002]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            wave_messages_from_ai_raw(Some(&legacy_raw), 10, 1002),
+            vec![(10, 1001), (10, 1002)]
+        );
+    }
+
+    #[test]
+    fn matched_hash_id_is_extracted_from_verification_raw_json() {
+        let raw = serde_json::json!({
+            "verification": {
+                "raw": "{\"hash_id\":42,\"reference_case_id\":\"case-1\"}"
+            }
+        })
+        .to_string();
+        assert_eq!(matched_hash_id_from_ai_raw(Some(&raw)), Some(42));
     }
 }

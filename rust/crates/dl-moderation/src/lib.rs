@@ -40,6 +40,7 @@ pub mod behavior_detector;
 pub mod case_embed;
 pub mod content_analyzer;
 pub mod content_verifier;
+pub mod image_hash;
 pub mod moderation_channel;
 pub mod moderation_system;
 pub mod moderation_verdict;
