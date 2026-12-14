@@ -107,7 +107,13 @@ impl ModerationInput {
                     .image_urls
                     .iter()
                     .take(3)
-                    .cloned()
+                    .map(|url| {
+                        if url.starts_with("data:") {
+                            "[eingebettetes Bild]".to_string()
+                        } else {
+                            url.clone()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
@@ -131,6 +137,7 @@ impl Default for ContentAnalyzerConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct ContentAnalyzer {
     text: Arc<dyn dl_ai::TextGenerator>,
     vision: Option<Arc<dyn dl_ai::VisionGenerator>>,
@@ -388,9 +395,17 @@ fn category_tier(category: &ModerationCategory) -> u8 {
     }
 }
 
+#[derive(Clone)]
 pub struct ContentModerationPipeline {
     analyzer: ContentAnalyzer,
     verifier: ContentVerifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SingleImageConfirmOutcome {
+    Confirmed(ModerationCategory),
+    NotHighDamage,
+    ProviderUnavailable,
 }
 
 impl ContentModerationPipeline {
@@ -427,30 +442,35 @@ impl ContentModerationPipeline {
 
     pub(crate) async fn confirm_single_image_high_damage(
         &self,
-        image_url: &str,
+        image_source: &str,
         min_confidence: f64,
-    ) -> Option<ModerationCategory> {
-        let input = ModerationInput::new(String::new(), vec![image_url.to_string()]);
+    ) -> SingleImageConfirmOutcome {
+        let input = ModerationInput::new(String::new(), vec![image_source.to_string()]);
         let analysis = self.analyzer.analyze(&input).await;
-        if analysis.is_unavailable()
-            || analysis.is_unanalysable_input()
+        if analysis.is_unavailable() {
+            return SingleImageConfirmOutcome::ProviderUnavailable;
+        }
+        if analysis.is_unanalysable_input()
             || !analysis.category.is_high_damage()
             || analysis.confidence < min_confidence
         {
-            return None;
+            return SingleImageConfirmOutcome::NotHighDamage;
         }
         let verification = self
             .verifier
             .verify_behavior_trigger(&input, &analysis, "image_hash_confirm")
             .await;
+        if verification.is_unavailable() {
+            return SingleImageConfirmOutcome::ProviderUnavailable;
+        }
         if verification.confirmed
             && verification.category.is_high_damage()
             && verification.category == analysis.category
             && verification.confidence >= min_confidence
         {
-            Some(verification.category)
+            SingleImageConfirmOutcome::Confirmed(verification.category)
         } else {
-            None
+            SingleImageConfirmOutcome::NotHighDamage
         }
     }
 }

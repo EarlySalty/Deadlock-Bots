@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
+use base64::Engine as _;
 use image::imageops::FilterType;
-use image::{ImageReader, Limits};
+use image::{ImageFormat, ImageReader, Limits};
 use sha2::{Digest, Sha256};
 
 pub const CURRENT_HASH_VERSION: i16 = 1;
@@ -71,6 +72,26 @@ pub async fn compute_image_fingerprint_async(bytes: Vec<u8>) -> Option<ImageFing
         .await
         .ok()
         .flatten()
+}
+
+pub async fn compute_fingerprint_and_data_uri(
+    bytes: Vec<u8>,
+) -> Option<(ImageFingerprint, String)> {
+    tokio::task::spawn_blocking(move || {
+        let fp = compute_image_fingerprint(&bytes)?;
+        let mime = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => "image/png",
+            Ok(ImageFormat::Jpeg) => "image/jpeg",
+            Ok(ImageFormat::Gif) => "image/gif",
+            Ok(ImageFormat::WebP) => "image/webp",
+            _ => "image/png",
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Some((fp, format!("data:{mime};base64,{encoded}")))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub fn compute_image_fingerprint(bytes: &[u8]) -> Option<ImageFingerprint> {

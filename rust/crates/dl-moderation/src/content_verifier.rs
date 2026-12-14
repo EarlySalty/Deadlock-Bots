@@ -28,6 +28,7 @@ impl Default for ContentVerifierConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct ContentVerifier {
     text: Arc<dyn dl_ai::TextGenerator>,
     vision: Option<Arc<dyn dl_ai::VisionGenerator>>,

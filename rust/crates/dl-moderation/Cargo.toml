@@ -9,6 +9,7 @@ version = "0.1.0"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 dl-ai.workspace = true
 dl-central-db.workspace = true
