@@ -1,27 +1,12 @@
-//! Versioniertes Bild-Hashing (SHA-256 + 64-Bit-DCT-pHash + 64-Bit-dHash) für
-//! wiederholte Scam-Bild-Wellen (z. B. rotierende Casino-Domains auf gleichem Template).
-
 use std::io::Cursor;
 
 use image::imageops::FilterType;
 use image::{ImageReader, Limits};
 use sha2::{Digest, Sha256};
 
-/// Aktuelle Algorithmus-Version für gespeicherte und verglichene Hashes.
-/// Bei jeder Änderung an Resize-Filter, DCT-Größe oder Bit-Reihenfolge erhöhen.
 pub const CURRENT_HASH_VERSION: i16 = 1;
-
-/// Maximale Hamming-Distanz (von 64 Bits) für einen pHash-Treffer.
-/// Empirisch auf realen Scam-Wellen (10.12. vs. 12.12., unterschiedliche Domains): 2/64;
-/// normale Community-Bilder lagen bei 24–40/64.
 pub const PHASH_MAX_HAMMING: u32 = 8;
-
-/// Zusätzliche dHash-Schranke gegen zufällige Kollisionen.
-/// Reale Scam-Wellen lagen bei 4–6/64; normale Bilder bei 30–43/64.
 pub const DHASH_MAX_HAMMING: u32 = 14;
-
-/// Mindest-Kontrastspanne im 32x32-Graustufenbild, damit einfarbige/leere Bilder
-/// nicht per Perceptual Hash matchen (exaktes SHA-256 bleibt unberührt).
 const MIN_PERCEPTUAL_LUMA_SPAN: u8 = 16;
 
 const MAX_DECODE_DIMENSION: u32 = 16_384;
@@ -36,7 +21,6 @@ pub struct ImageFingerprint {
     pub sha256: String,
     pub phash: u64,
     pub dhash: u64,
-    /// False bei nahezu einfarbigen Bildern — verhindert falsche pHash-Matches.
     pub perceptual_usable: bool,
 }
 
@@ -80,6 +64,13 @@ pub struct HashMatch {
 
 pub fn hamming_distance(left: u64, right: u64) -> u32 {
     (left ^ right).count_ones()
+}
+
+pub async fn compute_image_fingerprint_async(bytes: Vec<u8>) -> Option<ImageFingerprint> {
+    tokio::task::spawn_blocking(move || compute_image_fingerprint(&bytes))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub fn compute_image_fingerprint(bytes: &[u8]) -> Option<ImageFingerprint> {
@@ -258,13 +249,10 @@ mod tests {
         let mut img = RgbImage::new(256, 256);
         for (x, y, pixel) in img.enumerate_pixels_mut() {
             let value = if y < 40 {
-                // Dark header bar
                 Rgb([20, 20, 28])
             } else if (48..104).contains(&y) && (24..80).contains(&x) {
-                // Avatar circle/block
                 Rgb([40, 140, 230])
             } else if (120..210).contains(&y) && (20..236).contains(&x) {
-                // Text card with slight variation in one line (simulating rotated domain text)
                 let stripe = if (160..170).contains(&y) && (60..190).contains(&x) {
                     banner_shift
                 } else if y % 12 < 5 {
@@ -308,12 +296,10 @@ mod tests {
             category: "scam".to_string(),
         };
 
-        // Exact same bytes -> ExactSha256
         let exact = find_best_match(&original_fp, std::slice::from_ref(&record))
             .expect("exact match");
         assert_eq!(exact.kind, HashMatchKind::ExactSha256);
 
-        // Domain text slightly changed + re-encoded as JPEG -> Perceptual match!
         let variant_bytes = encode_image(&synthetic_scam_template(140), ImageFormat::Jpeg);
         let variant_fp = compute_image_fingerprint(&variant_bytes).expect("variant fp");
         assert_ne!(variant_fp.sha256, original_fp.sha256);
@@ -321,7 +307,6 @@ mod tests {
             .expect("perceptual match");
         assert!(matches!(perceptual.kind, HashMatchKind::Perceptual { .. }));
 
-        // Unrelated image -> no match
         let other_bytes = encode_image(&unrelated_image(), ImageFormat::Png);
         let other_fp = compute_image_fingerprint(&other_bytes).expect("other fp");
         assert!(find_best_match(&other_fp, std::slice::from_ref(&record)).is_none());

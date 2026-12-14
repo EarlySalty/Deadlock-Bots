@@ -35,7 +35,6 @@ pub struct CaseDraft {
     pub escalated_with_context: bool,
 }
 
-/// Persistierter Case (für den Review-Flow: löschen/timeouten/bannen).
 #[derive(Debug, Clone)]
 pub struct CaseRecord {
     pub case_id: String,
@@ -52,9 +51,10 @@ pub struct CaseRecord {
     pub trigger_type: Option<String>,
     pub wave_messages: Vec<(u64, u64)>,
     pub image_urls: Vec<String>,
+    pub mod_review_message_id: Option<u64>,
+    pub matched_hash_id: Option<i64>,
 }
 
-/// Neuer Scam-Bild-Hash zum Speichern nach bestätigtem Vorfall.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScamImageHash {
     pub hash_version: i16,
@@ -270,6 +270,7 @@ impl ModerationStore {
                 ai_raw::text AS ai_raw,
                 attachments::text AS attachments,
                 trigger_type,
+                mod_review_message_id,
                 action
             FROM moderation.ai_moderation_cases
             WHERE case_id = $1
@@ -294,9 +295,15 @@ impl ModerationStore {
         let ai_raw: Option<String> = row_get(&row, "ai_raw")?;
         let attachments_raw: Option<String> = row_get(&row, "attachments").unwrap_or_default();
         let trigger_type: Option<String> = row_get(&row, "trigger_type").unwrap_or_default();
+        let mod_review_message_id = row
+            .try_get::<Option<i64>, _>("mod_review_message_id")
+            .ok()
+            .flatten()
+            .and_then(|value| db_id_to_u64(value, "mod_review_message_id"));
         let wave_messages = wave_messages_from_ai_raw(ai_raw.as_deref(), channel_id, message_id);
         let image_urls =
             image_urls_from_case_json(ai_raw.as_deref(), attachments_raw.as_deref());
+        let matched_hash_id = matched_hash_id_from_ai_raw(ai_raw.as_deref());
 
         Some(CaseRecord {
             case_id,
@@ -323,11 +330,11 @@ impl ModerationStore {
             trigger_type,
             wave_messages,
             image_urls,
+            mod_review_message_id,
+            matched_hash_id,
         })
     }
 
-    /// Liest Aktivität (Nachrichten + Voice) sowie frühere bestätigte Moderations-Cases
-    /// eines Nutzers aus der zentralen DB. Bei DB-Fehler fail-safe (`lookup_known = false`).
     pub async fn fetch_member_trust_profile(
         &self,
         guild_id: u64,
@@ -342,9 +349,24 @@ impl ModerationStore {
         let result = sqlx::query(
             r#"
             SELECT
+                EXISTS(
+                    SELECT 1
+                    FROM core.user_privacy
+                    WHERE user_id = $2
+                      AND (opted_out = TRUE OR deleted_at IS NOT NULL)
+                ) AS privacy_hidden,
                 GREATEST(
                     COALESCE((SELECT total_messages FROM activity.text_stats WHERE user_id = $2), 0),
-                    COALESCE((SELECT message_count FROM activity.message_activity WHERE guild_id = $1 AND user_id = $2), 0)
+                    COALESCE((
+                        SELECT CASE
+                            WHEN (first_message_at IS NOT NULL AND first_message_at > now() - interval '10 minutes')
+                              OR (last_message_at IS NOT NULL AND last_message_at >= now() - interval '10 minutes')
+                                THEN 0
+                            ELSE COALESCE(message_count, 0)
+                        END
+                        FROM activity.message_activity
+                        WHERE guild_id = $1 AND user_id = $2
+                    ), 0)
                 )::bigint AS total_messages,
                 COALESCE((SELECT total_seconds FROM voice.voice_stats WHERE user_id = $2), 0)::bigint AS voice_seconds,
                 (
@@ -352,7 +374,27 @@ impl ModerationStore {
                     FROM moderation.ai_moderation_cases
                     WHERE guild_id = $1
                       AND user_id = $2
-                      AND action IN ('auto_timeout', 'auto_ban', 'accepted', 'banned')
+                      AND (
+                          (
+                              action IN ('auto_timeout', 'auto_ban')
+                              AND ai_category IN ('scam', 'csam', 'nsfw_explicit')
+                              AND COALESCE(source, '') <> 'behavior'
+                              AND COALESCE(ai_reason, '') <> 'KI nicht erreichbar, Heuristik entschieden'
+                              AND COALESCE(ai_raw->'verification'->>'confirmed', 'false') = 'true'
+                          )
+                          OR (
+                              action IN ('accepted', 'banned')
+                              AND (
+                                  ai_category IN ('scam', 'csam', 'nsfw_explicit')
+                                  OR (
+                                      trigger_type = 'account_takeover'
+                                      AND COALESCE(ai_category, '') NOT IN (
+                                          'harassment', 'hate_speech', 'ragebait_ok', 'game_related_ok'
+                                      )
+                                  )
+                              )
+                          )
+                      )
                 )::bigint AS prior_confirmed_offenses
             "#,
         )
@@ -363,6 +405,17 @@ impl ModerationStore {
 
         match result {
             Ok(row) => {
+                let privacy_hidden = row
+                    .try_get::<bool, _>("privacy_hidden")
+                    .unwrap_or(false);
+                let prior_confirmed_offenses = row
+                    .try_get::<i64, _>("prior_confirmed_offenses")
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                if privacy_hidden {
+                    return MemberTrustProfile::activity_hidden(prior_confirmed_offenses);
+                }
                 let total_messages = row
                     .try_get::<i64, _>("total_messages")
                     .ok()
@@ -370,11 +423,6 @@ impl ModerationStore {
                     .unwrap_or(0);
                 let voice_seconds = row
                     .try_get::<i64, _>("voice_seconds")
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
-                let prior_confirmed_offenses = row
-                    .try_get::<i64, _>("prior_confirmed_offenses")
                     .ok()
                     .and_then(|v| u64::try_from(v).ok())
                     .unwrap_or(0);
@@ -392,11 +440,10 @@ impl ModerationStore {
         }
     }
 
-    /// Lädt alle aktiven Scam-Bild-Hashes für die aktuelle `hash_version`.
     pub async fn load_active_scam_image_hashes(
         &self,
         hash_version: i16,
-    ) -> Vec<ScamImageHashRecord> {
+    ) -> Result<Vec<ScamImageHashRecord>, String> {
         let rows = match sqlx::query(
             r#"
             SELECT id, hash_version, sha256, phash, dhash, case_id, category
@@ -412,11 +459,12 @@ impl ModerationStore {
             Ok(rows) => rows,
             Err(err) => {
                 tracing::warn!(%err, hash_version, "Moderation: Scam-Bild-Hashes konnten nicht geladen werden");
-                return Vec::new();
+                return Err(err.to_string());
             }
         };
 
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .filter_map(|row| {
                 Some(ScamImageHashRecord {
                     id: row_get::<i64>(&row, "id")?,
@@ -428,20 +476,27 @@ impl ModerationStore {
                     category: row_get::<String>(&row, "category")?,
                 })
             })
-            .collect()
+            .collect())
     }
 
-    /// Speichert bestätigte Scam-Bild-Hashes idempotent (UNIQUE(hash_version, sha256)).
     pub async fn insert_scam_image_hashes(&self, entries: &[NewScamImageHash]) -> usize {
         let mut inserted = 0usize;
         for entry in entries {
             let result = sqlx::query(
                 r#"
                 INSERT INTO moderation.scam_image_hashes(
-                    hash_version, sha256, phash, dhash, case_id, category, source, active, created_at
+                    hash_version, sha256, phash, dhash, case_id, category, source, active, revoked_at, created_at
                 )
-                VALUES($1, $2, $3, $4, $5, $6, $7, true, now())
-                ON CONFLICT (hash_version, sha256) DO NOTHING
+                VALUES($1, $2, $3, $4, $5, $6, $7, true, NULL, now())
+                ON CONFLICT (hash_version, sha256) DO UPDATE
+                SET phash = EXCLUDED.phash,
+                    dhash = EXCLUDED.dhash,
+                    case_id = EXCLUDED.case_id,
+                    category = EXCLUDED.category,
+                    source = EXCLUDED.source,
+                    active = true,
+                    revoked_at = NULL
+                WHERE moderation.scam_image_hashes.active = false
                 "#,
             )
             .bind(entry.hash_version)
@@ -490,25 +545,29 @@ impl ModerationStore {
         }
     }
 
-    /// Widerruft alle Scam-Bild-Hashes, die durch einen später verworfenen/aufgehobenen Case
-    /// angelegt wurden.
-    pub async fn revoke_scam_image_hashes_for_case(&self, case_id: &str) -> usize {
+    pub async fn revoke_scam_image_hashes_for_case(
+        &self,
+        case_id: &str,
+        matched_hash_id: Option<i64>,
+    ) -> Result<usize, String> {
         match sqlx::query(
             r#"
             UPDATE moderation.scam_image_hashes
             SET active = false,
                 revoked_at = now()
-            WHERE case_id = $1 AND active = true
+            WHERE active = true
+              AND (case_id = $1 OR ($2::bigint IS NOT NULL AND id = $2))
             "#,
         )
         .bind(case_id)
+        .bind(matched_hash_id)
         .execute(&self.pool)
         .await
         {
-            Ok(done) => usize::try_from(done.rows_affected()).unwrap_or(0),
+            Ok(done) => Ok(usize::try_from(done.rows_affected()).unwrap_or(0)),
             Err(err) => {
-                tracing::warn!(%err, case_id, "Moderation: Scam-Bild-Hashes konnten nicht widerrufen werden");
-                0
+                tracing::warn!(%err, case_id, ?matched_hash_id, "Moderation: Scam-Bild-Hashes konnten nicht widerrufen werden");
+                Err(err.to_string())
             }
         }
     }
@@ -682,6 +741,18 @@ fn json_u64(value: &serde_json::Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
 }
 
+pub(crate) fn matched_hash_id_from_ai_raw(raw: Option<&str>) -> Option<i64> {
+    let value = serde_json::from_str::<serde_json::Value>(raw?).ok()?;
+    if let Some(id) = value.pointer("/hash_match/hash_id").and_then(json_i64) {
+        return Some(id);
+    }
+    value
+        .pointer("/verification/raw")
+        .and_then(|v| v.as_str())
+        .and_then(|inner| serde_json::from_str::<serde_json::Value>(inner).ok())
+        .and_then(|inner| inner.get("hash_id").and_then(json_i64))
+}
+
 pub(crate) fn wave_messages_from_ai_raw(
     raw: Option<&str>,
     fallback_channel_id: u64,
@@ -701,8 +772,6 @@ pub(crate) fn wave_messages_from_ai_raw(
                 }
             }
         }
-        // Best-effort Fallback für Alt-Cases vor dem Speichern von `/behavior/messages`:
-        // Wenn channel_ids und message_ids exakt gleich lang sind (1 Nachricht pro Kanal).
         if targets.is_empty() {
             let channels = value
                 .pointer("/behavior/evidence/channel_ids")
@@ -711,11 +780,13 @@ pub(crate) fn wave_messages_from_ai_raw(
                 .pointer("/behavior/evidence/message_ids")
                 .and_then(|v| v.as_array());
             if let (Some(channels), Some(messages)) = (channels, messages) {
-                if channels.len() == messages.len() && !channels.is_empty() {
-                    for (ch_val, msg_val) in channels.iter().zip(messages.iter()) {
-                        if let (Some(ch), Some(msg)) = (json_u64(ch_val), json_u64(msg_val)) {
-                            if !targets.iter().any(|(_, existing)| *existing == msg) {
-                                targets.push((ch, msg));
+                if channels.len() == 1 {
+                    if let Some(single_channel) = json_u64(&channels[0]) {
+                        for msg_val in messages {
+                            if let Some(msg) = json_u64(msg_val) {
+                                if !targets.iter().any(|(_, existing)| *existing == msg) {
+                                    targets.push((single_channel, msg));
+                                }
                             }
                         }
                     }
@@ -1009,5 +1080,55 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(previews, vec!["knapp drin".to_string(), "neu".to_string()]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_multichannel_evidence_never_zips_sorted_channels_with_posting_order_messages() {
+        let legacy_raw = serde_json::json!({
+            "behavior": {
+                "evidence": {
+                    "channel_ids": [10, 20],
+                    "message_ids": [2001, 1002]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            wave_messages_from_ai_raw(Some(&legacy_raw), 10, 1002),
+            vec![(10, 1002)]
+        );
+    }
+
+    #[test]
+    fn single_channel_legacy_evidence_preserves_all_messages_in_that_channel() {
+        let legacy_raw = serde_json::json!({
+            "behavior": {
+                "evidence": {
+                    "channel_ids": [10],
+                    "message_ids": [1001, 1002]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            wave_messages_from_ai_raw(Some(&legacy_raw), 10, 1002),
+            vec![(10, 1001), (10, 1002)]
+        );
+    }
+
+    #[test]
+    fn matched_hash_id_is_extracted_from_verification_raw_json() {
+        let raw = serde_json::json!({
+            "verification": {
+                "raw": "{\"hash_id\":42,\"reference_case_id\":\"case-1\"}"
+            }
+        })
+        .to_string();
+        assert_eq!(matched_hash_id_from_ai_raw(Some(&raw)), Some(42));
     }
 }

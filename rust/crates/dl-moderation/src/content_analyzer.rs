@@ -151,11 +151,12 @@ impl ContentAnalyzer {
     }
 
     pub async fn analyze(&self, input: &ModerationInput) -> ContentAnalysis {
-        self.analyze_modal(input).await.analysis
+        self.analyze_modal(input).await.0.analysis
     }
 
-    async fn analyze_modal(&self, input: &ModerationInput) -> ModalAnalysis {
+    async fn analyze_modal(&self, input: &ModerationInput) -> (ModalAnalysis, bool) {
         let mut analyses = Vec::new();
+        let mut image_high_damage = false;
 
         if input.has_text() {
             let prompt = analyzer_prompt("text", input.content.trim(), 0);
@@ -190,6 +191,8 @@ impl ContentAnalyzer {
                     model = %self.config.image_model,
                     "Moderation: Bilder konnten für die Vision-KI nicht aufbereitet werden"
                 );
+            } else if analysis.category.is_high_damage() {
+                image_high_damage = true;
             }
             analyses.push(ModalAnalysis {
                 analysis,
@@ -197,13 +200,14 @@ impl ContentAnalyzer {
             });
         }
 
-        analyses
+        let selected = analyses
             .into_iter()
             .reduce(choose_more_severe)
             .unwrap_or(ModalAnalysis {
                 analysis: parse_content_analysis(None),
                 modality: AnalysisModality::Text,
-            })
+            });
+        (selected, image_high_damage)
     }
 }
 
@@ -292,6 +296,7 @@ struct ModalAnalysis {
 pub(crate) struct ContentModerationEvaluation {
     pub analysis: ContentAnalysis,
     pub verdict: Option<ModerationVerdict>,
+    pub image_modality_high_damage: bool,
 }
 
 fn log_provider_failure(input: &ModerationInput, modality: &str, model: &str) {
@@ -398,7 +403,8 @@ impl ContentModerationPipeline {
         input: &ModerationInput,
         behavior_trigger: &str,
     ) -> ContentModerationEvaluation {
-        let analysis = self.analyzer.analyze(input).await;
+        let (modal, image_modality_high_damage) = self.analyzer.analyze_modal(input).await;
+        let analysis = modal.analysis;
         let verification = if analysis.is_unavailable() {
             VerificationDecision::skipped_because_analysis_unavailable(&analysis)
         } else if analysis.is_unanalysable_input() {
@@ -415,6 +421,36 @@ impl ContentModerationPipeline {
                 verification,
                 trigger: input.trigger_preview(),
             }),
+            image_modality_high_damage,
+        }
+    }
+
+    pub(crate) async fn confirm_single_image_high_damage(
+        &self,
+        image_url: &str,
+        min_confidence: f64,
+    ) -> Option<ModerationCategory> {
+        let input = ModerationInput::new(String::new(), vec![image_url.to_string()]);
+        let analysis = self.analyzer.analyze(&input).await;
+        if analysis.is_unavailable()
+            || analysis.is_unanalysable_input()
+            || !analysis.category.is_high_damage()
+            || analysis.confidence < min_confidence
+        {
+            return None;
+        }
+        let verification = self
+            .verifier
+            .verify_behavior_trigger(&input, &analysis, "image_hash_confirm")
+            .await;
+        if verification.confirmed
+            && verification.category.is_high_damage()
+            && verification.category == analysis.category
+            && verification.confidence >= min_confidence
+        {
+            Some(verification.category)
+        } else {
+            None
         }
     }
 }

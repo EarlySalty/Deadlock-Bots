@@ -472,6 +472,12 @@ impl BehaviorDetector {
         }
 
         if is_image_multi_channel(recent, now) {
+            let cutoff = now - IMAGE_MULTICHANNEL_WINDOW_SECONDS;
+            let image_window: Vec<RecentMessage> = recent
+                .iter()
+                .filter(|message| message.image_count > 0 && message.created_at >= cutoff)
+                .cloned()
+                .collect();
             return Some(build_signal(
                 event,
                 now,
@@ -480,7 +486,7 @@ impl BehaviorDetector {
                 BehaviorActionHint::Proposal,
                 "behavior:image_multichannel",
                 IMAGE_MULTICHANNEL_WINDOW_SECONDS,
-                recent.to_vec(),
+                image_window,
                 None,
             ));
         }
@@ -1411,5 +1417,46 @@ mod tests {
         }
 
         assert!(detector.history.lock().await.len() <= 128);
+    }
+
+    #[tokio::test]
+    async fn image_multichannel_signal_excludes_unrelated_text_and_older_messages() {
+        let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 90 * 24 * 3600;
+        let joined_at = Some(now - 30 * 24 * 3600);
+
+        let mut old_chat = event(555, 1, 1001, "normale nachricht", created_at, joined_at);
+        old_chat.message_created_at =
+            chrono::DateTime::from_timestamp(now - 1200, 0).expect("ts");
+        let mut recent_chat = event(555, 2, 1002, "auch normal", created_at, joined_at);
+        recent_chat.message_created_at =
+            chrono::DateTime::from_timestamp(now - 200, 0).expect("ts");
+        let mut img_a = event(555, 10, 1003, "", created_at, joined_at);
+        img_a.message_created_at = chrono::DateTime::from_timestamp(now - 120, 0).expect("ts");
+        img_a.attachment_count = 1;
+        img_a.image_attachment_count = 1;
+        img_a.image_attachment_urls = vec!["https://img/a.png".to_string()];
+        let mut img_b = event(555, 11, 1004, "", created_at, joined_at);
+        img_b.message_created_at = chrono::DateTime::from_timestamp(now, 0).expect("ts");
+        img_b.attachment_count = 1;
+        img_b.image_attachment_count = 1;
+        img_b.image_attachment_urls = vec!["https://img/b.png".to_string()];
+
+        assert!(detector.detect(1, &old_chat, false).await.into_signal().is_none());
+        assert!(detector.detect(1, &recent_chat, false).await.into_signal().is_none());
+        assert!(detector.detect(1, &img_a, false).await.into_signal().is_none());
+        let sig = detector
+            .detect(1, &img_b, false)
+            .await
+            .into_signal()
+            .expect("image multichannel signal");
+        assert_eq!(sig.trigger_type, BehaviorTriggerType::ImageMultichannel);
+        let ids: Vec<(u64, u64)> = sig
+            .messages
+            .iter()
+            .map(|m| (m.channel_id, m.message_id))
+            .collect();
+        assert_eq!(ids, vec![(10, 1003), (11, 1004)]);
     }
 }

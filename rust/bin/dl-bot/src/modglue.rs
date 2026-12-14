@@ -25,7 +25,9 @@ const CASE_IMAGE_ATTACHMENT_EXTENSIONS: &[&str] =
     &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"];
 const MODERATION_EVIDENCE_IMAGE_LIMIT: usize = 10;
 const MODERATION_EVIDENCE_IMAGE_MAX_BYTES: usize = 7_000_000;
-const MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+const MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3);
+const MODERATION_EVIDENCE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const MODERATION_EVIDENCE_CONCURRENCY: usize = 4;
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
 const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
@@ -2268,43 +2270,89 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         &self,
         image_urls: &[String],
     ) -> Vec<dl_moderation::moderation_system::ModerationEvidenceFile> {
-        let client = reqwest::Client::new();
-        let mut files = Vec::new();
-        for url in image_urls.iter().take(MODERATION_EVIDENCE_IMAGE_LIMIT) {
-            let Ok(Ok(response)) =
-                timeout(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT, client.get(url).send()).await
-            else {
-                continue;
-            };
-            if !response.status().is_success() {
-                continue;
-            }
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            if response
-                .content_length()
-                .is_some_and(|size| size > MODERATION_EVIDENCE_IMAGE_MAX_BYTES as u64)
-            {
-                continue;
-            }
-            let Ok(Ok(bytes)) =
-                timeout(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT, response.bytes()).await
-            else {
-                continue;
-            };
-            if bytes.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
-                continue;
-            }
-            files.push(dl_moderation::moderation_system::ModerationEvidenceFile {
-                filename: moderation_evidence_filename(files.len(), &content_type, url),
-                data: bytes.to_vec(),
+        static EVIDENCE_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = EVIDENCE_HTTP
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone();
+        let deadline = tokio::time::Instant::now() + MODERATION_EVIDENCE_TOTAL_TIMEOUT;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MODERATION_EVIDENCE_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (index, url) in image_urls
+            .iter()
+            .take(MODERATION_EVIDENCE_IMAGE_LIMIT)
+            .cloned()
+            .enumerate()
+        {
+            let client = client.clone();
+            let semaphore = semaphore.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
+                else {
+                    return None;
+                };
+                let Ok(permit) = _permit else {
+                    return None;
+                };
+                let _guard = permit;
+                let now = tokio::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return None;
+                }
+                let budget = remaining.min(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT);
+                let fetched = timeout(budget, async {
+                    let response = client.get(&url).send().await.ok()?;
+                    if !response.status().is_success() {
+                        return None;
+                    }
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if response
+                        .content_length()
+                        .is_some_and(|size| size > MODERATION_EVIDENCE_IMAGE_MAX_BYTES as u64)
+                    {
+                        return None;
+                    }
+                    let bytes = response.bytes().await.ok()?;
+                    if bytes.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
+                        return None;
+                    }
+                    Some((content_type, bytes.to_vec()))
+                })
+                .await
+                .ok()
+                .flatten()?;
+                Some((index, url, fetched.0, fetched.1))
             });
         }
-        files
+        let mut collected = Vec::new();
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            if let Ok(Some(item)) = joined {
+                collected.push(item);
+            }
+        }
+        join_set.abort_all();
+        collected.sort_by_key(|(index, _, _, _)| *index);
+        collected
+            .into_iter()
+            .enumerate()
+            .map(|(file_idx, (_, url, content_type, data))| {
+                dl_moderation::moderation_system::ModerationEvidenceFile {
+                    filename: moderation_evidence_filename(file_idx, &content_type, &url),
+                    data,
+                    source_url: url,
+                }
+            })
+            .collect()
     }
 
     async fn timeout_member(
@@ -2397,6 +2445,26 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .await
             .ok()
             .map(|message| message.id.get())
+    }
+
+    async fn update_case_components(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        components: Value,
+    ) -> bool {
+        let mut body = serde_json::Map::new();
+        body.insert("components".into(), components);
+        self.adapter
+            .http
+            .edit_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                &body,
+                Vec::new(),
+            )
+            .await
+            .is_ok()
     }
 }
 

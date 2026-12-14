@@ -398,7 +398,6 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
                 "{name}"
             );
             assert_eq!(slot.model, "claude-haiku-5-5", "{name}");
-            // claude-haiku-5-5 rejects the temperature parameter with HTTP 400.
             assert!(
                 config
                     .targets(slot)
