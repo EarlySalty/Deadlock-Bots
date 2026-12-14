@@ -50,3 +50,11 @@ Open cause: nothing enforces the `dl-central-db` file tests on the merge result.
 - No recovery mail if the alert never went out.
 - A new outage before the recovery mail is delivered counts as the same outage.
 - The new settings are classified as `protected` in the settings catalog.
+
+## Checks on the combined state (package A merged)
+
+- Tests with the test database, without any local rename, for dl-bot, dl-core, dl-central-db, dl-moderation, dl-discord and dl-voice: 1374 passed, 52 ignored, 1 failed. The failure is the `clip_studio_rebuild` guard test named above, already red on main.
+- Watchdog tests including ignored ones: all passed.
+- Workspace build: passed without `dl-knowledge`, which needs OpenSSL headers missing on this host.
+- Clippy `-D warnings` for dl-bot, dl-core, dl-discord and dl-voice: passed with `result_large_err` and `needless_range_loop` allowed. Without that it is red on existing code: `dl-discord/src/gateway.rs:995`, `dl-community/src/team_applications.rs:985` and `:1163`, `serversync/rang_guide_publish.rs:1255`.
+- `cargo fmt --check`: red in 21 files, none changed by this branch.
