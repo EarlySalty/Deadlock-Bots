@@ -25,9 +25,18 @@ const CASE_IMAGE_ATTACHMENT_EXTENSIONS: &[&str] =
     &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"];
 const MODERATION_EVIDENCE_IMAGE_LIMIT: usize = 10;
 const MODERATION_EVIDENCE_IMAGE_MAX_BYTES: usize = 7_000_000;
-const MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3);
-const MODERATION_EVIDENCE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const MODERATION_EVIDENCE_DOWNLOAD_DEFAULT_SECS: u64 = 3;
+const MODERATION_EVIDENCE_TOTAL_DEFAULT_SECS: u64 = 5;
 const MODERATION_EVIDENCE_CONCURRENCY: usize = 4;
+
+fn env_duration_secs(var: &str, default_secs: u64) -> Duration {
+    let secs = std::env::var(var)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(default_secs);
+    Duration::from_secs(secs)
+}
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
 const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
@@ -2270,16 +2279,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         &self,
         image_urls: &[String],
     ) -> Vec<dl_moderation::moderation_system::ModerationEvidenceFile> {
+        let per_image_budget = env_duration_secs(
+            "MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT_SECS",
+            MODERATION_EVIDENCE_DOWNLOAD_DEFAULT_SECS,
+        );
+        let total_budget = env_duration_secs(
+            "MODERATION_EVIDENCE_TOTAL_TIMEOUT_SECS",
+            MODERATION_EVIDENCE_TOTAL_DEFAULT_SECS,
+        );
         static EVIDENCE_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
         let client = EVIDENCE_HTTP
             .get_or_init(|| {
                 reqwest::Client::builder()
-                    .connect_timeout(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT)
+                    .connect_timeout(per_image_budget)
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new())
             })
             .clone();
-        let deadline = tokio::time::Instant::now() + MODERATION_EVIDENCE_TOTAL_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + total_budget;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MODERATION_EVIDENCE_CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
         for (index, url) in image_urls
@@ -2304,7 +2321,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 if remaining.is_zero() {
                     return None;
                 }
-                let budget = remaining.min(MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT);
+                let budget = remaining.min(per_image_budget);
                 let fetched = timeout(budget, async {
                     let response = client.get(&url).send().await.ok()?;
                     if !response.status().is_success() {
