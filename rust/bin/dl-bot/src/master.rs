@@ -48,7 +48,7 @@ pub const FEATURE_MODULES: &[&str] = &[
 
 const INVALID_SCOPE: &str = "❌ Ungültiger scope. Erlaubt: `both`, `global`, `guild`.";
 const INVALID_MODE: &str = "❌ Ungültiger mode. Erlaubt: `force`, `auto`.";
-const RESTART_EXIT_CODE: u8 = 75;
+pub const RESTART_EXIT_CODE: u8 = 75;
 
 pub fn restart_exit_code() -> std::process::ExitCode {
     std::process::ExitCode::from(RESTART_EXIT_CODE)

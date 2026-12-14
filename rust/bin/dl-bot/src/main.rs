@@ -13,6 +13,7 @@ mod clip_studio;
 mod coaching_launch;
 mod coaching_seam;
 mod discord_pages;
+mod gateway_watchdog;
 mod journeyglue;
 mod master;
 mod mcp;
@@ -647,6 +648,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     if let Some(command) = coaching_launch::requested(std::env::args().skip(1)) {
         return coaching_launch::run(command, &operating.runtime.community).await;
+    }
+    if gateway_watchdog::test_mail_requested(std::env::args().skip(1)) {
+        return gateway_watchdog::send_test_mail(&operating.gateway_watchdog).await;
     }
     let _pid_lock = master::PidLock::acquire_default().context("Single-Instance-PID-Lock")?;
     let startup_text = master::startup_text_now();
@@ -1727,6 +1731,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Gateway: user-gated — Python hält die Session bis zum Cutover
     let gateway_enabled = operating_value("DL_BOT_GATEWAY").as_deref() == Some("1");
     let mut gateway_task = if gateway_enabled {
+        let main_gateway_link = gateway_watchdog::GatewayLink::new("main");
+        let worker_gateway_link = gateway_watchdog::GatewayLink::new("voice_worker");
+        gateway_watchdog::spawn(
+            operating.gateway_watchdog.clone(),
+            central_pool.clone(),
+            [main_gateway_link.clone(), worker_gateway_link.clone()],
+            master_action_tx.clone(),
+        );
         let voice_worker_token = env("DISCORD_TOKEN_RANKED");
         let voice_worker_token =
             validate_voice_worker_token(&discord_token, voice_worker_token.as_deref())
@@ -2170,6 +2182,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .await
         .context("Gateway-Client bauen")?;
+        main_gateway_link.connect(client.shard_manager.clone());
         // KRITISCH: serenity legt beim Build einen EIGENEN Cache an. Ohne diese
         // Kopplung läse die gesamte Glue aus einem leeren Adapter-Cache (alle
         // Voice-/Channel-/Member-Lookups None → TempVoice baut keine Lanes usw.).
@@ -2182,6 +2195,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .await
         .context("Scrim-Record-Voice-Worker bauen")?;
+        worker_gateway_link.connect(voice_worker_client.shard_manager.clone());
         let _vanity_snapshots = vanity::spawn_vanity_snapshots(
             central_pool.clone(),
             discord_token.clone(),
