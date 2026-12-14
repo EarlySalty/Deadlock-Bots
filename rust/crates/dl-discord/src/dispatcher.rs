@@ -51,6 +51,7 @@ pub enum ChannelEvent {
 pub enum GatewayEvent {
     Ready { guild_count: usize },
     CacheReady { guild_ids: Vec<u64> },
+    GuildReloaded { guild_id: u64 },
 }
 
 #[derive(Debug, Clone, Copy)]

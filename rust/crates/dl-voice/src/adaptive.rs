@@ -57,7 +57,7 @@ async fn wait_for_cache_ready(
                     return;
                 }
             }
-            Ok(GatewayEvent::Ready { .. }) => continue,
+            Ok(GatewayEvent::Ready { .. } | GatewayEvent::GuildReloaded { .. }) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }

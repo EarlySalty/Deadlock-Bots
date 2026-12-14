@@ -548,7 +548,7 @@ pub fn spawn(guard: Arc<VoicePairGuard>, dispatcher: &Dispatcher) -> tokio::task
                     Ok(GatewayEvent::CacheReady { guild_ids }) if guild_ids.contains(&GUILD_ID) => {
                         guard.reconcile(GUILD_ID).await;
                     }
-                    Ok(GatewayEvent::Ready { .. } | GatewayEvent::CacheReady { .. }) => {}
+                    Ok(GatewayEvent::Ready { .. } | GatewayEvent::CacheReady { .. } | GatewayEvent::GuildReloaded { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "Voice-Pair-Guard: Gateway-Events verpasst");
                         guard.reconcile(GUILD_ID).await;
