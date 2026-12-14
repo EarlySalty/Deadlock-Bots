@@ -39,16 +39,7 @@ const SCAM_HASH_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const HASH_CHECK_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 const HASH_CHECK_BATCH_SIZE: usize = 4;
 const ACTIVITY_WAVE_WINDOW_SECONDS: i64 = 120;
-const HASH_LEARN_BUDGET_DEFAULT_SECS: u64 = 20;
-
-fn hash_learning_budget() -> Duration {
-    let secs = std::env::var("MODERATION_HASH_LEARN_BUDGET_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(HASH_LEARN_BUDGET_DEFAULT_SECS);
-    Duration::from_secs(secs)
-}
+const REVIEW_IN_PROGRESS_REPLY: &str = "Dieser Fall wird gerade bearbeitet. Bitte kurz warten.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModerationSystemConfig {
@@ -106,18 +97,10 @@ pub struct ModerationEvidenceFile {
 pub trait ModerationCaseStore: Send + Sync {
     async fn insert_case(&self, draft: CaseDraft) -> Option<String>;
     async fn update_case_action(&self, case_id: &str, action: &str);
-    async fn claim_case_for_review(
-        &self,
-        case_id: &str,
-        pending_action: &str,
-    ) -> Result<bool, String> {
-        let _ = (case_id, pending_action);
-        Ok(true)
-    }
     async fn set_review_message(&self, case_id: &str, message_id: u64);
     async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord>;
-    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64);
-    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str);
+    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool;
+    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool;
     async fn fetch_member_trust_profile(
         &self,
         guild_id: u64,
@@ -161,14 +144,6 @@ impl ModerationCaseStore for ModerationStore {
         ModerationStore::update_case_action(self, case_id, action).await;
     }
 
-    async fn claim_case_for_review(
-        &self,
-        case_id: &str,
-        pending_action: &str,
-    ) -> Result<bool, String> {
-        ModerationStore::claim_case_for_review(self, case_id, pending_action).await
-    }
-
     async fn set_review_message(&self, case_id: &str, message_id: u64) {
         ModerationStore::set_review_message(self, case_id, message_id).await;
     }
@@ -177,12 +152,12 @@ impl ModerationCaseStore for ModerationStore {
         ModerationStore::fetch_case(self, case_id).await
     }
 
-    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) {
-        ModerationStore::resolve_case(self, case_id, action, mod_id).await;
+    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool {
+        ModerationStore::resolve_case(self, case_id, action, mod_id).await
     }
 
-    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) {
-        ModerationStore::resolve_case_denied(self, case_id, mod_id, reason).await;
+    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool {
+        ModerationStore::resolve_case_denied(self, case_id, mod_id, reason).await
     }
 
     async fn fetch_member_trust_profile(
@@ -254,6 +229,21 @@ impl Drop for LearningGuard {
     }
 }
 
+struct ReviewClaimGuard {
+    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    case_id: String,
+}
+
+impl Drop for ReviewClaimGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.case_id);
+    }
+}
+
 pub struct ModerationSystem<S: ModerationCaseStore = ModerationStore> {
     pub store: S,
     pipeline: ContentModerationPipeline,
@@ -263,6 +253,8 @@ pub struct ModerationSystem<S: ModerationCaseStore = ModerationStore> {
     config: ModerationSystemConfig,
     scam_hash_cache: Arc<tokio::sync::Mutex<ScamHashCache>>,
     learning_tracker: Arc<LearningTracker>,
+    in_flight_reviews: Arc<std::sync::Mutex<HashSet<String>>>,
+    unbanned_pending_resolve: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl ModerationSystem {
@@ -313,7 +305,50 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             config,
             scam_hash_cache: Arc::new(tokio::sync::Mutex::new(ScamHashCache::default())),
             learning_tracker: Arc::new(LearningTracker::default()),
+            in_flight_reviews: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            unbanned_pending_resolve: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
+    }
+
+    fn try_claim_review(&self, case_id: &str) -> Option<ReviewClaimGuard> {
+        let mut guard = self
+            .in_flight_reviews
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(case_id.to_string()) {
+            return None;
+        }
+        Some(ReviewClaimGuard {
+            in_flight: self.in_flight_reviews.clone(),
+            case_id: case_id.to_string(),
+        })
+    }
+
+    fn mark_unban_completed(&self, case_id: &str) {
+        let mut guard = self
+            .unbanned_pending_resolve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(case_id.to_string());
+    }
+
+    fn clear_unban_completed(&self, case_id: &str) {
+        let mut guard = self
+            .unbanned_pending_resolve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(case_id);
+    }
+
+    fn has_unban_completed(&self, case_id: &str) -> bool {
+        let guard = self
+            .unbanned_pending_resolve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains(case_id)
     }
 
     #[cfg(test)]
@@ -458,75 +493,102 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         tracker.inflight.fetch_add(1, AtomicOrdering::AcqRel);
         tokio::spawn(async move {
             let _guard = LearningGuard { tracker };
-            let budget = hash_learning_budget();
-            let outcome = tokio::time::timeout(budget, async {
-                let mut seen = HashSet::new();
-                let mut candidates = Vec::new();
-                for file in files {
-                    let Some((fp, data_uri)) = compute_fingerprint_and_data_uri(file.data).await
-                    else {
-                        continue;
-                    };
-                    if seen.insert(fp.sha256.clone()) {
-                        candidates.push((fp, data_uri));
-                    }
+            let mut seen = HashSet::new();
+            let mut candidates = Vec::new();
+            let mut undecodable = 0usize;
+            for file in files {
+                let Some((fp, data_uri)) = compute_fingerprint_and_data_uri(file.data).await else {
+                    undecodable += 1;
+                    continue;
+                };
+                if seen.insert(fp.sha256.clone()) {
+                    candidates.push((fp, data_uri));
                 }
-                if candidates.is_empty() {
-                    return;
-                }
-                let total = candidates.len();
-                let mut confirmed = Vec::new();
-                for (checked, (fp, data_uri)) in candidates.into_iter().enumerate() {
-                    match pipeline
-                        .confirm_single_image_high_damage(&data_uri, min_confidence)
-                        .await
-                    {
-                        SingleImageConfirmOutcome::Confirmed(category) => {
-                            confirmed.push((fp, category.as_label().to_string()));
-                        }
-                        SingleImageConfirmOutcome::NotHighDamage => {}
-                        SingleImageConfirmOutcome::ProviderUnavailable => {
-                            tracing::warn!(
-                                case_id = %case_id,
-                                source,
-                                checked,
-                                total,
-                                "Moderation: Hash-Lernen wegen KI-Ausfall vorzeitig beendet"
-                            );
-                            break;
-                        }
-                    }
-                }
-                if confirmed.is_empty() {
-                    tracing::info!(
-                        case_id = %case_id,
-                        source,
-                        total,
-                        "Moderation: Keine einzeln bestaetigten Scam-Bilder fuer Hash-Lernen"
-                    );
-                    return;
-                }
+            }
+            if undecodable > 0 {
+                tracing::info!(
+                    case_id = %case_id,
+                    source,
+                    undecodable,
+                    "Moderation: Nicht dekodierbare Bilder beim Hash-Lernen uebersprungen"
+                );
+            }
+            if candidates.is_empty() {
+                return;
+            }
+            let total = candidates.len();
+            let mut saved_total = 0usize;
+            let mut skipped_not_high_damage = 0usize;
+            for (index, (fp, data_uri)) in candidates.into_iter().enumerate() {
                 if let Some(current) = store.fetch_case(&case_id).await {
                     if case_was_reversed(&current.action) {
+                        let remaining = total - index;
                         tracing::info!(
                             case_id = %case_id,
                             source,
                             action = %current.action,
-                            "Moderation: Hash-Lernen nach zwischenzeitlichem Widerruf verworfen"
+                            saved = saved_total,
+                            remaining,
+                            "Moderation: Hash-Lernen nach zwischenzeitlichem Widerruf abgebrochen"
                         );
                         return;
                     }
                 }
-                persist_confirmed_image_hashes_with(&store, &cache, &case_id, source, &confirmed)
-                    .await;
-            })
-            .await;
-            if outcome.is_err() {
-                tracing::warn!(
+                match pipeline
+                    .confirm_single_image_high_damage(&data_uri, min_confidence)
+                    .await
+                {
+                    SingleImageConfirmOutcome::Confirmed(category) => {
+                        if let Some(current) = store.fetch_case(&case_id).await {
+                            if case_was_reversed(&current.action) {
+                                let remaining = total - index;
+                                tracing::info!(
+                                    case_id = %case_id,
+                                    source,
+                                    action = %current.action,
+                                    saved = saved_total,
+                                    remaining,
+                                    "Moderation: Bestaetigten Bild-Hash nach zwischenzeitlichem Widerruf verworfen"
+                                );
+                                return;
+                            }
+                        }
+                        persist_confirmed_image_hashes_with(
+                            &store,
+                            &cache,
+                            &case_id,
+                            source,
+                            &[(fp, category.as_label().to_string())],
+                        )
+                        .await;
+                        saved_total += 1;
+                    }
+                    SingleImageConfirmOutcome::NotHighDamage => {
+                        skipped_not_high_damage += 1;
+                    }
+                    SingleImageConfirmOutcome::ProviderUnavailable => {
+                        let skipped_unavailable = total - index;
+                        tracing::warn!(
+                            case_id = %case_id,
+                            source,
+                            checked = index,
+                            saved = saved_total,
+                            skipped_unavailable,
+                            total,
+                            "Moderation: Hash-Lernen wegen KI-Ausfall vorzeitig beendet"
+                        );
+                        break;
+                    }
+                }
+            }
+            if skipped_not_high_damage > 0 || saved_total == 0 {
+                tracing::info!(
                     case_id = %case_id,
                     source,
-                    budget_secs = budget.as_secs(),
-                    "Moderation: Zeitbudget fuer Hintergrund-Hash-Lernen ueberschritten"
+                    saved = saved_total,
+                    skipped_not_high_damage,
+                    total,
+                    "Moderation: Hintergrund-Hash-Lernen abgeschlossen"
                 );
             }
         });
@@ -1237,24 +1299,14 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     }
 
     pub async fn accept_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
+        let Some(_claim) = self.try_claim_review(case_id) else {
+            return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
+        };
         let Some(case) = self.store.fetch_case(case_id).await else {
             return ReviewOutcome::NotFound;
         };
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
-        }
-        match self
-            .store
-            .claim_case_for_review(case_id, "accept_in_progress")
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return ReviewOutcome::AlreadyHandled,
-            Err(_) => {
-                return ReviewOutcome::Done(
-                    "Fall konnte nicht reserviert werden. Bitte erneut versuchen.".to_string(),
-                );
-            }
         }
         let mirrored_files = if is_hashable_mod_confirmed_case(&case) {
             self.mirror_mod_case_images(case_id, &case.image_urls).await
@@ -1295,7 +1347,6 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             )
             .await;
         if !timed_out {
-            self.store.update_case_action(case_id, &case.action).await;
             tracing::warn!(
                 case_id,
                 guild_id = case.guild_id,
@@ -1321,7 +1372,12 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 detector.arm_takeover_cleanup(case.user_id).await;
             }
         }
-        self.store.resolve_case(case_id, "accepted", mod_id).await;
+        if !self.store.resolve_case(case_id, "accepted", mod_id).await {
+            return ReviewOutcome::Done(format!(
+                "Timeout gesetzt ({deleted_count}/{} Nachrichten gelöscht), aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.",
+                targets.len()
+            ));
+        }
         if let Some(review_msg_id) = case.mod_review_message_id {
             let components = build_case_components(
                 case_id,
@@ -1353,24 +1409,14 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     }
 
     pub async fn ban_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
+        let Some(_claim) = self.try_claim_review(case_id) else {
+            return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
+        };
         let Some(case) = self.store.fetch_case(case_id).await else {
             return ReviewOutcome::NotFound;
         };
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
-        }
-        match self
-            .store
-            .claim_case_for_review(case_id, "ban_in_progress")
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return ReviewOutcome::AlreadyHandled,
-            Err(_) => {
-                return ReviewOutcome::Done(
-                    "Fall konnte nicht reserviert werden. Bitte erneut versuchen.".to_string(),
-                );
-            }
         }
         let mirrored_files = if is_hashable_mod_confirmed_case(&case) {
             self.mirror_mod_case_images(case_id, &case.image_urls).await
@@ -1397,7 +1443,6 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             .ban_member(case.guild_id, case.user_id, "Von Moderator bestätigt: Bann")
             .await;
         if !banned {
-            self.store.update_case_action(case_id, &case.action).await;
             tracing::warn!(
                 case_id,
                 guild_id = case.guild_id,
@@ -1419,7 +1464,12 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 detector.arm_takeover_cleanup(case.user_id).await;
             }
         }
-        self.store.resolve_case(case_id, "banned", mod_id).await;
+        if !self.store.resolve_case(case_id, "banned", mod_id).await {
+            return ReviewOutcome::Done(format!(
+                "Gebannt ({deleted_count}/{} Nachrichten gelöscht), aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.",
+                targets.len()
+            ));
+        }
         if let Some(review_msg_id) = case.mod_review_message_id {
             let components = build_case_components(
                 case_id,
@@ -1451,24 +1501,14 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     }
 
     pub async fn deny_case(&self, case_id: &str, mod_id: u64, reason: &str) -> ReviewOutcome {
+        let Some(_claim) = self.try_claim_review(case_id) else {
+            return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
+        };
         let Some(case) = self.store.fetch_case(case_id).await else {
             return ReviewOutcome::NotFound;
         };
         if case_already_handled(&case.action) {
             return ReviewOutcome::AlreadyHandled;
-        }
-        match self
-            .store
-            .claim_case_for_review(case_id, "deny_in_progress")
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return ReviewOutcome::AlreadyHandled,
-            Err(_) => {
-                return ReviewOutcome::Done(
-                    "Fall konnte nicht reserviert werden. Bitte erneut versuchen.".to_string(),
-                );
-            }
         }
         match self
             .store
@@ -1481,16 +1521,21 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 }
             }
             Err(_) => {
-                self.store.update_case_action(case_id, &case.action).await;
                 return ReviewOutcome::Done(
                     "Verwerfen fehlgeschlagen (Bild-Hash-Widerruf). Bitte erneut versuchen."
                         .to_string(),
                 );
             }
         }
-        self.store
+        if !self
+            .store
             .resolve_case_denied(case_id, mod_id, reason)
-            .await;
+            .await
+        {
+            return ReviewOutcome::Done(
+                "Verwerfen konnte nicht gespeichert werden. Bitte erneut versuchen.".to_string(),
+            );
+        }
         if let Some(review_msg_id) = case.mod_review_message_id {
             let _ = self
                 .port
@@ -1505,17 +1550,13 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     }
 
     pub async fn untimeout_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
+        let Some(_claim) = self.try_claim_review(case_id) else {
+            return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
+        };
         let Some(case) = self.store.fetch_case(case_id).await else {
             return ReviewOutcome::NotFound;
         };
-        if matches!(
-            case.action.as_str(),
-            "timeout_reversed"
-                | "denied"
-                | "accept_in_progress"
-                | "ban_in_progress"
-                | "deny_in_progress"
-        ) {
+        if matches!(case.action.as_str(), "timeout_reversed" | "denied") {
             return ReviewOutcome::AlreadyHandled;
         }
         if case.action != "untimeout_pending_hash_revoke" {
@@ -1565,9 +1606,16 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 );
             }
         }
-        self.store
+        if !self
+            .store
             .resolve_case(case_id, "timeout_reversed", mod_id)
-            .await;
+            .await
+        {
+            return ReviewOutcome::Done(
+                "Timeout aufgehoben, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
+                    .to_string(),
+            );
+        }
         if let Some(review_msg_id) = case.mod_review_message_id {
             let _ = self
                 .port
@@ -1582,20 +1630,18 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     }
 
     pub async fn unban_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
+        let Some(_claim) = self.try_claim_review(case_id) else {
+            return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
+        };
         let Some(case) = self.store.fetch_case(case_id).await else {
             return ReviewOutcome::NotFound;
         };
-        if matches!(
-            case.action.as_str(),
-            "unbanned"
-                | "denied"
-                | "accept_in_progress"
-                | "ban_in_progress"
-                | "deny_in_progress"
-        ) {
+        if matches!(case.action.as_str(), "unbanned" | "denied") {
             return ReviewOutcome::AlreadyHandled;
         }
-        if case.action != "unban_pending_hash_revoke" {
+        let already_unbanned =
+            case.action == "unban_pending_hash_revoke" || self.has_unban_completed(case_id);
+        if !already_unbanned {
             let ok = self
                 .port
                 .unban_member(
@@ -1616,6 +1662,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                     "Entbannen ist fehlgeschlagen. Bitte erneut versuchen.".to_string(),
                 );
             }
+            self.mark_unban_completed(case_id);
             if let Some(detector) = &self.behavior_detector {
                 detector
                     .clear_user_after_moderator_reversal(case.user_id)
@@ -1642,7 +1689,13 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 );
             }
         }
-        self.store.resolve_case(case_id, "unbanned", mod_id).await;
+        if !self.store.resolve_case(case_id, "unbanned", mod_id).await {
+            return ReviewOutcome::Done(
+                "Entbannt, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
+                    .to_string(),
+            );
+        }
+        self.clear_unban_completed(case_id);
         if let Some(review_msg_id) = case.mod_review_message_id {
             let _ = self
                 .port
@@ -2096,9 +2149,6 @@ fn case_already_handled(action: &str) -> bool {
             | "banned"
             | "timeout_reversed"
             | "unbanned"
-            | "accept_in_progress"
-            | "ban_in_progress"
-            | "deny_in_progress"
             | "untimeout_pending_hash_revoke"
             | "unban_pending_hash_revoke"
     )
@@ -2394,6 +2444,7 @@ mod tests {
         hash_hits: Arc<Mutex<Vec<i64>>>,
         fail_hash_load: Arc<AtomicBool>,
         fail_hash_revoke: Arc<AtomicBool>,
+        fail_resolve: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -2448,22 +2499,6 @@ mod tests {
             }
         }
 
-        async fn claim_case_for_review(
-            &self,
-            case_id: &str,
-            pending_action: &str,
-        ) -> Result<bool, String> {
-            let mut records = self.records.lock().await;
-            let Some(record) = records.get_mut(case_id) else {
-                return Ok(false);
-            };
-            if case_already_handled(&record.action) {
-                return Ok(false);
-            }
-            record.action = pending_action.to_string();
-            Ok(true)
-        }
-
         async fn set_review_message(&self, case_id: &str, message_id: u64) {
             self.review_messages.lock().await.push(message_id);
             if let Some(record) = self.records.lock().await.get_mut(case_id) {
@@ -2475,12 +2510,20 @@ mod tests {
             self.records.lock().await.get(case_id).cloned()
         }
 
-        async fn resolve_case(&self, case_id: &str, action: &str, _mod_id: u64) {
+        async fn resolve_case(&self, case_id: &str, action: &str, _mod_id: u64) -> bool {
+            if self.fail_resolve.load(Ordering::Relaxed) {
+                return false;
+            }
             self.update_case_action(case_id, action).await;
+            true
         }
 
-        async fn resolve_case_denied(&self, case_id: &str, _mod_id: u64, _reason: &str) {
+        async fn resolve_case_denied(&self, case_id: &str, _mod_id: u64, _reason: &str) -> bool {
+            if self.fail_resolve.load(Ordering::Relaxed) {
+                return false;
+            }
             self.update_case_action(case_id, "denied").await;
+            true
         }
 
         async fn fetch_member_trust_profile(
@@ -2642,9 +2685,18 @@ mod tests {
             None
         }
 
-        async fn resolve_case(&self, _case_id: &str, _action: &str, _mod_id: u64) {}
+        async fn resolve_case(&self, _case_id: &str, _action: &str, _mod_id: u64) -> bool {
+            true
+        }
 
-        async fn resolve_case_denied(&self, _case_id: &str, _mod_id: u64, _reason: &str) {}
+        async fn resolve_case_denied(
+            &self,
+            _case_id: &str,
+            _mod_id: u64,
+            _reason: &str,
+        ) -> bool {
+            true
+        }
     }
 
     #[derive(Default)]
@@ -5658,9 +5710,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detached_learning_stops_early_when_provider_is_unavailable() {
+    async fn detached_learning_saves_confirmed_images_incrementally_and_stops_early_on_outage() {
         let analyze_vision = Arc::new(StaticVision {
-            responses: Mutex::new(Vec::new()),
+            responses: Mutex::new(vec![
+                r#"{"category":"scam","confidence":0.95,"reason":"Scam 1"}"#.to_string(),
+            ]),
+            calls: AtomicUsize::new(0),
+        });
+        let verify_vision = Arc::new(StaticVision {
+            responses: Mutex::new(vec![
+                r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Scam 1"}"#
+                    .to_string(),
+            ]),
             calls: AtomicUsize::new(0),
         });
         let port = Arc::new(CountingPort::default());
@@ -5674,7 +5735,7 @@ mod tests {
                 ),
                 ContentVerifier::new(
                     Arc::new(StaticText::default()),
-                    Some(Arc::new(StaticVision::default())),
+                    Some(verify_vision),
                     Default::default(),
                 ),
             ),
@@ -5719,11 +5780,20 @@ mod tests {
         let outcome = moderator.accept_case("case-outage-early-stop", 777).await;
         assert!(matches!(outcome, ReviewOutcome::Done(ref text) if text.contains("Timeout gesetzt")));
         moderator.wait_for_background_learning().await;
-        assert_eq!(analyze_vision.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(analyze_vision.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .expect("hashes")
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
-    async fn atomic_review_claim_rejects_concurrent_accept_or_deny() {
+    async fn in_process_review_claim_blocks_concurrent_clicks_and_releases_on_drop() {
         let (moderator, _port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
         moderator.store.records.lock().await.insert(
             "case-claimed".to_string(),
@@ -5737,7 +5807,7 @@ mod tests {
                 category: "scam".to_string(),
                 confidence: 0.75,
                 reason: "Scam".to_string(),
-                action: "accept_in_progress".to_string(),
+                action: "proposed".to_string(),
                 timeout_minutes: Some(1440),
                 trigger_type: Some("account_takeover".to_string()),
                 wave_messages: vec![(10, 9992)],
@@ -5746,17 +5816,87 @@ mod tests {
                 matched_hash_id: None,
             },
         );
+        let guard = moderator
+            .try_claim_review("case-claimed")
+            .expect("initial claim");
         assert_eq!(
             moderator.accept_case("case-claimed", 777).await,
-            ReviewOutcome::AlreadyHandled
+            ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string())
         );
         assert_eq!(
             moderator.ban_case("case-claimed", 777).await,
-            ReviewOutcome::AlreadyHandled
+            ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string())
         );
         assert_eq!(
             moderator.deny_case("case-claimed", 777, "nein").await,
-            ReviewOutcome::AlreadyHandled
+            ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string())
+        );
+        drop(guard);
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-claimed")
+                .await
+                .expect("case")
+                .action,
+            "proposed"
+        );
+        let accepted = moderator.accept_case("case-claimed", 777).await;
+        assert!(matches!(accepted, ReviewOutcome::Done(ref text) if text.contains("Timeout gesetzt")));
+    }
+
+    #[tokio::test]
+    async fn failed_resolve_reports_real_outcome_and_keeps_case_retryable() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        moderator.store.records.lock().await.insert(
+            "case-resolve-fail".to_string(),
+            CaseRecord {
+                case_id: "case-resolve-fail".to_string(),
+                guild_id: 1,
+                channel_id: 10,
+                message_id: 9993,
+                user_id: 993,
+                user_tag: "user-993".to_string(),
+                category: "scam".to_string(),
+                confidence: 0.75,
+                reason: "Scam".to_string(),
+                action: "proposed".to_string(),
+                timeout_minutes: Some(1440),
+                trigger_type: Some("account_takeover".to_string()),
+                wave_messages: vec![(10, 9993)],
+                image_urls: Vec::new(),
+                mod_review_message_id: Some(93),
+                matched_hash_id: None,
+            },
+        );
+
+        moderator.store.fail_resolve.store(true, Ordering::Relaxed);
+        let first = moderator.accept_case("case-resolve-fail", 777).await;
+        assert!(
+            matches!(first, ReviewOutcome::Done(ref text) if text.contains("Fall-Status konnte nicht gespeichert werden"))
+        );
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-resolve-fail")
+                .await
+                .expect("case")
+                .action,
+            "proposed"
+        );
+
+        moderator.store.fail_resolve.store(false, Ordering::Relaxed);
+        let retry = moderator.accept_case("case-resolve-fail", 777).await;
+        assert!(matches!(retry, ReviewOutcome::Done(ref text) if text.contains("Timeout gesetzt")));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-resolve-fail")
+                .await
+                .expect("case")
+                .action,
+            "accepted"
         );
     }
 }

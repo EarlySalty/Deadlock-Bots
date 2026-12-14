@@ -206,48 +206,11 @@ impl ModerationStore {
         }
     }
 
-    pub async fn claim_case_for_review(
-        &self,
-        case_id: &str,
-        pending_action: &str,
-    ) -> Result<bool, String> {
-        match sqlx::query(
-            r#"
-            UPDATE moderation.ai_moderation_cases
-            SET action = $1
-            WHERE case_id = $2
-              AND COALESCE(action, '') NOT IN (
-                  'accepted',
-                  'denied',
-                  'banned',
-                  'timeout_reversed',
-                  'unbanned',
-                  'accept_in_progress',
-                  'ban_in_progress',
-                  'deny_in_progress',
-                  'untimeout_pending_hash_revoke',
-                  'unban_pending_hash_revoke'
-              )
-            "#,
-        )
-        .bind(pending_action)
-        .bind(case_id)
-        .execute(&self.pool)
-        .await
-        {
-            Ok(done) => Ok(done.rows_affected() > 0),
-            Err(err) => {
-                tracing::warn!(%err, case_id, pending_action, "Moderation: Case-Claim fehlgeschlagen");
-                Err(err.to_string())
-            }
-        }
-    }
-
-    pub async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) {
+    pub async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool {
         let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return;
+            return false;
         };
-        if let Err(err) = sqlx::query!(
+        match sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET action = $1, mod_id = $2, mod_action_at = now()
@@ -260,17 +223,21 @@ impl ModerationStore {
         .execute(&self.pool)
         .await
         {
-            tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
+                false
+            }
         }
     }
 
     /// Wie `resolve_case`, aber mit Pflicht-Begründung (`mod_deny_reason`) -
     /// für den Deny-Flow (Original: `_mark_case_denied_sync`).
-    pub async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) {
+    pub async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool {
         let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return;
+            return false;
         };
-        if let Err(err) = sqlx::query!(
+        match sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET action = 'denied',
@@ -286,7 +253,11 @@ impl ModerationStore {
         .execute(&self.pool)
         .await
         {
-            tracing::warn!(%err, case_id, "Moderation: Case-Deny konnte nicht gespeichert werden");
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, case_id, "Moderation: Case-Deny konnte nicht gespeichert werden");
+                false
+            }
         }
     }
 
