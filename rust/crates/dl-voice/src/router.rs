@@ -22,12 +22,13 @@ use std::{
 use chrono::Utc;
 use dl_central_db::kv;
 use dl_discord::{
-    BridgeAttachment, BridgeInteraction, BridgeReply, Dispatcher, InteractionHandler,
+    BridgeAttachment, BridgeInteraction, BridgeReply, Dispatcher, GatewayEvent, InteractionHandler,
     InteractionRouter, VoiceEvent,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::db::u64_to_i64;
 use crate::router_feedback::{
@@ -370,6 +371,18 @@ pub fn auto_move_skip_reason(
         return Some("left_router");
     }
     (router_members != [user_id]).then_some("not_alone")
+}
+
+fn recovery_groups(members: &[u64]) -> Vec<&[u64]> {
+    let group_count = members.len().div_ceil(MAX_LANE_MEMBERS);
+    let mut rest = members;
+    (0..group_count)
+        .map(|index| {
+            let (group, remaining) = rest.split_at(rest.len().div_ceil(group_count - index));
+            rest = remaining;
+            group
+        })
+        .collect()
 }
 
 fn log_auto_move_decision(
@@ -931,6 +944,7 @@ pub struct LaneRouter {
     pub port: Arc<dyn RouterPort>,
     pub engine: Arc<TempVoiceEngine>,
     pub analyzer: Option<Arc<dl_activity::analyzer::ActivityAnalyzer>>,
+    recovery_runs: tokio::sync::Mutex<HashMap<u64, u64>>,
     spawn_history: tokio::sync::Mutex<HashMap<u64, Vec<Instant>>>,
     auto_move: RouterAutoMoveConfig,
     auto_move_entries: tokio::sync::Mutex<HashMap<(u64, u64), Instant>>,
@@ -977,6 +991,7 @@ impl LaneRouter {
             port,
             engine,
             analyzer,
+            recovery_runs: tokio::sync::Mutex::new(HashMap::new()),
             spawn_history: tokio::sync::Mutex::new(HashMap::new()),
             auto_move,
             auto_move_entries: tokio::sync::Mutex::new(HashMap::new()),
@@ -1375,21 +1390,176 @@ impl LaneRouter {
         });
     }
 
-    /// Nach einem Neustart gibt es für alle, die schon im Router-VC sitzen, nie
-    /// wieder ein Join-Event. Ohne diesen Anstoß säßen sie dort bis zum
-    /// nächsten eigenen Kanalwechsel fest.
+    pub fn spawn_outage_recovery(
+        self: &Arc<Self>,
+        dispatcher: &Dispatcher,
+        guild_id: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut events = dispatcher.subscribe_gateway();
+        let router = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(GatewayEvent::GuildReloaded { guild_id: reloaded })
+                        if reloaded == guild_id =>
+                    {
+                        router.prime_auto_move(guild_id).await;
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, guild_id, "Router: Gateway-Events verpasst");
+                        router.prime_auto_move(guild_id).await;
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
     pub async fn prime_auto_move(self: &Arc<Self>, guild_id: u64) {
         let waiting = self.port.channel_members(guild_id, ROUTER_VC_ID).await;
+        let run = self.start_recovery_run(guild_id).await;
         if waiting.is_empty() {
             return;
         }
+        if !self.auto_move.enabled {
+            for user_id in waiting {
+                log_auto_move_decision(guild_id, user_id, None, "skipped", "disabled");
+            }
+            return;
+        }
+        self.cancel_auto_move_timers(guild_id, &waiting).await;
         tracing::info!(
             guild_id,
             wartende = waiting.len(),
             "Router: Auto-Move nach Neustart nachgezogen"
         );
-        for user_id in waiting {
-            self.arm_auto_move(guild_id, user_id).await;
+        let router = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(router.auto_move.delay).await;
+            if router.is_current_recovery_run(guild_id, run).await {
+                router.recover_waiting_members(guild_id, &waiting).await;
+            }
+        });
+    }
+
+    async fn start_recovery_run(&self, guild_id: u64) -> u64 {
+        let mut runs = self.recovery_runs.lock().await;
+        let run = runs.entry(guild_id).or_default();
+        *run += 1;
+        *run
+    }
+
+    async fn is_current_recovery_run(&self, guild_id: u64, run: u64) -> bool {
+        self.recovery_runs.lock().await.get(&guild_id) == Some(&run)
+    }
+
+    async fn cancel_auto_move_timers(&self, guild_id: u64, user_ids: &[u64]) {
+        let mut entries = self.auto_move_entries.lock().await;
+        for user_id in user_ids {
+            entries.remove(&(guild_id, *user_id));
+        }
+    }
+
+    async fn recover_waiting_members(&self, guild_id: u64, waiting: &[u64]) {
+        let present = self.port.channel_members(guild_id, ROUTER_VC_ID).await;
+        let (mut remaining, left): (Vec<u64>, Vec<u64>) = waiting
+            .iter()
+            .copied()
+            .partition(|user_id| present.contains(user_id));
+        for user_id in left {
+            log_auto_move_decision(guild_id, user_id, None, "skipped", "left_router");
+        }
+        self.cancel_auto_move_timers(guild_id, &remaining).await;
+        if let [user_id] = remaining[..] {
+            self.run_auto_move(guild_id, user_id).await;
+            return;
+        }
+        remaining.sort_unstable();
+        for group in recovery_groups(&remaining) {
+            self.move_recovery_group(guild_id, group).await;
+        }
+    }
+
+    async fn move_recovery_group(&self, guild_id: u64, group: &[u64]) {
+        let Some((owner_id, lane_id)) = self.create_recovery_lane(guild_id, group).await else {
+            return;
+        };
+        for user_id in group.iter().copied().filter(|id| *id != owner_id) {
+            self.move_recovered_member(guild_id, user_id, lane_id).await;
+        }
+    }
+
+    async fn create_recovery_lane(&self, guild_id: u64, group: &[u64]) -> Option<(u64, u64)> {
+        for owner_id in self.recovery_owner_candidates(group).await {
+            match self
+                .engine
+                .create_router_lane_for_group(
+                    guild_id,
+                    owner_id,
+                    ROUTER_FALLBACK_MODE,
+                    ROUTER_VC_ID,
+                )
+                .await
+            {
+                Ok(Some(lane_id)) => {
+                    log_auto_move_decision(
+                        guild_id,
+                        owner_id,
+                        Some(lane_id),
+                        "moved",
+                        "group_new_lane",
+                    );
+                    return Some((owner_id, lane_id));
+                }
+                Ok(None) => log_auto_move_decision(
+                    guild_id,
+                    owner_id,
+                    None,
+                    "skipped",
+                    "state_changed_or_create_busy",
+                ),
+                Err(err) => {
+                    log_auto_move_error(guild_id, owner_id, None, "group_create_lane_failed", &err)
+                }
+            }
+        }
+        None
+    }
+
+    async fn recovery_owner_candidates(&self, group: &[u64]) -> Vec<u64> {
+        let mut preferred = Vec::with_capacity(group.len());
+        let mut conflicting = Vec::new();
+        for owner_id in group.iter().copied() {
+            let has_conflict = match self.engine.store.list_bans(owner_id).await {
+                Ok(bans) => bans.iter().any(|banned_id| group.contains(banned_id)),
+                Err(err) => {
+                    tracing::warn!(%err, owner_id, "Router: Bannliste für Gruppen-Lane nicht lesbar");
+                    true
+                }
+            };
+            if has_conflict {
+                conflicting.push(owner_id);
+            } else {
+                preferred.push(owner_id);
+            }
+        }
+        preferred.extend(conflicting);
+        preferred
+    }
+
+    async fn move_recovered_member(&self, guild_id: u64, user_id: u64, lane_id: u64) {
+        if self.port.member_voice_channel(guild_id, user_id).await != Some(ROUTER_VC_ID) {
+            log_auto_move_decision(guild_id, user_id, Some(lane_id), "skipped", "left_router");
+            return;
+        }
+        match self.port.move_member(guild_id, user_id, lane_id).await {
+            Ok(()) => {
+                log_auto_move_decision(guild_id, user_id, Some(lane_id), "moved", "group_new_lane")
+            }
+            Err(err) => {
+                log_auto_move_error(guild_id, user_id, Some(lane_id), "group_move_failed", &err)
+            }
         }
     }
 
@@ -2862,10 +3032,27 @@ mod tests {
         }
     }
 
-    struct NoopLanePort;
+    #[derive(Default)]
+    struct NoopLanePort {
+        voice: Option<Arc<LobbyFillMockPort>>,
+    }
 
     #[async_trait::async_trait]
     impl crate::tempvoice::LanePort for NoopLanePort {
+        async fn guild_voice_snapshot(
+            &self,
+            guild_id: u64,
+        ) -> Option<dl_discord::voice_cache::GuildVoiceSnapshot> {
+            let voice = self.voice.as_ref()?;
+            Some(dl_discord::voice_cache::GuildVoiceSnapshot {
+                guild_id,
+                generation: 1,
+                observed_at: Utc::now(),
+                channels: HashMap::new(),
+                members: voice.voice_channels.lock().expect("vc").clone(),
+                observations: HashMap::new(),
+            })
+        }
         async fn create_voice_channel(
             &self,
             _guild_id: u64,
@@ -2873,7 +3060,10 @@ mod tests {
             _name: &str,
             _user_limit: i64,
         ) -> Result<u64, String> {
-            Ok(1)
+            match &self.voice {
+                Some(voice) => Ok(voice.record_created_lane()),
+                None => Ok(1),
+            }
         }
         async fn create_restricted_voice_channel(
             &self,
@@ -2889,12 +3079,15 @@ mod tests {
         }
         async fn move_member(
             &self,
-            _guild_id: u64,
-            _user_id: u64,
-            _channel_id: u64,
+            guild_id: u64,
+            user_id: u64,
+            channel_id: u64,
             _reason: &str,
         ) -> Result<(), String> {
-            Ok(())
+            match &self.voice {
+                Some(voice) => voice.move_member(guild_id, user_id, channel_id).await,
+                None => Ok(()),
+            }
         }
         async fn rename_channel(
             &self,
@@ -3010,8 +3203,11 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
-        async fn member_voice_channel(&self, _guild_id: u64, _user_id: u64) -> Option<u64> {
-            None
+        async fn member_voice_channel(&self, guild_id: u64, user_id: u64) -> Option<u64> {
+            match &self.voice {
+                Some(voice) => voice.member_voice_channel(guild_id, user_id).await,
+                None => None,
+            }
         }
         async fn member_role_names(&self, _guild_id: u64, _user_id: u64) -> Vec<String> {
             Vec::new()
@@ -3048,6 +3244,10 @@ mod tests {
     }
 
     fn test_engine(pool: sqlx::PgPool) -> Arc<TempVoiceEngine> {
+        test_engine_with_port(pool, NoopLanePort::default())
+    }
+
+    fn test_engine_with_port(pool: sqlx::PgPool, port: NoopLanePort) -> Arc<TempVoiceEngine> {
         TempVoiceEngine::new(
             crate::tempvoice::TempVoiceConfig {
                 empty_lane_grace_seconds: 300,
@@ -3060,7 +3260,7 @@ mod tests {
                 staging_rules: HashMap::new(),
             },
             crate::tempvoice::TempVoiceStore::new(pool),
-            Arc::new(NoopLanePort),
+            Arc::new(port),
         )
     }
 
@@ -4129,9 +4329,31 @@ mod tests {
         snapshots: StdMutex<Vec<RouterLaneSnapshot>>,
         voice_channels: StdMutex<HashMap<u64, u64>>,
         moves: StdMutex<Vec<(u64, u64)>>,
+        failing_moves: StdMutex<HashSet<u64>>,
+        created_lanes: StdMutex<Vec<u64>>,
         feedback_dms: StdMutex<Vec<(u64, Value)>>,
         intro_dms: StdMutex<Vec<(u64, Value)>>,
         forwards: StdMutex<Vec<(u64, String)>>,
+    }
+
+    impl LobbyFillMockPort {
+        fn record_created_lane(&self) -> u64 {
+            let mut lanes = self.created_lanes.lock().expect("lanes");
+            let lane_id = 9000 + lanes.len() as u64;
+            lanes.push(lane_id);
+            lane_id
+        }
+
+        fn created_lanes(&self) -> Vec<u64> {
+            self.created_lanes.lock().expect("lanes").clone()
+        }
+
+        fn seat_in_router(&self, user_ids: &[u64]) {
+            let mut voice = self.voice_channels.lock().expect("vc");
+            for user_id in user_ids {
+                voice.insert(*user_id, ROUTER_VC_ID);
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -4176,6 +4398,14 @@ mod tests {
             user_id: u64,
             channel_id: u64,
         ) -> Result<(), String> {
+            if self
+                .failing_moves
+                .lock()
+                .expect("failing")
+                .contains(&user_id)
+            {
+                return Err("move rejected".to_string());
+            }
             self.moves
                 .lock()
                 .expect("moves")
@@ -4553,5 +4783,169 @@ mod tests {
         let lanes = engine.store.all_lanes().await.expect("lanes");
         assert_eq!(lanes.len(), 2);
         assert!(lanes.iter().any(|l| l.owner_id == 42));
+    }
+
+    struct RecoverySetup {
+        _db: dl_central_db::testing::TestDb,
+        port: Arc<LobbyFillMockPort>,
+        engine: Arc<TempVoiceEngine>,
+        router: Arc<LaneRouter>,
+    }
+
+    async fn recovery_setup(waiting: &[u64], delay: Duration) -> RecoverySetup {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(LobbyFillMockPort::default());
+        port.seat_in_router(waiting);
+        let engine = test_engine_with_port(
+            pool.clone(),
+            NoopLanePort {
+                voice: Some(port.clone()),
+            },
+        );
+        let router = LaneRouter::new_with_auto_move(
+            pool,
+            port.clone(),
+            engine.clone(),
+            None,
+            RouterAutoMoveConfig {
+                enabled: true,
+                delay,
+            },
+        );
+        RecoverySetup {
+            _db: db,
+            port,
+            engine,
+            router,
+        }
+    }
+
+    async fn wait_until_router_holds(port: &LobbyFillMockPort, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while port.channel_members(1, ROUTER_VC_ID).await.len() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("router channel did not reach the expected size");
+    }
+
+    #[test]
+    fn recovery_groups_are_balanced_and_bounded() {
+        let sizes = |count: u64| {
+            let members: Vec<u64> = (0..count).collect();
+            recovery_groups(&members)
+                .iter()
+                .map(|group| group.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(sizes(0).is_empty());
+        assert_eq!(sizes(6), vec![6]);
+        assert_eq!(sizes(7), vec![4, 3]);
+        assert_eq!(sizes(13), vec![5, 4, 4]);
+    }
+
+    #[tokio::test]
+    async fn four_stranded_members_move_together_into_one_new_lane() {
+        let setup = recovery_setup(&[11, 12, 13, 14], Duration::from_millis(20)).await;
+        register_existing_lane(&setup.engine, 8400, 10, "casual").await;
+        let mut preset = default_preset_for_mode(11, "casual");
+        preset.limit = 2;
+        setup
+            .engine
+            .store
+            .save_default_preset(preset)
+            .await
+            .expect("preset");
+
+        setup.router.prime_auto_move(1).await;
+        wait_until_router_holds(&setup.port, 0).await;
+
+        assert_eq!(setup.port.created_lanes(), vec![9000]);
+        assert_eq!(setup.port.channel_members(1, 9000).await.len(), 4);
+        let lanes = setup.engine.store.all_lanes().await.expect("lanes");
+        assert!(lanes
+            .iter()
+            .any(|lane| lane.channel_id == 9000 && lane.owner_id == 11));
+        assert_eq!(setup.engine.lane_mode(9000).await, Some("casual"));
+    }
+
+    #[tokio::test]
+    async fn seven_stranded_members_split_into_two_lanes() {
+        let setup = recovery_setup(&[11, 12, 13, 14, 15, 16, 17], Duration::from_millis(20)).await;
+
+        setup.router.prime_auto_move(1).await;
+        wait_until_router_holds(&setup.port, 0).await;
+
+        assert_eq!(setup.port.created_lanes(), vec![9000, 9001]);
+        assert_eq!(setup.port.channel_members(1, 9000).await.len(), 4);
+        assert_eq!(setup.port.channel_members(1, 9001).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_moves_do_not_abort_the_group() {
+        let setup = recovery_setup(&[11, 12, 13, 14], Duration::ZERO).await;
+        *setup.port.failing_moves.lock().expect("failing") = HashSet::from([11, 13]);
+
+        setup
+            .router
+            .recover_waiting_members(1, &[11, 12, 13, 14])
+            .await;
+
+        let mut moved = setup.port.channel_members(1, 9001).await;
+        moved.sort_unstable();
+        assert_eq!(moved, vec![12, 14]);
+        let lanes = setup.engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(
+            lanes.iter().map(|lane| lane.channel_id).collect::<Vec<_>>(),
+            vec![9001]
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_prefers_an_owner_without_bans_against_the_group() {
+        let setup = recovery_setup(&[11, 12], Duration::ZERO).await;
+        setup.engine.store.add_ban(11, 12).await.expect("ban");
+
+        setup.router.recover_waiting_members(1, &[11, 12]).await;
+
+        let lanes = setup.engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].owner_id, 12);
+    }
+
+    #[tokio::test]
+    async fn no_lane_is_created_when_everyone_left_before_recovery() {
+        let setup = recovery_setup(&[], Duration::ZERO).await;
+
+        setup.router.recover_waiting_members(1, &[11, 12]).await;
+        setup.router.move_recovery_group(1, &[11, 12]).await;
+
+        assert!(setup.port.created_lanes().is_empty());
+        assert!(setup.port.moves.lock().expect("moves").is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_guild_reload_recovers_but_cache_ready_alone_does_not() {
+        let setup = recovery_setup(&[11, 12], Duration::from_millis(20)).await;
+        let dispatcher = dl_discord::Dispatcher::new();
+        let listener = setup.router.spawn_outage_recovery(&dispatcher, 1);
+
+        dispatcher.publish_gateway(GatewayEvent::CacheReady { guild_ids: vec![1] });
+        dispatcher.publish_gateway(GatewayEvent::GuildReloaded { guild_id: 2 });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(setup.port.created_lanes().is_empty());
+
+        dispatcher.publish_gateway(GatewayEvent::GuildReloaded { guild_id: 1 });
+        wait_until_router_holds(&setup.port, 0).await;
+        setup.port.seat_in_router(&[21, 22, 23]);
+        dispatcher.publish_gateway(GatewayEvent::GuildReloaded { guild_id: 1 });
+        wait_until_router_holds(&setup.port, 0).await;
+
+        assert_eq!(setup.port.created_lanes(), vec![9000, 9001]);
+        listener.abort();
     }
 }

@@ -55,7 +55,7 @@ pub fn spawn_vanity_snapshots(
                         Ok(dl_discord::GatewayEvent::CacheReady { guild_ids }) => {
                             guilds.extend(guild_ids);
                         }
-                        Ok(dl_discord::GatewayEvent::Ready { .. }) => {}
+                        Ok(dl_discord::GatewayEvent::Ready { .. } | dl_discord::GatewayEvent::GuildReloaded { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             tracing::warn!(missed, "Vanity-Snapshot Gateway-Events verpasst");
                         }
@@ -94,7 +94,7 @@ pub fn spawn_member_directory_sweep(
                             guilds.extend(guild_ids);
                             run_directory_sweeps(&pool, &client, &token, &guilds).await;
                         }
-                        Ok(dl_discord::GatewayEvent::Ready { .. }) => {}
+                        Ok(dl_discord::GatewayEvent::Ready { .. } | dl_discord::GatewayEvent::GuildReloaded { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             tracing::warn!(missed, "Member-Directory Gateway-Events verpasst");
                         }

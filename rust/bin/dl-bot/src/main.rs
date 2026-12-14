@@ -436,7 +436,10 @@ async fn wait_for_gateway_cache_ready(
                     return;
                 }
             }
-            Ok(dl_discord::GatewayEvent::Ready { .. }) => continue,
+            Ok(
+                dl_discord::GatewayEvent::Ready { .. }
+                | dl_discord::GatewayEvent::GuildReloaded { .. },
+            ) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
@@ -2217,21 +2220,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .await;
             tempvoice_interface_ready.refresh_all_interfaces().await;
         });
-        // Wer beim Neustart schon im Router-VC saß, bekommt kein Join-Event
-        // mehr; ohne diesen Anstoß wartet er dort ewig.
-        let mut auto_move_cache_ready = dispatcher.subscribe_gateway();
-        let router_after_restart = lane_router.clone();
-        tokio::spawn(async move {
-            wait_for_gateway_cache_ready(
-                &mut auto_move_cache_ready,
-                dl_voice::router::ROUTER_GUILD_ID,
-                "router_auto_move",
-            )
-            .await;
-            router_after_restart
-                .prime_auto_move(dl_voice::router::ROUTER_GUILD_ID)
-                .await;
-        });
+        let _router_outage_recovery =
+            lane_router.spawn_outage_recovery(&dispatcher, dl_voice::router::ROUTER_GUILD_ID);
         dl_bridges::steam::spawn_panel_restore(
             steam_client.clone(),
             central_pool.clone(),

@@ -227,6 +227,7 @@ impl TempVoiceEngine {
                     self.reconcile_lanes().await;
                 }
             }
+            GatewayEvent::GuildReloaded { .. } => {}
         }
     }
 

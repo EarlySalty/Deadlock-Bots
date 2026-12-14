@@ -281,7 +281,7 @@ pub fn spawn(live_dot: Arc<LiveDot>, dispatcher: &Dispatcher) -> tokio::task::Jo
                     Ok(GatewayEvent::CacheReady { .. }) | Err(RecvError::Lagged(_)) => {
                         live_dot.reconcile().await
                     }
-                    Ok(GatewayEvent::Ready { .. }) => {}
+                    Ok(GatewayEvent::Ready { .. } | GatewayEvent::GuildReloaded { .. }) => {}
                     Err(RecvError::Closed) => break,
                 },
                 _ = tick.tick() => live_dot.reconcile().await,
