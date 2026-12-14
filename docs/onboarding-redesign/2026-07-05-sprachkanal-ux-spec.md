@@ -58,10 +58,10 @@ Wenn dir Mitspieler fehlen: „Mitspieler finden" postet dein Gesuch in <#152276
 
 [Anleitung Titel] **🎙️ So funktionieren unsere Voice-Lanes**
 [Anleitung Body]
-Bei uns joinst du nicht in volle Kanäle — du bekommst deine eigene Lane:
+So kommst du zu deiner Runde:
 1. Join ➕Deadlock Router oder klick unten einen Modus-Button. Beim **ersten Mal** wählst du, was du spielen willst (Casual, Ranked, Street Brawl) — der Bot merkt sich das als deinen Standard.
-2. **Ab dann** geht's beim Router-Join sofort in deine eigene Lane — ohne Extra-Klick. Standard ändern? ⚙️ Voreinstellungen, jederzeit, auch ohne in einer Voice zu sein.
-3. Deine Lane gehört dir: Name, Limit, Kick — alles über „Lane verwalten" steuerbar.
+2. **Ab dann** geht's beim Router-Join ohne Extra-Klick weiter: Meistens landest du in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst. Standard ändern? ⚙️ Voreinstellungen, jederzeit, auch ohne in einer Voice zu sein.
+3. Eine eigene Lane gehört dir: Name, Limit, Kick — alles über „Lane verwalten" steuerbar.
 4. Mitspieler findest du über „Mitspieler finden" — oder lass dich mit 🔔 benachrichtigen, sobald ein passendes Gesuch reinkommt.
 [Anleitung Button] 📖 Ausführliche Anleitung
 [Detail-Anleitung zusätzlich:] Abschnitt ⚙️ erklärt: erste Modus-Wahl = Standard; Ansehen/Ändern/Löschen im ⚙️-Menü; Name & Limit wirken auf jede neue Lane; „Auf aktuelle Lane anwenden", wenn du in deiner Lane sitzt.
