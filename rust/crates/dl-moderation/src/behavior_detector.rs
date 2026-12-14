@@ -386,6 +386,23 @@ impl BehaviorDetector {
         *entry
     }
 
+    pub async fn recent_message_count(&self, user_id: u64, window_seconds: i64) -> u64 {
+        let history = self.history.lock().await;
+        let Some(messages) = history.get(&user_id) else {
+            return 0;
+        };
+        let now = messages
+            .iter()
+            .map(|message| message.created_at)
+            .max()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let cutoff = now - window_seconds;
+        messages
+            .iter()
+            .filter(|message| message.created_at >= cutoff)
+            .count() as u64
+    }
+
     pub async fn clear_user_after_moderator_reversal(&self, user_id: u64) {
         self.history.lock().await.remove(&user_id);
         self.active.lock().await.remove(&user_id);

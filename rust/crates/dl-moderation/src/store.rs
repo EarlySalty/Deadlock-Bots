@@ -339,6 +339,7 @@ impl ModerationStore {
         &self,
         guild_id: u64,
         user_id: u64,
+        recent_wave_messages: u64,
     ) -> MemberTrustProfile {
         let (Some(guild_id_i64), Some(user_id_i64)) = (
             discord_id_to_i64(guild_id, "guild_id"),
@@ -346,6 +347,7 @@ impl ModerationStore {
         ) else {
             return MemberTrustProfile::unknown();
         };
+        let wave_messages_i64 = i64::try_from(recent_wave_messages).unwrap_or(i64::MAX);
         let result = sqlx::query(
             r#"
             SELECT
@@ -357,11 +359,33 @@ impl ModerationStore {
                 ) AS privacy_hidden,
                 GREATEST(
                     COALESCE((SELECT total_messages FROM activity.text_stats WHERE user_id = $2), 0),
+                    (
+                        SELECT COUNT(*)
+                        FROM activity.message_metadata_events
+                        WHERE guild_id = $1
+                          AND user_id = $2
+                          AND occurred_at < now() - interval '2 minutes'
+                    ),
                     COALESCE((
                         SELECT CASE
-                            WHEN (first_message_at IS NOT NULL AND first_message_at > now() - interval '10 minutes')
-                              OR (last_message_at IS NOT NULL AND last_message_at >= now() - interval '10 minutes')
+                            WHEN first_message_at IS NOT NULL
+                                 AND first_message_at >= now() - interval '2 minutes'
                                 THEN 0
+                            WHEN last_message_at IS NOT NULL
+                                 AND last_message_at >= now() - interval '2 minutes'
+                                THEN GREATEST(
+                                    COALESCE(message_count, 0) - GREATEST(
+                                        (
+                                            SELECT COUNT(*)
+                                            FROM activity.message_metadata_events
+                                            WHERE guild_id = $1
+                                              AND user_id = $2
+                                              AND occurred_at >= now() - interval '2 minutes'
+                                        ),
+                                        $3::bigint
+                                    ),
+                                    0
+                                )
                             ELSE COALESCE(message_count, 0)
                         END
                         FROM activity.message_activity
@@ -400,6 +424,7 @@ impl ModerationStore {
         )
         .bind(guild_id_i64)
         .bind(user_id_i64)
+        .bind(wave_messages_i64)
         .fetch_one(&self.pool)
         .await;
 
