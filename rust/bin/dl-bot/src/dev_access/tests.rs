@@ -849,7 +849,10 @@ fn api_key_id_comes_from_the_token_prefix() {
         super::adapters::api_key_id(&["tskey", "api", "kExample", "secret"].join("-")),
         Some("kExample")
     );
-    assert_eq!(super::adapters::api_key_id(&["tskey", "auth", "x", "y"].join("-")), None);
+    assert_eq!(
+        super::adapters::api_key_id(&["tskey", "auth", "x", "y"].join("-")),
+        None
+    );
     assert_eq!(super::adapters::api_key_id("tskey-api-"), None);
 }
 
