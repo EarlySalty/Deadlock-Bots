@@ -379,32 +379,28 @@ impl AdaptiveLanes {
         // Sortierung liest den Rang seit dem Ein-Kategorie-Umbau aus dem Namen.
     }
 
-    /// Anfänger beim Staging-Join umleiten (wie `maybe_route_new_player`):
-    /// true = umgeleitet, der normale Join-to-create-Flow entfällt.
-    pub async fn maybe_route_new_player(
+    pub async fn new_player_candidates(
         &self,
         guild_id: u64,
         user_id: u64,
         staging_id: u64,
-    ) -> bool {
+    ) -> Vec<u64> {
         if !ELIGIBLE_STAGING_IDS.contains(&staging_id) {
-            return false;
+            return Vec::new();
         }
-        let now = chrono::Utc::now().timestamp();
         {
             let routed = self.routed_at.lock().await;
             if routed.contains_key(&user_id) {
-                return false;
+                return Vec::new();
             }
         }
         let roles = self.port.member_role_pairs(guild_id, user_id).await;
         let Some(rank) = resolve_new_player_rank(&roles) else {
-            return false;
+            return Vec::new();
         };
         if rank > NP_MAX_RANK_VALUE {
-            return false;
+            return Vec::new();
         }
-        // Ziel: vollste verwaltete Lane unter der Schwelle (Anker zählt mit)
         let channels = self
             .port
             .category_channels(guild_id, NEW_PLAYER_CATEGORY_ID)
@@ -417,21 +413,22 @@ impl AdaptiveLanes {
                         .is_some()
             })
             .collect();
-        if candidates.is_empty() {
-            return false; // kein Platz → normaler Flow (wie Original-Fallback)
-        }
         candidates.sort_by_key(|(id, _, members, position)| {
             (std::cmp::Reverse(*members), *position, *id)
         });
-        let target = candidates[0].0;
+        candidates.into_iter().map(|(id, ..)| *id).collect()
+    }
+
+    pub async fn route_new_player(&self, guild_id: u64, user_id: u64, lane_id: u64) -> bool {
         if self
             .port
-            .move_member(guild_id, user_id, target)
+            .move_member(guild_id, user_id, lane_id)
             .await
             .is_err()
         {
             return false;
         }
+        let now = chrono::Utc::now().timestamp();
         self.routed_at.lock().await.insert(user_id, now);
         self.sync_new_player(guild_id).await;
         true
@@ -667,7 +664,7 @@ pub fn spawn(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
@@ -687,7 +684,8 @@ mod tests {
         copied_anchor: AnchorAttrs,
     }
 
-    struct MockAdaptivePort {
+    pub(crate) struct MockAdaptivePort {
+        roles: Vec<(u64, String)>,
         channels: StdMutex<Vec<(u64, String, usize, i64)>>,
         anchor_attrs: HashMap<u64, AnchorAttrs>,
         create_results: StdMutex<Vec<Result<u64, String>>>,
@@ -699,8 +697,9 @@ mod tests {
     }
 
     impl MockAdaptivePort {
-        fn new(channels: Vec<(u64, String, usize, i64)>) -> Self {
+        pub(crate) fn new(channels: Vec<(u64, String, usize, i64)>) -> Self {
             Self {
+                roles: Vec::new(),
                 channels: StdMutex::new(channels),
                 anchor_attrs: HashMap::new(),
                 create_results: StdMutex::new(Vec::new()),
@@ -710,6 +709,11 @@ mod tests {
                 rename_calls: StdMutex::new(Vec::new()),
                 delete_calls: StdMutex::new(Vec::new()),
             }
+        }
+
+        pub(crate) fn with_roles(mut self, roles: Vec<(u64, String)>) -> Self {
+            self.roles = roles;
+            self
         }
 
         fn with_anchor_attrs(mut self, anchor_id: u64, attrs: AnchorAttrs) -> Self {
@@ -734,7 +738,7 @@ mod tests {
         }
 
         async fn member_role_pairs(&self, _guild_id: u64, _user_id: u64) -> Vec<(u64, String)> {
-            Vec::new()
+            self.roles.clone()
         }
 
         async fn move_member(

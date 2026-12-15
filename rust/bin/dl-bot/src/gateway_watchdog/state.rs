@@ -239,7 +239,7 @@ impl<P: HeartbeatProbe, S: OutageStore, M: Mailer> Watchdog<P, S, M> {
         let due = outage.alerted_at.is_none() && lasted >= seconds(self.config.alert_after_seconds);
         due.then(|| {
             outage_message(
-                self.config.alert_after_seconds,
+                u64::try_from(lasted.num_seconds()).unwrap_or(0),
                 self.config.restart_after_seconds,
             )
         })

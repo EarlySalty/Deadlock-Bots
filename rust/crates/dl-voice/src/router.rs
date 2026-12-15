@@ -13,7 +13,7 @@
 //! behandelt einen fehlenden Hook identisch (kein Reroute).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -373,16 +373,55 @@ pub fn auto_move_skip_reason(
     (router_members != [user_id]).then_some("not_alone")
 }
 
-fn recovery_groups(members: &[u64]) -> Vec<&[u64]> {
-    let group_count = members.len().div_ceil(MAX_LANE_MEMBERS);
-    let mut rest = members;
-    (0..group_count)
+fn recovery_groups(members: &[u64], conflicts: &HashSet<(u64, u64)>) -> Vec<Vec<u64>> {
+    let planned = members.len().div_ceil(MAX_LANE_MEMBERS);
+    let mut rest = members.len();
+    let capacities: Vec<usize> = (0..planned)
         .map(|index| {
-            let (group, remaining) = rest.split_at(rest.len().div_ceil(group_count - index));
-            rest = remaining;
-            group
+            let capacity = rest.div_ceil(planned - index);
+            rest -= capacity;
+            capacity
         })
-        .collect()
+        .collect();
+    let mut groups: Vec<Vec<u64>> = Vec::with_capacity(planned);
+    for &member in members {
+        let admits = |group: &Vec<u64>| {
+            group
+                .iter()
+                .all(|other| !conflicts.contains(&(member, *other)))
+        };
+        let slot = groups
+            .iter()
+            .zip(&capacities)
+            .position(|(group, capacity)| group.len() < *capacity && admits(group))
+            .or_else(|| {
+                (groups.len() >= planned)
+                    .then(|| {
+                        groups
+                            .iter()
+                            .position(|group| group.len() < MAX_LANE_MEMBERS && admits(group))
+                    })
+                    .flatten()
+            });
+        match slot {
+            Some(index) => groups[index].push(member),
+            None => groups.push(vec![member]),
+        }
+    }
+    groups
+}
+
+pub(crate) async fn load_exclusions(
+    pool: &PgPool,
+    user_id: u64,
+    owner_ids: &[u64],
+    member_ids: &[u64],
+) -> Result<HashSet<u64>, String> {
+    let mut blocked = load_lobby_db_signals(pool, user_id, owner_ids, member_ids)
+        .await?
+        .blocked_users;
+    blocked.extend(crate::voice_pair_guard::counterpart(user_id));
+    Ok(blocked)
 }
 
 fn log_auto_move_decision(
@@ -1476,9 +1515,28 @@ impl LaneRouter {
             return;
         }
         remaining.sort_unstable();
-        for group in recovery_groups(&remaining) {
-            self.move_recovery_group(guild_id, group).await;
+        let conflicts = self.recovery_conflicts(&remaining).await;
+        for group in recovery_groups(&remaining, &conflicts) {
+            self.move_recovery_group(guild_id, &group).await;
         }
+    }
+
+    async fn recovery_conflicts(&self, members: &[u64]) -> HashSet<(u64, u64)> {
+        let mut conflicts = HashSet::new();
+        for &member in members {
+            let blocked = match load_exclusions(&self.pool, member, &[], members).await {
+                Ok(blocked) => blocked,
+                Err(err) => {
+                    tracing::warn!(%err, user_id = member, "Router: Ausschlüsse für Gruppen-Lane nicht lesbar");
+                    members.iter().copied().collect()
+                }
+            };
+            for other in blocked.into_iter().filter(|other| *other != member) {
+                conflicts.insert((member, other));
+                conflicts.insert((other, member));
+            }
+        }
+        conflicts
     }
 
     async fn move_recovery_group(&self, guild_id: u64, group: &[u64]) {
@@ -1491,7 +1549,7 @@ impl LaneRouter {
     }
 
     async fn create_recovery_lane(&self, guild_id: u64, group: &[u64]) -> Option<(u64, u64)> {
-        for owner_id in self.recovery_owner_candidates(group).await {
+        for owner_id in group.iter().copied() {
             match self
                 .engine
                 .create_router_lane_for_group(
@@ -1525,27 +1583,6 @@ impl LaneRouter {
             }
         }
         None
-    }
-
-    async fn recovery_owner_candidates(&self, group: &[u64]) -> Vec<u64> {
-        let mut preferred = Vec::with_capacity(group.len());
-        let mut conflicting = Vec::new();
-        for owner_id in group.iter().copied() {
-            let has_conflict = match self.engine.store.list_bans(owner_id).await {
-                Ok(bans) => bans.iter().any(|banned_id| group.contains(banned_id)),
-                Err(err) => {
-                    tracing::warn!(%err, owner_id, "Router: Bannliste für Gruppen-Lane nicht lesbar");
-                    true
-                }
-            };
-            if has_conflict {
-                conflicting.push(owner_id);
-            } else {
-                preferred.push(owner_id);
-            }
-        }
-        preferred.extend(conflicting);
-        preferred
     }
 
     async fn move_recovered_member(&self, guild_id: u64, user_id: u64, lane_id: u64) {
@@ -4837,7 +4874,7 @@ mod tests {
     fn recovery_groups_are_balanced_and_bounded() {
         let sizes = |count: u64| {
             let members: Vec<u64> = (0..count).collect();
-            recovery_groups(&members)
+            recovery_groups(&members, &HashSet::new())
                 .iter()
                 .map(|group| group.len())
                 .collect::<Vec<_>>()
@@ -4905,16 +4942,89 @@ mod tests {
         );
     }
 
+    async fn recovered_lanes(setup: &RecoverySetup) -> Vec<Vec<u64>> {
+        let mut lanes = Vec::new();
+        for lane_id in setup.port.created_lanes() {
+            let mut members = setup.port.channel_members(1, lane_id).await;
+            members.sort_unstable();
+            lanes.push(members);
+        }
+        lanes.sort();
+        lanes
+    }
+
+    async fn rate_rather_not(setup: &RecoverySetup, rater: i64, mate: i64) {
+        sqlx::query(
+            "INSERT INTO activity.voice_mate_ratings (rater_user_id, mate_user_id, rating, channel_id, session_seconds)
+             VALUES ($1, $2, 'rather_not', 900, 1200)",
+        )
+        .bind(rater)
+        .bind(mate)
+        .execute(setup._db.pool())
+        .await
+        .expect("insert rating");
+    }
+
     #[tokio::test]
-    async fn recovery_prefers_an_owner_without_bans_against_the_group() {
-        let setup = recovery_setup(&[11, 12], Duration::ZERO).await;
-        setup.engine.store.add_ban(11, 12).await.expect("ban");
+    async fn recovery_separates_bans_in_both_directions() {
+        for (owner, banned) in [(11, 12), (12, 11)] {
+            let setup = recovery_setup(&[11, 12, 13], Duration::ZERO).await;
+            setup
+                .engine
+                .store
+                .add_ban(owner, banned)
+                .await
+                .expect("ban");
 
-        setup.router.recover_waiting_members(1, &[11, 12]).await;
+            setup.router.recover_waiting_members(1, &[11, 12, 13]).await;
 
-        let lanes = setup.engine.store.all_lanes().await.expect("lanes");
-        assert_eq!(lanes.len(), 1);
-        assert_eq!(lanes[0].owner_id, 12);
+            assert_eq!(recovered_lanes(&setup).await, vec![vec![11, 13], vec![12]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_separates_rather_not_in_both_directions() {
+        for (rater, mate) in [(11, 12), (12, 11)] {
+            let setup = recovery_setup(&[11, 12], Duration::ZERO).await;
+            rate_rather_not(&setup, rater, mate).await;
+
+            setup.router.recover_waiting_members(1, &[11, 12]).await;
+
+            assert_eq!(recovered_lanes(&setup).await, vec![vec![11], vec![12]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_separates_the_voice_pair() {
+        let first = crate::voice_pair_guard::USER_A;
+        let second = crate::voice_pair_guard::USER_B;
+        let waiting = [first, second];
+        let setup = recovery_setup(&waiting, Duration::ZERO).await;
+
+        setup.router.recover_waiting_members(1, &waiting).await;
+
+        let mut expected = vec![vec![first], vec![second]];
+        expected.sort();
+        assert_eq!(recovered_lanes(&setup).await, expected);
+    }
+
+    #[test]
+    fn recovery_groups_move_conflicting_members_into_further_lanes() {
+        let conflicts = |pairs: &[(u64, u64)]| {
+            pairs
+                .iter()
+                .flat_map(|&(a, b)| [(a, b), (b, a)])
+                .collect::<HashSet<_>>()
+        };
+        let members: Vec<u64> = (1..=7).collect();
+        assert_eq!(
+            recovery_groups(&members, &conflicts(&[(1, 2)])),
+            vec![vec![1, 3, 4, 5], vec![2, 6, 7]]
+        );
+        assert_eq!(
+            recovery_groups(&[1, 2, 3], &conflicts(&[(1, 2), (1, 3), (2, 3)])),
+            vec![vec![1], vec![2], vec![3]]
+        );
     }
 
     #[tokio::test]

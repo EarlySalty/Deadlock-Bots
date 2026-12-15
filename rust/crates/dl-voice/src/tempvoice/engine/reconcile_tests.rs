@@ -232,3 +232,116 @@ async fn reconcile_custom_lane_retry_bleibt_auch_bei_cache_miss_erhalten() {
 
     assert_eq!(*port.deleted.lock().expect("lock"), vec![4249, 4249]);
 }
+
+fn seat(port: &MockPort, guild_id: u64, user_id: u64, channel_id: u64) {
+    port.voice
+        .lock()
+        .expect("lock")
+        .insert((guild_id, user_id), channel_id);
+    port.members
+        .lock()
+        .expect("lock")
+        .entry(channel_id)
+        .or_default()
+        .push(user_id);
+    port.names
+        .lock()
+        .expect("lock")
+        .entry(channel_id)
+        .or_insert_with(|| "Lane".to_string());
+}
+
+#[tokio::test]
+async fn guild_reload_recovers_every_staging_channel_with_its_mode() {
+    let (_db, engine, port, _) = setup().await;
+    let guild_id = engine.config.guild_id_hint;
+    let mut staging_ids: Vec<u64> = engine.config.staging_channels.iter().copied().collect();
+    staging_ids.sort_unstable();
+    for (user_id, &staging_id) in (100u64..).zip(&staging_ids) {
+        seat(&port, guild_id, user_id, staging_id);
+    }
+
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id })
+        .await;
+
+    let lanes = engine.store.all_lanes().await.expect("lanes");
+    let mut recovered: Vec<(u64, Option<u64>)> = lanes
+        .iter()
+        .map(|lane| (lane.owner_id, lane.source_staging_id))
+        .collect();
+    recovered.sort_unstable();
+    let expected: Vec<(u64, Option<u64>)> = (100u64..)
+        .zip(staging_ids.iter().map(|&staging_id| Some(staging_id)))
+        .collect();
+    assert_eq!(recovered, expected);
+    assert_eq!(port.moved.lock().expect("lock").len(), 3);
+}
+
+#[tokio::test]
+async fn guild_reload_ignores_foreign_guilds_and_members_who_left() {
+    let (_db, engine, port, staging) = setup().await;
+    let guild_id = engine.config.guild_id_hint;
+    seat(&port, guild_id, 100, staging);
+
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id: 2 })
+        .await;
+    port.voice.lock().expect("lock").remove(&(guild_id, 100));
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id })
+        .await;
+
+    assert!(port.created.lock().expect("lock").is_empty());
+    assert!(port.moved.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn guild_reload_backfills_the_owner_of_an_unknown_lane() {
+    let (_db, engine, port, _) = setup().await;
+    let guild_id = engine.config.guild_id_hint;
+    port.categories
+        .lock()
+        .expect("lock")
+        .insert(4242, CASUAL_CATEGORY);
+    seat(&port, guild_id, 102, 4242);
+    seat(&port, guild_id, 101, 4242);
+
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id })
+        .await;
+
+    let lanes = engine.store.all_lanes().await.expect("lanes");
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].owner_id, 101);
+}
+
+#[tokio::test]
+async fn recovered_new_players_are_not_routed_onto_each_other() {
+    let (_db, engine, port, staging) = setup().await;
+    let guild_id = engine.config.guild_id_hint;
+    let anchor = 1470126503252721845;
+    let adaptive_port = Arc::new(
+        crate::adaptive::tests::MockAdaptivePort::new(vec![(
+            anchor,
+            "🆕Neue Spieler Lane".to_string(),
+            0,
+            1,
+        )])
+        .with_roles(vec![(1, "Initiate 2".to_string())]),
+    );
+    engine
+        .set_adaptive(crate::adaptive::AdaptiveLanes::new(adaptive_port))
+        .await;
+    engine.store.add_ban(101, 100).await.expect("ban");
+    seat(&port, guild_id, 100, staging);
+    seat(&port, guild_id, 101, staging);
+
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id })
+        .await;
+
+    let lanes = engine.store.all_lanes().await.expect("lanes");
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].owner_id, 101);
+}

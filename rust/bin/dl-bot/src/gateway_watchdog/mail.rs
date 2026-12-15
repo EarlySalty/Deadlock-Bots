@@ -18,12 +18,12 @@ pub struct Mail {
     pub body: String,
 }
 
-pub fn outage_message(alert_after_seconds: u64, restart_after_seconds: u64) -> Mail {
+pub fn outage_message(outage_seconds: u64, restart_after_seconds: u64) -> Mail {
     Mail {
         subject: "Deadlock-Bot: keine Verbindung zu Discord".into(),
         body: format!(
             "Der Deadlock-Bot hat seit {} Minuten keine Verbindung zum Discord-Gateway. Sprachkanäle und andere Bot-Funktionen gehen gerade nicht. Nach {} Minuten ohne Verbindung startet er sich selbst neu. Log: journalctl -u deadlock-bot-rust",
-            alert_after_seconds / 60,
+            outage_seconds / 60,
             restart_after_seconds / 60,
         ),
     }
