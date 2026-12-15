@@ -1,0 +1,296 @@
+use std::sync::Arc;
+
+use sqlx::{PgPool, Row};
+
+use super::ports::{Action, Claim, DevAccessStore, Grant, NewRequest, Request, StepRecord};
+
+const STALE_RUN_MINUTES: i32 = 15;
+
+pub struct PgDevAccessStore {
+    pool: PgPool,
+}
+
+impl PgDevAccessStore {
+    pub fn new(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self { pool })
+    }
+}
+
+fn db(err: sqlx::Error) -> String {
+    format!("Datenbank: {err}")
+}
+
+fn id(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn uid(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or_default()
+}
+
+fn request_from_row(row: &sqlx::postgres::PgRow) -> Result<Request, String> {
+    let action: String = row.try_get("action").map_err(db)?;
+    Ok(Request {
+        id: row.try_get("id").map_err(db)?,
+        action: Action::parse(&action).ok_or_else(|| format!("unbekannte Aktion {action}"))?,
+        guild_id: uid(row.try_get("guild_id").map_err(db)?),
+        channel_id: uid(row.try_get("channel_id").map_err(db)?),
+        prompt_message_id: row
+            .try_get::<Option<i64>, _>("prompt_message_id")
+            .map_err(db)?
+            .map(uid),
+        requested_by: uid(row.try_get("requested_by").map_err(db)?),
+        target_user_id: uid(row.try_get("target_user_id").map_err(db)?),
+        github_login: row.try_get("github_login").map_err(db)?,
+    })
+}
+
+const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login";
+
+#[async_trait::async_trait]
+impl DevAccessStore for PgDevAccessStore {
+    async fn create(&self, request: &NewRequest) -> Result<i64, String> {
+        sqlx::query_scalar(
+            "INSERT INTO core.dev_access_requests
+                (action, guild_id, channel_id, source_message_id, requested_by, target_user_id,
+                 github_login, github_user_id, status, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', now() + make_interval(secs => $9))
+             RETURNING id",
+        )
+        .bind(request.action.as_str())
+        .bind(id(request.guild_id))
+        .bind(id(request.channel_id))
+        .bind(id(request.source_message_id))
+        .bind(id(request.requested_by))
+        .bind(id(request.target_user_id))
+        .bind(&request.github_login)
+        .bind(request.github_user_id.map(id))
+        .bind(request.ttl_secs as f64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
+    }
+
+    async fn set_prompt(&self, request_id: i64, message_id: u64) -> Result<(), String> {
+        sqlx::query("UPDATE core.dev_access_requests SET prompt_message_id = $2 WHERE id = $1")
+            .bind(request_id)
+            .bind(id(message_id))
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(db)
+    }
+
+    async fn get(&self, request_id: i64) -> Result<Option<Request>, String> {
+        let row = sqlx::query(&format!(
+            "SELECT {REQUEST_COLUMNS} FROM core.dev_access_requests WHERE id = $1"
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref().map(request_from_row).transpose()
+    }
+
+    async fn claim(&self, request_id: i64, clicker: u64) -> Result<Claim, String> {
+        let claimed = sqlx::query(&format!(
+            "UPDATE core.dev_access_requests
+                SET status = 'running', claimed_at = now(), confirmed_at = COALESCE(confirmed_at, now())
+              WHERE id = $1 AND requested_by = $2
+                AND ((status = 'pending' AND expires_at > now())
+                     OR status = 'partial'
+                     OR (status = 'running' AND claimed_at < now() - make_interval(mins => $3)))
+          RETURNING {REQUEST_COLUMNS}"
+        ))
+        .bind(request_id)
+        .bind(id(clicker))
+        .bind(STALE_RUN_MINUTES)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        if let Some(row) = claimed {
+            return request_from_row(&row).map(Claim::Claimed);
+        }
+        let expired = sqlx::query(
+            "UPDATE core.dev_access_requests SET status = 'expired'
+              WHERE id = $1 AND status IN ('pending', 'expired') AND expires_at <= now()
+          RETURNING id",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        if expired.is_some() {
+            return Ok(Claim::Expired);
+        }
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM core.dev_access_requests WHERE id = $1")
+                .bind(request_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?;
+        Ok(if exists.is_some() {
+            Claim::Busy
+        } else {
+            Claim::Missing
+        })
+    }
+
+    async fn cancel(&self, request_id: i64, clicker: u64) -> Result<bool, String> {
+        sqlx::query(
+            "UPDATE core.dev_access_requests SET status = 'cancelled', finished_at = now()
+              WHERE id = $1 AND requested_by = $2 AND status = 'pending'",
+        )
+        .bind(request_id)
+        .bind(id(clicker))
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db)
+    }
+
+    async fn steps(&self, request_id: i64) -> Result<Vec<StepRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT step_key, status, external_id, detail FROM core.dev_access_steps WHERE request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                let status: String = row.try_get("status").map_err(db)?;
+                Ok(StepRecord {
+                    key: row.try_get("step_key").map_err(db)?,
+                    ok: status == "ok",
+                    external_id: row.try_get("external_id").map_err(db)?,
+                    detail: row.try_get("detail").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_step(&self, request_id: i64, step: &StepRecord) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO core.dev_access_steps (request_id, step_key, status, external_id, detail)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (request_id, step_key) DO UPDATE
+                SET status = EXCLUDED.status,
+                    external_id = COALESCE(EXCLUDED.external_id, core.dev_access_steps.external_id),
+                    detail = EXCLUDED.detail,
+                    attempts = core.dev_access_steps.attempts + 1,
+                    updated_at = now()",
+        )
+        .bind(request_id)
+        .bind(&step.key)
+        .bind(if step.ok { "ok" } else { "failed" })
+        .bind(&step.external_id)
+        .bind(&step.detail)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn finish(&self, request_id: i64, complete: bool) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE core.dev_access_requests SET status = $2, finished_at = now() WHERE id = $1",
+        )
+        .bind(request_id)
+        .bind(if complete { "done" } else { "partial" })
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String> {
+        let rows = sqlx::query(
+            "SELECT resource, github_login, external_id FROM core.dev_access_grants
+              WHERE target_user_id = $1 AND revoked_at IS NULL
+              ORDER BY granted_at DESC",
+        )
+        .bind(id(target_user_id))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter()
+            .map(|row| {
+                Ok(Grant {
+                    resource: row.try_get("resource").map_err(db)?,
+                    github_login: row.try_get("github_login").map_err(db)?,
+                    external_id: row.try_get("external_id").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_grant(
+        &self,
+        target_user_id: u64,
+        request_id: i64,
+        grant: &Grant,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO core.dev_access_grants
+                (target_user_id, resource, github_login, external_id, granted_request_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (target_user_id, resource) DO UPDATE
+                SET github_login = EXCLUDED.github_login,
+                    external_id = EXCLUDED.external_id,
+                    granted_request_id = EXCLUDED.granted_request_id,
+                    granted_at = now(),
+                    revoked_request_id = NULL,
+                    revoked_at = NULL",
+        )
+        .bind(id(target_user_id))
+        .bind(&grant.resource)
+        .bind(&grant.github_login)
+        .bind(&grant.external_id)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn revoke_grant(
+        &self,
+        target_user_id: u64,
+        request_id: i64,
+        resource: &str,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE core.dev_access_grants SET revoked_request_id = $3, revoked_at = now()
+              WHERE target_user_id = $1 AND resource = $2 AND revoked_at IS NULL",
+        )
+        .bind(id(target_user_id))
+        .bind(resource)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn reminder_sent(&self, key: &str) -> Result<bool, String> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM core.dev_access_reminders WHERE reminder_key = $1)",
+        )
+        .bind(key)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
+    }
+
+    async fn mark_reminder(&self, key: &str) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO core.dev_access_reminders (reminder_key) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+}

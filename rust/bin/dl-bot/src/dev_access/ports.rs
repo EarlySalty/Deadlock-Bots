@@ -1,0 +1,201 @@
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    Rejected(u16),
+    NotFound,
+    Failed(String),
+}
+
+impl ApiError {
+    pub fn german(&self) -> String {
+        match self {
+            Self::Rejected(code) => format!(
+                "Zugang abgelehnt (HTTP {code}), Token abgelaufen oder ohne passende Rechte"
+            ),
+            Self::NotFound => "nicht gefunden".into(),
+            Self::Failed(reason) => reason.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubUser {
+    pub id: u64,
+    pub login: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubInvite {
+    Invited(u64),
+    AlreadyCollaborator,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TailscaleInvite {
+    pub id: String,
+    pub url: String,
+    pub accepted: bool,
+}
+
+impl std::fmt::Debug for TailscaleInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailscaleInvite")
+            .field("id", &self.id)
+            .field("accepted", &self.accepted)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+pub trait GithubPort: Send + Sync {
+    async fn user(&self, login: &str) -> Result<Option<GithubUser>, ApiError>;
+    async fn invite(&self, repo: &str, login: &str) -> Result<GithubInvite, ApiError>;
+    async fn remove_collaborator(&self, repo: &str, login: &str) -> Result<(), ApiError>;
+    async fn pending_invitations(&self, repo: &str, login: &str) -> Result<Vec<u64>, ApiError>;
+    async fn delete_invitation(&self, repo: &str, invitation_id: u64) -> Result<(), ApiError>;
+}
+
+#[async_trait::async_trait]
+pub trait TailscalePort: Send + Sync {
+    async fn device_id(&self, machine: &str) -> Result<String, ApiError>;
+    async fn create_invite(&self, device_id: &str) -> Result<TailscaleInvite, ApiError>;
+    async fn invite(&self, invite_id: &str) -> Result<Option<TailscaleInvite>, ApiError>;
+    async fn delete_invite(&self, invite_id: &str) -> Result<(), ApiError>;
+    async fn invite_ids(&self, device_id: &str) -> Result<Vec<String>, ApiError>;
+    async fn token_expiry(&self) -> Result<Option<i64>, ApiError>;
+}
+
+#[async_trait::async_trait]
+pub trait ReminderMailer: Send + Sync {
+    async fn send(&self, recipient: &str, subject: &str, body: &str) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+pub trait DiscordAccessPort: Send + Sync {
+    async fn member_roles(&self, guild_id: u64, user_id: u64) -> Result<Option<Vec<u64>>, String>;
+    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String>;
+    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String>;
+    async fn send_dm(&self, user_id: u64, text: &str) -> Result<(), String>;
+    async fn reply(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+    ) -> Result<u64, String>;
+    async fn edit(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        body: Map<String, Value>,
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Grant,
+    Revoke,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grant => "grant",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "grant" => Some(Self::Grant),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedIntent {
+    pub action: Option<Action>,
+    pub github_login: Option<String>,
+}
+
+#[async_trait::async_trait]
+pub trait IntentExtractor: Send + Sync {
+    async fn extract(&self, text: &str) -> Option<ExtractedIntent>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRequest {
+    pub action: Action,
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub source_message_id: u64,
+    pub requested_by: u64,
+    pub target_user_id: u64,
+    pub github_login: Option<String>,
+    pub github_user_id: Option<u64>,
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: i64,
+    pub action: Action,
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub prompt_message_id: Option<u64>,
+    pub requested_by: u64,
+    pub target_user_id: u64,
+    pub github_login: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    Claimed(Request),
+    Expired,
+    Busy,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRecord {
+    pub key: String,
+    pub ok: bool,
+    pub external_id: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub resource: String,
+    pub github_login: Option<String>,
+    pub external_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+pub trait DevAccessStore: Send + Sync {
+    async fn create(&self, request: &NewRequest) -> Result<i64, String>;
+    async fn set_prompt(&self, id: i64, message_id: u64) -> Result<(), String>;
+    async fn get(&self, id: i64) -> Result<Option<Request>, String>;
+    async fn claim(&self, id: i64, clicker: u64) -> Result<Claim, String>;
+    async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String>;
+    async fn steps(&self, id: i64) -> Result<Vec<StepRecord>, String>;
+    async fn record_step(&self, id: i64, step: &StepRecord) -> Result<(), String>;
+    async fn finish(&self, id: i64, complete: bool) -> Result<(), String>;
+    async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String>;
+    async fn record_grant(
+        &self,
+        target_user_id: u64,
+        request_id: i64,
+        grant: &Grant,
+    ) -> Result<(), String>;
+    async fn revoke_grant(
+        &self,
+        target_user_id: u64,
+        request_id: i64,
+        resource: &str,
+    ) -> Result<(), String>;
+    async fn reminder_sent(&self, key: &str) -> Result<bool, String>;
+    async fn mark_reminder(&self, key: &str) -> Result<(), String>;
+}

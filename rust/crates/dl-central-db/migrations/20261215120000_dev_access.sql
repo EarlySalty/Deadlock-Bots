@@ -1,0 +1,63 @@
+SET LOCAL lock_timeout TO '5s';
+CREATE TABLE core.dev_access_requests (
+    id BIGSERIAL PRIMARY KEY,
+    action TEXT NOT NULL CHECK (action IN ('grant', 'revoke')),
+    guild_id BIGINT NOT NULL,
+    channel_id BIGINT NOT NULL,
+    source_message_id BIGINT NOT NULL,
+    prompt_message_id BIGINT,
+    requested_by BIGINT NOT NULL,
+    target_user_id BIGINT NOT NULL,
+    github_login TEXT,
+    github_user_id BIGINT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'partial', 'expired', 'cancelled')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    confirmed_at TIMESTAMPTZ,
+    claimed_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX dev_access_requests_target_idx ON core.dev_access_requests (target_user_id, created_at DESC);
+CREATE TABLE core.dev_access_steps (
+    request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id) ON DELETE CASCADE,
+    step_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'failed')),
+    external_id TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (request_id, step_key)
+);
+CREATE TABLE core.dev_access_grants (
+    target_user_id BIGINT NOT NULL,
+    resource TEXT NOT NULL,
+    github_login TEXT,
+    external_id TEXT,
+    granted_request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id),
+    granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_request_id BIGINT REFERENCES core.dev_access_requests (id),
+    revoked_at TIMESTAMPTZ,
+    PRIMARY KEY (target_user_id, resource)
+);
+CREATE TABLE core.dev_access_reminders (
+    reminder_key TEXT PRIMARY KEY,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO core.privacy_field_registry
+(schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
+VALUES
+    ('core', 'dev_access_requests', 'requested_by', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Moderator who requested a dev access change; audit of access decisions'),
+    ('core', 'dev_access_requests', 'target_user_id', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Member whose dev access changed; audit of access decisions'),
+    ('core', 'dev_access_requests', 'github_login', 'display_name', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub login given access; needed to revoke repository access'),
+    ('core', 'dev_access_requests', 'github_user_id', 'domain_id', 'retain_audit', 'manual_review', 'dl-bot', 'Verified GitHub account id of the login'),
+    ('core', 'dev_access_steps', 'external_id', 'domain_id', 'retain_audit', 'retain_non_personal', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
+    ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Bot-written step result text'),
+    ('core', 'dev_access_grants', 'target_user_id', 'user_id', 'retain_operational', 'manual_review', 'dl-bot', 'Member holding dev access; needed to revoke it'),
+    ('core', 'dev_access_grants', 'github_login', 'display_name', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub login holding repository access; needed to revoke it'),
+    ('core', 'dev_access_grants', 'external_id', 'domain_id', 'retain_operational', 'retain_non_personal', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link');
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
+        GRANT SELECT, INSERT, UPDATE ON core.dev_access_requests, core.dev_access_steps, core.dev_access_grants, core.dev_access_reminders TO deadlock;
+        GRANT USAGE, SELECT ON SEQUENCE core.dev_access_requests_id_seq TO deadlock;
+    END IF;
+END $$;
