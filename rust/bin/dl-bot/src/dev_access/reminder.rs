@@ -11,7 +11,6 @@ pub enum ReminderOutcome {
     NoToken,
     NotDue,
     AlreadySent,
-    NoMailer,
     Sent,
     Failed(String),
 }
@@ -19,7 +18,7 @@ pub enum ReminderOutcome {
 pub struct TokenReminder {
     config: ReminderConfig,
     tailscale: Option<Arc<dyn TailscalePort>>,
-    mailer: Option<Arc<dyn ReminderMailer>>,
+    mailer: Arc<dyn ReminderMailer>,
     store: Arc<dyn DevAccessStore>,
 }
 
@@ -33,7 +32,7 @@ impl TokenReminder {
     pub fn new(
         config: ReminderConfig,
         tailscale: Option<Arc<dyn TailscalePort>>,
-        mailer: Option<Arc<dyn ReminderMailer>>,
+        mailer: Arc<dyn ReminderMailer>,
         store: Arc<dyn DevAccessStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -56,8 +55,8 @@ impl TokenReminder {
                     ReminderOutcome::Failed(error) => {
                         tracing::warn!(%error, "dev_access_token_reminder_failed")
                     }
-                    ReminderOutcome::NoMailer | ReminderOutcome::NoToken => {
-                        tracing::warn!(?outcome, "dev_access_token_reminder_undeliverable")
+                    ReminderOutcome::NoToken => {
+                        tracing::warn!("dev_access_token_reminder_without_token")
                     }
                     _ => tracing::debug!(?outcome, "dev_access_token_reminder_checked"),
                 }
@@ -86,10 +85,8 @@ impl TokenReminder {
             Ok(false) => {}
             Err(err) => return ReminderOutcome::Failed(err),
         }
-        let Some(mailer) = &self.mailer else {
-            return ReminderOutcome::NoMailer;
-        };
-        if let Err(err) = mailer
+        if let Err(err) = self
+            .mailer
             .send(&self.config.recipient, &mail.subject, &mail.body)
             .await
         {

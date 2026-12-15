@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dl_discord::{BridgeInteraction, MessageEvent};
@@ -770,12 +771,16 @@ fn shipped_config_lists_the_agreed_scope() {
 }
 
 struct FakeMailer {
+    broken: AtomicBool,
     sent: Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait::async_trait]
 impl ReminderMailer for FakeMailer {
     async fn send(&self, recipient: &str, subject: &str, body: &str) -> Result<(), String> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err("Mailserver nicht erreichbar".into());
+        }
         if let Ok(mut sent) = self.sent.lock() {
             sent.push((recipient.into(), subject.into(), body.into()));
         }
@@ -786,6 +791,7 @@ impl ReminderMailer for FakeMailer {
 fn reminder(expiry: Result<Option<i64>, ApiError>) -> (Arc<TokenReminder>, Arc<FakeMailer>) {
     let mailer = Arc::new(FakeMailer {
         sent: Mutex::default(),
+        broken: AtomicBool::new(false),
     });
     let tailscale = Arc::new(FakeTailscale {
         log: Log::default(),
@@ -795,7 +801,7 @@ fn reminder(expiry: Result<Option<i64>, ApiError>) -> (Arc<TokenReminder>, Arc<F
     let reminder = TokenReminder::new(
         config().reminder,
         Some(tailscale),
-        Some(mailer.clone()),
+        mailer.clone(),
         Arc::new(FakeStore::default()),
     );
     (reminder, mailer)
@@ -825,27 +831,16 @@ async fn token_reminder_mails_once_inside_the_lead_window() {
 }
 
 #[tokio::test]
-async fn rejected_token_mails_and_missing_mailer_records_nothing() {
+async fn rejected_token_mails_and_failed_delivery_is_retried() {
     let (reminder, mailer) = reminder(Err(ApiError::Rejected(401)));
+    mailer.broken.store(true, Ordering::SeqCst);
+    assert_eq!(
+        reminder.check(1_800_000_000).await,
+        ReminderOutcome::Failed("Mailserver nicht erreichbar".into())
+    );
+    mailer.broken.store(false, Ordering::SeqCst);
     assert_eq!(reminder.check(1_800_000_000).await, ReminderOutcome::Sent);
     assert_eq!(mailer.sent.lock().map(|s| s.len()).unwrap_or_default(), 1);
-
-    let store = Arc::new(FakeStore::default());
-    let without_mailer = TokenReminder::new(
-        config().reminder,
-        Some(Arc::new(FakeTailscale {
-            log: Log::default(),
-            invites: Mutex::default(),
-            expiry: Ok(Some(1_800_000_000)),
-        })),
-        None,
-        store.clone(),
-    );
-    assert_eq!(
-        without_mailer.check(1_800_000_000).await,
-        ReminderOutcome::NoMailer
-    );
-    assert!(store.with(|s| s.reminders.is_empty()).unwrap_or_default());
 }
 
 #[test]

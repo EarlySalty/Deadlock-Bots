@@ -215,6 +215,7 @@ fn build_dev_access(
     release_root: &std::path::Path,
     adapter: Arc<dl_discord::DiscordAdapter>,
     pool: sqlx::PgPool,
+    mail_config: dl_core::bot_config::GatewayWatchdogConfig,
 ) -> Option<Arc<dev_access::DevAccess>> {
     let config = match dev_access::DevAccessConfig::load(release_root) {
         Ok(config) => Arc::new(config),
@@ -260,7 +261,7 @@ fn build_dev_access(
     dev_access::TokenReminder::new(
         config.reminder.clone(),
         tailscale.clone().map(|client| client as Arc<_>),
-        None,
+        dev_access::GatewayMailer::new(mail_config),
         store.clone(),
     )
     .spawn();
@@ -1302,7 +1303,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             )),
         ),
     );
-    let dev_access = build_dev_access(&repository_root, adapter.clone(), central_pool.clone());
+    let dev_access = build_dev_access(
+        &repository_root,
+        adapter.clone(),
+        central_pool.clone(),
+        operating.gateway_watchdog.clone(),
+    );
     if let Some(dev_access) = &dev_access {
         router.on_prefix(dev_access::CUSTOM_ID_PREFIX, dev_access.clone());
     }

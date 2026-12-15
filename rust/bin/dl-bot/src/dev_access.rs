@@ -1,5 +1,6 @@
 mod adapters;
 mod config;
+mod mailer;
 mod ports;
 mod reminder;
 mod service;
@@ -13,6 +14,7 @@ pub use adapters::{
     TAILSCALE_API_BASE,
 };
 pub use config::DevAccessConfig;
+pub use mailer::GatewayMailer;
 pub use reminder::TokenReminder;
 pub use service::DevAccess;
 pub use store::PgDevAccessStore;

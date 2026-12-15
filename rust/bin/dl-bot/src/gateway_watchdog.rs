@@ -53,6 +53,25 @@ pub fn test_mail_requested(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == TEST_MAIL_COMMAND)
 }
 
+pub async fn send_mail_to(
+    config: &GatewayWatchdogConfig,
+    recipient: &str,
+    subject: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    use state::Mailer;
+    let config = GatewayWatchdogConfig {
+        recipients: vec![recipient.to_owned()],
+        ..config.clone()
+    };
+    mail::SmtpMailer::new(config)
+        .send(mail::Mail {
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+        })
+        .await
+}
+
 pub async fn send_test_mail(config: &GatewayWatchdogConfig) -> anyhow::Result<ExitCode> {
     use state::Mailer;
     mail::SmtpMailer::new(config.clone())
