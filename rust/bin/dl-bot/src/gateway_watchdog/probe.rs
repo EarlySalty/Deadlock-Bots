@@ -5,8 +5,6 @@ use std::{
 
 use serenity::gateway::{ConnectionStage, ShardManager};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[async_trait::async_trait]
 pub trait HeartbeatProbe: Send + Sync {
     fn name(&self) -> &'static str;
@@ -44,9 +42,7 @@ impl HeartbeatProbe for GatewayLink {
 
     async fn heartbeat(&self) -> Option<Duration> {
         let manager = self.manager.get()?;
-        let runners = tokio::time::timeout(PROBE_TIMEOUT, manager.runners.lock())
-            .await
-            .ok()?;
+        let runners = manager.runners.lock().await;
         runners
             .values()
             .find(|runner| runner.stage == ConnectionStage::Connected)

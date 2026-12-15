@@ -12,7 +12,6 @@ use crate::master::{MasterAction, RESTART_EXIT_CODE};
 pub use probe::GatewayLink;
 
 const TEST_MAIL_COMMAND: &str = "gateway-watchdog-test-mail";
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
 
 pub fn spawn(
     config: GatewayWatchdogConfig,
@@ -20,6 +19,7 @@ pub fn spawn(
     links: [Arc<GatewayLink>; 2],
     restart: UnboundedSender<MasterAction>,
 ) {
+    let shutdown_grace = Duration::from_secs(config.shutdown_grace_seconds);
     let watchdog = state::Watchdog::new(
         config.clone(),
         links.to_vec(),
@@ -29,7 +29,7 @@ pub fn spawn(
     tokio::spawn(async move {
         watchdog.run_until_restart_is_due().await;
         tracing::error!("Gateway-Watchdog: keine Verbindung zu Discord, Prozess startet neu");
-        force_exit_after(SHUTDOWN_GRACE);
+        force_exit_after(shutdown_grace);
         if restart.send(MasterAction::Restart).is_err() {
             tracing::error!("Gateway-Watchdog: geordneter Neustart nicht erreichbar");
         }

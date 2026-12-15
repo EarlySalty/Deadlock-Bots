@@ -11,7 +11,6 @@ use lettre::{
 use super::state::Mailer;
 
 const PASSWORD_SECRET: &str = "INFISICAL_SMTP_PASSWORD";
-const SMTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
@@ -65,7 +64,7 @@ impl SmtpMailer {
             .context("Passwort des Mailkontos fehlt im Infisical-Snapshot")?;
         Ok(SmtpTransport::starttls_relay(&self.config.smtp_host)?
             .port(self.config.smtp_port)
-            .timeout(Some(SMTP_TIMEOUT))
+            .timeout(Some(Duration::from_secs(self.config.smtp_timeout_seconds)))
             .credentials(Credentials::new(
                 self.config.sender_address.clone(),
                 password.to_owned(),

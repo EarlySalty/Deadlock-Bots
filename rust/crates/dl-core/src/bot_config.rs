@@ -25,6 +25,7 @@ pub const TEMPVOICE_EMPTY_LANE_GRACE_SECONDS_RANGE: RangeInclusive<u64> = 1..=86
 pub const GATEWAY_WATCHDOG_STALE_SECONDS_RANGE: RangeInclusive<u64> = 90..=600;
 pub const GATEWAY_WATCHDOG_THRESHOLD_SECONDS_RANGE: RangeInclusive<u64> = 120..=86_400;
 pub const GATEWAY_WATCHDOG_INTERVAL_SECONDS_RANGE: RangeInclusive<u64> = 1..=600;
+pub const GATEWAY_WATCHDOG_TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=120;
 pub const GATEWAY_WATCHDOG_MAX_RECIPIENTS: usize = 20;
 pub const LLM_MAX_OUTPUT_TOKENS_RANGE: RangeInclusive<u32> = 1..=32_768;
 pub const LLM_TEMPERATURE_RANGE: RangeInclusive<f64> = 0.0..=2.0;
@@ -172,6 +173,11 @@ pub struct GatewayWatchdogConfig {
     pub heartbeat_stale_seconds: u64,
     pub check_interval_seconds: u64,
     pub mail_retry_seconds: u64,
+    pub probe_timeout_seconds: u64,
+    pub store_timeout_seconds: u64,
+    pub smtp_timeout_seconds: u64,
+    pub mail_timeout_seconds: u64,
+    pub shutdown_grace_seconds: u64,
     pub recipients: Vec<String>,
     pub smtp_host: String,
     pub smtp_port: u16,
@@ -187,6 +193,11 @@ impl Default for GatewayWatchdogConfig {
             heartbeat_stale_seconds: 120,
             check_interval_seconds: 15,
             mail_retry_seconds: 60,
+            probe_timeout_seconds: 5,
+            store_timeout_seconds: 10,
+            smtp_timeout_seconds: 20,
+            mail_timeout_seconds: 60,
+            shutdown_grace_seconds: 60,
             recipients: vec!["info@earlysalty.de".into()],
             smtp_host: "mail.naniderechte.cloud".into(),
             smtp_port: 587,
@@ -206,6 +217,15 @@ impl GatewayWatchdogConfig {
             || [self.check_interval_seconds, self.mail_retry_seconds]
                 .iter()
                 .any(|value| !GATEWAY_WATCHDOG_INTERVAL_SECONDS_RANGE.contains(value))
+            || [
+                self.probe_timeout_seconds,
+                self.store_timeout_seconds,
+                self.smtp_timeout_seconds,
+                self.mail_timeout_seconds,
+                self.shutdown_grace_seconds,
+            ]
+            .iter()
+            .any(|value| !GATEWAY_WATCHDOG_TIMEOUT_SECONDS_RANGE.contains(value))
         {
             return Err(invalid(
                 "gateway_watchdog enthält Zeiten außerhalb des erlaubten Bereichs",
@@ -217,6 +237,13 @@ impl GatewayWatchdogConfig {
         {
             return Err(invalid(
                 "gateway_watchdog braucht check_interval < heartbeat_stale < alert_after < restart_after",
+            ));
+        }
+        if self.probe_timeout_seconds >= self.heartbeat_stale_seconds
+            || self.smtp_timeout_seconds >= self.mail_timeout_seconds
+        {
+            return Err(invalid(
+                "gateway_watchdog braucht probe_timeout < heartbeat_stale und smtp_timeout < mail_timeout",
             ));
         }
         if self.recipients.is_empty()
@@ -664,10 +691,27 @@ mod tests {
         let config = BotConfig::parse(MINIMAL).expect("valid").gateway_watchdog;
         assert_eq!(config.alert_after_seconds, 600);
         assert_eq!(config.restart_after_seconds, 3_600);
+        assert_eq!(
+            [
+                config.probe_timeout_seconds,
+                config.store_timeout_seconds,
+                config.smtp_timeout_seconds,
+                config.mail_timeout_seconds,
+                config.shutdown_grace_seconds,
+            ],
+            [5, 10, 20, 60, 60]
+        );
         assert_eq!(config.recipients, ["info@earlysalty.de"]);
         for section in [
             "alert_after_seconds = 3600",
             "heartbeat_stale_seconds = 600",
+            "probe_timeout_seconds = 0",
+            "store_timeout_seconds = 0",
+            "smtp_timeout_seconds = 0",
+            "mail_timeout_seconds = 121",
+            "shutdown_grace_seconds = 0",
+            "smtp_timeout_seconds = 60",
+            "probe_timeout_seconds = 100\nheartbeat_stale_seconds = 90",
             "recipients = []",
             "recipients = [\"dev\"]",
             "recipients = [\"a@b.de, c@d.de\"]",

@@ -9,6 +9,7 @@ Branch `fix/gateway-unstick-watchdog`, contains package A (`91ff4338a`).
 - Recovery after an alert: one mail with the duration.
 - The open outage is one row in the existing `bot.kv_store` (namespace `gateway_watchdog`, key `outage`), so restarts neither repeat the alert nor lose the recovery mail. No new migration.
 - A failed mail is retried every 60 seconds.
+- All waits and limits come from `[gateway_watchdog]` in `bot.toml`. Defaults: heartbeat probe 5 s, outage store 10 s, SMTP step 20 s, whole mail 60 s, orderly stop 60 s.
 
 ## Proof
 

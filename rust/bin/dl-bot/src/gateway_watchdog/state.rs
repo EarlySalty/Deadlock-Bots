@@ -11,9 +11,6 @@ use super::{
     store::{Outage, OutageStore},
 };
 
-const STORE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAIL_TIMEOUT: Duration = Duration::from_secs(60);
-
 #[async_trait::async_trait]
 pub trait Mailer: Send + Sync {
     async fn send(&self, mail: Mail) -> anyhow::Result<()>;
@@ -100,8 +97,12 @@ impl<P: HeartbeatProbe, S: OutageStore, M: Mailer> Watchdog<P, S, M> {
     }
 
     async fn sample_clients(&mut self) {
+        let limit = Duration::from_secs(self.config.probe_timeout_seconds);
         for client in &mut self.clients {
-            let heartbeat = client.probe.heartbeat().await;
+            let heartbeat = tokio::time::timeout(limit, client.probe.heartbeat())
+                .await
+                .ok()
+                .flatten();
             if heartbeat.is_some() && heartbeat != client.last_heartbeat {
                 client.last_progress = Some(Instant::now());
                 client.last_heartbeat = heartbeat;
@@ -129,11 +130,15 @@ impl<P: HeartbeatProbe, S: OutageStore, M: Mailer> Watchdog<P, S, M> {
         self.started_at + instant.duration_since(self.started)
     }
 
+    fn store_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.store_timeout_seconds)
+    }
+
     async fn load_previous_outage(&mut self) {
         if self.persisted.is_some() {
             return;
         }
-        match bounded(STORE_TIMEOUT, self.store.load()).await {
+        match bounded(self.store_timeout(), self.store.load()).await {
             Ok(previous) => {
                 if let Some(previous) = previous.clone().filter(|outage| self.continues(outage)) {
                     self.resume(previous);
@@ -192,7 +197,7 @@ impl<P: HeartbeatProbe, S: OutageStore, M: Mailer> Watchdog<P, S, M> {
         {
             return;
         }
-        match bounded(STORE_TIMEOUT, self.store.save(self.outage.as_ref())).await {
+        match bounded(self.store_timeout(), self.store.save(self.outage.as_ref())).await {
             Ok(()) => self.persisted = Some(self.outage.clone()),
             Err(error) => {
                 tracing::warn!(%error, "Gateway-Watchdog: Störung nicht gespeichert");
@@ -212,7 +217,8 @@ impl<P: HeartbeatProbe, S: OutageStore, M: Mailer> Watchdog<P, S, M> {
             return;
         };
         self.last_mail_attempt = Some(Instant::now());
-        match bounded(MAIL_TIMEOUT, self.mailer.send(mail)).await {
+        let limit = Duration::from_secs(self.config.mail_timeout_seconds);
+        match bounded(limit, self.mailer.send(mail)).await {
             Ok(()) => self.mail_delivered(),
             Err(error) => {
                 tracing::error!(
