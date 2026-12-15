@@ -511,6 +511,10 @@ impl EventHandler for Handler {
             self.dispatcher.publish_gateway(GatewayEvent::CacheReady {
                 guild_ids: vec![guild.id.get()],
             });
+            self.dispatcher
+                .publish_gateway(GatewayEvent::GuildReloaded {
+                    guild_id: guild.id.get(),
+                });
         }
     }
 

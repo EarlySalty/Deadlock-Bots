@@ -227,6 +227,55 @@ impl TempVoiceEngine {
                     self.reconcile_lanes().await;
                 }
             }
+            GatewayEvent::GuildReloaded { guild_id } => {
+                if guild_id == self.config.guild_id_hint {
+                    self.recover_missed_joins().await;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn recover_missed_joins(self: &Arc<Self>) {
+        let guild_id = self.config.guild_id_hint;
+        let mut placed = Vec::new();
+        let mut staging_ids: Vec<u64> = self.config.staging_channels.iter().copied().collect();
+        staging_ids.sort_unstable();
+        for staging_id in staging_ids {
+            let mut waiting = self.port.channel_members(guild_id, staging_id).await;
+            waiting.sort_unstable();
+            for user_id in waiting {
+                if self.port.member_voice_channel(guild_id, user_id).await == Some(staging_id) {
+                    self.on_join(guild_id, user_id, staging_id, &mut placed)
+                        .await;
+                }
+            }
+        }
+        let Some(snapshot) = self.cleanup_snapshot().await else {
+            return;
+        };
+        let persisted: HashSet<u64> = match self.store.all_lanes().await {
+            Ok(lanes) => lanes.into_iter().map(|lane| lane.channel_id).collect(),
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: belegte Lanes nach Reload nicht abgeglichen");
+                return;
+            }
+        };
+        let mut occupied = std::collections::BTreeMap::new();
+        for (&user_id, &channel_id) in &snapshot.members {
+            let first = occupied.entry(channel_id).or_insert(user_id);
+            *first = user_id.min(*first);
+        }
+        for (channel_id, user_id) in occupied {
+            if !self.is_managed_lane(guild_id, channel_id).await {
+                continue;
+            }
+            if self.state.lock().await.lanes.contains_key(&channel_id) {
+                self.apply_tag_filter(guild_id, channel_id, None, true)
+                    .await;
+            } else if !persisted.contains(&channel_id) {
+                self.on_join(guild_id, user_id, channel_id, &mut placed)
+                    .await;
+            }
         }
     }
 

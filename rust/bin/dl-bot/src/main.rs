@@ -14,6 +14,7 @@ mod coaching_launch;
 mod coaching_seam;
 mod dev_access;
 mod discord_pages;
+mod gateway_watchdog;
 mod journeyglue;
 mod master;
 mod mcp;
@@ -501,7 +502,10 @@ async fn wait_for_gateway_cache_ready(
                     return;
                 }
             }
-            Ok(dl_discord::GatewayEvent::Ready { .. }) => continue,
+            Ok(
+                dl_discord::GatewayEvent::Ready { .. }
+                | dl_discord::GatewayEvent::GuildReloaded { .. },
+            ) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
@@ -713,6 +717,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     if let Some(command) = coaching_launch::requested(std::env::args().skip(1)) {
         return coaching_launch::run(command, &operating.runtime.community).await;
+    }
+    if gateway_watchdog::test_mail_requested(std::env::args().skip(1)) {
+        return gateway_watchdog::send_test_mail(&operating.gateway_watchdog).await;
     }
     let _pid_lock = master::PidLock::acquire_default().context("Single-Instance-PID-Lock")?;
     let startup_text = master::startup_text_now();
@@ -1798,6 +1805,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Gateway: user-gated — Python hält die Session bis zum Cutover
     let gateway_enabled = operating_value("DL_BOT_GATEWAY").as_deref() == Some("1");
     let mut gateway_task = if gateway_enabled {
+        let main_gateway_link = gateway_watchdog::GatewayLink::new("main");
+        let worker_gateway_link = gateway_watchdog::GatewayLink::new("voice_worker");
+        gateway_watchdog::spawn(
+            operating.gateway_watchdog.clone(),
+            central_pool.clone(),
+            [main_gateway_link.clone(), worker_gateway_link.clone()],
+            master_action_tx.clone(),
+        );
         let voice_worker_token = env("DISCORD_TOKEN_RANKED");
         let voice_worker_token =
             validate_voice_worker_token(&discord_token, voice_worker_token.as_deref())
@@ -2241,6 +2256,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .await
         .context("Gateway-Client bauen")?;
+        main_gateway_link.connect(client.shard_manager.clone());
         // KRITISCH: serenity legt beim Build einen EIGENEN Cache an. Ohne diese
         // Kopplung läse die gesamte Glue aus einem leeren Adapter-Cache (alle
         // Voice-/Channel-/Member-Lookups None → TempVoice baut keine Lanes usw.).
@@ -2253,6 +2269,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .await
         .context("Scrim-Record-Voice-Worker bauen")?;
+        worker_gateway_link.connect(voice_worker_client.shard_manager.clone());
         let _vanity_snapshots = vanity::spawn_vanity_snapshots(
             central_pool.clone(),
             discord_token.clone(),
@@ -2274,21 +2291,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .await;
             tempvoice_interface_ready.refresh_all_interfaces().await;
         });
-        // Wer beim Neustart schon im Router-VC saß, bekommt kein Join-Event
-        // mehr; ohne diesen Anstoß wartet er dort ewig.
-        let mut auto_move_cache_ready = dispatcher.subscribe_gateway();
-        let router_after_restart = lane_router.clone();
-        tokio::spawn(async move {
-            wait_for_gateway_cache_ready(
-                &mut auto_move_cache_ready,
-                dl_voice::router::ROUTER_GUILD_ID,
-                "router_auto_move",
-            )
-            .await;
-            router_after_restart
-                .prime_auto_move(dl_voice::router::ROUTER_GUILD_ID)
-                .await;
-        });
+        let _router_outage_recovery =
+            lane_router.spawn_outage_recovery(&dispatcher, dl_voice::router::ROUTER_GUILD_ID);
         dl_bridges::steam::spawn_panel_restore(
             steam_client.clone(),
             central_pool.clone(),

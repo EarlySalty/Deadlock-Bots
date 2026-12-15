@@ -25,6 +25,13 @@ pub const TEMPVOICE_ONE_CATEGORY_ID: u64 = 1289721245281292290;
 pub const LEGACY_RANKED_CATEGORY_ID: u64 = 1412804540994162789;
 pub const LEGACY_STREET_BRAWL_CATEGORY_ID: u64 = 1357422957017698478;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouterLaneEntry {
+    Member,
+    SoleMember,
+    Group,
+}
+
 fn router_lane_limit(mode: &str, preset: Option<&DefaultPresetRecord>) -> i64 {
     match (mode, preset.map(|preset| preset.limit)) {
         ("street_brawl", Some(limit)) => limit.clamp(1, 4),
@@ -66,7 +73,7 @@ async fn wait_for_cache_ready(
                     return;
                 }
             }
-            Ok(GatewayEvent::Ready { .. }) => continue,
+            Ok(GatewayEvent::Ready { .. } | GatewayEvent::GuildReloaded { .. }) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
@@ -678,7 +685,8 @@ impl TempVoiceEngine {
                 user_id,
                 channel_id,
             } => {
-                self.on_join(guild_id, user_id, channel_id).await;
+                self.on_join(guild_id, user_id, channel_id, &mut Vec::new())
+                    .await;
             }
             VoiceEvent::Leave {
                 guild_id,
@@ -694,21 +702,26 @@ impl TempVoiceEngine {
                 to_channel_id,
             } => {
                 self.on_leave(guild_id, user_id, from_channel_id).await;
-                self.on_join(guild_id, user_id, to_channel_id).await;
+                self.on_join(guild_id, user_id, to_channel_id, &mut Vec::new())
+                    .await;
             }
             VoiceEvent::Update { .. } => {}
         }
     }
 
-    async fn on_join(self: &Arc<Self>, guild_id: u64, user_id: u64, channel_id: u64) {
+    async fn on_join(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+        channel_id: u64,
+        placed: &mut Vec<(u64, u64)>,
+    ) {
         if self.config.staging_channels.contains(&channel_id) {
-            if let Some(adaptive) = self.adaptive.read().await.clone() {
-                if adaptive
-                    .maybe_route_new_player(guild_id, user_id, channel_id)
-                    .await
-                {
-                    return; // Anfänger umgeleitet — kein Join-to-create
-                }
+            if self
+                .route_new_player(guild_id, user_id, channel_id, placed)
+                .await
+            {
+                return;
             }
             self.create_lane(guild_id, user_id, channel_id).await;
             return;
@@ -777,6 +790,75 @@ impl TempVoiceEngine {
         }
         self.apply_tag_filter(guild_id, channel_id, Some(vec![user_id]), true)
             .await;
+    }
+
+    async fn route_new_player(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        staging_id: u64,
+        placed: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        let Some(adaptive) = self.adaptive.read().await.clone() else {
+            return false;
+        };
+        for lane_id in adaptive
+            .new_player_candidates(guild_id, user_id, staging_id)
+            .await
+        {
+            match self.lane_admits(guild_id, user_id, lane_id, placed).await {
+                Ok(false) => continue,
+                Ok(true) => {
+                    let routed = adaptive.route_new_player(guild_id, user_id, lane_id).await;
+                    if routed {
+                        placed.push((user_id, lane_id));
+                    }
+                    return routed;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, user_id, lane_id, "TempVoice: Ausschlüsse für Anfänger-Routing nicht lesbar");
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    async fn lane_admits(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        lane_id: u64,
+        placed: &[(u64, u64)],
+    ) -> Result<bool, String> {
+        let mut members = self.port.channel_members(guild_id, lane_id).await;
+        members.extend(
+            placed
+                .iter()
+                .filter(|(_, lane)| *lane == lane_id)
+                .map(|(member, _)| *member),
+        );
+        members.sort_unstable();
+        members.dedup();
+        members.retain(|member| *member != user_id);
+        if members.len() >= crate::adaptive::NP_EXPAND_THRESHOLD {
+            return Ok(false);
+        }
+        let owners: Vec<u64> = self
+            .state
+            .lock()
+            .await
+            .lanes
+            .get(&lane_id)
+            .map(|lane| lane.owner_id)
+            .into_iter()
+            .collect();
+        let blocked =
+            crate::router::load_exclusions(&self.store.pool, user_id, &owners, &members).await?;
+        Ok(!members
+            .iter()
+            .chain(&owners)
+            .any(|other| blocked.contains(other)))
     }
 
     async fn on_leave(self: &Arc<Self>, guild_id: u64, user_id: u64, channel_id: u64) {
@@ -906,7 +988,13 @@ impl TempVoiceEngine {
             }
         }
         let result = self
-            .create_router_lane_inner(guild_id, user_id, mode, expected_channel_id, false)
+            .create_router_lane_inner(
+                guild_id,
+                user_id,
+                mode,
+                expected_channel_id,
+                RouterLaneEntry::Member,
+            )
             .await;
         self.state.lock().await.creating.remove(&user_id);
         match result {
@@ -925,6 +1013,41 @@ impl TempVoiceEngine {
         mode: &str,
         expected_channel_id: u64,
     ) -> Result<Option<u64>, String> {
+        self.create_guarded_router_lane(
+            guild_id,
+            user_id,
+            mode,
+            expected_channel_id,
+            RouterLaneEntry::SoleMember,
+        )
+        .await
+    }
+
+    pub async fn create_router_lane_for_group(
+        self: &Arc<Self>,
+        guild_id: u64,
+        owner_id: u64,
+        mode: &str,
+        expected_channel_id: u64,
+    ) -> Result<Option<u64>, String> {
+        self.create_guarded_router_lane(
+            guild_id,
+            owner_id,
+            mode,
+            expected_channel_id,
+            RouterLaneEntry::Group,
+        )
+        .await
+    }
+
+    async fn create_guarded_router_lane(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+        mode: &str,
+        expected_channel_id: u64,
+        entry: RouterLaneEntry,
+    ) -> Result<Option<u64>, String> {
         {
             let mut state = self.state.lock().await;
             if !state.creating.insert(user_id) {
@@ -932,10 +1055,32 @@ impl TempVoiceEngine {
             }
         }
         let result = self
-            .create_router_lane_inner(guild_id, user_id, mode, expected_channel_id, true)
+            .create_router_lane_inner(guild_id, user_id, mode, expected_channel_id, entry)
             .await;
         self.state.lock().await.creating.remove(&user_id);
         result
+    }
+
+    async fn router_lane_entry_valid(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        expected_channel_id: u64,
+        entry: RouterLaneEntry,
+    ) -> bool {
+        let current = self.port.member_voice_channel(guild_id, user_id).await;
+        match entry {
+            RouterLaneEntry::Member => current.is_none_or(|id| id == expected_channel_id),
+            RouterLaneEntry::Group => current == Some(expected_channel_id),
+            RouterLaneEntry::SoleMember => {
+                current == Some(expected_channel_id)
+                    && self
+                        .port
+                        .channel_members(guild_id, expected_channel_id)
+                        .await
+                        == [user_id]
+            }
+        }
     }
 
     async fn create_router_lane_inner(
@@ -944,30 +1089,19 @@ impl TempVoiceEngine {
         user_id: u64,
         mode: &str,
         expected_channel_id: u64,
-        require_sole_member: bool,
+        entry: RouterLaneEntry,
     ) -> Result<Option<u64>, String> {
-        if require_sole_member
-            && (self.port.member_voice_channel(guild_id, user_id).await
-                != Some(expected_channel_id)
-                || self
-                    .port
-                    .channel_members(guild_id, expected_channel_id)
-                    .await
-                    != [user_id])
+        if !self
+            .router_lane_entry_valid(guild_id, user_id, expected_channel_id, entry)
+            .await
         {
-            return Ok(None);
-        }
-        if matches!(
-            self.port.member_voice_channel(guild_id, user_id).await,
-            Some(c) if c != expected_channel_id
-        ) {
             return Ok(None);
         }
         let category_id = TEMPVOICE_ONE_CATEGORY_ID;
         let default_preset = self.store.get_default_preset(user_id).await.ok().flatten();
         let matching_default = default_preset
             .as_ref()
-            .filter(|preset| preset.mode == mode)
+            .filter(|preset| entry != RouterLaneEntry::Group && preset.mode == mode)
             .cloned();
         let preset_base = matching_default
             .as_ref()
@@ -1015,15 +1149,9 @@ impl TempVoiceEngine {
         {
             tracing::warn!(%err, lane_id, "TempVoice: Router-Lane-Persist fehlgeschlagen");
         }
-        let current_channel = self.port.member_voice_channel(guild_id, user_id).await;
-        if matches!(current_channel, Some(c) if c != expected_channel_id)
-            || (require_sole_member
-                && (current_channel != Some(expected_channel_id)
-                    || self
-                        .port
-                        .channel_members(guild_id, expected_channel_id)
-                        .await
-                        != [user_id]))
+        if !self
+            .router_lane_entry_valid(guild_id, user_id, expected_channel_id, entry)
+            .await
         {
             self.cleanup_lane(lane_id, "TempVoice: Router-Owner nicht mehr im VC")
                 .await;
@@ -2320,6 +2448,7 @@ pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::ta
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "TempVoice: Gateway-Ereignisse verpasst, Cache wird abgeglichen");
                         purge_engine.reconcile_lanes().await;
+                        purge_engine.recover_missed_joins().await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
