@@ -253,6 +253,13 @@ impl TempVoiceEngine {
         let Some(snapshot) = self.cleanup_snapshot().await else {
             return;
         };
+        let persisted: HashSet<u64> = match self.store.all_lanes().await {
+            Ok(lanes) => lanes.into_iter().map(|lane| lane.channel_id).collect(),
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: belegte Lanes nach Reload nicht abgeglichen");
+                return;
+            }
+        };
         let mut occupied = std::collections::BTreeMap::new();
         for (&user_id, &channel_id) in &snapshot.members {
             let first = occupied.entry(channel_id).or_insert(user_id);
@@ -265,7 +272,7 @@ impl TempVoiceEngine {
             if self.state.lock().await.lanes.contains_key(&channel_id) {
                 self.apply_tag_filter(guild_id, channel_id, None, true)
                     .await;
-            } else {
+            } else if !persisted.contains(&channel_id) {
                 self.on_join(guild_id, user_id, channel_id, &mut placed)
                     .await;
             }

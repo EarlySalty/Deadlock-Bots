@@ -32,8 +32,8 @@ A member whose move is rejected by Discord stays in the channel until they rejoi
 
 ## Proof
 
-- Tests: `dl-voice` 462 passed, `dl-discord` 87 passed, `dl-bot` 540 passed.
+- Tests after gate round 1: `dl-voice` 472 passed, `dl-bot` 564 passed. `dl-discord` is unchanged since its run with 87 passed.
 - With the old per-user timers put back, the four-member and the seven-member tests fail.
-- The test runs used a local, uncommitted rename of one of the two migrations with version 20261212150000. Without it every database test on `origin/main` fails (worker B owns that fix).
+- The package A test runs used a local, uncommitted rename of one of the two migrations with version 20261212150000. Without it every database test on `origin/main` fails (worker B owns that fix).
 - Not checked against live Discord; that needs the deploy.
 - `fmt` and `clippy -D warnings` are already red on `origin/main` in files this branch does not own. `dl-knowledge` cannot be built on this host because the OpenSSL headers are missing.

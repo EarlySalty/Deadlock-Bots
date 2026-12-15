@@ -317,6 +317,38 @@ async fn guild_reload_backfills_the_owner_of_an_unknown_lane() {
 }
 
 #[tokio::test]
+async fn guild_reload_keeps_the_stored_owner_of_a_lane_missing_in_memory() {
+    let (_db, engine, port, _) = setup().await;
+    let guild_id = engine.config.guild_id_hint;
+    engine
+        .store
+        .upsert_lane(LaneRecord {
+            channel_id: 4242,
+            guild_id,
+            owner_id: 100,
+            initial_owner_id: Some(100),
+            base_name: "Lane 1".to_string(),
+            category_id: CASUAL_CATEGORY,
+            source_staging_id: None,
+        })
+        .await
+        .expect("lane");
+    port.categories
+        .lock()
+        .expect("lock")
+        .insert(4242, CASUAL_CATEGORY);
+    seat(&port, guild_id, 101, 4242);
+
+    engine
+        .reconcile_gateway(GatewayEvent::GuildReloaded { guild_id })
+        .await;
+
+    let lanes = engine.store.all_lanes().await.expect("lanes");
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].owner_id, 100);
+}
+
+#[tokio::test]
 async fn recovered_new_players_are_not_routed_onto_each_other() {
     let (_db, engine, port, staging) = setup().await;
     let guild_id = engine.config.guild_id_hint;
