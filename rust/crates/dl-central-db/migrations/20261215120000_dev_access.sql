@@ -46,14 +46,9 @@ CREATE TABLE core.dev_access_reminders (
 INSERT INTO core.privacy_field_registry
 (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
 VALUES
-    ('core', 'dev_access_requests', 'requested_by', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Moderator who requested a dev access change; audit of access decisions'),
-    ('core', 'dev_access_requests', 'target_user_id', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Member whose dev access changed; audit of access decisions'),
-    ('core', 'dev_access_requests', 'github_login', 'display_name', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub login given access; needed to revoke repository access'),
     ('core', 'dev_access_requests', 'github_user_id', 'domain_id', 'retain_audit', 'manual_review', 'dl-bot', 'Verified GitHub account id of the login'),
     ('core', 'dev_access_steps', 'external_id', 'domain_id', 'retain_audit', 'retain_non_personal', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
     ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Bot-written step result text'),
-    ('core', 'dev_access_grants', 'target_user_id', 'user_id', 'retain_operational', 'manual_review', 'dl-bot', 'Member holding dev access; needed to revoke it'),
-    ('core', 'dev_access_grants', 'github_login', 'display_name', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub login holding repository access; needed to revoke it'),
     ('core', 'dev_access_grants', 'external_id', 'domain_id', 'retain_operational', 'retain_non_personal', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link');
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
