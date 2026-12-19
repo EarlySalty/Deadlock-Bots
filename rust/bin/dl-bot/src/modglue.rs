@@ -42,6 +42,11 @@ const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
 const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
+const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.";
+const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
+    "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
+const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str =
+    "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -254,6 +259,7 @@ pub struct BrainHandler {
     pub privacy_notices: Arc<dl_community::brain_privacy::PrivacyNotices>,
     pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
+    pub build_publish_enabled: bool,
     pub channel_allowlist: Option<HashSet<u64>>,
     pub all_guild_channels: bool,
     pub emoji_index: Arc<BrainEmojiIndex>,
@@ -484,11 +490,16 @@ fn brain_followup_acknowledgment(text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrainAsk {
     Addressed,
+    AddressedPublication,
     Implicit,
     Proactive,
 }
 
 impl BrainAsk {
+    fn addressed(self) -> bool {
+        matches!(self, Self::Addressed | Self::AddressedPublication)
+    }
+
     fn proactive(self) -> bool {
         self == Self::Proactive
     }
@@ -894,6 +905,19 @@ fn direct_brain_question(event: &dl_discord::MessageEvent, bot_id: u64) -> Optio
         question = question.replace(&mention, " ");
     }
     Some(question.trim().to_owned())
+}
+
+fn own_addressed_build_command(original: &str, bot_id: u64, question: &str) -> bool {
+    [format!("<@{bot_id}>"), format!("<@!{bot_id}>")]
+        .iter()
+        .any(|mention| {
+            original
+                .trim_start()
+                .strip_prefix(mention.as_str())
+                .map(str::trim)
+                == Some(question)
+        })
+        && dl_brain::is_explicit_build_publish_command(question)
 }
 
 fn event_images(event: &dl_discord::MessageEvent) -> dl_brain::AttachedImages {
@@ -1420,9 +1444,27 @@ impl BrainHandler {
         let Some((question, ask)) = self.conversation_question(event, bot_id).await else {
             return false;
         };
-        let (question, images) = self
-            .with_referenced_message(event, bot_id, replies, question)
-            .await;
+        let (question, images, ask) = if self.build_publish_enabled
+            && ask == BrainAsk::Addressed
+            && own_addressed_build_command(&event.content, bot_id, &question)
+        {
+            // A literal write request must never fall back to ordinary chat.
+            // Only a human member in a public guild channel may proceed.
+            if !event.guild_id.is_some_and(|id| id != 0)
+                || !replies.is_public(event)
+                || !replies.is_human(event).await
+            {
+                return true;
+            }
+            // Only the author's new message authorises this request; never
+            // forward attachments or look up a referenced message.
+            (question, Default::default(), BrainAsk::AddressedPublication)
+        } else {
+            let (question, images) = self
+                .with_referenced_message(event, bot_id, replies, question)
+                .await;
+            (question, images, ask)
+        };
         self.answer_discord_event(event, replies, &question, images, ask, deadline)
             .await;
         true
@@ -1471,6 +1513,7 @@ impl BrainHandler {
         deadline: tokio::time::Instant,
     ) {
         let proactive = ask.proactive();
+        let publication = ask == BrainAsk::AddressedPublication;
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
         {
@@ -1494,6 +1537,20 @@ impl BrainHandler {
             }
         }
         let is_public = replies.is_public(event);
+        if publication && !is_public {
+            return;
+        }
+        let unsupported_attachment =
+            publication && (event.attachment_count != 0 || !event.image_attachment_urls.is_empty());
+        if unsupported_attachment {
+            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
+            if !reads.contains(&event.channel_id)
+                || !replies.can_reply(event).await
+                || !replies.is_public(event)
+            {
+                return;
+            }
+        }
         let feedback = !proactive && !is_public;
         let allow_discord_reads = is_public || replies.is_direct_message_from_member(event);
         let mut context = dl_brain::DiscordQueryContext {
@@ -1505,7 +1562,7 @@ impl BrainHandler {
             asked_in_channel_id: Some(event.channel_id),
         };
         let refused = self.refused_outcome(context.user_id, deadline).await;
-        if refused.is_some() && ask != BrainAsk::Addressed {
+        if refused.is_some() && !ask.addressed() {
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1532,6 +1589,22 @@ impl BrainHandler {
         }
         let outcome = if refused.is_some() {
             refused
+        } else if unsupported_attachment {
+            Some(dl_brain::BrainOutcome::Answer(
+                BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED.into(),
+            ))
+        } else if publication {
+            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
+            if !reads.contains(&event.channel_id)
+                || !replies.is_public(event)
+                || !replies.can_reply(event).await
+            {
+                Some(dl_brain::BrainOutcome::Answer(
+                    BRAIN_PUBLISH_CHANNEL_UNAVAILABLE.into(),
+                ))
+            } else {
+                self.publish_discord_build(event, question, deadline).await
+            }
         } else {
             if allow_discord_reads {
                 context.readable_channel_ids =
@@ -1560,10 +1633,7 @@ impl BrainHandler {
             .await
             .ok()
         };
-        if shared_channel
-            && ask == BrainAsk::Addressed
-            && outcome == Some(dl_brain::BrainOutcome::OptedOut)
-        {
+        if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
                 let _ = replies.reaction(event, "👀", false).await;
             }
@@ -1571,14 +1641,15 @@ impl BrainHandler {
             return;
         }
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
-        let extend_conversation = !matches!(
-            outcome,
-            Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
-        );
+        let extend_conversation = !publication
+            && !matches!(
+                outcome,
+                Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
+            );
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
-            _ if ask != BrainAsk::Addressed => {
+            _ if !ask.addressed() => {
                 tracing::info!(
                     message_id = event.message_id,
                     channel_id = event.channel_id,
@@ -1598,6 +1669,9 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
+            }
+            None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
+                BRAIN_PUBLISH_UNCONFIRMED.to_owned()
             }
             None => {
                 tracing::warn!(
@@ -1628,7 +1702,7 @@ impl BrainHandler {
                 dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()
             }
         };
-        if replies.can_reply(event).await {
+        if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
             let mut pending = if proactive {
                 Some(self.guide_pending.lock().await)
             } else {
@@ -1679,6 +1753,41 @@ impl BrainHandler {
             );
         }
         self.clear_guide_pending(event, proactive).await;
+    }
+
+    async fn publish_discord_build(
+        &self,
+        event: &dl_discord::MessageEvent,
+        question: &str,
+        deadline: tokio::time::Instant,
+    ) -> Option<dl_brain::BrainOutcome> {
+        let len = question.chars().count();
+        if len > self.config.max_question_len {
+            return Some(dl_brain::BrainOutcome::TooLong { len });
+        }
+        let request = dl_brain::DiscordConversationRequest {
+            guild_id: event.guild_id,
+            channel_id: event.channel_id,
+            user_id: event.author_id,
+            task: dl_brain::DiscordConversation::PublishBuild {
+                question: question.to_owned(),
+                origin: dl_brain::DiscordBuildPublishOrigin {
+                    message_id: event.message_id,
+                    channel_id: event.channel_id,
+                    user_id: event.author_id,
+                },
+            },
+            images: Default::default(),
+        };
+        let response = tokio::time::timeout_at(deadline, self.answerer.converse(&request)).await;
+        match response.ok()? {
+            Ok(dl_brain::ConversationReply::Answered { text, actions }) if actions.is_empty() => {
+                Some(dl_brain::BrainOutcome::Answer(text))
+            }
+            Err(dl_brain::BrainError::Withheld) => Some(dl_brain::BrainOutcome::OptedOut),
+            // Do not fall back or suggest resending: the write may have run.
+            _ => Some(dl_brain::BrainOutcome::BackendError),
+        }
     }
 
     async fn clear_guide_pending(&self, event: &dl_discord::MessageEvent, proactive: bool) {
@@ -5701,6 +5810,7 @@ mod tests {
                 calls: answerer_calls,
                 retrieval_calls: retriever_calls,
             }),
+            build_publish_enabled: false,
             channel_allowlist,
             all_guild_channels: false,
             emoji_index: Arc::new(BrainEmojiIndex::default()),
@@ -5999,16 +6109,20 @@ mod tests {
 
     #[tokio::test]
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
-        let (handler, answerer) = direct_test_handler();
+        let (mut handler, answerer) = direct_test_handler();
+        handler.build_publish_enabled = true;
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
         assert!(handler.reply_owners.install(owners).is_ok());
-        let replies = RecordingBrainReplies {
-            private: true,
-            ..Default::default()
-        };
+        let replies = RecordingBrainReplies::default();
+        let mut attached = test_message_event(
+            Some(1),
+            "<@42> Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
+        );
+        attached.attachment_count = 1;
         for event in [
             test_message_event(None, "Wie spiele ich Abrams?"),
             test_message_event(Some(1), "<@42> Frage"),
+            attached,
         ] {
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
@@ -6017,6 +6131,7 @@ mod tests {
         assert!(replies.sent.lock().await.is_empty());
         assert!(replies.reactions.lock().await.is_empty());
         assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(replies.scope_lookups.load(Ordering::Relaxed), 0);
         assert!(answerer.calls.lock().await.is_empty());
     }
 
@@ -6121,6 +6236,246 @@ mod tests {
         assert_eq!(mention_replies, 1);
         assert_eq!(answerer.calls.lock().await.len(), 1);
         assert_eq!(voice_brain.conversations.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn discord_build_publish_uses_only_the_current_addressed_event_and_never_falls_back() {
+        use axum::{
+            extract::Json,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Router,
+        };
+
+        const COMMAND: &str =
+            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let tasks = received.clone();
+        let reads = received.clone();
+        let app = Router::new()
+            .route("/v1/task", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let tasks = tasks.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-brain-bearer");
+                    tasks.lock().await.push(("task", body.clone()));
+                    let ok = body["task"]["publish_origin"]["message_id"] == 2;
+                    let reply_id = if ok { body["request_id"].as_str().unwrap() } else { "wrong-id" };
+                    (StatusCode::OK, Json(json!({
+                        "contract_version": "brain.bot_tasks.v1",
+                        "request_id": reply_id,
+                        "result": {
+                            "kind": "conversation",
+                            "capability": "discord_concierge",
+                            "reply": {"kind": "answered", "text": "Testbestätigung: Build-ID 12345"}
+                        }
+                    })))
+                }
+            }))
+            .route("/v1/answer", post(move |Json(body): Json<Value>| {
+                let reads = reads.clone();
+                async move {
+                    let query = body.get("query").unwrap_or(&body);
+                    let response = json!({
+                        "contract_version": "brain.public.v1",
+                        "request_id": query["request_id"],
+                        "knowledge_release": "test-release",
+                        "status": "answered",
+                        "text": "Normale Testantwort",
+                        "citations": [{"citation_id": "test", "label": "Serverwissen"}]
+                    });
+                    reads.lock().await.push(("answer", body));
+                    Json(response)
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut handler, _) = direct_test_handler();
+        handler.answerer = Arc::new(
+            dl_brain::brain_api::BrainApiAnswerer::new(
+                &endpoint,
+                "fixture-brain-bearer",
+                Duration::from_secs(3),
+                "discord-build-test".into(),
+                std::collections::BTreeSet::from(["bot.public".into()]),
+            )
+            .unwrap(),
+        );
+
+        let own = format!("<@42> {COMMAND}");
+        let mut off = test_message_event(Some(1), &own);
+        off.message_id = 3;
+        off.attachment_count = 1;
+        let ordinary = RecordingBrainReplies::default();
+        handler
+            .handle_message_event_with_replies(&off, 42, &ordinary)
+            .await;
+        assert_eq!(received.lock().await[0].0, "answer");
+
+        handler.build_publish_enabled = true;
+        for (index, content, guild, private) in [
+            (4, format!("> {own}"), Some(1), false),
+            (5, COMMAND.to_owned(), Some(1), false),
+            (6, own.clone(), None, false),
+            (7, own.clone(), Some(1), true),
+            (8, format!("What about {own}?"), Some(1), false),
+            (9, format!("{own} <@42>"), Some(1), false),
+            (10, "<@42> Was ist ein gutes Build?".into(), Some(1), false),
+        ] {
+            let mut event = test_message_event(guild, &content);
+            event.message_id = index;
+            let replies = RecordingBrainReplies {
+                private,
+                ..Default::default()
+            };
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+        }
+        let no_scope = RecordingBrainReplies {
+            askers_set: Some(std::collections::BTreeSet::from([999])),
+            ..Default::default()
+        };
+        handler
+            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &no_scope)
+            .await;
+        assert_eq!(
+            brain_v2_text(&no_scope.sent.lock().await[0].2),
+            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE
+        );
+        let revoked = RecordingBrainReplies {
+            revoke_after_first: true,
+            ..Default::default()
+        };
+        handler
+            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &revoked)
+            .await;
+        assert!(revoked.sent.lock().await.is_empty());
+        assert!(received.lock().await.iter().all(|(path, body)| {
+            *path == "answer" && body["task"].get("publish_origin").is_none()
+        }));
+        let previous_count = received.lock().await.len();
+
+        // No new reply, reaction, or Brain call in contexts that cannot
+        // accept a publication. The owner check remains outside this route.
+        for (guild, blocked) in [
+            (None, RecordingBrainReplies::default()),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    private: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    deny: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    askers_set: Some(std::collections::BTreeSet::from([999])),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut event = test_message_event(guild, &own);
+            event.attachment_count = 1;
+            handler
+                .handle_message_event_with_replies(&event, 42, &blocked)
+                .await;
+            assert_eq!(blocked.reply_attempts.load(Ordering::Relaxed), 0);
+            assert!(blocked.reactions.lock().await.is_empty());
+        }
+        assert_eq!(received.lock().await.len(), previous_count);
+
+        handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
+        let handler = Arc::new(handler);
+        let replies = Arc::new(RecordingBrainReplies {
+            askers_set: Some(std::collections::BTreeSet::from([1, 999])),
+            ..Default::default()
+        });
+        assert!(handler
+            .reply_owners
+            .install(vec![MentionOwner::with_replies(&handler, replies.clone()),])
+            .is_ok());
+        let dispatcher = dl_discord::Dispatcher::new();
+        let stream = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
+
+        for (message_id, screenshot) in [(12, true), (13, false)] {
+            let mut attached = test_message_event(Some(1), &own);
+            attached.message_id = message_id;
+            attached.attachment_count = 1;
+            if screenshot {
+                attached.image_attachment_count = 1;
+                attached.image_attachment_urls = vec!["https://example.invalid/build.png".into()];
+            }
+            dispatcher.publish_message(attached);
+            tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
+                .await
+                .unwrap();
+        }
+        let sent = std::mem::take(&mut *replies.sent.lock().await);
+        assert_eq!(sent.len(), 2);
+        for ((_, message_id, body), expected) in sent.iter().zip([12, 13]) {
+            assert_eq!(*message_id, expected);
+            assert_eq!(brain_v2_text(body), BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED);
+        }
+        assert_eq!(
+            received.lock().await.len(),
+            previous_count,
+            "unsupported attachments trigger neither publication nor ordinary chat"
+        );
+        dispatcher.publish_message(test_message_event(Some(1), &own));
+        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
+            .await
+            .unwrap();
+
+        let mut unknown = test_message_event(Some(1), &format!("<@!42> {COMMAND}"));
+        unknown.message_id = 11;
+        dispatcher.publish_message(unknown);
+        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
+            .await
+            .unwrap();
+        let wire = received.lock().await;
+        assert_eq!(
+            wire.len(),
+            previous_count + 2,
+            "one request per event, no fallback"
+        );
+        for (record, message_id) in wire[previous_count..].iter().zip([2, 11]) {
+            assert_eq!(record.0, "task");
+            let body = &record.1;
+            assert_eq!(body["contract_version"], "brain.bot_tasks.v1");
+            assert_eq!(
+                body["identity"],
+                json!({
+                    "kind": "discord", "guild_id": 1, "channel_id": 1, "user_id": 3
+                })
+            );
+            assert_eq!(
+                body["task"],
+                json!({
+                    "kind": "conversation", "capability": "discord_concierge",
+                    "question": COMMAND, "history": [], "readable_channel_ids": [1],
+                    "member_facts": [], "publish_origin": {
+                        "message_id": message_id, "channel_id": 1, "user_id": 3
+                    }
+                })
+            );
+        }
+        assert_ne!(
+            wire[previous_count].1["request_id"],
+            wire[previous_count + 1].1["request_id"]
+        );
+        let sent = replies.sent.lock().await;
+        assert_eq!(brain_v2_text(&sent[0].2), "Testbestätigung: Build-ID 12345");
+        assert_eq!(brain_v2_text(&sent[1].2), BRAIN_PUBLISH_UNCONFIRMED);
+        stream.abort();
+        server.abort();
     }
 
     #[tokio::test]

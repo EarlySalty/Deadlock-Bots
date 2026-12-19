@@ -328,6 +328,7 @@ fn follows_up(task: &DiscordConversation) -> bool {
 fn conversation_text(task: &DiscordConversation) -> &str {
     match task {
         DiscordConversation::Concierge { question, .. }
+        | DiscordConversation::PublishBuild { question, .. }
         | DiscordConversation::Faq { question, .. } => question,
         DiscordConversation::PassiveHelp { message, .. }
         | DiscordConversation::VoiceHint { message } => message,
@@ -344,7 +345,8 @@ fn conversation_task(
     if !images.is_empty()
         && matches!(
             task,
-            DiscordConversation::VoiceHint { .. }
+            DiscordConversation::PublishBuild { .. }
+                | DiscordConversation::VoiceHint { .. }
                 | DiscordConversation::InviteNotice { .. }
                 | DiscordConversation::InviteTurn { .. }
                 | DiscordConversation::InviteHandled { .. }
@@ -363,7 +365,18 @@ fn conversation_task(
             readable_channel_ids: bounded_readable(readable_channel_ids),
             member_facts: Vec::new(),
             images,
+            publish_origin: None,
         },
+        DiscordConversation::PublishBuild { question, origin } => {
+            ConversationTask::DiscordConcierge {
+                question: question.clone(),
+                history: Vec::new(),
+                readable_channel_ids: BTreeSet::from([origin.channel_id]),
+                member_facts: Vec::new(),
+                images: Vec::new(),
+                publish_origin: Some(*origin),
+            }
+        }
         DiscordConversation::Faq {
             question,
             history,
@@ -1112,6 +1125,8 @@ mod tests {
                 task: BotTask::Conversation(conversation_task(task, Vec::new()).expect("Aufgabe")),
             };
             assert_eq!(request.validate(), Ok(()));
+            let wire = serde_json::to_value(&request).expect("Gesprächsaufgabe");
+            assert!(wire["task"].get("publish_origin").is_none());
         }
         let Ok(ConversationTask::DiscordConcierge { history, .. }) =
             conversation_task(&tasks[0], Vec::new())

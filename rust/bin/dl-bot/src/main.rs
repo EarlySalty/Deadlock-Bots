@@ -1261,6 +1261,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
+                build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
