@@ -11,8 +11,9 @@ pub use brain_client::{
     DiscordAnswerTask,
 };
 pub use brain_contracts::bot_conversation::{
-    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
+    DiscordBuildPublishOrigin, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
+pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
 pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
@@ -60,6 +61,10 @@ pub enum DiscordConversation {
         question: String,
         history: Vec<DialogEntry>,
         readable_channel_ids: BTreeSet<u64>,
+    },
+    PublishBuild {
+        question: String,
+        origin: DiscordBuildPublishOrigin,
     },
     Faq {
         question: String,
