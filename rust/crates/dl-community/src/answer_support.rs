@@ -370,6 +370,7 @@ pub(crate) mod test_brain {
             | DiscordConversation::Faq {
                 question, history, ..
             } => (question, history.as_slice()),
+            DiscordConversation::PublishBuild { question, .. } => (question, [].as_slice()),
             DiscordConversation::PassiveHelp { message, .. }
             | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
             DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),
@@ -385,6 +386,21 @@ pub(crate) mod test_brain {
             .chain([question.as_str()])
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn joined_build_publication_question_has_no_context() {
+        let question =
+            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        let task = DiscordConversation::PublishBuild {
+            question: question.into(),
+            origin: dl_brain::DiscordBuildPublishOrigin {
+                message_id: 1,
+                channel_id: 2,
+                user_id: 3,
+            },
+        };
+        assert_eq!(joined_question(&task), question);
     }
 
     #[async_trait]
