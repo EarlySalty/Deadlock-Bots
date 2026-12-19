@@ -45,6 +45,8 @@ const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
 const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.";
 const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
     "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
+const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str =
+    "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -1444,20 +1446,19 @@ impl BrainHandler {
         };
         let (question, images, ask) = if self.build_publish_enabled
             && ask == BrainAsk::Addressed
-            && event.guild_id.is_some_and(|id| id != 0)
-            && event.attachment_count == 0
-            && event.image_attachment_urls.is_empty()
             && own_addressed_build_command(&event.content, bot_id, &question)
-            && replies.is_public(event)
-            && replies.is_human(event).await
         {
-            // For a write request, use only the author's new message. A
-            // referenced message or open conversation is not authorisation.
-            (
-                question,
-                event_images(event),
-                BrainAsk::AddressedPublication,
-            )
+            // A literal write request must never fall back to ordinary chat.
+            // Only a human member in a public guild channel may proceed.
+            if !event.guild_id.is_some_and(|id| id != 0)
+                || !replies.is_public(event)
+                || !replies.is_human(event).await
+            {
+                return true;
+            }
+            // Only the author's new message authorises this request; never
+            // forward attachments or look up a referenced message.
+            (question, Default::default(), BrainAsk::AddressedPublication)
         } else {
             let (question, images) = self
                 .with_referenced_message(event, bot_id, replies, question)
@@ -1536,6 +1537,20 @@ impl BrainHandler {
             }
         }
         let is_public = replies.is_public(event);
+        if publication && !is_public {
+            return;
+        }
+        let unsupported_attachment =
+            publication && (event.attachment_count != 0 || !event.image_attachment_urls.is_empty());
+        if unsupported_attachment {
+            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
+            if !reads.contains(&event.channel_id)
+                || !replies.can_reply(event).await
+                || !replies.is_public(event)
+            {
+                return;
+            }
+        }
         let feedback = !proactive && !is_public;
         let allow_discord_reads = is_public || replies.is_direct_message_from_member(event);
         let mut context = dl_brain::DiscordQueryContext {
@@ -1574,6 +1589,10 @@ impl BrainHandler {
         }
         let outcome = if refused.is_some() {
             refused
+        } else if unsupported_attachment {
+            Some(dl_brain::BrainOutcome::Answer(
+                BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED.into(),
+            ))
         } else if publication {
             let reads = replies.readable_channel_ids(event, self.asker_scope).await;
             if !reads.contains(&event.channel_id)
@@ -1683,7 +1702,7 @@ impl BrainHandler {
                 dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()
             }
         };
-        if replies.can_reply(event).await {
+        if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
             let mut pending = if proactive {
                 Some(self.guide_pending.lock().await)
             } else {
@@ -6090,16 +6109,20 @@ mod tests {
 
     #[tokio::test]
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
-        let (handler, answerer) = direct_test_handler();
+        let (mut handler, answerer) = direct_test_handler();
+        handler.build_publish_enabled = true;
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
         assert!(handler.reply_owners.install(owners).is_ok());
-        let replies = RecordingBrainReplies {
-            private: true,
-            ..Default::default()
-        };
+        let replies = RecordingBrainReplies::default();
+        let mut attached = test_message_event(
+            Some(1),
+            "<@42> Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
+        );
+        attached.attachment_count = 1;
         for event in [
             test_message_event(None, "Wie spiele ich Abrams?"),
             test_message_event(Some(1), "<@42> Frage"),
+            attached,
         ] {
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
@@ -6108,6 +6131,7 @@ mod tests {
         assert!(replies.sent.lock().await.is_empty());
         assert!(replies.reactions.lock().await.is_empty());
         assert_eq!(replies.reply_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(replies.scope_lookups.load(Ordering::Relaxed), 0);
         assert!(answerer.calls.lock().await.is_empty());
     }
 
@@ -6281,6 +6305,7 @@ mod tests {
         let own = format!("<@42> {COMMAND}");
         let mut off = test_message_event(Some(1), &own);
         off.message_id = 3;
+        off.attachment_count = 1;
         let ordinary = RecordingBrainReplies::default();
         handler
             .handle_message_event_with_replies(&off, 42, &ordinary)
@@ -6331,6 +6356,42 @@ mod tests {
         }));
         let previous_count = received.lock().await.len();
 
+        // No new reply, reaction, or Brain call in contexts that cannot
+        // accept a publication. The owner check remains outside this route.
+        for (guild, blocked) in [
+            (None, RecordingBrainReplies::default()),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    private: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    deny: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Some(1),
+                RecordingBrainReplies {
+                    askers_set: Some(std::collections::BTreeSet::from([999])),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut event = test_message_event(guild, &own);
+            event.attachment_count = 1;
+            handler
+                .handle_message_event_with_replies(&event, 42, &blocked)
+                .await;
+            assert_eq!(blocked.reply_attempts.load(Ordering::Relaxed), 0);
+            assert!(blocked.reactions.lock().await.is_empty());
+        }
+        assert_eq!(received.lock().await.len(), previous_count);
+
         handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
         let handler = Arc::new(handler);
         let replies = Arc::new(RecordingBrainReplies {
@@ -6343,6 +6404,31 @@ mod tests {
             .is_ok());
         let dispatcher = dl_discord::Dispatcher::new();
         let stream = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
+
+        for (message_id, screenshot) in [(12, true), (13, false)] {
+            let mut attached = test_message_event(Some(1), &own);
+            attached.message_id = message_id;
+            attached.attachment_count = 1;
+            if screenshot {
+                attached.image_attachment_count = 1;
+                attached.image_attachment_urls = vec!["https://example.invalid/build.png".into()];
+            }
+            dispatcher.publish_message(attached);
+            tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
+                .await
+                .unwrap();
+        }
+        let sent = std::mem::take(&mut *replies.sent.lock().await);
+        assert_eq!(sent.len(), 2);
+        for ((_, message_id, body), expected) in sent.iter().zip([12, 13]) {
+            assert_eq!(*message_id, expected);
+            assert_eq!(brain_v2_text(body), BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED);
+        }
+        assert_eq!(
+            received.lock().await.len(),
+            previous_count,
+            "unsupported attachments trigger neither publication nor ordinary chat"
+        );
         dispatcher.publish_message(test_message_event(Some(1), &own));
         tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
             .await
