@@ -244,7 +244,10 @@ impl SlotRouter {
             let wait = target
                 .retry_backoff
                 .saturating_mul(2u32.saturating_pow(tries - 1));
-            match self.attempt(slot, target, request, deadline).await {
+            match self
+                .attempt(slot, target, request, deadline, last_target)
+                .await
+            {
                 Err(error)
                     if retryable(error.kind)
                         && tries < target.attempts
@@ -275,6 +278,7 @@ impl SlotRouter {
         target: &Target,
         request: &ToolChatRequest,
         deadline: Instant,
+        last_target: bool,
     ) -> Result<ToolChatResponse, BackendError> {
         if Instant::now() >= deadline {
             return Err(BackendError::new(FailureKind::Timeout, "request_deadline"));
@@ -288,7 +292,11 @@ impl SlotRouter {
             ))?;
         let request = &*adapt_tool_choice(request, handle.backend.as_ref())?;
         let attempt_started = Instant::now();
-        let queue_limit = target.queue_timeout.unwrap_or(handle.queue_timeout);
+        let queue_limit = if last_target {
+            handle.queue_timeout
+        } else {
+            target.queue_timeout.unwrap_or(handle.queue_timeout)
+        };
         let queue_deadline = deadline.min(attempt_started + queue_limit);
         let permit =
             tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned())
@@ -1573,6 +1581,80 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
         release.notify_one();
         let waited = patient.await.expect("join").expect("waited");
         assert_eq!(waited.provider, "shared");
+        holder.await.expect("join").expect("first");
+    }
+
+    #[tokio::test]
+    async fn target_queue_timeout_is_skipped_when_capability_filtering_makes_it_last_target() {
+        struct GatedBackend {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            held: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ToolBackend for GatedBackend {
+            async fn complete(
+                &self,
+                _: &ToolChatRequest,
+                _: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(answer("first"));
+                }
+                Ok(answer("image_waited"))
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shared = Arc::new(GatedBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            held: std::sync::atomic::AtomicBool::new(false),
+        });
+        let text_only = FakeBackend::text_only(vec![Ok(answer("text_fallback"))]);
+        let router = Arc::new(SlotRouter::new(
+            BTreeMap::from([(
+                "brain".to_owned(),
+                vec![
+                    Target {
+                        queue_timeout: Some(Duration::from_millis(20)),
+                        ..target("claude_plan", "m1")
+                    },
+                    target("antigravity_plan", "m2"),
+                ],
+            )]),
+            BTreeMap::from([
+                (
+                    "claude_plan".to_owned(),
+                    ProviderHandle::new(shared, 1, Duration::from_secs(5)),
+                ),
+                (
+                    "antigravity_plan".to_owned(),
+                    ProviderHandle::new(text_only, 1, Duration::from_secs(5)),
+                ),
+            ]),
+            Arc::new(FakeLedger::default()),
+        ));
+        let holder = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("brain", &image_request()).await })
+        };
+        entered.notified().await;
+        let image_waiter = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("brain", &image_request()).await })
+        };
+        let text_fast = router
+            .complete("brain", &request(None))
+            .await
+            .expect("text failover");
+        assert_eq!(text_fast.provider, "antigravity_plan");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.notify_one();
+        let image_served = image_waiter.await.expect("join").expect("image waited");
+        assert_eq!(image_served.provider, "claude_plan");
         holder.await.expect("join").expect("first");
     }
 }

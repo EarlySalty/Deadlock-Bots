@@ -31,3 +31,9 @@
   4. `[slots.brain_answer|brain_core_v2|brain_core_v2_shadow|brain_bot_task]` `claude_plan` fallback — FIXED (per-target `queue_timeout_ms = 5000` overrides only Brain's Claude hop without affecting moderation slots)
   5. `[slots.moderation_text|moderation_verify|moderation_image]` `claude_plan` fallback — VERIFIED (`queue_timeout` = `None`, inherits `300000`, guarded by unit test)
   6. `Target::queue_timeout` / `SlotRouter::attempt` — FIXED (rejects `0`, inherits provider `queue_timeout` when `None`, covered by config and router unit tests)
+
+## Round 3 -> Round 4 Twin Sweep: `target.queue_timeout` vs `last_target` after `can_serve` filtering
+- Pattern: `queue_timeout` / `last_target` in `rust/crates/dl-ai/src/tool_chat/router.rs`
+- Members checked (2):
+  1. `SlotRouter::attempt_with_retries` -> passes `last_target` (computed on `targets` AFTER `can_serve` capability filtering) to `SlotRouter::attempt`.
+  2. `SlotRouter::attempt` -> uses `handle.queue_timeout` when `last_target == true` (covers image requests where `antigravity_plan` is filtered out, forced-tool requests where later targets are filtered out, and single-target/last targets) and `target.queue_timeout.unwrap_or(handle.queue_timeout)` only when another servable fallback remains (`last_target == false`). Covered by deterministic test `target_queue_timeout_is_skipped_when_capability_filtering_makes_it_last_target`.
