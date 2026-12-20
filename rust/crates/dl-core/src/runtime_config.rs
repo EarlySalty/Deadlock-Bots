@@ -294,6 +294,7 @@ section!(CommunityOptions {
     lfg_panel_channel_id: u64 => "DL_LFG_PANEL_CHANNEL_ID",
     lfg_forum_channel_id: u64 => "DL_LFG_FORUM_CHANNEL_ID",
     router_auto_move: bool => "DL_ROUTER_AUTO_MOVE_ENABLED",
+    router_lobby_fill: bool => "DL_ROUTER_LOBBY_FILL_ENABLED",
     router_auto_move_delay_seconds: u64 => "DL_ROUTER_AUTO_MOVE_DELAY_SECONDS",
     survey_pulse: bool => "SURVEY_PULSE_ENABLED",
     survey_interval_days: i64 => "SURVEY_PULSE_INTERVAL_DAYS",

@@ -1037,6 +1037,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let router_glue = Arc::new(dl_voice::glue::RouterGlue {
         adapter: adapter.clone(),
     });
+    let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
     let lane_router = dl_voice::router::LaneRouter::new_with_auto_move(
         central_pool.clone(),
         router_glue.clone(),
@@ -1048,7 +1049,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 "DL_ROUTER_AUTO_MOVE_DELAY_SECONDS",
                 60,
             )),
+            lobby_fill_enabled: router_lobby_fill_enabled,
         },
+    );
+    tracing::info!(
+        router_lobby_fill_enabled,
+        "Router: Lobby-Fill-Konfiguration geladen"
     );
     dl_voice::router::register(&mut router, lane_router.clone());
 
