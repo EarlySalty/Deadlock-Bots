@@ -53,6 +53,7 @@ pub struct ProviderConfig {
     pub effort: Option<String>,
     #[serde(default)]
     pub skill_files: Vec<PathBuf>,
+    pub refresh_timeout_ms: Option<u64>,
     pub work_dir: Option<PathBuf>,
     pub max_output_bytes: Option<usize>,
     pub base_url: Option<String>,
@@ -252,11 +253,18 @@ impl ProviderConfig {
             )));
         }
         if self.kind != ProviderKind::AntigravityPlan
-            && (self.effort.is_some() || !self.skill_files.is_empty())
+            && (self.effort.is_some()
+                || !self.skill_files.is_empty()
+                || self.refresh_timeout_ms.is_some())
         {
             return Err(ConfigError::Invalid(format!(
-                "provider {name} of kind {} takes neither effort nor skill_files",
+                "provider {name} of kind {} takes none of effort, skill_files or refresh_timeout_ms",
                 self.kind.as_str()
+            )));
+        }
+        if self.refresh_timeout_ms == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "provider {name} needs a positive refresh_timeout_ms"
             )));
         }
         match self.kind {
@@ -641,5 +649,23 @@ effort = "high"
             1,
         );
         assert!(GatewayConfig::parse(&edge).is_ok());
+    }
+
+    #[test]
+    fn refresh_timeout_ms_is_validated_only_for_antigravity_plan() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        let parsed = GatewayConfig::parse(shipped).expect("shipped config");
+        assert_eq!(
+            parsed.providers["antigravity_plan"].refresh_timeout_ms,
+            Some(15_000)
+        );
+        let zero = shipped.replacen("refresh_timeout_ms = 15000", "refresh_timeout_ms = 0", 1);
+        assert!(GatewayConfig::parse(&zero).is_err());
+        let foreign = shipped.replacen(
+            "[providers.claude_plan]\n",
+            "[providers.claude_plan]\nrefresh_timeout_ms = 15000\n",
+            1,
+        );
+        assert!(GatewayConfig::parse(&foreign).is_err());
     }
 }

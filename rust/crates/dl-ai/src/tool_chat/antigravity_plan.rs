@@ -30,7 +30,6 @@ const MIN_THINKING_TOKENS: u32 = 8_192;
 const MAX_OUTPUT_TOKENS: u32 = 65_536;
 const TOKEN_FILE: &str = "antigravity-oauth-token";
 const TOKEN_MARGIN: TimeDelta = TimeDelta::minutes(5);
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const ANSWER_STEPS: [&str; 3] = ["user_input", "agent_response", "finish"];
 const TOOL_FIELDS: [&str; 4] = ["tool_call", "tool_name", "tool_use", "tool_info"];
 const SANDBOX_PREFIX: &str = "agy-";
@@ -495,6 +494,7 @@ pub struct AntigravityPlanBackend {
     line_limit: usize,
     effort: Option<String>,
     skills: Vec<Skill>,
+    refresh_timeout: Option<Duration>,
     source_home: Option<PathBuf>,
     refresh_lock: Mutex<()>,
     env: Vec<(&'static str, OsString)>,
@@ -527,10 +527,16 @@ impl AntigravityPlanBackend {
             line_limit,
             effort,
             skills,
+            refresh_timeout: None,
             source_home: std::env::var_os("HOME").map(PathBuf::from),
             refresh_lock: Mutex::new(()),
             env,
         }
+    }
+
+    pub fn with_refresh_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.refresh_timeout = timeout;
+        self
     }
 
     fn cli(&self, home: &Path) -> Command {
@@ -578,9 +584,12 @@ impl AntigravityPlanBackend {
         let Ok((mut child, _group)) = spawn_group(&mut command) else {
             return false;
         };
-        tokio::time::timeout(REFRESH_TIMEOUT, child.wait())
-            .await
-            .is_ok_and(|exit| exit.is_ok_and(|status| status.success()))
+        match self.refresh_timeout {
+            Some(limit) => tokio::time::timeout(limit, child.wait())
+                .await
+                .is_ok_and(|exit| exit.is_ok_and(|status| status.success())),
+            None => child.wait().await.is_ok_and(|status| status.success()),
+        }
     }
 
     fn command(&self, target: &CallTarget, sandbox: &CallSandbox, schema: &str) -> Command {

@@ -17,6 +17,7 @@ agy_bin = "/home/nathanael/.local/bin/agy"
 work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
 max_output_bytes = 4194304
 effort = "high"
+refresh_timeout_ms = 15000
 
 [providers.codex_plan]
 kind = "codex_plan"

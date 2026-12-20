@@ -62,18 +62,21 @@ fn backend(
                 .max_output_bytes
                 .ok_or_else(|| missing("max_output_bytes"))?,
         )),
-        ProviderKind::AntigravityPlan => Arc::new(AntigravityPlanBackend::new(
-            provider.agy_bin.clone().ok_or_else(|| missing("agy_bin"))?,
-            provider
-                .work_dir
-                .clone()
-                .ok_or_else(|| missing("work_dir"))?,
-            provider
-                .max_output_bytes
-                .ok_or_else(|| missing("max_output_bytes"))?,
-            provider.effort.clone(),
-            antigravity_plan::load_skills(name, &provider.skill_files)?,
-        )),
+        ProviderKind::AntigravityPlan => Arc::new(
+            AntigravityPlanBackend::new(
+                provider.agy_bin.clone().ok_or_else(|| missing("agy_bin"))?,
+                provider
+                    .work_dir
+                    .clone()
+                    .ok_or_else(|| missing("work_dir"))?,
+                provider
+                    .max_output_bytes
+                    .ok_or_else(|| missing("max_output_bytes"))?,
+                provider.effort.clone(),
+                antigravity_plan::load_skills(name, &provider.skill_files)?,
+            )
+            .with_refresh_timeout(provider.refresh_timeout_ms.map(Duration::from_millis)),
+        ),
         ProviderKind::CodexPlan => Arc::new(AnthropicHttpBackend::new(
             provider
                 .base_url
