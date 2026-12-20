@@ -77,6 +77,8 @@ pub struct SlotConfig {
     #[serde(default)]
     pub deadline_ms: Option<u64>,
     #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub fallback: Vec<FallbackConfig>,
     #[serde(default)]
     pub temperature: Option<f64>,
@@ -94,6 +96,8 @@ pub struct FallbackConfig {
     pub provider: String,
     pub model: String,
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -104,6 +108,7 @@ pub struct Target {
     pub provider: String,
     pub model: String,
     pub timeout: Duration,
+    pub queue_timeout: Option<Duration>,
     pub max_tokens: u32,
     pub attempts: u32,
     pub retry_backoff: Duration,
@@ -176,6 +181,9 @@ impl GatewayConfig {
                 {
                     return invalid(format!("slot {name} has an invalid target"));
                 }
+                if target.queue_timeout == Some(Duration::ZERO) {
+                    return invalid(format!("slot {name} needs a positive queue_timeout_ms"));
+                }
                 if !valid_effort(target.effort.as_deref()) {
                     return invalid(format!("slot {name} has an invalid effort"));
                 }
@@ -207,6 +215,7 @@ impl GatewayConfig {
             provider: slot.provider.clone(),
             model: slot.model.clone(),
             timeout: Duration::from_millis(slot.timeout_ms),
+            queue_timeout: slot.queue_timeout_ms.map(Duration::from_millis),
             max_tokens: slot.max_tokens,
             attempts: slot.attempts,
             retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
@@ -219,6 +228,7 @@ impl GatewayConfig {
                 provider: fallback.provider.clone(),
                 model: fallback.model.clone(),
                 timeout: Duration::from_millis(fallback.timeout_ms.unwrap_or(slot.timeout_ms)),
+                queue_timeout: fallback.queue_timeout_ms.map(Duration::from_millis),
                 max_tokens: fallback.max_tokens.unwrap_or(slot.max_tokens),
                 attempts: slot.attempts,
                 retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
@@ -593,25 +603,30 @@ refresh_timeout_ms = 10000
             let mut preceding = Duration::ZERO;
             for target in &targets[..2] {
                 let provider = &config.providers[&target.provider];
+                let queue = target
+                    .queue_timeout
+                    .unwrap_or(Duration::from_millis(provider.queue_timeout_ms));
                 let call = provider
                     .request_timeout_ms
                     .map(Duration::from_millis)
                     .map_or(target.timeout, |request| request.min(target.timeout));
-                preceding += Duration::from_millis(provider.queue_timeout_ms) + call;
+                preceding += queue + call;
             }
             let agy_provider = &config.providers[&targets[2].provider];
-            let agy_overhead = Duration::from_millis(agy_provider.queue_timeout_ms)
-                + Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
+            let agy_refresh =
+                Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
             let budget = targets[2].deadline.min(bot_ceiling);
             assert!(
-                preceding + agy_overhead + Duration::from_secs(40) <= budget,
-                "{name}: preceding={preceding:?}, agy_overhead={agy_overhead:?}, budget={budget:?}"
+                preceding + agy_refresh + Duration::from_secs(45) <= budget,
+                "{name}: preceding={preceding:?}, agy_refresh={agy_refresh:?}, budget={budget:?}"
             );
             assert!(
                 preceding + targets[2].timeout <= budget,
                 "{name}: preceding={preceding:?}, agy_timeout={:?}, budget={budget:?}",
                 targets[2].timeout
             );
+            assert!(targets[2].queue_timeout.is_none(), "{name}");
+            assert!(agy_provider.queue_timeout_ms >= 120_000, "{name}");
         }
     }
 
@@ -654,6 +669,12 @@ refresh_timeout_ms = 10000
                     .all(|target| target.temperature.is_none()),
                 "{name}: claude-haiku-5-5 rejects explicit temperature"
             );
+            let fallback = &config.targets(slot)[1];
+            assert!(fallback.queue_timeout.is_none(), "{name}");
+            assert_eq!(
+                config.providers[&fallback.provider].queue_timeout_ms, 300_000,
+                "{name}"
+            );
         }
     }
 
@@ -694,5 +715,33 @@ refresh_timeout_ms = 10000
             1,
         );
         assert!(GatewayConfig::parse(&foreign).is_err());
+    }
+
+    #[test]
+    fn target_queue_timeout_ms_overrides_only_the_configured_target_and_rejects_zero() {
+        let slots = "\n[slots.s]\nprovider = \"claude_plan\"\nmodel = \"m\"\ntimeout_ms = 5000\nqueue_timeout_ms = 250\nmax_tokens = 10\nfallback = [{ provider = \"codex_plan\", model = \"m\", queue_timeout_ms = 500 }, { provider = \"codex_plan\", model = \"m\" }]\n";
+        let config = GatewayConfig::parse(&format!("{SAMPLE}{slots}")).expect("config");
+        let queues: Vec<_> = config
+            .targets(&config.slots["s"])
+            .into_iter()
+            .map(|target| target.queue_timeout)
+            .collect();
+        assert_eq!(
+            queues,
+            [
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(500)),
+                None
+            ]
+        );
+        for broken in [
+            slots.replace("queue_timeout_ms = 250", "queue_timeout_ms = 0"),
+            slots.replace("queue_timeout_ms = 500", "queue_timeout_ms = 0"),
+        ] {
+            assert!(
+                GatewayConfig::parse(&format!("{SAMPLE}{broken}")).is_err(),
+                "{broken}"
+            );
+        }
     }
 }

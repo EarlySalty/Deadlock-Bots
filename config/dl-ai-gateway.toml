@@ -4,7 +4,7 @@ max_request_bytes = 67108864
 [providers.claude_plan]
 kind = "claude_plan"
 concurrency = 3
-queue_timeout_ms = 5000
+queue_timeout_ms = 300000
 claude_bin = "/home/nathanael/.local/bin/claude"
 work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
 max_output_bytes = 4194304
@@ -12,7 +12,7 @@ max_output_bytes = 4194304
 [providers.antigravity_plan]
 kind = "antigravity_plan"
 concurrency = 2
-queue_timeout_ms = 5000
+queue_timeout_ms = 120000
 agy_bin = "/home/nathanael/.local/bin/agy"
 work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
 max_output_bytes = 4194304
@@ -51,7 +51,7 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000 },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
 ]
 
@@ -64,7 +64,7 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000 },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
 ]
 
@@ -77,7 +77,7 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000 },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
 ]
 
@@ -90,7 +90,7 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000 },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 30000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
 ]
 

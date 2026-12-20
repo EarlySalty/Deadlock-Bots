@@ -288,7 +288,8 @@ impl SlotRouter {
             ))?;
         let request = &*adapt_tool_choice(request, handle.backend.as_ref())?;
         let attempt_started = Instant::now();
-        let queue_deadline = deadline.min(attempt_started + handle.queue_timeout);
+        let queue_limit = target.queue_timeout.unwrap_or(handle.queue_timeout);
+        let queue_deadline = deadline.min(attempt_started + queue_limit);
         let permit =
             tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned())
                 .await
@@ -630,6 +631,7 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             timeout: Duration::from_secs(5),
+            queue_timeout: None,
             max_tokens: 500,
             attempts: 1,
             retry_backoff: Duration::ZERO,
@@ -1496,5 +1498,81 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
             .await
             .expect("served");
         assert_eq!(backend.calls()[0].effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn target_queue_timeout_caps_only_its_own_slot_and_preserves_siblings() {
+        struct GatedBackend {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            held: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ToolBackend for GatedBackend {
+            async fn complete(
+                &self,
+                _: &ToolChatRequest,
+                _: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(answer("first"));
+                }
+                Ok(answer("waited"))
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shared = Arc::new(GatedBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            held: std::sync::atomic::AtomicBool::new(false),
+        });
+        let fallback = FakeBackend::new(vec![Ok(answer("fallback"))]);
+        let router = Arc::new(SlotRouter::new(
+            BTreeMap::from([
+                (
+                    "fast_failover".to_owned(),
+                    vec![
+                        Target {
+                            queue_timeout: Some(Duration::from_millis(20)),
+                            ..target("shared", "m1")
+                        },
+                        target("fallback", "m2"),
+                    ],
+                ),
+                ("patient_sibling".to_owned(), vec![target("shared", "m1")]),
+            ]),
+            BTreeMap::from([
+                (
+                    "shared".to_owned(),
+                    ProviderHandle::new(shared, 1, Duration::from_secs(5)),
+                ),
+                (
+                    "fallback".to_owned(),
+                    ProviderHandle::new(fallback, 1, Duration::from_secs(5)),
+                ),
+            ]),
+            Arc::new(FakeLedger::default()),
+        ));
+        let holder = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("patient_sibling", &request(None)).await })
+        };
+        entered.notified().await;
+        let patient = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("patient_sibling", &request(None)).await })
+        };
+        let fast = router
+            .complete("fast_failover", &request(None))
+            .await
+            .expect("failover");
+        assert_eq!(fast.provider, "fallback");
+        release.notify_one();
+        let waited = patient.await.expect("join").expect("waited");
+        assert_eq!(waited.provider, "shared");
+        holder.await.expect("join").expect("first");
     }
 }

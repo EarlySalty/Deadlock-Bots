@@ -21,3 +21,13 @@
   5. `rust/crates/dl-ai/src/tool_chat/config.rs` (`ProviderConfig::validate`) — FIXED (requires positive `refresh_timeout_ms` for `AntigravityPlan`)
   6. `rust/crates/dl-ai/src/tool_chat/config.rs` (`shipped_gateway_config_serves_brain_slots_over_api_with_plan_fallback`) — FIXED (asserts full queue + timeout + refresh budget against 120 s ceiling)
   7. `rust/crates/dl-ai/src/tool_chat/chat_backend.rs` (`supports_images`) — FIXED (`false` override matching actual behavior)
+
+## Round 2 -> Round 3 Twin Sweep: Shared provider `queue_timeout_ms` vs per-target `queue_timeout_ms`
+- Pattern: `queue_timeout_ms` across `config/dl-ai-gateway.toml`, `rust/crates/dl-ai/src/tool_chat/{config,router}.rs`
+- Members checked (6):
+  1. `[providers.claude_plan]` — FIXED (restored `queue_timeout_ms = 300000` so moderation slots keep full 40 s deadline wait)
+  2. `[providers.antigravity_plan]` — FIXED (`queue_timeout_ms = 120000` so last Brain target waits within remaining 120 s deadline)
+  3. `[providers.anthropic_api]` — EXEMPT/INTENTIONAL (`queue_timeout_ms = 5000`, exclusively used by Brain slots with two fallbacks behind it; moderation uses `anthropic_moderation`)
+  4. `[slots.brain_answer|brain_core_v2|brain_core_v2_shadow|brain_bot_task]` `claude_plan` fallback — FIXED (per-target `queue_timeout_ms = 5000` overrides only Brain's Claude hop without affecting moderation slots)
+  5. `[slots.moderation_text|moderation_verify|moderation_image]` `claude_plan` fallback — VERIFIED (`queue_timeout` = `None`, inherits `300000`, guarded by unit test)
+  6. `Target::queue_timeout` / `SlotRouter::attempt` — FIXED (rejects `0`, inherits provider `queue_timeout` when `None`, covered by config and router unit tests)
