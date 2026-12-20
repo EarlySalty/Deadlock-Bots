@@ -580,10 +580,6 @@ fn router_emoji_button(label: &str, style: u8, custom_id: &str, emoji: (&str, &s
     })
 }
 
-pub fn voice_guide_detail_text() -> String {
-    voice_guide_detail_text_for(false)
-}
-
 pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool) -> String {
     let router_join_line = if lobby_fill_enabled {
         "Router-VC-Join: Meistens landest du in einer offenen Lane, die zu deinem Modus passt, sonst bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst."
@@ -597,10 +593,6 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool) -> String {
         ROUTER_PANEL_GUIDE_OWNER,
         ROUTER_PANEL_GUIDE_BUTTONS,
     )
-}
-
-pub fn voice_guide_detail_reply() -> BridgeReply {
-    voice_guide_detail_reply_for(false)
 }
 
 pub fn voice_guide_detail_reply_for(lobby_fill_enabled: bool) -> BridgeReply {
@@ -2344,8 +2336,7 @@ fn router_dm_stay_reply(mode: &str, lane_id: u64) -> BridgeReply {
     ))
 }
 
-/// Mappt das Spawn-Ergebnis des Fertig-Buttons auf die DM-Antwort (rein testbar).
-fn router_dm_done_reply(outcome: &RouterSpawnOutcome) -> BridgeReply {
+fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) -> BridgeReply {
     match outcome {
         RouterSpawnOutcome::Created { lane_id } => {
             router_dm_reply(format!("Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."))
@@ -2353,9 +2344,17 @@ fn router_dm_done_reply(outcome: &RouterSpawnOutcome) -> BridgeReply {
         RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
             router_dm_reply(format!("Du bist schon in deiner Lane <#{lane_id}>."))
         }
-        RouterSpawnOutcome::NotInVoice => router_dm_hint(format!(
-            "Dein Standard ist gespeichert. Geh in den <#{ROUTER_VC_ID}>, dann bringe ich dich in eine passende Lane."
-        )),
+        RouterSpawnOutcome::NotInVoice => {
+            if lobby_fill_enabled {
+                router_dm_hint(format!(
+                    "Dein Standard ist gespeichert. Geh in den <#{ROUTER_VC_ID}>, dann bringe ich dich in eine passende Lane."
+                ))
+            } else {
+                router_dm_hint(format!(
+                    "Dein Standard ist gespeichert. Geh in den <#{ROUTER_VC_ID}>, dann erstelle ich dir direkt eine eigene Lane."
+                ))
+            }
+        }
         RouterSpawnOutcome::FloodLimited => router_dm_hint(ROUTER_REPLY_FLOOD_GUARD),
         RouterSpawnOutcome::UnknownMode => router_dm_hint(ROUTER_REPLY_UNKNOWN_MODE),
         RouterSpawnOutcome::NotCreated => router_dm_hint(ROUTER_REPLY_NOT_CREATED),
@@ -2438,7 +2437,7 @@ impl InteractionHandler for RouterPanelHandler {
                     "Router: Modus-Umstellung der Fallback-Lane fehlgeschlagen"
                 );
             }
-            return router_dm_done_reply(&outcome);
+            return router_dm_done_reply(&outcome, self.router.auto_move.lobby_fill_enabled);
         }
         if let Some(mode) = interaction.custom_id.strip_prefix("router_spawn_") {
             let default_saved = self
@@ -2644,7 +2643,7 @@ mod tests {
 
     #[test]
     fn router_dm_done_reply_updatet_die_dm_in_place() {
-        let created = router_dm_done_reply(&RouterSpawnOutcome::Created { lane_id: 42 });
+        let created = router_dm_done_reply(&RouterSpawnOutcome::Created { lane_id: 42 }, false);
         assert!(
             created.update_message,
             "Fertig muss die DM in-place updaten"
@@ -2655,15 +2654,24 @@ mod tests {
         assert!(text.contains("Fertig"));
         assert!(text.contains("42"));
 
-        // NotInVoice ist ein Hinweis, der das Panel STEHEN lässt (kein Update).
-        let not_in_voice = router_dm_done_reply(&RouterSpawnOutcome::NotInVoice);
+        let not_in_voice_off = router_dm_done_reply(&RouterSpawnOutcome::NotInVoice, false);
         assert!(
-            !not_in_voice.update_message,
+            !not_in_voice_off.update_message,
             "Hinweis darf das Panel nicht ersetzen"
         );
-        let text = not_in_voice.content.clone().expect("content");
-        assert!(text.contains(&ROUTER_VC_ID.to_string()));
-        assert!(text.contains("Standard ist gespeichert"));
+        let text_off = not_in_voice_off.content.clone().expect("content");
+        assert!(text_off.contains(&ROUTER_VC_ID.to_string()));
+        assert!(text_off.contains("Standard ist gespeichert"));
+        assert!(text_off.contains("eigene Lane"));
+        assert!(!text_off.contains("passende Lane"));
+        assert!(!text_off.contains('—'));
+
+        let not_in_voice_on = router_dm_done_reply(&RouterSpawnOutcome::NotInVoice, true);
+        assert!(!not_in_voice_on.update_message);
+        let text_on = not_in_voice_on.content.clone().expect("content");
+        assert!(text_on.contains(&ROUTER_VC_ID.to_string()));
+        assert!(text_on.contains("passende Lane"));
+        assert!(!text_on.contains('—'));
     }
 
     #[test]
@@ -2843,27 +2851,37 @@ mod tests {
 
     #[test]
     fn voice_guide_detail_reply_ist_v2_mit_banner() {
-        let reply = voice_guide_detail_reply();
-        assert_eq!(reply.message_flags, Some(64 | ROUTER_COMPONENTS_V2_FLAG));
-        assert_eq!(reply.attachments.len(), 1);
-        assert_eq!(reply.attachments[0].filename, ROUTER_GUIDE_BANNER_FILENAME);
-        let container = &reply
-            .components
-            .as_ref()
-            .and_then(serde_json::Value::as_array)
-            .expect("components")[0];
-        let children = container["components"]
-            .as_array()
-            .expect("container children");
-        assert_eq!(
-            children[0]["items"][0]["media"]["url"],
-            format!("attachment://{ROUTER_GUIDE_BANNER_FILENAME}")
-        );
-        assert!(children
-            .iter()
-            .filter_map(|component| component["content"].as_str())
-            .any(|content| content.contains(ROUTER_PANEL_GUIDE_BUTTONS)));
-        assert!(reply.fallback.is_some());
+        for lobby_fill_enabled in [false, true] {
+            let reply = voice_guide_detail_reply_for(lobby_fill_enabled);
+            assert_eq!(reply.message_flags, Some(64 | ROUTER_COMPONENTS_V2_FLAG));
+            assert_eq!(reply.attachments.len(), 1);
+            assert_eq!(reply.attachments[0].filename, ROUTER_GUIDE_BANNER_FILENAME);
+            let container = &reply
+                .components
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .expect("components")[0];
+            let children = container["components"]
+                .as_array()
+                .expect("container children");
+            assert_eq!(
+                children[0]["items"][0]["media"]["url"],
+                format!("attachment://{ROUTER_GUIDE_BANNER_FILENAME}")
+            );
+            assert!(children
+                .iter()
+                .filter_map(|component| component["content"].as_str())
+                .any(|content| content.contains(ROUTER_PANEL_GUIDE_BUTTONS)));
+            assert!(children
+                .iter()
+                .filter_map(|component| component["content"].as_str())
+                .any(|content| content.contains(if lobby_fill_enabled {
+                    "offenen Lane"
+                } else {
+                    "eigene Lane in deinem gespeicherten Modus"
+                })));
+            assert!(reply.fallback.is_some());
+        }
     }
 
     #[derive(Default)]
