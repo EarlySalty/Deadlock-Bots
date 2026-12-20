@@ -322,6 +322,28 @@ async fn before_disclosure(
     Ok(())
 }
 
+pub(super) fn status_request(
+    guild_id: u64,
+    channel_id: u64,
+    user_id: u64,
+    message_id: u64,
+) -> dl_brain::DiscordConversationRequest {
+    dl_brain::DiscordConversationRequest {
+        guild_id: Some(guild_id),
+        channel_id,
+        user_id,
+        task: DiscordConversation::BuildPublishStatus {
+            origin: dl_brain::DiscordBuildPublishOrigin {
+                message_id,
+                channel_id,
+                user_id,
+                mode: dl_brain::DiscordBuildPublishMode::StatusOnly,
+            },
+        },
+        images: Default::default(),
+    }
+}
+
 #[async_trait::async_trait]
 impl ReceiptPort for DiscordReceiptPort<'_> {
     async fn authorized(&self, receipt: &Receipt) -> Result<(), Next> {
@@ -348,20 +370,12 @@ impl ReceiptPort for DiscordReceiptPort<'_> {
         match self
             .handler
             .answerer
-            .converse(&dl_brain::DiscordConversationRequest {
-                guild_id: Some(receipt.guild_id as u64),
-                channel_id: receipt.channel_id as u64,
-                user_id: receipt.author_id as u64,
-                task: DiscordConversation::BuildPublishStatus {
-                    origin: dl_brain::DiscordBuildPublishOrigin {
-                        message_id: receipt.original_message_id as u64,
-                        channel_id: receipt.channel_id as u64,
-                        user_id: receipt.author_id as u64,
-                        mode: dl_brain::DiscordBuildPublishMode::StatusOnly,
-                    },
-                },
-                images: Default::default(),
-            })
+            .converse(&status_request(
+                receipt.guild_id as u64,
+                receipt.channel_id as u64,
+                receipt.author_id as u64,
+                receipt.original_message_id as u64,
+            ))
             .await
         {
             Ok(ConversationReply::BuildPublication { update, .. }) => Ok(update),

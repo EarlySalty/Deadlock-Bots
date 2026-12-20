@@ -175,6 +175,8 @@ pub enum BrainError {
     Backend(String),
     #[error("brain withheld after privacy opt-out")]
     Withheld,
+    #[error("brain build publication outcome unknown")]
+    PublishOutcomeUnknown,
 }
 
 #[async_trait::async_trait]

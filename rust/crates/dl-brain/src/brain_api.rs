@@ -527,6 +527,17 @@ fn classified_backend_error(class: &'static str) -> BrainError {
     backend_error()
 }
 
+fn build_publish_rejected(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::InvalidBaseUrl | ClientError::InvalidToken | ClientError::InvalidQuery(_)
+    ) || matches!(
+        error,
+        ClientError::HttpStatus { status, .. }
+            if matches!(status.as_u16(), 400 | 401 | 403 | 413 | 429)
+    )
+}
+
 fn client_error(error: ClientError) -> BrainError {
     let class = match error {
         ClientError::Http(_) | ClientError::BodyRead(_) | ClientError::HttpStatus { .. } => {
@@ -696,6 +707,7 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         request: &DiscordConversationRequest,
     ) -> Result<ConversationReply, BrainError> {
+        let publishing = matches!(&request.task, DiscordConversation::PublishBuild { .. });
         tokio::time::timeout(self.timeout, async {
             let _permit = self
                 .admission
@@ -724,16 +736,39 @@ impl AiAnswerer for BrainApiAnswerer {
                 },
                 task: BotTask::Conversation(conversation_task(&request.task, images)?),
             };
-            let response = self
-                .client
-                .task(&task_request)
-                .await
-                .map_err(client_error)?;
+            let response = match self.client.task(&task_request).await {
+                Ok(response) => response,
+                Err(error) if publishing && build_publish_rejected(&error) => {
+                    let _ = client_error(error);
+                    return Ok(ConversationReply::Rejected);
+                }
+                Err(error) => {
+                    let error = client_error(error);
+                    return Err(if publishing {
+                        BrainError::PublishOutcomeUnknown
+                    } else {
+                        error
+                    });
+                }
+            };
             tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
-            project_conversation(response.result)
+            project_conversation(response.result).map_err(|error| {
+                if publishing {
+                    BrainError::PublishOutcomeUnknown
+                } else {
+                    error
+                }
+            })
         })
         .await
-        .map_err(|_| classified_backend_error("transport"))?
+        .map_err(|_| {
+            let error = classified_backend_error("transport");
+            if publishing {
+                BrainError::PublishOutcomeUnknown
+            } else {
+                error
+            }
+        })?
     }
 
     async fn answer_discord_task(
