@@ -641,6 +641,7 @@ mod tests {
                     model: MODEL.into(),
                     max_tokens: 321,
                     temperature: None,
+                    effort: None,
                 },
             )
             .await
@@ -729,6 +730,7 @@ mod tests {
                         model: MODEL.into(),
                         max_tokens: 100,
                         temperature: None,
+                        effort: None,
                     },
                 )
                 .await

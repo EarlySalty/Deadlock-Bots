@@ -332,6 +332,13 @@ pub struct ToolChatRequest {
 }
 
 impl ToolChatRequest {
+    pub fn has_images(&self) -> bool {
+        self.messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Image { .. }))
+    }
+
     pub fn check_cache_markers(&self) -> Result<(), &'static str> {
         let markers: Vec<(CacheControl, bool)> = self
             .tools

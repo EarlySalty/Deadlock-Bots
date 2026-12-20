@@ -352,6 +352,7 @@ mod tests {
                     retry_backoff: Duration::ZERO,
                     deadline: Duration::from_secs(5),
                     temperature: None,
+                    effort: None,
                 }],
             )]),
             BTreeMap::from([(
@@ -419,6 +420,7 @@ mod tests {
                 model: "m".into(),
                 max_tokens: 5,
                 temperature: None,
+                effort: None,
             },
         );
         assert_eq!(wire["messages"][0]["content"][0], image);
@@ -480,6 +482,7 @@ mod tests {
                 model: "m".into(),
                 max_tokens: 5,
                 temperature: None,
+                effort: None,
             },
         )
     }

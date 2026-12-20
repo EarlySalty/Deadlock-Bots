@@ -9,6 +9,15 @@ claude_bin = "/home/nathanael/.local/bin/claude"
 work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
 max_output_bytes = 4194304
 
+[providers.antigravity_plan]
+kind = "antigravity_plan"
+concurrency = 2
+queue_timeout_ms = 300000
+agy_bin = "/home/nathanael/.local/bin/agy"
+work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
+max_output_bytes = 4194304
+effort = "high"
+
 [providers.codex_plan]
 kind = "codex_plan"
 concurrency = 2
@@ -40,7 +49,10 @@ max_tokens = 16384
 attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
-fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+fallback = [
+  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
+]
 
 [slots.brain_core_v2]
 provider = "anthropic_api"
@@ -50,7 +62,10 @@ max_tokens = 16384
 attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
-fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+fallback = [
+  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
+]
 
 [slots.brain_core_v2_shadow]
 provider = "anthropic_api"
@@ -60,7 +75,10 @@ max_tokens = 16384
 attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
-fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+fallback = [
+  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
+]
 
 [slots.brain_bot_task]
 provider = "anthropic_api"
@@ -70,7 +88,10 @@ max_tokens = 16384
 attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
-fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5" }]
+fallback = [
+  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
+]
 
 [slots.moderation_text]
 provider = "anthropic_moderation"

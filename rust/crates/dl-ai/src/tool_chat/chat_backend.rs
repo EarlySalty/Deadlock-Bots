@@ -154,6 +154,7 @@ mod tests {
                     model: "configured-model".into(),
                     max_tokens: 99,
                     temperature: None,
+                    effort: None,
                 },
             )
             .await
@@ -204,6 +205,7 @@ mod tests {
                     model: "configured-model".into(),
                     max_tokens: 99,
                     temperature: None,
+                    effort: None,
                 },
             )
             .await

@@ -376,6 +376,7 @@ mod tests {
             model: "m".into(),
             max_tokens: 7,
             temperature: None,
+            effort: None,
         };
         let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"], "additionalProperties": false});
         let body = wire_request(&plain_request(Some(schema.clone())), &target);
@@ -401,6 +402,7 @@ mod tests {
             model: "m".into(),
             max_tokens: 7,
             temperature: None,
+            effort: None,
         };
         let tool = |name: &str| ToolSpec {
             name: name.into(),
@@ -438,6 +440,7 @@ mod tests {
             model: "m".into(),
             max_tokens: 7,
             temperature: None,
+            effort: None,
         };
         let request = ToolChatRequest {
             system: SystemPrompt::Blocks(vec![
@@ -497,6 +500,7 @@ mod tests {
             model: "m".into(),
             max_tokens: 1,
             temperature: None,
+            effort: None,
         };
         let built = backend.request(&request, &target).build().expect("request");
         assert_eq!(built.url().as_str(), "https://api.example/v1/messages");
