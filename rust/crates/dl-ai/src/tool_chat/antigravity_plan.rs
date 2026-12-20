@@ -1065,8 +1065,16 @@ cat "$out/reply"
         );
         let backend = fixture.backend(None);
         let (asked, target) = (request(), target(None));
-        let call = tokio::time::timeout(Duration::from_secs(1), backend.complete(&asked, &target));
-        assert!(call.await.is_err());
+        let pid_file = fixture.root.join("bin/pid");
+        let started = async {
+            while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            result = backend.complete(&asked, &target) => panic!("unexpected end: {result:?}"),
+            () = started => {}
+        }
         let process = Path::new("/proc").join(fixture.seen("pid").trim());
         let waited = Instant::now();
         while (process.exists() || fixture.sandboxes() > 0)
