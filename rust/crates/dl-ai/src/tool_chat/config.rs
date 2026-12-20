@@ -289,6 +289,9 @@ impl ProviderConfig {
                 if self.max_output_bytes.is_none_or(|bytes| bytes == 0) {
                     return missing("max_output_bytes");
                 }
+                if self.refresh_timeout_ms.is_none_or(|ms| ms == 0) {
+                    return missing("refresh_timeout_ms");
+                }
                 load_skills(name, &self.skill_files)?;
             }
             ProviderKind::CodexPlan => {
@@ -433,6 +436,7 @@ agy_bin = "/bin/agy"
 work_dir = "/tmp"
 max_output_bytes = 1048576
 effort = "high"
+refresh_timeout_ms = 10000
 "#;
 
     #[test]
@@ -449,6 +453,8 @@ effort = "high"
             ("work_dir = \"/tmp\"\n", ""),
             ("max_output_bytes = 1048576\n", ""),
             ("max_output_bytes = 1048576\n", "max_output_bytes = 0\n"),
+            ("refresh_timeout_ms = 10000\n", ""),
+            ("refresh_timeout_ms = 10000\n", "refresh_timeout_ms = 0\n"),
             ("effort = \"high\"", "effort = \"extreme\""),
         ] {
             assert!(
@@ -582,11 +588,30 @@ effort = "high"
                 ],
                 "{name}"
             );
-            assert!(slot.deadline_ms.is_some_and(|ms| ms < 300_000), "{name}");
-            assert_eq!(targets[1].timeout, Duration::from_secs(90), "{name}");
-            let api = config.providers[&slot.provider].request_timeout_ms;
-            let spent = Duration::from_millis(api.expect("timeout")) + targets[1].timeout;
-            assert!(spent < targets[2].deadline, "{name}");
+            assert_eq!(slot.deadline_ms, Some(120_000), "{name}");
+            let bot_ceiling = Duration::from_secs(120);
+            let mut preceding = Duration::ZERO;
+            for target in &targets[..2] {
+                let provider = &config.providers[&target.provider];
+                let call = provider
+                    .request_timeout_ms
+                    .map(Duration::from_millis)
+                    .map_or(target.timeout, |request| request.min(target.timeout));
+                preceding += Duration::from_millis(provider.queue_timeout_ms) + call;
+            }
+            let agy_provider = &config.providers[&targets[2].provider];
+            let agy_overhead = Duration::from_millis(agy_provider.queue_timeout_ms)
+                + Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
+            let budget = targets[2].deadline.min(bot_ceiling);
+            assert!(
+                preceding + agy_overhead + Duration::from_secs(40) <= budget,
+                "{name}: preceding={preceding:?}, agy_overhead={agy_overhead:?}, budget={budget:?}"
+            );
+            assert!(
+                preceding + targets[2].timeout <= budget,
+                "{name}: preceding={preceding:?}, agy_timeout={:?}, budget={budget:?}",
+                targets[2].timeout
+            );
         }
     }
 
@@ -657,13 +682,15 @@ effort = "high"
         let parsed = GatewayConfig::parse(shipped).expect("shipped config");
         assert_eq!(
             parsed.providers["antigravity_plan"].refresh_timeout_ms,
-            Some(15_000)
+            Some(10_000)
         );
-        let zero = shipped.replacen("refresh_timeout_ms = 15000", "refresh_timeout_ms = 0", 1);
+        let zero = shipped.replacen("refresh_timeout_ms = 10000", "refresh_timeout_ms = 0", 1);
         assert!(GatewayConfig::parse(&zero).is_err());
+        let missing = shipped.replacen("refresh_timeout_ms = 10000\n", "", 1);
+        assert!(GatewayConfig::parse(&missing).is_err());
         let foreign = shipped.replacen(
             "[providers.claude_plan]\n",
-            "[providers.claude_plan]\nrefresh_timeout_ms = 15000\n",
+            "[providers.claude_plan]\nrefresh_timeout_ms = 10000\n",
             1,
         );
         assert!(GatewayConfig::parse(&foreign).is_err());

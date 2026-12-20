@@ -861,11 +861,23 @@ fn parse_result(event: &Value, model: &str) -> Option<Result<Outcome, BackendErr
 
 fn usage(reported: &Value) -> Usage {
     let field = |name: &str| reported[name].as_u64().unwrap_or(0);
+    let input = field("input_tokens");
+    let output = field("output_tokens");
+    let cache_read = field("cache_read_tokens");
+    let total = field("total_tokens");
+    let inclusive_cache = cache_read > 0
+        && input >= cache_read
+        && (total == 0 || total == input.saturating_add(output));
+    let input_tokens = if inclusive_cache {
+        input - cache_read
+    } else {
+        input
+    };
     Usage {
-        input_tokens: field("input_tokens"),
-        output_tokens: field("output_tokens"),
+        input_tokens,
+        output_tokens: output,
         cache_creation_input_tokens: 0,
-        cache_read_input_tokens: field("cache_read_tokens"),
+        cache_read_input_tokens: cache_read,
     }
 }
 
@@ -1134,12 +1146,13 @@ wait
         assert_eq!(
             response.usage,
             Some(Usage {
-                input_tokens: 12,
+                input_tokens: 9,
                 output_tokens: 7,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 3,
             })
         );
+        assert_eq!(response.usage.expect("usage").total_input(), 12);
         assert_eq!(
             serde_json::from_str::<Value>(&fixture.seen("stdin")).expect("one json line"),
             json!({"event": "user", "message": {"content": "Was macht \"Haze\"?\nKurz."}})
@@ -1700,5 +1713,39 @@ wait
                 Err(ConfigError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn usage_avoids_double_counting_cached_input_tokens() {
+        let inclusive = usage(&json!({
+            "input_tokens": 9846,
+            "output_tokens": 383,
+            "cache_read_tokens": 5170,
+            "total_tokens": 10229
+        }));
+        assert_eq!(inclusive.input_tokens, 4676);
+        assert_eq!(inclusive.cache_read_input_tokens, 5170);
+        assert_eq!(inclusive.output_tokens, 383);
+        assert_eq!(inclusive.total_input(), 9846);
+
+        let disjoint = usage(&json!({
+            "input_tokens": 3037,
+            "output_tokens": 1526,
+            "cache_read_tokens": 10367,
+            "total_tokens": 14930
+        }));
+        assert_eq!(disjoint.input_tokens, 3037);
+        assert_eq!(disjoint.cache_read_input_tokens, 10367);
+        assert_eq!(disjoint.total_input(), 13404);
+
+        let uncached = usage(&json!({
+            "input_tokens": 7363,
+            "output_tokens": 184,
+            "cache_read_tokens": 0,
+            "total_tokens": 7547
+        }));
+        assert_eq!(uncached.input_tokens, 7363);
+        assert_eq!(uncached.cache_read_input_tokens, 0);
+        assert_eq!(uncached.total_input(), 7363);
     }
 }
