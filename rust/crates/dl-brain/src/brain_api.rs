@@ -9,9 +9,9 @@ use brain_client::{
     BotTaskResult, ClientError, PublicAnswerResponse, Query, BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
-    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, TaskFailure, MAX_CHAT_LINES,
-    MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
-    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
+    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, TaskFailure,
+    BUILD_PUBLICATION_STATUS_QUESTION, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS,
+    MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
 use brain_contracts::invite::{
@@ -335,6 +335,7 @@ fn conversation_text(task: &DiscordConversation) -> &str {
         DiscordConversation::InviteTurn { turn } => &turn.message,
         DiscordConversation::InviteHandled { check } => &check.request,
         DiscordConversation::InviteNotice { .. } => "",
+        DiscordConversation::BuildPublishStatus { .. } => BUILD_PUBLICATION_STATUS_QUESTION,
     }
 }
 
@@ -346,6 +347,7 @@ fn conversation_task(
         && matches!(
             task,
             DiscordConversation::PublishBuild { .. }
+                | DiscordConversation::BuildPublishStatus { .. }
                 | DiscordConversation::VoiceHint { .. }
                 | DiscordConversation::InviteNotice { .. }
                 | DiscordConversation::InviteTurn { .. }
@@ -377,6 +379,14 @@ fn conversation_task(
                 publish_origin: Some(*origin),
             }
         }
+        DiscordConversation::BuildPublishStatus { origin } => ConversationTask::DiscordConcierge {
+            question: BUILD_PUBLICATION_STATUS_QUESTION.to_owned(),
+            history: Vec::new(),
+            readable_channel_ids: BTreeSet::from([origin.channel_id]),
+            member_facts: Vec::new(),
+            images: Vec::new(),
+            publish_origin: Some(*origin),
+        },
         DiscordConversation::Faq {
             question,
             history,
@@ -436,9 +446,23 @@ fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
 fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, BrainError> {
     match result {
         BotTaskResult::Conversation {
-            reply: BotReply::Answered { text, actions, .. },
+            reply:
+                BotReply::Answered {
+                    text,
+                    actions,
+                    signals,
+                    ..
+                },
             ..
-        } if !text.trim().is_empty() => Ok(ConversationReply::Answered { text, actions }),
+        } if !text.trim().is_empty() => match signals.as_slice() {
+            [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
+                Ok(ConversationReply::BuildPublication {
+                    text,
+                    update: *update,
+                })
+            }
+            _ => Ok(ConversationReply::Answered { text, actions }),
+        },
         BotTaskResult::Conversation {
             reply:
                 BotReply::Delivered {

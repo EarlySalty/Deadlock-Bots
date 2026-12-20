@@ -371,6 +371,7 @@ pub(crate) mod test_brain {
                 question, history, ..
             } => (question, history.as_slice()),
             DiscordConversation::PublishBuild { question, .. } => (question, [].as_slice()),
+            DiscordConversation::BuildPublishStatus { .. } => return "build status".to_owned(),
             DiscordConversation::PassiveHelp { message, .. }
             | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
             DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),
@@ -398,6 +399,7 @@ pub(crate) mod test_brain {
                 message_id: 1,
                 channel_id: 2,
                 user_id: 3,
+                mode: Default::default(),
             },
         };
         assert_eq!(joined_question(&task), question);
