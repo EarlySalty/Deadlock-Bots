@@ -80,6 +80,7 @@ pub struct CallTarget {
     pub model: String,
     pub max_tokens: u32,
     pub temperature: Option<f64>,
+    pub effort: Option<String>,
 }
 
 #[async_trait]
@@ -100,5 +101,9 @@ pub trait ToolBackend: Send + Sync {
 
     fn supports_forced_tool_choice(&self) -> bool {
         self.forwards_tool_choice()
+    }
+
+    fn supports_images(&self) -> bool {
+        true
     }
 }

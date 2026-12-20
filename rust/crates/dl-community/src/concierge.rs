@@ -47,7 +47,16 @@ const BRAIN_TASK_SOURCE: &str = "brain_task";
 const CONCIERGE_DISCORD_CLEANUP_TIMEOUT: StdDuration = StdDuration::from_secs(3);
 const SCHEDULER_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 
-pub const PLAY_TEXT: &str = "Läuft. Stell dir in <#1513468476365209670> kurz dein Preset ein, also was und wie du spielen willst. Danach joinst du <#1513468587195633674>, den Deadlock Router, der packt dich automatisch in eine passende Lane oder macht dir eine eigene auf. Viel Spaß, und wenn was hakt, schreib mir :)";
+pub const PLAY_TEXT: &str = "Läuft. Stell dir in <#1513468476365209670> kurz dein Preset ein, also was und wie du spielen willst. Danach joinst du <#1513468587195633674>, den Deadlock Router, der macht dir direkt eine eigene Lane in deinem Modus auf. Viel Spaß, und wenn was hakt, schreib mir :)";
+const PLAY_TEXT_LOBBY_FILL: &str = "Läuft. Stell dir in <#1513468476365209670> kurz dein Preset ein, also was und wie du spielen willst. Danach joinst du <#1513468587195633674>, den Deadlock Router, der packt dich automatisch in eine passende Lane oder macht dir eine eigene auf. Viel Spaß, und wenn was hakt, schreib mir :)";
+
+pub fn play_text_for(lobby_fill_enabled: bool) -> &'static str {
+    if lobby_fill_enabled {
+        PLAY_TEXT_LOBBY_FILL
+    } else {
+        PLAY_TEXT
+    }
+}
 pub const T0_TEXT: &str = "Hey, schön dass du da bist. Ich bin der Concierge hier auf dem Server, ich helf dir beim Ankommen.\n\nErzähl mir kurz, was du hier vorhast, dann zeig ich dir den schnellsten Weg dahin. Egal ob du Mitspieler suchst, besser werden willst oder dich erstmal nur umschauen magst, schreib es mir einfach in deinen Worten.\n\nWas du mir schreibst, merke ich mir nur, damit ich im Gespräch nicht bei null anfange. Wenn du \"stopp\" schreibst, setzt das deinen globalen Datenschutz-Opt-out: Ich speichere dann keinen neuen Gesprächsverlauf mehr, der Bot schreibt dir nicht mehr von selbst, und das Brain beantwortet dir keine Fragen mehr. Mit /datenschutz-optin erlaubst du später jederzeit wieder die Speicherung, und das Brain antwortet dir wieder.";
 pub const T0_RANK_LINE: &str = "Deinen Rang hab ich schon gesehen, das macht es gleich einfacher.";
 pub const T0_BUTTON_TOUR: &str = "Zeig mir den Server";
@@ -56,7 +65,16 @@ pub const T0_BUTTON_LATER: &str = "Später";
 pub const LATER_TEXT: &str =
     "Alles gut, lass dir Zeit. Wenn du mich brauchst, schreib mir einfach, ich bin immer da.";
 
-pub const TOUR_TEXT: &str = "Gern, hier die kleine Roomtour. Das sind die Ecken, die sich am Anfang lohnen.\n\n<#1326973956825284628>\nHier landen alle Patchnotes auf Deutsch, direkt aufbereitet. Ein Blick vor der ersten Runde lohnt sich.\n\n<#1304169815505637458>\nSag doch mal hallo oder lurk bei unseren Streamer-Partnern rein. Da ist eigentlich immer wer live.\n\n<#1491953161747955853>\nHier fragst du alles über den Server, Bots und mich als Concierge.\n\n<#1426220702054355077>\nHier stellst du offene Fragen an die Community.\n\n<#1464736918951432222>\nWenn du das Spiel noch gar nicht hast, fragst du hier nett nach einem Invite. Pack am besten gleich deinen Steam-Freundescode dazu.\n\n<#1494373349944459355>\nDu willst, dass dir jemand beim Einstieg hilft? Dann stell hier deine Coaching-Anfrage, unsere Coaches machen das gern.\n\n<#1513468476365209670>\nHier stellst du dein Preset ein, also was und wie du gern spielen willst.\n\n<#1513468587195633674>\nDanach joinst du einfach diesen Voice-Kanal, den Deadlock Router. Der verteilt dich automatisch in eine passende Lane oder macht dir eine eigene auf.";
+pub const TOUR_TEXT: &str = "Gern, hier die kleine Roomtour. Das sind die Ecken, die sich am Anfang lohnen.\n\n<#1326973956825284628>\nHier landen alle Patchnotes auf Deutsch, direkt aufbereitet. Ein Blick vor der ersten Runde lohnt sich.\n\n<#1304169815505637458>\nSag doch mal hallo oder lurk bei unseren Streamer-Partnern rein. Da ist eigentlich immer wer live.\n\n<#1491953161747955853>\nHier fragst du alles über den Server, Bots und mich als Concierge.\n\n<#1426220702054355077>\nHier stellst du offene Fragen an die Community.\n\n<#1464736918951432222>\nWenn du das Spiel noch gar nicht hast, fragst du hier nett nach einem Invite. Pack am besten gleich deinen Steam-Freundescode dazu.\n\n<#1494373349944459355>\nDu willst, dass dir jemand beim Einstieg hilft? Dann stell hier deine Coaching-Anfrage, unsere Coaches machen das gern.\n\n<#1513468476365209670>\nHier stellst du dein Preset ein, also was und wie du gern spielen willst.\n\n<#1513468587195633674>\nDanach joinst du einfach diesen Voice-Kanal, den Deadlock Router. Der macht dir direkt eine eigene Lane in deinem Modus auf.";
+const TOUR_TEXT_LOBBY_FILL: &str = "Gern, hier die kleine Roomtour. Das sind die Ecken, die sich am Anfang lohnen.\n\n<#1326973956825284628>\nHier landen alle Patchnotes auf Deutsch, direkt aufbereitet. Ein Blick vor der ersten Runde lohnt sich.\n\n<#1304169815505637458>\nSag doch mal hallo oder lurk bei unseren Streamer-Partnern rein. Da ist eigentlich immer wer live.\n\n<#1491953161747955853>\nHier fragst du alles über den Server, Bots und mich als Concierge.\n\n<#1426220702054355077>\nHier stellst du offene Fragen an die Community.\n\n<#1464736918951432222>\nWenn du das Spiel noch gar nicht hast, fragst du hier nett nach einem Invite. Pack am besten gleich deinen Steam-Freundescode dazu.\n\n<#1494373349944459355>\nDu willst, dass dir jemand beim Einstieg hilft? Dann stell hier deine Coaching-Anfrage, unsere Coaches machen das gern.\n\n<#1513468476365209670>\nHier stellst du dein Preset ein, also was und wie du gern spielen willst.\n\n<#1513468587195633674>\nDanach joinst du einfach diesen Voice-Kanal, den Deadlock Router. Der verteilt dich automatisch in eine passende Lane oder macht dir eine eigene auf.";
+
+pub fn tour_text_for(lobby_fill_enabled: bool) -> &'static str {
+    if lobby_fill_enabled {
+        TOUR_TEXT_LOBBY_FILL
+    } else {
+        TOUR_TEXT
+    }
+}
 pub const TOUR_CLOSING_TEXT: &str = "Das war die Tour. Wenn du magst, stell ich dich den anderen kurz vor, dann musst du nicht den ersten Schritt machen. Ich schreib dir was vor, du änderst es wie du willst, und gepostet wird nur, wenn du es freigibst.";
 pub const TOUR_BUTTON_DRAFT: &str = "Ja, schreib was vor";
 pub const TOUR_BUTTON_SKIP: &str = "Lieber nicht";
@@ -202,6 +220,7 @@ pub struct ConciergeConfig {
     pub pate_panel_channel_id: Option<u64>,
     pub pate_help_channel_id: u64,
     pub answer_timeout: StdDuration,
+    pub router_lobby_fill_enabled: bool,
 }
 
 impl ConciergeConfig {
@@ -237,6 +256,7 @@ impl ConciergeConfig {
             answer_timeout: StdDuration::from_millis(
                 dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS,
             ),
+            router_lobby_fill_enabled: env_bool(&lookup, "DL_ROUTER_LOBBY_FILL_ENABLED", false),
         }
     }
 
@@ -1178,7 +1198,11 @@ pub fn t0_body_frischling(has_rank: bool) -> Map<String, Value> {
 /// Server-Tour: Kanäle, dann der Block "Community und Streamer" mit eigenem
 /// Twitch-Button, zuletzt das Steckbrief-Angebot mit seinen beiden Buttons.
 pub fn tour_body() -> Map<String, Value> {
-    let mut body = v2_body(TOUR_TEXT, Vec::new());
+    tour_body_for(false)
+}
+
+pub fn tour_body_for(lobby_fill_enabled: bool) -> Map<String, Value> {
+    let mut body = v2_body(tour_text_for(lobby_fill_enabled), Vec::new());
     let extra = [
         json!({ "type": 10, "content": community::TOUR_COMMUNITY_BLOCK }),
         json!({ "type": 1, "components": [community::twitch_link_button()] }),
@@ -1200,10 +1224,14 @@ pub fn tour_body() -> Map<String, Value> {
     body
 }
 
-/// Reiner Text der Tour für Clients ohne Components V2.
 pub fn tour_fallback_text() -> String {
+    tour_fallback_text_for(false)
+}
+
+pub fn tour_fallback_text_for(lobby_fill_enabled: bool) -> String {
     format!(
-        "{TOUR_TEXT}\n\n{}\n\n{TOUR_CLOSING_TEXT}",
+        "{}\n\n{}\n\n{TOUR_CLOSING_TEXT}",
+        tour_text_for(lobby_fill_enabled),
         community::TOUR_COMMUNITY_BLOCK
     )
 }
@@ -2228,7 +2256,22 @@ fn load_pate_leitfaden(repo_root: &std::path::Path) -> PateLeitfadenText {
     }
 }
 
-fn render_pate_leitfaden_content(text: &PateLeitfadenText) -> String {
+const PATE_ROUTER_LINE_OWN_LANE: &str =
+    "Deadlock Router (Voice, erstellt direkt eine eigene Lane): <#1513468587195633674>";
+const PATE_ROUTER_LINE_LOBBY_FILL: &str =
+    "Deadlock Router (Voice, verteilt in eine offene Lane oder erstellt eine eigene): <#1513468587195633674>";
+
+fn render_pate_leitfaden_content_for(
+    text: &PateLeitfadenText,
+    router_lobby_fill_enabled: bool,
+) -> String {
+    let ecken = if router_lobby_fill_enabled {
+        text.ecken
+            .trim()
+            .replace(PATE_ROUTER_LINE_OWN_LANE, PATE_ROUTER_LINE_LOBBY_FILL)
+    } else {
+        text.ecken.trim().to_string()
+    };
     let mut parts = vec![format!("## {}", text.titel)];
     parts.push(format!("**Was du machst**\n{}", text.was_du_machst));
     parts.push(format!(
@@ -2241,7 +2284,7 @@ fn render_pate_leitfaden_content(text: &PateLeitfadenText) -> String {
         "**Wenn du nicht weiterkommst**\n{}",
         text.wenn_du_nicht_weiterkommst
     ));
-    parts.push(format!("**{}**\n{}", text.ecken_titel, text.ecken.trim()));
+    parts.push(format!("**{}**\n{}", text.ecken_titel, ecken));
     parts.push(format!("**Eskalation**\n{}", text.eskalation));
     parts.push(format!("**Datenschutz**\n{}", text.datenschutz));
     parts.join("\n\n")
@@ -5755,7 +5798,8 @@ impl Concierge {
             return;
         }
         let text = load_pate_leitfaden(repo_root);
-        let content = render_pate_leitfaden_content(&text);
+        let content =
+            render_pate_leitfaden_content_for(&text, self.config.router_lobby_fill_enabled);
         let fingerprint = leitfaden_fingerprint(&content);
         let body = v2_body(&content, Vec::new());
         let pool = self.store.pool();
@@ -7866,7 +7910,8 @@ impl InteractionHandler for ConciergeHandler {
                         json!({}),
                     )
                     .await;
-                v2_reply(tour_body(), &tour_fallback_text())
+                let lobby_fill = self.concierge.config.router_lobby_fill_enabled;
+                v2_reply(tour_body_for(lobby_fill), &tour_fallback_text_for(lobby_fill))
             }
             community::TWITCH_LINK_CUSTOM_ID => {
                 let url = self
@@ -7882,7 +7927,9 @@ impl InteractionHandler for ConciergeHandler {
                 let (text, buttons) = community::twitch_link_reply(url.as_deref());
                 v2_reply(v2_body(text, buttons), text)
             }
-            "concierge:play" => text_reply(PLAY_TEXT),
+            "concierge:play" => {
+                text_reply(play_text_for(self.concierge.config.router_lobby_fill_enabled))
+            }
             "concierge:later" => text_reply(LATER_TEXT),
             "concierge:steckbrief:draft" => {
                 match self
@@ -9989,6 +10036,82 @@ mod tests {
         assert!(TOUR_TEXT.contains("<#1513468587195633674>"));
         assert!(!TOUR_TEXT.contains("**Deadlock Router**"));
         assert!(PLAY_TEXT.contains("<#1513468587195633674>"));
+    }
+
+    #[test]
+    fn router_texte_folgen_lobby_fill_toggle() {
+        let play_off = play_text_for(false);
+        let play_on = play_text_for(true);
+        assert_eq!(play_off, PLAY_TEXT);
+        assert!(play_off.contains("eigene Lane"));
+        assert!(!play_off.contains("passende Lane"));
+        assert!(!play_off.contains('—'));
+        assert!(play_on.contains("passende Lane"));
+        assert!(!play_on.contains('—'));
+
+        let tour_off = tour_text_for(false);
+        let tour_on = tour_text_for(true);
+        assert_eq!(tour_off, TOUR_TEXT);
+        assert!(tour_off.contains("eigene Lane"));
+        assert!(!tour_off.contains("passende Lane"));
+        assert!(!tour_off.contains('—'));
+        assert!(tour_on.contains("passende Lane"));
+        assert!(!tour_on.contains('—'));
+
+        let body_on = tour_body_for(true);
+        let parts_on = body_on["components"][0]["components"]
+            .as_array()
+            .expect("V2 container components");
+        assert_eq!(parts_on[0]["content"], json!(tour_on));
+        let fallback_on = tour_fallback_text_for(true);
+        assert!(fallback_on.contains("passende Lane"));
+        assert!(fallback_on.chars().count() <= 2000);
+
+        let default_cfg = ConciergeConfig::from_env(|_| None);
+        assert!(!default_cfg.router_lobby_fill_enabled);
+        let enabled_cfg = ConciergeConfig::from_env(|key| match key {
+            "DL_ROUTER_LOBBY_FILL_ENABLED" => Some("true".to_string()),
+            _ => None,
+        });
+        assert!(enabled_cfg.router_lobby_fill_enabled);
+
+        let leitfaden =
+            load_pate_leitfaden(std::path::Path::new("/nonexistent-paten-leitfaden-root"));
+        let content_off = render_pate_leitfaden_content_for(&leitfaden, false);
+        let content_on = render_pate_leitfaden_content_for(&leitfaden, true);
+        assert!(content_off.contains("erstellt direkt eine eigene Lane"));
+        assert!(!content_off.contains("verteilt"));
+        assert!(!content_off.contains('—'));
+        assert!(content_on.contains("offene Lane"));
+        assert!(!content_on.contains('—'));
+    }
+
+    #[tokio::test]
+    async fn concierge_play_button_folgt_router_lobby_fill_toggle() {
+        for enabled in [false, true] {
+            let mut config = test_config(true, &[]);
+            config.router_lobby_fill_enabled = enabled;
+            let concierge = Concierge::brain_only(
+                lazy_pool(),
+                mock_port(),
+                config,
+                ScriptedBrain::failing(),
+            );
+            let reply = ConciergeHandler { concierge }
+                .handle(BridgeInteraction {
+                    custom_id: "concierge:play".to_string(),
+                    guild_id: 0,
+                    channel_id: 100,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            let text = reply
+                .fallback
+                .as_ref()
+                .and_then(|fallback| fallback.content.as_deref());
+            assert_eq!(text, Some(play_text_for(enabled)));
+        }
     }
 
     #[test]
@@ -15788,7 +15911,7 @@ mod tests {
         let port = Arc::new(MockConciergePort::default());
         let concierge = Concierge::new(pool.clone(), port.clone(), test_config(true, &[]));
         let repo_root = std::path::Path::new("/nonexistent-paten-leitfaden-root");
-        let content = render_pate_leitfaden_content(&load_pate_leitfaden(repo_root));
+        let content = render_pate_leitfaden_content_for(&load_pate_leitfaden(repo_root), false);
         let fingerprint = leitfaden_fingerprint(&content);
         dl_central_db::kv::set(&pool, CONCIERGE_PATE_LEITFADEN_NS, "message_id", "9001")
             .await

@@ -5,6 +5,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::antigravity_plan::load_skills;
+
+const EFFORT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
@@ -22,6 +26,7 @@ pub enum ProviderKind {
     Fireworks,
     OpenaiCompatible,
     AnthropicApi,
+    AntigravityPlan,
 }
 
 impl ProviderKind {
@@ -32,6 +37,7 @@ impl ProviderKind {
             Self::Fireworks => "fireworks",
             Self::OpenaiCompatible => "openai_compatible",
             Self::AnthropicApi => "anthropic_api",
+            Self::AntigravityPlan => "antigravity_plan",
         }
     }
 }
@@ -43,6 +49,11 @@ pub struct ProviderConfig {
     pub concurrency: usize,
     pub queue_timeout_ms: u64,
     pub claude_bin: Option<PathBuf>,
+    pub agy_bin: Option<PathBuf>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub skill_files: Vec<PathBuf>,
+    pub refresh_timeout_ms: Option<u64>,
     pub work_dir: Option<PathBuf>,
     pub max_output_bytes: Option<usize>,
     pub base_url: Option<String>,
@@ -66,9 +77,13 @@ pub struct SlotConfig {
     #[serde(default)]
     pub deadline_ms: Option<u64>,
     #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
+    #[serde(default)]
     pub fallback: Vec<FallbackConfig>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 fn single_attempt() -> u32 {
@@ -81,7 +96,11 @@ pub struct FallbackConfig {
     pub provider: String,
     pub model: String,
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub queue_timeout_ms: Option<u64>,
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,11 +108,13 @@ pub struct Target {
     pub provider: String,
     pub model: String,
     pub timeout: Duration,
+    pub queue_timeout: Option<Duration>,
     pub max_tokens: u32,
     pub attempts: u32,
     pub retry_backoff: Duration,
     pub deadline: Duration,
     pub temperature: Option<f64>,
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,9 +181,27 @@ impl GatewayConfig {
                 {
                     return invalid(format!("slot {name} has an invalid target"));
                 }
+                if target.queue_timeout == Some(Duration::ZERO) {
+                    return invalid(format!("slot {name} needs a positive queue_timeout_ms"));
+                }
+                if !valid_effort(target.effort.as_deref()) {
+                    return invalid(format!("slot {name} has an invalid effort"));
+                }
+                if target.effort.is_some() && !self.takes_effort(&target.provider) {
+                    return invalid(format!(
+                        "slot {name} sets effort for provider {}, which ignores it",
+                        target.provider
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    fn takes_effort(&self, provider: &str) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|provider| provider.kind == ProviderKind::AntigravityPlan)
     }
 
     pub fn targets(&self, slot: &SlotConfig) -> Vec<Target> {
@@ -176,22 +215,30 @@ impl GatewayConfig {
             provider: slot.provider.clone(),
             model: slot.model.clone(),
             timeout: Duration::from_millis(slot.timeout_ms),
+            queue_timeout: slot.queue_timeout_ms.map(Duration::from_millis),
             max_tokens: slot.max_tokens,
             attempts: slot.attempts,
             retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
             deadline,
             temperature: slot.temperature,
+            effort: slot.effort.clone(),
         };
         std::iter::once(primary)
             .chain(slot.fallback.iter().map(|fallback| Target {
                 provider: fallback.provider.clone(),
                 model: fallback.model.clone(),
                 timeout: Duration::from_millis(fallback.timeout_ms.unwrap_or(slot.timeout_ms)),
+                queue_timeout: fallback.queue_timeout_ms.map(Duration::from_millis),
                 max_tokens: fallback.max_tokens.unwrap_or(slot.max_tokens),
                 attempts: slot.attempts,
                 retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
                 deadline,
                 temperature: slot.temperature,
+                effort: fallback.effort.clone().or_else(|| {
+                    slot.effort
+                        .clone()
+                        .filter(|_| self.takes_effort(&fallback.provider))
+                }),
             }))
             .collect()
     }
@@ -210,6 +257,26 @@ impl ProviderConfig {
                 "provider {name} needs a valid name, concurrency and queue_timeout_ms"
             )));
         }
+        if !valid_effort(self.effort.as_deref()) {
+            return Err(ConfigError::Invalid(format!(
+                "provider {name} has an invalid effort"
+            )));
+        }
+        if self.kind != ProviderKind::AntigravityPlan
+            && (self.effort.is_some()
+                || !self.skill_files.is_empty()
+                || self.refresh_timeout_ms.is_some())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "provider {name} of kind {} takes none of effort, skill_files or refresh_timeout_ms",
+                self.kind.as_str()
+            )));
+        }
+        if self.refresh_timeout_ms == Some(0) {
+            return Err(ConfigError::Invalid(format!(
+                "provider {name} needs a positive refresh_timeout_ms"
+            )));
+        }
         match self.kind {
             ProviderKind::ClaudePlan => {
                 if self.claude_bin.is_none() {
@@ -221,6 +288,21 @@ impl ProviderConfig {
                 if self.max_output_bytes.is_none_or(|bytes| bytes == 0) {
                     return missing("max_output_bytes");
                 }
+            }
+            ProviderKind::AntigravityPlan => {
+                if self.agy_bin.is_none() {
+                    return missing("agy_bin");
+                }
+                if self.work_dir.is_none() {
+                    return missing("work_dir");
+                }
+                if self.max_output_bytes.is_none_or(|bytes| bytes == 0) {
+                    return missing("max_output_bytes");
+                }
+                if self.refresh_timeout_ms.is_none_or(|ms| ms == 0) {
+                    return missing("refresh_timeout_ms");
+                }
+                load_skills(name, &self.skill_files)?;
             }
             ProviderKind::CodexPlan => {
                 if self.base_url.is_none() {
@@ -265,6 +347,10 @@ fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn valid_effort(effort: Option<&str>) -> bool {
+    effort.is_none_or(|effort| EFFORT_LEVELS.contains(&effort))
 }
 
 fn valid_model(model: &str) -> bool {
@@ -351,6 +437,120 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
         }
     }
 
+    const ANTIGRAVITY: &str = r#"
+[providers.antigravity_plan]
+kind = "antigravity_plan"
+concurrency = 2
+queue_timeout_ms = 1000
+agy_bin = "/bin/agy"
+work_dir = "/tmp"
+max_output_bytes = 1048576
+effort = "high"
+refresh_timeout_ms = 10000
+"#;
+
+    #[test]
+    fn antigravity_provider_needs_its_fields_and_a_known_effort() {
+        let parse = |provider: &str| GatewayConfig::parse(&format!("{SAMPLE}{provider}"));
+        let config = parse(ANTIGRAVITY).expect("antigravity config");
+        let provider = &config.providers["antigravity_plan"];
+        assert_eq!(provider.kind.as_str(), "antigravity_plan");
+        assert_eq!(provider.effort.as_deref(), Some("high"));
+        assert!(provider.skill_files.is_empty());
+        assert!(parse(&ANTIGRAVITY.replace("effort = \"high\"\n", "")).is_ok());
+        for (field, broken) in [
+            ("agy_bin = \"/bin/agy\"\n", ""),
+            ("work_dir = \"/tmp\"\n", ""),
+            ("max_output_bytes = 1048576\n", ""),
+            ("max_output_bytes = 1048576\n", "max_output_bytes = 0\n"),
+            ("refresh_timeout_ms = 10000\n", ""),
+            ("refresh_timeout_ms = 10000\n", "refresh_timeout_ms = 0\n"),
+            ("effort = \"high\"", "effort = \"extreme\""),
+        ] {
+            assert!(
+                parse(&ANTIGRAVITY.replace(field, broken)).is_err(),
+                "{field} -> {broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_antigravity_providers_take_effort_and_skill_files() {
+        for field in ["effort = \"high\"", "skill_files = [\"/tmp/skill.md\"]"] {
+            for kind in ["claude_plan", "codex_plan"] {
+                let header = format!("kind = \"{kind}\"\n");
+                let broken = SAMPLE.replace(&header, &format!("{header}{field}\n"));
+                assert_ne!(broken, SAMPLE);
+                assert!(
+                    matches!(GatewayConfig::parse(&broken), Err(ConfigError::Invalid(_))),
+                    "{kind}: {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn broken_skill_files_fail_the_config_check() {
+        let dir = std::env::temp_dir().join(format!("dl-ai-skill-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let write = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).expect("skill");
+        };
+        write("tone.md", "---\nname: tone\n---\nBe brief.\n");
+        write("bare.md", "no frontmatter");
+        write("escape.md", "---\nname: ../escape\n---\nx\n");
+        let accepted = |file: &str| {
+            let path = dir.join(file);
+            let skills = format!("skill_files = [\"{}\"]\n", path.display());
+            GatewayConfig::parse(&format!("{SAMPLE}{ANTIGRAVITY}{skills}")).is_ok()
+        };
+        assert!(accepted("tone.md"));
+        for broken in ["missing.md", "bare.md", "escape.md", ""] {
+            assert!(!accepted(broken), "{broken}");
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn effort_is_set_and_inherited_only_for_antigravity_targets() {
+        let with = |slot: &str, fallback: &str| {
+            let slots = format!(
+                "\n[slots.effort]\nprovider = {slot}\nmodel = \"m\"\ntimeout_ms = 1000\nmax_tokens = 1\nfallback = [{{ provider = {fallback}, model = \"m\" }}]\n"
+            );
+            GatewayConfig::parse(&format!("{SAMPLE}{ANTIGRAVITY}{slots}")).map(|config| {
+                config
+                    .targets(&config.slots["effort"])
+                    .into_iter()
+                    .map(|target| target.effort)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (agy, claude) = ("\"antigravity_plan\"", "\"claude_plan\"");
+        let agy_low = "\"antigravity_plan\"\neffort = \"low\"";
+        let low = Some("low".to_owned());
+        assert_eq!(with(agy, agy).expect("none"), [None, None]);
+        assert_eq!(
+            with(agy_low, agy).expect("inherited"),
+            [low.clone(), low.clone()]
+        );
+        assert_eq!(
+            with(agy_low, claude).expect("not inherited"),
+            [low.clone(), None]
+        );
+        assert_eq!(
+            with(agy_low, "\"antigravity_plan\", effort = \"max\"").expect("overridden"),
+            [low, Some("max".to_owned())]
+        );
+        for (slot, fallback) in [
+            ("\"claude_plan\"\neffort = \"low\"", agy),
+            (agy, "\"claude_plan\", effort = \"low\""),
+            ("\"antigravity_plan\"\neffort = \"HIGH\"", agy),
+            (agy, "\"antigravity_plan\", effort = \"\""),
+        ] {
+            assert!(with(slot, fallback).is_err(), "{slot} -> {fallback}");
+        }
+    }
+
     #[test]
     fn legacy_workspace_id_env_is_accepted_and_ignored() {
         let provider = "\n[providers.anthropic_api]\nkind = \"anthropic_api\"\nconcurrency = 4\nqueue_timeout_ms = 1000\napi_key_env = \"ANTHROPIC_API_KEY\"\nworkspace_id_env = \"ANTHROPIC_WORKSPACE_ID\"\nrequest_timeout_ms = 60000\n";
@@ -378,14 +578,55 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
                 .collect();
             assert_eq!(
                 kinds,
-                [ProviderKind::AnthropicApi, ProviderKind::ClaudePlan],
+                [
+                    ProviderKind::AnthropicApi,
+                    ProviderKind::ClaudePlan,
+                    ProviderKind::AntigravityPlan
+                ],
                 "{name}"
+            );
+            let routes: Vec<_> = targets
+                .iter()
+                .map(|target| (target.model.as_str(), target.effort.as_deref()))
+                .collect();
+            assert_eq!(
+                routes,
+                [
+                    ("claude-haiku-5-5", None),
+                    ("claude-haiku-5-5", None),
+                    ("gemini-helium-high", Some("high"))
+                ],
+                "{name}"
+            );
+            assert_eq!(slot.deadline_ms, Some(120_000), "{name}");
+            let bot_ceiling = Duration::from_secs(120);
+            let mut preceding = Duration::ZERO;
+            for target in &targets[..2] {
+                let provider = &config.providers[&target.provider];
+                let queue = target
+                    .queue_timeout
+                    .unwrap_or(Duration::from_millis(provider.queue_timeout_ms));
+                let call = provider
+                    .request_timeout_ms
+                    .map(Duration::from_millis)
+                    .map_or(target.timeout, |request| request.min(target.timeout));
+                preceding += queue + call;
+            }
+            let agy_provider = &config.providers[&targets[2].provider];
+            let agy_refresh =
+                Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
+            let budget = targets[2].deadline.min(bot_ceiling);
+            assert!(
+                preceding + agy_refresh + Duration::from_secs(45) <= budget,
+                "{name}: preceding={preceding:?}, agy_refresh={agy_refresh:?}, budget={budget:?}"
             );
             assert!(
-                targets.iter().all(|t| t.model == "claude-haiku-5-5"),
-                "{name}"
+                preceding + targets[2].timeout <= budget,
+                "{name}: preceding={preceding:?}, agy_timeout={:?}, budget={budget:?}",
+                targets[2].timeout
             );
-            assert!(slot.deadline_ms.is_some_and(|ms| ms < 300_000), "{name}");
+            assert!(targets[2].queue_timeout.is_none(), "{name}");
+            assert!(agy_provider.queue_timeout_ms >= 120_000, "{name}");
         }
     }
 
@@ -416,11 +657,23 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
             );
             assert_eq!(slot.model, "claude-haiku-5-5", "{name}");
             assert!(
+                config.targets(slot).iter().all(|target| {
+                    config.providers[&target.provider].kind != ProviderKind::AntigravityPlan
+                }),
+                "{name}"
+            );
+            assert!(
                 config
                     .targets(slot)
                     .iter()
                     .all(|target| target.temperature.is_none()),
                 "{name}: claude-haiku-5-5 rejects explicit temperature"
+            );
+            let fallback = &config.targets(slot)[1];
+            assert!(fallback.queue_timeout.is_none(), "{name}");
+            assert_eq!(
+                config.providers[&fallback.provider].queue_timeout_ms, 300_000,
+                "{name}"
             );
         }
     }
@@ -442,5 +695,53 @@ fallback = [{ provider = "codex_plan", model = "gpt-6-luna", timeout_ms = 30000 
             1,
         );
         assert!(GatewayConfig::parse(&edge).is_ok());
+    }
+
+    #[test]
+    fn refresh_timeout_ms_is_validated_only_for_antigravity_plan() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        let parsed = GatewayConfig::parse(shipped).expect("shipped config");
+        assert_eq!(
+            parsed.providers["antigravity_plan"].refresh_timeout_ms,
+            Some(10_000)
+        );
+        let zero = shipped.replacen("refresh_timeout_ms = 10000", "refresh_timeout_ms = 0", 1);
+        assert!(GatewayConfig::parse(&zero).is_err());
+        let missing = shipped.replacen("refresh_timeout_ms = 10000\n", "", 1);
+        assert!(GatewayConfig::parse(&missing).is_err());
+        let foreign = shipped.replacen(
+            "[providers.claude_plan]\n",
+            "[providers.claude_plan]\nrefresh_timeout_ms = 10000\n",
+            1,
+        );
+        assert!(GatewayConfig::parse(&foreign).is_err());
+    }
+
+    #[test]
+    fn target_queue_timeout_ms_overrides_only_the_configured_target_and_rejects_zero() {
+        let slots = "\n[slots.s]\nprovider = \"claude_plan\"\nmodel = \"m\"\ntimeout_ms = 5000\nqueue_timeout_ms = 250\nmax_tokens = 10\nfallback = [{ provider = \"codex_plan\", model = \"m\", queue_timeout_ms = 500 }, { provider = \"codex_plan\", model = \"m\" }]\n";
+        let config = GatewayConfig::parse(&format!("{SAMPLE}{slots}")).expect("config");
+        let queues: Vec<_> = config
+            .targets(&config.slots["s"])
+            .into_iter()
+            .map(|target| target.queue_timeout)
+            .collect();
+        assert_eq!(
+            queues,
+            [
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(500)),
+                None
+            ]
+        );
+        for broken in [
+            slots.replace("queue_timeout_ms = 250", "queue_timeout_ms = 0"),
+            slots.replace("queue_timeout_ms = 500", "queue_timeout_ms = 0"),
+        ] {
+            assert!(
+                GatewayConfig::parse(&format!("{SAMPLE}{broken}")).is_err(),
+                "{broken}"
+            );
+        }
     }
 }
