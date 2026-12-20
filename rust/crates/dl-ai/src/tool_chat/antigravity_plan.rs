@@ -5,19 +5,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use nix::errno::Errno;
+use nix::sys::signal::{kill, killpg, Signal};
+use nix::unistd::Pid;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
 use super::config::ConfigError;
 use super::emulation;
 use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
-const PASSED_ENV: [&str; 4] = ["USER", "PATH", "LANG", "XDG_RUNTIME_DIR"];
+const PASSED_ENV: [&str; 3] = ["USER", "PATH", "LANG"];
+const FIXED_ENV: [(&str, &str); 2] = [
+    ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
+    ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+];
+const OUTPUT_TOKENS_ENV: &str = "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS";
+const MIN_THINKING_TOKENS: u32 = 8_192;
+const MAX_OUTPUT_TOKENS: u32 = 65_536;
+const TOKEN_FILE: &str = "antigravity-oauth-token";
+const TOKEN_MARGIN: TimeDelta = TimeDelta::minutes(5);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const ANSWER_STEPS: [&str; 3] = ["user_input", "agent_response", "finish"];
+const TOOL_FIELDS: [&str; 4] = ["tool_call", "tool_name", "tool_use", "tool_info"];
+const SANDBOX_PREFIX: &str = "agy-";
 const AGENT_NAME: &str = "brain-faq";
 const CLI_STATE_DIR: &str = ".gemini/antigravity-cli";
-const LINKED_STATE_FILES: [&str; 2] = ["antigravity-oauth-token", "installation_id"];
+const LINKED_STATE_FILES: [&str; 2] = [TOKEN_FILE, "installation_id"];
 const EMPTY_MCP_CONFIG: &str = "{\"mcpServers\":{}}\n";
 const CLEANUP_RETRIES: u32 = 40;
 const CLEANUP_PAUSE: Duration = Duration::from_millis(50);
@@ -89,7 +108,7 @@ pub fn load_skills(provider: &str, files: &[PathBuf]) -> Result<Vec<Skill>, Conf
     let mut skills: Vec<Skill> = Vec::with_capacity(files.len());
     for file in files {
         let origin = file.display().to_string();
-        let document = std::fs::read_to_string(file).map_err(|error| {
+        let document = read_regular_file(file).map_err(|error| {
             ConfigError::Invalid(format!(
                 "provider {provider} cannot read skill file {origin}: {error}"
             ))
@@ -104,6 +123,13 @@ pub fn load_skills(provider: &str, files: &[PathBuf]) -> Result<Vec<Skill>, Conf
         skills.push(skill);
     }
     Ok(skills)
+}
+
+fn read_regular_file(file: &Path) -> std::io::Result<String> {
+    if !std::fs::metadata(file)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    std::fs::read_to_string(file)
 }
 
 fn skill_from(provider: &str, origin: &str, document: String) -> Result<Skill, ConfigError> {
@@ -275,6 +301,9 @@ impl CallSandbox {
 
 impl Drop for CallSandbox {
     fn drop(&mut self) {
+        if token_replaced(&self.home) {
+            tracing::warn!("AI_AGY_SANDBOX_TOKEN_REPLACED");
+        }
         if removed(&self.root) {
             return;
         }
@@ -286,6 +315,14 @@ impl Drop for CallSandbox {
             tracing::warn!("AI_AGY_SANDBOX_LEFT_BEHIND");
         }
     }
+}
+
+fn token_replaced(home: &Path) -> bool {
+    std::fs::symlink_metadata(token_path(home)).is_ok_and(|meta| !meta.file_type().is_symlink())
+}
+
+fn token_path(home: &Path) -> PathBuf {
+    home.join(CLI_STATE_DIR).join(TOKEN_FILE)
 }
 
 fn removed(root: &Path) -> bool {
@@ -309,7 +346,115 @@ fn sandbox_name(call: u64) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |age| age.as_nanos());
-    format!("agy-{}-{nanos}-{call}", std::process::id())
+    format!("{SANDBOX_PREFIX}{}-{call}-{nanos}", std::process::id())
+}
+
+fn sandbox_owner(name: &str) -> Option<Pid> {
+    let mut parts = name.strip_prefix(SANDBOX_PREFIX)?.split('-');
+    let owner = parts.next()?.parse::<i32>().ok().filter(|pid| *pid > 0)?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u128>().ok()?;
+    parts.next().is_none().then(|| Pid::from_raw(owner))
+}
+
+fn is_dead(pid: Pid) -> bool {
+    kill(pid, None) == Err(Errno::ESRCH)
+}
+
+fn sweep_stale_sandboxes(work_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(sandbox_owner)
+                .is_some_and(is_dead);
+        if stale && !removed(&entry.path()) {
+            tracing::warn!("AI_AGY_SANDBOX_LEFT_BEHIND");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenFile {
+    token: TokenExpiry,
+}
+
+#[derive(Deserialize)]
+struct TokenExpiry {
+    expiry: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenState {
+    Fresh,
+    Expiring,
+    Expired,
+}
+
+async fn token_state(path: &Path) -> TokenState {
+    let expiry = tokio::fs::read(path)
+        .await
+        .ok()
+        .and_then(|bytes| token_expiry(&bytes));
+    classify_expiry(expiry, Utc::now())
+}
+
+fn token_expiry(bytes: &[u8]) -> Option<DateTime<Utc>> {
+    let file: TokenFile = serde_json::from_slice(bytes).ok()?;
+    DateTime::parse_from_rfc3339(&file.token.expiry)
+        .ok()
+        .map(|expiry| expiry.with_timezone(&Utc))
+}
+
+fn classify_expiry(expiry: Option<DateTime<Utc>>, now: DateTime<Utc>) -> TokenState {
+    match expiry.map(|expiry| expiry - now) {
+        Some(left) if left > TOKEN_MARGIN => TokenState::Fresh,
+        Some(left) if left > TimeDelta::zero() => TokenState::Expiring,
+        _ => TokenState::Expired,
+    }
+}
+
+struct ProcessGroup(Option<Pid>);
+
+impl ProcessGroup {
+    fn of(child: &Child) -> Self {
+        Self(
+            child
+                .id()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .map(Pid::from_raw),
+        )
+    }
+
+    fn kill(&mut self) {
+        if let Some(group) = self.0.take() {
+            let _ = killpg(group, Signal::SIGKILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn spawn_group(command: &mut Command) -> std::io::Result<(Child, ProcessGroup)> {
+    let child = command.process_group(0).kill_on_drop(true).spawn()?;
+    let group = ProcessGroup::of(&child);
+    Ok((child, group))
+}
+
+fn output_token_limit(max_tokens: u32) -> Option<u32> {
+    (max_tokens > 0).then(|| {
+        max_tokens
+            .saturating_add(max_tokens.max(MIN_THINKING_TOKENS))
+            .min(MAX_OUTPUT_TOKENS)
+    })
 }
 
 async fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
@@ -351,6 +496,7 @@ pub struct AntigravityPlanBackend {
     effort: Option<String>,
     skills: Vec<Skill>,
     source_home: Option<PathBuf>,
+    refresh_lock: Mutex<()>,
     env: Vec<(&'static str, OsString)>,
 }
 
@@ -374,6 +520,7 @@ impl AntigravityPlanBackend {
             .iter()
             .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
             .collect();
+        sweep_stale_sandboxes(&work_dir);
         Self {
             binary,
             work_dir,
@@ -381,12 +528,66 @@ impl AntigravityPlanBackend {
             effort,
             skills,
             source_home: std::env::var_os("HOME").map(PathBuf::from),
+            refresh_lock: Mutex::new(()),
             env,
         }
     }
 
-    fn command(&self, target: &CallTarget, sandbox: &CallSandbox, schema: &str) -> Command {
+    fn cli(&self, home: &Path) -> Command {
         let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (*name, value)))
+            .envs(FIXED_ENV)
+            .env("HOME", home)
+            .stderr(Stdio::null());
+        command
+    }
+
+    async fn ensure_fresh_token(&self) -> Result<(), BackendError> {
+        let permanent = |reason| BackendError::new(FailureKind::Permanent, reason);
+        let Some(source_home) = self.source_home.as_deref() else {
+            return Ok(());
+        };
+        let token = token_path(source_home);
+        if !tokio::fs::try_exists(&token).await.unwrap_or(false) {
+            return Err(permanent("missing_oauth_token"));
+        }
+        if token_state(&token).await == TokenState::Fresh {
+            return Ok(());
+        }
+        let _refreshing = self.refresh_lock.lock().await;
+        if token_state(&token).await == TokenState::Fresh {
+            return Ok(());
+        }
+        let refreshed = self.refresh_token(source_home).await;
+        tracing::info!(success = refreshed, "AI_AGY_TOKEN_REFRESH");
+        if token_state(&token).await == TokenState::Expired {
+            return Err(permanent("oauth_refresh_failed"));
+        }
+        Ok(())
+    }
+
+    async fn refresh_token(&self, source_home: &Path) -> bool {
+        let mut command = self.cli(source_home);
+        command
+            .arg("usage")
+            .current_dir(&self.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let Ok((mut child, _group)) = spawn_group(&mut command) else {
+            return false;
+        };
+        tokio::time::timeout(REFRESH_TIMEOUT, child.wait())
+            .await
+            .is_ok_and(|exit| exit.is_ok_and(|status| status.success()))
+    }
+
+    fn command(&self, target: &CallTarget, sandbox: &CallSandbox, schema: &str) -> Command {
+        let mut command = self.cli(&sandbox.home);
+        if let Some(limit) = output_token_limit(target.max_tokens) {
+            command.env(OUTPUT_TOKENS_ENV, limit.to_string());
+        }
         command.args([
             "--no-server",
             "--input-format",
@@ -404,13 +605,8 @@ impl AntigravityPlanBackend {
             .args(["--settings", &locked_settings().to_string()])
             .args(["--json-schema", schema])
             .current_dir(&sandbox.work)
-            .env_clear()
-            .envs(self.env.iter().map(|(name, value)| (*name, value)))
-            .env("HOME", &sandbox.home)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stdout(Stdio::piped());
         command
     }
 
@@ -436,6 +632,8 @@ impl AntigravityPlanBackend {
             elapsed_ms = observation.elapsed_ms(),
             "AI_AGY_INPUT"
         );
+        self.ensure_fresh_token().await?;
+        observation.stage("token_checked");
         let sandbox = CallSandbox::create(
             &self.work_dir,
             observation.id,
@@ -445,9 +643,7 @@ impl AntigravityPlanBackend {
         )
         .await?;
         observation.stage("sandbox_created");
-        let mut child = self
-            .command(target, &sandbox, &schema)
-            .spawn()
+        let (mut child, mut group) = spawn_group(&mut self.command(target, &sandbox, &schema))
             .map_err(|_| permanent("spawn_failed"))?;
         observation.stage("process_spawned");
         let mut stdin = child.stdin.take().ok_or_else(|| permanent("no_stdin"))?;
@@ -471,7 +667,8 @@ impl AntigravityPlanBackend {
         let (written, outcome) = match exchange {
             Ok(finished) => finished,
             Err(error) => {
-                let _ = child.kill().await;
+                group.kill();
+                let _ = child.wait().await;
                 observation.stage("process_killed");
                 return Err(error);
             }
@@ -499,6 +696,7 @@ fn locked_settings() -> Value {
                 "write_file(*)",
                 "read_url(*)",
                 "execute_url(*)",
+                "search_web(*)",
                 "mcp(*)",
                 "mcp(*/*)"
             ]
@@ -581,11 +779,13 @@ async fn last_result<R: AsyncBufRead + Unpin>(
                 "oversized_output",
             ));
         }
-        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+        if line.trim_ascii().is_empty() {
             continue;
-        };
+        }
+        let value =
+            serde_json::from_slice::<Value>(&line).map_err(|_| rejected("unparseable_output"))?;
+        admit_event(&value)?;
         observation.observe(&value);
-        reject_tool_step(&value)?;
         if let Some(served) = value["init"]["model"].as_str().filter(|m| !m.is_empty()) {
             model = served.to_owned();
         }
@@ -595,19 +795,31 @@ async fn last_result<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn reject_tool_step(value: &Value) -> Result<(), BackendError> {
-    let step = &value["step_update"];
-    if step["step_type"] != "tool" && step["tool_name"].is_null() && step["tool_info"].is_null() {
+fn admit_event(value: &Value) -> Result<(), BackendError> {
+    match value["event"].as_str() {
+        Some("init" | "result") => Ok(()),
+        Some("step_update") => admit_step(&value["step_update"]),
+        _ => Err(rejected("unexpected_event")),
+    }
+}
+
+fn admit_step(step: &Value) -> Result<(), BackendError> {
+    let answers = step["step_type"]
+        .as_str()
+        .is_some_and(|kind| ANSWER_STEPS.contains(&kind));
+    if answers && TOOL_FIELDS.iter().all(|field| step[field].is_null()) {
         return Ok(());
     }
     tracing::warn!(
+        step_type = step["step_type"].as_str().unwrap_or("missing"),
         tool = step["tool_name"].as_str().unwrap_or("unknown"),
-        "AI_AGY_TOOL_REJECTED"
+        "AI_AGY_STEP_REJECTED"
     );
-    Err(BackendError::new(
-        FailureKind::InvalidOutput,
-        "unexpected_tool_call",
-    ))
+    Err(rejected("unexpected_step"))
+}
+
+fn rejected(reason: &'static str) -> BackendError {
+    BackendError::new(FailureKind::InvalidOutput, reason)
 }
 
 fn parse_result(event: &Value, model: &str) -> Option<Result<Outcome, BackendError>> {
@@ -671,6 +883,21 @@ fn result_error(error: &str) -> BackendError {
     if mentions(&["timeout", "deadline", "timed out"]) {
         return BackendError::new(FailureKind::Timeout, "upstream_timeout");
     }
+    let unauthenticated = mentions(&[
+        "authenticat",
+        "authoriz",
+        "oauth",
+        "login",
+        "log in",
+        "logged in",
+        "sign in",
+        "sign-in",
+        "signed in",
+        "credential",
+    ]) || has_code(&["auth", "401"]);
+    if unauthenticated {
+        return BackendError::new(FailureKind::Permanent, "upstream_auth");
+    }
     BackendError::new(FailureKind::Unavailable, "result_error")
 }
 
@@ -699,16 +926,47 @@ stat -c %a .. "$HOME/.gemini/config/mcp_config.json" .agents/agents/brain-faq/ag
 echo state > "$state/conversation.db"
 cat "$out/reply"
 "#;
+    const USAGE_PROBE: &str = r#"#!/bin/sh
+out=$(dirname "$0")
+if [ "$1" = usage ]; then
+  echo "$@" >> "$out/refreshes"
+  env > "$out/refresh_env"
+  [ -f "$out/renewed" ] && cp "$out/renewed" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  exit "$(cat "$out/refresh_exit")"
+fi
+cat > /dev/null
+echo started >> "$out/answers"
+cat "$out/reply"
+"#;
+    const HELPER_PROBE: &str = r#"#!/bin/sh
+out=$(dirname "$0")
+cat > /dev/null
+sleep 30 &
+echo $! > "$out/helper"
+cat "$out/reply"
+wait
+"#;
+
+    fn token_json(left: TimeDelta) -> String {
+        json!({"auth_method": "synthetic", "token": {
+            "access_token": "synthetic", "expiry": (Utc::now() + left).to_rfc3339()
+        }})
+        .to_string()
+    }
 
     struct Fixture {
         root: PathBuf,
+        original_token: String,
     }
 
     impl Fixture {
         fn new(script: &str, reply: &[Value]) -> Self {
             let root =
                 std::env::temp_dir().join(sandbox_name(CLI_CALLS.fetch_add(1, Ordering::Relaxed)));
-            let fixture = Self { root };
+            let fixture = Self {
+                root,
+                original_token: token_json(TimeDelta::hours(1)),
+            };
             let state = fixture.root.join("source").join(CLI_STATE_DIR);
             for dir in [
                 &fixture.root.join("bin"),
@@ -717,7 +975,7 @@ cat "$out/reply"
             ] {
                 std::fs::create_dir_all(dir).expect("dir");
             }
-            std::fs::write(state.join("antigravity-oauth-token"), "synthetic").expect("token");
+            std::fs::write(fixture.token(), &fixture.original_token).expect("token");
             let lines: Vec<String> = reply.iter().map(|line| format!("{line}\n")).collect();
             std::fs::write(fixture.root.join("bin/reply"), lines.concat()).expect("reply");
             std::fs::write(fixture.binary(), script).expect("script");
@@ -731,10 +989,23 @@ cat "$out/reply"
         }
 
         fn token(&self) -> PathBuf {
-            self.root
-                .join("source")
-                .join(CLI_STATE_DIR)
-                .join("antigravity-oauth-token")
+            token_path(&self.root.join("source"))
+        }
+
+        fn refreshing(token: &str, renewed: Option<TimeDelta>, exit: u8) -> Self {
+            let fixture = Self::new(USAGE_PROBE, &[success(json!({"answer": "ok"}))]);
+            std::fs::write(fixture.token(), token).expect("token");
+            let bin = fixture.root.join("bin");
+            std::fs::write(bin.join("refresh_exit"), exit.to_string()).expect("exit");
+            if let Some(left) = renewed {
+                std::fs::write(bin.join("renewed"), token_json(left)).expect("renewed");
+            }
+            fixture
+        }
+
+        fn lines(&self, name: &str) -> usize {
+            std::fs::read_to_string(self.root.join("bin").join(name))
+                .map_or(0, |text| text.lines().count())
         }
 
         fn backend(&self, effort: Option<&str>) -> AntigravityPlanBackend {
@@ -768,7 +1039,7 @@ cat "$out/reply"
             assert_eq!(self.sandboxes(), 0);
             assert_eq!(
                 std::fs::read_to_string(self.token()).expect("source token stays"),
-                "synthetic"
+                self.original_token
             );
         }
     }
@@ -883,7 +1154,16 @@ cat "$out/reply"
             .lines()
             .any(|line| line == format!("HOME={}", home.display())));
         assert!(names.iter().all(|name| PASSED_ENV.contains(name)
-            || ["HOME", "PWD", "OLDPWD", "SHLVL", "_"].contains(name)));
+            || FIXED_ENV.iter().any(|(fixed, _)| fixed == name)
+            || ["HOME", "PWD", "OLDPWD", "SHLVL", "_", OUTPUT_TOKENS_ENV].contains(name)));
+        for wanted in [
+            "AGY_CLI_DISABLE_AUTO_UPDATE=1",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+            "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS=8292",
+        ] {
+            assert!(env.lines().any(|line| line == wanted), "{wanted}");
+        }
+        assert!(!names.contains(&"XDG_RUNTIME_DIR"));
         fixture.assert_clean();
     }
 
@@ -922,7 +1202,7 @@ cat "$out/reply"
             assert_eq!(
                 serde_json::from_str::<Value>(settings).expect("settings"),
                 json!({"toolPermission": "strict", "agentMode": "", "permissions": {"allow": [], "deny": [
-                    "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "mcp(*/*)"
+                    "command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "search_web(*)", "mcp(*)", "mcp(*/*)"
                 ]}})
             );
             assert_eq!(schema_flag, "--json-schema");
@@ -954,6 +1234,13 @@ cat "$out/reply"
         assert!(!body.contains("name: no-em-dashes"));
         for forbidden in ['\u{2014}', '\u{2013}', '\u{2015}'] {
             assert!(!document.contains(forbidden));
+        }
+        for kept in [
+            "`Minor Update - 11-30-2026`",
+            "never to lookup, search or filter arguments",
+            "Never change official names, patch titles, verbatim quotes, Markdown list markers, or lookup tool arguments",
+        ] {
+            assert!(DEFAULT_SKILL.contains(kept), "{kept}");
         }
         for forbidden in ["python", "scripts/", "```"] {
             assert!(!document.contains(forbidden), "{forbidden}");
@@ -1006,27 +1293,43 @@ cat "$out/reply"
         assert_eq!(refused.kind, FailureKind::InvalidOutput);
     }
 
+    async fn assert_gone(process: &Path) {
+        let waited = Instant::now();
+        while process.exists() && waited.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!process.exists(), "{}", process.display());
+    }
+
     #[tokio::test]
-    async fn native_tool_steps_abort_the_call_and_remove_the_sandbox() {
-        for tool_step in [
-            json!({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "tool", "tool_name": "manage_task"}}),
-            json!({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "renamed", "tool_name": "run_command"}}),
+    async fn unexpected_output_aborts_the_call_with_its_process_group() {
+        let tool = json!({"event": "step_update", "step_update": {
+            "state": "ACTIVE", "step_type": "tool", "tool_name": "manage_task"
+        }});
+        let untyped = json!({"event": "step_update", "step_update": {}});
+        for (line, reason) in [
+            (tool.to_string(), "unexpected_step"),
+            (step("renamed").to_string(), "unexpected_step"),
+            (untyped.to_string(), "unexpected_step"),
+            (json!({"event": "new"}).to_string(), "unexpected_event"),
+            ("not json".to_owned(), "unparseable_output"),
         ] {
-            let script =
-                "#!/bin/sh\ncat >/dev/null\ncat \"$(dirname \"$0\")/reply\"\nexec sleep 30\n";
-            let fixture =
-                Fixture::new(script, &[tool_step, success(json!({"answer": "too late"}))]);
+            let fixture = Fixture::new(HELPER_PROBE, &[]);
+            let late = success(json!({"answer": "too late"}));
+            std::fs::write(
+                fixture.root.join("bin/reply"),
+                format!("\n{}\n{line}\n{late}\n", step("user_input")),
+            )
+            .expect("reply");
             let started = Instant::now();
             let error = fixture
                 .backend(None)
                 .complete(&request(), &target(None))
                 .await
-                .expect_err("tool step");
-            assert_eq!(
-                error,
-                BackendError::new(FailureKind::InvalidOutput, "unexpected_tool_call")
-            );
+                .expect_err("unexpected output");
+            assert_eq!(error, rejected(reason));
             assert!(started.elapsed() < Duration::from_secs(10));
+            assert_gone(&Path::new("/proc").join(fixture.seen("helper").trim())).await;
             fixture.assert_clean();
         }
     }
@@ -1058,9 +1361,9 @@ cat "$out/reply"
     }
 
     #[tokio::test]
-    async fn a_cancelled_call_kills_the_cli_and_removes_the_sandbox() {
+    async fn a_cancelled_call_kills_the_process_group_and_removes_the_sandbox() {
         let fixture = Fixture::new(
-            "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+            "#!/bin/sh\nsleep 30 &\necho \"$$ $!\" > \"$(dirname \"$0\")/pid\"\nwait\n",
             &[],
         );
         let backend = fixture.backend(None);
@@ -1075,14 +1378,11 @@ cat "$out/reply"
             result = backend.complete(&asked, &target) => panic!("unexpected end: {result:?}"),
             () = started => {}
         }
-        let process = Path::new("/proc").join(fixture.seen("pid").trim());
-        let waited = Instant::now();
-        while (process.exists() || fixture.sandboxes() > 0)
-            && waited.elapsed() < Duration::from_secs(5)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let pids = fixture.seen("pid");
+        assert_eq!(pids.split_whitespace().count(), 2);
+        for pid in pids.split_whitespace() {
+            assert_gone(&Path::new("/proc").join(pid)).await;
         }
-        assert!(!process.exists());
         fixture.assert_clean();
     }
 
@@ -1137,7 +1437,15 @@ cat "$out/reply"
             ("context deadline exceeded", FailureKind::Timeout),
             ("request timed out", FailureKind::Timeout),
             ("Timeout waiting for response", FailureKind::Timeout),
-            ("authentication required", FailureKind::Unavailable),
+            ("authentication required", FailureKind::Permanent),
+            ("UNAUTHENTICATED (code 401)", FailureKind::Permanent),
+            ("request is unauthorized", FailureKind::Permanent),
+            ("You are not logged in", FailureKind::Permanent),
+            ("Please sign in again", FailureKind::Permanent),
+            ("oauth2: invalid_grant", FailureKind::Permanent),
+            ("invalid credentials", FailureKind::Permanent),
+            ("login failed: quota reached", FailureKind::Limit),
+            ("the author field is broken", FailureKind::Unavailable),
             ("canceled", FailureKind::Unavailable),
             ("conversation 1503a4291 failed", FailureKind::Unavailable),
             ("", FailureKind::Unavailable),
@@ -1167,7 +1475,194 @@ cat "$out/reply"
             );
         }
         assert!(parse_result(&step("finish"), MODEL).is_none());
-        assert!(reject_tool_step(&step("finish")).is_ok());
+    }
+
+    #[test]
+    fn only_answer_events_and_steps_are_admitted() {
+        for admitted in [
+            init(MODEL),
+            step("user_input"),
+            step("agent_response"),
+            step("finish"),
+            success(Value::Null),
+            failure("x"),
+        ] {
+            assert_eq!(admit_event(&admitted), Ok(()), "{admitted}");
+        }
+        for (event, reason) in [
+            (json!({"event": "permission_request"}), "unexpected_event"),
+            (json!({"text": "no event"}), "unexpected_event"),
+            (json!([1]), "unexpected_event"),
+            (json!({"event": "step_update"}), "unexpected_step"),
+            (step("tool"), "unexpected_step"),
+            (step("browser_subagent"), "unexpected_step"),
+        ] {
+            assert_eq!(admit_event(&event), Err(rejected(reason)), "{event}");
+        }
+        for field in TOOL_FIELDS {
+            let mut disguised = step("agent_response");
+            disguised["step_update"][field] = json!("run_command");
+            assert_eq!(
+                admit_event(&disguised),
+                Err(rejected("unexpected_step")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_tokens_leave_room_for_thinking() {
+        for (asked, limit) in [
+            (0, None),
+            (100, Some(8_292)),
+            (16_384, Some(32_768)),
+            (u32::MAX, Some(65_536)),
+        ] {
+            assert_eq!(output_token_limit(asked), limit);
+        }
+    }
+
+    #[test]
+    fn token_expiry_is_read_and_classified_with_a_margin() {
+        let now = Utc::now();
+        let left = |minutes| classify_expiry(Some(now + TimeDelta::minutes(minutes)), now);
+        assert_eq!(left(6), TokenState::Fresh);
+        assert_eq!(left(5), TokenState::Expiring);
+        assert_eq!(left(0), TokenState::Expired);
+        assert_eq!(classify_expiry(None, now), TokenState::Expired);
+        let nanos = br#"{"token": {"expiry": "2026-12-20T05:00:00.123456789+01:00"}}"#;
+        assert_eq!(
+            token_expiry(nanos).map(|expiry| expiry.to_rfc3339()),
+            Some("2026-12-20T04:00:00.123456789+00:00".into())
+        );
+        for broken in ["synthetic", "{}", r#"{"token": {"expiry": "soon"}}"#] {
+            assert_eq!(token_expiry(broken.as_bytes()), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_source_token_fails_before_anything_is_spawned() {
+        let fixture = Fixture::refreshing("", None, 0);
+        std::fs::remove_file(fixture.token()).expect("remove token");
+        assert_eq!(
+            fixture
+                .backend(None)
+                .complete(&request(), &target(None))
+                .await
+                .err(),
+            Some(BackendError::new(
+                FailureKind::Permanent,
+                "missing_oauth_token"
+            ))
+        );
+        assert_eq!(fixture.lines("refreshes") + fixture.lines("answers"), 0);
+        assert_eq!(fixture.sandboxes(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_refresh_a_stale_source_token_once() {
+        for stale in [
+            token_json(TimeDelta::minutes(2)),
+            token_json(TimeDelta::hours(-1)),
+            "unreadable".to_owned(),
+        ] {
+            let fixture = Fixture::refreshing(&stale, Some(TimeDelta::hours(1)), 0);
+            let backend = fixture.backend(None);
+            let (asked, target) = (request(), target(None));
+            let (first, second) = tokio::join!(
+                backend.complete(&asked, &target),
+                backend.complete(&asked, &target)
+            );
+            assert!(first.is_ok() && second.is_ok());
+            assert_eq!(fixture.seen("refreshes"), "usage\n");
+            assert_eq!(fixture.lines("answers"), 2);
+            let env = fixture.seen("refresh_env");
+            for wanted in [
+                format!("HOME={}", fixture.root.join("source").display()),
+                "AGY_CLI_DISABLE_AUTO_UPDATE=1".into(),
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1".into(),
+            ] {
+                assert!(env.lines().any(|line| line == wanted), "{wanted}");
+            }
+            assert!(!env.contains("XDG_RUNTIME_DIR"));
+            assert_eq!(fixture.sandboxes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_token_skips_the_refresh() {
+        let fixture = Fixture::refreshing(&token_json(TimeDelta::hours(1)), None, 1);
+        let answer = fixture
+            .backend(None)
+            .complete(&request(), &target(None))
+            .await;
+        assert!(answer.is_ok());
+        assert_eq!(fixture.lines("refreshes"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_fatal_only_once_the_token_has_expired() {
+        for (left, exit, usable) in [
+            (TimeDelta::minutes(2), 1, true),
+            (TimeDelta::hours(-1), 1, false),
+            (TimeDelta::hours(-1), 0, false),
+        ] {
+            let fixture = Fixture::refreshing(&token_json(left), None, exit);
+            let error = fixture
+                .backend(None)
+                .complete(&request(), &target(None))
+                .await
+                .err();
+            let expected = (!usable)
+                .then(|| BackendError::new(FailureKind::Permanent, "oauth_refresh_failed"));
+            assert_eq!(error, expected);
+            assert_eq!(fixture.lines("refreshes"), 1);
+            assert_eq!(fixture.lines("answers"), usize::from(usable));
+            assert_eq!(fixture.sandboxes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_replaced_inside_the_sandbox_is_noticed_and_removed_with_it() {
+        let fixture = Fixture::new(PROBE, &[]);
+        let sandbox = CallSandbox::create(
+            &fixture.root.join("work"),
+            0,
+            Some(&fixture.root.join("source")),
+            &[],
+            "agent",
+        )
+        .await
+        .expect("sandbox");
+        assert!(!token_replaced(&sandbox.home));
+        let token = token_path(&sandbox.home);
+        std::fs::remove_file(&token).expect("unlink");
+        assert!(!token_replaced(&sandbox.home));
+        std::fs::write(&token, "replacement").expect("replace");
+        assert!(token_replaced(&sandbox.home));
+        drop(sandbox);
+        fixture.assert_clean();
+    }
+
+    #[test]
+    fn startup_removes_only_sandboxes_of_dead_processes() {
+        let fixture = Fixture::new(PROBE, &[]);
+        let work = fixture.root.join("work");
+        let live = sandbox_name(7);
+        let kept = [
+            live.as_str(),
+            "agy-999999999",
+            "agy-notes-1-2",
+            "claude-1-2-3",
+        ];
+        for name in kept.iter().chain(&["agy-999999999-1-2"]) {
+            std::fs::create_dir_all(work.join(name).join("home")).expect("dir");
+        }
+        let _backend = fixture.backend(None);
+        assert!(!work.join("agy-999999999-1-2").exists());
+        for name in kept {
+            assert!(work.join(name).exists(), "{name}");
+        }
     }
 
     #[test]
@@ -1186,6 +1681,7 @@ cat "$out/reply"
         let bare = write("bare.md", "no frontmatter");
         for broken in [
             vec![fixture.root.join("missing.md")],
+            vec![fixture.root.join("bin")],
             vec![escaping],
             vec![bare],
             vec![tone.clone(), tone],

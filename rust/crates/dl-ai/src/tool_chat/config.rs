@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::antigravity_plan::load_skills;
+
 const EFFORT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,9 +178,21 @@ impl GatewayConfig {
                 if !valid_effort(target.effort.as_deref()) {
                     return invalid(format!("slot {name} has an invalid effort"));
                 }
+                if target.effort.is_some() && !self.takes_effort(&target.provider) {
+                    return invalid(format!(
+                        "slot {name} sets effort for provider {}, which ignores it",
+                        target.provider
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    fn takes_effort(&self, provider: &str) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|provider| provider.kind == ProviderKind::AntigravityPlan)
     }
 
     pub fn targets(&self, slot: &SlotConfig) -> Vec<Target> {
@@ -209,7 +223,11 @@ impl GatewayConfig {
                 retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
                 deadline,
                 temperature: slot.temperature,
-                effort: fallback.effort.clone().or_else(|| slot.effort.clone()),
+                effort: fallback.effort.clone().or_else(|| {
+                    slot.effort
+                        .clone()
+                        .filter(|_| self.takes_effort(&fallback.provider))
+                }),
             }))
             .collect()
     }
@@ -231,6 +249,14 @@ impl ProviderConfig {
         if !valid_effort(self.effort.as_deref()) {
             return Err(ConfigError::Invalid(format!(
                 "provider {name} has an invalid effort"
+            )));
+        }
+        if self.kind != ProviderKind::AntigravityPlan
+            && (self.effort.is_some() || !self.skill_files.is_empty())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "provider {name} of kind {} takes neither effort nor skill_files",
+                self.kind.as_str()
             )));
         }
         match self.kind {
@@ -255,6 +281,7 @@ impl ProviderConfig {
                 if self.max_output_bytes.is_none_or(|bytes| bytes == 0) {
                     return missing("max_output_bytes");
                 }
+                load_skills(name, &self.skill_files)?;
             }
             ProviderKind::CodexPlan => {
                 if self.base_url.is_none() {
@@ -424,38 +451,80 @@ effort = "high"
     }
 
     #[test]
-    fn fallback_effort_overrides_the_slot_effort_and_is_inherited_otherwise() {
+    fn only_antigravity_providers_take_effort_and_skill_files() {
+        for field in ["effort = \"high\"", "skill_files = [\"/tmp/skill.md\"]"] {
+            for kind in ["claude_plan", "codex_plan"] {
+                let header = format!("kind = \"{kind}\"\n");
+                let broken = SAMPLE.replace(&header, &format!("{header}{field}\n"));
+                assert_ne!(broken, SAMPLE);
+                assert!(
+                    matches!(GatewayConfig::parse(&broken), Err(ConfigError::Invalid(_))),
+                    "{kind}: {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn broken_skill_files_fail_the_config_check() {
+        let dir = std::env::temp_dir().join(format!("dl-ai-skill-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let write = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).expect("skill");
+        };
+        write("tone.md", "---\nname: tone\n---\nBe brief.\n");
+        write("bare.md", "no frontmatter");
+        write("escape.md", "---\nname: ../escape\n---\nx\n");
+        let accepted = |file: &str| {
+            let path = dir.join(file);
+            let skills = format!("skill_files = [\"{}\"]\n", path.display());
+            GatewayConfig::parse(&format!("{SAMPLE}{ANTIGRAVITY}{skills}")).is_ok()
+        };
+        assert!(accepted("tone.md"));
+        for broken in ["missing.md", "bare.md", "escape.md", ""] {
+            assert!(!accepted(broken), "{broken}");
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn effort_is_set_and_inherited_only_for_antigravity_targets() {
         let with = |slot: &str, fallback: &str| {
-            GatewayConfig::parse(
-                &SAMPLE
-                    .replace("max_tokens = 4096", &format!("max_tokens = 4096{slot}"))
-                    .replace(
-                        "timeout_ms = 30000 }",
-                        &format!("timeout_ms = 30000{fallback} }}"),
-                    ),
-            )
+            let slots = format!(
+                "\n[slots.effort]\nprovider = {slot}\nmodel = \"m\"\ntimeout_ms = 1000\nmax_tokens = 1\nfallback = [{{ provider = {fallback}, model = \"m\" }}]\n"
+            );
+            GatewayConfig::parse(&format!("{SAMPLE}{ANTIGRAVITY}{slots}")).map(|config| {
+                config
+                    .targets(&config.slots["effort"])
+                    .into_iter()
+                    .map(|target| target.effort)
+                    .collect::<Vec<_>>()
+            })
         };
-        let efforts = |config: GatewayConfig| -> Vec<Option<String>> {
-            config
-                .targets(&config.slots["brain_answer"])
-                .into_iter()
-                .map(|target| target.effort)
-                .collect()
-        };
-        let low = "\neffort = \"low\"";
-        let max = ", effort = \"max\"";
-        assert_eq!(efforts(with("", "").expect("none")), [None, None]);
+        let (agy, claude) = ("\"antigravity_plan\"", "\"claude_plan\"");
+        let agy_low = "\"antigravity_plan\"\neffort = \"low\"";
+        let low = Some("low".to_owned());
+        assert_eq!(with(agy, agy).expect("none"), [None, None]);
         assert_eq!(
-            efforts(with(low, "").expect("inherited")),
-            [Some("low".to_owned()), Some("low".to_owned())]
+            with(agy_low, agy).expect("inherited"),
+            [low.clone(), low.clone()]
         );
         assert_eq!(
-            efforts(with(low, max).expect("overridden")),
-            [Some("low".to_owned()), Some("max".to_owned())]
+            with(agy_low, claude).expect("not inherited"),
+            [low.clone(), None]
         );
-        assert!(with("\neffort = \"HIGH\"", "").is_err());
-        assert!(with("\neffort = \"HIGH\"", max).is_err());
-        assert!(with("", ", effort = \"\"").is_err());
+        assert_eq!(
+            with(agy_low, "\"antigravity_plan\", effort = \"max\"").expect("overridden"),
+            [low, Some("max".to_owned())]
+        );
+        for (slot, fallback) in [
+            ("\"claude_plan\"\neffort = \"low\"", agy),
+            (agy, "\"claude_plan\", effort = \"low\""),
+            ("\"antigravity_plan\"\neffort = \"HIGH\"", agy),
+            (agy, "\"antigravity_plan\", effort = \"\""),
+        ] {
+            assert!(with(slot, fallback).is_err(), "{slot} -> {fallback}");
+        }
     }
 
     #[test]
@@ -506,6 +575,10 @@ effort = "high"
                 "{name}"
             );
             assert!(slot.deadline_ms.is_some_and(|ms| ms < 300_000), "{name}");
+            assert_eq!(targets[1].timeout, Duration::from_secs(90), "{name}");
+            let api = config.providers[&slot.provider].request_timeout_ms;
+            let spent = Duration::from_millis(api.expect("timeout")) + targets[1].timeout;
+            assert!(spent < targets[2].deadline, "{name}");
         }
     }
 

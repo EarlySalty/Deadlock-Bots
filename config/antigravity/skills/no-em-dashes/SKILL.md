@@ -1,6 +1,6 @@
 ---
 name: no-em-dashes
-description: Enforce em-dash-free writing in every Deadlock Brain FAQ answer. Apply it to all prose placed in the structured answer or in text arguments of requested calls, so the output contains zero em dashes and avoids the grammatical structures that invite them. Replace em-dash constructions with commas, semicolons, colons, periods, or parentheses, and recast sentences when a plain swap would read awkwardly. It applies in every language and even when the user does not mention em dashes, dashes, or punctuation.
+description: Prose-only writing rule for em-dash-free Deadlock Brain FAQ answers. Apply it only to user-facing answer prose (the structured answer or the answer text of submit_answer) and never to lookup, search or filter arguments of tool calls, so the prose contains zero em dashes and avoids the grammatical structures that invite them. Replace em-dash constructions with commas, semicolons, colons, periods, or parentheses, and recast sentences when a plain swap would read awkwardly. Keep official names, patch titles, verbatim quotes, compounds, ranges, minus signs, and Markdown structure intact. It applies in every language and even when the user does not mention em dashes, dashes, or punctuation.
 ---
 
 # No Em Dashes
@@ -28,7 +28,9 @@ The target is the em dash and its stand-ins acting as sentence punctuation. Noth
 
 - Keep ordinary hyphens in compounds: well-known, state-of-the-art, twenty-one, a five-year-old, mother-in-law.
 - Keep hyphens and en dashes in genuine number, date, and score ranges if they appear (for example 10-20, 2019-2024, a 3-1 win), and keep hyphens in code, file paths, URLs, command flags, and math. Never "fix" a minus sign.
-- Leave Markdown structure alone. A line of three or more hyphens (a front matter delimiter or a horizontal rule) and a table separator row like `| --- | --- |` are formatting, not punctuation. A run of three hyphens used as a pause inside a sentence is still a stand-in, so recast that.
+- Keep official names, patch titles (for example `Minor Update - 11-30-2026`), and verbatim quotes exactly as the source writes them, including any dash or spaced hyphen inside them.
+- Keep arguments of lookup, search, and filter tool calls exactly as the lookup needs them. This skill never applies to them.
+- Leave Markdown structure alone. List markers at the start of a line (`- item`) stay. A line of three or more hyphens (a front matter delimiter or a horizontal rule) and a table separator row like `| --- | --- |` are formatting, not punctuation. A run of three hyphens used as a pause inside a sentence is still a stand-in, so recast that.
 - Do not become so dash-averse that you start chopping sentences into choppy fragments. Good prose still flows; you are removing a crutch, not the connective tissue.
 
 ## Refuse the sentence shape, not just the character
@@ -84,9 +86,9 @@ If you are quoting a source word for word and the original contains an em dash, 
 
 ## A quick self-check before you finish
 
-Scan the finished text for the em dash and its stand-ins, then fix any that punctuate a sentence.
+Scan the user-facing answer prose for the em dash and its stand-ins, then fix any that punctuate a sentence.
 
-No checker can be run here, so do this scan mentally before you submit the answer. Read the finished text once from start to end and look for the em dash character, a stray en dash between words, the horizontal bar, a double hyphen, and a hyphen with a space on each side. Rewrite each one using the playbook above, then submit only the clean version. Do not mention this check in the answer.
+No checker can be run here, so do this scan mentally before you submit the answer. Read the answer prose once from start to end and look for the em dash character, a stray en dash between words, the horizontal bar, a double hyphen, and a hyphen with a space on each side. Rewrite only those that act as sentence punctuation, using the playbook above. Never change official names, patch titles, verbatim quotes, Markdown list markers, or lookup tool arguments. Then submit only the clean version. Do not mention this check in the answer.
 
 ## Worked examples
 

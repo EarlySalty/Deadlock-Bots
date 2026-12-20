@@ -50,7 +50,7 @@ attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 90000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
 ]
 
@@ -63,7 +63,7 @@ attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 90000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
 ]
 
@@ -76,7 +76,7 @@ attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 90000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
 ]
 
@@ -89,7 +89,7 @@ attempts = 4
 retry_backoff_ms = 2000
 deadline_ms = 240000
 fallback = [
-  { provider = "claude_plan", model = "claude-haiku-5-5" },
+  { provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 90000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high" },
 ]
 
