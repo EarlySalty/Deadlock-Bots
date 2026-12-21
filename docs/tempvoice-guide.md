@@ -46,13 +46,17 @@ bist automatisch der **Owner** dieser Lane und darfst sie steuern.
 
 **Alternative: der Router-Kanal.** Statt eines festen Einstiegs kannst du auch
 den Router-Voice betreten. Der Bot merkt sich deinen Modus (`Casual`, `Ranked`
-oder `Street Brawl`) und setzt dich meistens in eine offene Lane, die dazu
-passt: zuerst zu Leuten, mit denen du öfter spielst, sonst in die vollste Lane
-mit freiem Platz. Passt gerade keine, bekommst du eine eigene. Lieber gleich
-eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat
-dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von
-fünf Minuten danach nochmal in den Router gehst. Über den Router erstellte
-Casual-Lanes starten mit 6 Plätzen.
+oder `Street Brawl`) und erstellt dir direkt eine eigene Lane in diesem Modus
+(ohne gespeicherten Standard: Casual). Über den Router erstellte Casual-Lanes
+starten mit 6 Plätzen.
+
+Das Einsortieren in offene Lanes hängt am Schalter
+`runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`). Standard
+ist aus (`rust/bin/dl-bot/src/main.rs:892`), Wirkung nach Neustart. Ist er an,
+setzt der Router dich in eine passende offene Lane, und du bekommst eine eigene,
+wenn keine passt, wenn du direkt aus einem anderen Sprachkanal kommst oder
+innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
+(`rust/crates/dl-voice/src/router.rs:1175` bis `1277`).
 
 ## 3. Das Steuerungs-Panel
 

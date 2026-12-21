@@ -49,13 +49,23 @@ const TV_RANK_GATE_ONLY_RANKED: &str = "Das Rang-Gate gibt es nur in Ranked-Lane
 const TV_RANK_GATE_INVALID: &str = "Rang-Gate hat nicht geklappt";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
-const TV_GUIDE_TEXT: &str = "## 📖 So funktionieren die Sprachkanäle\n\
-**Lane erstellen:** Geh in einen der (+)-Einstiegskanäle (Casual, Ranked oder Street Brawl), und der Bot erstellt dir sofort eine eigene Lane und zieht dich rein. Du bist automatisch der Owner und steuerst alles über das Panel.\n\n\
-**Router-Kanal:** Hier landest du meistens in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst.\n\n\
-**Alles in einer Kategorie:** Alle Lanes stehen jetzt zusammen — oben Ranked (nach Rang sortiert, klein → groß), darunter Casual, unten Street Brawl. Der Name sagt dir, was drin läuft: *Ranked Phantom 3*, *Chill Lane 2 · Oracle*, *Street Brawl 1*.\n\n\
+const TV_GUIDE_INTRO: &str = "## 📖 So funktionieren die Sprachkanäle\n\
+**Lane erstellen:** Geh in einen der (+)-Einstiegskanäle (Casual, Ranked oder Street Brawl), und der Bot erstellt dir sofort eine eigene Lane und zieht dich rein. Du bist automatisch der Owner und steuerst alles über das Panel.";
+const TV_GUIDE_ROUTER_OWN_LANE: &str = "**Router-Kanal:** Geh in den Router-Kanal, und der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual).";
+const TV_GUIDE_ROUTER_LOBBY_FILL: &str = "**Router-Kanal:** Hier landest du meistens in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst.";
+const TV_GUIDE_OUTRO: &str = "**Alles in einer Kategorie:** Alle Lanes stehen jetzt zusammen: oben Ranked (nach Rang sortiert, klein → groß), darunter Casual, unten Street Brawl. Der Name sagt dir, was drin läuft: *Ranked Phantom 3*, *Chill Lane 2 · Oracle*, *Street Brawl 1*.\n\n\
 **🎯 Mein Rang:** Damit stellst du im Panel ein, mit welchem Rang deine Lanes benannt werden. Bei Ranked ist dein Rang zusätzlich die Vorgabe fürs Rang-Gate.\n\n\
 **Ranked ist offen:** Zum Erstellen und Joinen von Ranked-Lanes brauchst du keine Verifizierung mehr.\n\n\
-**🔓 Rang-Gate (nur Ranked):** Ein Klick zeigt dir die Erklärung mit zwei Auswahlfeldern — Mindestrang und Toleranz, Standard: dein Rang ±1,5 Ränge. Nach dem Bestätigen können nur noch verifizierte Ränge im Fenster joinen, alle anderen sehen ein 🔒. Niemand wird gekickt. Nochmal klicken schaltet das Gate wieder aus.";
+**🔓 Rang-Gate (nur Ranked):** Ein Klick zeigt dir die Erklärung mit zwei Auswahlfeldern: Mindestrang und Toleranz, Standard: dein Rang ±1,5 Ränge. Nach dem Bestätigen können nur noch verifizierte Ränge im Fenster joinen, alle anderen sehen ein 🔒. Niemand wird gekickt. Nochmal klicken schaltet das Gate wieder aus.";
+
+pub fn tv_guide_text_for(lobby_fill_enabled: bool) -> String {
+    let router_section = if lobby_fill_enabled {
+        TV_GUIDE_ROUTER_LOBBY_FILL
+    } else {
+        TV_GUIDE_ROUTER_OWN_LANE
+    };
+    format!("{TV_GUIDE_INTRO}\n\n{router_section}\n\n{TV_GUIDE_OUTRO}")
+}
 const TV_GUIDE_BUTTON_LABEL: &str = "📖 Anleitung";
 const TV_ANNOUNCEMENT_TEXT: &str = "## 🔊 Voice-Umbau: Alle Lanes in einer Kategorie\n\
 Wir haben die Sprachkanäle umgebaut, damit Ranked nicht mehr abschreckt und ihr schneller zusammenfindet:\n\
@@ -96,6 +106,7 @@ pub struct TempVoiceInterface {
     engine: Arc<TempVoiceEngine>,
     port: Arc<dyn TempVoiceInterfacePort>,
     lfg_cutover_active: bool,
+    router_lobby_fill_enabled: bool,
 }
 
 impl TempVoiceInterface {
@@ -103,12 +114,18 @@ impl TempVoiceInterface {
         engine: Arc<TempVoiceEngine>,
         port: Arc<dyn TempVoiceInterfacePort>,
         lfg_cutover_active: bool,
+        router_lobby_fill_enabled: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             engine,
             port,
             lfg_cutover_active,
+            router_lobby_fill_enabled,
         })
+    }
+
+    pub fn router_lobby_fill_enabled(&self) -> bool {
+        self.router_lobby_fill_enabled
     }
 
     pub async fn ensure_interface_message(
@@ -630,10 +647,11 @@ fn rank_gate_dialog(pending: &PendingRankGate) -> BridgeReply {
     )
 }
 
-fn tv_guide_reply() -> BridgeReply {
+fn tv_guide_reply_for(lobby_fill_enabled: bool) -> BridgeReply {
+    let text = tv_guide_text_for(lobby_fill_enabled);
     tv_v2_reply(
-        json!([tv_container(10, vec![tv_text_display(11, TV_GUIDE_TEXT)])]),
-        TV_GUIDE_TEXT,
+        json!([tv_container(10, vec![tv_text_display(11, &text)])]),
+        &text,
     )
 }
 
@@ -705,6 +723,7 @@ impl ModerationContext {
 struct PanelHandler {
     engine: Arc<TempVoiceEngine>,
     lfg: Option<Arc<crate::lfg_panel::LfgPanelInterface>>,
+    router_lobby_fill_enabled: bool,
     /// Zwischenspeicher für den ① gewählten Haupt-Rang, bis ② der Sub-Rang
     /// kommt (Port von Pythons modul-globalem `_pending_main_rank`). Per-Prozess-
     /// RAM, geht — wie im Original — bei Neustart verloren.
@@ -1196,7 +1215,7 @@ impl InteractionHandler for PanelHandler {
         };
         let engine = &self.engine;
         match interaction.custom_id.as_str() {
-            "tv_guide" => tv_guide_reply(),
+            "tv_guide" => tv_guide_reply_for(self.router_lobby_fill_enabled),
             "tv_rank_gate" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
                     Ok(lane) => lane,
@@ -2430,11 +2449,13 @@ pub fn register(
     router: &mut InteractionRouter,
     engine: Arc<TempVoiceEngine>,
     lfg: Option<Arc<crate::lfg_panel::LfgPanelInterface>>,
+    router_lobby_fill_enabled: bool,
 ) {
     let lfg_active = lfg.is_some();
     let handler = Arc::new(PanelHandler {
         engine,
         lfg,
+        router_lobby_fill_enabled,
         pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2762,6 +2783,7 @@ mod tests {
         let handler = PanelHandler {
             engine,
             lfg: None,
+            router_lobby_fill_enabled: false,
             pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3176,6 +3198,7 @@ mod tests {
         let handler = PanelHandler {
             engine,
             lfg: None,
+            router_lobby_fill_enabled: false,
             pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3206,6 +3229,7 @@ mod tests {
         let handler = PanelHandler {
             engine,
             lfg: None,
+            router_lobby_fill_enabled: false,
             pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3694,6 +3718,7 @@ mod tests {
         let handler = PanelHandler {
             engine,
             lfg: None,
+            router_lobby_fill_enabled: false,
             pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3726,5 +3751,67 @@ mod tests {
             .expect("default query")
             .expect("default preset");
         assert_eq!(default.base_name, "Meine nächste Lane");
+    }
+
+    #[test]
+    fn tv_guide_text_folgt_router_lobby_fill_toggle() {
+        let disabled = tv_guide_text_for(false);
+        assert!(disabled.contains("eigene Lane in deinem gespeicherten Modus"));
+        assert!(!disabled.contains("offenen Lane"));
+        assert!(!disabled.contains("fünf Minuten"));
+        assert!(!disabled.contains('—'));
+
+        let enabled = tv_guide_text_for(true);
+        assert!(enabled.contains("offenen Lane"));
+        assert!(enabled.contains("anderen Sprachkanal"));
+        assert!(enabled.contains("fünf Minuten"));
+        assert!(!enabled.contains('—'));
+
+        let reply_off = tv_guide_reply_for(false);
+        let reply_on = tv_guide_reply_for(true);
+        assert_eq!(
+            reply_off
+                .fallback
+                .as_ref()
+                .and_then(|fallback| fallback.content.as_deref()),
+            Some(disabled.as_str())
+        );
+        assert_eq!(
+            reply_on
+                .fallback
+                .as_ref()
+                .and_then(|fallback| fallback.content.as_deref()),
+            Some(enabled.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn tv_guide_handler_folgt_router_lobby_fill_toggle() {
+        let (_db, mut handler) = panel_handler_for_test().await;
+        for enabled in [false, true] {
+            handler.router_lobby_fill_enabled = enabled;
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: "tv_guide".to_string(),
+                    guild_id: 1,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            let expected = tv_guide_text_for(enabled);
+            assert_eq!(
+                reply
+                    .fallback
+                    .as_ref()
+                    .and_then(|fallback| fallback.content.as_deref()),
+                Some(expected.as_str())
+            );
+            let components_json = serde_json::to_string(&reply.components).expect("json");
+            assert!(components_json.contains(if enabled {
+                "fünf Minuten"
+            } else {
+                "eigene Lane in deinem gespeicherten Modus"
+            }));
+        }
     }
 }

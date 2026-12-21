@@ -347,11 +347,13 @@ mod tests {
                     provider: "fake".into(),
                     model: "fake-model".into(),
                     timeout: Duration::from_secs(5),
+                    queue_timeout: None,
                     max_tokens: 100,
                     attempts: 1,
                     retry_backoff: Duration::ZERO,
                     deadline: Duration::from_secs(5),
                     temperature: None,
+                    effort: None,
                 }],
             )]),
             BTreeMap::from([(
@@ -419,6 +421,7 @@ mod tests {
                 model: "m".into(),
                 max_tokens: 5,
                 temperature: None,
+                effort: None,
             },
         );
         assert_eq!(wire["messages"][0]["content"][0], image);
@@ -480,6 +483,7 @@ mod tests {
                 model: "m".into(),
                 max_tokens: 5,
                 temperature: None,
+                effort: None,
             },
         )
     }

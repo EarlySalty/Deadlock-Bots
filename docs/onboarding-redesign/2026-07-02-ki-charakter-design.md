@@ -190,3 +190,12 @@ nicht, DPA verfügbar; `GeminiClient` in dl-ai existiert bereits) — als
 günstiger Fallback-Kandidat jetzt fachlich validiert.
 Modell-Entscheid nach diesem Test (Owner, 02.07.): **Start-Modell
 gpt-5.4-mini, späterer Umstieg auf Sonnet 4.6** — siehe §4.
+
+Nachtrag Stand 2026-12-21: `config/dl-ai-gateway.toml` (Zeilen 12 bis 16 und
+54 bis 56, 67 bis 69, 80 bis 82, 93 bis 95) führt die agy-Route als Provider
+`antigravity_plan` mit Modell `gemini-helium-high` als letzten Fallback hinter
+`claude_plan` in den Slots `brain_answer`, `brain_core_v2`,
+`brain_core_v2_shadow` und `brain_bot_task`. Die Bewertung „NUR Dev/Test" oben
+beschreibt diese Route damit nicht mehr. Eine neue Bewertung von AVV und ToS
+steht in `.tasks/2026-12-20-brain-antigravity-fallback/DECISIONS.md` nicht; dort
+ist nur das Ausrollen auf das Live-System als offen geführt.

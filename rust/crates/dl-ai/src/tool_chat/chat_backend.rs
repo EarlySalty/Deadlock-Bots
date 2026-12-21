@@ -44,6 +44,10 @@ fn json_payload(text: &str) -> Option<Value> {
 
 #[async_trait]
 impl ToolBackend for ChatProviderBackend {
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     async fn complete(
         &self,
         request: &ToolChatRequest,
@@ -154,6 +158,7 @@ mod tests {
                     model: "configured-model".into(),
                     max_tokens: 99,
                     temperature: None,
+                    effort: None,
                 },
             )
             .await
@@ -204,6 +209,7 @@ mod tests {
                     model: "configured-model".into(),
                     max_tokens: 99,
                     temperature: None,
+                    effort: None,
                 },
             )
             .await

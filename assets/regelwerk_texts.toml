@@ -25,7 +25,7 @@ wegweiser = """**🧭 Schnell zurechtfinden**
 datenschutz = """**🔒 Datenschutz & KI-Moderation**
 
 **Moderation & KI**
-Nachrichten in moderierten Kanälen werden automatisch auf Regelverstöße geprüft. Fällt eine Nachricht auf, gehen ihr Text und angehängte Bilder zur Prüfung an Claude, den KI-Dienst von Anthropic. Weitere KI-Funktionen des Bots laufen über Fireworks AI.
+Nachrichten in moderierten Kanälen werden automatisch auf Regelverstöße geprüft. Fällt eine Nachricht auf, gehen ihr Text und angehängte Bilder zur Prüfung an Claude, den KI-Dienst von Anthropic. Fragen an Deadlock Brain werden über Claude (Anthropic) und im Ausfall über Gemini (Google) beantwortet; weitere KI-Funktionen des Bots laufen über Fireworks AI.
 
 **Speicherung**
 Wir speichern deine Nachrichten auf diesem Server dauerhaft: Text, jede Bearbeitung und Angaben zu Anhängen (Dateiname, Typ, Link). Der Inhalt liegt verschlüsselt in unserer Datenbank und geht an keine KI. Gelöschte Nachrichten bleiben mit Löschvermerk erhalten. Das Archiv dient der Moderation und deiner Jahresstatistik. Fällt eine Nachricht bei der Moderation auf, legen wir zusätzlich einen Moderationsfall an (Inhalt, User-ID, Zeitpunkt, Ergebnis), dessen Inhalt nach 90 Tagen gelöscht wird.

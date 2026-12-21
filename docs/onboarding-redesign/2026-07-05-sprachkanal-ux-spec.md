@@ -63,6 +63,7 @@ So kommst du zu deiner Runde:
 2. **Ab dann** geht's beim Router-Join ohne Extra-Klick weiter: Meistens landest du in einer offenen Lane, die zu deinem Modus passt. Passt gerade keine, bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst. Standard ändern? ⚙️ Voreinstellungen, jederzeit, auch ohne in einer Voice zu sein.
 3. Eine eigene Lane gehört dir: Name, Limit, Kick — alles über „Lane verwalten" steuerbar.
 4. Mitspieler findest du über „Mitspieler finden" — oder lass dich mit 🔔 benachrichtigen, sobald ein passendes Gesuch reinkommt.
+[Nachtrag Stand 2026-12-21: Punkt 2 oben gilt nur, wenn `runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`) an ist. Standard ist aus (`rust/bin/dl-bot/src/main.rs:892`); dann erstellt der Router direkt eine eigene Lane (`rust/crates/dl-voice/src/router.rs:1162` bis `1173`). Der ausgelieferte Text steht in `voice_guide_detail_text_for` (`rust/crates/dl-voice/src/router.rs:583`).]
 [Anleitung Button] 📖 Ausführliche Anleitung
 [Detail-Anleitung zusätzlich:] Abschnitt ⚙️ erklärt: erste Modus-Wahl = Standard; Ansehen/Ändern/Löschen im ⚙️-Menü; Name & Limit wirken auf jede neue Lane; „Auf aktuelle Lane anwenden", wenn du in deiner Lane sitzt.
 

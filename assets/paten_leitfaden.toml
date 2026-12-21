@@ -7,7 +7,7 @@ dein_limit = "Du kannst höchstens drei Patenkinder gleichzeitig haben, damit f�
 wenn_du_nicht_weiterkommst = "Frag mich einfach mit einem @ hier im Kanal oder in eurem Patenkanal, ich ziehe die Antwort direkt aus unserer Wissensbasis. Bei allem, was Moderation braucht, wendest du dich ans Team."
 ecken_titel = "Die wichtigsten Ecken"
 ecken = """
-Deadlock Router (Voice, verteilt automatisch in eine Lane): <#1513468587195633674>
+Deadlock Router (Voice, erstellt direkt eine eigene Lane): <#1513468587195633674>
 Neue-Spieler-Lane: <#1470126503252721845>
 Kostenloses Coaching: <#1494373349944459355>
 Rang verknüpfen: <#1398021105339334666>

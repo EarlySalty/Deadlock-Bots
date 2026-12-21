@@ -956,9 +956,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
 
+    let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
     let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
     concierge_config.bot_user_id = adapter.bot_user_id_cell();
     concierge_config.answer_timeout = brain_answer_timeout(&operating.runtime.ai);
+    concierge_config.router_lobby_fill_enabled = router_lobby_fill_enabled;
     let concierge_memory_store = concierge_config
         .enabled
         .then(|| dl_community::concierge::ConciergeStore::new(central_pool.clone()));
@@ -1090,6 +1092,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         tempvoice.clone(),
         cache_snapshot.clone(),
         lfg_cutover_active,
+        router_lobby_fill_enabled,
     );
 
     // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
@@ -1115,7 +1118,12 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 "DL_ROUTER_AUTO_MOVE_DELAY_SECONDS",
                 60,
             )),
+            lobby_fill_enabled: router_lobby_fill_enabled,
         },
+    );
+    tracing::info!(
+        router_lobby_fill_enabled,
+        "Router: Lobby-Fill-Konfiguration geladen"
     );
     dl_voice::router::register(&mut router, lane_router.clone());
 
@@ -1163,6 +1171,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         &mut router,
         tempvoice.clone(),
         lfg_cutover_active.then_some(lfg_panel_interface.clone()),
+        tempvoice_interface.router_lobby_fill_enabled(),
     );
     dl_voice::lfg_panel::register(&mut router, lfg_panel_interface.clone());
 

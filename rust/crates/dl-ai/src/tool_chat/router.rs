@@ -13,6 +13,7 @@ use super::types::{ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
 
 const LEDGER_FINISH_BUDGET: Duration = Duration::from_secs(2);
 const TOOL_CHOICE_UNSUPPORTED: &str = "tool_choice_unsupported";
+const IMAGES_UNSUPPORTED: &str = "images_unsupported";
 
 fn adapt_tool_choice<'a>(
     request: &'a ToolChatRequest,
@@ -136,7 +137,7 @@ impl SlotRouter {
             .collect();
         if targets.is_empty() {
             return Err(RouteError::Failed {
-                last: BackendError::new(FailureKind::InvalidRequest, TOOL_CHOICE_UNSUPPORTED),
+                last: self.unservable(configured, request),
                 attempts: 0,
             });
         }
@@ -190,7 +191,32 @@ impl SlotRouter {
         })
     }
 
+    fn unservable(&self, configured: &[Target], request: &ToolChatRequest) -> BackendError {
+        let only_images_block = request.has_images()
+            && configured
+                .iter()
+                .any(|target| self.can_serve_tool_choice(target, request));
+        let reason = if only_images_block {
+            IMAGES_UNSUPPORTED
+        } else {
+            TOOL_CHOICE_UNSUPPORTED
+        };
+        BackendError::new(FailureKind::InvalidRequest, reason)
+    }
+
     fn can_serve(&self, target: &Target, request: &ToolChatRequest) -> bool {
+        self.can_serve_tool_choice(target, request) && self.can_serve_images(target, request)
+    }
+
+    fn can_serve_images(&self, target: &Target, request: &ToolChatRequest) -> bool {
+        !request.has_images()
+            || self
+                .providers
+                .get(&target.provider)
+                .is_none_or(|handle| handle.backend.supports_images())
+    }
+
+    fn can_serve_tool_choice(&self, target: &Target, request: &ToolChatRequest) -> bool {
         !request.tool_choice.forces_tool()
             || self
                 .providers
@@ -218,7 +244,10 @@ impl SlotRouter {
             let wait = target
                 .retry_backoff
                 .saturating_mul(2u32.saturating_pow(tries - 1));
-            match self.attempt(slot, target, request, deadline).await {
+            match self
+                .attempt(slot, target, request, deadline, last_target)
+                .await
+            {
                 Err(error)
                     if retryable(error.kind)
                         && tries < target.attempts
@@ -249,6 +278,7 @@ impl SlotRouter {
         target: &Target,
         request: &ToolChatRequest,
         deadline: Instant,
+        last_target: bool,
     ) -> Result<ToolChatResponse, BackendError> {
         if Instant::now() >= deadline {
             return Err(BackendError::new(FailureKind::Timeout, "request_deadline"));
@@ -262,7 +292,12 @@ impl SlotRouter {
             ))?;
         let request = &*adapt_tool_choice(request, handle.backend.as_ref())?;
         let attempt_started = Instant::now();
-        let queue_deadline = deadline.min(attempt_started + handle.queue_timeout);
+        let queue_limit = if last_target {
+            handle.queue_timeout
+        } else {
+            target.queue_timeout.unwrap_or(handle.queue_timeout)
+        };
+        let queue_deadline = deadline.min(attempt_started + queue_limit);
         let permit =
             tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned())
                 .await
@@ -276,6 +311,7 @@ impl SlotRouter {
                 .max_tokens
                 .map_or(target.max_tokens, |asked| asked.min(target.max_tokens)),
             temperature: target.temperature,
+            effort: target.effort.clone(),
         };
         let ledger_started = Instant::now();
         let entry = if handle.backend.records_own_usage() {
@@ -386,22 +422,27 @@ mod tests {
         requests: Mutex<Vec<ToolChatRequest>>,
         forwards: bool,
         supports_forced: bool,
+        supports_images: bool,
     }
 
     impl FakeBackend {
         fn new(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
-            Self::build(outcomes, false, false)
+            Self::build(outcomes, false, false, true)
         }
         fn forwarding(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
-            Self::build(outcomes, true, true)
+            Self::build(outcomes, true, true, true)
         }
         fn emulating_forced(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
-            Self::build(outcomes, false, true)
+            Self::build(outcomes, false, true, true)
+        }
+        fn text_only(outcomes: Vec<Result<ToolChatResponse, BackendError>>) -> Arc<Self> {
+            Self::build(outcomes, false, true, false)
         }
         fn build(
             outcomes: Vec<Result<ToolChatResponse, BackendError>>,
             forwards: bool,
             supports_forced: bool,
+            supports_images: bool,
         ) -> Arc<Self> {
             Arc::new(Self {
                 outcomes: Mutex::new(outcomes),
@@ -409,6 +450,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 forwards,
                 supports_forced,
+                supports_images,
             })
         }
         fn requests(&self) -> Vec<ToolChatRequest> {
@@ -427,6 +469,10 @@ mod tests {
 
         fn supports_forced_tool_choice(&self) -> bool {
             self.supports_forced
+        }
+
+        fn supports_images(&self) -> bool {
+            self.supports_images
         }
 
         async fn complete(
@@ -593,11 +639,13 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             timeout: Duration::from_secs(5),
+            queue_timeout: None,
             max_tokens: 500,
             attempts: 1,
             retry_backoff: Duration::ZERO,
             deadline: Duration::from_secs(60),
             temperature: None,
+            effort: None,
         }
     }
 
@@ -1365,5 +1413,248 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
                 })
             );
         }
+    }
+
+    fn image_request() -> ToolChatRequest {
+        let mut asked = request(None);
+        asked.messages[0].content.push(ContentBlock::Image {
+            source: crate::tool_chat::types::ImageSource {
+                kind: crate::tool_chat::types::ImageSourceKind::Base64,
+                media_type: "image/png".into(),
+                data: "aGk=".into(),
+            },
+            cache_control: None,
+        });
+        asked
+    }
+
+    #[tokio::test]
+    async fn image_requests_skip_text_only_fallbacks() {
+        let limited = || Err(BackendError::new(FailureKind::Limit, "usage_limit"));
+        let primary = FakeBackend::new(vec![limited(), limited()]);
+        let text_only = FakeBackend::text_only(vec![Ok(answer("text"))]);
+        let chain = router(
+            vec![target("plan", "m1"), target("text", "m2")],
+            vec![("plan", primary.clone()), ("text", text_only.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        assert_eq!(
+            chain.complete("slot_a", &image_request()).await.err(),
+            Some(RouteError::Failed {
+                last: BackendError::new(FailureKind::Limit, "usage_limit"),
+                attempts: 1,
+            })
+        );
+        assert!(text_only.calls().is_empty());
+        let served = chain
+            .complete("slot_a", &request(None))
+            .await
+            .expect("text request reaches the fallback");
+        assert_eq!(served.provider, "text");
+    }
+
+    #[tokio::test]
+    async fn unservable_requests_name_the_capability_that_is_missing() {
+        let forced = |base: ToolChatRequest| ToolChatRequest {
+            tools: vec![crate::tool_chat::types::ToolSpec {
+                name: "lookup".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+                cache_control: None,
+            }],
+            tool_choice: ToolChoice::Any,
+            ..base
+        };
+        let only = |name: &str, backend: Arc<FakeBackend>| {
+            router(
+                vec![target(name, "m")],
+                vec![(name, backend)],
+                Arc::new(FakeLedger::default()),
+            )
+        };
+        let text_only = only("text", FakeBackend::text_only(Vec::new()));
+        let unforced = only("plain", FakeBackend::new(Vec::new()));
+        for (chain, asked, reason) in [
+            (&text_only, image_request(), IMAGES_UNSUPPORTED),
+            (&text_only, forced(image_request()), IMAGES_UNSUPPORTED),
+            (&unforced, forced(image_request()), TOOL_CHOICE_UNSUPPORTED),
+            (&unforced, forced(request(None)), TOOL_CHOICE_UNSUPPORTED),
+        ] {
+            assert_eq!(
+                chain.complete("slot_a", &asked).await.err(),
+                Some(RouteError::Failed {
+                    last: BackendError::new(FailureKind::InvalidRequest, reason),
+                    attempts: 0,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_target_effort_reaches_the_backend() {
+        let backend = FakeBackend::new(vec![Ok(answer("ok"))]);
+        let chain = router(
+            vec![Target {
+                effort: Some("high".into()),
+                ..target("plan", "m1")
+            }],
+            vec![("plan", backend.clone())],
+            Arc::new(FakeLedger::default()),
+        );
+        chain
+            .complete("slot_a", &request(None))
+            .await
+            .expect("served");
+        assert_eq!(backend.calls()[0].effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn target_queue_timeout_caps_only_its_own_slot_and_preserves_siblings() {
+        struct GatedBackend {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            held: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ToolBackend for GatedBackend {
+            async fn complete(
+                &self,
+                _: &ToolChatRequest,
+                _: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(answer("first"));
+                }
+                Ok(answer("waited"))
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shared = Arc::new(GatedBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            held: std::sync::atomic::AtomicBool::new(false),
+        });
+        let fallback = FakeBackend::new(vec![Ok(answer("fallback"))]);
+        let router = Arc::new(SlotRouter::new(
+            BTreeMap::from([
+                (
+                    "fast_failover".to_owned(),
+                    vec![
+                        Target {
+                            queue_timeout: Some(Duration::from_millis(20)),
+                            ..target("shared", "m1")
+                        },
+                        target("fallback", "m2"),
+                    ],
+                ),
+                ("patient_sibling".to_owned(), vec![target("shared", "m1")]),
+            ]),
+            BTreeMap::from([
+                (
+                    "shared".to_owned(),
+                    ProviderHandle::new(shared, 1, Duration::from_secs(5)),
+                ),
+                (
+                    "fallback".to_owned(),
+                    ProviderHandle::new(fallback, 1, Duration::from_secs(5)),
+                ),
+            ]),
+            Arc::new(FakeLedger::default()),
+        ));
+        let holder = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("patient_sibling", &request(None)).await })
+        };
+        entered.notified().await;
+        let patient = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("patient_sibling", &request(None)).await })
+        };
+        let fast = router
+            .complete("fast_failover", &request(None))
+            .await
+            .expect("failover");
+        assert_eq!(fast.provider, "fallback");
+        release.notify_one();
+        let waited = patient.await.expect("join").expect("waited");
+        assert_eq!(waited.provider, "shared");
+        holder.await.expect("join").expect("first");
+    }
+
+    #[tokio::test]
+    async fn target_queue_timeout_is_skipped_when_capability_filtering_makes_it_last_target() {
+        struct GatedBackend {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            held: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ToolBackend for GatedBackend {
+            async fn complete(
+                &self,
+                _: &ToolChatRequest,
+                _: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                if !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    return Ok(answer("first"));
+                }
+                Ok(answer("image_waited"))
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shared = Arc::new(GatedBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            held: std::sync::atomic::AtomicBool::new(false),
+        });
+        let text_only = FakeBackend::text_only(vec![Ok(answer("text_fallback"))]);
+        let router = Arc::new(SlotRouter::new(
+            BTreeMap::from([(
+                "brain".to_owned(),
+                vec![
+                    Target {
+                        queue_timeout: Some(Duration::from_millis(20)),
+                        ..target("claude_plan", "m1")
+                    },
+                    target("antigravity_plan", "m2"),
+                ],
+            )]),
+            BTreeMap::from([
+                (
+                    "claude_plan".to_owned(),
+                    ProviderHandle::new(shared, 1, Duration::from_secs(5)),
+                ),
+                (
+                    "antigravity_plan".to_owned(),
+                    ProviderHandle::new(text_only, 1, Duration::from_secs(5)),
+                ),
+            ]),
+            Arc::new(FakeLedger::default()),
+        ));
+        let holder = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("brain", &image_request()).await })
+        };
+        entered.notified().await;
+        let image_waiter = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.complete("brain", &image_request()).await })
+        };
+        let text_fast = router
+            .complete("brain", &request(None))
+            .await
+            .expect("text failover");
+        assert_eq!(text_fast.provider, "antigravity_plan");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.notify_one();
+        let image_served = image_waiter.await.expect("join").expect("image waited");
+        assert_eq!(image_served.provider, "claude_plan");
+        holder.await.expect("join").expect("first");
     }
 }
