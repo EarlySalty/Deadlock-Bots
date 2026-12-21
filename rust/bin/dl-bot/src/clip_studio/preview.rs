@@ -443,7 +443,7 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
     }
 }
 
-async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
+async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Result<Studio> {
     let guild = i64::try_from(cfg.guild_id)?;
     let current = settings::ensure(&pool, guild).await?;
     let http = http_client(cfg.http_timeout)?;
@@ -465,7 +465,7 @@ async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
         events: events::Bus::new(),
         limiter: auth::Limiter::default(),
         http,
-        session_secret: Some(preview_session_key()?),
+        session_secret: Some(session_key),
         internal_token: "ccs-preview".into(),
         vt_key: None,
         assets: assets::Assets::new(),
@@ -490,6 +490,7 @@ async fn shutdown() {
 }
 
 async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    let session_key = preview_session_key()?;
     let cluster = Cluster::start(&options.pg_bin)?;
     let _ =
         dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)));
@@ -498,7 +499,7 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
         .context("Vorschau-Datenbank")?;
     seed(db.pool()).await.context("Vorschau-Daten")?;
     let cfg = config(options.port, cluster.dir.join("storage"));
-    let shared = Arc::new(studio(db.pool().clone(), cfg).await?);
+    let shared = Arc::new(studio(db.pool().clone(), cfg, session_key).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)
         .route(
