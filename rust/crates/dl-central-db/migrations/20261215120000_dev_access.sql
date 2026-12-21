@@ -32,6 +32,7 @@ CREATE TABLE core.dev_access_grants (
     target_user_id BIGINT NOT NULL,
     resource TEXT NOT NULL,
     github_login TEXT,
+    github_user_id BIGINT,
     external_id TEXT,
     granted_request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id),
     granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -49,6 +50,7 @@ VALUES
     ('core', 'dev_access_requests', 'github_user_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Verified GitHub account id of the login'),
     ('core', 'dev_access_steps', 'external_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
     ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Bot-written step result text'),
+    ('core', 'dev_access_grants', 'github_user_id', 'free_text', 'retain_operational', 'manual_review', 'dl-bot', 'Verified GitHub account id of the granted login'),
     ('core', 'dev_access_grants', 'external_id', 'free_text', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link');
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN

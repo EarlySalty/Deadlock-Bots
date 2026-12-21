@@ -88,16 +88,27 @@ impl DiscordAccessPort for FakeDiscord {
 struct FakeGithub {
     log: Log,
     fail_repo: Mutex<Option<String>>,
+    renamed: Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
 impl GithubPort for FakeGithub {
     async fn user(&self, login: &str) -> Result<Option<GithubUser>, ApiError> {
         push(&self.log, format!("github.user {login}"));
-        Ok((login == "max-dev").then(|| GithubUser {
-            id: 42,
+        let id = match login {
+            "max-dev" => 42,
+            "other-dev" => 43,
+            _ => return Ok(None),
+        };
+        Ok(Some(GithubUser {
+            id,
             login: login.to_owned(),
         }))
+    }
+    async fn login_by_id(&self, user_id: u64) -> Result<Option<String>, ApiError> {
+        push(&self.log, format!("github.login_by_id {user_id}"));
+        let renamed = self.renamed.lock().map(|r| r.clone()).unwrap_or_default();
+        Ok(renamed.or_else(|| Some("max-dev".to_owned())))
     }
     async fn invite(&self, repo: &str, login: &str) -> Result<GithubInvite, ApiError> {
         push(&self.log, format!("github.invite {repo} {login}"));
@@ -192,7 +203,7 @@ impl IntentExtractor for FakeIntent {
 #[derive(Default)]
 struct StoreState {
     next_id: i64,
-    requests: HashMap<i64, (Request, String, bool)>,
+    requests: HashMap<i64, (Request, String, bool, bool)>,
     steps: HashMap<i64, Vec<StepRecord>>,
     grants: HashMap<(u64, String), Grant>,
     reminders: Vec<String>,
@@ -241,10 +252,11 @@ impl DevAccessStore for FakeStore {
                 requested_by: new.requested_by,
                 target_user_id: new.target_user_id,
                 github_login: new.github_login.clone(),
+                github_user_id: new.github_user_id,
             };
             state
                 .requests
-                .insert(state.next_id, (request, "pending".into(), false));
+                .insert(state.next_id, (request, "pending".into(), false, false));
             state.next_id
         })
     }
@@ -259,18 +271,27 @@ impl DevAccessStore for FakeStore {
         self.with(|state| state.requests.get(&id).map(|entry| entry.0.clone()))
     }
     async fn claim(&self, id: i64, clicker: u64) -> Result<Claim, String> {
-        self.with(|state| match state.requests.get_mut(&id) {
-            None => Claim::Missing,
-            Some(entry) if entry.0.requested_by != clicker => Claim::Busy,
-            Some(entry) if entry.1 == "pending" && entry.2 => {
-                entry.1 = "expired".into();
-                Claim::Expired
+        self.with(|state| {
+            let target = state.requests.get(&id).map(|entry| entry.0.target_user_id);
+            if state.requests.iter().any(|(newer, entry)| {
+                *newer > id && entry.3 && Some(entry.0.target_user_id) == target
+            }) {
+                return Claim::Superseded;
             }
-            Some(entry) if entry.1 == "pending" || entry.1 == "partial" => {
-                entry.1 = "running".into();
-                Claim::Claimed(entry.0.clone())
+            match state.requests.get_mut(&id) {
+                None => Claim::Missing,
+                Some(entry) if entry.0.requested_by != clicker => Claim::Busy,
+                Some(entry) if entry.1 == "pending" && entry.2 => {
+                    entry.1 = "expired".into();
+                    Claim::Expired
+                }
+                Some(entry) if entry.1 == "pending" || entry.1 == "partial" => {
+                    entry.1 = "running".into();
+                    entry.3 = true;
+                    Claim::Claimed(entry.0.clone())
+                }
+                Some(_) => Claim::Busy,
             }
-            Some(_) => Claim::Busy,
         })
     }
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String> {
@@ -361,6 +382,7 @@ fn harness(answer: ExtractedIntent, dm_fails: bool) -> Harness {
     let github = Arc::new(FakeGithub {
         log: log.clone(),
         fail_repo: Mutex::new(None),
+        renamed: Mutex::new(None),
     });
     let tailscale = Arc::new(FakeTailscale {
         log: log.clone(),
@@ -573,14 +595,20 @@ async fn revoke_after_grant_undoes_everything() {
     let id = revoke.store.with(|s| s.next_id).unwrap_or_default();
     assert_eq!(
         without_reads(entries(&revoke.log)),
-        vec![format!("ai.extract nimm <@{TARGET}> die Dev-Rechte weg")]
+        vec![
+            format!("ai.extract nimm <@{TARGET}> die Dev-Rechte weg"),
+            "github.login_by_id 42".into(),
+        ]
     );
     clear(&revoke);
     revoke
         .service
         .handle_click(&click(OWNER, vec![], &format!("devzugang:ok:{id}")))
         .await;
-    let mut expected = vec![format!("discord.remove_role {TARGET} {DEV_ROLE}")];
+    let mut expected = vec![
+        "github.login_by_id 42".to_owned(),
+        format!("discord.remove_role {TARGET} {DEV_ROLE}"),
+    ];
     for repo in repos() {
         expected.push(format!("github.remove_collaborator {repo} max-dev"));
         expected.push(format!("github.pending_invitations {repo} max-dev"));
@@ -597,6 +625,119 @@ async fn revoke_after_grant_undoes_everything() {
         .store
         .with(|s| s.grants.is_empty())
         .unwrap_or_default());
+}
+
+async fn confirm(h: &Harness, id: i64) {
+    h.service
+        .handle_click(&click(OWNER, vec![], &format!("devzugang:ok:{id}")))
+        .await;
+}
+
+fn latest(h: &Harness) -> i64 {
+    h.store.with(|s| s.next_id).unwrap_or_default()
+}
+
+fn intent_service(h: &Harness, answer: ExtractedIntent) -> Arc<DevAccess> {
+    DevAccess::new(
+        Arc::new(config()),
+        Arc::new(FakeDiscord {
+            log: h.log.clone(),
+            roles: HashMap::from([(TARGET, vec![DEV_ROLE])]),
+            dm_fails: false,
+            bodies: h.bodies.clone(),
+        }),
+        Some(h.github.clone()),
+        Some(Arc::new(FakeTailscale {
+            log: h.log.clone(),
+            invites: Mutex::default(),
+            expiry: Ok(None),
+        })),
+        Some(Arc::new(FakeIntent {
+            log: h.log.clone(),
+            answer,
+        })),
+        h.store.clone(),
+    )
+}
+
+#[tokio::test]
+async fn named_account_cannot_replace_the_recorded_one() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    for action in [Action::Revoke, Action::Grant] {
+        let service = intent_service(
+            &h,
+            ExtractedIntent {
+                action: Some(action),
+                github_login: Some("other-dev".into()),
+            },
+        );
+        let text = format!("<@{BOT}> <@{TARGET}> Dev-Rechte GitHub other-dev");
+        assert!(service.handle_message(&message(OWNER, &text), BOT).await);
+        assert_eq!(latest(&h), id);
+    }
+}
+
+#[tokio::test]
+async fn revoke_follows_a_renamed_github_account() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    if let Ok(mut renamed) = h.github.renamed.lock() {
+        *renamed = Some("renamed-dev".into());
+    }
+    let service = intent_service(&h, revoke_intent());
+    assert!(
+        service
+            .handle_message(&message(OWNER, &revoke_text()), BOT)
+            .await
+    );
+    clear(&h);
+    service
+        .handle_click(&click(
+            OWNER,
+            vec![],
+            &format!("devzugang:ok:{}", latest(&h)),
+        ))
+        .await;
+    let removed: Vec<String> = entries(&h.log)
+        .into_iter()
+        .filter(|entry| entry.starts_with("github.remove_collaborator"))
+        .collect();
+    assert_eq!(removed.len(), repos().len());
+    assert!(removed.iter().all(|entry| entry.ends_with(" renamed-dev")));
+}
+
+#[tokio::test]
+async fn retry_of_a_grant_is_refused_after_a_newer_revoke() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = repos().first().cloned();
+    }
+    let grant = open_grant(&h, OWNER).await;
+    confirm(&h, grant).await;
+    let service = intent_service(&h, revoke_intent());
+    assert!(
+        service
+            .handle_message(&message(OWNER, &revoke_text()), BOT)
+            .await
+    );
+    service
+        .handle_click(&click(
+            OWNER,
+            vec![],
+            &format!("devzugang:ok:{}", latest(&h)),
+        ))
+        .await;
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = None;
+    }
+    clear(&h);
+    confirm(&h, grant).await;
+    assert!(entries(&h.log)
+        .iter()
+        .all(|entry| entry.starts_with("discord.edit")));
 }
 
 #[tokio::test]
@@ -924,6 +1065,14 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     assert_eq!(store.claim(expired, MODERATOR).await?, Claim::Expired);
     assert_eq!(store.claim(i64::MAX, MODERATOR).await?, Claim::Missing);
 
+    let older = store.create(&new_request(4)).await?;
+    let newer = store.create(&new_request(5)).await?;
+    assert!(matches!(
+        store.claim(newer, MODERATOR).await?,
+        Claim::Claimed(_)
+    ));
+    assert_eq!(store.claim(older, MODERATOR).await?, Claim::Superseded);
+
     let cancelled = store.create(&new_request(3)).await?;
     assert!(!store.cancel(cancelled, OWNER).await?);
     assert!(store.cancel(cancelled, MODERATOR).await?);
@@ -932,6 +1081,7 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     let grant = Grant {
         resource: "github:uplink".into(),
         github_login: Some("max-dev".into()),
+        github_user_id: Some(42),
         external_id: Some("1006".into()),
     };
     store.record_grant(TARGET, id, &grant).await?;

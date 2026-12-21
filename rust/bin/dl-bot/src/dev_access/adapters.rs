@@ -117,6 +117,22 @@ impl GithubPort for GithubHttp {
         }
     }
 
+    async fn login_by_id(&self, user_id: u64) -> Result<Option<String>, ApiError> {
+        let response = self
+            .request(Method::GET, &format!("/user/{user_id}"))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => {
+                let body: GithubUserBody = response.json().await.map_err(body_error)?;
+                Ok(Some(body.login))
+            }
+            status => Err(status_error(status)),
+        }
+    }
+
     async fn invite(&self, repo: &str, login: &str) -> Result<GithubInvite, ApiError> {
         let response = self
             .request(

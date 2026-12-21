@@ -42,10 +42,14 @@ fn request_from_row(row: &sqlx::postgres::PgRow) -> Result<Request, String> {
         requested_by: uid(row.try_get("requested_by").map_err(db)?),
         target_user_id: uid(row.try_get("target_user_id").map_err(db)?),
         github_login: row.try_get("github_login").map_err(db)?,
+        github_user_id: row
+            .try_get::<Option<i64>, _>("github_user_id")
+            .map_err(db)?
+            .map(uid),
     })
 }
 
-const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login";
+const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login, github_user_id";
 
 #[async_trait::async_trait]
 impl DevAccessStore for PgDevAccessStore {
@@ -94,9 +98,12 @@ impl DevAccessStore for PgDevAccessStore {
 
     async fn claim(&self, request_id: i64, clicker: u64) -> Result<Claim, String> {
         let claimed = sqlx::query(&format!(
-            "UPDATE core.dev_access_requests
+            "UPDATE core.dev_access_requests AS r
                 SET status = 'running', claimed_at = now(), confirmed_at = COALESCE(confirmed_at, now())
               WHERE id = $1 AND requested_by = $2
+                AND NOT EXISTS (SELECT 1 FROM core.dev_access_requests newer
+                                 WHERE newer.target_user_id = r.target_user_id
+                                   AND newer.id > r.id AND newer.confirmed_at IS NOT NULL)
                 AND ((status = 'pending' AND expires_at > now())
                      OR status = 'partial'
                      OR (status = 'running' AND claimed_at < now() - make_interval(mins => $3)))
@@ -123,16 +130,20 @@ impl DevAccessStore for PgDevAccessStore {
         if expired.is_some() {
             return Ok(Claim::Expired);
         }
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM core.dev_access_requests WHERE id = $1")
-                .bind(request_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db)?;
-        Ok(if exists.is_some() {
-            Claim::Busy
-        } else {
-            Claim::Missing
+        let superseded: Option<bool> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM core.dev_access_requests newer
+                             WHERE newer.target_user_id = r.target_user_id
+                               AND newer.id > r.id AND newer.confirmed_at IS NOT NULL)
+               FROM core.dev_access_requests r WHERE r.id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(match superseded {
+            Some(true) => Claim::Superseded,
+            Some(false) => Claim::Busy,
+            None => Claim::Missing,
         })
     }
 
@@ -206,7 +217,7 @@ impl DevAccessStore for PgDevAccessStore {
 
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String> {
         let rows = sqlx::query(
-            "SELECT resource, github_login, external_id FROM core.dev_access_grants
+            "SELECT resource, github_login, github_user_id, external_id FROM core.dev_access_grants
               WHERE target_user_id = $1 AND revoked_at IS NULL
               ORDER BY granted_at DESC",
         )
@@ -219,6 +230,10 @@ impl DevAccessStore for PgDevAccessStore {
                 Ok(Grant {
                     resource: row.try_get("resource").map_err(db)?,
                     github_login: row.try_get("github_login").map_err(db)?,
+                    github_user_id: row
+                        .try_get::<Option<i64>, _>("github_user_id")
+                        .map_err(db)?
+                        .map(uid),
                     external_id: row.try_get("external_id").map_err(db)?,
                 })
             })
@@ -233,10 +248,11 @@ impl DevAccessStore for PgDevAccessStore {
     ) -> Result<(), String> {
         sqlx::query(
             "INSERT INTO core.dev_access_grants
-                (target_user_id, resource, github_login, external_id, granted_request_id)
-             VALUES ($1, $2, $3, $4, $5)
+                (target_user_id, resource, github_login, external_id, granted_request_id, github_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (target_user_id, resource) DO UPDATE
                 SET github_login = EXCLUDED.github_login,
+                    github_user_id = EXCLUDED.github_user_id,
                     external_id = EXCLUDED.external_id,
                     granted_request_id = EXCLUDED.granted_request_id,
                     granted_at = now(),
@@ -248,6 +264,7 @@ impl DevAccessStore for PgDevAccessStore {
         .bind(&grant.github_login)
         .bind(&grant.external_id)
         .bind(request_id)
+        .bind(grant.github_user_id.map(id))
         .execute(&self.pool)
         .await
         .map(|_| ())

@@ -164,6 +164,7 @@ impl DevAccess {
             .ok_or_else(|| "GitHub-Zugang fehlt.".to_owned())?;
         match action {
             Action::Grant => {
+                let stored = self.stored_account(target).await?;
                 let login = login.ok_or_else(|| {
                     "Für Dev-Rechte brauche ich den GitHub-Namen, zum Beispiel: GitHub-Name max-mustermann.".to_owned()
                 })?;
@@ -184,6 +185,12 @@ impl DevAccess {
                         ))
                     }
                 };
+                if let Some(account) = stored.filter(|account| !account.is(user.id, &user.login)) {
+                    return Err(format!(
+                        "Für <@{target}> ist schon das GitHub-Konto `{}` eingetragen. Entzieh zuerst die Dev-Rechte und vergib sie dann neu.",
+                        account.login
+                    ));
+                }
                 Ok(Prepared {
                     action,
                     target,
@@ -192,21 +199,72 @@ impl DevAccess {
                 })
             }
             Action::Revoke => {
-                let stored = self
-                    .store
-                    .active_grants(target)
-                    .await
-                    .map_err(|_| "Die gespeicherten Dev-Rechte sind gerade nicht lesbar. Versuch es bitte gleich noch einmal.".to_owned())?
-                    .into_iter()
-                    .find_map(|grant| grant.github_login);
+                let (github_login, github_user_id) = match self.stored_account(target).await? {
+                    Some(account) => {
+                        let current = self
+                            .current_login(github.as_ref(), &account)
+                            .await
+                            .map_err(|err| {
+                                format!(
+                                    "Ich konnte das GitHub-Konto nicht prüfen: {}.",
+                                    err.german()
+                                )
+                            })?;
+                        if let Some(named) = login.filter(|named| {
+                            !named.eq_ignore_ascii_case(&current)
+                                && !named.eq_ignore_ascii_case(&account.login)
+                        }) {
+                            return Err(format!(
+                                "Für <@{target}> ist das GitHub-Konto `{current}` eingetragen, nicht `{named}`. Schreib die Anfrage ohne GitHub-Namen."
+                            ));
+                        }
+                        (Some(current), account.user_id)
+                    }
+                    None => match login {
+                        None => (None, None),
+                        Some(named) => match github.user(&named).await {
+                            Ok(Some(user)) => (Some(user.login), Some(user.id)),
+                            Ok(None) | Err(ApiError::NotFound) => {
+                                return Err(format!("Ein GitHub-Konto `{named}` gibt es nicht."))
+                            }
+                            Err(err) => {
+                                return Err(format!(
+                                    "Ich konnte den GitHub-Namen nicht prüfen: {}.",
+                                    err.german()
+                                ))
+                            }
+                        },
+                    },
+                };
                 Ok(Prepared {
                     action,
                     target,
-                    github_login: login.or(stored),
-                    github_user_id: None,
+                    github_login,
+                    github_user_id,
                 })
             }
         }
+    }
+
+    async fn stored_account(&self, target: u64) -> Result<Option<Account>, String> {
+        let grants = self.store.active_grants(target).await.map_err(|_| {
+            "Die gespeicherten Dev-Rechte sind gerade nicht lesbar. Versuch es bitte gleich noch einmal.".to_owned()
+        })?;
+        Ok(Account::of(&grants))
+    }
+
+    async fn current_login(
+        &self,
+        github: &dyn GithubPort,
+        account: &Account,
+    ) -> Result<String, ApiError> {
+        let Some(user_id) = account.user_id else {
+            return Ok(account.login.clone());
+        };
+        Ok(github
+            .login_by_id(user_id)
+            .await?
+            .unwrap_or_else(|| account.login.clone()))
     }
 
     async fn open_request(&self, event: &dl_discord::MessageEvent, prepared: Prepared) {
@@ -397,6 +455,11 @@ impl DevAccess {
                 return ephemeral("Die Anfrage läuft schon oder ist bereits erledigt.")
             }
             Ok(Claim::Missing) => return ephemeral("Diese Anfrage gibt es nicht mehr."),
+            Ok(Claim::Superseded) => {
+                let text = "Für diese Person wurde inzwischen eine neuere Anfrage bestätigt. Schreib die Anfrage bitte neu.";
+                self.edit_prompt(&request, text, false).await;
+                return ephemeral(text);
+            }
             Err(err) => {
                 tracing::warn!(%err, request_id = id, "dev_access_claim_failed");
                 return ephemeral(
@@ -482,6 +545,13 @@ impl DevAccess {
                     }];
                 }
             };
+        let account = Account::of(grants.values());
+        let revoke_login = match (request.action, &account, &self.github) {
+            (Action::Revoke, Some(account), Some(github)) => {
+                self.current_login(github.as_ref(), account).await.map(Some)
+            }
+            _ => Ok(request.github_login.clone()),
+        };
         let mut results = Vec::new();
         let mut tailscale_changed = false;
         for (key, label) in self.step_plan() {
@@ -512,8 +582,14 @@ impl DevAccess {
                 continue;
             }
             let record = match request.action {
-                Action::Grant => self.grant_step(request, &key, grants.get(&key)).await,
-                Action::Revoke => self.revoke_step(request, &key, grants.get(&key)).await,
+                Action::Grant => {
+                    self.grant_step(request, &key, grants.get(&key), account.as_ref())
+                        .await
+                }
+                Action::Revoke => {
+                    self.revoke_step(request, &key, grants.get(&key), &revoke_login)
+                        .await
+                }
             };
             if key.starts_with(TAILSCALE_PREFIX) {
                 tailscale_changed = true;
@@ -549,7 +625,13 @@ impl DevAccess {
         }
     }
 
-    async fn grant_step(&self, request: &Request, key: &str, grant: Option<&Grant>) -> StepRecord {
+    async fn grant_step(
+        &self,
+        request: &Request,
+        key: &str,
+        grant: Option<&Grant>,
+        account: Option<&Account>,
+    ) -> StepRecord {
         if key == STEP_ROLE {
             return match self
                 .discord
@@ -565,7 +647,7 @@ impl DevAccess {
             };
         }
         if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
-            return self.grant_github(request, key, repo).await;
+            return self.grant_github(request, key, repo, account).await;
         }
         if let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) {
             return self.grant_tailscale(request, key, machine, grant).await;
@@ -573,10 +655,26 @@ impl DevAccess {
         failed(key, "unbekannter Schritt")
     }
 
-    async fn grant_github(&self, request: &Request, key: &str, repo: &str) -> StepRecord {
+    async fn grant_github(
+        &self,
+        request: &Request,
+        key: &str,
+        repo: &str,
+        account: Option<&Account>,
+    ) -> StepRecord {
         let (Some(github), Some(login)) = (&self.github, request.github_login.as_deref()) else {
             return failed(key, "GitHub-Zugang oder GitHub-Name fehlt");
         };
+        if account.is_some_and(|account| {
+            !request
+                .github_user_id
+                .is_some_and(|user_id| account.is(user_id, login))
+        }) {
+            return failed(
+                key,
+                "anderes GitHub-Konto eingetragen, bitte zuerst die Dev-Rechte entziehen",
+            );
+        }
         let (external_id, detail) = match github.invite(repo, login).await {
             Ok(GithubInvite::Invited(id)) => (id.to_string(), "Einladung verschickt"),
             Ok(GithubInvite::AlreadyCollaborator) => {
@@ -584,8 +682,16 @@ impl DevAccess {
             }
             Err(err) => return failed(key, &err.german()),
         };
-        self.remember_grant(request, key, Some(login), &external_id)
-            .await;
+        if self
+            .remember_grant(request, key, Some(login), &external_id)
+            .await
+            .is_err()
+        {
+            return failed(
+                key,
+                "eingeladen, aber nicht gespeichert, bitte erneut versuchen",
+            );
+        }
         ok(key, Some(external_id), detail)
     }
 
@@ -612,8 +718,20 @@ impl DevAccess {
         };
         match tailscale.create_invite(&device).await {
             Ok(invite) => {
-                self.remember_grant(request, key, None, &invite.id).await;
-                ok(key, Some(invite.id), "Einladung erstellt")
+                if self
+                    .remember_grant(request, key, None, &invite.id)
+                    .await
+                    .is_ok()
+                {
+                    return ok(key, Some(invite.id), "Einladung erstellt");
+                }
+                match tailscale.delete_invite(&invite.id).await {
+                    Ok(()) => failed(key, "Einladung nicht gespeichert und wieder gelöscht"),
+                    Err(_) => failed(
+                        key,
+                        "Einladung nicht gespeichert, bitte in Tailscale löschen",
+                    ),
+                }
             }
             Err(err) => failed(key, &err.german()),
         }
@@ -625,19 +743,19 @@ impl DevAccess {
         key: &str,
         login: Option<&str>,
         external_id: &str,
-    ) {
+    ) -> Result<(), String> {
         let grant = Grant {
             resource: key.to_owned(),
             github_login: login.map(str::to_owned),
+            github_user_id: login.and(request.github_user_id),
             external_id: Some(external_id.to_owned()),
         };
-        if let Err(err) = self
-            .store
+        self.store
             .record_grant(request.target_user_id, request.id, &grant)
             .await
-        {
-            tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_store_failed");
-        }
+            .inspect_err(|err| {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_store_failed");
+            })
     }
 
     async fn deliver_links(&self, request: &Request, results: &[StepResult]) -> StepRecord {
@@ -689,7 +807,13 @@ impl DevAccess {
         }
     }
 
-    async fn revoke_step(&self, request: &Request, key: &str, grant: Option<&Grant>) -> StepRecord {
+    async fn revoke_step(
+        &self,
+        request: &Request,
+        key: &str,
+        grant: Option<&Grant>,
+        login: &Result<Option<String>, ApiError>,
+    ) -> StepRecord {
         if key == STEP_ROLE {
             return match self
                 .discord
@@ -701,11 +825,18 @@ impl DevAccess {
                 .await
             {
                 Ok(()) => ok(key, None, "Rolle entfernt"),
-                Err(err) => failed(key, &format!("Rolle nicht entfernt: {err}")),
+                Err(err) => match self
+                    .discord
+                    .member_roles(self.config.guild_id, request.target_user_id)
+                    .await
+                {
+                    Ok(None) => ok(key, None, "nicht mehr auf dem Server"),
+                    _ => failed(key, &format!("Rolle nicht entfernt: {err}")),
+                },
             };
         }
         if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
-            return self.revoke_github(request, key, repo).await;
+            return self.revoke_github(request, key, repo, login).await;
         }
         if let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) {
             return self.revoke_tailscale(request, key, machine, grant).await;
@@ -713,16 +844,25 @@ impl DevAccess {
         failed(key, "unbekannter Schritt")
     }
 
-    async fn revoke_github(&self, request: &Request, key: &str, repo: &str) -> StepRecord {
+    async fn revoke_github(
+        &self,
+        request: &Request,
+        key: &str,
+        repo: &str,
+        login: &Result<Option<String>, ApiError>,
+    ) -> StepRecord {
         let Some(github) = &self.github else {
             return failed(key, "GitHub-Zugang fehlt");
         };
-        let Some(login) = request.github_login.as_deref() else {
-            return failed(
-                key,
-                "kein GitHub-Name bekannt, bitte die Anfrage mit GitHub-Namen neu schreiben",
-            );
-        };
+        let login =
+            match login {
+                Ok(Some(login)) => login.as_str(),
+                Ok(None) => return failed(
+                    key,
+                    "kein GitHub-Name bekannt, bitte die Anfrage mit GitHub-Namen neu schreiben",
+                ),
+                Err(err) => return failed(key, &err.german()),
+            };
         if let Err(err) = github.remove_collaborator(repo, login).await {
             return failed(key, &err.german());
         }
@@ -743,7 +883,12 @@ impl DevAccess {
                 );
             }
         }
-        self.forget_grant(request, key).await;
+        if self.forget_grant(request, key).await.is_err() {
+            return failed(
+                key,
+                "entfernt, aber nicht gespeichert, bitte erneut versuchen",
+            );
+        }
         ok(key, None, "Zugriff entfernt")
     }
 
@@ -758,7 +903,11 @@ impl DevAccess {
             return failed(key, "Tailscale-Zugang fehlt");
         };
         let Some(invite_id) = grant.and_then(|grant| grant.external_id.as_deref()) else {
-            return ok(key, None, "keine Freigabe gespeichert");
+            return ok(
+                key,
+                None,
+                "keine vom Bot erstellte Freigabe, bitte in Tailscale prüfen",
+            );
         };
         match tailscale.delete_invite(invite_id).await {
             Ok(()) | Err(ApiError::NotFound) => {}
@@ -775,18 +924,22 @@ impl DevAccess {
             Ok(_) => {}
             Err(err) => return failed(key, &format!("Prüfung fehlgeschlagen: {}", err.german())),
         }
-        self.forget_grant(request, key).await;
+        if self.forget_grant(request, key).await.is_err() {
+            return failed(
+                key,
+                "entfernt, aber nicht gespeichert, bitte erneut versuchen",
+            );
+        }
         ok(key, Some(invite_id.to_owned()), "Freigabe entfernt")
     }
 
-    async fn forget_grant(&self, request: &Request, key: &str) {
-        if let Err(err) = self
-            .store
+    async fn forget_grant(&self, request: &Request, key: &str) -> Result<(), String> {
+        self.store
             .revoke_grant(request.target_user_id, request.id, key)
             .await
-        {
-            tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_revoke_store_failed");
-        }
+            .inspect_err(|err| {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_revoke_store_failed");
+            })
     }
 }
 
@@ -794,6 +947,29 @@ impl DevAccess {
 impl InteractionHandler for DevAccess {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         self.handle_click(&interaction).await
+    }
+}
+
+struct Account {
+    login: String,
+    user_id: Option<u64>,
+}
+
+impl Account {
+    fn of<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> Option<Self> {
+        grants.into_iter().find_map(|grant| {
+            grant.github_login.clone().map(|login| Self {
+                login,
+                user_id: grant.github_user_id,
+            })
+        })
+    }
+
+    fn is(&self, user_id: u64, login: &str) -> bool {
+        match self.user_id {
+            Some(stored) => stored == user_id,
+            None => self.login.eq_ignore_ascii_case(login),
+        }
     }
 }
 

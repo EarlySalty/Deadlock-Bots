@@ -50,6 +50,7 @@ impl std::fmt::Debug for TailscaleInvite {
 #[async_trait::async_trait]
 pub trait GithubPort: Send + Sync {
     async fn user(&self, login: &str) -> Result<Option<GithubUser>, ApiError>;
+    async fn login_by_id(&self, user_id: u64) -> Result<Option<String>, ApiError>;
     async fn invite(&self, repo: &str, login: &str) -> Result<GithubInvite, ApiError>;
     async fn remove_collaborator(&self, repo: &str, login: &str) -> Result<(), ApiError>;
     async fn pending_invitations(&self, repo: &str, login: &str) -> Result<Vec<u64>, ApiError>;
@@ -148,6 +149,7 @@ pub struct Request {
     pub requested_by: u64,
     pub target_user_id: u64,
     pub github_login: Option<String>,
+    pub github_user_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +157,7 @@ pub enum Claim {
     Claimed(Request),
     Expired,
     Busy,
+    Superseded,
     Missing,
 }
 
@@ -170,6 +173,7 @@ pub struct StepRecord {
 pub struct Grant {
     pub resource: String,
     pub github_login: Option<String>,
+    pub github_user_id: Option<u64>,
     pub external_id: Option<String>,
 }
 

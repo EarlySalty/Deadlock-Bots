@@ -4839,6 +4839,7 @@ mod privacy_contract_tests {
             ("core.dev_access_requests", "target_user_id"),
             ("core.dev_access_requests", "github_user_id"),
             ("core.dev_access_grants", "target_user_id"),
+            ("core.dev_access_grants", "github_user_id"),
         ] {
             out.insert((relation.to_string(), column.to_string()));
         }
