@@ -37,7 +37,30 @@ const MEMBER: u64 = 900_000_000_000_000_004;
 const UNREACHABLE: u64 = 900_000_000_000_000_006;
 const CUTTER_ROLE: u64 = 800_000_000_000_000_001;
 const MOD_ROLE: u64 = 800_000_000_000_000_002;
-const SESSION_KEY: &[u8] = b"ccs-preview-only-key-not-a-secret";
+fn new_preview_session_key() -> Vec<u8> {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+    .into_bytes()
+}
+
+fn preview_session_key() -> anyhow::Result<Vec<u8>> {
+    session_key_from(std::env::var_os("CCS_PREVIEW_SESSION_KEY"))
+}
+
+fn session_key_from(configured: Option<std::ffi::OsString>) -> anyhow::Result<Vec<u8>> {
+    let Some(configured) = configured else {
+        return Ok(new_preview_session_key());
+    };
+    configured
+        .into_string()
+        .ok()
+        .filter(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(String::into_bytes)
+        .context("CCS_PREVIEW_SESSION_KEY ungültig")
+}
 
 struct Options {
     port: u16,
@@ -442,7 +465,7 @@ async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
         events: events::Bus::new(),
         limiter: auth::Limiter::default(),
         http,
-        session_secret: Some(SESSION_KEY.to_vec()),
+        session_secret: Some(preview_session_key()?),
         internal_token: "ccs-preview".into(),
         vt_key: None,
         assets: assets::Assets::new(),
@@ -508,4 +531,25 @@ pub async fn run() -> anyhow::Result<()> {
 
 pub fn requested() -> bool {
     std::env::args().nth(1).as_deref() == Some("ccs-preview")
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn preview_session_keys_are_fresh_or_exactly_the_configured_one() {
+        let first = session_key_from(None).expect("fresh key");
+        let second = session_key_from(None).expect("fresh key");
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        let configured = "a1".repeat(32);
+        assert_eq!(
+            session_key_from(Some(configured.clone().into())).expect("configured key"),
+            configured.into_bytes()
+        );
+        for invalid in ["", "a1", "not-a-hex-preview-key", &"g".repeat(64)] {
+            assert!(session_key_from(Some(invalid.into())).is_err());
+        }
+    }
 }
