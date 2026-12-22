@@ -233,6 +233,7 @@ pub(super) async fn finish(
         .fetch_optional(&mut *tx)
         .await?;
     let Some(session) = ended else {
+        tx.rollback().await?;
         return find(pool, session_id).await;
     };
     record_end(&mut tx, &session, now).await?;
@@ -242,6 +243,9 @@ pub(super) async fn finish(
 
 pub(super) async fn sweep_expired(pool: &PgPool, now: DateTime<Utc>) -> Result<usize> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM core.agent_access_switch WHERE singleton FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
     let ended: Vec<Session> = sqlx::query_as(end_open_sessions!(
         "expired",
         "COALESCE(expires_at, code_expires_at) <= $1"
