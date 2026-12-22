@@ -10,9 +10,10 @@ fn dynamic_dashboard_html_is_escaped() {
         assert!(html.contains(ESCAPER), "HTML escaper is missing");
     }
 
-    for escaped_sink in ["${esc(repo.name)}"] {
-        assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
-    }
+    assert!(
+        dashboard.contains("${esc(repo.name)}"),
+        "missing ${{esc(repo.name)}}"
+    );
 
     for escaped_sink in [
         "${esc(r.invite_code ?? \"?\")}",
