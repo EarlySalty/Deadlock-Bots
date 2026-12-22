@@ -789,6 +789,7 @@ async fn login_page_and_script_carry_one_strict_policy() {
     for (uri, content_type) in [
         ("/agent-login", "text/html"),
         ("/agent-login/app.js", "javascript"),
+        ("/agent-login/app.css", "text/css"),
     ] {
         let (status, headers, body) = harness.get(uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}");

@@ -16,8 +16,9 @@ use crate::{token, DashboardApp};
 
 const LOGIN_HTML: &str = include_str!("login.html");
 const LOGIN_JS: &str = include_str!("login.js");
-pub(super) const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
-                         base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const LOGIN_CSS: &str = include_str!("login.css");
+pub(super) const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+                         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const REDEEM_ROUTE: &str = "/agent-login/redeem";
 const SESSION_INVALID: &str = "Die Agenten-Sitzung ist abgelaufen oder ungültig.";
 const UNAVAILABLE: &str = "Die Agenten-Sitzung kann gerade nicht geprüft werden.";
@@ -50,6 +51,7 @@ pub(super) fn router() -> Router<DashboardApp> {
     Router::new()
         .route("/agent-login", get(page))
         .route("/agent-login/app.js", get(script))
+        .route("/agent-login/app.css", get(style))
         .route(REDEEM_ROUTE, post(redeem))
         .route("/agent-login/finish", post(finish))
 }
@@ -60,6 +62,10 @@ async fn page(State(app): State<DashboardApp>) -> Response {
 
 async fn script(State(app): State<DashboardApp>) -> Response {
     asset(&app, "text/javascript; charset=utf-8", LOGIN_JS)
+}
+
+async fn style(State(app): State<DashboardApp>) -> Response {
+    asset(&app, "text/css; charset=utf-8", LOGIN_CSS)
 }
 
 fn asset(app: &DashboardApp, content_type: &'static str, body: &'static str) -> Response {
@@ -106,7 +112,7 @@ fn failure(status: StatusCode, error: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "error": error, "message": message })),
+        Json(json!({ "error": error, "message": message, "detail": message })),
     )
         .into_response()
 }
@@ -208,17 +214,15 @@ async fn finish(
     if check_request(&app, &peer, &headers).is_err() {
         return invalid();
     }
-    let mut response = match end_cookie_sessions(&app, &headers).await {
-        Ok(()) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({ "ok": true })),
-        )
-            .into_response(),
-        Err(error) => {
-            tracing::error!(%error, "agent session not ended");
-            unavailable()
-        }
-    };
+    if let Err(error) = end_cookie_sessions(&app, &headers).await {
+        tracing::error!(%error, "agent session not ended");
+        return unavailable();
+    }
+    let mut response = (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ok": true })),
+    )
+        .into_response();
     if let Some((name, value)) = cookie("", 0) {
         response.headers_mut().insert(name, value);
     }
