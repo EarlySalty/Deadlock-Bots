@@ -282,8 +282,9 @@
     window.loadOperatingConfig = () => {
         if (!document.getElementById('operating-config-cards')) return; styles();
         for (const definition of definitions) if (!mounted.has(definition.key)) {
-            const view = mount(definition); mounted.set(definition.key, view); void view.load();
+            const view = mount(definition); mounted.set(definition.key, view); view.first = view.load();
         }
+        return Promise.allSettled([...mounted.values()].map(view => view.first));
     };
     window.addEventListener('beforeunload', event => { if ([...mounted.values()].some(view => view.dirty())) { event.preventDefault(); event.returnValue = ''; } });
     if (location.hash === '#betrieb') window.loadOperatingConfig();

@@ -2208,6 +2208,19 @@
             padding: 24px;
             color: var(--muted);
         }
+        .tab-panel:not(.ready) > * {
+            visibility: hidden;
+            height: 0;
+            min-height: 0;
+            overflow: hidden;
+            margin-block: 0 !important;
+            padding-block: 0 !important;
+            border-block-width: 0 !important;
+        }
+        .tab-loading {
+            padding: 2rem 0;
+            text-align: center;
+        }
         .insights-panel.loading {
             opacity: 0.55;
         }
@@ -2597,6 +2610,7 @@
         </div>
     </header>
     <main id="dashboard-main" tabindex="-1">
+    <p id="tab-loading" class="voice-meta tab-loading" role="status">Wird geladen…</p>
     <div class="tab-panel" data-tab="betrieb">
         <div id="operating-config-cards"></div>
     </div>
@@ -2609,20 +2623,20 @@
                     <button class="reload" id="server-stats-refresh">Neu laden</button>
                 </div>
             </div>
-            <ul id="attention-list" class="attention-list" aria-live="polite"><li class="attention-note">Wird geladen…</li></ul>
+            <ul id="attention-list" class="attention-list" aria-live="polite"></ul>
         </section>
         <section>
             <div class="section-header">
                 <h2>Kennzahlen</h2>
                 <div class="section-actions"><span class="voice-meta" id="server-stats-updated"></span></div>
             </div>
-            <div id="server-stats-summary" class="grid"><p class="voice-meta">Wird geladen…</p></div>
+            <div id="server-stats-summary" class="grid"></div>
         </section>
     </div>
 
     <div class="tab-panel" data-tab="clips">
         <section>
-            <div id="clips-counts" class="clips-counts" aria-live="polite"><p class="voice-meta">Wird geladen…</p></div>
+            <div id="clips-counts" class="clips-counts" aria-live="polite"></div>
             <div class="btn-row">
                 <a class="button-link" href="https://deutsche-deadlock-community.de/community-clips/studio">Studio öffnen</a>
                 <button class="reload" id="clips-refresh">Neu laden</button>
@@ -2666,7 +2680,7 @@
         </section>
 
         <section>
-            <div class="section-header"><h2>Wer spielt mit wem?</h2><div class="section-actions"><button class="reload" id="co-network-refresh">Neu laden</button><span class="voice-meta" id="co-network-meta" aria-live="polite">Wird geladen…</span></div></div>
+            <div class="section-header"><h2>Wer spielt mit wem?</h2><div class="section-actions"><button class="reload" id="co-network-refresh">Neu laden</button><span class="voice-meta" id="co-network-meta" aria-live="polite"></span></div></div>
             <p class="voice-meta">Gemeinsame Zeit im selben Sprachkanal. Wähle oben ein Mitglied, um nur dessen Mitspieler zu sehen. Wer gerade im Voice ist, zählt erst nach dem Verlassen.</p>
             <div class="filter-row"><label for="co-network-range">Zeitraum <select id="co-network-range"><option value="7">7 Tage</option><option value="30" selected>30 Tage</option><option value="90">90 Tage</option></select></label><span id="co-network-generated" class="voice-meta"></span></div>
             <div id="co-network-list" class="coplayer-list"></div>
@@ -2853,7 +2867,7 @@
             </div>
 
             <div id="scrim-message" class="scrim-message" role="status" aria-live="polite"></div>
-            <p id="scrim-operational-state" class="voice-meta" role="status">Betrieb wird geprüft…</p><div class="scrim-grid">
+            <p id="scrim-operational-state" class="voice-meta" role="status"></p><div class="scrim-grid">
                 <details class="card scrim-block-card">
                     <summary>Terminabfrage erstellen</summary>
                     <form class="scrim-form" id="scrim-block-form">
@@ -3156,7 +3170,7 @@
             </form>
 
             <div class="audit-status">
-                <span id="audit-summary">Daten werden geladen.</span>
+                <span id="audit-summary"></span>
                 <span id="audit-noise-hint" class="audit-noise"></span>
             </div>
 
@@ -3204,8 +3218,8 @@
                 </div>
                 <div class="brain-knowledge-status" aria-labelledby="brain-knowledge-heading">
                     <h4 id="brain-knowledge-heading">Öffentliches Antwortwissen</h4>
-                    <p id="brain-knowledge-summary" role="status">Prüfstand wird geladen …</p>
-                    <section aria-labelledby="brain-game-heading"><h5 id="brain-game-heading">Spielwissen</h5><p id="brain-game-summary" role="status">Quellenstand wird geladen …</p><div id="brain-game-sources"></div></section>
+                    <p id="brain-knowledge-summary" role="status"></p>
+                    <section aria-labelledby="brain-game-heading"><h5 id="brain-game-heading">Spielwissen</h5><p id="brain-game-summary" role="status"></p><div id="brain-game-sources"></div></section>
                     <details><summary>Quellen, Prüfstand und offene Lücken</summary>
                         <p id="brain-knowledge-stamp"></p>
                         <div id="brain-knowledge-repositories"></div>
@@ -3236,12 +3250,12 @@
         </section>
         <section class="brain-evaluation">
             <h2>Was bringt es bisher?</h2>
-            <h3 id="brain-verdict">Wird geladen…</h3>
+            <h3 id="brain-verdict"></h3>
             <p id="brain-evaluation-note" class="voice-meta"></p>
             <div id="brain-effectiveness" class="grid"></div>
             <details class="group"><summary><h3>Letzter Wochenbericht</h3></summary>
-                <p class="voice-meta" id="brain-report-period">Wird geladen…</p>
-                <pre class="brain-pre" id="brain-report-text">Wird geladen…</pre>
+                <p class="voice-meta" id="brain-report-period"></p>
+                <pre class="brain-pre" id="brain-report-text"></pre>
             </details>
             <details class="group brain-technical"><summary><h3>Entscheidungen im Detail</h3></summary>
                 <p class="voice-meta">So hat das Zweitgehirn in dieser Woche entschieden, je Quelle.</p>
@@ -3349,7 +3363,7 @@
       <button class="reload" id="insights-refreshInsights">Neu laden</button>
   </div>
   <section id="insights-original-insights"><h2>Zahlen von Discord</h2>
-    <div id="insights-importStatus" class="insights-import-status" aria-live="polite">Importstand wird geladen…</div>
+    <div id="insights-importStatus" class="insights-import-status" aria-live="polite"></div>
     <p class="hint">Der Verlauf zeigt die Werte, die Discord selbst liefert.</p>
     <div class="controls"><div><label for="insights-importMetric">Kennzahl</label><select id="insights-importMetric"></select></div></div>
     <div class="chart-wrap tall"><canvas id="insights-importedChart" role="img" aria-label="Verlauf der ausgewählten Discord-Kennzahl"></canvas></div>
@@ -3444,7 +3458,7 @@
     <p class="hint">Anteil der neuen Mitglieder, die noch am selben Tag geschrieben haben oder im Voice waren. Ein Tag zählt nach UTC.</p>
     <div class="card">
       <div class="chart-wrap tall"><canvas id="insights-activationChart"></canvas></div>
-      <p id="insights-activation-counts" class="note rate-counts" aria-live="polite">Anzahlen werden geladen…</p>
+      <p id="insights-activation-counts" class="note rate-counts" aria-live="polite"></p>
       <details><summary>Zahlen je Zeitraum</summary><div id="insights-activation-values" class="rate-values table-box"></div></details>
     </div>
   </section>
@@ -3454,7 +3468,7 @@
     <p class="hint">Neue Mitglieder, die in der Woche nach dem Beitritt wieder geschrieben haben oder im Voice waren (Montag bis Sonntag, UTC). Nur online sein zählt nicht.</p>
     <div class="card">
       <div class="chart-wrap tall"><canvas id="insights-retentionChart"></canvas></div>
-      <p id="insights-retention-counts" class="note rate-counts" aria-live="polite">Anzahlen werden geladen…</p>
+      <p id="insights-retention-counts" class="note rate-counts" aria-live="polite"></p>
       <details><summary>Zahlen je Beitrittswoche</summary><div id="insights-retention-values" class="rate-values table-box"></div></details>
     </div>
   </section>
@@ -3797,6 +3811,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     const AGENT_EXIT_URL = 'https://deutsche-deadlock-community.de/agent-login';
+    const REQUEST_TIMEOUT_MS = 30000;
     const activePollers = [];
     const agentFailures = new Map();
     const agentRetryTimers = new Map();
@@ -3901,6 +3916,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function germanFetchError(error) {
         if (error && error.name === 'TypeError') return new Error('Keine Verbindung zum Server. Bitte versuche es erneut.');
         if (error && error.name === 'SyntaxError') return new Error('Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.');
+        if (error && error.name === 'TimeoutError') return new Error('Der Server antwortet nicht. Bitte versuche es erneut.');
         return error;
     }
 
@@ -4106,7 +4122,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 poller.schedule();
             },
             runNow() {
-                void poller.tick();
+                return poller.tick();
             },
         };
         activePollers.push(poller);
@@ -4122,7 +4138,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     let authReady = null;
 
     async function requestAuth() {
-        const response = await fetch('/api/auth/me', { credentials: 'same-origin' }).catch(rethrowFetchError);
+        const response = await fetch('/api/auth/me', { credentials: 'same-origin', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(rethrowFetchError);
         const rejection = await readAgentRejection(response);
         if (rejection) throw rejection;
         if (!response.ok) throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
@@ -4198,7 +4214,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
         if (!isRead) await ensureAuth();
-        const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
+        const signal = options.signal || (isRead ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined);
+        const response = await fetch(url, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
@@ -6315,7 +6332,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function loadScrimsRun(isCurrent) {
         if (!scrimMatchRows) return false;
-        loadScrimRuntimeControl();
+        const runtime = loadScrimRuntimeControl();
         try {
             const [data, defaults] = await loadTogether([
                 fetchJSON('/api/scrims'),
@@ -6354,6 +6371,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setScrimMessage(err && err.isAgentRejection ? err.message : `Scrims konnten nicht geladen werden${err.message ? `: ${err.message}` : ''}`, 'error');
             handleLoadError('/api/scrims:page', err, loadScrims);
             return false;
+        } finally {
+            await runtime;
         }
     }
 
@@ -8522,8 +8541,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         if (collectBtn) collectBtn.addEventListener('click', () => load(true));
 
         window.loadRepoActivity = function () {
-            if (!data) load(false);
-            else renderAll();
+            if (!data) return load(false);
+            renderAll();
+            return null;
         };
     })();
 
@@ -8728,10 +8748,10 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         });
         more.addEventListener('click', () => load(false));
         window.loadAuditLog = function() {
-            if (initialized) return;
+            if (initialized) return null;
             initialized = true;
             setDefaultDates();
-            load(true);
+            return load(true);
         };
     })();
 
@@ -8921,10 +8941,11 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         });
 
         window.loadBrain = function() {
-            window.loadVisualBrain?.();
-            if (initialized) return;
+            const map = window.loadVisualBrain?.();
+            if (!window.loadVisualBrain) document.getElementById('brain-map-status').textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
+            if (initialized) return map;
             initialized = true;
-            loadOverview();
+            return Promise.allSettled([map, loadOverview()]);
         };
     })();
 
@@ -8955,7 +8976,7 @@ function renderChart(id, config) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { credentials: "same-origin" }).catch(rethrowFetchError);
+  const res = await fetch(url, { credentials: "same-origin", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(rethrowFetchError);
   const rejection = await readAgentRejection(res);
   if (rejection) throw rejection;
   if (res.status === 401) {
@@ -9633,7 +9654,7 @@ for (const id of ["insights-interval", "insights-from", "insights-to", "insights
 }
 wireImport();
 let initialized = false;
-window.loadInsights = () => { if (!initialized) { initialized = true; loadAll(); } else { Object.values(charts).forEach(chart => chart.resize()); } };
+window.loadInsights = () => { if (!initialized) { initialized = true; return loadAll(); } Object.values(charts).forEach(chart => chart.resize()); return null; };
 document.getElementById("insights-refreshInsights").addEventListener("click", loadAll);
 
 })();
@@ -9666,6 +9687,40 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
                 setMobileMenuOpen(!mobileMenu.classList.contains('open'));
             });
         }
+        const tabLoading = document.getElementById('tab-loading');
+        const firstLoads = new Map();
+        const scriptsReady = new Promise(resolve => {
+            if (document.readyState !== 'loading') { resolve(); return; }
+            document.addEventListener('DOMContentLoaded', resolve, { once: true });
+            setTimeout(resolve, REQUEST_TIMEOUT_MS);
+        });
+        function showTabState() {
+            tabLoading.hidden = Boolean(document.querySelector('.tab-panel.active.ready'));
+        }
+        function reveal(panel) {
+            panel.classList.add('ready');
+            showTabState();
+        }
+        function loadSettings() {
+            return scriptsReady.then(() => {
+                if (window.loadOperatingConfig) return window.loadOperatingConfig();
+                document.getElementById('operating-config-cards').textContent = 'Die Einstellungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+                return null;
+            });
+        }
+        function startLoads(target) {
+            if (target === 'overview') return [attentionPoller.runNow(), serverStatsFirst];
+            if (target === 'clips') return [clipsPoller.runNow()];
+            if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStatsFirst];
+            if (target === 'insights') return [window.loadInsights?.(), serverStatsFirst, userRetentionFirst, leaveSurveysFirst];
+            if (target === 'entwicklung') return [window.loadRepoActivity?.()];
+            if (target === 'deadlock') return [loadDeadlockHeroes(), loadReactionRoles()];
+            if (target === 'scrims') return [loadScrims()];
+            if (target === 'audit') return [window.loadAuditLog?.()];
+            if (target === 'betrieb') return [loadSettings()];
+            if (target === 'brain') return [scriptsReady.then(() => window.loadBrain?.())];
+            return [];
+        }
         function activate(target, updateHash = true) {
             const button = buttons.find(item => item.dataset.tab === target) || buttons[0];
             target = button.dataset.tab;
@@ -9677,16 +9732,10 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             setMobileMenuOpen(false);
             document.title = button.textContent + ' · Discord-Verwaltung';
             if (updateHash && location.hash !== '#' + target) history.pushState(null,'','#'+target);
-            if (target === 'overview') attentionPoller.runNow();
-            if (target === 'clips') clipsPoller.runNow();
-            if (target === 'activity') { loadVoiceHistory(); loadCoNetwork(); }
-            if (target === 'insights') window.loadInsights?.();
-            if (target === 'entwicklung') window.loadRepoActivity?.();
-            if (target === 'deadlock') { loadDeadlockHeroes(); loadReactionRoles(); }
-            if (target === 'scrims') loadScrims();
-            if (target === 'audit') window.loadAuditLog?.();
-            if (target === 'betrieb') window.loadOperatingConfig?.();
-            if (target === 'brain') window.loadBrain?.();
+            const panel = panels.find(item => item.dataset.tab === target);
+            const started = startLoads(target);
+            if (!firstLoads.has(target)) firstLoads.set(target, Promise.allSettled(started).then(() => reveal(panel)));
+            showTabState();
         }
         buttons.forEach(button => button.addEventListener('click', () => activate(button.dataset.tab)));
         window.addEventListener('hashchange', () => {
@@ -9710,9 +9759,9 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
     voiceHistoryPoller.schedule();
     const userRetentionPoller = createPoller(loadUserRetention, 60000);
-    userRetentionPoller.runNow();
+    const userRetentionFirst = userRetentionPoller.runNow();
     const leaveSurveysPoller = createPoller(loadLeaveSurveys, 60000);
-    leaveSurveysPoller.runNow();
+    const leaveSurveysFirst = leaveSurveysPoller.runNow();
     const coNetworkPoller = createPoller(loadCoNetwork, 120000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/co-player-network'));
     coNetworkPoller.schedule();
     clearReactionRoleForm();
@@ -9728,7 +9777,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     });
 
     const serverStatsPoller = createPoller(loadServerStats, 60000);
-    serverStatsPoller.runNow();
+    const serverStatsFirst = serverStatsPoller.runNow();
 
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {

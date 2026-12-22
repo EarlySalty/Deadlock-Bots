@@ -184,8 +184,8 @@ function richPayload(url) {
     if (uri.pathname === '/api/insights/top-invites') return {live:{top_invites:[{invite_code:'MrkEinladung',label:'MrkEinladung',joins:n,uses:n}]}};
     return payload(url);
 }
-function loadPage(mode = 'ok') {
-    const page = {mode, errors:[], timers:new Map(), charts:[]};
+function loadPage(mode = 'ok', hang = null) {
+    const page = {mode, errors:[], timers:new Map(), charts:[], aborts:[], held:[], hang, hold:null};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
@@ -206,8 +206,15 @@ function loadPage(mode = 'ok') {
             window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
             window.Chart = class { constructor(canvas,config) {this.canvas=canvas.canvas||canvas;this.data=config.data;this.options=config.options;page.charts.push(this);} destroy(){this.destroyed=true;} resize(){} update(){} };
             window.Chart.defaults={};
+            window.AbortSignal.timeout = () => {
+                const controller = new window.AbortController();
+                page.aborts.push(() => controller.abort(new window.DOMException('timeout','TimeoutError')));
+                return controller.signal;
+            };
             window.fetch = async function(url,options={}) {
                 const uri = new URL(url,'https://admin.example.test');
+                if (page.hang === uri.pathname) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+                if (page.hold === uri.pathname) return new Promise(resolve => page.held.push(body => resolve({ok:true,status:200,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}})));
                 const auth = uri.pathname === '/api/auth/me';
                 const mode = auth ? 'ok' : page.mode;
                 const status = {ok:200,denied:403,down:503,agent:503}[mode];
@@ -276,6 +283,7 @@ async function sweepEveryView() {
             await wait(250);
             panel = await openTab(cold, name);
             check(() => assertCleared(cold, panel, name+'/'+failure+' on first load'));
+            check(() => assertShown(cold, panel, name+'/'+failure+' on first load'));
             if (failure === 'agent') {
                 cold.mode = 'ok';
                 for (let round = 0; round < 3; round++) {
@@ -291,7 +299,102 @@ async function sweepEveryView() {
         }
     }
     assert.deepEqual(problems, []);
-    return tabs.length;
+    return scripted.length;
+}
+function assertShown(page, panel, label) {
+    assert.ok(panel.classList.contains('ready'), label+': a failed part never keeps the tab hidden');
+    assert.ok(page.dom.window.document.getElementById('tab-loading').hidden, label+': the loading state is gone');
+}
+async function checkTabGate() {
+    const page = loadPage('ok', '/api/server-stats');
+    const {document} = page.dom.window;
+    const panel = name => document.querySelector('.tab-panel[data-tab="'+name+'"]');
+    const open = async name => { document.querySelector('.tab-btn[data-tab="'+name+'"]').click(); await wait(40); };
+    await wait(50);
+    await open('overview');
+    assert.ok(!panel('overview').classList.contains('ready'), 'the overview waits for its slowest first load');
+    assert.ok(!document.getElementById('tab-loading').hidden, 'one loading state stands for the whole tab');
+    assert.equal(document.querySelectorAll('#tab-loading').length, 1);
+    assert.doesNotMatch(panel('overview').textContent, LOADING, 'no part announces its own loading inside a waiting tab');
+    await open('clips');
+    assertShown(page, panel('clips'), 'clips beside a waiting overview');
+    await open('overview');
+    assert.ok(!panel('overview').classList.contains('ready') && !document.getElementById('tab-loading').hidden, 'a tab change does not reveal an unfinished tab');
+    for (const abort of page.aborts.splice(0)) abort();
+    await wait(60);
+    assertShown(page, panel('overview'), 'overview after the timeout');
+    assert.match(panel('overview').textContent, /Die Kennzahlen konnten nicht geladen werden/, 'the hanging part names its failure');
+    page.hang = null;
+    page.hold = '/api/server-stats';
+    document.getElementById('server-stats-refresh').click();
+    await wait(30);
+    assertShown(page, panel('overview'), 'a later refresh keeps the tab visible');
+    assert.deepEqual(page.errors, [], 'tab gate: no script errors');
+    page.dom.window.close();
+}
+async function checkStaleAnswers() {
+    const page = loadPage();
+    const {document, Event} = page.dom.window;
+    const click = async id => { document.getElementById(id).click(); await wait(20); };
+    const entries = name => ({entries:[{occurred_at:'2026-09-07T18:00:00Z',action_name:name,actor:null,target:null,changes:[],options:{}}],total:2,noise_hidden:0});
+    await wait(50);
+    document.querySelector('.tab-btn[data-tab="audit"]').click();
+    await wait(60);
+    page.hold = '/api/audit-log';
+    await click('audit-more');
+    document.getElementById('audit-filters').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+    await wait(20);
+    const [page2, filtered] = page.held.splice(0);
+    filtered(entries('NeuerFilter'));
+    await wait(30);
+    page2(entries('AltesBlaettern'));
+    await wait(30);
+    const audit = document.getElementById('audit-entries').textContent;
+    assert.match(audit, /NeuerFilter/, 'the newest audit answer is shown');
+    assert.doesNotMatch(audit, /AltesBlaettern/, 'an older page never lands in a newer filter');
+    assert.match(document.getElementById('audit-summary').textContent, /^1 von 2/, 'paging counters follow the newest answer');
+    page.hold = null;
+    document.querySelector('.tab-btn[data-tab="deadlock"]').click();
+    await wait(60);
+    const mapping = name => [{id:1,message_id:'1500000000000000001',source_channel_id:ID_A,source_channel_name:name,emoji:'✅',role_id:ID_B,role_name:name,dm_text:'',active:true}];
+    page.hold = '/api/reaction-roles';
+    page.dom.window.eval('loadReactionRoles(); loadReactionRoles();');
+    await wait(20);
+    const [slow, fast] = page.held.splice(0);
+    fast(mapping('NeuerStand'));
+    await wait(30);
+    slow(mapping('AlterStand'));
+    await wait(30);
+    const roles = document.getElementById('reaction-role-rows').textContent;
+    assert.match(roles, /NeuerStand/);
+    assert.doesNotMatch(roles, /AlterStand/, 'a slow first answer never overwrites a fast second one');
+    assert.deepEqual(page.errors, [], 'stale answers: no script errors');
+    page.dom.window.close();
+}
+async function checkWording() {
+    const page = loadPage();
+    await wait(50);
+    const {document} = page.dom.window;
+    const run = source => page.dom.window.eval(source);
+    const first = run("unknownLabel('Unbekannter Grund','x_one')");
+    assert.notEqual(first, run("unknownLabel('Unbekannter Grund','x_two')"), 'two unknown codes stay distinguishable');
+    assert.equal(run("unknownLabel('Unbekannter Grund','x_one')"), first, 'one code keeps its label');
+    assert.equal(run("unknownLabel('Unbekannter Grund', null)"), 'Unbekannter Grund');
+    assert.equal(run("unknownLabel('Unbekannter Grund', '')"), 'Unbekannter Grund');
+    assert.doesNotMatch(first, /x_one/, 'an internal code is not printed');
+    assert.equal(run("leaveReasonLabel('')"), 'Kein Grund angegeben');
+    document.querySelector('.tab-btn[data-tab="audit"]').click();
+    await wait(60);
+    page.hold = '/api/audit-log';
+    document.getElementById('audit-filters').dispatchEvent(new page.dom.window.Event('submit',{bubbles:true,cancelable:true}));
+    await wait(20);
+    const image = (old_value,new_value) => ({key:'avatar_hash',old_value,new_value});
+    page.held.splice(0)[0]({total:1,noise_hidden:0,entries:[{occurred_at:'2026-09-07T18:00:00Z',action_name:'Server geändert',actor:null,target:null,options:{},changes:[image(null,'b'),image('a',null),image('a','b'),{key:'name',old_value:'gleich',new_value:'gleich'}]}]});
+    await wait(30);
+    const changes = document.getElementById('audit-entries').textContent;
+    for (const text of ['Bild hinzugefügt','Bild entfernt','Bild ersetzt','unverändert gleich']) assert.ok(changes.includes(text), 'audit names the change: '+text);
+    assert.doesNotMatch(changes, /Bild → Bild|gleich → gleich/);
+    page.dom.window.close();
 }
 const virtualConsole = new VirtualConsole();
 virtualConsole.on('jsdomError', error => errors.push(error.message));
@@ -510,7 +613,10 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.deepEqual(errors,[],'no unhandled DOM/script errors');
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
+    await checkTabGate();
+    await checkStaleAnswers();
+    await checkWording();
     const tabCount = await sweepEveryView();
-    console.log('PASS: every one of the '+tabCount+' tabs after rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    console.log('PASS: tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});

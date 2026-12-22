@@ -722,8 +722,6 @@
         statusController?.abort();
         const summary=byId('brain-knowledge-summary'), stamp=byId('brain-knowledge-stamp');
         const repositories=byId('brain-knowledge-repositories'), gaps=byId('brain-knowledge-gaps');
-        summary.textContent='Prüfstand wird geladen …';stamp.textContent='';repositories.replaceChildren();gaps.replaceChildren();
-        byId('brain-game-summary').textContent='Quellenstand wird geladen …';byId('brain-game-sources').replaceChildren();
         const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),10000);
         statusController=controller;
         try {
@@ -739,6 +737,7 @@
             if(generation!==statusGeneration) return;
             if(status.schema_version!==1 || !status.totals || !Array.isArray(status.repositories) || !Array.isArray(status.gaps)) throw new Error('invalid');
             const totals=status.totals;
+            repositories.replaceChildren();gaps.replaceChildren();
             renderGameStatus(status.game_snapshot);
             summary.textContent=totals.public_documents+' öffentliche Dokumente · '+totals.verified_documents+' sachlich geprüft · '+totals.pending_review+' noch zu prüfen · '+totals.excluded_documents+' ausgeschlossen.';
             const generated=new Date(status.generated_at);
@@ -759,10 +758,17 @@
         finally {clearTimeout(timer);}
     }
 
-    async function load(force = false) {
-        if (loading || (graph && !force)) return;
+    let loadRun = null;
+
+    function load(force = false) {
+        if (loading || (graph && !force)) return loadRun;
+        loadRun = loadMap();
+        return loadRun;
+    }
+
+    async function loadMap() {
         loading = true;
-        void loadKnowledgeStatus();
+        const knowledge = loadKnowledgeStatus();
         ui.error.hidden = true;
         ui.status.textContent = 'Wissenskarte wird geladen …';
         byId('brain-map-reload').disabled = true;
@@ -812,6 +818,7 @@
             loading = false;
             byId('brain-map-reload').disabled = false;
         }
+        await knowledge;
     }
 
     ui.search.addEventListener('input', () => {

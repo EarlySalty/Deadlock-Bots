@@ -93,6 +93,7 @@ function createPage() {
     const context = {
         console: { error() {} },
         AbortController,
+        AbortSignal,
         FormData: class { append() {} },
         nf: { format: String },
         esc: String,
