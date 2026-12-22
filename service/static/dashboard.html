@@ -3953,9 +3953,23 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     let lastAuthInfo = null;
     let agentInvalidMessage = null;
     let agentRefusalSeen = false;
+    let authRefusal = null;
+    let authGeneration = 0;
+    let authLatest = null;
+    let authChecking = false;
+    let authRecheckTimer = null;
+    let authRecheckAttempts = 0;
 
     function agentFailureKey(url) {
         return String(url || '').split(/[?#]/)[0] || String(url || '');
+    }
+
+    function agentWriteKey(method, url) {
+        return `${method} ${agentFailureKey(url)}`;
+    }
+
+    function isAgentWriteKey(key) {
+        return !key.startsWith('/');
     }
 
     function hasAgentFailure(key) {
@@ -4076,14 +4090,44 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
     }
 
-    function retryUnknownAuth() {
-        if (agentRetryTimers.has('/api/auth/me')) return;
-        scheduleAgentRetry('/api/auth/me', () => ensureAuth(true).catch(() => {}));
+    function isAgentInvalid(error) {
+        return error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
+    }
+
+    function isAgentUnavailable(error) {
+        return error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
+    }
+
+    function isTemporaryAuthFailure(error) {
+        if (error.isAgentRejection) return isAgentUnavailable(error) || isTemporaryStatus(error.agentStatus);
+        return isTemporaryStatus(error.status);
+    }
+
+    function needsAuthRecheck() {
+        if (agentInvalidMessage) return false;
+        if ([...agentFailures.keys()].some(isAgentWriteKey)) return true;
+        if (authRefusal) return isTemporaryAuthFailure(authRefusal);
+        return agentRefusalSeen && !lastAuthInfo;
+    }
+
+    function stopAuthRecheck() {
+        clearTimeout(authRecheckTimer);
+        authRecheckTimer = null;
+    }
+
+    function superviseAuth() {
+        if (authChecking || authRecheckTimer !== null || !needsAuthRecheck()) return;
+        authRecheckTimer = setTimeout(() => {
+            authRecheckTimer = null;
+            authRecheckAttempts += 1;
+            ensureAuth(true).catch(() => {});
+        }, Math.min(5000 * 2 ** authRecheckAttempts, 300000));
     }
 
     function syncAgentHeader() {
         const activeMessage = agentInvalidMessage
-            || (agentFailures.size > 0 ? [...agentFailures.values()].pop().message : null);
+            || (agentFailures.size > 0 ? [...agentFailures.values()].pop().message : null)
+            || (authRefusal ? authRefusal.message : null);
         if (activeMessage) {
             showAgentHeaderMessage(activeMessage);
             return;
@@ -4094,7 +4138,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         if (agentRefusalSeen) {
             showAgentHeaderMessage('Anmeldung noch nicht geprüft');
-            retryUnknownAuth();
         }
     }
 
@@ -4110,20 +4153,20 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function notifyAgentRejection(error, key = null, retryTask = null) {
         if (!error || !error.isAgentRejection) return;
         agentRefusalSeen = true;
-        const invalid = error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
-        const unavailable = error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
         const normalizedKey = key ? agentFailureKey(key) : null;
-        if (invalid) {
+        if (isAgentInvalid(error)) {
             authReady = null;
             csrfToken = '';
             agentInvalidMessage = error.message;
             stopAllPollers();
             stopAllAgentRetries();
+            stopAuthRecheck();
             syncAgentHeader();
             return;
         }
-        if (!unavailable) {
+        if (!isAgentUnavailable(error)) {
             if (normalizedKey) clearAgentRejection(normalizedKey);
+            superviseAuth();
             return;
         }
         const recordKey = normalizedKey || '__agent_unavailable__';
@@ -4132,6 +4175,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             scheduleAgentRetry(recordKey, retryTask);
         }
         syncAgentHeader();
+        superviseAuth();
     }
 
     function createPoller(task, baseMs, activeCheck = null) {
@@ -4192,44 +4236,91 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     window.clearAgentRejection = clearAgentRejection;
     window.settleAgentRejection = settleAgentRejection;
     window.handleLoadError = handleLoadError;
-    window.refreshAgentAuth = () => ensureAuth(true).catch(() => {});
 
     let authReady = null;
-    async function ensureAuth(force = false) {
-        if (force) authReady = null;
-        if (!authReady) {
-            authReady = (async () => {
-                const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
-                const rejection = await readAgentRejection(response);
-                if (rejection) {
-                    notifyAgentRejection(rejection, '/api/auth/me', () => ensureAuth(true).catch(() => {}));
-                    throw rejection;
-                }
-                if (!response.ok) {
-                    if (!isTemporaryStatus(response.status)) renderAuth({});
-                    settleAgentRejection('/api/auth/me', response.status);
-                    throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
-                }
-                const info = await response.json();
-                renderAuth(info);
-                clearAgentRejection('/api/auth/me');
-                if (info.mode !== 'agent' && (!info.authenticated || !csrfToken)) throw new Error('Für Änderungen ist eine gültige Discord-Anmeldung nötig.');
-                return info;
-            })().catch(error => { authReady = null; throw error; });
+
+    async function requestAuth() {
+        const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
+        const rejection = await readAgentRejection(response);
+        if (rejection) throw rejection;
+        if (!response.ok) throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
+        const info = await response.json();
+        if (!info || typeof info !== 'object' || Array.isArray(info)) throw new Error('Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
+        return info;
+    }
+
+    function settleAuth(info, refusal = null) {
+        stopAuthRecheck();
+        authRecheckAttempts = 0;
+        authRefusal = refusal;
+        lastAuthInfo = info;
+        csrfToken = info && info.csrf_token ? String(info.csrf_token) : '';
+        for (const key of [...agentFailures.keys()]) {
+            if (isAgentWriteKey(key)) agentFailures.delete(key);
+        }
+    }
+
+    function applyAuthFailure(error) {
+        if (error.isAgentRejection) {
+            agentRefusalSeen = true;
+            if (isAgentInvalid(error)) {
+                notifyAgentRejection(error);
+                return;
+            }
+        }
+        if (!isTemporaryAuthFailure(error)) {
+            if (error.isAgentRejection) settleAuth(null, error);
+            else settleAuth({});
+        } else if (error.isAgentRejection) {
+            authRefusal = error;
+        }
+        if (agentRefusalSeen) syncAgentHeader();
+        superviseAuth();
+    }
+
+    async function checkAuth(generation) {
+        let info;
+        try {
+            info = await requestAuth();
+        } catch (error) {
+            if (generation !== authGeneration) return authLatest;
+            authChecking = false;
+            authReady = null;
+            applyAuthFailure(error);
+            throw error;
+        }
+        if (generation !== authGeneration) return authLatest;
+        authChecking = false;
+        settleAuth(info);
+        syncAgentHeader();
+        if (info.mode !== 'agent' && (!info.authenticated || !csrfToken)) {
+            authReady = null;
+            throw new Error('Für Änderungen ist eine gültige Discord-Anmeldung nötig.');
+        }
+        return info;
+    }
+
+    function ensureAuth(force = false) {
+        if (force || !authReady) {
+            stopAuthRecheck();
+            authChecking = true;
+            authGeneration += 1;
+            authLatest = checkAuth(authGeneration);
+            authReady = authLatest;
         }
         return authReady;
     }
+
     async function fetchJSON(url, { trackAgentFailure = true, ...options } = {}) {
         const method = String(options.method || 'GET').toUpperCase();
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
-        const failureKey = isRead ? agentFailureKey(url) : '/api/auth/me';
-        const retryTask = isRead ? null : () => ensureAuth(true).catch(() => {});
+        const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
         if (!isRead) await ensureAuth();
         const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } });
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
-                if (trackAgentFailure || rejection.agentStatus === 401) notifyAgentRejection(rejection, failureKey, retryTask);
+                if (trackAgentFailure || rejection.agentStatus === 401) notifyAgentRejection(rejection, failureKey);
                 throw rejection;
             }
             if (trackAgentFailure) settleAgentRejection(failureKey, response.status);
@@ -6644,11 +6735,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
 
 
-    function renderAuth(info = {}) {
-        csrfToken = info && info.csrf_token ? String(info.csrf_token) : '';
-        lastAuthInfo = info;
-        syncAgentHeader();
-    }
 
 
 
@@ -8979,9 +9065,10 @@ async function uploadCsvs(files) {
     });
     const rejection = await readAgentRejection(res);
     if (rejection) {
-      notifyAgentRejection(rejection, '/api/auth/me', () => ensureAuth(true).catch(() => {}));
+      notifyAgentRejection(rejection, 'POST /api/insights/import');
       throw rejection;
     }
+    settleAgentRejection('POST /api/insights/import', res.status);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const headers = data.details?.headers ? `<br>Gefundene Spalten: <code>${esc(data.details.headers.join(", "))}</code>` : "";

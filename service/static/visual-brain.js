@@ -246,11 +246,13 @@
                 signal: controller.signal
             });
             if (!response.ok) {
-                const rejection = await readAgentError(response, '/api/auth/me', () => window.refreshAgentAuth?.());
+                const rejection = await readAgentError(response, 'POST /api/brain/retrieve');
                 if (rejection) throw rejection;
+                window.settleAgentRejection?.('POST /api/brain/retrieve', response.status);
                 throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
             }
             const data = await response.json();
+            window.clearAgentRejection?.('POST /api/brain/retrieve');
             if (!Array.isArray(data.evidence) || !['ready', 'no_evidence'].includes(data.status)) {
                 throw new Error('Die Wissenssuche hat eine ungültige Antwort geliefert.');
             }
