@@ -203,10 +203,17 @@ impl CoachingRequests {
     }
 
     pub(super) async fn onboard_new_coach(&self, user_id: u64) -> Result<(), String> {
-        if user_id == OWNER_EXCLUDE_ID
-            || self.port.future_only_delivery_required()
-            || future_only_active(&self.pool).await?
-        {
+        if user_id == OWNER_EXCLUDE_ID {
+            return Ok(());
+        }
+        if future_only_active(&self.pool).await? {
+            return self.onboard_after_launch_anchor(user_id).await;
+        }
+        if self.port.future_only_delivery_required() {
+            tracing::warn!(
+                user_id,
+                "Coach-Onboarding übersprungen: Future-only-Marker fehlt"
+            );
             return Ok(());
         }
         let armed = self.launch_step_done(ONBOARDING_SEED_STEP).await?;
@@ -217,6 +224,27 @@ impl CoachingRequests {
         if !armed || self.held_before_launch(user_id).await? {
             return Ok(());
         }
+        self.send_welcome(user_id).await
+    }
+
+    async fn onboard_after_launch_anchor(&self, user_id: u64) -> Result<(), String> {
+        let gained_at = self.now();
+        let after_anchor: bool = sqlx::query_scalar(&format!(
+            "SELECT COALESCE({}, FALSE)",
+            after_launch_sql("$1::timestamptz")
+        ))
+        .bind(gained_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if !after_anchor {
+            tracing::warn!(
+                user_id,
+                "Coach-Onboarding übersprungen: Rollenvergabe liegt vor dem Launch-Anker"
+            );
+            return Ok(());
+        }
+        self.ensure_onboarding_row(user_id, gained_at).await?;
         self.send_welcome(user_id).await
     }
 
@@ -292,6 +320,12 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)
             .await;
+        if outcome == Ok(DmOutcome::Suppressed) {
+            tracing::warn!(
+                user_id,
+                "Coach-Begrüßung nicht zugestellt: Empfängerpolitik sperrt die DM"
+            );
+        }
         let update = match outcome {
             Ok(DmOutcome::Sent) => None,
             Ok(DmOutcome::Closed) => Some(

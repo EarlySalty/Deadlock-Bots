@@ -44,7 +44,7 @@ async fn seed_session(db: &TestDb, id: &str, coach_id: u64, link_sent_at: DateTi
     .expect("seed session");
 }
 
-type DateTime = chrono::DateTime<chrono::Utc>;
+pub(super) type DateTime = chrono::DateTime<chrono::Utc>;
 
 fn enable_takeaway_reminder(port: &MockCoachingPort) {
     port.takeaway_reminder_on
@@ -68,7 +68,7 @@ async fn mark_onboarding_armed(db: &TestDb) {
     .expect("launch step");
 }
 
-async fn onboarding_row(
+pub(super) async fn onboarding_row(
     db: &TestDb,
     coach_id: u64,
 ) -> Option<(Option<DateTime>, Option<String>, Option<DateTime>)> {
