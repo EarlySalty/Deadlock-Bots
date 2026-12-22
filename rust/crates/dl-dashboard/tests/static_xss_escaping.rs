@@ -19,7 +19,7 @@ fn dynamic_dashboard_html_is_escaped() {
         "${esc(r.invite_code ?? \"?\")}",
         "${esc(data.error ?? \"unbekannter Fehler\")}",
         "${esc(r.file)}",
-        "${esc(r.import_kind)}",
+        "${esc(importKindLabel(r.import_kind))}",
         "${esc(err.message)}",
     ] {
         assert!(insights.contains(escaped_sink), "missing {escaped_sink}");

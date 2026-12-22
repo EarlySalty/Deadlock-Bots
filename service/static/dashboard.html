@@ -778,7 +778,7 @@
             gap: 12px;
             margin-top: 8px;
         }
-        .voice-table, .dev-table-wrap, .dl-build-table-wrap, .reaction-role-table-wrap, #member-events-container {
+        .voice-table, .dev-table-wrap, .dl-build-table-wrap, .reaction-role-table-wrap, #member-events-container, .table-box {
             container: table-wrap / inline-size;
             width: 100%;
             max-width: 100%;
@@ -2233,9 +2233,6 @@
         .insights-panel > .controls {
             margin-bottom: 2rem;
         }
-        .insights-panel .rate-values table {
-            min-width: 26rem;
-        }
         @media (min-width: 1250px) {
             .scrim-grid > .scrim-block-card,
             .scrim-grid > .scrim-manual-card {
@@ -2663,7 +2660,7 @@
         </section>
         <section>
             <h2>Aktiv im Chat</h2>
-            <div id="message-activity-container"></div>
+            <div id="message-activity-container" class="table-box"></div>
         </section>
     </div>
 
@@ -3343,7 +3340,7 @@
     <div class="chart-wrap tall"><canvas id="insights-importedChart" role="img" aria-label="Verlauf der ausgewählten Discord-Kennzahl"></canvas></div>
     <p id="insights-metric-period" class="voice-meta"></p>
     <div id="insights-importedEmpty" class="empty" hidden></div>
-    <details><summary>Werte als Tabelle</summary><div id="insights-importedValues" class="imported-values"></div></details>
+    <details><summary>Werte als Tabelle</summary><div id="insights-importedValues" class="imported-values table-box"></div></details>
   </section>
   <p class="source-note">Ab hier hat unser Bot selbst gezählt. Die Werte können deshalb von den Zahlen von Discord abweichen.</p>
 
@@ -3433,7 +3430,7 @@
     <div class="card">
       <div class="chart-wrap tall"><canvas id="insights-activationChart"></canvas></div>
       <p id="insights-activation-counts" class="note rate-counts" aria-live="polite">Anzahlen werden geladen…</p>
-      <details><summary>Zahlen je Zeitraum</summary><div id="insights-activation-values" class="rate-values"></div></details>
+      <details><summary>Zahlen je Zeitraum</summary><div id="insights-activation-values" class="rate-values table-box"></div></details>
     </div>
   </section>
 
@@ -3443,7 +3440,7 @@
     <div class="card">
       <div class="chart-wrap tall"><canvas id="insights-retentionChart"></canvas></div>
       <p id="insights-retention-counts" class="note rate-counts" aria-live="polite">Anzahlen werden geladen…</p>
-      <details><summary>Zahlen je Beitrittswoche</summary><div id="insights-retention-values" class="rate-values"></div></details>
+      <details><summary>Zahlen je Beitrittswoche</summary><div id="insights-retention-values" class="rate-values table-box"></div></details>
     </div>
   </section>
 
@@ -4242,6 +4239,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             parts.push(`Eigene Kopie: ${row.clone_build_id}${version}`);
         }
         return parts.join(' ');
+    }
+
+    function stackTable(table) {
+        table.classList.add('stack-table');
+        labelCells(table.tBodies[0]);
     }
 
     function labelCells(rows) {
@@ -7003,6 +7005,7 @@ function renderVoiceRecentSessions(data) {
     });
 
     table.appendChild(tbody);
+    stackTable(table);
     voiceRecentSessions.appendChild(table);
 }
 
@@ -7605,6 +7608,7 @@ function renderMessageActivity(data) {
     });
 
     table.appendChild(tbody);
+    stackTable(table);
     messageActivityContainer.appendChild(table);
 }
 
@@ -7854,6 +7858,7 @@ function renderLeaveSurveys(data) {
             });
 
             table.appendChild(tbody);
+            stackTable(table);
             wrapper.appendChild(table);
             leaveSurveysReasons.appendChild(wrapper);
         }
@@ -7962,6 +7967,7 @@ function renderLeaveSurveys(data) {
         });
 
         table.appendChild(tbody);
+        stackTable(table);
         wrapper.appendChild(table);
         leaveSurveysRecent.appendChild(wrapper);
     }
@@ -8902,6 +8908,7 @@ function renderRateCounts(rows, {target, dateKey, countKey, totalKey, rateKey, i
       return `<tr><td>${esc(fmtPeriod(row[dateKey], interval))}</td><td>${rateCount(row[totalKey])}</td><td>${available ? rateCount(row[countKey]) : 'Nicht verfügbar'}</td><td>${rateLabel}</td></tr>`;
     }).join('')
     + '</tbody></table>';
+  stackTable(values.querySelector('table'));
 }
 
 function renderActivation(activation, interval) {
@@ -9310,7 +9317,7 @@ function renderImportedMetric() {
     const table = document.createElement('table'); table.innerHTML='<thead><tr><th>Datum</th><th>Kennzahl</th><th>Wert</th></tr></thead>';
     const tbody=document.createElement('tbody');
     for(const row of [...rows].reverse()) {const tr=document.createElement('tr');for(const value of [fmtPeriod(row.period_start,'daily'),info.label,`${nf1.format(row.value)} ${info.unit}`]){const td=document.createElement('td');td.textContent=value;tr.appendChild(td);}tbody.appendChild(tr);}
-    table.appendChild(tbody);values.appendChild(table);
+    table.appendChild(tbody);stackTable(table);values.appendChild(table);
 }
 document.getElementById('insights-importMetric').addEventListener('change',renderImportedMetric);
 
