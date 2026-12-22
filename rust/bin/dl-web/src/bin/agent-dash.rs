@@ -174,6 +174,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    const REPLY_LIMIT: Duration = Duration::from_secs(2);
+
     #[test]
     fn finish_survives_single_failed_status_poll() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -213,7 +215,7 @@ mod tests {
         });
         let issuer = Issuer {
             socket: socket_path,
-            timeout: Duration::from_secs(2),
+            timeout: REPLY_LIMIT,
         };
         let reply = finish_with(
             &issuer,
@@ -261,7 +263,7 @@ mod tests {
         });
         let issuer = Issuer {
             socket: socket_path,
-            timeout: Duration::from_secs(2),
+            timeout: REPLY_LIMIT,
         };
         let err = finish_with(
             &issuer,
