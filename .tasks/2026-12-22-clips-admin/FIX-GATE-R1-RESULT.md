@@ -33,14 +33,15 @@ Members (5): DM status (fixed, blocked and failed are no longer "Ja"); `LEAVE_DE
 
 ### G: gaps and readable selects
 Search: flex and grid rules that exist only in a media query, blocks in `details.group` (8), cells with two buttons.
-Members: 8 fixed rules, 2 exempt rules, 8 `details.group` blocks checked.
+Members: 9 fixed (listed below), 4 exempt entries (listed below), with 8 `details.group` blocks checked inside them.
 Fixed: `.scrim-slot-row`, `.scrim-block-match-row`, `.scrim-manual-card .scrim-form` (selects at least 180 px), `.scrim-preset-editor` (gap), `.cell-actions` and `.brain-map-toolbar > div` (gap at every width), reaction role cell buttons, match action grid (stacks when narrow). Found in the browser afterwards: the attention count shrank at 390 px and touched its text (`.attention-list strong`, now `flex: none`; no other `min-width` in `ch` exists).
 Exempt: `.nav-menu.open` is mobile only; `.stack-table td[data-label]` has a gap; the remaining rules without a gap hold no neighbouring controls; the other `details.group` blocks already have gaps.
 
 ### H: German texts without internals
 Search: raw `error` / `detail` / `message` / `kind` / `revision` values put into the page, English fallback labels.
-Members (15 fixed, 8 exempt groups).
-Fixed: 4xx and 503 bodies, import kind codes, knowledge status hash, snapshot and revision, scrim channel ids, audit field and action names, brain source and reason codes, operating config hint, chart wording, retention text, fallback label `User <id>` to `Mitglied <id>` (names, analytics, invite groups, session name), English member source labels (`Public`, `Invite <code>`, `Bot Invite`, `Invite-Links`, `Build Publisher`, `Vanity-Link`), now worded like the page (`Einladung`, `Server-Link`, `Server entdecken`).
+Members: the fixed and exempt items listed below.
+Fixed: 4xx and 503 bodies, import kind codes, knowledge status hash, snapshot and revision, scrim channel ids, audit field and action names, brain source and reason codes, operating config hint, chart wording, retention text, fallback label `User <id>` to `Mitglied <id>` (names, analytics, invite groups, session name), English member source labels (`Public`, `Invite <code>`, `Bot Invite`, `Invite-Links`, `Build Publisher`, `Vanity-Link`, website subpage `Landing`), now worded like the page (`Einladung`, `Server-Link`, `Server entdecken`, `Startseite`).
+Exempt: the English default labels in `dl_activity::join_source` (`Public`, `Vanity-Link`, `Bot Invite`) reach the dashboard only in `member_sources_30d.recent`, which the page does not render (it reads the breakdown and count fields only).
 Exempt: entity numbers (match, team, build, hero) inform the reader; `Discord-ID` / `Mitglied <id>` is the only handle for unnamed members; audit keeps `name (id)` because the filters take IDs; file paths in the code map are content; `Aktiv: <model>` is information; chat messages are user text; server errors from `dl-core` and repo refresh are German; internal routes are not shown in the dashboard.
 
 ### I: sections appear complete
@@ -68,7 +69,7 @@ Search: font tokens and `@font-face` in `D` and `activity_stats.html`. Barlow Co
 
 ## Browser check (T3 preview, test data)
 
-All 10 tabs measured at 390, 768, 1280 and 1440 px: no sideways scroll, no touching controls, no cut text. The last run compared text rectangles; the only contacts left are words of one sentence in separate elements. Overview screenshots at 390 and 1280, brain and audit at 390. A local proxy supplied clips, brain and audit data in the server shapes, because the preview fixture lacks or predates them.
+All 10 tabs measured at 390, 768, 1280 and 1440 px: no sideways scroll, no touching controls, no cut text. The last run compared text rectangles; the only contacts left are words of one sentence in separate elements, each with a literal space in its template. Overview screenshots at 390 and 1280, brain and audit at 390. A local proxy supplied clips, brain and audit data in the server shapes, because the preview fixture lacks or predates them. The brain mock used unmapped codes, so the fallback labels were seen, not the mapped ones.
 
 Accepted:
 - `.reload` text buttons pull 1rem to the left (existing rule); at 390 px the transparent hover box ends 4 px outside the screen, the text is fully visible.
@@ -79,5 +80,6 @@ Accepted:
 
 ## Open points
 
+- `dl_activity::join_source` (out of scope) still produces English and ASCII default labels (`Public`, `Bot Invite`, `Persoenlich: Invite-Link`) for other consumers.
 - The brain weekly report text is composed in `rust/bin/dl-brain-community` (out of scope) and contains internals such as `bot.ai_decision_ledger`, `brain.activation` and server IDs.
 - The preview fixture `claude-config/tools/sichtpruefung/bots-dashboard-preview.mjs` needs the current audit and reason shapes and a clips endpoint.

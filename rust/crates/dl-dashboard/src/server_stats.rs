@@ -418,7 +418,12 @@ fn build_member_sources(data: SourceData) -> Value {
                     .and_then(|c| data.website_lookup.get(&c.to_lowercase()))
                     .cloned()
                     .unwrap_or_else(|| "landing".to_string());
-                let label = website_subpage_label(&slug).to_string();
+                let label = if slug == "landing" {
+                    "Startseite"
+                } else {
+                    website_subpage_label(&slug)
+                }
+                .to_string();
                 let (code2, url2, slug2, label2) =
                     (code.clone(), url.clone(), slug.clone(), label.clone());
                 let e = website_groups.entry_or(&slug, || {
