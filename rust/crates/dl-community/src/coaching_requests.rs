@@ -6438,5 +6438,6 @@ mod pg_tests {
     mod deadline_tests;
     mod flow_tests;
     mod followup_tests;
+    mod future_only_onboarding_tests;
     mod launch_tests;
 }

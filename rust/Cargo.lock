@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=2616b4549a06c011c9733c1ba500db8e1cd6ed52#2616b4549a06c011c9733c1ba500db8e1cd6ed52"
 dependencies = [
  "brain-contracts",
  "reqwest",
@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=2616b4549a06c011c9733c1ba500db8e1cd6ed52#2616b4549a06c011c9733c1ba500db8e1cd6ed52"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7458,7 +7458,7 @@ dependencies = [
 [[package]]
 name = "uplink-infisical-transport"
 version = "0.1.1"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=2616b4549a06c011c9733c1ba500db8e1cd6ed52#2616b4549a06c011c9733c1ba500db8e1cd6ed52"
 dependencies = [
  "reqwest",
 ]

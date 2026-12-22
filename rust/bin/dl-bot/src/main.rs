@@ -1354,6 +1354,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
+                build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
+                build_receipts: Some(central_pool.clone()),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
@@ -1883,6 +1885,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         if let Some(brain_handler) = &brain_handler {
             modglue::spawn_brain_command(brain_handler.clone(), &dispatcher);
         }
+        let _build_receipt_task = modglue::build_receipt::spawn(
+            central_pool.clone(),
+            brain_handler.clone(),
+            brain_privacy_gate.clone(),
+        );
 
         // Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
         // Channel-Umbenennung. init() VOR den Voice-Subscribern, damit deren

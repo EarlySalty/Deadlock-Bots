@@ -284,6 +284,10 @@ fn completed_onboarding_from_member_update(
     .then_some(MemberEvent::NativeOnboardingCompleted { guild_id, user_id })
 }
 
+fn known_previous_member(old: Option<Member>) -> Option<Member> {
+    old.filter(|member| member.joined_at.is_some())
+}
+
 fn is_self_reaction_user(
     user_id: UserId,
     current_user_id: UserId,
@@ -749,7 +753,12 @@ impl EventHandler for Handler {
         let guild_id = event.guild_id.get();
         let user_id = event.user.id.get();
 
-        let Some(old) = old else {
+        let Some(old) = known_previous_member(old) else {
+            tracing::info!(
+                guild_id,
+                user_id,
+                "Mitglied-Update ohne bekannten Vorzustand: keine abgeleiteten Ereignisse"
+            );
             return;
         };
         if let Some(event) =
@@ -1311,5 +1320,24 @@ mod tests {
         let event: serenity::all::MessageUpdateEvent =
             serde_json::from_value(scam_edit_payload(None)).expect("payload");
         assert!(super::edited_user_message(&event).is_none());
+    }
+
+    #[test]
+    fn placeholder_member_from_a_presence_update_yields_no_role_gain() {
+        let gains = |old: Option<Member>| {
+            known_previous_member(old).map(|old| {
+                let before: Vec<u64> = old.roles.iter().map(|role| role.get()).collect();
+                role_events_from_diff(1, 77, &before, &[5]).len()
+            })
+        };
+        let placeholder = Member::default();
+        assert!(placeholder.joined_at.is_none());
+        let mut known = Member::default();
+        known.joined_at = Some(serenity::all::Timestamp::now());
+        assert_eq!(gains(Some(known.clone())), Some(1));
+        known.roles = vec![serenity::all::RoleId::new(5)];
+        assert_eq!(gains(Some(known)), Some(0));
+        assert_eq!(gains(None), None);
+        assert_eq!(gains(Some(placeholder)), None);
     }
 }

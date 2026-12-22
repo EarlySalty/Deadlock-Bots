@@ -11,8 +11,15 @@ pub use brain_client::{
     DiscordAnswerTask,
 };
 pub use brain_contracts::bot_conversation::{
-    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
+    BuildPublicationUpdate, DiscordBuildPublishMode, DiscordBuildPublishOrigin, MAX_CHAT_LINES,
+    MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
+pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
+
+pub fn build_publish_is_english(question: &str) -> bool {
+    brain_contracts::discord_build_publish::selection(question)
+        .is_some_and(|selection| selection.language == brain_contracts::language::Language::English)
+}
 pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
@@ -61,6 +68,14 @@ pub enum DiscordConversation {
         history: Vec<DialogEntry>,
         readable_channel_ids: BTreeSet<u64>,
     },
+    PublishBuild {
+        question: String,
+        origin: DiscordBuildPublishOrigin,
+        deadline: tokio::time::Instant,
+    },
+    BuildPublishStatus {
+        origin: DiscordBuildPublishOrigin,
+    },
     Faq {
         question: String,
         history: Vec<DialogEntry>,
@@ -99,6 +114,10 @@ pub enum ConversationReply {
     Answered {
         text: String,
         actions: Vec<AnswerAction>,
+    },
+    BuildPublication {
+        text: String,
+        update: BuildPublicationUpdate,
     },
     Silent,
     Delivered {
@@ -157,6 +176,8 @@ pub enum BrainError {
     Backend(String),
     #[error("brain withheld after privacy opt-out")]
     Withheld,
+    #[error("brain build publication outcome unknown")]
+    PublishOutcomeUnknown,
 }
 
 #[async_trait::async_trait]
