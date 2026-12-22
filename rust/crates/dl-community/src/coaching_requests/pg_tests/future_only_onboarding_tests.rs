@@ -249,6 +249,31 @@ async fn future_only_undelivered_welcome_stays_open_for_the_next_gain() {
 }
 
 #[tokio::test]
+async fn future_only_unconfirmed_welcome_is_neither_marked_delivered_nor_repeated() {
+    let world = LiveWorld::active().await;
+    exec(
+        &world.db,
+        "ALTER TABLE coaching.coach_onboarding ADD CONSTRAINT refuse_confirmation CHECK (welcome_channel <> 'dm')",
+    )
+    .await;
+    assert!(world.coaching.onboard_new_coach(NEW_COACH).await.is_err());
+    exec(
+        &world.db,
+        "ALTER TABLE coaching.coach_onboarding DROP CONSTRAINT refuse_confirmation",
+    )
+    .await;
+    world.gain(NEW_COACH).await;
+    assert_eq!(dm_texts_to(&world.port, NEW_COACH).len(), 1);
+    assert_eq!(
+        world.welcome_channel(NEW_COACH).await.as_deref(),
+        Some("sending")
+    );
+
+    world.gain(OTHER_COACH).await;
+    world.assert_welcomed_once(OTHER_COACH).await;
+}
+
+#[tokio::test]
 async fn future_only_opt_out_is_terminal_and_closed_dms_fall_back_once() {
     let world = LiveWorld::active().await;
     world

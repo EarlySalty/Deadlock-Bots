@@ -299,7 +299,7 @@ impl CoachingRequests {
         let marked = sqlx::query(
             r#"
             UPDATE coaching.coach_onboarding
-               SET welcome_sent_at = $1, welcome_channel = 'dm'
+               SET welcome_sent_at = $1, welcome_channel = 'sending'
              WHERE coach_discord_id = $2 AND welcome_sent_at IS NULL
             "#,
         )
@@ -310,7 +310,7 @@ impl CoachingRequests {
         .map_err(db_err)?
         .rows_affected();
         if marked == 0 {
-            return Ok(());
+            return self.report_unconfirmed_welcome(user_id).await;
         }
         let name = self.coach_name(user_id).await;
         let body = text_body(
@@ -327,26 +327,43 @@ impl CoachingRequests {
             );
         }
         let update = match outcome {
-            Ok(DmOutcome::Sent) => None,
-            Ok(DmOutcome::Closed) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'mention' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
-            ),
-            Ok(DmOutcome::OptedOut) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
-            ),
-            Ok(DmOutcome::Suppressed) | Err(_) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
-            ),
+            Ok(DmOutcome::Sent) => {
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'dm' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+            Ok(DmOutcome::Closed) => {
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'mention' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+            Ok(DmOutcome::OptedOut) => {
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+            Ok(DmOutcome::Suppressed) | Err(_) => {
+                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
         };
-        if let Some(update) = update {
-            sqlx::query(update)
-                .bind(user_id.to_string())
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
-        }
+        sqlx::query(update)
+            .bind(user_id.to_string())
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         outcome.map(|_| ())
+    }
+
+    async fn report_unconfirmed_welcome(&self, user_id: u64) -> Result<(), String> {
+        let unconfirmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM coaching.coach_onboarding WHERE coach_discord_id = $1 AND welcome_channel = 'sending')",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if unconfirmed {
+            tracing::warn!(
+                user_id,
+                "Coach-Begrüßung nicht erneut gesendet: Zustellung eines früheren Versuchs ist unbestätigt"
+            );
+        }
+        Ok(())
     }
 
     async fn known_coaches(&self) -> Result<std::collections::HashSet<u64>, String> {
