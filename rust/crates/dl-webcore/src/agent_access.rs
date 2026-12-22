@@ -332,6 +332,24 @@ impl AgentGuard {
             .map(|(_, _, access)| *access)
     }
 
+    fn refuse(
+        &self,
+        kind: Rejection,
+        method: &Method,
+        route: &str,
+        reason: &str,
+        html: bool,
+    ) -> Response {
+        tracing::warn!(
+            service = self.service.id(),
+            %method,
+            route,
+            reason,
+            "agent request refused"
+        );
+        rejection(kind, html)
+    }
+
     fn access(&self, method: &Method, route: &str) -> Access {
         if let Some(access) = self.rule(method.as_str(), route) {
             return access;
@@ -354,15 +372,18 @@ async fn enforce(State(guard): State<AgentGuard>, mut request: Request, next: Ne
         return next.run(request).await;
     }
     let html = wants_html(request.method(), request.headers());
+    let route = matched.as_deref().unwrap_or(UNMATCHED_ROUTE);
     let cookies = scan_cookies(request.headers());
     if cookies.foreign_token || carries_token_outside_cookies(&request) {
-        return rejection(Rejection::Invalid, html);
+        let reason = "agent token outside the agent cookie";
+        return guard.refuse(Rejection::Invalid, request.method(), route, reason, html);
     }
     if cookies.agent.is_empty() {
         return next.run(request).await;
     }
     let Some((token, client_ip)) = local_proof(&request, &cookies.agent) else {
-        return rejection(Rejection::Invalid, html);
+        let reason = "local proof failed";
+        return guard.refuse(Rejection::Invalid, request.method(), route, reason, html);
     };
     let session = match guard
         .issuer
@@ -370,10 +391,21 @@ async fn enforce(State(guard): State<AgentGuard>, mut request: Request, next: Ne
         .await
     {
         Verdict::Active(session) => *session,
-        Verdict::Inactive => return rejection(Rejection::Invalid, html),
-        Verdict::Unavailable => return rejection(Rejection::Unavailable, html),
+        Verdict::Inactive => {
+            let reason = "session not active";
+            return guard.refuse(Rejection::Invalid, request.method(), route, reason, html);
+        }
+        Verdict::Unavailable => {
+            let reason = "session cannot be checked";
+            return guard.refuse(
+                Rejection::Unavailable,
+                request.method(),
+                route,
+                reason,
+                html,
+            );
+        }
     };
-    let route = matched.as_deref().unwrap_or(UNMATCHED_ROUTE);
     let access = match matched {
         Some(_) => guard.access(request.method(), route),
         None => Access::Blocked(Category::Other),
