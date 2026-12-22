@@ -2595,14 +2595,17 @@
             <div class="section-header">
                 <h2>Was braucht mich jetzt?</h2>
                 <div class="section-actions">
-                    <span class="voice-meta" id="server-stats-updated">Noch nicht geladen</span>
+                    <span class="voice-meta" id="attention-updated"></span>
                     <button class="reload" id="server-stats-refresh">Neu laden</button>
                 </div>
             </div>
-            <ul id="attention-list" class="attention-list" aria-live="polite"><li class="attention-note">Wird geprüft…</li></ul>
+            <ul id="attention-list" class="attention-list" aria-live="polite"><li class="attention-note">Wird geladen…</li></ul>
         </section>
         <section>
-            <h2>Kennzahlen</h2>
+            <div class="section-header">
+                <h2>Kennzahlen</h2>
+                <div class="section-actions"><span class="voice-meta" id="server-stats-updated"></span></div>
+            </div>
             <div id="server-stats-summary" class="grid"><p class="voice-meta">Wird geladen…</p></div>
         </section>
     </div>
@@ -7184,6 +7187,7 @@ async function loadAttention() {
     if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
     if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
     document.getElementById('attention-list').replaceChildren(...nodes);
+    document.getElementById('attention-updated').textContent = failed.length === ATTENTION_SOURCES.length ? '' : `Stand ${formatClock()} Uhr`;
     const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
     const failure = errors.find(error => error?.isAgentRejection) || errors[0] || null;
     return trackPageLoad('/api/attention:page', failure, loadAttention);
