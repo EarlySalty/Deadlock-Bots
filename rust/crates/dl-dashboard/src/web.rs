@@ -399,6 +399,7 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/", get(index))
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
+        .route("/fonts/{name}", get(crate::fonts::serve))
         .route("/api/auth/me", get(auth_me))
         .route("/auth/discord/login", get(login))
         .route("/auth/discord/callback", get(own_callback))

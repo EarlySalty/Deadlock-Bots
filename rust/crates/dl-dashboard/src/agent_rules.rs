@@ -19,6 +19,7 @@ pub const AGENT_RULES: &[Rule] = &[
     ("GET", "/", Read),
     ("GET", "/admin", Read),
     ("GET", "/insights", Read),
+    ("GET", "/fonts/{name}", Read),
     ("GET", "/api/auth/me", Read),
     ("GET", "/auth/discord/login", Blocked(Category::Oauth)),
     ("GET", "/auth/discord/callback", Blocked(Category::Oauth)),
