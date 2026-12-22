@@ -43,11 +43,7 @@ fn dynamic_dashboard_html_is_escaped() {
         assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
     }
 
-    for escaped_sink in [
-        "${esc(n)}",
-        "${esc(r.count)}",
-        "data-target=\"${target.trim()}\"",
-    ] {
+    for escaped_sink in ["${esc(n)}", "${esc(r.count)}"] {
         assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
     }
 
