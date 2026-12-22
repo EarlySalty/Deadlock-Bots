@@ -31,6 +31,12 @@ pub type DashboardDbResult<T> = Result<T, DashboardDbError>;
 /// Lokale Integrationstests nutzen Peer-Auth, keine Secrets oder ENV-Konfiguration.
 #[cfg(all(test, feature = "testing"))]
 pub async fn test_pool() -> Result<dl_central_db::TestDb, dl_central_db::CentralDbError> {
+    if ["CENTRAL_TEST_DSN", "TB_TEST_DATABASE_URL"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return dl_central_db::testing::test_pool().await;
+    }
     #[derive(serde::Deserialize)]
     struct TestConfig {
         socket: String,

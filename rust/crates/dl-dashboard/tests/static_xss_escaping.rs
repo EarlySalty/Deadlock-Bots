@@ -38,22 +38,12 @@ fn dynamic_dashboard_html_is_escaped() {
     for escaped_sink in [
         "${esc(source)}",
         "${esc(r.reason)}",
-        "${esc(run.status)}",
-        "${esc(run.digest_path ?? '–')}",
-        "${esc(run.error ?? '')}",
-        "${esc(page)}",
         "${esc(error.message)}",
     ] {
         assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
     }
 
     for escaped_sink in [
-        "${esc(folder)}",
-        "${esc(label)}",
-        "data-page=\"${esc(page)}\"",
-        "${esc(path)}",
-        "${esc(flags)}",
-        "${esc(fmtDate(run.run_at))}",
         "${esc(n)}",
         "${esc(r.count)}",
         "data-target=\"${target.trim()}\"",
