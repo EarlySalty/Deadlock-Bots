@@ -82,9 +82,10 @@ pub fn router(app: SharedApp) -> Router {
             get(admin::handle_admin_settings_get).put(admin::handle_admin_settings_put),
         )
         .route("/api/admin/refresh", post(admin::handle_admin_refresh))
-        .layer(middleware::from_fn(security_headers))
         .with_state(app);
-    guard.protect(router)
+    guard
+        .protect(router)
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Security-Header auf jeder Antwort — exakt wie _security_headers_mw.

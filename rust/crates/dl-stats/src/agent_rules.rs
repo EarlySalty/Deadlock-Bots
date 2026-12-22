@@ -45,12 +45,12 @@ pub const AGENT_RULES: &[Rule] = &[
 mod tests {
     use std::time::Duration;
 
-    use axum::http::StatusCode;
+    use axum::http::{header, StatusCode};
     use axum::Router;
     use dl_webcore::agent_access::Access;
     use dl_webcore::agent_testing::{
         agent_request, assert_blocked_routes_reject, assert_every_route_classified, send,
-        StubIssuer, STUB_SECRET, VALID_TOKEN,
+        with_header, StubIssuer, STUB_SECRET, VALID_TOKEN,
     };
     use dl_webcore::dashboard::DashboardClient;
     use sqlx::postgres::PgPoolOptions;
@@ -89,15 +89,40 @@ mod tests {
             assert_blocked_routes_reject(&router, AGENT_RULES).await,
             blocked
         );
+        let (status, headers, _) = send(
+            &router,
+            with_header(
+                agent_request("PUT", "/api/public/me/rank-visibility", VALID_TOKEN),
+                "origin",
+                "http://localhost:5173",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://localhost:5173"
+        );
+
         for (method, route, access) in AGENT_RULES {
             if *method != "GET" || *access != Access::Read || route.contains('{') {
                 continue;
             }
             let request = agent_request(method, route, VALID_TOKEN);
-            let (status, _, _) = send(&router, request).await;
+            let (status, headers, _) = send(&router, request).await;
             assert!(
                 status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
                 "{route}: {status}"
+            );
+            if *route != "/rank_icons" && !route.starts_with(super::AGENT_ASSET_PREFIX) {
+                assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{route}");
+            }
+            assert_eq!(
+                headers[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{route}"
             );
         }
     }

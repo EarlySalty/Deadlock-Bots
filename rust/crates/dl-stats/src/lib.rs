@@ -146,10 +146,10 @@ pub fn router(app: SharedApp) -> Router {
         AGENT_RULES,
     )
     .with_public_assets(AGENT_ASSET_PREFIX);
-    let router = router
-        .layer(middleware::from_fn_with_state(app.clone(), security_mw))
-        .with_state(app);
-    guard.protect(router)
+    let router = router.with_state(app.clone());
+    guard
+        .protect(router)
+        .layer(middleware::from_fn_with_state(app, security_mw))
 }
 
 async fn handle_preflight() -> StatusCode {
@@ -188,12 +188,14 @@ async fn security_mw(State(app): State<SharedApp>, request: Request, next: Next)
 
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    let cache = if is_private_path(&path) {
-        "no-store"
-    } else {
-        "public, max-age=60"
-    };
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let cache = if is_private_path(&path) {
+            "no-store"
+        } else {
+            "public, max-age=60"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

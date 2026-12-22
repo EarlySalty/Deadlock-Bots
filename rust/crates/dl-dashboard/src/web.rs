@@ -554,9 +554,10 @@ pub fn router(app: DashboardApp) -> Router {
             get(crate::public::guild_stats).options(crate::public::public_cors),
         )
         .merge(crate::agent_access::router())
-        .layer(axum::middleware::from_fn(security_headers))
         .with_state(app);
-    guard.protect(router)
+    guard
+        .protect(router)
+        .layer(axum::middleware::from_fn(security_headers))
 }
 
 fn scrim_router(app: DashboardApp) -> Router<DashboardApp> {
@@ -2446,6 +2447,20 @@ mod tests {
         assert_eq!(
             assert_blocked_routes_reject(&router, AGENT_RULES).await,
             blocked
+        );
+
+        let (refusal_status, refusal_headers, _) = send(
+            &router,
+            agent_request("POST", "/api/scrims/matches", VALID_TOKEN),
+        )
+        .await;
+        assert_eq!(refusal_status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal_headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(refusal_headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(refusal_headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            refusal_headers[header::REFERRER_POLICY],
+            "strict-origin-when-cross-origin"
         );
 
         let (status, _, body) =

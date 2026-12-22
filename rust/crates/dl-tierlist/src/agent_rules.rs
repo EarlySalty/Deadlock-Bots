@@ -35,7 +35,7 @@ pub const AGENT_RULES: &[Rule] = &[
 mod tests {
     use std::time::Duration;
 
-    use axum::http::StatusCode;
+    use axum::http::{header, StatusCode};
     use axum::Router;
     use dl_webcore::agent_access::Access;
     use dl_webcore::agent_testing::{
@@ -83,6 +83,20 @@ mod tests {
             assert_blocked_routes_reject(&router, AGENT_RULES).await,
             blocked
         );
+        let (refusal_status, refusal_headers, _) = send(
+            &router,
+            agent_request("POST", "/api/admin/refresh", VALID_TOKEN),
+        )
+        .await;
+        assert_eq!(refusal_status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal_headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(refusal_headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(refusal_headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            refusal_headers[header::REFERRER_POLICY],
+            "strict-origin-when-cross-origin"
+        );
+
         for (method, route, access) in AGENT_RULES {
             if *method != "GET" || *access != Access::Read || route.contains('{') {
                 continue;
