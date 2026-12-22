@@ -1117,7 +1117,7 @@ pub async fn voice_history(
                 .ok()
                 .and_then(|id| name_map.get(&id).cloned())
                 .or_else(|| t.display_name.clone().filter(|name| !name.is_empty()))
-                .unwrap_or_else(|| format!("User {}", t.user_id));
+                .unwrap_or_else(|| format!("Mitglied {}", t.user_id));
             json!({
                 "user_id": discord_id_json(t.user_id),
                 "display_name": name,
@@ -1132,7 +1132,7 @@ pub async fn voice_history(
     let user_field = user_id.filter(|v| *v != 0).map(|uid| {
         let name = u64::try_from(uid)
             .map(|u| display_name_or_default(&name_map, u))
-            .unwrap_or_else(|_| format!("User {uid}"));
+            .unwrap_or_else(|_| format!("Mitglied {uid}"));
         json!({ "user_id": discord_id_json(uid), "display_name": name })
     });
 
@@ -1180,7 +1180,7 @@ pub async fn voice_history(
                         .map(|co| {
                             let name = u64::try_from(*co)
                                 .map(|c| display_name_or_default(&co_names, c))
-                                .unwrap_or_else(|_| format!("User {co}"));
+                                .unwrap_or_else(|_| format!("Mitglied {co}"));
                             json!({ "user_id": discord_id_json(*co), "display_name": name })
                         })
                         .collect();
@@ -1208,7 +1208,7 @@ pub async fn voice_history(
                 .or(u.lifetime_last_session.clone());
             let display = u64::try_from(uid)
                 .map(|u2| display_name_or_default(&name_map, u2))
-                .unwrap_or_else(|_| format!("User {uid}"));
+                .unwrap_or_else(|_| format!("Mitglied {uid}"));
             let summary = json!({
                 "user_id": discord_id_json(uid),
                 "display_name": display,

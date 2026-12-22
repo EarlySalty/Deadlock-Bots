@@ -21,12 +21,12 @@ pub trait NameResolver: Send + Sync {
     async fn resolve(&self, user_ids: &[u64]) -> HashMap<u64, String>;
 }
 
-/// Hilfsfunktion: Map auffüllen wie `_resolve_display_names` (`User <id>`).
+/// Hilfsfunktion: Map auffüllen wie `_resolve_display_names` (`Mitglied <id>`).
 pub fn display_name_or_default(names: &HashMap<u64, String>, user_id: u64) -> String {
     names
         .get(&user_id)
         .cloned()
-        .unwrap_or_else(|| format!("User {user_id}"))
+        .unwrap_or_else(|| format!("Mitglied {user_id}"))
 }
 
 /// Snowflakes bleiben auch oberhalb von JavaScripts Ganzzahlgrenze exakt.
@@ -128,7 +128,7 @@ pub async fn search_users(
            WHERE user_id::text = $1 OR strpos(lower(name), lower($1)) > 0 \
               OR user_id IN (SELECT discord_id FROM core.users WHERE strpos(lower(username), lower($1)) > 0) \
            GROUP BY user_id ORDER BY (user_id::text = $1) DESC, MAX(seen_at) DESC NULLS LAST, user_id LIMIT 20\
-         ) SELECT matches.user_id, COALESCE(latest.name, 'User ' || matches.user_id::text) \
+         ) SELECT matches.user_id, COALESCE(latest.name, 'Mitglied ' || matches.user_id::text) \
            FROM matches LEFT JOIN LATERAL (\
              SELECT name FROM names WHERE names.user_id = matches.user_id AND name IS NOT NULL \
              ORDER BY seen_at DESC NULLS LAST, name LIMIT 1\
@@ -319,6 +319,6 @@ mod tests {
         let mut names = HashMap::new();
         names.insert(42u64, "Nani".to_string());
         assert_eq!(display_name_or_default(&names, 42), "Nani");
-        assert_eq!(display_name_or_default(&names, 99), "User 99");
+        assert_eq!(display_name_or_default(&names, 99), "Mitglied 99");
     }
 }

@@ -55,7 +55,7 @@ impl DiscordUser {
     }
 
     /// Name für die delegierten Endpunkte: globaler Name, sonst Username,
-    /// sonst `User <id>` (KEIN Discriminator-Suffix — anders als
+    /// sonst `Mitglied <id>` (KEIN Discriminator-Suffix — anders als
     /// [`display_name`](Self::display_name), das den Admin-Login betrifft).
     pub fn delegated_name(&self) -> String {
         if let Some(global) = self.global_name.as_deref().map(str::trim) {
@@ -67,7 +67,7 @@ impl DiscordUser {
         if !username.is_empty() {
             return username.to_string();
         }
-        format!("User {}", self.id)
+        format!("Mitglied {}", self.id)
     }
 
     /// Vollständige Avatar-URL (animierte Avatare als GIF) oder `None`.

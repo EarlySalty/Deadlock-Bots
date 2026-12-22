@@ -467,7 +467,7 @@ fn build_member_sources(data: SourceData) -> Value {
                     (
                         format!("id:{id}"),
                         if inviter_name.is_empty() {
-                            format!("User {id}")
+                            format!("Mitglied {id}")
                         } else {
                             inviter_name.clone()
                         },
@@ -530,7 +530,7 @@ fn build_member_sources(data: SourceData) -> Value {
             recent.push(json!({
                 "user_id": crate::names::discord_id_json(row.user_id),
                 "display_name": row.display_name.clone().filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("User {}", row.user_id)),
+                    .unwrap_or_else(|| format!("Mitglied {}", row.user_id)),
                 "timestamp": row.timestamp,
                 "bucket": bucket,
                 "label": label,
