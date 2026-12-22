@@ -26,6 +26,7 @@ pub const CREDENTIAL_HEADERS: &[&str] = &[
 ];
 
 const MAX_TOKEN_LEN: usize = 256;
+const ISSUED_TOKEN_SECRET_MIN_LEN: usize = 43;
 const EVENT_ATTEMPTS: u32 = 3;
 const EVENT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const VALIDATE_PATH: &str = "/internal/agent/v1/validate";
@@ -667,6 +668,48 @@ fn contains_token(value: &[u8]) -> bool {
         .any(|part| part.starts_with(TOKEN_PREFIX.as_bytes()))
 }
 
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+fn contains_issued_token(text: &str) -> bool {
+    text.as_bytes()
+        .split(|byte| !is_token_byte(*byte))
+        .any(|piece| {
+            piece
+                .strip_prefix(TOKEN_PREFIX.as_bytes())
+                .is_some_and(|secret| secret.len() >= ISSUED_TOKEN_SECRET_MIN_LEN)
+        })
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((hi << 4) | lo);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn carries_token_outside_cookies(request: &Request) -> bool {
     let in_header = CREDENTIAL_HEADERS.iter().any(|name| {
         request
@@ -676,18 +719,24 @@ fn carries_token_outside_cookies(request: &Request) -> bool {
             .any(|value| contains_token(value.as_bytes()))
     });
     in_header
-        || request.uri().query().is_some_and(decoded_contains_token)
-        || request.uri().path().split('/').any(decoded_contains_token)
+        || request
+            .uri()
+            .query()
+            .is_some_and(query_contains_issued_token)
+        || path_contains_issued_token(request.uri().path())
 }
 
-fn decoded_contains_token(raw: &str) -> bool {
+fn query_contains_issued_token(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{raw}")) else {
-        return raw.contains(TOKEN_PREFIX);
+        return contains_issued_token(&percent_decode(raw));
     };
-    let found = url
-        .query_pairs()
-        .any(|(key, value)| contains_token(key.as_bytes()) || contains_token(value.as_bytes()));
-    found
+    url.query_pairs()
+        .any(|(key, value)| contains_issued_token(&key) || contains_issued_token(&value))
+}
+
+fn path_contains_issued_token(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| contains_issued_token(&percent_decode(segment)))
 }
 
 fn local_proof(request: &Request, agent_cookies: &[Vec<u8>]) -> Option<(String, IpAddr)> {
@@ -904,6 +953,7 @@ mod tests {
 
     const RULES: &[Rule] = &[
         ("GET", "/read", Access::Read),
+        ("GET", "/items/{name}", Access::Read),
         ("POST", "/read", Access::Blocked(Category::Delete)),
         ("GET", "/secret", Access::Blocked(Category::Credentials)),
     ];
@@ -930,6 +980,7 @@ mod tests {
     fn app_for(service: Service, issuer: AgentIssuer) -> Router {
         let router = Router::new()
             .route("/read", get(echo).post(echo))
+            .route("/items/{name}", get(echo))
             .route("/secret", get(echo))
             .route("/unclassified", any(echo))
             .route("/agent-login", get(echo).post(echo));
@@ -1084,6 +1135,9 @@ mod tests {
     async fn agent_token_anywhere_else_is_refused() {
         let stub = StubIssuer::start().await;
         let router = app(stub.issuer());
+        let issued_shape = "agt_AbCdEf0123456789-_AbCdEf0123456789-_AbCdEf0";
+        let encoded_issued = "%61gt%5FAbCdEf0123456789-_AbCdEf0123456789-_AbCdEf0";
+        assert_eq!(issued_shape.len(), super::TOKEN_PREFIX.len() + 43);
         let mut requests = vec![
             with_header(
                 plain_request("GET", "/read"),
@@ -1095,14 +1149,23 @@ mod tests {
                 "cookie",
                 "master_dash_session=\"agt_valid\"",
             ),
-            plain_request("GET", "/read?session=agt_valid"),
-            plain_request("GET", "/read?session=%61gt%5Fvalid"),
-            plain_request("GET", "/agt_valid"),
+            with_header(
+                plain_request("GET", "/read"),
+                "cookie",
+                "master_dash_session=agt_",
+            ),
+            plain_request("GET", &format!("/read?session={issued_shape}")),
+            plain_request("GET", &format!("/read?session={encoded_issued}")),
+            plain_request("GET", &format!("/read?search=hello+{issued_shape}")),
+            plain_request("GET", &format!("/items/{issued_shape}")),
+            plain_request("GET", &format!("/items/{encoded_issued}")),
+            plain_request("GET", &format!("/{issued_shape}")),
             with_header(
                 agent_request("GET", "/read", VALID_TOKEN),
                 "cookie",
                 "other=agt_valid",
             ),
+            agent_request("GET", &format!("/read?search={issued_shape}"), VALID_TOKEN),
         ];
         for header_name in CREDENTIAL_HEADERS {
             let value = if *header_name == "authorization" || *header_name == "proxy-authorization"
@@ -1128,7 +1191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn free_text_headers_with_agt_prefix_pass() {
+    async fn free_text_in_query_path_and_non_credential_headers_passes() {
         let stub = StubIssuer::start().await;
         let router = app(stub.issuer());
         for (header_name, value) in [
@@ -1139,6 +1202,20 @@ mod tests {
             let request = with_header(plain_request("GET", "/read"), header_name, value);
             let (status, _, _) = send(&router, request).await;
             assert_eq!(status, StatusCode::OK, "{header_name}: {value}");
+        }
+        let short_42 = format!("agt_{}", "a".repeat(42));
+        for uri in [
+            "/read?search=agt_".to_string(),
+            "/read?search=agt_smith".to_string(),
+            "/read?search=%61gt%5Fsmith".to_string(),
+            format!("/read?search={short_42}"),
+            "/items/agt_".to_string(),
+            "/items/agt_smith".to_string(),
+            "/items/%61gt%5Fsmith".to_string(),
+            format!("/items/{short_42}"),
+        ] {
+            let (status, _, _) = send(&router, plain_request("GET", &uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
         }
         assert!(stub.validations().is_empty());
     }
