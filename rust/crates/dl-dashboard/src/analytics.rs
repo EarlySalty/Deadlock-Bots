@@ -604,7 +604,7 @@ fn parse_capped(
         None | Some("") => Ok(default),
         Some(raw) => match raw.parse::<i64>() {
             Ok(n) if n > 0 => Ok(n.min(max)),
-            _ => Err(invalid_input(err)),
+            _ => Err(err_text(400, err)),
         },
     }
 }
@@ -761,23 +761,11 @@ pub async fn voice_history(
             }
         };
     }
-    let days = match parse_capped(
-        &params,
-        "range",
-        14,
-        90,
-        "range must be a positive integer (days, max 90)",
-    ) {
+    let days = match parse_capped(&params, "range", 14, 90, "Zeitraum: 1 bis 90 Tage.") {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let top_limit = match parse_capped(
-        &params,
-        "top",
-        10,
-        50,
-        "top must be a positive integer (max 50)",
-    ) {
+    let top_limit = match parse_capped(&params, "top", 10, 50, "Anzahl der Plätze: 1 bis 50.") {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -786,7 +774,7 @@ pub async fn voice_history(
         "sessions",
         12,
         50,
-        "sessions must be a positive integer (max 50)",
+        "Anzahl der Sitzungen: 1 bis 50.",
     ) {
         Ok(v) => v,
         Err(resp) => return resp,

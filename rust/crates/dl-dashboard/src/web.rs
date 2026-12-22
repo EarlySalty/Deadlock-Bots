@@ -30,6 +30,7 @@ use crate::auth::{self, InternalReject};
 use crate::authority::{decide_access, BrokerMemberLookup, MemberLookup};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
+use crate::error_page::{ErrorPage, COMMUNITY_URL};
 use crate::names::{BrokerNameResolver, NameResolver};
 use crate::oauth::{
     extract_steam_connection_ids, extract_twitch_connection, DiscordUser, OAuthClient,
@@ -43,6 +44,7 @@ pub const SESSION_COOKIE: &str = "master_dash_session";
 const DEFAULT_SCOPE: &str = "identify guilds.members.read";
 const OWN_LOGIN_STATE_TTL: f64 = 21_600.0; // 6 h, wie der OAuth-State
 const ADMIN_LOGIN_URL: &str = "/auth/discord/login";
+const ADMIN_STATE_PREFIX: &str = "admin.";
 /// Scope des Twitch-Verknuepfungs-Flows (Button "Twitch verknüpfen").
 pub const TWITCH_LINK_SCOPE: &str = "identify connections";
 /// `requesting_service` und Flow-Typ des Twitch-Verknuepfungs-Flows.
@@ -709,7 +711,7 @@ async fn security_headers(
 
 /// Escaping wie Pythons `html.escape(quote=True)` — für in HTML eingesetzte
 /// Werte (hier das Nutzer-Label, das aus der Session stammt).
-fn html_escape_attr(s: &str) -> String {
+pub(crate) fn html_escape_attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -754,11 +756,10 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
         return spa(&app, &agent.identity.display_name).await;
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page("/admin");
     }
-    let session = match app.session_from_headers(&headers).await {
-        Ok(session) => session,
-        Err(resp) => return resp,
+    let Ok(session) = app.session_from_headers(&headers).await else {
+        return session_check_failed_page("/admin");
     };
     if app.cfg().auth_enforced() && session.is_none() {
         return redirect("/auth/discord/login?next=%2Fadmin", None);
@@ -772,7 +773,14 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
 
 async fn spa(app: &DashboardApp, display_name: &str) -> Response {
     let Some(html) = load_static_html(app, "dashboard.html").await else {
-        return err_text(500, "Das Dashboard konnte nicht geladen werden.");
+        return ErrorPage {
+            status: 500,
+            heading: "Dashboard nicht geladen",
+            message: "Das Dashboard konnte nicht geladen werden.",
+            way_label: "Erneut versuchen",
+            way_href: "/admin",
+        }
+        .into_response();
     };
     render_spa(html, display_name, "%2Fadmin")
 }
@@ -783,11 +791,10 @@ async fn insights_page(State(app): State<DashboardApp>, headers: HeaderMap) -> R
         return redirect("/admin#insights", None);
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page("/insights");
     }
-    let session = match app.session_from_headers(&headers).await {
-        Ok(session) => session,
-        Err(resp) => return resp,
+    let Ok(session) = app.session_from_headers(&headers).await else {
+        return session_check_failed_page("/insights");
     };
     if app.cfg().auth_enforced() && session.is_none() {
         return redirect("/auth/discord/login?next=%2Finsights", None);
@@ -845,24 +852,26 @@ async fn login(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now = now_unix_f64();
+    let requested_next = params.get("next").map(String::as_str).unwrap_or("");
     if !app.rate_ok(&peer.ip().to_string(), 10, 60.0, now) {
-        return err_text(
-            429,
-            "Zu viele Login-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return ErrorPage {
+            status: 429,
+            heading: "Kurz warten",
+            message: "Zu viele Anmeldeversuche. Bitte versuche es in einer Minute erneut.",
+            way_label: "Erneut anmelden",
+            way_href: &login_href(app.cfg(), requested_next),
+        }
+        .into_response();
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page(&login_href(app.cfg(), requested_next));
     }
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
     }
-    let next_path = public_dashboard_redirect_url(
-        app.cfg(),
-        params.get("next").map(String::as_str).unwrap_or(""),
-    );
+    let next_path = public_dashboard_redirect_url(app.cfg(), requested_next);
     let redirect_uri = app.cfg().discord_redirect_uri.clone();
-    let state = crate::token::session_token();
+    let state = format!("{ADMIN_STATE_PREFIX}{}", crate::token::session_token());
     {
         let mut states = app.login_states();
         prune_login_states(&mut states, now);
@@ -890,21 +899,16 @@ async fn callback(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now_f = now_unix_f64();
+    let state = params.get("state").map(|s| s.trim()).unwrap_or("");
+    let admin = state.starts_with(ADMIN_STATE_PREFIX);
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now_f) {
-        return err_text(
-            429,
-            "Zu viele OAuth-Callback-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return callback_page(app.cfg(), admin, CallbackFailure::TooMany);
     }
     if !app.cfg().discord_oauth_configured() {
-        return auth_misconfigured_response();
+        return callback_page(app.cfg(), admin, CallbackFailure::Misconfigured);
     }
-    let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() {
-        return err_text(
-            400,
-            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-        );
+        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
     }
     let now = now_unix();
     let state_data = match app.inner.states.validate(state, now).await {
@@ -914,35 +918,19 @@ async fn callback(
             if app.login_states().contains_key(state) {
                 return own_login_complete(&app, state, &params, &headers).await;
             }
-            return err_text(
-                400,
-                "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-            );
+            return callback_page(app.cfg(), admin, CallbackFailure::Expired);
         }
-        Err(_) => {
-            return err_text(
-                500,
-                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
-            )
-        }
+        Err(_) => return callback_page(app.cfg(), admin, CallbackFailure::Store),
     };
     if state_data.provider.trim().to_lowercase() != "discord" {
-        return err_text(
-            400,
-            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-        );
+        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
     }
 
     let is_delegated = state_data.flow_type.starts_with("delegated:");
     if !is_delegated {
         match app.inner.states.consume(state, now).await {
             Ok(true) => {}
-            _ => {
-                return err_text(
-                    400,
-                    "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-                )
-            }
+            _ => return callback_page(app.cfg(), admin, CallbackFailure::Expired),
         }
     }
 
@@ -1016,10 +1004,7 @@ async fn own_callback(
 ) -> Response {
     let now = now_unix_f64();
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now) {
-        return err_text(
-            429,
-            "Zu viele OAuth-Callback-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return callback_page(app.cfg(), true, CallbackFailure::TooMany);
     }
     let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     own_login_complete(&app, state, &params, &headers).await
@@ -1034,7 +1019,7 @@ async fn own_login_complete(
     headers: &HeaderMap,
 ) -> Response {
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return callback_page(app.cfg(), true, CallbackFailure::Misconfigured);
     }
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
@@ -1042,17 +1027,17 @@ async fn own_login_complete(
     let error = params.get("error").map(|s| s.trim()).unwrap_or("");
     if !error.is_empty() {
         tracing::warn!(%error, "Discord OAuth abgelehnt");
-        return err_text(
+        return sign_in_page(
+            app.cfg(),
             401,
-            "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen.",
+            "Anmeldung abgebrochen",
+            "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen. \
+             Du bist nicht angemeldet.",
         );
     }
     let code = params.get("code").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() || code.is_empty() {
-        return err_text(
-            400,
-            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-        );
+        return callback_page(app.cfg(), true, CallbackFailure::Expired);
     }
     let now = now_unix_f64();
     let login_state = {
@@ -1061,10 +1046,7 @@ async fn own_login_complete(
         states.remove(state)
     };
     let Some(login_state) = login_state else {
-        return err_text(
-            400,
-            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
-        );
+        return callback_page(app.cfg(), true, CallbackFailure::Expired);
     };
 
     let token = app
@@ -1073,16 +1055,18 @@ async fn own_login_complete(
         .exchange_code(code, &login_state.redirect_uri)
         .await;
     let Some(token) = token.filter(|t| !t.access_token.trim().is_empty()) else {
-        return err_text(
+        return sign_in_page(
+            app.cfg(),
             401,
-            "Die Anmeldung über Discord ist fehlgeschlagen. Bitte versuche es erneut.",
+            "Anmeldung fehlgeschlagen",
+            "Die Anmeldung über Discord hat nicht geklappt. Bitte versuche es erneut.",
         );
     };
     let Some(user) = app.inner.oauth.fetch_user(&token.access_token).await else {
-        return err_text(401, "Discord-User konnte nicht geladen werden.");
+        return profile_failed_page(app.cfg());
     };
     let Some(user_id) = user.id_u64() else {
-        return err_text(401, "Ungültige Discord-User-ID.");
+        return profile_failed_page(app.cfg());
     };
 
     let info = app
@@ -1098,10 +1082,12 @@ async fn own_login_complete(
             reason = outcome.reason,
             "AUDIT dashboard login denied"
         );
-        return err_text(
+        return sign_in_page(
+            app.cfg(),
             403,
+            "Kein Zugriff",
             "Kein Zugriff auf das Admin-Dashboard. Benötigt: Administrator-Recht, \
-             Moderator-Rolle oder die Rolle \"DC Admin Dashboard\".",
+             Moderator-Rolle oder die Rolle „DC Admin Dashboard“.",
         );
     };
 
@@ -1123,10 +1109,7 @@ async fn own_login_complete(
         Ok(session_id) => session_id,
         Err(error) => {
             tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-            return err_text(
-                500,
-                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
-            );
+            return callback_page(app.cfg(), true, CallbackFailure::Store);
         }
     };
     let cookie = build_session_cookie(
@@ -1145,10 +1128,16 @@ async fn logout(State(app): State<DashboardApp>, headers: HeaderMap) -> Response
     for session_id in read_cookies(&headers, SESSION_COOKIE) {
         if let Err(error) = app.inner.sessions.remove(&session_id).await {
             tracing::warn!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
-            return err_text(
-                500,
-                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
-            );
+            return ErrorPage {
+                status: 500,
+                heading: "Abmelden hat nicht geklappt",
+                message: "Du bist noch angemeldet. Bitte melde dich noch einmal ab. \
+                          Auf einem gemeinsam genutzten Gerät schließe den Browser erst, \
+                          wenn das geklappt hat.",
+                way_label: "Erneut abmelden",
+                way_href: "/auth/logout",
+            }
+            .into_response();
         }
     }
     let target = if app.cfg().auth_enforced() {
@@ -2162,6 +2151,105 @@ fn auth_misconfigured_response() -> Response {
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
 }
 
+// ── Fehlerseiten der Browser-Routen ─────────────────────────────────────────
+
+fn misconfigured_page(retry_href: &str) -> Response {
+    ErrorPage {
+        status: 503,
+        heading: "Anmeldung nicht eingerichtet",
+        message: AUTH_MISCONFIGURED_MESSAGE,
+        way_label: "Erneut versuchen",
+        way_href: retry_href,
+    }
+    .into_response()
+}
+
+fn session_check_failed_page(retry_href: &str) -> Response {
+    ErrorPage {
+        status: 500,
+        heading: "Anmeldung nicht geprüft",
+        message: "Deine Anmeldung konnte gerade nicht geprüft werden.",
+        way_label: "Erneut versuchen",
+        way_href: retry_href,
+    }
+    .into_response()
+}
+
+fn login_href(cfg: &DashboardConfig, next: &str) -> String {
+    let next = next.trim();
+    let path = if next.is_empty() {
+        ADMIN_LOGIN_URL.to_string()
+    } else {
+        let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+        format!("{ADMIN_LOGIN_URL}?next={encoded}")
+    };
+    public_dashboard_redirect_url(cfg, &path)
+}
+
+fn sign_in_page(cfg: &DashboardConfig, status: u16, heading: &str, message: &str) -> Response {
+    ErrorPage {
+        status,
+        heading,
+        message,
+        way_label: "Erneut anmelden",
+        way_href: &login_href(cfg, ""),
+    }
+    .into_response()
+}
+
+fn profile_failed_page(cfg: &DashboardConfig) -> Response {
+    sign_in_page(
+        cfg,
+        401,
+        "Anmeldung fehlgeschlagen",
+        "Dein Discord-Profil konnte nicht geladen werden. Bitte melde dich erneut an.",
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CallbackFailure {
+    TooMany,
+    Misconfigured,
+    Expired,
+    Store,
+}
+
+fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -> Response {
+    let (status, heading, message) = match failure {
+        CallbackFailure::TooMany => (
+            429,
+            "Kurz warten",
+            "Zu viele Anmeldeversuche. Bitte versuche es in einer Minute erneut.",
+        ),
+        CallbackFailure::Misconfigured => (
+            503,
+            "Anmeldung nicht eingerichtet",
+            AUTH_MISCONFIGURED_MESSAGE,
+        ),
+        CallbackFailure::Expired => (
+            400,
+            "Anmeldung abgelaufen",
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        ),
+        CallbackFailure::Store => (
+            500,
+            "Anmeldung fehlgeschlagen",
+            "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+        ),
+    };
+    if admin {
+        return sign_in_page(cfg, status, heading, message);
+    }
+    ErrorPage {
+        status,
+        heading,
+        message,
+        way_label: "Zur Community-Seite",
+        way_href: COMMUNITY_URL,
+    }
+    .into_response()
+}
+
 // ── OAuth-Ergebnis persistieren ─────────────────────────────────────────────
 
 async fn store_oauth_result(app: &DashboardApp, state: &str, metadata: &Value, result: Value) {
@@ -2410,9 +2498,16 @@ fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     if let Some(cookie) = set_cookie {
         builder = builder.header(header::SET_COOKIE, cookie);
     }
-    builder
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    builder.body(Body::empty()).unwrap_or_else(|_| {
+        ErrorPage {
+            status: 500,
+            heading: "Weiterleitung fehlgeschlagen",
+            message: "Die Weiterleitung hat nicht geklappt. Bitte versuche es erneut.",
+            way_label: "Zur Community-Seite",
+            way_href: COMMUNITY_URL,
+        }
+        .into_response()
+    })
 }
 
 /// Delegierte Flows hängen `?state_id=<state>` an, damit der aufrufende Dienst
@@ -3166,10 +3261,133 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
+        let way = assert_error_page(response, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert!(way.0.contains(AUTH_MISCONFIGURED_MESSAGE));
+        assert_eq!(way.1, "/admin");
+    }
+
+    async fn assert_error_page(response: Response, status: StatusCode) -> (String, String) {
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let html = body_string(response).await;
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(!html.contains("Discord-User"));
+        let way = html
+            .split("<a class=\"way\" href=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("way on")
+            .to_string();
+        (html, way)
+    }
+
+    async fn get_page(app: &Router, uri: &str) -> Response {
+        app.clone()
+            .oneshot(loopback_get(uri))
             .await
-            .expect("body");
-        assert_eq!(&body[..], AUTH_MISCONFIGURED_MESSAGE.as_bytes());
+            .expect("response")
+    }
+
+    #[tokio::test]
+    async fn browser_routes_answer_errors_with_a_designed_page() {
+        let (_dir, _db, unconfigured) = test_router(DashboardConfig::from_lookup(|_| None)).await;
+        for uri in [
+            "/",
+            "/admin",
+            "/insights",
+            "/auth/discord/login",
+            "/auth/discord/callback?state=x&code=y",
+            "/callback/discord?state=x&code=y",
+        ] {
+            assert_error_page(
+                get_page(&unconfigured, uri).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_router(twitch_link_cfg(&api)).await;
+        for uri in [
+            "/auth/discord/callback?error=access_denied&state=admin.x",
+            "/callback/discord?state=admin.weg&code=y",
+            "/auth/discord/callback?state=admin.weg&code=y",
+        ] {
+            let response = get_page(&app, uri).await;
+            let status = response.status();
+            assert!(status.is_client_error(), "{uri}: {status}");
+            let (_, way) = assert_error_page(response, status).await;
+            assert!(way.ends_with("/auth/discord/login"), "{uri}: {way}");
+        }
+
+        let (_, way) = assert_error_page(
+            get_page(&app, "/callback/discord?state=fremd&code=y").await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(way, COMMUNITY_URL);
+
+        let login = "/auth/discord/login?next=%2Fadmin%3Fa%3D%22%3E%3Cscript%3E";
+        for _ in 0..10 {
+            get_page(&app, login).await;
+        }
+        let (html, way) =
+            assert_error_page(get_page(&app, login).await, StatusCode::TOO_MANY_REQUESTS).await;
+        assert!(!html.contains("<script>"));
+        assert!(
+            way.contains("next=%2Fadmin%3Fa%3D%22%3E%3Cscript%3E"),
+            "{way}"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_failure_says_the_person_is_still_signed_in() {
+        let (_dir, db, app) = test_router(twitch_link_cfg("http://127.0.0.1:9")).await;
+        db.pool().close().await;
+        let mut request = loopback_get("/auth/logout");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_static("master_dash_session=abc"),
+        );
+        let response = app.oneshot(request).await.expect("response");
+        let (html, way) = assert_error_page(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(html.contains("Du bist noch angemeldet."));
+        assert_eq!(way, "/auth/logout");
+    }
+
+    #[tokio::test]
+    async fn session_store_failure_on_the_dashboard_offers_a_retry() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = app
+            .inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id: 42,
+                    username: "admin".to_string(),
+                    display_name: "Admin".to_string(),
+                    reason: "test".to_string(),
+                    access_level: AccessLevel::Full,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session");
+        db.pool().close().await;
+        let app = router(app);
+        for (uri, retry) in [("/admin", "/admin"), ("/insights", "/insights")] {
+            let mut request = loopback_get(uri);
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+            );
+            let response = app.clone().oneshot(request).await.expect("response");
+            let (_, way) = assert_error_page(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert_eq!(way, retry);
+        }
     }
 
     #[tokio::test]

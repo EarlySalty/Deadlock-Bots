@@ -32,6 +32,7 @@ pub mod clips;
 pub mod config;
 pub mod db;
 pub mod deadlock;
+mod error_page;
 pub mod fonts;
 pub mod insights;
 pub mod insights_sync;

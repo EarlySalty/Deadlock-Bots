@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -424,11 +425,21 @@ fn retrieval_response_valid(value: &RetrievalResponse) -> bool {
 pub(crate) async fn retrieve(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
-    Json(request): Json<RetrievalRequest>,
+    request: Result<Json<RetrievalRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = app.guard_full(&headers).await {
         return private_response(response);
     }
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            tracing::debug!(detail = %rejection.body_text(), "Eingabe abgelehnt");
+            return private_response(err_text(
+                rejection.status().as_u16(),
+                "Eine Eingabe ist ungültig oder zu lang. Bitte prüfe die Suchfrage.",
+            ));
+        }
+    };
     let question = request.question.trim();
     if question.is_empty() || question.chars().count() > 4000 {
         return private_response(err_text(400, "Die Suche benötigt 1 bis 4000 Zeichen."));

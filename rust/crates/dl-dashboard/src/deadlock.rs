@@ -283,7 +283,7 @@ fn parse_build_row(raw: &Value, index: usize) -> Result<BuildRow, Response> {
         return Err(invalid_input(&format!("builds[{index}] must be an object")));
     }
     let build_id = coerce_int(get2(raw, "build_id", "buildId"))
-        .ok_or_else(|| err_text(400, &format!("builds[{index}].build_id must be integer")))?;
+        .ok_or_else(|| invalid_input(&format!("builds[{index}].build_id must be integer")))?;
     let build_name = normalize_target_name(
         get2(raw, "build_name", "buildName"),
         &format!("builds[{index}].build_name"),
@@ -294,10 +294,9 @@ fn parse_build_row(raw: &Value, index: usize) -> Result<BuildRow, Response> {
         .trim()
         .to_string();
     if author_name.is_empty() {
-        return Err(err_text(
-            400,
-            &format!("builds[{index}].author_name is required"),
-        ));
+        return Err(invalid_input(&format!(
+            "builds[{index}].author_name is required"
+        )));
     }
     let is_active = coerce_req_bool(
         get2(raw, "is_active", "isActive"),
@@ -309,7 +308,7 @@ fn parse_build_row(raw: &Value, index: usize) -> Result<BuildRow, Response> {
         None | Some(Value::Null) => 100,
         Some(Value::String(s)) if s.trim().is_empty() => 100,
         other => coerce_int(other)
-            .ok_or_else(|| err_text(400, &format!("builds[{index}].sort_order must be integer")))?,
+            .ok_or_else(|| invalid_input(&format!("builds[{index}].sort_order must be integer")))?,
     };
     Ok(BuildRow {
         build_id,

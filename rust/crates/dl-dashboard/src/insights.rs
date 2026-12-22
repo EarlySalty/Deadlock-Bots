@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use axum::extract::multipart::MultipartRejection;
 use axum::extract::{Multipart, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -1029,11 +1030,22 @@ pub async fn import(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Response {
     if let Err(resp) = app.guard_mutate(&headers, true).await {
         return resp;
     }
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(rejection) => {
+            tracing::debug!(detail = %rejection.body_text(), "Upload abgelehnt");
+            return import_error_json(
+                rejection.status().as_u16(),
+                "Upload konnte nicht gelesen werden. Bitte erneut versuchen",
+                json!({}),
+            );
+        }
+    };
     let guild_id = match params
         .get("guild_id")
         .map(|s| s.trim())

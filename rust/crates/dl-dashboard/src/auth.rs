@@ -27,9 +27,11 @@ impl InternalReject {
 
     pub fn message(self) -> &'static str {
         match self {
-            InternalReject::NotLoopback => "loopback access required",
-            InternalReject::MissingOrInvalidToken => "missing or invalid X-Internal-Token",
-            InternalReject::NotConfigured => "internal api token not configured",
+            InternalReject::NotLoopback => "Zugriff nur vom selben Server aus.",
+            InternalReject::MissingOrInvalidToken => {
+                "Der interne Zugangsschlüssel fehlt oder ist ungültig."
+            }
+            InternalReject::NotConfigured => "Der interne Zugang ist nicht eingerichtet.",
         }
     }
 }
