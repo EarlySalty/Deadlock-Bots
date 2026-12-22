@@ -786,7 +786,7 @@ function showAgentNotice(error) {
   }
   const updated = document.getElementById('lastUpdated');
   if (updated) updated.textContent = 'Agenten-Sitzung';
-  document.querySelector('.main').classList.toggle('agent-refused', !globalTimeline);
+  document.querySelector('.main').classList.toggle('agent-refused', !globalTimeline.generated_at);
 }
 
 function clearAgentNotice() {
