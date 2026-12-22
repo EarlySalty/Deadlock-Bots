@@ -360,7 +360,7 @@ pub fn publication_status(publication: &Publication) -> Markup {
                     input id="publish-at" type="datetime-local" name="at" required value=[publication.publish_at.map(super::berlin_input)];
                     div class="ccs-inline" {
                         button class="ccs-btn ccs-btn-primary" { "Planen" }
-                        button class="ccs-btn" name="now" value="true" formnovalidate { "Sofort veröffentlichen" }
+                        button class="ccs-btn" name="now" value="true" formnovalidate data-confirm="Video jetzt sofort auf YouTube veröffentlichen? Danach ist es für alle sichtbar." { "Sofort veröffentlichen" }
                     }
                 }
             }

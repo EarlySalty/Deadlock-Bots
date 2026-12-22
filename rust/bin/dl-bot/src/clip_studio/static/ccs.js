@@ -273,7 +273,8 @@
   }
 
   async function submitApi(form, submitter) {
-    if (form.dataset.confirm && !confirm(form.dataset.confirm)) return
+    const question = submitter?.dataset.confirm || form.dataset.confirm
+    if (question && !confirm(question)) return
     const [method, url] = form.dataset.api.split(' ')
     const body = collect(form, submitter)
     if (form.hasAttribute('data-bulk') && !(body.ids || []).length) {
