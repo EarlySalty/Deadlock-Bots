@@ -1,0 +1,35 @@
+guild_id = 1289721245281292288
+owner_user_ids = [662995601738170389]
+moderator_role_ids = [1337518124647579661]
+dev_role_id = 1411000883155832852
+confirm_ttl_secs = 600
+intent_timeout_secs = 8
+
+[github]
+owner = "EarlySalty"
+permission = "push"
+repos = [
+    "Deadlock-Bots",
+    "Deadlock-Brain",
+    "Deadlock-Twitch-Bot",
+    "Deadlock-Steam-Bot",
+    "Deadlock-Turniere",
+    "Deadlock--Patchnotes-Bot",
+    "deadlock-live-match-collector",
+    "Website",
+    "uplink",
+    "rs-relay",
+    "gate",
+    "caddy-config",
+    "claude-config",
+]
+
+[tailscale]
+tailnet = "-"
+machines = ["v50671-kde", "ionos-linux-rdp"]
+
+[reminder]
+recipient = "info@earlysalty.de"
+lead_days = 14
+check_interval_hours = 24
+token_console_url = "https://login.tailscale.com/admin/settings/keys"

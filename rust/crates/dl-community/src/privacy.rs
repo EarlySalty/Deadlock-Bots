@@ -222,6 +222,20 @@ fn uses_subject_projected_export(spec: RedactionSpec) -> bool {
 /// gemappt. Nicht vorhandene Alt-Tabellen werden via `to_regclass` übersprungen.
 const USER_TABLES: &[TableSpec] = &[
     TableSpec::new(
+        "dev_access_grants",
+        "target_user_id",
+        "core.dev_access_grants",
+        "target_user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "dev_access_requests",
+        "target_user_id",
+        "core.dev_access_requests",
+        "target_user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "core_users",
         "discord_id",
         "core.users",
@@ -1235,6 +1249,13 @@ const USER_TABLES: &[TableSpec] = &[
 ];
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
+    TableSpec::new(
+        "dev_access_requests",
+        "requested_by",
+        "core.dev_access_requests",
+        "requested_by",
+        ColumnType::I64,
+    ),
     TableSpec::new(
         "turnier_pug_requests",
         "decided_by",
@@ -4841,6 +4862,13 @@ mod privacy_contract_tests {
             "coaching.suggestion_log".to_string(),
             "respond_by".to_string(),
         ));
+        for (relation, column) in [
+            ("core.dev_access_requests", "github_user_id"),
+            ("core.dev_access_grants", "github_user_id"),
+            ("core.agent_access_switch", "changed_by"),
+        ] {
+            out.insert((relation.to_string(), column.to_string()));
+        }
         out
     }
 

@@ -269,6 +269,7 @@ pub struct BrainHandler {
     pub conversations: Mutex<BrainConversations>,
     pub reply_owners: Arc<BrainReplyOwners>,
     pub asker_scope: crate::asker_scope::AskerScopeLimits,
+    pub dev_access: Option<Arc<crate::dev_access::DevAccess>>,
 }
 
 pub struct MentionOwner {
@@ -1390,7 +1391,6 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        let deadline = self.answer_deadline();
         if self
             .reply_owners
             .owned_by_other(BrainReplier::Mention, event)
@@ -1404,6 +1404,13 @@ impl BrainHandler {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
+        if let Some(dev_access) = &self.dev_access {
+            if dev_access.handle_message(event, bot_id).await {
+                self.clear_guide_pending(event, proactive).await;
+                return;
+            }
+        }
+        let deadline = self.answer_deadline();
         if self
             .handle_direct_message_event(event, bot_id, replies, deadline)
             .await
@@ -5890,6 +5897,7 @@ mod tests {
             conversations: Default::default(),
             reply_owners: BrainReplyOwners::new(),
             asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+            dev_access: None,
         }
     }
 

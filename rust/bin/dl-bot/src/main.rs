@@ -12,6 +12,7 @@ mod build_publisher;
 mod clip_studio;
 mod coaching_launch;
 mod coaching_seam;
+mod dev_access;
 mod discord_pages;
 mod gateway_watchdog;
 mod journeyglue;
@@ -208,6 +209,76 @@ fn env_f64_default(name: &str, default: f64) -> f64 {
         .and_then(|value| value.parse::<f64>().ok())
         .map(|value| value.clamp(0.0, 1.0))
         .unwrap_or(default)
+}
+
+fn build_dev_access(
+    release_root: &std::path::Path,
+    adapter: Arc<dl_discord::DiscordAdapter>,
+    pool: sqlx::PgPool,
+    mail_config: dl_core::bot_config::GatewayWatchdogConfig,
+    privacy: dev_access::PrivacyCheck,
+) -> Option<Arc<dev_access::DevAccess>> {
+    let config = match dev_access::DevAccessConfig::load(release_root) {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            tracing::warn!(%error, "Dev-Zugang deaktiviert: Konfiguration fehlt oder ist ungültig");
+            return None;
+        }
+    };
+    let timeout = config.http_timeout();
+    let github = dl_core::runtime_config::secret_value(
+        dl_core::runtime_config::DEV_ACCESS_GITHUB_TOKEN_NAME,
+    )
+    .and_then(|token| {
+        dev_access::GithubHttp::new(
+            dev_access::GITHUB_API_BASE,
+            &config.github.owner,
+            &config.github.permission,
+            token,
+            timeout,
+        )
+        .map_err(|error| tracing::warn!(%error, "Dev-Zugang: GitHub-Client nicht gebaut"))
+        .ok()
+    });
+    let tailscale = dl_core::runtime_config::secret_value(
+        dl_core::runtime_config::DEV_ACCESS_TAILSCALE_TOKEN_NAME,
+    )
+    .and_then(|token| {
+        dev_access::TailscaleHttp::new(
+            dev_access::TAILSCALE_API_BASE,
+            &config.tailscale.tailnet,
+            token,
+            timeout,
+        )
+        .map_err(|error| tracing::warn!(%error, "Dev-Zugang: Tailscale-Client nicht gebaut"))
+        .ok()
+    });
+    tracing::info!(
+        github = github.is_some(),
+        tailscale = tailscale.is_some(),
+        "Dev-Zugang angeschlossen"
+    );
+    let store = dev_access::PgDevAccessStore::new(pool);
+    dev_access::TokenReminder::new(
+        config.reminder.clone(),
+        tailscale.clone().map(|client| client as Arc<_>),
+        dev_access::GatewayMailer::new(mail_config),
+        store.clone(),
+    )
+    .spawn();
+    let intent = chat_text_generator(dl_ai::LlmUseCase::BrainAntwort, true)
+        .map(|generator| dev_access::AiIntentExtractor::new(generator) as Arc<_>);
+    let dev_access = dev_access::DevAccess::new(
+        config,
+        dev_access::DiscordAccess::new(adapter),
+        github.map(|client| client as Arc<_>),
+        tailscale.map(|client| client as Arc<_>),
+        intent,
+        store,
+        privacy,
+    );
+    dev_access.spawn_recovery();
+    Some(dev_access)
 }
 
 /// Einziger Weg vom Bot zum Sprachmodell: Anbieterwahl und Compliance-Gate aus
@@ -1245,6 +1316,19 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             )),
         ),
     );
+    let dev_access = build_dev_access(
+        &repository_root,
+        adapter.clone(),
+        central_pool.clone(),
+        operating.gateway_watchdog.clone(),
+        dev_access::PrivacyCheck {
+            gate: brain_privacy_gate.clone(),
+            budget: brain_privacy_budget,
+        },
+    );
+    if let Some(dev_access) = &dev_access {
+        router.on_prefix(dev_access::CUSTOM_ID_PREFIX, dev_access.clone());
+    }
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1279,6 +1363,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 conversations: Default::default(),
                 reply_owners: brain_reply_owners.clone(),
                 asker_scope,
+                dev_access: dev_access.clone(),
             }))
         }
     };

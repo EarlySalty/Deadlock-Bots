@@ -38,6 +38,7 @@ fn needs_immediate_defer(custom_id: &str) -> bool {
         "aimod:untimeout:",
         "aimod:unban:",
         "coach_claim_",
+        "devzugang:ok:",
     ]
     .iter()
     .any(|prefix| custom_id.starts_with(prefix))

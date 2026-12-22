@@ -88,11 +88,27 @@ pub struct DashboardConfig {
     pub turnier_tokens: Vec<String>,
     /// Tokens für die Twitch-internen Routen (validate/import-session).
     pub twitch_tokens: Vec<String>,
+    pub agent_access: Option<Settings>,
+    pub agent_access_config_error: Option<crate::agent_access::ConfigError>,
 }
 
 impl DashboardConfig {
     pub fn from_env() -> Self {
-        Self::from_lookup(dl_core::runtime_config::lookup)
+        let mut config = Self::from_lookup(dl_core::runtime_config::lookup);
+        if let Ok(operating) = dl_core::config::process_bot_config() {
+            match Settings::from_config(&operating.snapshot().agent_access) {
+                Ok(settings) => config.agent_access = settings,
+                Err(error) => {
+                    tracing::error!(
+                        field = error.field,
+                        reason = error.reason,
+                        "agent access configuration invalid; feature disabled"
+                    );
+                    config.agent_access_config_error = Some(error);
+                }
+            }
+        }
+        config
     }
 
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
@@ -172,6 +188,8 @@ impl DashboardConfig {
                 .unwrap_or(DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS),
             turnier_tokens,
             twitch_tokens,
+            agent_access: None,
+            agent_access_config_error: None,
         }
     }
 
@@ -382,4 +400,5 @@ mod tests {
         assert!(cfg.allowed_origins.contains(&"https://b.de".to_string()));
     }
 }
+use crate::agent_access::Settings;
 use std::path::PathBuf;

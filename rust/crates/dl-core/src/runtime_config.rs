@@ -1043,13 +1043,18 @@ impl BotConfig {
     }
 }
 
+pub const DEV_ACCESS_GITHUB_TOKEN_NAME: &str = "DEV_ACCESS_GITHUB_TOKEN";
+pub const DEV_ACCESS_TAILSCALE_TOKEN_NAME: &str = "tailscale";
+
 pub fn secret_value(key: &str) -> Option<String> {
     match key {
         "DISCORD_BRAIN_CLIENT_TOKEN"
         | "DISCORD_PUBLIC_FACTS_TOKEN"
         | "GOOGLE_OAUTH_ID"
         | "GOOGLE_CLIENT_SECRET"
-        | "VIRUSTOTAL_API_KEY" => crate::token_snapshot::value(key)
+        | "VIRUSTOTAL_API_KEY"
+        | DEV_ACCESS_GITHUB_TOKEN_NAME
+        | DEV_ACCESS_TAILSCALE_TOKEN_NAME => crate::token_snapshot::value(key)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),

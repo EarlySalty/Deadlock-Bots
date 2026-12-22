@@ -50,6 +50,14 @@ oder `Street Brawl`) und erstellt dir direkt eine eigene Lane in diesem Modus
 (ohne gespeicherten Standard: Casual). Über den Router erstellte Casual-Lanes
 starten mit 6 Plätzen.
 
+Das Einsortieren in offene Lanes hängt am Schalter
+`runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`). Standard
+ist aus (`rust/bin/dl-bot/src/main.rs:892`), Wirkung nach Neustart. Ist er an,
+setzt der Router dich in eine passende offene Lane, und du bekommst eine eigene,
+wenn keine passt, wenn du direkt aus einem anderen Sprachkanal kommst oder
+innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
+(`rust/crates/dl-voice/src/router.rs:1175` bis `1277`).
+
 ## 3. Das Steuerungs-Panel
 
 Die Lane steuerst du im Kanal **<#1439564934592729161>**. Das Panel zeigt dir
