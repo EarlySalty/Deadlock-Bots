@@ -644,7 +644,7 @@ fn voice_ux_messages(
                     (
                         VOICE_UX_COMPONENT_ID_MANAGE_MEDIA,
                         manage,
-                        manage_container(),
+                        manage_container(dl_voice::tempvoice::RANK_GATE_ENABLED),
                     ),
                 ],
             ),
@@ -784,7 +784,36 @@ fn spawn_container() -> Value {
     )
 }
 
-fn manage_container() -> Value {
+fn manage_container(rank_gate_enabled: bool) -> Value {
+    let mut lane_buttons = vec![
+        emoji_button(
+            dl_voice::router::ROUTER_BUTTON_CLAIM,
+            3,
+            "tv_owner_claim",
+            dl_voice::router::ROUTER_EMOJI_CROWN,
+        ),
+        emoji_button(
+            dl_voice::router::ROUTER_BUTTON_RENAME,
+            2,
+            "tv_rename_btn",
+            dl_voice::router::ROUTER_EMOJI_RENAME,
+        ),
+        emoji_button(
+            dl_voice::router::ROUTER_BUTTON_LIMIT,
+            2,
+            "tv_limit_btn",
+            dl_voice::router::ROUTER_EMOJI_LIMIT,
+        ),
+        emoji_button(
+            dl_voice::router::ROUTER_BUTTON_MODE,
+            2,
+            "tv_mode_switch_btn",
+            dl_voice::router::ROUTER_EMOJI_MODE,
+        ),
+    ];
+    if rank_gate_enabled {
+        lane_buttons.push(button("🔓 Rang-Gate", 2, "tv_rank_gate"));
+    }
     container(
         VOICE_UX_COMPONENT_ID_MANAGE_CONTAINER,
         vec![
@@ -796,36 +825,7 @@ fn manage_container() -> Value {
                 VOICE_UX_COMPONENT_ID_MANAGE_LANE_CAPTION,
                 dl_voice::router::ROUTER_PANEL_LANE_CAPTION.to_string(),
             ),
-            action_row(
-                VOICE_UX_COMPONENT_ID_MANAGE_LANE_ROW,
-                vec![
-                    emoji_button(
-                        dl_voice::router::ROUTER_BUTTON_CLAIM,
-                        3,
-                        "tv_owner_claim",
-                        dl_voice::router::ROUTER_EMOJI_CROWN,
-                    ),
-                    emoji_button(
-                        dl_voice::router::ROUTER_BUTTON_RENAME,
-                        2,
-                        "tv_rename_btn",
-                        dl_voice::router::ROUTER_EMOJI_RENAME,
-                    ),
-                    emoji_button(
-                        dl_voice::router::ROUTER_BUTTON_LIMIT,
-                        2,
-                        "tv_limit_btn",
-                        dl_voice::router::ROUTER_EMOJI_LIMIT,
-                    ),
-                    emoji_button(
-                        dl_voice::router::ROUTER_BUTTON_MODE,
-                        2,
-                        "tv_mode_switch_btn",
-                        dl_voice::router::ROUTER_EMOJI_MODE,
-                    ),
-                    button("🔓 Rang-Gate", 2, "tv_rank_gate"),
-                ],
-            ),
+            action_row(VOICE_UX_COMPONENT_ID_MANAGE_LANE_ROW, lane_buttons),
             text_display(
                 VOICE_UX_COMPONENT_ID_MANAGE_MOD_CAPTION,
                 dl_voice::router::ROUTER_PANEL_MOD_CAPTION.to_string(),
@@ -1121,12 +1121,22 @@ mod tests {
                 .as_str()
                 .expect("lfg text");
             assert!(lfg_text.contains("/555/555"));
-            // Message 2: Verwalten-Reihe ohne ⚙️ Voreinstellungen, aber mit Rang-Gate.
+            // Message 2: Verwalten-Reihe ohne ⚙️ Voreinstellungen.
             let msg1_custom_ids =
                 collect_component_custom_ids(&target.messages[1].payload.components);
             assert!(!msg1_custom_ids.contains(&"tv_prefs_open".to_string()));
             assert!(msg1_custom_ids.contains(&"tv_owner_claim".to_string()));
-            assert!(msg1_custom_ids.contains(&"tv_rank_gate".to_string()));
+            assert_eq!(
+                msg1_custom_ids.contains(&"tv_rank_gate".to_string()),
+                dl_voice::tempvoice::RANK_GATE_ENABLED
+            );
+            for rank_gate_enabled in [false, true] {
+                assert_eq!(
+                    collect_component_custom_ids(&[manage_container(rank_gate_enabled)])
+                        .contains(&"tv_rank_gate".to_string()),
+                    rank_gate_enabled
+                );
+            }
             assert_eq!(target.messages[0].action, "planned_post");
         }
     }

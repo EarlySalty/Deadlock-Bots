@@ -14947,13 +14947,26 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .as_array()
             .expect("mode buttons");
         assert!(mode_buttons.iter().all(|button| button["style"] == 2));
-        // Verwalten-Reihe endet ohne ⚙️ Voreinstellungen bei Rang-Gate.
+        // Verwalten-Reihe endet ohne ⚙️ Voreinstellungen.
         let lane_row = messages[1]["payload"]["components"][0]["components"][8]["components"]
             .as_array()
             .expect("lane row");
-        assert_eq!(lane_row.len(), 5);
-        assert_eq!(lane_row[3]["custom_id"], "tv_mode_switch_btn");
-        assert_eq!(lane_row[4]["custom_id"], "tv_rank_gate");
+        let mut lane_ids = vec![
+            "tv_owner_claim",
+            "tv_rename_btn",
+            "tv_limit_btn",
+            "tv_mode_switch_btn",
+        ];
+        if dl_voice::tempvoice::RANK_GATE_ENABLED {
+            lane_ids.push("tv_rank_gate");
+        }
+        assert_eq!(
+            lane_row
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str())
+                .collect::<Vec<_>>(),
+            lane_ids
+        );
         assert_eq!(
             body["result"]["forum_post"]["payload"]["allowed_mentions"]["parse"]
                 .as_array()
