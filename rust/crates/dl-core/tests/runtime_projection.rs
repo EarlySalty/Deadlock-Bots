@@ -24,6 +24,7 @@ discord_client_id="3456"
 session_ttl_seconds=3600
 [runtime.web]
 cors_origins=["https://example.invalid"]
+agent_validate_timeout_ms=1500
 "#,
     )
     .expect("typisierte Testkonfiguration");
@@ -40,6 +41,7 @@ cors_origins=["https://example.invalid"]
         ("TWITCH_INTERNAL_API_TIMEOUT_SEC", "3.5"),
         ("DISCORD_OAUTH_CLIENT_ID", "3456"),
         ("MASTER_DASHBOARD_SESSION_TTL_SEC", "3600"),
+        ("AGENT_ACCESS_VALIDATE_TIMEOUT_MS", "1500"),
     ] {
         assert_eq!(config.runtime_value(key).as_deref(), Some(value), "{key}");
     }
@@ -80,6 +82,9 @@ fn dangerous_invalid_or_secret_runtime_fields_fail_before_clients() {
         "[runtime.dashboard]\nsession_ttl_seconds=0",
         "[runtime.dashboard]\nmaster_broker_token='secret'",
         "[runtime.web]\ntierlist_refresh='true'",
+        "[runtime.web]\nagent_validate_timeout_ms=99",
+        "[runtime.web]\nagent_validate_timeout_ms=30001",
+        "[runtime.web]\nagent_validate_timeout_ms='1500'",
     ] {
         assert!(
             BotConfig::parse(&format!("schema_version=1\n{section}\n")).is_err(),

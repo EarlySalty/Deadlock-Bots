@@ -58,6 +58,8 @@ pub const RUNTIME_SPAN_RANGE: RangeInclusive<i64> = 1..=RUNTIME_SPAN_MAX as i64;
 pub const BROKER_SECONDS_RANGE: RangeInclusive<f64> = 0.001..=RUNTIME_SPAN_MAX as f64;
 pub const BRAIN_API_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 1..=120_000;
 pub const BRAIN_API_DEFAULT_TIMEOUT_MS: u64 = 65_000;
+pub const AGENT_ACCESS_VALIDATE_TIMEOUT_DEFAULT_MS: u64 = 3_000;
+pub const AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=30_000;
 pub const BROKER_IDEMPOTENCY_MAX_ENTRIES_RANGE: RangeInclusive<usize> = 1..=1_000_000;
 pub const BRAIN_DAILY_USER_LIMIT_RANGE: RangeInclusive<usize> = 1..=i64::MAX as usize;
 pub const BRAIN_DAILY_DEFAULT_USER_LIMIT: usize = 500;
@@ -273,6 +275,7 @@ section!(WebOptions {
     tierlist_host: IpAddr => "TIERLIST_PUBLIC_HOST",
     static_dir: PathBuf => "DL_STATIC_DIR",
     tierlist_refresh: bool => "DL_TIERLIST_REFRESH",
+    agent_validate_timeout_ms: u64 => "AGENT_ACCESS_VALIDATE_TIMEOUT_MS",
 });
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -491,6 +494,10 @@ impl RuntimeConfig {
             .dashboard
             .repo_refresh_timeout_seconds
             .is_some_and(|seconds| !REPO_REFRESH_TIMEOUT_SECONDS_RANGE.contains(&seconds))
+            || self
+                .web
+                .agent_validate_timeout_ms
+                .is_some_and(|ms| !AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE.contains(&ms))
         {
             return Err(invalid());
         }
