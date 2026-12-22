@@ -394,7 +394,7 @@ fn action_name(action_type: i32) -> String {
         191 => "Startseite geändert",
         192 => "Kanal-Status gesetzt",
         193 => "Kanal-Status entfernt",
-        _ => return format!("Unbekannt ({action_type})"),
+        _ => "Unbekannte Aktion",
     };
     name.to_string()
 }
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(action_name(40), "Einladung erstellt");
         assert_eq!(action_name(50), "Webhook erstellt");
         assert_eq!(action_name(192), "Kanal-Status gesetzt");
-        assert_eq!(action_name(999), "Unbekannt (999)");
+        assert_eq!(action_name(999), "Unbekannte Aktion");
     }
 
     #[test]

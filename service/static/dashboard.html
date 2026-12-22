@@ -8464,38 +8464,61 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             return Number.isNaN(date.getTime()) ? value : formatDateTime(date);
         }
 
+        const CHANGE_LABELS = new Map(Object.entries({
+            '$add': 'Rollen hinzugefügt', '$remove': 'Rollen entfernt', name: 'Name', nick: 'Spitzname',
+            topic: 'Kanalthema', description: 'Beschreibung', type: 'Art', position: 'Position', color: 'Farbe',
+            hoist: 'Getrennt angezeigt', mentionable: 'Erwähnbar', permissions: 'Rechte', allow: 'Erlaubt',
+            deny: 'Verboten', permission_overwrites: 'Kanalrechte', nsfw: 'Ab 18', bitrate: 'Bitrate',
+            user_limit: 'Plätze', rate_limit_per_user: 'Langsamer Modus', parent_id: 'Kategorie',
+            channel_id: 'Kanal', message_id: 'Nachricht', inviter_id: 'Eingeladen von', owner_id: 'Besitzer',
+            id: 'ID', count: 'Anzahl', delete_member_days: 'Tage ohne Aktivität',
+            members_removed: 'Entfernte Mitglieder', role_name: 'Rolle', code: 'Einladungscode',
+            max_uses: 'Höchstens nutzbar', max_age: 'Gültigkeit in Sekunden', uses: 'Nutzungen',
+            temporary: 'Befristete Mitgliedschaft', deaf: 'Server-taub', mute: 'Server-stumm',
+            communication_disabled_until: 'Auszeit bis', archived: 'Archiviert', locked: 'Gesperrt',
+            auto_archive_duration: 'Archivierung nach Minuten', enabled: 'Aktiv', avatar_hash: 'Profilbild',
+            icon_hash: 'Symbol', banner_hash: 'Banner',
+        }));
+        const UNNAMED = { channel: 'Unbekannter Kanal', role: 'Unbekannte Rolle', user: 'Mitglied' };
+
+        function changeLabel(key) {
+            return CHANGE_LABELS.get(key) ?? 'Einstellung';
+        }
+
         function displayId(value) {
             if (!value) return '–';
             const prefix = value.kind === 'channel' ? '#' : value.kind === 'role' ? '@' : '';
             if (value.name && value.id) return `${prefix}${value.name} (${value.id})`;
-            return value.name ? `${prefix}${value.name}` : value.id || '–';
+            if (value.name) return `${prefix}${value.name}`;
+            if (!value.id) return '–';
+            const unnamed = value.kind === undefined ? UNNAMED.user : UNNAMED[value.kind] ?? 'Ohne Namen';
+            return `${unnamed} (ID ${value.id})`;
         }
 
-        function compact(value) {
+        function compact(value, key) {
             if (value === null || value === undefined || value === '') return 'leer';
-            if (Array.isArray(value)) return value.map(compact).join(', ') || 'leer';
+            if (key?.endsWith('_hash')) return 'neues Bild';
+            if (Array.isArray(value)) return value.map(item => compact(item)).join(', ') || 'leer';
             if (typeof value === 'object') {
                 if (value.name && value.id) return `${value.name} (${value.id})`;
-                return Object.entries(value).map(([key, item]) => `${key}: ${compact(item)}`).join(', ') || 'leer';
+                return Object.entries(value).map(([name, item]) => `${changeLabel(name)}: ${compact(item, name)}`).join(', ') || 'leer';
             }
             if (typeof value === 'boolean') return value ? 'ja' : 'nein';
+            if (key === 'communication_disabled_until') return formatDate(value);
             return String(value);
+        }
+
+        function formatChange(change) {
+            if (!change || typeof change !== 'object') return compact(change);
+            const key = String(change.key ?? '');
+            return `${changeLabel(key)}: ${compact(change.old_value, key)} → ${compact(change.new_value, key)}`;
         }
 
         function formatDetails(changes, options) {
             const parts = [];
-            if (Array.isArray(changes)) {
-                for (const change of changes) {
-                    if (change && typeof change === 'object') {
-                        parts.push(`${compact(change.key)}: ${compact(change.old_value)} → ${compact(change.new_value)}`);
-                    } else {
-                        parts.push(compact(change));
-                    }
-                }
-            } else if (changes && Object.keys(changes).length) {
-                parts.push(compact(changes));
-            }
-            if (options && Object.keys(options).length) parts.push(`Optionen: ${compact(options)}`);
+            if (Array.isArray(changes)) parts.push(...changes.map(formatChange));
+            else if (changes && Object.keys(changes).length) parts.push(compact(changes));
+            if (options && Object.keys(options).length) parts.push(compact(options));
             return parts.join('; ') || '–';
         }
 
@@ -8615,13 +8638,58 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             text.textContent = report.report_text || 'Der Bericht hat keinen Inhalt.';
         }
 
+        const LEDGER_SOURCES = new Map(Object.entries({
+            'brain.activation': 'Mitglieder-Aktivierung',
+            'agent.verbinder': 'Verbinder-Vorschläge',
+            'agent.verbinder.kritik': 'Verbinder-Prüfung',
+            'agent.verbinder.auswertung': 'Verbinder-Auswertung',
+            'scrim.lagebild.generate': 'Scrim-Lagebild erzeugen',
+            'scrim.lagebild.refresh': 'Scrim-Lagebild aktualisieren',
+            'scrim.lagebild.correction': 'Scrim-Lagebild korrigieren',
+            'scrim.lagebild.channel_history': 'Teamchat abrufen',
+        }));
+        const LEDGER_REASONS = new Map(Object.entries({
+            budget_14d: 'In den letzten 14 Tagen schon angesprochen',
+            no_anchor: 'Kein Anlass gefunden',
+            opted_out: 'Ansprache abbestellt',
+            pair_cooldown: 'Paar wurde kürzlich vorgeschlagen',
+            day_cap: 'Tagesgrenze erreicht',
+            run_cap: 'Grenze je Lauf erreicht',
+            lagebild_generiert: 'Lagebild erzeugt',
+            lagebild_generated: 'Lagebild erzeugt',
+            lagebild_corrected: 'Lagebild korrigiert',
+            lagebild_not_revised: 'Lagebild nicht geändert',
+            ai_timeout: 'KI hat nicht rechtzeitig geantwortet',
+            ai_provider_missing: 'KI nicht eingerichtet',
+            ai_response_copied_chat: 'Antwort übernahm Chattext',
+            ai_response_invalid: 'Antwort der KI unbrauchbar',
+            ai_generation_failed: 'Erzeugung fehlgeschlagen',
+            ai_revision_failed: 'Überarbeitung fehlgeschlagen',
+            channel_history_fetch_failed: 'Teamchat nicht abrufbar',
+        }));
+
+        function sourceLabel(value) {
+            return LEDGER_SOURCES.get(value) ?? 'Weitere Automatik';
+        }
+
+        function reasonLabel(value) {
+            const text = String(value ?? '').trim();
+            if (LEDGER_REASONS.has(text)) return LEDGER_REASONS.get(text);
+            if (text.startsWith('llm:')) return text.slice(4).trim() || 'Ohne Begründung';
+            if (text.startsWith('anchor:')) return 'Anlass gefunden';
+            if (/^[a-z0-9_.]+:/i.test(text)) return 'Technischer Fehler';
+            if (/^[a-z0-9_.=;-]*$/.test(text)) return text ? 'Ohne Klartext' : 'Ohne Begründung';
+            return text;
+        }
+
         function renderLedger(ledger) {
             const body = document.getElementById('brain-ledger-body');
             const empty = document.getElementById('brain-ledger-empty');
             const bySource = {};
             for (const row of ledger || []) {
-                bySource[row.source] = bySource[row.source] || {};
-                bySource[row.source][row.decision] = (bySource[row.source][row.decision] || 0) + row.count;
+                const source = sourceLabel(row.source);
+                bySource[source] = bySource[source] || {};
+                bySource[source][row.decision] = (bySource[source][row.decision] || 0) + row.count;
             }
             const sources = Object.keys(bySource).sort();
             empty.classList.toggle('audit-hidden', sources.length !== 0);
@@ -8640,12 +8708,17 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             const wrap = document.getElementById('brain-reasons');
             const bySource = {};
             for (const row of reasons || []) {
-                (bySource[row.source] = bySource[row.source] || []).push(row);
+                const source = sourceLabel(row.source);
+                const reason = reasonLabel(row.reason);
+                const counts = bySource[source] = bySource[source] || new Map();
+                counts.set(reason, (counts.get(reason) || 0) + row.count);
             }
             const sources = Object.keys(bySource).sort();
             if (!sources.length) { wrap.innerHTML = ''; return; }
             wrap.innerHTML = sources.map(source => {
-                const items = bySource[source]
+                const items = [...bySource[source]]
+                    .map(([reason, count]) => ({ reason, count }))
+                    .sort((left, right) => right.count - left.count)
                     .map(r => `<li>${esc(r.reason)} <span class="audit-muted">(${esc(r.count)})</span></li>`)
                     .join('');
                 return `<div class="brain-reason-block"><h4>Häufigste Gründe: ${esc(source)}</h4><ul>${items}</ul></div>`;

@@ -155,6 +155,144 @@ function payload(url) {
     }
     return {};
 }
+const RICH_NUMBER = 7331;
+const MARKER = /Mrk|7\.?331/;
+const LOADING = /Wird geladen|Wird geprüft|werden geladen/;
+const AGE_CLAIM = /Stand:? \d|den Stand von/;
+function richPayload(url) {
+    const uri = new URL(url, 'https://admin.example.test');
+    const n = RICH_NUMBER, when = '2026-09-07T18:00:00Z';
+    switch (uri.pathname) {
+    case '/api/server-stats': return {growth_30d:{net:n,joins:n,leaves:n},active_users_7d:n,total_messages:n,total_voice_hours:n,member_sources:{tracked_joins:n,known_joins:n,bucket_counts:{website:n},top_website:[{label:'MrkQuelle',count:n}]},member_events:{join:n,leave:n,ban:n}};
+    case '/api/member-events': return {events:[{user_id:ID_A,display_name:'MrkBeitritt',event_type:'join',timestamp:when}]};
+    case '/api/message-activity': return {summary:{total_users:n,total_messages:n,avg_per_user:n},top_users:[{display_name:'MrkSchreiber',message_count:n}]};
+    case '/api/user-retention': return {summary:{tracked_users:n,active_7d:n},candidates:[{user_id:ID_A,display_name:'MrkInaktiv',days_inactive:n,last_active_at:when}]};
+    case '/api/leave-surveys': return {totals:{total:n,sent:n,answered:n},by_reason:[{reason_code:'unknown',label:'MrkGrund',count:n}],recent:[{user_id:ID_A,display_name:'MrkAustritt',reason_code:'unknown',free_text:'MrkText',created_at:when,left_at:when}]};
+    case '/api/voice-history': return {range_days:14,mode:'hour',buckets:[{label:'19',total_seconds:n,avg_peak:2}],user:null,user_summary:null,recent_sessions:[{user_id:ID_A,display_name:'MrkSprecher',channel_name:'MrkKanal',started_at:when,ended_at:when,duration_seconds:n,peak_users:2}]};
+    case '/api/co-player-network': return {nodes:[{id:ID_A,name:'MrkEins'},{id:ID_B,name:'MrkZwei'}],links:[{source:ID_A,target:ID_B,shared_seconds:n,last_played:when}],meta:{range_days:30,generated_at:when}};
+    case '/api/clips/overview': return {waiting:n,ready:n,open_projects:n,failed_tasks:n};
+    case '/api/deadlock/heroes': return {heroes:[{hero_id:7,name:'MrkHeld',target_build_name_override:'MrkBuild',is_active:true,builds:[]}],config:{global_target_build_name:'MrkGlobal'}};
+    case '/api/reaction-roles': return [{id:1,message_id:'1500000000000000001',source_channel_id:ID_A,source_channel_name:'MrkKanal',emoji:'✅',role_id:ID_B,role_name:'MrkRolle',dm_text:'MrkDm',active:true}];
+    case '/api/scrim-runtime-control': return {mode:'legacy',operational_writer:'dl-bots',epoch:RICH_NUMBER,updated_at:1788850000};
+    case '/api/scrims': return {teams:[{id:1,name:'MrkTeamEins',coach:'MrkCoach',members:[{display_name:'MrkSpieler',role:'player'}]},{id:2,name:'MrkTeamZwei',members:[]}],matches:[{id:12,team_a_id:1,team_b_id:2,status:'planned',lobby_state:'planned',scheduled_at:1788850000},{id:13,team_a_id:1,team_b_id:2,status:'played',lobby_state:'planned',scheduled_at:1788850000}],participants:[{id:3,display_name:'MrkTeilnehmer',status:'active',roles:['MrkPosition'],notes:'MrkNotiz'}],match_request_summaries:[],lagebilder:[{team_id:1,team_name:'MrkTeamEins',current:{generated_at:1788850000,source:'ai',status:'ok',lagebild_text:'MrkLagebild'}}],lagebild_enabled:true};
+    case '/api/scrims/match-requests/defaults': return {templates:[],presets:[{id:5,name:'MrkVorlage',slots:[]}]};
+    case '/api/audit-log': return {entries:[{occurred_at:when,action_name:'MrkAktion',actor:{id:ID_A,name:'MrkAkteur'},target:{id:ID_B,name:'MrkZiel',kind:'user'},changes:[],options:{},reason:'MrkAnlass'}],total:RICH_NUMBER,noise_hidden:RICH_NUMBER};
+    case '/api/repo-activity': return {generated_at:when,repos:[{name:'MrkRepo',days:[{d:new Date().toISOString().slice(0,10),c:RICH_NUMBER,a:1,r:1,f:1}],total_commits:RICH_NUMBER}]};
+    case '/api/brain/overview': return {report:{period_start:when,period_end:when,report_text:'MrkBericht'},report_stale:false,effectiveness_week:{decisions:n,shadow_decisions:n,snapshots_created:n,measured_outcomes:n,successful_outcomes:0},ledger_week:[{source:'brain.activation',decision:'yes',count:n}],top_reasons:[{source:'brain.activation',reason:'MrkBegründung des Eintrags',count:n}]};
+    }
+    if (uri.pathname === '/api/insights/overview') return {live:{cards:[{label:'MrkKarte',value:n}]},imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:n}],import_status:{rows:n,last_import_at:when,latest_period:'2026-09-05',kinds:['membership']}};
+    if (uri.pathname === '/api/insights/top-invites') return {live:{top_invites:[{invite_code:'MrkEinladung',label:'MrkEinladung',joins:n,uses:n}]}};
+    return payload(url);
+}
+function loadPage(mode = 'ok') {
+    const page = {mode, errors:[], timers:new Map(), charts:[]};
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on('jsdomError', error => page.errors.push(error.message));
+    page.dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
+        url:'https://admin.example.test/admin#betrieb',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
+        beforeParse(window) {
+            const realSet = window.setTimeout.bind(window), realClear = window.clearTimeout.bind(window);
+            let nextTimer = 1e9;
+            window.setTimeout = (task, delay, ...rest) => {
+                if (!(delay >= 4000)) return realSet(task, delay, ...rest);
+                page.timers.set(++nextTimer, task);
+                return nextTimer;
+            };
+            window.clearTimeout = id => { if (!page.timers.delete(id)) realClear(id); };
+            window.setInterval = () => 1;
+            window.console.error = () => {};
+            window.matchMedia = () => ({matches:false,addListener(){},addEventListener(){}});
+            window.HTMLElement.prototype.scrollIntoView = function(){};
+            window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
+            window.Chart = class { constructor(canvas,config) {this.canvas=canvas.canvas||canvas;this.data=config.data;this.options=config.options;page.charts.push(this);} destroy(){this.destroyed=true;} resize(){} update(){} };
+            window.Chart.defaults={};
+            window.fetch = async function(url,options={}) {
+                const uri = new URL(url,'https://admin.example.test');
+                const auth = uri.pathname === '/api/auth/me';
+                const mode = auth ? 'ok' : page.mode;
+                const status = {ok:200,denied:403,down:503,agent:503}[mode];
+                const body = mode === 'agent' ? {error:'agent_session_unavailable',message:'Die Agenten-Sitzung ist gerade nicht verfügbar.'} : mode === 'ok' ? richPayload(url) : {};
+                const response = {ok:mode === 'ok',status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return mode === 'ok' || mode === 'agent' ? JSON.stringify(body) : 'Nicht verfügbar';}};
+                response.clone = () => response;
+                return response;
+            };
+        },
+    });
+    return page;
+}
+const isShown = element => {
+    for (let node = element; node && node.classList && !node.classList.contains('tab-panel'); node = node.parentElement) {
+        if (node.hidden || node.classList.contains('audit-hidden') || node.style.display === 'none') return false;
+    }
+    return true;
+};
+async function openTab(page, name) {
+    const {document, Event} = page.dom.window;
+    document.querySelector('.tab-btn[data-tab="'+name+'"]').click();
+    await wait(15);
+    const panel = document.querySelector('.tab-panel[data-tab="'+name+'"]');
+    for (const button of panel.querySelectorAll('button[id]')) if (/refresh/i.test(button.id)) button.click();
+    panel.querySelector('#audit-filters')?.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+    await wait(60);
+    return panel;
+}
+const panelText = panel => [panel.textContent, ...[...panel.querySelectorAll('input:not([type=checkbox]):not([type=date]),textarea')].map(field => field.value)].join('\n');
+function assertNothingPending(page, panel, label) {
+    assert.doesNotMatch(panel.textContent, LOADING, label+': no loading text stays after the request ended');
+    for (const empty of panel.querySelectorAll('[id$="-empty"],[id$="Empty"]')) {
+        if (empty.id === 'insights-importedEmpty') assert.match(empty.textContent, /^Keine aktuellen Daten|Agenten-Sitzung/, label+': the import slot names the failure');
+        else if (!/den Stand von/.test(panel.textContent)) assert.ok(!isShown(empty), label+': empty text '+empty.id+' is hidden after a failed load');
+    }
+}
+function assertCleared(page, panel, label) {
+    assertNothingPending(page, panel, label);
+    const left = panelText(panel).split('\n').map(line => line.trim()).filter(line => MARKER.test(line));
+    assert.deepEqual(left, [], label+': nothing of the old data stays');
+    assert.doesNotMatch(panel.textContent, AGE_CLAIM, label+': a cleared view claims no age');
+    for (const chart of page.charts) if (panel.contains(chart.canvas)) assert.ok(chart.destroyed, label+': chart '+chart.canvas.id+' is destroyed');
+}
+async function sweepEveryView() {
+    const probe = loadPage();
+    const tabs = [...probe.dom.window.document.querySelectorAll('.tab-btn[data-tab]')].map(button => button.dataset.tab);
+    probe.dom.window.close();
+    const scripted = tabs.filter(name => name !== 'betrieb');
+    const problems = [];
+    const check = (assertion) => { try { assertion(); } catch (error) { problems.push(error.message.split('\n').slice(0,6).join(' | ')); } };
+    for (const name of scripted) {
+        for (const failure of ['denied','down','agent']) {
+            const page = loadPage();
+            await wait(250);
+            let panel = await openTab(page, name);
+            check(() => assert.match(panelText(panel), MARKER, name+': the fixture reaches the view'));
+            page.mode = failure;
+            panel = await openTab(page, name);
+            if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403'));
+            if (failure === 'down') check(() => {
+                assertNothingPending(page, panel, name+'/503');
+                if (MARKER.test(panelText(panel))) assert.match(panel.textContent, /den Stand von/, name+'/503: kept data is marked as old');
+            });
+            page.dom.window.close();
+            const cold = loadPage(failure);
+            await wait(250);
+            panel = await openTab(cold, name);
+            check(() => assertCleared(cold, panel, name+'/'+failure+' on first load'));
+            if (failure === 'agent') {
+                cold.mode = 'ok';
+                for (let round = 0; round < 3; round++) {
+                    const due = [...cold.timers.values()];
+                    cold.timers.clear();
+                    for (const task of due) task();
+                    await wait(60);
+                }
+                check(() => assert.match(panelText(panel), MARKER, name+': the view recovers on its own after an agent failure'));
+            }
+            check(() => assert.deepEqual(cold.errors, [], name+': no script errors'));
+            cold.dom.window.close();
+        }
+    }
+    assert.deepEqual(problems, []);
+    return tabs.length;
+}
 const virtualConsole = new VirtualConsole();
 virtualConsole.on('jsdomError', error => errors.push(error.message));
 const dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
@@ -372,6 +510,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.deepEqual(errors,[],'no unhandled DOM/script errors');
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
-    console.log('PASS: native Insights, date filters, snapshots, all 8 tabs, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    const tabCount = await sweepEveryView();
+    console.log('PASS: every one of the '+tabCount+' tabs after rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});
