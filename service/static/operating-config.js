@@ -244,7 +244,12 @@
             if (state.busy || (confirmDiscard && state.dirty && !window.confirm('Ungespeicherte Änderungen wirklich verwerfen und den aktuellen Stand laden?'))) return;
             busy(true); error.textContent = '';
             try { render(await fetchJSON(definition.endpoint, { cache: 'no-store' })); }
-            catch (problem) { error.textContent = problem.message || 'Einstellungen konnten nicht geladen werden.'; }
+            catch (problem) {
+                error.textContent = problem.message || 'Einstellungen konnten nicht geladen werden.';
+                if (problem && problem.isAgentRejection && problem.agentStatus === 503) {
+                    window.scheduleAgentRetry?.(definition.endpoint, () => load(false));
+                }
+            }
             finally { busy(false); }
         }
         search.addEventListener('input', filter); changedOnly.addEventListener('change', filter); protectedToo.addEventListener('change', filter);

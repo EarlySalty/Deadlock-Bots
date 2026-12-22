@@ -507,6 +507,7 @@ body::before {
   color: var(--text-primary);
 }
 .agent-notice[hidden],
+.main.agent-refused .tabs,
 .main.agent-refused .tab-content {
   display: none;
 }
@@ -777,22 +778,82 @@ async function fetchStatsJson(url) {
   return response.json();
 }
 
-function showAgentNotice(error) {
-  const notice = document.getElementById('agentNotice');
-  const message = document.getElementById('agentNoticeMessage');
-  if (notice && message) {
-    message.textContent = error.message;
-    notice.hidden = false;
-  }
-  const updated = document.getElementById('lastUpdated');
-  if (updated) updated.textContent = 'Agenten-Sitzung';
-  document.querySelector('.main').classList.toggle('agent-refused', !globalTimeline.generated_at);
+const agentFailures = new Map();
+const agentRetryTimers = new Map();
+let agentSessionEnded = false;
+let lastUpdatedText = '';
+
+function stopAgentRetry(key) {
+  const entry = agentRetryTimers.get(key);
+  if (entry && entry.timer) clearTimeout(entry.timer);
+  agentRetryTimers.delete(key);
 }
 
-function clearAgentNotice() {
+function stopAllAgentRetries() {
+  for (const key of [...agentRetryTimers.keys()]) stopAgentRetry(key);
+}
+
+function scheduleAgentRetry(key, task) {
+  if (agentSessionEnded) return;
+  const existing = agentRetryTimers.get(key);
+  if (existing && existing.timer) clearTimeout(existing.timer);
+  const nextDelay = existing ? Math.min(existing.delayMs * 2, 300000) : 5000;
+  const entry = { timer: null, delayMs: nextDelay };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void task();
+  }, nextDelay);
+  agentRetryTimers.set(key, entry);
+}
+
+function syncAgentNotice() {
   const notice = document.getElementById('agentNotice');
-  if (notice) notice.hidden = true;
-  document.querySelector('.main').classList.remove('agent-refused');
+  const message = document.getElementById('agentNoticeMessage');
+  const updated = document.getElementById('lastUpdated');
+  const main = document.querySelector('.main');
+  const hasFailure = agentFailures.size > 0;
+  if (notice && message) {
+    if (hasFailure) {
+      const active = [...agentFailures.values()].pop();
+      message.textContent = active.message;
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+    }
+  }
+  if (updated) {
+    if (hasFailure) {
+      updated.textContent = 'Agenten-Sitzung';
+    } else if (lastUpdatedText) {
+      updated.textContent = lastUpdatedText;
+    }
+  }
+  if (main) {
+    main.classList.toggle('agent-refused', !globalTimeline.generated_at && agentFailures.has('core'));
+  }
+}
+
+function recordAgentFailure(key, error, retryTask) {
+  if (!error || !error.isAgentRejection) return;
+  const invalid = error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
+  const unavailable = error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
+  agentFailures.set(key, error);
+  if (invalid) {
+    agentSessionEnded = true;
+    stopAllAgentRetries();
+  } else if (unavailable && typeof retryTask === 'function') {
+    scheduleAgentRetry(key, retryTask);
+  } else {
+    stopAgentRetry(key);
+  }
+  syncAgentNotice();
+}
+
+function clearAgentFailure(key) {
+  stopAgentRetry(key);
+  if (agentFailures.delete(key)) {
+    syncAgentNotice();
+  }
 }
 
 let timelineChart = null;
@@ -850,16 +911,17 @@ function setMetric(metric) {
 async function loadVoiceHistory() {
   try {
     const data = await fetchStatsJson(`/api/voice-history?range=14&mode=${currentVoiceMode}`);
-    clearAgentNotice();
     globalVoiceHistory = data;
     renderVoiceChart();
     renderVoiceSummary();
+    clearAgentFailure('voice');
   } catch (e) {
     if (e && e.isAgentRejection) {
-      showAgentNotice(e);
+      recordAgentFailure('voice', e, loadVoiceHistory);
       const summary = document.getElementById('voiceSummary');
       if (summary) summary.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
     } else {
+      clearAgentFailure('voice');
       console.error('Failed to load voice history:', e);
     }
   }
@@ -935,16 +997,18 @@ async function loadAllData() {
       fetchStatsJson(`/api/timeline?metric=${currentMetric}`),
       fetchStatsJson('/api/rank-distribution')
     ]);
-    clearAgentNotice();
     globalTimeline = tl;
     globalDist = dist;
-    document.getElementById('lastUpdated').textContent = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
+    lastUpdatedText = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
     renderTimeline();
     renderDistribution();
+    clearAgentFailure('core');
+    syncAgentNotice();
   } catch (e) {
     if (e && e.isAgentRejection) {
-      showAgentNotice(e);
+      recordAgentFailure('core', e, loadAllData);
     } else {
+      clearAgentFailure('core');
       console.error('Failed to load data:', e);
     }
   }
@@ -1107,17 +1171,22 @@ function renderDistribution() {
 async function loadBestTimes() {
   const rank = document.getElementById('rankSelect').value;
   const grid = document.getElementById('bestTimesGrid');
-  if (!rank) { grid.innerHTML = '<div class="loading">Wähle einen Rang aus</div>'; return; }
+  if (!rank) {
+    clearAgentFailure('besttimes');
+    grid.innerHTML = '<div class="loading">Wähle einen Rang aus</div>';
+    return;
+  }
   grid.innerHTML = '<div class="loading">Lade...</div>';
   try {
     const data = await fetchStatsJson(`/api/best-times?rank=${rank}`);
-    clearAgentNotice();
     renderBestTimes(data, rank);
+    clearAgentFailure('besttimes');
   } catch (e) {
     if (e && e.isAgentRejection) {
-      showAgentNotice(e);
+      recordAgentFailure('besttimes', e, loadBestTimes);
       grid.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
     } else {
+      clearAgentFailure('besttimes');
       grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
     }
   }

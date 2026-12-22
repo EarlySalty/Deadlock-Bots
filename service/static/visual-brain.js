@@ -132,11 +132,11 @@
             : 'Technikansicht aktiv. Dokumente, Code und belegte Beziehungen werden gemeinsam dargestellt.';
     }
 
-    async function readAgentError(response) {
+    async function readAgentError(response, key = null, retryTask = null) {
         if (typeof window.readAgentRejection === 'function') {
             const rejection = await window.readAgentRejection(response);
             if (rejection && typeof window.notifyAgentRejection === 'function') {
-                window.notifyAgentRejection(rejection);
+                window.notifyAgentRejection(rejection, key, retryTask);
             }
             return rejection;
         }
@@ -166,7 +166,7 @@
                 script.remove();
                 try {
                     const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin'});
-                    const rejection = await readAgentError(probe);
+                    const rejection = await readAgentError(probe, '/api/brain/graph', () => load(true));
                     if (rejection) {
                         reject(rejection);
                         return;
@@ -245,7 +245,7 @@
                 signal: controller.signal
             });
             if (!response.ok) {
-                const rejection = await readAgentError(response);
+                const rejection = await readAgentError(response, '/api/auth/me', () => window.refreshAgentAuth?.());
                 if (rejection) throw rejection;
                 throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
             }
@@ -713,10 +713,12 @@
         try {
             const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:controller.signal});
             if (!response.ok) {
-                const rejection = await readAgentError(response);
+                const rejection = await readAgentError(response, '/api/brain/knowledge-status', () => loadKnowledgeStatus());
                 if (rejection) throw rejection;
+                window.clearAgentRejection?.('/api/brain/knowledge-status');
                 throw new Error('unavailable');
             }
+            window.clearAgentRejection?.('/api/brain/knowledge-status');
             const status=await response.json();
             if(generation!==statusGeneration) return;
             if(status.schema_version!==1 || !status.totals || !Array.isArray(status.repositories) || !Array.isArray(status.gaps)) throw new Error('invalid');
@@ -753,10 +755,12 @@
         try {
             const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal: controller.signal});
             if (!response.ok) {
-                const rejection = await readAgentError(response);
+                const rejection = await readAgentError(response, '/api/brain/graph', () => load(true));
                 if (rejection) throw rejection;
+                window.clearAgentRejection?.('/api/brain/graph');
                 throw new Error(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.');
             }
+            window.clearAgentRejection?.('/api/brain/graph');
             const data = await response.json();
             if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw new Error('Die Wissenskarte enthält noch keine Dokumente.');
             graph = data;

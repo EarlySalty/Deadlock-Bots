@@ -3948,6 +3948,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     const AGENT_EXIT_URL = 'https://deutsche-deadlock-community.de/agent-login';
     const activePollers = [];
+    const agentFailures = new Map();
+    const agentRetryTimers = new Map();
+    let lastAuthInfo = null;
+    let agentInvalidMessage = null;
+
+    function agentFailureKey(url) {
+        return String(url || '').split(/[?#]/)[0] || String(url || '');
+    }
+
+    function hasAgentFailure(key) {
+        return agentFailures.has(agentFailureKey(key));
+    }
 
     function makeAgentError(status, code, message, category) {
         const error = new Error(message);
@@ -3972,23 +3984,107 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         for (const poller of activePollers) poller.stop();
     }
 
-    function notifyAgentRejection(error) {
+    function stopAgentRetry(key) {
+        const normalized = agentFailureKey(key);
+        const entry = agentRetryTimers.get(normalized);
+        if (entry && entry.timer) clearTimeout(entry.timer);
+        agentRetryTimers.delete(normalized);
+    }
+
+    function stopAllAgentRetries() {
+        for (const key of [...agentRetryTimers.keys()]) stopAgentRetry(key);
+    }
+
+    function scheduleAgentRetry(key, task) {
+        if (agentInvalidMessage || typeof task !== 'function') return;
+        const normalized = agentFailureKey(key);
+        const existing = agentRetryTimers.get(normalized);
+        if (existing && existing.timer) clearTimeout(existing.timer);
+        const nextDelay = existing ? Math.min(existing.delayMs * 2, 300000) : 5000;
+        const entry = { timer: null, delayMs: nextDelay };
+        entry.timer = setTimeout(() => {
+            entry.timer = null;
+            void Promise.resolve().then(() => task());
+        }, nextDelay);
+        agentRetryTimers.set(normalized, entry);
+    }
+
+    function applyAuthHeader(info = {}) {
+        const user = info.user || null;
+        const isAgent = info.mode === 'agent';
+        const display = user && user.display_name
+            ? user.display_name
+            : 'Nicht angemeldet';
+        if (authUserLabel) {
+            authUserLabel.textContent = isAgent
+                ? ('Agenten-Sitzung: ' + display)
+                : (user ? ('Angemeldet: ' + display) : 'Nicht angemeldet');
+        }
+        if (authLoginLink) {
+            authLoginLink.href = info.login_url || '{{DISCORD_LOGIN_URL}}';
+            authLoginLink.style.display = !user && !isAgent ? 'inline-flex' : 'none';
+        }
+        if (authLogoutLink) {
+            authLogoutLink.href = info.logout_url || '{{AUTH_LOGOUT_URL}}';
+            authLogoutLink.style.display = user && !isAgent ? 'inline-flex' : 'none';
+        }
+        if (authAgentExitLink) {
+            authAgentExitLink.href = AGENT_EXIT_URL;
+            authAgentExitLink.style.display = isAgent ? 'inline-flex' : 'none';
+        }
+    }
+
+    function syncAgentHeader() {
+        const activeMessage = agentInvalidMessage
+            || (agentFailures.size > 0 ? [...agentFailures.values()].pop().message : null);
+        if (activeMessage) {
+            if (authUserLabel) authUserLabel.textContent = activeMessage;
+            if (authLoginLink) authLoginLink.style.display = 'none';
+            if (authLogoutLink) authLogoutLink.style.display = 'none';
+            if (authAgentExitLink) {
+                authAgentExitLink.href = AGENT_EXIT_URL;
+                authAgentExitLink.style.display = 'inline-flex';
+            }
+            return;
+        }
+        if (lastAuthInfo) {
+            applyAuthHeader(lastAuthInfo);
+        }
+    }
+
+    function clearAgentRejection(key) {
+        if (!key) return;
+        const normalized = agentFailureKey(key);
+        stopAgentRetry(normalized);
+        if (agentFailures.delete(normalized)) {
+            syncAgentHeader();
+        }
+    }
+
+    function notifyAgentRejection(error, key = null, retryTask = null) {
         if (!error || !error.isAgentRejection) return;
         const invalid = error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
         const unavailable = error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
-        if (!invalid && !unavailable) return;
+        const normalizedKey = key ? agentFailureKey(key) : null;
         if (invalid) {
             authReady = null;
             csrfToken = '';
+            agentInvalidMessage = error.message;
             stopAllPollers();
+            stopAllAgentRetries();
+            syncAgentHeader();
+            return;
         }
-        if (authUserLabel) authUserLabel.textContent = error.message;
-        if (authLoginLink) authLoginLink.style.display = 'none';
-        if (authLogoutLink) authLogoutLink.style.display = 'none';
-        if (authAgentExitLink) {
-            authAgentExitLink.href = AGENT_EXIT_URL;
-            authAgentExitLink.style.display = 'inline-flex';
+        if (!unavailable) {
+            if (normalizedKey) clearAgentRejection(normalizedKey);
+            return;
         }
+        const recordKey = normalizedKey || '__agent_unavailable__';
+        agentFailures.set(recordKey, error);
+        if (typeof retryTask === 'function') {
+            scheduleAgentRetry(recordKey, retryTask);
+        }
+        syncAgentHeader();
     }
 
     function createPoller(task, baseMs, activeCheck = null) {
@@ -4046,20 +4142,28 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     window.readAgentRejection = readAgentRejection;
     window.notifyAgentRejection = notifyAgentRejection;
+    window.clearAgentRejection = clearAgentRejection;
+    window.scheduleAgentRetry = scheduleAgentRetry;
+    window.refreshAgentAuth = () => ensureAuth(true).catch(() => {});
 
     let authReady = null;
-    async function ensureAuth() {
+    async function ensureAuth(force = false) {
+        if (force) authReady = null;
         if (!authReady) {
             authReady = (async () => {
                 const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
                 const rejection = await readAgentRejection(response);
                 if (rejection) {
-                    notifyAgentRejection(rejection);
+                    notifyAgentRejection(rejection, '/api/auth/me', () => ensureAuth(true).catch(() => {}));
                     throw rejection;
                 }
-                if (!response.ok) throw new Error(response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
+                if (!response.ok) {
+                    clearAgentRejection('/api/auth/me');
+                    throw new Error(response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
+                }
                 const info = await response.json();
                 renderAuth(info);
+                clearAgentRejection('/api/auth/me');
                 if (info.mode !== 'agent' && (!info.authenticated || !csrfToken)) throw new Error('Für Änderungen ist eine gültige Discord-Anmeldung nötig.');
                 return info;
             })().catch(error => { authReady = null; throw error; });
@@ -4068,14 +4172,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
     async function fetchJSON(url, options = {}) {
         const method = String(options.method || 'GET').toUpperCase();
-        if (!['GET','HEAD','OPTIONS'].includes(method)) await ensureAuth();
+        const isRead = ['GET','HEAD','OPTIONS'].includes(method);
+        const failureKey = isRead ? agentFailureKey(url) : '/api/auth/me';
+        const retryTask = isRead ? null : () => ensureAuth(true).catch(() => {});
+        if (!isRead) await ensureAuth();
         const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } });
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
-                notifyAgentRejection(rejection);
+                notifyAgentRejection(rejection, failureKey, retryTask);
                 throw rejection;
             }
+            clearAgentRejection(failureKey);
             if (response.status === 401) {
                 const loginUrl = response.headers.get('X-Auth-Login');
                 if (loginUrl) {
@@ -4088,6 +4196,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const text = await response.text();
             throw new Error(text || response.statusText);
         }
+        clearAgentRejection(failureKey);
         return response.json();
     }
 
@@ -4421,9 +4530,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             } else {
                 clearHeroForm();
             }
+            if (heroMsg && heroMsg.classList.contains('error')) setHeroMessage('');
             renderHeroList();
         } catch (err) {
             setHeroMessage(err.message || 'Laden fehlgeschlagen', 'error');
+            if (err && err.isAgentRejection && err.agentStatus === 503) {
+                scheduleAgentRetry('/api/deadlock/heroes', loadDeadlockHeroes);
+            }
         } finally {
             heroesLoading = false;
         }
@@ -4640,8 +4753,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             } else {
                 renderReactionRoles();
             }
+            if (reactionRoleMsg && reactionRoleMsg.classList.contains('error')) setReactionRoleMessage('');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Laden fehlgeschlagen', 'error');
+            if (err && err.isAgentRejection && err.agentStatus === 503) {
+                scheduleAgentRetry('/api/reaction-roles', loadReactionRoles);
+            }
         }
     }
 
@@ -4724,6 +4841,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 ? err.message
                 : 'Die Zuständigkeit konnte nicht geladen werden. Bitte lade die Seite neu.';
             scrimRuntimeMessage.className = 'scrim-message error';
+            if (err && err.isAgentRejection && err.agentStatus === 503) {
+                scheduleAgentRetry('/api/scrim-runtime-control', loadScrimRuntimeControl);
+            }
         }
     }
 
@@ -6004,9 +6124,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             selectScrimPreset(selectedPreset && selectedPreset.id);
             if (!scrimBlockInitialized) applyScrimBlockSuggestion();
             renderScrims();
+            if (scrimMessage && scrimMessage.classList.contains('error')) setScrimMessage('');
             if (scrimUpdated) scrimUpdated.textContent = 'Liste aktualisiert';
         } catch (err) {
             setScrimMessage(err && err.isAgentRejection ? err.message : `Konnte Scrims nicht laden (${err.message || '-'})`, 'error');
+            if (err && err.isAgentRejection && err.agentStatus === 503) {
+                scheduleAgentRetry('/api/scrims', loadScrims);
+            }
         }
     }
 
@@ -6254,7 +6378,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     if (voiceHistoryRefreshButton) {
         voiceHistoryRefreshButton.addEventListener('click', () => {
-            loadVoiceHistory();
+            voiceHistoryPoller.runNow();
         });
     }
     let voiceSearchSequence = 0;
@@ -6264,7 +6388,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const query = voiceHistoryUser.value.trim();
         const sequence = ++voiceSearchSequence;
         searchResults.replaceChildren();
-        if (!query) { resetVoiceMember(); return; }
+        if (!query) { clearAgentRejection('/api/voice-history:search'); resetVoiceMember(); return; }
         const hint = document.createElement('p');
         hint.className = 'voice-meta';
         hint.textContent = 'Mitglieder werden gesucht…';
@@ -6272,6 +6396,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         try {
             const data = await fetchJSON('/api/voice-history?search=' + encodeURIComponent(query));
             if (sequence !== voiceSearchSequence) return;
+            clearAgentRejection('/api/voice-history:search');
             searchResults.replaceChildren();
             const users = Array.isArray(data.users) ? data.users : [];
             if (!users.length) { hint.textContent = 'Kein Mitglied mit diesem Namen oder dieser ID gefunden.'; searchResults.appendChild(hint); return; }
@@ -6290,6 +6415,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (sequence !== voiceSearchSequence) return;
             hint.textContent = error && error.isAgentRejection ? error.message : ('Suche fehlgeschlagen: ' + error.message);
             searchResults.replaceChildren(hint);
+            if (error && error.isAgentRejection && error.agentStatus === 503) {
+                notifyAgentRejection(error, '/api/voice-history:search', () => {
+                    if (voiceHistoryUser.value.trim() === query) return searchVoiceMembers();
+                    clearAgentRejection('/api/voice-history:search');
+                });
+            }
         }
     }
     function selectVoiceMember(user) {
@@ -6474,28 +6605,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function renderAuth(info = {}) {
         csrfToken = info && info.csrf_token ? String(info.csrf_token) : '';
-        const user = info.user || null;
-        const isAgent = info.mode === 'agent';
-        const display = user && user.display_name
-            ? user.display_name
-            : 'Nicht angemeldet';
-        if (authUserLabel) {
-            authUserLabel.textContent = isAgent
-                ? ('Agenten-Sitzung: ' + display)
-                : (user ? ('Angemeldet: ' + display) : 'Nicht angemeldet');
-        }
-        if (authLoginLink) {
-            authLoginLink.href = info.login_url || '{{DISCORD_LOGIN_URL}}';
-            authLoginLink.style.display = !user && !isAgent ? 'inline-flex' : 'none';
-        }
-        if (authLogoutLink) {
-            authLogoutLink.href = info.logout_url || '{{AUTH_LOGOUT_URL}}';
-            authLogoutLink.style.display = user && !isAgent ? 'inline-flex' : 'none';
-        }
-        if (authAgentExitLink) {
-            authAgentExitLink.href = AGENT_EXIT_URL;
-            authAgentExitLink.style.display = isAgent ? 'inline-flex' : 'none';
-        }
+        lastAuthInfo = info;
+        syncAgentHeader();
     }
 
 
@@ -7992,6 +8103,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 if (grid) grid.innerHTML = e && e.isAgentRejection
                     ? `<div class="voice-meta">${esc(e.message)}</div>`
                     : `<div class="voice-meta">Fehler: ${esc(e.message)}</div>`;
+                if (!forceCollect && e && e.isAgentRejection && e.agentStatus === 503) {
+                    scheduleAgentRetry('/api/repo-activity', () => load(false));
+                }
             }
         }
 
@@ -8140,6 +8254,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 summary.textContent = error && error.isAgentRejection
                     ? error.message
                     : `Audit-Log konnte nicht geladen werden (${error.message}).`;
+                if (error && error.isAgentRejection && error.agentStatus === 503) {
+                    scheduleAgentRetry('/api/audit-log', () => load(offset === 0));
+                }
             } finally {
                 more.disabled = false;
             }
@@ -8263,6 +8380,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     ? `<tr><td colspan="7" class="status-error">${msg}</td></tr>`
                     : `<tr><td colspan="7" class="status-error">Ledger nicht ladbar (${msg}).</td></tr>`;
                 document.getElementById('brain-reasons').innerHTML = '';
+                if (error && error.isAgentRejection && error.agentStatus === 503) {
+                    scheduleAgentRetry('/api/brain/overview', loadOverview);
+                }
             }
         }
 
@@ -8310,7 +8430,7 @@ async function fetchJson(url) {
   const res = await fetch(url, { credentials: "same-origin" });
   const rejection = await readAgentRejection(res);
   if (rejection) {
-    notifyAgentRejection(rejection);
+    notifyAgentRejection(rejection, '/api/insights');
     throw rejection;
   }
   if (res.status === 401) {
@@ -8827,7 +8947,7 @@ async function uploadCsvs(files) {
     });
     const rejection = await readAgentRejection(res);
     if (rejection) {
-      notifyAgentRejection(rejection);
+      notifyAgentRejection(rejection, '/api/auth/me', () => ensureAuth(true).catch(() => {}));
       throw rejection;
     }
     const data = await res.json().catch(() => ({}));
@@ -8949,8 +9069,14 @@ async function loadAll() {
     renderEngagement(engagement, interval);
     renderAudience(audience);
     renderInvites(invites);
+    clearAgentRejection('/api/insights');
   } catch (err) {
     if (sequence !== insightsSequence) return;
+    if (err && err.isAgentRejection && err.agentStatus === 503) {
+      scheduleAgentRetry('/api/insights', loadAll);
+    } else if (!(err && err.isAgentRejection)) {
+      clearAgentRejection('/api/insights');
+    }
     Object.values(charts).forEach(chart => chart.destroy());
     for (const key of Object.keys(charts)) delete charts[key];
     importedRows = [];
@@ -9052,20 +9178,18 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
 
 
 
-    const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity');
+    const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
     voiceHistoryPoller.schedule();
     const userRetentionPoller = createPoller(loadUserRetention, 60000);
     userRetentionPoller.runNow();
     const leaveSurveysPoller = createPoller(loadLeaveSurveys, 60000);
     leaveSurveysPoller.runNow();
-    const coNetworkPoller = createPoller(loadCoNetwork, 120000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity');
+    const coNetworkPoller = createPoller(loadCoNetwork, 120000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/co-player-network'));
     coNetworkPoller.schedule();
     clearReactionRoleForm();
 
     ensureAuth().catch(error => {
-        if (error && error.isAgentRejection) {
-            notifyAgentRejection(error);
-        } else {
+        if (!(error && error.isAgentRejection)) {
             authUserLabel.textContent = error.message;
             authLoginLink.style.display = 'inline-flex';
         }
@@ -9075,15 +9199,14 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     serverStatsPoller.runNow();
 
-    // Server Stats Refresh Button
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {
-            loadServerStats();
+            serverStatsPoller.runNow();
         });
     }
     if (coNetworkRefreshBtn) {
         coNetworkRefreshBtn.addEventListener('click', () => {
-            loadCoNetwork();
+            coNetworkPoller.runNow();
         });
     }
         </script>
