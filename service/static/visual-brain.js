@@ -211,7 +211,11 @@
                 body: JSON.stringify({question}),
                 signal: controller.signal
             });
-            if (!response.ok) throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
+            if (!response.ok) {
+                const failure = await response.json().catch(() => null);
+                if (failure && String(failure.error || '').startsWith('agent_')) throw new Error(failure.message);
+                throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
+            }
             const data = await response.json();
             if (!Array.isArray(data.evidence) || !['ready', 'no_evidence'].includes(data.status)) {
                 throw new Error('Die Wissenssuche hat eine ungültige Antwort geliefert.');

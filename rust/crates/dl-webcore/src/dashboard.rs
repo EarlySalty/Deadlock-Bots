@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::agent_access::AgentIssuer;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitiateResult {
     pub authorize_url: String,
@@ -50,6 +52,12 @@ impl DashboardClient {
             relay_token,
             twitch_token,
         }
+    }
+
+    #[must_use]
+    pub fn agent_issuer(&self) -> AgentIssuer {
+        let token = self.twitch_token.as_deref().or(self.relay_token.as_deref());
+        AgentIssuer::new(&self.base, token)
     }
 
     async fn post(&self, token: Option<&str>, path: &str, payload: Value) -> Option<Value> {

@@ -37,6 +37,21 @@ async fn require_admin(app: &SharedApp, headers: &HeaderMap) -> Result<Validated
     }
 }
 
+async fn require_viewer(
+    app: &SharedApp,
+    headers: &HeaderMap,
+) -> Result<ValidatedSession, Response> {
+    match dl_webcore::agent_access::current() {
+        Some(agent) => Ok(ValidatedSession {
+            user_id: agent.discord_user_id().to_string(),
+            username: agent.identity.twitch_login,
+            display_name: agent.identity.display_name,
+            expires_at: 0.0,
+        }),
+        None => require_admin(app, headers).await,
+    }
+}
+
 fn bad_request(code: &str, message: &str) -> Response {
     error_message(StatusCode::BAD_REQUEST, code, message)
 }
@@ -51,7 +66,7 @@ fn internal(err: impl std::fmt::Display) -> Response {
 }
 
 pub async fn handle_admin_me(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
-    let session = match require_admin(&app, &headers).await {
+    let session = match require_viewer(&app, &headers).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -69,7 +84,7 @@ pub async fn handle_admin_hero_get(
     Path(hero_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_admin(&app, &headers).await {
+    if let Err(resp) = require_viewer(&app, &headers).await {
         return resp;
     }
     let Ok(hero_id) = hero_id.trim().parse::<i64>() else {
@@ -322,7 +337,7 @@ pub async fn handle_admin_settings_get(
     State(app): State<SharedApp>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = require_admin(&app, &headers).await {
+    if let Err(resp) = require_viewer(&app, &headers).await {
         return resp;
     }
     match read_settings(&app.pool).await {

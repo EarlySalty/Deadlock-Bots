@@ -3944,15 +3944,23 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return h;
     }
 
+    async function agentRejection(response) {
+        if (response.ok) return '';
+        const body = await response.clone().json().catch(() => null);
+        return body && String(body.error || '').startsWith('agent_') ? String(body.message || '') : '';
+    }
+
     let authReady = null;
     async function ensureAuth() {
         if (!authReady) {
             authReady = (async () => {
                 const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
+                const rejection = await agentRejection(response);
+                if (rejection) throw new Error(rejection);
                 if (!response.ok) throw new Error(response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
                 const info = await response.json();
                 renderAuth(info);
-                if (!info.authenticated || !csrfToken) throw new Error('Für Änderungen ist eine gültige Discord-Anmeldung nötig.');
+                if (info.mode !== 'agent' && (!info.authenticated || !csrfToken)) throw new Error('Für Änderungen ist eine gültige Discord-Anmeldung nötig.');
                 return info;
             })().catch(error => { authReady = null; throw error; });
         }
@@ -3963,6 +3971,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (!['GET','HEAD','OPTIONS'].includes(method)) await ensureAuth();
         const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } });
         if (!response.ok) {
+            const rejection = await agentRejection(response);
+            if (rejection) throw new Error(rejection);
             if (response.status === 401) {
                 const loginUrl = response.headers.get('X-Auth-Login');
                 if (loginUrl) {
@@ -6366,7 +6376,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         if (authLogoutLink) {
             authLogoutLink.href = info.logout_url || '{{AUTH_LOGOUT_URL}}';
-            authLogoutLink.style.display = user ? 'inline-flex' : 'none';
+            authLogoutLink.style.display = user && info.mode !== 'agent' ? 'inline-flex' : 'none';
         }
     }
 
@@ -8157,6 +8167,8 @@ function renderChart(id, config) {
 /* ── Daten laden ── */
 async function fetchJson(url) {
   const res = await fetch(url, { credentials: "same-origin" });
+  const rejection = await agentRejection(res);
+  if (rejection) throw new Error(rejection);
   if (res.status === 401) {
     location.href = "/auth/discord/login?next=%2Finsights";
     throw new Error("nicht angemeldet");
@@ -8669,6 +8681,8 @@ async function uploadCsvs(files) {
       headers: token ? { "X-CSRF-Token": token } : {},
       body: form,
     });
+    const rejection = await agentRejection(res);
+    if (rejection) throw new Error(rejection);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const headers = data.details?.headers ? `<br>Gefundene Spalten: <code>${esc(data.details.headers.join(", "))}</code>` : "";

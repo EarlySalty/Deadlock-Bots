@@ -6,6 +6,7 @@
 //! validiert per interner Dashboard-API.
 
 mod admin;
+mod agent_rules;
 mod data;
 mod error;
 mod refresh;
@@ -20,6 +21,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
+use dl_webcore::agent_access::{AgentGuard, Service};
 use dl_webcore::envelope::error_message;
 use dl_webcore::DashboardClient;
 use sqlx::PgPool;
@@ -38,6 +40,8 @@ pub struct TierlistApp {
     pub votes: std::sync::Mutex<votes::VoteRateLimiter>,
     pub refresh_lock: tokio::sync::Mutex<()>,
 }
+
+pub use agent_rules::AGENT_RULES;
 
 pub type SharedApp = Arc<TierlistApp>;
 
@@ -59,7 +63,8 @@ impl TierlistApp {
 }
 
 pub fn router(app: SharedApp) -> Router {
-    Router::new()
+    let guard = AgentGuard::new(app.dashboard.agent_issuer(), Service::Tierlist, AGENT_RULES);
+    let router = Router::new()
         .route("/api/heroes", get(handle_heroes))
         .route("/api/tierlist", get(handle_tierlist))
         .route("/api/tierlist/history", get(handle_tierlist_history))
@@ -78,7 +83,8 @@ pub fn router(app: SharedApp) -> Router {
         )
         .route("/api/admin/refresh", post(admin::handle_admin_refresh))
         .layer(middleware::from_fn(security_headers))
-        .with_state(app)
+        .with_state(app);
+    guard.protect(router)
 }
 
 /// Security-Header auf jeder Antwort — exakt wie _security_headers_mw.

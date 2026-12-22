@@ -8,6 +8,7 @@
 // weil die Helfer genau einmal pro Request laufen.
 #![allow(clippy::result_large_err)]
 
+mod agent_rules;
 mod auth;
 mod me;
 mod public;
@@ -25,6 +26,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
+use dl_webcore::agent_access::{self, AgentGuard, Service};
 use dl_webcore::{DashboardClient, SessionCodec, WebConfig};
 use sqlx::PgPool;
 
@@ -45,6 +47,8 @@ pub struct StatsApp {
     pub callback_url: String,
     pub static_dir: PathBuf,
 }
+
+pub use agent_rules::{AGENT_ASSET_PREFIX, AGENT_RULES};
 
 pub type SharedApp = Arc<StatsApp>;
 
@@ -136,9 +140,16 @@ pub fn router(app: SharedApp) -> Router {
         router = router.nest_service("/rank_icons", tower_http::services::ServeDir::new(icons));
     }
 
-    router
+    let guard = AgentGuard::new(
+        app.dashboard.agent_issuer(),
+        Service::ActivityStats,
+        AGENT_RULES,
+    )
+    .with_public_assets(AGENT_ASSET_PREFIX);
+    let router = router
         .layer(middleware::from_fn_with_state(app.clone(), security_mw))
-        .with_state(app)
+        .with_state(app);
+    guard.protect(router)
 }
 
 async fn handle_preflight() -> StatusCode {
@@ -234,6 +245,22 @@ pub(crate) fn require_session(
     let cookie = cookie_value(headers, SESSION_COOKIE).unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     app.codec.verify(&cookie, now).ok_or_else(unauthenticated)
+}
+
+pub(crate) fn require_viewer(
+    app: &StatsApp,
+    headers: &HeaderMap,
+) -> Result<serde_json::Map<String, serde_json::Value>, Response> {
+    let Some(agent) = agent_access::current() else {
+        return require_session(app, headers);
+    };
+    Ok(serde_json::Map::from_iter([
+        (
+            "user_id".to_string(),
+            agent.discord_user_id().to_string().into(),
+        ),
+        ("name".to_string(), agent.identity.display_name.into()),
+    ]))
 }
 
 /// `_parse_user_id_from_session`: int > 0, sonst 401.

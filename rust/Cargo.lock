@@ -1983,6 +1983,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "chrono",
  "dl-core",
  "hex",
  "hmac",
@@ -1991,7 +1992,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
+ "tokio",
+ "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
