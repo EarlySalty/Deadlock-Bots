@@ -21,6 +21,7 @@ pub const STUB_DISCORD_USER_ID: u64 = 4242;
 pub const STUB_CLIENT_IP: &str = "192.0.2.10";
 
 pub const STUB_SECRET: &str = "stub-internal";
+const STUB_PATIENCE: Duration = Duration::from_secs(3);
 const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 45000);
 
 #[derive(Clone, Default)]
@@ -70,7 +71,7 @@ impl StubIssuer {
 
     #[must_use]
     pub fn issuer(&self) -> AgentIssuer {
-        self.issuer_with_timeout(Duration::from_secs(3))
+        self.issuer_with_timeout(STUB_PATIENCE)
     }
 
     #[must_use]
