@@ -26,8 +26,77 @@ pub fn own_text(content: &str, bot_id: u64) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
-pub fn mentions_dev(text: &str) -> bool {
-    text.to_lowercase().contains("dev")
+const DEV_WORDS: [&str; 3] = ["developer", "entwickler", "dev"];
+const RIGHT_WORDS: [&str; 8] = [
+    "recht",
+    "rolle",
+    "zugang",
+    "zugriff",
+    "berechtigung",
+    "right",
+    "role",
+    "access",
+];
+const CHANGE_VERBS: [&str; 22] = [
+    "gib",
+    "gebe",
+    "vergib",
+    "vergeb",
+    "erteil",
+    "nimm",
+    "nehm",
+    "wegnehm",
+    "entzieh",
+    "entzog",
+    "entfern",
+    "streich",
+    "freischalt",
+    "schalt",
+    "hinzufüg",
+    "füg",
+    "grant",
+    "revoke",
+    "remove",
+    "give",
+    "add",
+    "take",
+];
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn starts_with_any(word: &str, stems: &[&str]) -> bool {
+    stems.iter().any(|stem| word.starts_with(stem))
+}
+
+fn names_dev_rights(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(index, word)| {
+        DEV_WORDS.iter().any(|dev| {
+            word.strip_prefix(dev).is_some_and(|rest| {
+                if rest.is_empty() || rest == "s" {
+                    words
+                        .get(index + 1)
+                        .is_some_and(|next| starts_with_any(next, &RIGHT_WORDS))
+                } else {
+                    starts_with_any(rest, &RIGHT_WORDS)
+                }
+            })
+        })
+    })
+}
+
+pub fn is_dev_access_candidate(text: &str, bot_id: u64) -> bool {
+    let words = words(text);
+    names_dev_rights(&words)
+        && (!target_ids(text, bot_id, None).is_empty()
+            || words
+                .iter()
+                .any(|word| starts_with_any(word, &CHANGE_VERBS)))
 }
 
 fn split_angle_segments(text: &str) -> (Vec<String>, String) {

@@ -15,13 +15,15 @@ CREATE TABLE core.dev_access_requests (
     expires_at TIMESTAMPTZ NOT NULL,
     confirmed_at TIMESTAMPTZ,
     claimed_at TIMESTAMPTZ,
+    claim_seq BIGINT NOT NULL DEFAULT 0,
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX dev_access_requests_target_idx ON core.dev_access_requests (target_user_id, created_at DESC);
+CREATE UNIQUE INDEX dev_access_requests_one_running_idx ON core.dev_access_requests (target_user_id) WHERE status = 'running';
 CREATE TABLE core.dev_access_steps (
     request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id) ON DELETE CASCADE,
     step_key TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('ok', 'failed')),
+    status TEXT NOT NULL CHECK (status IN ('ok', 'manual', 'failed')),
     external_id TEXT,
     detail TEXT NOT NULL DEFAULT '',
     attempts INTEGER NOT NULL DEFAULT 1,
@@ -34,6 +36,7 @@ CREATE TABLE core.dev_access_grants (
     github_login TEXT,
     github_user_id BIGINT,
     external_id TEXT,
+    link_sent_at TIMESTAMPTZ,
     granted_request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id),
     granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_request_id BIGINT REFERENCES core.dev_access_requests (id),
@@ -47,6 +50,11 @@ CREATE TABLE core.dev_access_reminders (
 INSERT INTO core.privacy_field_registry
 (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
 VALUES
+    ('core', 'dev_access_requests', 'requested_by', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Discord id of the moderator who asked for the change'),
+    ('core', 'dev_access_requests', 'target_user_id', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Discord id of the person whose dev access changes'),
+    ('core', 'dev_access_requests', 'github_login', 'pseudonym', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub login named in the request'),
+    ('core', 'dev_access_grants', 'target_user_id', 'user_id', 'retain_operational', 'manual_review', 'dl-bot', 'Discord id of the person holding the access'),
+    ('core', 'dev_access_grants', 'github_login', 'pseudonym', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub login that was granted access'),
     ('core', 'dev_access_requests', 'github_user_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Verified GitHub account id of the login'),
     ('core', 'dev_access_steps', 'external_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
     ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Bot-written step result text'),

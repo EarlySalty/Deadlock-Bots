@@ -216,6 +216,7 @@ fn build_dev_access(
     adapter: Arc<dl_discord::DiscordAdapter>,
     pool: sqlx::PgPool,
     mail_config: dl_core::bot_config::GatewayWatchdogConfig,
+    privacy: dev_access::PrivacyCheck,
 ) -> Option<Arc<dev_access::DevAccess>> {
     let config = match dev_access::DevAccessConfig::load(release_root) {
         Ok(config) => Arc::new(config),
@@ -267,14 +268,17 @@ fn build_dev_access(
     .spawn();
     let intent = chat_text_generator(dl_ai::LlmUseCase::BrainAntwort, true)
         .map(|generator| dev_access::AiIntentExtractor::new(generator) as Arc<_>);
-    Some(dev_access::DevAccess::new(
+    let dev_access = dev_access::DevAccess::new(
         config,
         dev_access::DiscordAccess::new(adapter),
         github.map(|client| client as Arc<_>),
         tailscale.map(|client| client as Arc<_>),
         intent,
         store,
-    ))
+        privacy,
+    );
+    dev_access.spawn_recovery();
+    Some(dev_access)
 }
 
 /// Einziger Weg vom Bot zum Sprachmodell: Anbieterwahl und Compliance-Gate aus
@@ -1317,6 +1321,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         adapter.clone(),
         central_pool.clone(),
         operating.gateway_watchdog.clone(),
+        dev_access::PrivacyCheck {
+            gate: brain_privacy_gate.clone(),
+            budget: brain_privacy_budget,
+        },
     );
     if let Some(dev_access) = &dev_access {
         router.on_prefix(dev_access::CUSTOM_ID_PREFIX, dev_access.clone());

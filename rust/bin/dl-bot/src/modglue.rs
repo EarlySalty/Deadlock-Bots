@@ -1346,7 +1346,6 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        let deadline = self.answer_deadline();
         if self
             .reply_owners
             .owned_by_other(BrainReplier::Mention, event)
@@ -1366,6 +1365,7 @@ impl BrainHandler {
                 return;
             }
         }
+        let deadline = self.answer_deadline();
         if self
             .handle_direct_message_event(event, bot_id, replies, deadline)
             .await

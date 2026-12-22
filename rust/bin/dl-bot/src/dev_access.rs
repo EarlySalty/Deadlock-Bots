@@ -16,7 +16,7 @@ pub use adapters::{
 pub use config::DevAccessConfig;
 pub use mailer::GatewayMailer;
 pub use reminder::TokenReminder;
-pub use service::DevAccess;
+pub use service::{DevAccess, PrivacyCheck};
 pub use store::PgDevAccessStore;
 
 pub const CUSTOM_ID_PREFIX: &str = "devzugang:";

@@ -1,15 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
+use dl_community::brain_privacy::BrainPrivacyGate;
 use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler};
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use super::config::{valid_github_name, DevAccessConfig};
 use super::ports::{
     Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, GithubInvite, GithubPort, Grant,
-    IntentExtractor, NewRequest, Request, StepRecord, TailscalePort,
+    IntentExtractor, NewRequest, Request, StepRecord, StepState, TailscalePort,
 };
-use super::text::{login_in_text, mentions_dev, own_text, target_ids};
+use super::text::{is_dev_access_candidate, login_in_text, own_text, target_ids};
 use super::CUSTOM_ID_PREFIX;
 
 const STEP_ROLE: &str = "discord_role";
@@ -17,6 +20,12 @@ const STEP_DM: &str = "dm_links";
 const GITHUB_PREFIX: &str = "github:";
 const TAILSCALE_PREFIX: &str = "tailscale:";
 const EPHEMERAL_FLAG: u64 = 1 << 6;
+const STALE_RUN: Duration = Duration::from_secs(15 * 60);
+const RECOVERY_EVERY: Duration = Duration::from_secs(60);
+const RECOVERY_EDIT_ATTEMPTS: u8 = 10;
+const INTERRUPTED_TEXT: &str = "Die Bearbeitung dieser Anfrage wurde unterbrochen. Mit „Erneut versuchen“ hole ich die offenen Schritte nach.";
+const ROLE_HELP_ADD: &str = "Rolle nicht vergeben. Die Bot-Rolle braucht „Rollen verwalten“ und muss über der Dev-Rolle stehen, dann erneut versuchen.";
+const ROLE_HELP_REMOVE: &str = "Rolle nicht entfernt. Die Bot-Rolle braucht „Rollen verwalten“ und muss über der Dev-Rolle stehen, dann erneut versuchen.";
 
 pub struct DevAccess {
     config: Arc<DevAccessConfig>,
@@ -25,6 +34,20 @@ pub struct DevAccess {
     tailscale: Option<Arc<dyn TailscalePort>>,
     intent: Option<Arc<dyn IntentExtractor>>,
     store: Arc<dyn DevAccessStore>,
+    privacy: PrivacyCheck,
+    started: Instant,
+}
+
+pub struct PrivacyCheck {
+    pub gate: Arc<dyn BrainPrivacyGate>,
+    pub budget: Duration,
+}
+
+struct Lost;
+
+struct Scope {
+    repos: Vec<String>,
+    machines: Vec<String>,
 }
 
 struct Prepared {
@@ -47,6 +70,7 @@ impl DevAccess {
         tailscale: Option<Arc<dyn TailscalePort>>,
         intent: Option<Arc<dyn IntentExtractor>>,
         store: Arc<dyn DevAccessStore>,
+        privacy: PrivacyCheck,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -55,7 +79,46 @@ impl DevAccess {
             tailscale,
             intent,
             store,
+            privacy,
+            started: Instant::now(),
         })
+    }
+
+    pub fn spawn_recovery(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut unedited = Vec::new();
+            loop {
+                let older_than = this.started.elapsed().min(STALE_RUN);
+                this.recover(older_than, None, &mut unedited).await;
+                tokio::time::sleep(RECOVERY_EVERY).await;
+            }
+        });
+    }
+
+    pub(super) async fn recover(
+        &self,
+        older_than: Duration,
+        target: Option<u64>,
+        unedited: &mut Vec<(Request, u8)>,
+    ) {
+        match self.store.release_running(older_than, target).await {
+            Ok(released) => unedited.extend(released.into_iter().map(|request| (request, 0))),
+            Err(err) => tracing::warn!(%err, "dev_access_recovery_failed"),
+        }
+        let mut open = Vec::new();
+        for (request, attempts) in unedited.drain(..) {
+            if matches!(self.store.get(request.id).await, Ok(Some(current)) if current.claim != request.claim)
+            {
+                continue;
+            }
+            if !self.edit_prompt(&request, INTERRUPTED_TEXT, true).await
+                && attempts + 1 < RECOVERY_EDIT_ATTEMPTS
+            {
+                open.push((request, attempts + 1));
+            }
+        }
+        *unedited = open;
     }
 
     pub async fn handle_message(&self, event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
@@ -69,15 +132,34 @@ impl DevAccess {
         let Some(text) = own_text(&event.content, bot_id) else {
             return false;
         };
-        if !mentions_dev(&text) || !self.author_may_act(event.author_id).await {
+        if !is_dev_access_candidate(&text, bot_id) || !self.author_may_act(event.author_id).await {
             return false;
+        }
+        let privacy = tokio::time::timeout(
+            self.privacy.budget,
+            self.privacy.gate.withheld(event.author_id),
+        )
+        .await;
+        match privacy {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => return false,
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("dev_access_privacy_check_failed");
+                self.say(event, "Ich kann deinen Datenschutzstatus gerade nicht prüfen, deshalb habe ich nichts ausgeführt. Versuch es bitte gleich noch einmal.").await;
+                return true;
+            }
         }
         let Some(extractor) = &self.intent else {
             self.say(event, "Ich kann die Anfrage gerade nicht auswerten, die KI ist nicht erreichbar. Versuch es bitte später noch einmal.").await;
             return true;
         };
-        let Some(extracted) = extractor.extract(&text).await else {
-            self.say(event, "Ich konnte die Anfrage gerade nicht auswerten. Versuch es bitte gleich noch einmal.").await;
+        let extracted =
+            tokio::time::timeout(self.config.intent_timeout(), extractor.extract(&text))
+                .await
+                .ok()
+                .flatten();
+        let Some(extracted) = extracted else {
+            self.say(event, "Ich konnte die Anfrage gerade nicht auswerten und habe nichts ausgeführt. Versuch es bitte gleich noch einmal.").await;
             return true;
         };
         let Some(action) = extracted.action else {
@@ -201,15 +283,15 @@ impl DevAccess {
             Action::Revoke => {
                 let (github_login, github_user_id) = match self.stored_account(target).await? {
                     Some(account) => {
-                        let current = self
-                            .current_login(github.as_ref(), &account)
-                            .await
-                            .map_err(|err| {
-                                format!(
-                                    "Ich konnte das GitHub-Konto nicht prüfen: {}.",
-                                    err.german()
-                                )
-                            })?;
+                        let current =
+                            self.prompt_login(github.as_ref(), &account)
+                                .await
+                                .map_err(|err| {
+                                    format!(
+                                        "Ich konnte das GitHub-Konto nicht prüfen: {}.",
+                                        err.german()
+                                    )
+                                })?;
                         if let Some(named) = login.filter(|named| {
                             !named.eq_ignore_ascii_case(&current)
                                 && !named.eq_ignore_ascii_case(&account.login)
@@ -253,7 +335,7 @@ impl DevAccess {
         Ok(Account::of(&grants))
     }
 
-    async fn current_login(
+    async fn prompt_login(
         &self,
         github: &dyn GithubPort,
         account: &Account,
@@ -291,8 +373,20 @@ impl DevAccess {
                 return;
             }
         };
+        let grants = match new.action {
+            Action::Grant => HashMap::new(),
+            Action::Revoke => match self.grants_by_resource(new.target_user_id).await {
+                Ok(grants) => grants,
+                Err(err) => {
+                    tracing::warn!(%err, request_id = id, "dev_access_grants_load_failed");
+                    self.say(event, "Die gespeicherten Dev-Rechte sind gerade nicht lesbar. Versuch es bitte gleich noch einmal.").await;
+                    return;
+                }
+            },
+        };
+        let scope = self.scope(new.action, &grants, &HashMap::new());
         let expires = chrono::Utc::now().timestamp() + self.config.confirm_ttl_secs as i64;
-        let body = self.prompt_body(&new, id, expires);
+        let body = self.prompt_body(&new, &scope, id, expires);
         match self
             .discord
             .reply(event.channel_id, event.message_id, body)
@@ -307,34 +401,82 @@ impl DevAccess {
         }
     }
 
-    fn effect_lines(&self, action: Action, target: u64, login: Option<&str>) -> Vec<String> {
-        let repos = self.config.github.repos.join(", ");
-        let machines = self.config.tailscale.machines.join(", ");
+    fn scope(
+        &self,
+        action: Action,
+        grants: &HashMap<String, Grant>,
+        previous: &HashMap<String, StepRecord>,
+    ) -> Scope {
+        let recorded: BTreeSet<&str> = match action {
+            Action::Grant => BTreeSet::new(),
+            Action::Revoke => grants
+                .keys()
+                .chain(previous.keys())
+                .map(String::as_str)
+                .collect(),
+        };
+        let extend = |configured: &[String], prefix: &str| {
+            let mut names = configured.to_vec();
+            for name in recorded.iter().filter_map(|key| key.strip_prefix(prefix)) {
+                if !names.iter().any(|known| known == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            names
+        };
+        Scope {
+            repos: extend(&self.config.github.repos, GITHUB_PREFIX),
+            machines: extend(&self.config.tailscale.machines, TAILSCALE_PREFIX),
+        }
+    }
+
+    async fn grants_by_resource(&self, target: u64) -> Result<HashMap<String, Grant>, String> {
+        Ok(self
+            .store
+            .active_grants(target)
+            .await?
+            .into_iter()
+            .map(|grant| (grant.resource.clone(), grant))
+            .collect())
+    }
+
+    fn effect_lines(
+        &self,
+        action: Action,
+        scope: &Scope,
+        target: u64,
+        login: Option<&str>,
+    ) -> Vec<String> {
+        let repo_count = scope.repos.len();
+        let repos = scope.repos.join(", ");
+        let machines = scope.machines.join(", ");
         let login = login
             .map(|login| format!("`{login}`"))
             .unwrap_or_else(|| "unbekannt".into());
         match action {
             Action::Grant => vec![
                 format!("• Discord-Rolle <@&{}>", self.config.dev_role_id),
-                format!(
-                    "• GitHub {login}: Schreibzugriff auf {} Repos ({repos})",
-                    self.config.github.repos.len()
-                ),
+                format!("• GitHub {login}: Schreibzugriff auf {repo_count} Repos ({repos})"),
                 format!("• Tailscale-Freigabe der Server {machines}"),
                 format!("• Die Tailscale-Einladungslinks schicke ich <@{target}> per DM"),
             ],
             Action::Revoke => vec![
                 format!("• Discord-Rolle <@&{}> entfernen", self.config.dev_role_id),
                 format!(
-                    "• GitHub {login}: Zugriff und offene Einladungen auf {} Repos entfernen ({repos})",
-                    self.config.github.repos.len()
+                    "• GitHub {login}: Zugriff und offene Einladungen auf {repo_count} Repos entfernen ({repos})"
                 ),
-                format!("• Tailscale-Freigaben und offene Einladungen der Server {machines} entfernen"),
+                format!("• Vom Bot erstellte Tailscale-Einladungen der Server {machines} löschen"),
             ],
         }
     }
 
-    fn prompt_body(&self, request: &NewRequest, id: i64, expires: i64) -> Map<String, Value> {
+    fn prompt_body(
+        &self,
+        request: &NewRequest,
+        scope: &Scope,
+        id: i64,
+        expires: i64,
+    ) -> Map<String, Value> {
         let title = match request.action {
             Action::Grant => format!("**Dev-Rechte vergeben an <@{}>?**", request.target_user_id),
             Action::Revoke => format!(
@@ -351,6 +493,7 @@ impl DevAccess {
         lines.push("Das passiert:".into());
         lines.extend(self.effect_lines(
             request.action,
+            scope,
             request.target_user_id,
             request.github_login.as_deref(),
         ));
@@ -377,26 +520,26 @@ impl DevAccess {
         }
     }
 
-    async fn edit_prompt(&self, request: &Request, text: &str, retry: bool) {
+    async fn edit_prompt(&self, request: &Request, text: &str, retry: bool) -> bool {
         let Some(message_id) = request.prompt_message_id else {
-            return;
+            return true;
         };
         let components = if retry {
             Some(buttons(&[("Erneut versuchen", "ok", request.id, 1)]))
         } else {
             Some(json!([]))
         };
-        if let Err(err) = self
-            .discord
+        self.discord
             .edit(
                 request.channel_id,
                 message_id,
                 message_body(text, components),
             )
             .await
-        {
-            tracing::warn!(%err, request_id = request.id, "dev_access_prompt_edit_failed");
-        }
+            .inspect_err(|err| {
+                tracing::warn!(%err, request_id = request.id, "dev_access_prompt_edit_failed");
+            })
+            .is_ok()
     }
 
     pub(super) async fn handle_click(&self, interaction: &BridgeInteraction) -> BridgeReply {
@@ -440,8 +583,13 @@ impl DevAccess {
                 }
             };
         }
-        let request = match self.store.claim(id, interaction.user_id).await {
+        self.recover(STALE_RUN, Some(request.target_user_id), &mut Vec::new())
+            .await;
+        let mut claimed = match self.store.claim(id, interaction.user_id).await {
             Ok(Claim::Claimed(request)) => request,
+            Ok(Claim::TargetBusy) => {
+                return ephemeral("Für diese Person läuft gerade schon eine andere Anfrage. Warte, bis sie fertig ist, und klick dann noch einmal.")
+            }
             Ok(Claim::Expired) => {
                 self.edit_prompt(
                     &request,
@@ -467,48 +615,74 @@ impl DevAccess {
                 );
             }
         };
-        self.edit_prompt(&request, "Dev-Rechte werden bearbeitet …", false)
-            .await;
-        let results = self.run(&request).await;
-        let complete = results.iter().all(|result| result.record.ok);
-        if let Err(err) = self.store.finish(request.id, complete).await {
-            tracing::warn!(%err, request_id = request.id, "dev_access_finish_failed");
+        if claimed.prompt_message_id.is_none() {
+            claimed.prompt_message_id = interaction.message_id;
+            if let Some(message_id) = interaction.message_id {
+                if let Err(err) = self.store.set_prompt(claimed.id, message_id).await {
+                    tracing::warn!(%err, request_id = claimed.id, "dev_access_prompt_store_failed");
+                }
+            }
         }
-        let summary = self.summary(&request, &results, complete);
-        self.edit_prompt(&request, &summary, !complete).await;
+        self.process(&claimed).await
+    }
+
+    async fn process(&self, request: &Request) -> BridgeReply {
+        self.edit_prompt(request, "Dev-Rechte werden bearbeitet …", false)
+            .await;
+        let Ok(results) = self.run(request).await else {
+            return self.abandon(request).await;
+        };
+        let retry = results
+            .iter()
+            .any(|result| result.record.state == StepState::Failed);
+        match self.store.finish(request.id, request.claim, !retry).await {
+            Ok(true) => {}
+            Ok(false) => return self.abandon(request).await,
+            Err(err) => tracing::warn!(%err, request_id = request.id, "dev_access_finish_failed"),
+        }
+        let summary = self.summary(request, &results);
+        self.edit_prompt(request, &summary, retry).await;
         ephemeral(&summary)
     }
 
-    fn summary(&self, request: &Request, results: &[StepResult], complete: bool) -> String {
-        let head = match (request.action, complete) {
-            (Action::Grant, true) => {
-                format!("**Dev-Rechte für <@{}> vergeben.**", request.target_user_id)
+    async fn abandon(&self, request: &Request) -> BridgeReply {
+        if matches!(
+            self.store.finish(request.id, request.claim, false).await,
+            Ok(true)
+        ) {
+            self.edit_prompt(request, INTERRUPTED_TEXT, true).await;
+            return ephemeral(INTERRUPTED_TEXT);
+        }
+        ephemeral("Diese Bearbeitung wurde abgebrochen. Den aktuellen Stand siehst du an der Anfrage selbst.")
+    }
+
+    fn summary(&self, request: &Request, results: &[StepResult]) -> String {
+        let has = |state: StepState| results.iter().any(|result| result.record.state == state);
+        let target = request.target_user_id;
+        let head = if has(StepState::Failed) {
+            match request.action {
+                Action::Grant => format!("**Dev-Rechte für <@{target}> nur teilweise vergeben.**"),
+                Action::Revoke => format!("**Dev-Rechte bei <@{target}> nur teilweise entzogen.**"),
             }
-            (Action::Revoke, true) => {
-                format!("**Dev-Rechte bei <@{}> entzogen.**", request.target_user_id)
+        } else if has(StepState::Manual) {
+            format!("**Dev-Rechte bei <@{target}> nicht vollständig bestätigt: bitte die ⚠️-Punkte von Hand prüfen.**")
+        } else {
+            match request.action {
+                Action::Grant => format!("**Dev-Rechte für <@{target}> vergeben.**"),
+                Action::Revoke => format!("**Dev-Rechte bei <@{target}> entzogen.**"),
             }
-            (Action::Grant, false) => format!(
-                "**Dev-Rechte für <@{}> nur teilweise vergeben.**",
-                request.target_user_id
-            ),
-            (Action::Revoke, false) => format!(
-                "**Dev-Rechte bei <@{}> nur teilweise entzogen.**",
-                request.target_user_id
-            ),
         };
         let mut lines = vec![head];
         lines.extend(results.iter().map(|result| {
-            format!(
-                "{} {}: {}",
-                if result.record.ok { "✅" } else { "❌" },
-                result.label,
-                result.record.detail
-            )
+            let icon = match result.record.state {
+                StepState::Ok => "✅",
+                StepState::Manual => "⚠️",
+                StepState::Failed => "❌",
+            };
+            format!("{icon} {}: {}", result.label, result.record.detail)
         }));
-        if !complete {
-            lines.push(
-                "Mit „Erneut versuchen“ wiederhole ich nur die fehlgeschlagenen Schritte.".into(),
-            );
+        if has(StepState::Failed) {
+            lines.push("Mit „Erneut versuchen“ hole ich die offenen Schritte nach.".into());
         }
         let mut text = lines.join("\n");
         if text.chars().count() > 1900 {
@@ -517,7 +691,18 @@ impl DevAccess {
         text
     }
 
-    async fn run(&self, request: &Request) -> Vec<StepResult> {
+    async fn hold(&self, request: &Request) -> Result<(), Lost> {
+        match self.store.hold(request.id, request.claim).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Lost),
+            Err(err) => {
+                tracing::warn!(%err, request_id = request.id, "dev_access_hold_failed");
+                Err(Lost)
+            }
+        }
+    }
+
+    async fn run(&self, request: &Request) -> Result<Vec<StepResult>, Lost> {
         let previous: HashMap<String, StepRecord> = match self.store.steps(request.id).await {
             Ok(steps) => steps
                 .into_iter()
@@ -525,98 +710,53 @@ impl DevAccess {
                 .collect(),
             Err(err) => {
                 tracing::warn!(%err, request_id = request.id, "dev_access_steps_load_failed");
-                HashMap::new()
+                return Err(Lost);
             }
         };
-        let grants: HashMap<String, Grant> =
-            match self.store.active_grants(request.target_user_id).await {
-                Ok(grants) => grants
-                    .into_iter()
-                    .map(|grant| (grant.resource.clone(), grant))
-                    .collect(),
-                Err(err) => {
-                    tracing::warn!(%err, request_id = request.id, "dev_access_grants_load_failed");
-                    return vec![StepResult {
-                        record: failed(
-                            "all",
-                            "Gespeicherte Dev-Rechte nicht lesbar, nichts verändert",
-                        ),
-                        label: "Datenbank".into(),
-                    }];
-                }
-            };
+        let grants = match self.grants_by_resource(request.target_user_id).await {
+            Ok(grants) => grants,
+            Err(err) => {
+                tracing::warn!(%err, request_id = request.id, "dev_access_grants_load_failed");
+                return Err(Lost);
+            }
+        };
         let account = Account::of(grants.values());
-        let revoke_login = match (request.action, &account, &self.github) {
-            (Action::Revoke, Some(account), Some(github)) => {
-                self.current_login(github.as_ref(), account).await.map(Some)
-            }
-            _ => Ok(request.github_login.clone()),
-        };
+        let requested = request.github_login.clone().map(|login| Account {
+            login,
+            user_id: request.github_user_id,
+        });
+        let scope = self.scope(request.action, &grants, &previous);
         let mut results = Vec::new();
-        let mut tailscale_changed = false;
-        for (key, label) in self.step_plan() {
-            if key == STEP_DM {
-                if request.action != Action::Grant {
-                    continue;
-                }
-                if let Some(step) = previous
-                    .get(&key)
-                    .filter(|step| step.ok && !tailscale_changed)
-                {
-                    results.push(StepResult {
-                        record: step.clone(),
-                        label,
-                    });
-                    continue;
-                }
-                let record = self.deliver_links(request, &results).await;
-                self.save_step(request.id, &record).await;
-                results.push(StepResult { record, label });
-                continue;
-            }
-            if let Some(step) = previous.get(&key).filter(|step| step.ok) {
-                results.push(StepResult {
-                    record: step.clone(),
-                    label,
-                });
-                continue;
-            }
-            let record = match request.action {
-                Action::Grant => {
-                    self.grant_step(request, &key, grants.get(&key), account.as_ref())
-                        .await
-                }
-                Action::Revoke => {
-                    self.revoke_step(request, &key, grants.get(&key), &revoke_login)
-                        .await
+        for (key, label) in step_plan(request.action, &scope) {
+            self.hold(request).await?;
+            let done = previous.get(&key);
+            let record = if key == STEP_DM {
+                self.deliver_links(request, &results, done).await?
+            } else if let Some(step) = done.filter(|step| step.state == StepState::Ok) {
+                step.clone()
+            } else {
+                match request.action {
+                    Action::Grant => {
+                        self.grant_step(request, &key, grants.get(&key), account.as_ref())
+                            .await?
+                    }
+                    Action::Revoke => {
+                        let identity = grants
+                            .get(&key)
+                            .and_then(Account::from_grant)
+                            .or_else(|| account.clone())
+                            .or_else(|| requested.clone());
+                        self.revoke_step(request, &key, grants.get(&key), identity.as_ref())
+                            .await?
+                    }
                 }
             };
-            if key.starts_with(TAILSCALE_PREFIX) {
-                tailscale_changed = true;
+            if done != Some(&record) {
+                self.save_step(request.id, &record).await;
             }
-            self.save_step(request.id, &record).await;
             results.push(StepResult { record, label });
         }
-        results
-    }
-
-    fn step_plan(&self) -> Vec<(String, String)> {
-        let mut plan = vec![(STEP_ROLE.to_owned(), "Discord-Rolle".to_owned())];
-        plan.extend(
-            self.config
-                .github
-                .repos
-                .iter()
-                .map(|repo| (format!("{GITHUB_PREFIX}{repo}"), format!("GitHub {repo}"))),
-        );
-        plan.extend(self.config.tailscale.machines.iter().map(|machine| {
-            (
-                format!("{TAILSCALE_PREFIX}{machine}"),
-                format!("Tailscale {machine}"),
-            )
-        }));
-        plan.push((STEP_DM.to_owned(), "Einladungslinks per DM".to_owned()));
-        plan
+        Ok(results)
     }
 
     async fn save_step(&self, request_id: i64, record: &StepRecord) {
@@ -631,20 +771,24 @@ impl DevAccess {
         key: &str,
         grant: Option<&Grant>,
         account: Option<&Account>,
-    ) -> StepRecord {
+    ) -> Result<StepRecord, Lost> {
         if key == STEP_ROLE {
-            return match self
+            self.hold(request).await?;
+            let added = self
                 .discord
                 .add_role(
                     self.config.guild_id,
                     request.target_user_id,
                     self.config.dev_role_id,
                 )
-                .await
-            {
+                .await;
+            return Ok(match added {
                 Ok(()) => ok(key, None, "Rolle vergeben"),
-                Err(err) => failed(key, &format!("Rolle nicht vergeben: {err}")),
-            };
+                Err(err) => {
+                    tracing::warn!(%err, request_id = request.id, "dev_access_role_add_failed");
+                    failed(key, ROLE_HELP_ADD)
+                }
+            });
         }
         if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
             return self.grant_github(request, key, repo, account).await;
@@ -652,7 +796,7 @@ impl DevAccess {
         if let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) {
             return self.grant_tailscale(request, key, machine, grant).await;
         }
-        failed(key, "unbekannter Schritt")
+        Ok(failed(key, "unbekannter Schritt"))
     }
 
     async fn grant_github(
@@ -661,38 +805,44 @@ impl DevAccess {
         key: &str,
         repo: &str,
         account: Option<&Account>,
-    ) -> StepRecord {
-        let (Some(github), Some(login)) = (&self.github, request.github_login.as_deref()) else {
-            return failed(key, "GitHub-Zugang oder GitHub-Name fehlt");
+    ) -> Result<StepRecord, Lost> {
+        let (Some(github), Some(named)) = (&self.github, request.github_login.as_deref()) else {
+            return Ok(failed(key, "GitHub-Zugang oder GitHub-Name fehlt"));
         };
         if account.is_some_and(|account| {
             !request
                 .github_user_id
-                .is_some_and(|user_id| account.is(user_id, login))
+                .is_some_and(|user_id| account.is(user_id, named))
         }) {
-            return failed(
+            return Ok(failed(
                 key,
                 "anderes GitHub-Konto eingetragen, bitte zuerst die Dev-Rechte entziehen",
-            );
+            ));
         }
-        let (external_id, detail) = match github.invite(repo, login).await {
+        self.hold(request).await?;
+        let login = match resolve_login(github.as_ref(), named, request.github_user_id).await {
+            Ok(login) => login,
+            Err(detail) => return Ok(failed(key, &detail)),
+        };
+        self.hold(request).await?;
+        let (external_id, detail) = match github.invite(repo, &login).await {
             Ok(GithubInvite::Invited(id)) => (id.to_string(), "Einladung verschickt"),
             Ok(GithubInvite::AlreadyCollaborator) => {
                 ("collaborator".to_owned(), "hatte schon Zugriff")
             }
-            Err(err) => return failed(key, &err.german()),
+            Err(err) => return Ok(failed(key, &err.german())),
         };
         if self
-            .remember_grant(request, key, Some(login), &external_id)
+            .remember_grant(request, key, Some(&login), &external_id)
             .await
             .is_err()
         {
-            return failed(
+            return Ok(failed(
                 key,
                 "eingeladen, aber nicht gespeichert, bitte erneut versuchen",
-            );
+            ));
         }
-        ok(key, Some(external_id), detail)
+        Ok(ok(key, Some(external_id), detail))
     }
 
     async fn grant_tailscale(
@@ -701,40 +851,49 @@ impl DevAccess {
         key: &str,
         machine: &str,
         grant: Option<&Grant>,
-    ) -> StepRecord {
+    ) -> Result<StepRecord, Lost> {
         let Some(tailscale) = &self.tailscale else {
-            return failed(key, "Tailscale-Zugang fehlt");
+            return Ok(failed(key, "Tailscale-Zugang fehlt"));
         };
         if let Some(existing) = grant.and_then(|grant| grant.external_id.as_deref()) {
+            self.hold(request).await?;
             match tailscale.invite(existing).await {
-                Ok(Some(_)) => return ok(key, Some(existing.to_owned()), "Freigabe besteht schon"),
+                Ok(Some(_)) => {
+                    return Ok(ok(key, Some(existing.to_owned()), "Freigabe besteht schon"))
+                }
                 Ok(None) | Err(ApiError::NotFound) => {}
-                Err(err) => return failed(key, &err.german()),
+                Err(err) => return Ok(failed(key, &err.german())),
             }
         }
+        self.hold(request).await?;
         let device = match tailscale.device_id(machine).await {
             Ok(device) => device,
-            Err(err) => return failed(key, &format!("Server nicht gefunden: {}", err.german())),
-        };
-        match tailscale.create_invite(&device).await {
-            Ok(invite) => {
-                if self
-                    .remember_grant(request, key, None, &invite.id)
-                    .await
-                    .is_ok()
-                {
-                    return ok(key, Some(invite.id), "Einladung erstellt");
-                }
-                match tailscale.delete_invite(&invite.id).await {
-                    Ok(()) => failed(key, "Einladung nicht gespeichert und wieder gelöscht"),
-                    Err(_) => failed(
-                        key,
-                        "Einladung nicht gespeichert, bitte in Tailscale löschen",
-                    ),
-                }
+            Err(err) => {
+                return Ok(failed(
+                    key,
+                    &format!("Server nicht gefunden: {}", err.german()),
+                ))
             }
-            Err(err) => failed(key, &err.german()),
+        };
+        self.hold(request).await?;
+        let invite = match tailscale.create_invite(&device).await {
+            Ok(invite) => invite,
+            Err(err) => return Ok(failed(key, &err.german())),
+        };
+        if self
+            .remember_grant(request, key, None, &invite.id)
+            .await
+            .is_ok()
+        {
+            return Ok(ok(key, Some(invite.id), "Einladung erstellt"));
         }
+        Ok(match tailscale.delete_invite(&invite.id).await {
+            Ok(()) => failed(key, "Einladung nicht gespeichert und wieder gelöscht"),
+            Err(_) => failed(
+                key,
+                "Einladung nicht gespeichert, bitte in Tailscale löschen",
+            ),
+        })
     }
 
     async fn remember_grant(
@@ -749,6 +908,7 @@ impl DevAccess {
             github_login: login.map(str::to_owned),
             github_user_id: login.and(request.github_user_id),
             external_id: Some(external_id.to_owned()),
+            link_sent: false,
         };
         self.store
             .record_grant(request.target_user_id, request.id, &grant)
@@ -758,53 +918,92 @@ impl DevAccess {
             })
     }
 
-    async fn deliver_links(&self, request: &Request, results: &[StepResult]) -> StepRecord {
+    async fn deliver_links(
+        &self,
+        request: &Request,
+        results: &[StepResult],
+        previous: Option<&StepRecord>,
+    ) -> Result<StepRecord, Lost> {
         let Some(tailscale) = &self.tailscale else {
-            return failed(STEP_DM, "Tailscale-Zugang fehlt");
+            return Ok(failed(STEP_DM, "Tailscale-Zugang fehlt"));
+        };
+        let grants = match self.grants_by_resource(request.target_user_id).await {
+            Ok(grants) => grants,
+            Err(err) => {
+                tracing::warn!(%err, request_id = request.id, "dev_access_grants_load_failed");
+                return Err(Lost);
+            }
         };
         let mut links = Vec::new();
+        let mut pending = Vec::new();
         for result in results {
-            let Some(machine) = result.record.key.strip_prefix(TAILSCALE_PREFIX) else {
+            let key = result.record.key.as_str();
+            let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) else {
                 continue;
             };
             let Some(invite_id) = result
                 .record
                 .external_id
                 .as_deref()
-                .filter(|_| result.record.ok)
+                .filter(|_| result.record.state == StepState::Ok)
             else {
                 continue;
             };
+            if grants.get(key).is_some_and(|grant| {
+                grant.link_sent && grant.external_id.as_deref() == Some(invite_id)
+            }) {
+                continue;
+            }
+            self.hold(request).await?;
             match tailscale.invite(invite_id).await {
                 Ok(Some(invite)) if !invite.accepted => {
-                    links.push(format!("• {machine}: {}", invite.url))
+                    links.push(format!("• {machine}: {}", invite.url));
+                    pending.push((key, invite_id));
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    return failed(
+                    return Ok(failed(
                         STEP_DM,
                         &format!("Einladung nicht lesbar: {}", err.german()),
-                    )
+                    ))
                 }
             }
         }
         if links.is_empty() {
-            return ok(STEP_DM, None, "keine offenen Einladungen");
+            return Ok(previous
+                .filter(|step| step.state == StepState::Ok)
+                .cloned()
+                .unwrap_or_else(|| ok(STEP_DM, None, "keine neuen Einladungen")));
         }
         let text = format!(
             "Hey, du hast Dev-Rechte auf dem Deutschen Deadlock Community Server bekommen.\nÖffne diese Links, um die Server in deinem Tailscale freizuschalten. Jeder Link funktioniert nur einmal, teile sie bitte mit niemandem:\n{}",
             links.join("\n")
         );
-        match self.discord.send_dm(request.target_user_id, &text).await {
-            Ok(()) => ok(STEP_DM, None, "Links per DM geschickt"),
-            Err(_) => failed(
+        self.hold(request).await?;
+        if self
+            .discord
+            .send_dm(request.target_user_id, &text)
+            .await
+            .is_err()
+        {
+            return Ok(failed(
                 STEP_DM,
                 &format!(
-                    "DM an <@{}> ging nicht raus. Die Links poste ich nicht öffentlich. Bitte DMs vom Server erlauben lassen und dann erneut versuchen.",
+                    "DM an <@{}> ging nicht raus. Die Links poste ich nicht öffentlich. Die Person muss DMs vom Server erlauben und darf Bot-Nachrichten nicht abbestellt haben, dann erneut versuchen.",
                     request.target_user_id
                 ),
-            ),
+            ));
         }
+        for (key, invite_id) in pending {
+            if let Err(err) = self
+                .store
+                .mark_link_sent(request.target_user_id, key, invite_id)
+                .await
+            {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+            }
+        }
+        Ok(ok(STEP_DM, None, "Links per DM geschickt"))
     }
 
     async fn revoke_step(
@@ -812,36 +1011,45 @@ impl DevAccess {
         request: &Request,
         key: &str,
         grant: Option<&Grant>,
-        login: &Result<Option<String>, ApiError>,
-    ) -> StepRecord {
+        identity: Option<&Account>,
+    ) -> Result<StepRecord, Lost> {
         if key == STEP_ROLE {
-            return match self
-                .discord
-                .remove_role(
-                    self.config.guild_id,
-                    request.target_user_id,
-                    self.config.dev_role_id,
-                )
-                .await
-            {
-                Ok(()) => ok(key, None, "Rolle entfernt"),
-                Err(err) => match self
-                    .discord
-                    .member_roles(self.config.guild_id, request.target_user_id)
-                    .await
-                {
-                    Ok(None) => ok(key, None, "nicht mehr auf dem Server"),
-                    _ => failed(key, &format!("Rolle nicht entfernt: {err}")),
-                },
-            };
+            return self.revoke_role(request, key).await;
         }
         if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
-            return self.revoke_github(request, key, repo, login).await;
+            return self.revoke_github(request, key, repo, identity).await;
         }
         if let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) {
             return self.revoke_tailscale(request, key, machine, grant).await;
         }
-        failed(key, "unbekannter Schritt")
+        Ok(failed(key, "unbekannter Schritt"))
+    }
+
+    async fn revoke_role(&self, request: &Request, key: &str) -> Result<StepRecord, Lost> {
+        self.hold(request).await?;
+        let removed = self
+            .discord
+            .remove_role(
+                self.config.guild_id,
+                request.target_user_id,
+                self.config.dev_role_id,
+            )
+            .await;
+        let Err(err) = removed else {
+            return Ok(ok(key, None, "Rolle entfernt"));
+        };
+        tracing::warn!(%err, request_id = request.id, "dev_access_role_remove_failed");
+        self.hold(request).await?;
+        Ok(
+            match self
+                .discord
+                .member_roles(self.config.guild_id, request.target_user_id)
+                .await
+            {
+                Ok(None) => ok(key, None, "nicht mehr auf dem Server"),
+                _ => failed(key, ROLE_HELP_REMOVE),
+            },
+        )
     }
 
     async fn revoke_github(
@@ -849,47 +1057,52 @@ impl DevAccess {
         request: &Request,
         key: &str,
         repo: &str,
-        login: &Result<Option<String>, ApiError>,
-    ) -> StepRecord {
+        identity: Option<&Account>,
+    ) -> Result<StepRecord, Lost> {
         let Some(github) = &self.github else {
-            return failed(key, "GitHub-Zugang fehlt");
+            return Ok(failed(key, "GitHub-Zugang fehlt"));
         };
-        let login =
-            match login {
-                Ok(Some(login)) => login.as_str(),
-                Ok(None) => return failed(
-                    key,
-                    "kein GitHub-Name bekannt, bitte die Anfrage mit GitHub-Namen neu schreiben",
-                ),
-                Err(err) => return failed(key, &err.german()),
-            };
-        if let Err(err) = github.remove_collaborator(repo, login).await {
-            return failed(key, &err.german());
+        let Some(identity) = identity else {
+            return Ok(manual(
+                key,
+                "kein GitHub-Name bekannt, bitte im Repo von Hand prüfen oder die Anfrage mit GitHub-Namen neu schreiben",
+            ));
+        };
+        self.hold(request).await?;
+        let login = match resolve_login(github.as_ref(), &identity.login, identity.user_id).await {
+            Ok(login) => login,
+            Err(detail) => return Ok(failed(key, &detail)),
+        };
+        self.hold(request).await?;
+        if let Err(err) = github.remove_collaborator(repo, &login).await {
+            return Ok(failed(key, &err.german()));
         }
-        let pending = match github.pending_invitations(repo, login).await {
+        self.hold(request).await?;
+        let pending = match github.pending_invitations(repo, &login).await {
             Ok(pending) => pending,
             Err(err) => {
-                return failed(
+                return Ok(failed(
                     key,
                     &format!("offene Einladungen nicht lesbar: {}", err.german()),
-                )
+                ))
             }
         };
         for invitation in &pending {
+            self.hold(request).await?;
             if let Err(err) = github.delete_invitation(repo, *invitation).await {
-                return failed(
+                return Ok(failed(
                     key,
                     &format!("Einladung nicht zurückgezogen: {}", err.german()),
-                );
+                ));
             }
         }
         if self.forget_grant(request, key).await.is_err() {
-            return failed(
+            return Ok(failed(
                 key,
                 "entfernt, aber nicht gespeichert, bitte erneut versuchen",
-            );
+            ));
         }
-        ok(key, None, "Zugriff entfernt")
+        Ok(ok(key, None, "Zugriff entfernt"))
     }
 
     async fn revoke_tailscale(
@@ -898,39 +1111,60 @@ impl DevAccess {
         key: &str,
         machine: &str,
         grant: Option<&Grant>,
-    ) -> StepRecord {
+    ) -> Result<StepRecord, Lost> {
         let Some(tailscale) = &self.tailscale else {
-            return failed(key, "Tailscale-Zugang fehlt");
+            return Ok(failed(key, "Tailscale-Zugang fehlt"));
         };
         let Some(invite_id) = grant.and_then(|grant| grant.external_id.as_deref()) else {
-            return ok(
+            return Ok(manual(
                 key,
-                None,
-                "keine vom Bot erstellte Freigabe, bitte in Tailscale prüfen",
-            );
+                "keine vom Bot erstellte Freigabe erfasst, bitte in Tailscale von Hand prüfen",
+            ));
         };
+        self.hold(request).await?;
         match tailscale.delete_invite(invite_id).await {
             Ok(()) | Err(ApiError::NotFound) => {}
-            Err(err) => return failed(key, &err.german()),
+            Err(err) => return Ok(failed(key, &err.german())),
         }
-        let device = match tailscale.device_id(machine).await {
-            Ok(device) => device,
-            Err(err) => return failed(key, &format!("Server nicht gefunden: {}", err.german())),
-        };
-        match tailscale.invite_ids(&device).await {
-            Ok(ids) if ids.iter().any(|id| id == invite_id) => {
-                return failed(key, "Freigabe ist nach dem Löschen noch vorhanden")
+        self.hold(request).await?;
+        let listed = match tailscale.device_id(machine).await {
+            Ok(device) => {
+                self.hold(request).await?;
+                tailscale
+                    .invite_ids(&device)
+                    .await
+                    .map(|ids| ids.iter().any(|id| id == invite_id))
             }
-            Ok(_) => {}
-            Err(err) => return failed(key, &format!("Prüfung fehlgeschlagen: {}", err.german())),
+            Err(ApiError::NotFound) => {
+                self.hold(request).await?;
+                tailscale
+                    .invite(invite_id)
+                    .await
+                    .map(|invite| invite.is_some())
+            }
+            Err(err) => Err(err),
+        };
+        match listed {
+            Ok(false) | Err(ApiError::NotFound) => {}
+            Ok(true) => return Ok(failed(key, "Einladung ist nach dem Löschen noch vorhanden")),
+            Err(err) => {
+                return Ok(failed(
+                    key,
+                    &format!("Prüfung fehlgeschlagen: {}", err.german()),
+                ))
+            }
         }
         if self.forget_grant(request, key).await.is_err() {
-            return failed(
+            return Ok(failed(
                 key,
-                "entfernt, aber nicht gespeichert, bitte erneut versuchen",
-            );
+                "gelöscht, aber nicht gespeichert, bitte erneut versuchen",
+            ));
         }
-        ok(key, Some(invite_id.to_owned()), "Freigabe entfernt")
+        Ok(ok(
+            key,
+            Some(invite_id.to_owned()),
+            "Einladung gelöscht und nicht mehr gelistet",
+        ))
     }
 
     async fn forget_grant(&self, request: &Request, key: &str) -> Result<(), String> {
@@ -950,19 +1184,24 @@ impl InteractionHandler for DevAccess {
     }
 }
 
+#[derive(Clone)]
 struct Account {
     login: String,
     user_id: Option<u64>,
 }
 
 impl Account {
-    fn of<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> Option<Self> {
-        grants.into_iter().find_map(|grant| {
-            grant.github_login.clone().map(|login| Self {
-                login,
-                user_id: grant.github_user_id,
-            })
+    fn from_grant(grant: &Grant) -> Option<Self> {
+        grant.github_login.clone().map(|login| Self {
+            login,
+            user_id: grant.github_user_id,
         })
+    }
+
+    fn of<'a>(grants: impl IntoIterator<Item = &'a Grant>) -> Option<Self> {
+        let mut accounts: Vec<Self> = grants.into_iter().filter_map(Self::from_grant).collect();
+        accounts.sort_by_key(|account| account.user_id.is_none());
+        accounts.into_iter().next()
     }
 
     fn is(&self, user_id: u64, login: &str) -> bool {
@@ -973,22 +1212,62 @@ impl Account {
     }
 }
 
-fn ok(key: &str, external_id: Option<String>, detail: &str) -> StepRecord {
+async fn resolve_login(
+    github: &dyn GithubPort,
+    login: &str,
+    user_id: Option<u64>,
+) -> Result<String, String> {
+    let Some(user_id) = user_id else {
+        return Ok(login.to_owned());
+    };
+    match github.login_by_id(user_id).await {
+        Ok(Some(current)) => Ok(current),
+        Ok(None) | Err(ApiError::NotFound) => Err(format!(
+            "das GitHub-Konto `{login}` ist nicht mehr auffindbar, bitte im Repo von Hand prüfen"
+        )),
+        Err(err) => Err(format!("GitHub-Konto nicht prüfbar: {}", err.german())),
+    }
+}
+
+fn step_plan(action: Action, scope: &Scope) -> Vec<(String, String)> {
+    let mut plan = vec![(STEP_ROLE.to_owned(), "Discord-Rolle".to_owned())];
+    plan.extend(
+        scope
+            .repos
+            .iter()
+            .map(|repo| (format!("{GITHUB_PREFIX}{repo}"), format!("GitHub {repo}"))),
+    );
+    plan.extend(scope.machines.iter().map(|machine| {
+        (
+            format!("{TAILSCALE_PREFIX}{machine}"),
+            format!("Tailscale {machine}"),
+        )
+    }));
+    if action == Action::Grant {
+        plan.push((STEP_DM.to_owned(), "Einladungslinks per DM".to_owned()));
+    }
+    plan
+}
+
+fn record(key: &str, state: StepState, external_id: Option<String>, detail: &str) -> StepRecord {
     StepRecord {
         key: key.to_owned(),
-        ok: true,
+        state,
         external_id,
         detail: detail.to_owned(),
     }
 }
 
+fn ok(key: &str, external_id: Option<String>, detail: &str) -> StepRecord {
+    record(key, StepState::Ok, external_id, detail)
+}
+
+fn manual(key: &str, detail: &str) -> StepRecord {
+    record(key, StepState::Manual, None, detail)
+}
+
 fn failed(key: &str, detail: &str) -> StepRecord {
-    StepRecord {
-        key: key.to_owned(),
-        ok: false,
-        external_id: None,
-        detail: detail.to_owned(),
-    }
+    record(key, StepState::Failed, None, detail)
 }
 
 fn parse_custom_id(custom_id: &str) -> Option<(&str, i64)> {

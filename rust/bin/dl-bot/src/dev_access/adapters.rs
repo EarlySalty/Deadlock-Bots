@@ -25,20 +25,35 @@ fn client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|err| format!("HTTP-Client: {err}"))
 }
 
-fn status_error(status: StatusCode) -> ApiError {
-    match status.as_u16() {
-        401 | 403 => ApiError::Rejected(status.as_u16()),
+pub(super) fn status_error(response: &reqwest::Response) -> ApiError {
+    let headers = response.headers();
+    let limited = headers.contains_key("retry-after")
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|value| value.as_bytes() == b"0");
+    match response.status().as_u16() {
+        403 if limited => rate_limited(),
+        429 => rate_limited(),
+        code @ (401 | 403) => ApiError::Rejected(code),
         404 => ApiError::NotFound,
-        code => ApiError::Failed(format!("HTTP {code}")),
+        code => ApiError::Failed(format!(
+            "der Dienst hat mit Fehler {code} geantwortet, bitte später erneut versuchen"
+        )),
     }
 }
 
-fn transport_error(_: reqwest::Error) -> ApiError {
-    ApiError::Failed("Dienst nicht erreichbar".into())
+fn rate_limited() -> ApiError {
+    ApiError::Failed("Anfragelimit erreicht, bitte in ein paar Minuten erneut versuchen".into())
 }
 
-fn body_error(_: reqwest::Error) -> ApiError {
-    ApiError::Failed("Antwort unlesbar".into())
+fn transport_error(err: reqwest::Error) -> ApiError {
+    tracing::warn!(err = %err.without_url(), "dev_access_http_transport_failed");
+    ApiError::Failed("Dienst nicht erreichbar, bitte später erneut versuchen".into())
+}
+
+fn body_error(err: reqwest::Error) -> ApiError {
+    tracing::warn!(err = %err.without_url(), "dev_access_http_body_failed");
+    ApiError::Failed("Antwort des Dienstes unlesbar, bitte später erneut versuchen".into())
 }
 
 pub struct GithubHttp {
@@ -113,7 +128,7 @@ impl GithubPort for GithubHttp {
                     login: body.login,
                 }))
             }
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -129,7 +144,7 @@ impl GithubPort for GithubHttp {
                 let body: GithubUserBody = response.json().await.map_err(body_error)?;
                 Ok(Some(body.login))
             }
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -149,7 +164,7 @@ impl GithubPort for GithubHttp {
                 let body: GithubInvitationBody = response.json().await.map_err(body_error)?;
                 Ok(GithubInvite::Invited(body.id))
             }
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -165,7 +180,7 @@ impl GithubPort for GithubHttp {
         match response.status() {
             status if status.is_success() => Ok(()),
             StatusCode::NOT_FOUND => Ok(()),
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -181,7 +196,7 @@ impl GithubPort for GithubHttp {
                 .await
                 .map_err(transport_error)?;
             if !response.status().is_success() {
-                return Err(status_error(response.status()));
+                return Err(status_error(&response));
             }
             let body: Vec<GithubInvitationBody> = response.json().await.map_err(body_error)?;
             let full = body.len() == 100;
@@ -214,7 +229,7 @@ impl GithubPort for GithubHttp {
         match response.status() {
             status if status.is_success() => Ok(()),
             StatusCode::NOT_FOUND => Ok(()),
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 }
@@ -302,7 +317,7 @@ impl TailscalePort for TailscaleHttp {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(status_error(response.status()));
+            return Err(status_error(&response));
         }
         let body: TailscaleDevices = response.json().await.map_err(body_error)?;
         let mut matches = body
@@ -330,7 +345,7 @@ impl TailscalePort for TailscaleHttp {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(status_error(response.status()));
+            return Err(status_error(&response));
         }
         let body: Vec<TailscaleInviteBody> = response.json().await.map_err(body_error)?;
         body.into_iter()
@@ -351,7 +366,7 @@ impl TailscalePort for TailscaleHttp {
                 let body: TailscaleInviteBody = response.json().await.map_err(body_error)?;
                 Ok(Some(body.into()))
             }
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -363,7 +378,7 @@ impl TailscalePort for TailscaleHttp {
             .map_err(transport_error)?;
         match response.status() {
             status if status.is_success() => Ok(()),
-            status => Err(status_error(status)),
+            _ => Err(status_error(&response)),
         }
     }
 
@@ -374,7 +389,7 @@ impl TailscalePort for TailscaleHttp {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(status_error(response.status()));
+            return Err(status_error(&response));
         }
         let body: Vec<TailscaleInviteBody> = response.json().await.map_err(body_error)?;
         Ok(body.into_iter().map(|invite| invite.id).collect())
@@ -393,7 +408,7 @@ impl TailscalePort for TailscaleHttp {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(status_error(response.status()));
+            return Err(status_error(&response));
         }
         let body: TailscaleKeyBody = response.json().await.map_err(body_error)?;
         body.expires
@@ -489,7 +504,7 @@ impl DiscordAccessPort for DiscordAccess {
         body.insert("content".into(), Value::String(text.to_owned()));
         body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         self.adapter
-            .deliver_dm(user_id, DmIntent::Internal, &body)
+            .deliver_dm(user_id, DmIntent::Proactive("dev_access_links"), &body)
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())

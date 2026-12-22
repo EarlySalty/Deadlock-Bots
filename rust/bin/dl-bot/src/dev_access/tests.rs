@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use dl_community::brain_privacy::BrainPrivacyGate;
 use dl_discord::{BridgeInteraction, MessageEvent};
 use serde_json::{Map, Value};
 
@@ -9,10 +11,10 @@ use super::config::DevAccessConfig;
 use super::ports::{
     Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, ExtractedIntent, GithubInvite,
     GithubPort, GithubUser, Grant, IntentExtractor, NewRequest, ReminderMailer, Request,
-    StepRecord, TailscaleInvite, TailscalePort,
+    StepRecord, StepState, TailscaleInvite, TailscalePort,
 };
 use super::reminder::{ReminderOutcome, TokenReminder};
-use super::service::DevAccess;
+use super::service::{DevAccess, PrivacyCheck};
 
 const BOT: u64 = 900000000000000001;
 const GUILD: u64 = 1289721245281292288;
@@ -41,6 +43,7 @@ struct FakeDiscord {
     log: Log,
     roles: HashMap<u64, Vec<u64>>,
     dm_fails: bool,
+    role_fails: AtomicBool,
     bodies: Arc<Mutex<Vec<String>>>,
 }
 
@@ -52,6 +55,10 @@ impl DiscordAccessPort for FakeDiscord {
     }
     async fn add_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), String> {
         push(&self.log, format!("discord.add_role {user} {role}"));
+        tokio::task::yield_now().await;
+        if self.role_fails.load(Ordering::SeqCst) {
+            return Err("Missing Permissions 50013".into());
+        }
         Ok(())
     }
     async fn remove_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), String> {
@@ -89,6 +96,7 @@ struct FakeGithub {
     log: Log,
     fail_repo: Mutex<Option<String>>,
     renamed: Mutex<Option<String>>,
+    gone: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -107,6 +115,9 @@ impl GithubPort for FakeGithub {
     }
     async fn login_by_id(&self, user_id: u64) -> Result<Option<String>, ApiError> {
         push(&self.log, format!("github.login_by_id {user_id}"));
+        if self.gone.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let renamed = self.renamed.lock().map(|r| r.clone()).unwrap_or_default();
         Ok(renamed.or_else(|| Some("max-dev".to_owned())))
     }
@@ -142,12 +153,21 @@ struct FakeTailscale {
     log: Log,
     invites: Mutex<HashMap<String, TailscaleInvite>>,
     expiry: Result<Option<i64>, ApiError>,
+    fail_device: Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
 impl TailscalePort for FakeTailscale {
     async fn device_id(&self, machine: &str) -> Result<String, ApiError> {
         push(&self.log, format!("tailscale.device_id {machine}"));
+        let fail = self
+            .fail_device
+            .lock()
+            .map(|f| f.clone())
+            .unwrap_or_default();
+        if fail.as_deref() == Some(machine) {
+            return Err(ApiError::NotFound);
+        }
         Ok(format!("dev-{machine}"))
     }
     async fn create_invite(&self, device: &str) -> Result<TailscaleInvite, ApiError> {
@@ -189,24 +209,52 @@ impl TailscalePort for FakeTailscale {
 
 struct FakeIntent {
     log: Log,
-    answer: ExtractedIntent,
+    answer: Option<ExtractedIntent>,
+    delay: Duration,
 }
 
 #[async_trait::async_trait]
 impl IntentExtractor for FakeIntent {
     async fn extract(&self, text: &str) -> Option<ExtractedIntent> {
         push(&self.log, format!("ai.extract {text}"));
-        Some(self.answer.clone())
+        tokio::time::sleep(self.delay).await;
+        self.answer.clone()
     }
+}
+
+struct FakeGate {
+    log: Log,
+    answer: Mutex<Result<bool, String>>,
+}
+
+#[async_trait::async_trait]
+impl BrainPrivacyGate for FakeGate {
+    async fn withheld(&self, user_id: u64) -> Result<bool, String> {
+        push(&self.log, format!("privacy.withheld {user_id}"));
+        self.answer
+            .lock()
+            .map(|answer| answer.clone())
+            .unwrap_or_else(|_| Err("poisoned".into()))
+    }
+}
+
+struct Entry {
+    request: Request,
+    status: String,
+    expired: bool,
+    confirmed: bool,
+    claimed_at: tokio::time::Instant,
 }
 
 #[derive(Default)]
 struct StoreState {
     next_id: i64,
-    requests: HashMap<i64, (Request, String, bool, bool)>,
+    requests: HashMap<i64, Entry>,
     steps: HashMap<i64, Vec<StepRecord>>,
     grants: HashMap<(u64, String), Grant>,
     reminders: Vec<String>,
+    holds_left: Option<u32>,
+    fail_writes: bool,
 }
 
 #[derive(Default)]
@@ -225,16 +273,24 @@ impl FakeStore {
     fn expire(&self, id: i64) {
         let _ = self.with(|state| {
             if let Some(entry) = state.requests.get_mut(&id) {
-                entry.2 = true;
+                entry.expired = true;
             }
         });
     }
 
     fn status(&self, id: i64) -> String {
-        self.with(|state| state.requests.get(&id).map(|r| r.1.clone()))
+        self.with(|state| state.requests.get(&id).map(|r| r.status.clone()))
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    fn grant_count(&self) -> usize {
+        self.with(|state| state.grants.len()).unwrap_or_default()
+    }
+
+    fn fail_writes(&self, fail: bool) {
+        let _ = self.with(|state| state.fail_writes = fail);
     }
 }
 
@@ -253,51 +309,80 @@ impl DevAccessStore for FakeStore {
                 target_user_id: new.target_user_id,
                 github_login: new.github_login.clone(),
                 github_user_id: new.github_user_id,
+                claim: 0,
             };
-            state
-                .requests
-                .insert(state.next_id, (request, "pending".into(), false, false));
+            state.requests.insert(
+                state.next_id,
+                Entry {
+                    request,
+                    status: "pending".into(),
+                    expired: false,
+                    confirmed: false,
+                    claimed_at: tokio::time::Instant::now(),
+                },
+            );
             state.next_id
         })
     }
     async fn set_prompt(&self, id: i64, message_id: u64) -> Result<(), String> {
         self.with(|state| {
             if let Some(entry) = state.requests.get_mut(&id) {
-                entry.0.prompt_message_id = Some(message_id);
+                entry.request.prompt_message_id = Some(message_id);
             }
         })
     }
     async fn get(&self, id: i64) -> Result<Option<Request>, String> {
-        self.with(|state| state.requests.get(&id).map(|entry| entry.0.clone()))
+        self.with(|state| state.requests.get(&id).map(|entry| entry.request.clone()))
     }
     async fn claim(&self, id: i64, clicker: u64) -> Result<Claim, String> {
         self.with(|state| {
-            let target = state.requests.get(&id).map(|entry| entry.0.target_user_id);
-            if state.requests.iter().any(|(newer, entry)| {
-                *newer > id && entry.3 && Some(entry.0.target_user_id) == target
-            }) {
+            let Some(target) = state
+                .requests
+                .get(&id)
+                .map(|entry| entry.request.target_user_id)
+            else {
+                return Claim::Missing;
+            };
+            let same_target =
+                |entry: &Entry| entry.request.target_user_id == target && entry.request.id != id;
+            if state
+                .requests
+                .values()
+                .any(|other| same_target(other) && other.request.id > id && other.confirmed)
+            {
                 return Claim::Superseded;
             }
-            match state.requests.get_mut(&id) {
-                None => Claim::Missing,
-                Some(entry) if entry.0.requested_by != clicker => Claim::Busy,
-                Some(entry) if entry.1 == "pending" && entry.2 => {
-                    entry.1 = "expired".into();
-                    Claim::Expired
-                }
-                Some(entry) if entry.1 == "pending" || entry.1 == "partial" => {
-                    entry.1 = "running".into();
-                    entry.3 = true;
-                    Claim::Claimed(entry.0.clone())
-                }
-                Some(_) => Claim::Busy,
+            let busy = state
+                .requests
+                .values()
+                .any(|other| same_target(other) && other.status == "running");
+            let Some(entry) = state.requests.get_mut(&id) else {
+                return Claim::Missing;
+            };
+            if entry.request.requested_by != clicker {
+                return Claim::Busy;
             }
+            if entry.status == "expired" || (entry.status == "pending" && entry.expired) {
+                entry.status = "expired".into();
+                return Claim::Expired;
+            }
+            if entry.status != "pending" && entry.status != "partial" {
+                return Claim::Busy;
+            }
+            if busy {
+                return Claim::TargetBusy;
+            }
+            entry.status = "running".into();
+            entry.confirmed = true;
+            entry.claimed_at = tokio::time::Instant::now();
+            entry.request.claim += 1;
+            Claim::Claimed(entry.request.clone())
         })
     }
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String> {
         self.with(|state| match state.requests.get_mut(&id) {
-            Some(entry) if entry.0.requested_by == clicker && entry.1 == "pending" => {
-                entry.1 = "cancelled".into();
+            Some(entry) if entry.request.requested_by == clicker && entry.status == "pending" => {
+                entry.status = "cancelled".into();
                 true
             }
             _ => false,
@@ -313,10 +398,68 @@ impl DevAccessStore for FakeStore {
             steps.push(step.clone());
         })
     }
-    async fn finish(&self, id: i64, complete: bool) -> Result<(), String> {
+    async fn hold(&self, id: i64, claim: i64) -> Result<bool, String> {
         self.with(|state| {
-            if let Some(entry) = state.requests.get_mut(&id) {
-                entry.1 = if complete { "done" } else { "partial" }.into();
+            let taken_over = match state.holds_left.as_mut() {
+                Some(0) => true,
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+                None => false,
+            };
+            let Some(entry) = state.requests.get_mut(&id) else {
+                return false;
+            };
+            if taken_over {
+                entry.request.claim += 1;
+                state.holds_left = None;
+            }
+            entry.status == "running" && entry.request.claim == claim
+        })
+    }
+    async fn finish(&self, id: i64, claim: i64, complete: bool) -> Result<bool, String> {
+        self.with(|state| match state.requests.get_mut(&id) {
+            Some(entry) if entry.status == "running" && entry.request.claim == claim => {
+                entry.status = if complete { "done" } else { "partial" }.into();
+                true
+            }
+            _ => false,
+        })
+    }
+    async fn release_running(
+        &self,
+        older_than: Duration,
+        target: Option<u64>,
+    ) -> Result<Vec<Request>, String> {
+        self.with(|state| {
+            state
+                .requests
+                .values_mut()
+                .filter(|entry| {
+                    entry.status == "running"
+                        && entry.claimed_at.elapsed() >= older_than
+                        && target.is_none_or(|target| entry.request.target_user_id == target)
+                })
+                .map(|entry| {
+                    entry.status = "partial".into();
+                    entry.request.claim += 1;
+                    entry.request.clone()
+                })
+                .collect()
+        })
+    }
+    async fn mark_link_sent(
+        &self,
+        target: u64,
+        resource: &str,
+        external_id: &str,
+    ) -> Result<(), String> {
+        self.with(|state| {
+            if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
+                if grant.external_id.as_deref() == Some(external_id) {
+                    grant.link_sent = true;
+                }
             }
         })
     }
@@ -332,15 +475,23 @@ impl DevAccessStore for FakeStore {
     }
     async fn record_grant(&self, target: u64, _id: i64, grant: &Grant) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_writes {
+                return Err("Datenbank weg".to_owned());
+            }
             state
                 .grants
                 .insert((target, grant.resource.clone()), grant.clone());
-        })
+            Ok(())
+        })?
     }
     async fn revoke_grant(&self, target: u64, _id: i64, resource: &str) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_writes {
+                return Err("Datenbank weg".to_owned());
+            }
             state.grants.remove(&(target, resource.to_owned()));
-        })
+            Ok(())
+        })?
     }
     async fn reminder_sent(&self, key: &str) -> Result<bool, String> {
         self.with(|state| state.reminders.iter().any(|sent| sent == key))
@@ -355,7 +506,10 @@ struct Harness {
     log: Log,
     bodies: Arc<Mutex<Vec<String>>>,
     store: Arc<FakeStore>,
+    discord: Arc<FakeDiscord>,
     github: Arc<FakeGithub>,
+    tailscale: Arc<FakeTailscale>,
+    gate: Arc<FakeGate>,
 }
 
 fn config() -> DevAccessConfig {
@@ -366,48 +520,90 @@ fn config() -> DevAccessConfig {
     }
 }
 
+fn discord_with(
+    log: &Log,
+    bodies: &Arc<Mutex<Vec<String>>>,
+    target_roles: Vec<u64>,
+    dm_fails: bool,
+) -> Arc<FakeDiscord> {
+    Arc::new(FakeDiscord {
+        log: log.clone(),
+        roles: HashMap::from([
+            (MODERATOR, vec![MOD_ROLE]),
+            (STRANGER, vec![]),
+            (TARGET, target_roles),
+        ]),
+        dm_fails,
+        role_fails: AtomicBool::new(false),
+        bodies: bodies.clone(),
+    })
+}
+
+fn build(h: &Harness, answer: Option<ExtractedIntent>, delay: Duration) -> Arc<DevAccess> {
+    DevAccess::new(
+        Arc::new(config()),
+        h.discord.clone(),
+        Some(h.github.clone()),
+        Some(h.tailscale.clone()),
+        Some(Arc::new(FakeIntent {
+            log: h.log.clone(),
+            answer,
+            delay,
+        })),
+        h.store.clone(),
+        PrivacyCheck {
+            gate: h.gate.clone(),
+            budget: Duration::from_secs(1),
+        },
+    )
+}
+
 fn harness(answer: ExtractedIntent, dm_fails: bool) -> Harness {
     let log: Log = Arc::default();
     let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut roles = HashMap::new();
-    roles.insert(MODERATOR, vec![MOD_ROLE]);
-    roles.insert(STRANGER, vec![]);
-    roles.insert(TARGET, vec![]);
-    let discord = Arc::new(FakeDiscord {
-        log: log.clone(),
-        roles,
-        dm_fails,
-        bodies: bodies.clone(),
-    });
+    let discord = discord_with(&log, &bodies, vec![], dm_fails);
     let github = Arc::new(FakeGithub {
         log: log.clone(),
         fail_repo: Mutex::new(None),
         renamed: Mutex::new(None),
+        gone: AtomicBool::new(false),
     });
     let tailscale = Arc::new(FakeTailscale {
         log: log.clone(),
         invites: Mutex::default(),
         expiry: Ok(None),
+        fail_device: Mutex::new(None),
     });
-    let intent = Arc::new(FakeIntent {
+    let gate = Arc::new(FakeGate {
         log: log.clone(),
-        answer,
+        answer: Mutex::new(Ok(false)),
     });
     let store = Arc::new(FakeStore::default());
     let service = DevAccess::new(
         Arc::new(config()),
-        discord,
+        discord.clone(),
         Some(github.clone()),
-        Some(tailscale),
-        Some(intent),
+        Some(tailscale.clone()),
+        Some(Arc::new(FakeIntent {
+            log: log.clone(),
+            answer: Some(answer),
+            delay: Duration::ZERO,
+        })),
         store.clone(),
+        PrivacyCheck {
+            gate: gate.clone(),
+            budget: Duration::from_secs(1),
+        },
     );
     Harness {
         service,
         log,
         bodies,
         store,
+        discord,
         github,
+        tailscale,
+        gate,
     }
 }
 
@@ -482,11 +678,10 @@ fn repos() -> Vec<String> {
 
 fn expected_grant_calls() -> Vec<String> {
     let mut calls = vec![format!("discord.add_role {TARGET} {DEV_ROLE}")];
-    calls.extend(
-        repos()
-            .iter()
-            .map(|repo| format!("github.invite {repo} max-dev")),
-    );
+    for repo in repos() {
+        calls.push("github.login_by_id 42".into());
+        calls.push(format!("github.invite {repo} max-dev"));
+    }
     for machine in ["v50671-kde", "ionos-linux-rdp"] {
         calls.push(format!("tailscale.device_id {machine}"));
         calls.push(format!("tailscale.create_invite dev-{machine}"));
@@ -520,6 +715,7 @@ async fn grant_by_moderator_performs_exactly_the_listed_calls() {
         without_reads(entries(&h.log)),
         vec![
             format!("discord.member_roles {MODERATOR}"),
+            format!("privacy.withheld {MODERATOR}"),
             format!("ai.extract gib <@{TARGET}> Dev-Rechte, GitHub Name max-dev"),
             format!("discord.member_roles {TARGET}"),
             "github.user max-dev".into(),
@@ -558,58 +754,29 @@ async fn revoke_after_grant_undoes_everything() {
     h.service
         .handle_click(&click(OWNER, vec![], &format!("devzugang:ok:{id}")))
         .await;
-    let revoke = harness(revoke_intent(), false);
-    let revoke = Harness {
-        service: DevAccess::new(
-            Arc::new(config()),
-            Arc::new(FakeDiscord {
-                log: h.log.clone(),
-                roles: HashMap::from([(TARGET, vec![DEV_ROLE])]),
-                dm_fails: false,
-                bodies: h.bodies.clone(),
-            }),
-            Some(h.github.clone()),
-            Some(Arc::new(FakeTailscale {
-                log: h.log.clone(),
-                invites: Mutex::new(HashMap::new()),
-                expiry: Ok(None),
-            })),
-            Some(Arc::new(FakeIntent {
-                log: h.log.clone(),
-                answer: revoke_intent(),
-            })),
-            h.store.clone(),
-        ),
-        log: h.log.clone(),
-        bodies: revoke.bodies,
-        store: h.store.clone(),
-        github: h.github.clone(),
-    };
-    clear(&revoke);
+    let service = intent_service(&h, revoke_intent());
+    clear(&h);
     assert!(
-        revoke
-            .service
+        service
             .handle_message(&message(OWNER, &revoke_text()), BOT)
             .await
     );
-    let id = revoke.store.with(|s| s.next_id).unwrap_or_default();
+    let id = latest(&h);
     assert_eq!(
-        without_reads(entries(&revoke.log)),
+        without_reads(entries(&h.log)),
         vec![
+            format!("privacy.withheld {OWNER}"),
             format!("ai.extract nimm <@{TARGET}> die Dev-Rechte weg"),
             "github.login_by_id 42".into(),
         ]
     );
-    clear(&revoke);
-    revoke
-        .service
+    clear(&h);
+    service
         .handle_click(&click(OWNER, vec![], &format!("devzugang:ok:{id}")))
         .await;
-    let mut expected = vec![
-        "github.login_by_id 42".to_owned(),
-        format!("discord.remove_role {TARGET} {DEV_ROLE}"),
-    ];
+    let mut expected = vec![format!("discord.remove_role {TARGET} {DEV_ROLE}")];
     for repo in repos() {
+        expected.push("github.login_by_id 42".into());
         expected.push(format!("github.remove_collaborator {repo} max-dev"));
         expected.push(format!("github.pending_invitations {repo} max-dev"));
         expected.push(format!("github.delete_invitation {repo} 77"));
@@ -619,12 +786,9 @@ async fn revoke_after_grant_undoes_everything() {
         expected.push(format!("tailscale.device_id {machine}"));
         expected.push(format!("tailscale.invite_ids dev-{machine}"));
     }
-    assert_eq!(without_reads(entries(&revoke.log)), expected);
-    assert_eq!(revoke.store.status(id), "done");
-    assert!(revoke
-        .store
-        .with(|s| s.grants.is_empty())
-        .unwrap_or_default());
+    assert_eq!(without_reads(entries(&h.log)), expected);
+    assert_eq!(h.store.status(id), "done");
+    assert_eq!(h.store.grant_count(), 0);
 }
 
 async fn confirm(h: &Harness, id: i64) {
@@ -638,26 +802,17 @@ fn latest(h: &Harness) -> i64 {
 }
 
 fn intent_service(h: &Harness, answer: ExtractedIntent) -> Arc<DevAccess> {
-    DevAccess::new(
-        Arc::new(config()),
-        Arc::new(FakeDiscord {
-            log: h.log.clone(),
-            roles: HashMap::from([(TARGET, vec![DEV_ROLE])]),
-            dm_fails: false,
-            bodies: h.bodies.clone(),
-        }),
-        Some(h.github.clone()),
-        Some(Arc::new(FakeTailscale {
-            log: h.log.clone(),
-            invites: Mutex::default(),
-            expiry: Ok(None),
-        })),
-        Some(Arc::new(FakeIntent {
-            log: h.log.clone(),
-            answer,
-        })),
-        h.store.clone(),
-    )
+    let target_has_role = Harness {
+        service: h.service.clone(),
+        log: h.log.clone(),
+        bodies: h.bodies.clone(),
+        store: h.store.clone(),
+        discord: discord_with(&h.log, &h.bodies, vec![DEV_ROLE], false),
+        github: h.github.clone(),
+        tailscale: h.tailscale.clone(),
+        gate: h.gate.clone(),
+    };
+    build(&target_has_role, Some(answer), Duration::ZERO)
 }
 
 #[tokio::test]
@@ -892,9 +1047,366 @@ async fn retry_runs_only_failed_steps() {
         .await;
     assert_eq!(
         without_reads(entries(&h.log)),
-        vec!["github.invite uplink max-dev".to_owned()]
+        vec![
+            "github.login_by_id 42".to_owned(),
+            "github.invite uplink max-dev".to_owned()
+        ]
     );
     assert_eq!(h.store.status(id), "done");
+}
+
+fn last_body(h: &Harness) -> String {
+    h.bodies
+        .lock()
+        .map(|bodies| bodies.last().cloned().unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn dms(h: &Harness) -> Vec<String> {
+    h.bodies
+        .lock()
+        .map(|bodies| {
+            bodies
+                .iter()
+                .filter(|body| body.starts_with("DM:"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn press(h: &Harness, service: &Arc<DevAccess>, id: i64) -> String {
+    clear(h);
+    service
+        .handle_click(&click(OWNER, vec![], &format!("devzugang:ok:{id}")))
+        .await
+        .content
+        .unwrap_or_default()
+}
+
+fn calls(h: &Harness, prefix: &str) -> Vec<String> {
+    entries(&h.log)
+        .into_iter()
+        .filter(|entry| entry.starts_with(prefix))
+        .collect()
+}
+
+#[tokio::test]
+async fn two_confirms_for_one_person_never_run_together() {
+    let h = harness(grant_intent(), false);
+    let first = open_grant(&h, OWNER).await;
+    let second = open_grant(&h, OWNER).await;
+    clear(&h);
+    let first_click = click(OWNER, vec![], &format!("devzugang:ok:{first}"));
+    let second_click = click(OWNER, vec![], &format!("devzugang:ok:{second}"));
+    let (one, two) = tokio::join!(
+        h.service.handle_click(&first_click),
+        h.service.handle_click(&second_click)
+    );
+    assert!(one.content.unwrap_or_default().contains("vergeben"));
+    assert!(two
+        .content
+        .unwrap_or_default()
+        .contains("läuft gerade schon eine andere Anfrage"));
+    assert_eq!(calls(&h, "discord.add_role").len(), 1);
+    assert_eq!(h.store.status(first), "done");
+    assert_eq!(h.store.status(second), "pending");
+    press(&h, &h.service, second).await;
+    assert_eq!(h.store.status(second), "done");
+}
+
+#[tokio::test]
+async fn a_taken_over_run_stops_before_its_next_outside_call() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    let _ = h.store.with(|state| state.holds_left = Some(2));
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("abgebrochen"));
+    assert_eq!(calls(&h, "discord.add_role").len(), 1);
+    assert!(calls(&h, "github.").is_empty());
+    assert!(calls(&h, "tailscale.").is_empty());
+    assert_eq!(h.store.status(id), "running");
+}
+
+#[tokio::test]
+async fn an_interrupted_run_gets_its_retry_button_back() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    assert!(matches!(
+        h.store.claim(id, OWNER).await,
+        Ok(Claim::Claimed(_))
+    ));
+    clear(&h);
+    h.service
+        .recover(Duration::ZERO, None, &mut Vec::new())
+        .await;
+    assert_eq!(h.store.status(id), "partial");
+    assert_eq!(calls(&h, "discord.edit").len(), 1);
+    assert!(last_body(&h).contains("Erneut versuchen"));
+    press(&h, &h.service, id).await;
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test]
+async fn revoke_covers_recorded_grants_the_config_no_longer_lists() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    for (resource, login, user_id, external) in [
+        ("github:old-repo", Some("max-dev"), Some(42), "1"),
+        ("tailscale:old-box", None, None, "inv-old"),
+    ] {
+        let grant = Grant {
+            resource: resource.into(),
+            github_login: login.map(str::to_owned),
+            github_user_id: user_id,
+            external_id: Some(external.into()),
+            link_sent: false,
+        };
+        assert!(h.store.record_grant(TARGET, id, &grant).await.is_ok());
+    }
+    let service = intent_service(&h, revoke_intent());
+    assert!(
+        service
+            .handle_message(&message(OWNER, &revoke_text()), BOT)
+            .await
+    );
+    assert!(last_body(&h).contains("old-repo"));
+    assert!(last_body(&h).contains("old-box"));
+    let revoke = latest(&h);
+    press(&h, &service, revoke).await;
+    assert!(calls(&h, "github.remove_collaborator")
+        .contains(&"github.remove_collaborator old-repo max-dev".to_owned()));
+    assert!(calls(&h, "tailscale.delete_invite")
+        .contains(&"tailscale.delete_invite inv-old".to_owned()));
+    assert_eq!(h.store.grant_count(), 0);
+    let service = intent_service(
+        &h,
+        ExtractedIntent {
+            action: Some(Action::Grant),
+            github_login: Some("other-dev".into()),
+        },
+    );
+    let text = format!("<@{BOT}> gib <@{TARGET}> Dev-Rechte GitHub other-dev");
+    assert!(service.handle_message(&message(OWNER, &text), BOT).await);
+    assert_eq!(latest(&h), revoke + 1);
+}
+
+#[tokio::test]
+async fn an_unresolvable_github_id_is_a_visible_failure() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    h.github.gone.store(true, Ordering::SeqCst);
+    let service = intent_service(&h, revoke_intent());
+    assert!(
+        service
+            .handle_message(&message(OWNER, &revoke_text()), BOT)
+            .await
+    );
+    let revoke = latest(&h);
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("nicht mehr auffindbar"));
+    assert!(calls(&h, "github.remove_collaborator").is_empty());
+    assert_eq!(h.store.status(revoke), "partial");
+    assert_eq!(h.store.grant_count(), repos().len());
+}
+
+#[tokio::test]
+async fn revoke_without_stored_grant_follows_the_id_of_the_request() {
+    let h = harness(revoke_intent(), false);
+    let service = intent_service(
+        &h,
+        ExtractedIntent {
+            action: Some(Action::Revoke),
+            github_login: Some("max-dev".into()),
+        },
+    );
+    let text = format!("<@{BOT}> nimm <@{TARGET}> die Dev-Rechte weg, GitHub max-dev");
+    assert!(service.handle_message(&message(OWNER, &text), BOT).await);
+    if let Ok(mut renamed) = h.github.renamed.lock() {
+        *renamed = Some("renamed-dev".into());
+    }
+    let id = latest(&h);
+    let reply = press(&h, &service, id).await;
+    let removed = calls(&h, "github.remove_collaborator");
+    assert_eq!(removed.len(), repos().len());
+    assert!(removed.iter().all(|entry| entry.ends_with(" renamed-dev")));
+    assert!(reply.contains("⚠️ Tailscale v50671-kde"));
+    assert!(reply.contains("nicht vollständig bestätigt"));
+    assert!(!reply.contains("entzogen.**"));
+    assert!(!reply.contains("Erneut versuchen"));
+    assert!(!last_body(&h).contains("Erneut versuchen"));
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test]
+async fn a_grant_retry_uses_the_current_login() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = Some("uplink".into());
+    }
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = None;
+    }
+    if let Ok(mut renamed) = h.github.renamed.lock() {
+        *renamed = Some("renamed-dev".into());
+    }
+    press(&h, &h.service, id).await;
+    assert_eq!(
+        calls(&h, "github.invite"),
+        vec!["github.invite uplink renamed-dev".to_owned()]
+    );
+    assert!(calls(&h, "discord.send_dm").is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_sends_only_new_invite_links() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut fail) = h.tailscale.fail_device.lock() {
+        *fail = Some("ionos-linux-rdp".into());
+    }
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    if let Ok(mut fail) = h.tailscale.fail_device.lock() {
+        *fail = None;
+    }
+    press(&h, &h.service, id).await;
+    let dms = dms(&h);
+    assert_eq!(dms.len(), 2);
+    assert!(dms[0].contains("geheim-dev-v50671-kde"));
+    assert!(dms[1].contains("geheim-dev-ionos-linux-rdp"));
+    assert!(!dms[1].contains("geheim-dev-v50671-kde"));
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test]
+async fn failed_database_writes_are_not_reported_as_success() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    h.store.fail_writes(true);
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("nicht gespeichert"));
+    assert_eq!(calls(&h, "tailscale.delete_invite").len(), 2);
+    assert!(calls(&h, "discord.send_dm").is_empty());
+    assert_eq!(h.store.status(id), "partial");
+    h.store.fail_writes(false);
+    press(&h, &h.service, id).await;
+    assert_eq!(h.store.status(id), "done");
+    h.store.fail_writes(true);
+    let service = intent_service(&h, revoke_intent());
+    assert!(
+        service
+            .handle_message(&message(OWNER, &revoke_text()), BOT)
+            .await
+    );
+    let revoke = latest(&h);
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("nicht gespeichert"));
+    assert_eq!(h.store.status(revoke), "partial");
+}
+
+#[tokio::test]
+async fn ordinary_messages_go_to_the_brain_without_any_call() {
+    let h = harness(grant_intent(), false);
+    for text in [
+        format!("<@{BOT}> was läuft auf dem dev server von <@{TARGET}>?"),
+        format!("<@{BOT}> wie bekomme ich Dev-Rechte?"),
+        format!("<@{BOT}> gib mir ein Build für den Helden"),
+        format!("<@{BOT}> was ist device access bei <@{TARGET}>?"),
+    ] {
+        assert!(
+            !h.service
+                .handle_message(&message(MODERATOR, &text), BOT)
+                .await,
+            "{text}"
+        );
+    }
+    assert!(entries(&h.log).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_or_slow_extraction_is_answered_in_german() {
+    let h = harness(grant_intent(), false);
+    for (answer, delay) in [
+        (None, Duration::ZERO),
+        (Some(grant_intent()), config().intent_timeout() * 2),
+    ] {
+        let service = build(&h, answer, delay);
+        clear(&h);
+        assert!(
+            service
+                .handle_message(&message(MODERATOR, &grant_text()), BOT)
+                .await
+        );
+        assert!(last_body(&h).contains("habe nichts ausgeführt"));
+        assert!(calls(&h, "github.").is_empty());
+    }
+    assert_eq!(latest(&h), 0);
+}
+
+#[tokio::test]
+async fn opt_out_is_checked_before_any_text_reaches_the_ai() {
+    let h = harness(grant_intent(), false);
+    for (answer, handled) in [(Ok(true), false), (Err("db".to_owned()), true)] {
+        if let Ok(mut gate) = h.gate.answer.lock() {
+            *gate = answer;
+        }
+        clear(&h);
+        assert_eq!(
+            h.service
+                .handle_message(&message(MODERATOR, &grant_text()), BOT)
+                .await,
+            handled
+        );
+        assert!(calls(&h, "ai.").is_empty());
+    }
+    assert!(last_body(&h).contains("Datenschutzstatus"));
+    assert_eq!(latest(&h), 0);
+}
+
+#[tokio::test]
+async fn raw_discord_errors_never_reach_the_user() {
+    let h = harness(grant_intent(), true);
+    h.discord.role_fails.store(true, Ordering::SeqCst);
+    let id = open_grant(&h, OWNER).await;
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("Rollen verwalten"));
+    assert!(reply.contains("ging nicht raus"));
+    assert!(!reply.contains("50013"));
+    assert!(!reply.contains("Cannot send"));
+}
+
+#[test]
+fn a_rate_limit_is_not_reported_as_a_token_problem() {
+    let response = |status: u16, header: Option<(&str, &str)>| {
+        let mut builder = axum::http::Response::builder().status(status);
+        if let Some((name, value)) = header {
+            builder = builder.header(name, value);
+        }
+        match builder.body(String::new()) {
+            Ok(response) => reqwest::Response::from(response),
+            Err(err) => panic!("response: {err}"),
+        }
+    };
+    for limited in [
+        response(403, Some(("x-ratelimit-remaining", "0"))),
+        response(403, Some(("retry-after", "60"))),
+        response(429, None),
+    ] {
+        assert!(super::adapters::status_error(&limited)
+            .german()
+            .contains("Anfragelimit"));
+    }
+    assert_eq!(
+        super::adapters::status_error(&response(403, None)),
+        ApiError::Rejected(403)
+    );
+    assert!(super::adapters::status_error(&response(502, None))
+        .german()
+        .contains("Fehler 502"));
 }
 
 #[test]
@@ -938,6 +1450,7 @@ fn reminder(expiry: Result<Option<i64>, ApiError>) -> (Arc<TokenReminder>, Arc<F
         log: Log::default(),
         invites: Mutex::default(),
         expiry,
+        fail_device: Mutex::new(None),
     });
     let reminder = TokenReminder::new(
         config().reminder,
@@ -1034,23 +1547,70 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
 
     let mut step = StepRecord {
         key: "github:uplink".into(),
-        ok: false,
+        state: StepState::Failed,
         external_id: None,
         detail: "HTTP 502".into(),
     };
     store.record_step(id, &step).await?;
-    store.finish(id, false).await?;
+    let claim = claims
+        .iter()
+        .find_map(|claim| match claim {
+            Claim::Claimed(request) => Some(request.claim),
+            _ => None,
+        })
+        .ok_or("no claim")?;
+    assert!(store.hold(id, claim).await?);
+    assert!(!store.hold(id, claim + 1).await?);
+    assert!(store.finish(id, claim, false).await?);
+    assert!(!store.finish(id, claim, true).await?);
     let Claim::Claimed(request) = store.claim(id, MODERATOR).await? else {
         return Err("partial request must be claimable again".into());
     };
     assert_eq!(request.prompt_message_id, Some(777));
     assert_eq!(request.github_login.as_deref(), Some("max-dev"));
-    step.ok = true;
+    step.state = StepState::Ok;
     step.external_id = Some("1006".into());
     store.record_step(id, &step).await?;
-    assert_eq!(store.steps(id).await?, vec![step]);
-    store.finish(id, true).await?;
+    assert_eq!(store.steps(id).await?, vec![step.clone()]);
+    assert!(store.finish(id, request.claim, true).await?);
     assert_eq!(store.claim(id, MODERATOR).await?, Claim::Busy);
+
+    step.state = StepState::Manual;
+    store.record_step(id, &step).await?;
+    assert_eq!(store.steps(id).await?, vec![step]);
+
+    let one = store.create(&new_request(6)).await?;
+    let two = store.create(&new_request(7)).await?;
+    let (left, right) = tokio::join!(store.claim(one, MODERATOR), store.claim(two, MODERATOR));
+    let running: Vec<Request> = [left?, right?]
+        .into_iter()
+        .filter_map(|claim| match claim {
+            Claim::Claimed(request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(running.len(), 1);
+    assert!(store
+        .release_running(Duration::from_secs(3600), Some(TARGET))
+        .await?
+        .is_empty());
+    let released = store.release_running(Duration::ZERO, Some(TARGET)).await?;
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].claim, running[0].claim + 1);
+    assert!(!store.hold(running[0].id, running[0].claim).await?);
+    assert!(!store.finish(running[0].id, running[0].claim, true).await?);
+
+    let held = store.create(&new_request(8)).await?;
+    let waiting = store.create(&new_request(9)).await?;
+    let Claim::Claimed(holder) = store.claim(held, MODERATOR).await? else {
+        return Err("first request must be claimable".into());
+    };
+    assert_eq!(store.claim(waiting, MODERATOR).await?, Claim::TargetBusy);
+    assert!(store.finish(held, holder.claim, true).await?);
+    let Claim::Claimed(next) = store.claim(waiting, MODERATOR).await? else {
+        return Err("waiting request must keep its button".into());
+    };
+    assert!(store.finish(waiting, next.claim, true).await?);
 
     let expired = store.create(&new_request(2)).await?;
     sqlx::query(
@@ -1083,11 +1643,22 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
         github_login: Some("max-dev".into()),
         github_user_id: Some(42),
         external_id: Some("1006".into()),
+        link_sent: false,
     };
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
     store.revoke_grant(TARGET, id, &grant.resource).await?;
     assert!(store.active_grants(TARGET).await?.is_empty());
+    store.record_grant(TARGET, id, &grant).await?;
+    assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
+    store
+        .mark_link_sent(TARGET, &grant.resource, "other")
+        .await?;
+    assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
+    store
+        .mark_link_sent(TARGET, &grant.resource, "1006")
+        .await?;
+    assert!(store.active_grants(TARGET).await?[0].link_sent);
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant]);
 

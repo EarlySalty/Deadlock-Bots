@@ -11,9 +11,11 @@ impl ApiError {
     pub fn german(&self) -> String {
         match self {
             Self::Rejected(code) => format!(
-                "Zugang abgelehnt (HTTP {code}), Token abgelaufen oder ohne passende Rechte"
+                "Zugang abgelehnt (HTTP {code}), Token abgelaufen oder ohne passende Rechte, bitte den Token prüfen"
             ),
-            Self::NotFound => "nicht gefunden".into(),
+            Self::NotFound => {
+                "nicht gefunden, bitte Namen und Rechte des Tokens prüfen".into()
+            }
             Self::Failed(reason) => reason.clone(),
         }
     }
@@ -150,6 +152,7 @@ pub struct Request {
     pub target_user_id: u64,
     pub github_login: Option<String>,
     pub github_user_id: Option<u64>,
+    pub claim: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,14 +160,40 @@ pub enum Claim {
     Claimed(Request),
     Expired,
     Busy,
+    TargetBusy,
     Superseded,
     Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Ok,
+    Manual,
+    Failed,
+}
+
+impl StepState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Manual => "manual",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "ok" => Self::Ok,
+            "manual" => Self::Manual,
+            _ => Self::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRecord {
     pub key: String,
-    pub ok: bool,
+    pub state: StepState,
     pub external_id: Option<String>,
     pub detail: String,
 }
@@ -175,6 +204,7 @@ pub struct Grant {
     pub github_login: Option<String>,
     pub github_user_id: Option<u64>,
     pub external_id: Option<String>,
+    pub link_sent: bool,
 }
 
 #[async_trait::async_trait]
@@ -186,7 +216,19 @@ pub trait DevAccessStore: Send + Sync {
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String>;
     async fn steps(&self, id: i64) -> Result<Vec<StepRecord>, String>;
     async fn record_step(&self, id: i64, step: &StepRecord) -> Result<(), String>;
-    async fn finish(&self, id: i64, complete: bool) -> Result<(), String>;
+    async fn hold(&self, id: i64, claim: i64) -> Result<bool, String>;
+    async fn finish(&self, id: i64, claim: i64, complete: bool) -> Result<bool, String>;
+    async fn release_running(
+        &self,
+        older_than: std::time::Duration,
+        target_user_id: Option<u64>,
+    ) -> Result<Vec<Request>, String>;
+    async fn mark_link_sent(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+    ) -> Result<(), String>;
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String>;
     async fn record_grant(
         &self,

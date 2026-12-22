@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::{PgPool, Row};
 
-use super::ports::{Action, Claim, DevAccessStore, Grant, NewRequest, Request, StepRecord};
-
-const STALE_RUN_MINUTES: i32 = 15;
+use super::ports::{
+    Action, Claim, DevAccessStore, Grant, NewRequest, Request, StepRecord, StepState,
+};
 
 pub struct PgDevAccessStore {
     pool: PgPool,
@@ -46,10 +47,11 @@ fn request_from_row(row: &sqlx::postgres::PgRow) -> Result<Request, String> {
             .try_get::<Option<i64>, _>("github_user_id")
             .map_err(db)?
             .map(uid),
+        claim: row.try_get("claim_seq").map_err(db)?,
     })
 }
 
-const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login, github_user_id";
+const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login, github_user_id, claim_seq";
 
 #[async_trait::async_trait]
 impl DevAccessStore for PgDevAccessStore {
@@ -99,22 +101,30 @@ impl DevAccessStore for PgDevAccessStore {
     async fn claim(&self, request_id: i64, clicker: u64) -> Result<Claim, String> {
         let claimed = sqlx::query(&format!(
             "UPDATE core.dev_access_requests AS r
-                SET status = 'running', claimed_at = now(), confirmed_at = COALESCE(confirmed_at, now())
+                SET status = 'running', claim_seq = claim_seq + 1, claimed_at = now(),
+                    confirmed_at = COALESCE(confirmed_at, now())
               WHERE id = $1 AND requested_by = $2
                 AND NOT EXISTS (SELECT 1 FROM core.dev_access_requests newer
                                  WHERE newer.target_user_id = r.target_user_id
                                    AND newer.id > r.id AND newer.confirmed_at IS NOT NULL)
-                AND ((status = 'pending' AND expires_at > now())
-                     OR status = 'partial'
-                     OR (status = 'running' AND claimed_at < now() - make_interval(mins => $3)))
+                AND ((status = 'pending' AND expires_at > now()) OR status = 'partial')
           RETURNING {REQUEST_COLUMNS}"
         ))
         .bind(request_id)
         .bind(id(clicker))
-        .bind(STALE_RUN_MINUTES)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .await;
+        let claimed = match claimed {
+            Ok(claimed) => claimed,
+            Err(err)
+                if err
+                    .as_database_error()
+                    .is_some_and(|err| err.is_unique_violation()) =>
+            {
+                return Ok(Claim::TargetBusy)
+            }
+            Err(err) => return Err(db(err)),
+        };
         if let Some(row) = claimed {
             return request_from_row(&row).map(Claim::Claimed);
         }
@@ -173,7 +183,7 @@ impl DevAccessStore for PgDevAccessStore {
                 let status: String = row.try_get("status").map_err(db)?;
                 Ok(StepRecord {
                     key: row.try_get("step_key").map_err(db)?,
-                    ok: status == "ok",
+                    state: StepState::parse(&status),
                     external_id: row.try_get("external_id").map_err(db)?,
                     detail: row.try_get("detail").map_err(db)?,
                 })
@@ -194,7 +204,7 @@ impl DevAccessStore for PgDevAccessStore {
         )
         .bind(request_id)
         .bind(&step.key)
-        .bind(if step.ok { "ok" } else { "failed" })
+        .bind(step.state.as_str())
         .bind(&step.external_id)
         .bind(&step.detail)
         .execute(&self.pool)
@@ -203,12 +213,67 @@ impl DevAccessStore for PgDevAccessStore {
         .map_err(db)
     }
 
-    async fn finish(&self, request_id: i64, complete: bool) -> Result<(), String> {
+    async fn hold(&self, request_id: i64, claim: i64) -> Result<bool, String> {
         sqlx::query(
-            "UPDATE core.dev_access_requests SET status = $2, finished_at = now() WHERE id = $1",
+            "UPDATE core.dev_access_requests SET claimed_at = now()
+              WHERE id = $1 AND claim_seq = $2 AND status = 'running'",
         )
         .bind(request_id)
+        .bind(claim)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db)
+    }
+
+    async fn finish(&self, request_id: i64, claim: i64, complete: bool) -> Result<bool, String> {
+        sqlx::query(
+            "UPDATE core.dev_access_requests SET status = $3, finished_at = now()
+              WHERE id = $1 AND claim_seq = $2 AND status = 'running'",
+        )
+        .bind(request_id)
+        .bind(claim)
         .bind(if complete { "done" } else { "partial" })
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(db)
+    }
+
+    async fn release_running(
+        &self,
+        older_than: Duration,
+        target_user_id: Option<u64>,
+    ) -> Result<Vec<Request>, String> {
+        let rows = sqlx::query(&format!(
+            "UPDATE core.dev_access_requests SET status = 'partial', claim_seq = claim_seq + 1
+              WHERE status = 'running'
+                AND claimed_at <= now() - make_interval(secs => $1)
+                AND ($2::bigint IS NULL OR target_user_id = $2)
+          RETURNING {REQUEST_COLUMNS}"
+        ))
+        .bind(older_than.as_secs_f64())
+        .bind(target_user_id.map(id))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(request_from_row).collect()
+    }
+
+    async fn mark_link_sent(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE core.dev_access_grants SET link_sent_at = now()
+              WHERE target_user_id = $1 AND resource = $2 AND external_id = $3
+                AND revoked_at IS NULL",
+        )
+        .bind(id(target_user_id))
+        .bind(resource)
+        .bind(external_id)
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -217,7 +282,9 @@ impl DevAccessStore for PgDevAccessStore {
 
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String> {
         let rows = sqlx::query(
-            "SELECT resource, github_login, github_user_id, external_id FROM core.dev_access_grants
+            "SELECT resource, github_login, github_user_id, external_id,
+                    link_sent_at IS NOT NULL AS link_sent
+               FROM core.dev_access_grants
               WHERE target_user_id = $1 AND revoked_at IS NULL
               ORDER BY granted_at DESC",
         )
@@ -235,6 +302,7 @@ impl DevAccessStore for PgDevAccessStore {
                         .map_err(db)?
                         .map(uid),
                     external_id: row.try_get("external_id").map_err(db)?,
+                    link_sent: row.try_get("link_sent").map_err(db)?,
                 })
             })
             .collect()
@@ -256,6 +324,7 @@ impl DevAccessStore for PgDevAccessStore {
                     external_id = EXCLUDED.external_id,
                     granted_request_id = EXCLUDED.granted_request_id,
                     granted_at = now(),
+                    link_sent_at = NULL,
                     revoked_request_id = NULL,
                     revoked_at = NULL",
         )

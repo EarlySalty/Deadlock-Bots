@@ -3,6 +3,7 @@ owner_user_ids = [662995601738170389]
 moderator_role_ids = [1337518124647579661]
 dev_role_id = 1411000883155832852
 confirm_ttl_secs = 600
+intent_timeout_secs = 8
 
 [github]
 owner = "EarlySalty"

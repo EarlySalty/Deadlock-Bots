@@ -35,6 +35,8 @@ pub struct DevAccessConfig {
     pub confirm_ttl_secs: u64,
     #[serde(default = "default_http_timeout_secs")]
     pub http_timeout_secs: u64,
+    #[serde(default = "default_intent_timeout_secs")]
+    pub intent_timeout_secs: u64,
     pub github: GithubConfig,
     pub tailscale: TailscaleConfig,
     pub reminder: ReminderConfig,
@@ -42,6 +44,10 @@ pub struct DevAccessConfig {
 
 fn default_http_timeout_secs() -> u64 {
     15
+}
+
+fn default_intent_timeout_secs() -> u64 {
+    8
 }
 
 impl DevAccessConfig {
@@ -74,6 +80,11 @@ impl DevAccessConfig {
         if !(1..=120).contains(&self.http_timeout_secs) {
             return Err("dev_access.toml: http_timeout_secs muss zwischen 1 und 120 liegen".into());
         }
+        if !(1..=30).contains(&self.intent_timeout_secs) {
+            return Err(
+                "dev_access.toml: intent_timeout_secs muss zwischen 1 und 30 liegen".into(),
+            );
+        }
         if !valid_github_name(&self.github.owner)
             || self.github.repos.is_empty()
             || !self.github.repos.iter().all(|repo| valid_repo_name(repo))
@@ -104,6 +115,10 @@ impl DevAccessConfig {
 
     pub fn http_timeout(&self) -> Duration {
         Duration::from_secs(self.http_timeout_secs)
+    }
+
+    pub fn intent_timeout(&self) -> Duration {
+        Duration::from_secs(self.intent_timeout_secs)
     }
 
     pub fn may_act(&self, user_id: u64, role_ids: &[u64]) -> bool {
