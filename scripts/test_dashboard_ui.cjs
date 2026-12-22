@@ -287,6 +287,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     }
     window.location.hash='#dashboard-main';await wait(20);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','content anchors do not change tabs');
     for(const name of ['deadlock','audit','entwicklung','overview']){await tab(name);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,name);assert.equal(window.location.hash,'#'+name);}
+    await tab('deadlock');assert.equal($('reaction-role-message').textContent,'','loading reaction roles successfully shows no error');assert.equal($('reaction-role-backfill').checked,false,'a new reaction role does not message members by default');await tab('overview');
     $('server-stats-refresh').click();await wait(20);
     const refreshedCharts=chartCalls.slice(beforeDefaultMutation);
     for(const canvas of document.querySelectorAll('canvas')) {

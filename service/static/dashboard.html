@@ -4796,7 +4796,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (reactionRoleDmEnabledInput) reactionRoleDmEnabledInput.checked = true;
         if (reactionRoleDmTextInput) reactionRoleDmTextInput.value = REACTION_ROLE_DEFAULT_DM_TEXT;
         if (reactionRoleRemoveInput) reactionRoleRemoveInput.checked = true;
-        if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = true;
+        if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = false;
         if (reactionRoleDeleteBtn) reactionRoleDeleteBtn.disabled = true;
         setReactionRoleMessage('', 'success');
         updateReactionRoleBackfillWarning();
@@ -4892,7 +4892,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             } else {
                 renderReactionRoles();
             }
-            if (reactionRoleMsg && reactionRoleMsg.classList.contains('error')) setReactionRoleMessage('');
+            if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Laden fehlgeschlagen', 'error');
             handleLoadError('/api/reaction-roles', err, loadReactionRoles);
