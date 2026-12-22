@@ -1,5 +1,3 @@
-//! The in-game publisher owns delivery. Discord only updates the original acknowledgement.
-
 use super::{brain_channel_is_public_for_everyone, own_addressed_build_command, BrainHandler};
 use dl_brain::{BuildPublicationUpdate as Update, ConversationReply, DiscordConversation};
 use dl_community::brain_privacy::BrainPrivacyGate;
@@ -52,13 +50,13 @@ fn terminal_text(update: Update, english: bool) -> Option<String> {
 }
 
 fn status_body(text: &str) -> Map<String, Value> {
-    let Value::Object(body) = json!({
-        "content": text,
-        "allowed_mentions": {"parse": [], "replied_user": false}
-    }) else {
-        unreachable!("status body is an object")
-    };
-    body
+    Map::from_iter([
+        ("content".to_owned(), Value::from(text)),
+        (
+            "allowed_mentions".to_owned(),
+            json!({"parse": [], "replied_user": false}),
+        ),
+    ])
 }
 
 pub(super) fn acknowledgement(event: &MessageEvent, text: &str) -> Map<String, Value> {
@@ -90,12 +88,9 @@ pub(super) async fn enqueue(
         return Ok(());
     };
     let write = async {
-        // The post-lock read needs a fresh snapshot, not one taken while
-        // waiting for an erasure transaction. Do not rely on the DB default.
         let mut tx = pool
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        // No Discord or Brain I/O happens inside the privacy transaction.
         if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, author_id).await? {
             return tx.commit().await;
         }
@@ -207,7 +202,6 @@ async fn advance(port: &impl ReceiptPort, receipt: &Receipt) -> Result<(), Next>
     let Some(text) = terminal_text(port.status(receipt).await?, receipt.english) else {
         return Err(Next::Retry);
     };
-    // A slow status reply cannot grant permission to disclose its receipt.
     port.authorized(receipt).await?;
     port.current_claim(receipt).await?;
     port.edit_pending_acknowledgement(receipt, &text).await
@@ -454,8 +448,6 @@ pub(crate) fn spawn(
                 pool: &pool,
                 privacy: privacy.as_ref(),
             };
-            // One statement acquired a short bounded lease, no DB lock is held
-            // during network calls. The same receipt can never create a new reply.
             if let Ok(Ok(()) | Err(Next::Discard)) =
                 tokio::time::timeout(ATTEMPT_BUDGET, advance(&port, &receipt)).await
             {
@@ -474,14 +466,16 @@ mod tests {
     use super::*;
     use std::{num::NonZeroU64, sync::Mutex};
 
+    type FakeState = (Update, bool, bool, Vec<(i64, String)>);
+
     struct Fake {
-        state: Mutex<(Update, bool, bool, Vec<(i64, String)>)>,
+        state: Mutex<FakeState>,
     }
 
     #[async_trait::async_trait]
     impl ReceiptPort for Fake {
         async fn authorized(&self, _: &Receipt) -> Result<(), Next> {
-            if self.state.lock().unwrap().1 {
+            if self.state.lock().expect("test setup").1 {
                 Ok(())
             } else {
                 Err(Next::Discard)
@@ -489,7 +483,7 @@ mod tests {
         }
 
         async fn status(&self, _: &Receipt) -> Result<Update, Next> {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock().expect("test setup");
             let update = s.0;
             if s.2 {
                 s.1 = false;
@@ -498,7 +492,7 @@ mod tests {
         }
 
         async fn current_claim(&self, _: &Receipt) -> Result<(), Next> {
-            if self.state.lock().unwrap().3.is_empty() {
+            if self.state.lock().expect("test setup").3.is_empty() {
                 Ok(())
             } else {
                 Err(Next::Discard)
@@ -512,7 +506,7 @@ mod tests {
         ) -> Result<(), Next> {
             self.state
                 .lock()
-                .unwrap()
+                .expect("test setup")
                 .3
                 .push((receipt.reply_message_id, text.into()));
             Ok(())
@@ -539,14 +533,14 @@ mod tests {
         };
         let row = receipt();
         assert_eq!(advance(&fake, &row).await, Err(Next::Retry));
-        assert!(fake.state.lock().unwrap().3.is_empty());
-        fake.state.lock().unwrap().0 = Update::Published {
-            build_id: NonZeroU64::new(73).unwrap(),
+        assert!(fake.state.lock().expect("test setup").3.is_empty());
+        fake.state.lock().expect("test setup").0 = Update::Published {
+            build_id: NonZeroU64::new(73).expect("test setup"),
         };
         assert_eq!(advance(&fake, &row).await, Ok(()));
         assert_eq!(advance(&fake, &row).await, Err(Next::Discard));
         assert_eq!(
-            fake.state.lock().unwrap().3,
+            fake.state.lock().expect("test setup").3,
             vec![(5, "Im Spiel veröffentlicht. Build-ID: 73.".into())]
         );
     }
@@ -554,12 +548,12 @@ mod tests {
     #[tokio::test]
     async fn privilege_revoked_during_receipt_lookup_does_not_disclose_build_id() {
         let published = Update::Published {
-            build_id: NonZeroU64::new(73).unwrap(),
+            build_id: NonZeroU64::new(73).expect("test setup"),
         };
         let fake = Fake {
             state: Mutex::new((published, true, true, Vec::new())),
         };
         assert_eq!(advance(&fake, &receipt()).await, Err(Next::Discard));
-        assert!(fake.state.lock().unwrap().3.is_empty());
+        assert!(fake.state.lock().expect("test setup").3.is_empty());
     }
 }

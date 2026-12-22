@@ -45,6 +45,9 @@ const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
 const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.";
+const BRAIN_PUBLISH_NOT_SENT: &str = "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.";
+const BRAIN_PUBLISH_NOT_SENT_EN: &str =
+    "No build was published because I could not send the request right now. Please try again later.";
 const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
     "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
 const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str = "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
@@ -1476,16 +1479,12 @@ impl BrainHandler {
             && ask == BrainAsk::Addressed
             && own_addressed_build_command(&event.content, bot_id, &question)
         {
-            // A literal write request must never fall back to ordinary chat.
-            // Only a human member in a public guild channel may proceed.
             if !event.guild_id.is_some_and(|id| id != 0)
                 || !replies.is_public(event)
                 || !replies.is_human(event).await
             {
                 return true;
             }
-            // Only the author's new message authorises this request; never
-            // forward attachments or look up a referenced message.
             (question, Default::default(), BrainAsk::AddressedPublication)
         } else {
             let (question, images) = self
@@ -1860,7 +1859,19 @@ impl BrainHandler {
                 (Some(Outcome::Answer(text.to_owned())), None)
             }
             Ok(Err(dl_brain::BrainError::Withheld)) => (Some(Outcome::OptedOut), None),
-            Ok(Err(dl_brain::BrainError::Backend(_))) => (Some(Outcome::BackendError), None),
+            Ok(Err(dl_brain::BrainError::Backend(error))) => {
+                tracing::warn!(
+                    %error,
+                    message_id = event.message_id,
+                    "brain_build_publish_not_sent"
+                );
+                let text = if dl_brain::build_publish_is_english(question) {
+                    BRAIN_PUBLISH_NOT_SENT_EN
+                } else {
+                    BRAIN_PUBLISH_NOT_SENT
+                };
+                (Some(Outcome::Answer(text.to_owned())), None)
+            }
             _ if track_receipt => pending_acknowledgement(),
             Err(_) => (None, None),
             _ => (Some(Outcome::BackendError), None),
@@ -6339,7 +6350,7 @@ mod tests {
                     assert_eq!(headers["authorization"], "Bearer fixture-brain-bearer");
                     tasks.lock().await.push(("task", body.clone()));
                     let ok = body["task"]["publish_origin"]["message_id"] == 2;
-                    let reply_id = if ok { body["request_id"].as_str().unwrap() } else { "wrong-id" };
+                    let reply_id = if ok { body["request_id"].as_str().expect("test setup") } else { "wrong-id" };
                     (StatusCode::OK, Json(json!({
                         "contract_version": "brain.bot_tasks.v1",
                         "request_id": reply_id,
@@ -6367,9 +6378,12 @@ mod tests {
                     Json(response)
                 }
             }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
         let (mut handler, _) = direct_test_handler();
         handler.answerer = Arc::new(
             dl_brain::brain_api::BrainApiAnswerer::new(
@@ -6379,7 +6393,7 @@ mod tests {
                 "discord-build-test".into(),
                 std::collections::BTreeSet::from(["bot.public".into()]),
             )
-            .unwrap(),
+            .expect("test setup"),
         );
 
         let own = format!("<@42> {COMMAND}");
@@ -6436,8 +6450,6 @@ mod tests {
         }));
         let previous_count = received.lock().await.len();
 
-        // No new reply, reaction, or Brain call in contexts that cannot
-        // accept a publication. The owner check remains outside this route.
         for (guild, blocked) in [
             (None, RecordingBrainReplies::default()),
             (
@@ -6496,7 +6508,7 @@ mod tests {
             dispatcher.publish_message(attached);
             tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
                 .await
-                .unwrap();
+                .expect("test setup");
         }
         let sent = std::mem::take(&mut *replies.sent.lock().await);
         assert_eq!(sent.len(), 2);
@@ -6512,14 +6524,14 @@ mod tests {
         dispatcher.publish_message(test_message_event(Some(1), &own));
         tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
             .await
-            .unwrap();
+            .expect("test setup");
 
         let mut unknown = test_message_event(Some(1), &format!("<@!42> {COMMAND}"));
         unknown.message_id = 11;
         dispatcher.publish_message(unknown);
         tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
             .await
-            .unwrap();
+            .expect("test setup");
         let wire = received.lock().await;
         assert_eq!(
             wire.len(),
@@ -6556,6 +6568,32 @@ mod tests {
         assert_eq!(brain_v2_text(&sent[1].2), BRAIN_PUBLISH_UNCONFIRMED);
         stream.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unsent_build_publication_is_not_reported_as_unclear() {
+        let (mut handler, _) = direct_test_handler();
+        handler.build_publish_enabled = true;
+        handler.answerer = Arc::new(crate::UnavailableCommunityBrain);
+        for (command, expected) in [
+            (
+                "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
+                BRAIN_PUBLISH_NOT_SENT,
+            ),
+            (
+                "Publish a build for Warden in-game: Extra Health, Sprint Boots",
+                BRAIN_PUBLISH_NOT_SENT_EN,
+            ),
+        ] {
+            let replies = RecordingBrainReplies::default();
+            let event = test_message_event(Some(1), &format!("<@42> {command}"));
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+            let sent = replies.sent.lock().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(brain_v2_text(&sent[0].2), expected);
+        }
     }
 
     #[tokio::test]
@@ -6613,9 +6651,12 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
         let (mut handler, _) = direct_test_handler();
         handler.answerer = Arc::new(
             dl_brain::brain_api::BrainApiAnswerer::new(
@@ -6625,7 +6666,7 @@ mod tests {
                 "discord-receipt-test".into(),
                 std::collections::BTreeSet::from(["bot.public".into()]),
             )
-            .unwrap(),
+            .expect("test setup"),
         );
         handler.build_receipts = Some(
             sqlx::postgres::PgPoolOptions::new()
@@ -6646,7 +6687,7 @@ mod tests {
             pending
         );
         let lookup = build_receipt::status_request(
-            event.guild_id.unwrap(),
+            event.guild_id.expect("test setup"),
             event.channel_id,
             event.author_id,
             event.message_id,
@@ -6654,11 +6695,11 @@ mod tests {
         for wanted in [
             BuildPublicationUpdate::Pending,
             BuildPublicationUpdate::Published {
-                build_id: std::num::NonZeroU64::new(73).unwrap(),
+                build_id: std::num::NonZeroU64::new(73).expect("test setup"),
             },
         ] {
             assert!(matches!(
-                handler.answerer.converse(&lookup).await.unwrap(),
+                handler.answerer.converse(&lookup).await.expect("test setup"),
                 ConversationReply::BuildPublication { update, .. } if update == wanted
             ));
         }
