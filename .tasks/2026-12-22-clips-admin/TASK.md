@@ -1,6 +1,6 @@
 # Clip submissions and admin dashboard review
 
-Status: phase 1 done (read only). Phase 2 waits for the owner's answers.
+Status: phase 2 in progress since 2026-12-22. Packages: BRIEF-TWITCH.md, BRIEF-STUDIO.md, BRIEF-ADMIN.md.
 
 ## Goal
 
@@ -12,7 +12,7 @@ The owner knows how clip submissions work today, from a member's submission to t
 - Out of scope: Discord panels, compass, onboarding, banners, account linking (branch `discord-neukonzept/konzept`). Do not touch `assets/welcome-banners`, `dl-voice`, `serversync/*_publish.rs`.
 - Deleting data, publishing in the owner's name and going live each need an explicit yes.
 
-## Acceptance criterion (provisional until the owner answers)
+## Acceptance criterion
 
 With one waiting clip, a team member opens the studio start page and can approve or reject it without scrolling, at 1440 px and at 390 px. With zero clips, the same page says so and shows how to get the first one. Checked in the browser on the running service.
 
@@ -76,4 +76,4 @@ Mockup: `mockup.html` in this folder.
 
 ## Open questions
 
-See `DECISIONS.md`.
+Answered on 2026-12-22, see `DECISIONS.md`.
