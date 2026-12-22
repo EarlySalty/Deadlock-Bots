@@ -522,7 +522,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 c.label.clone()
             };
             recent.push(json!({
-                "user_id": row.user_id,
+                "user_id": crate::names::discord_id_json(row.user_id),
                 "display_name": row.display_name.clone().filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("User {}", row.user_id)),
                 "timestamp": row.timestamp,

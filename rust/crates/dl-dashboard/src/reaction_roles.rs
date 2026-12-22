@@ -1,5 +1,7 @@
 //! Dashboard-CRUD für generische Reaction-Rollen.
 
+use std::collections::HashMap;
+
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -10,6 +12,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::db::{utc_to_unix, DashboardDbError, DashboardDbResult};
+use crate::names::discord_id_json;
 use crate::web::{err_text, ok_json, DashboardApp};
 
 fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
@@ -149,11 +152,11 @@ struct MappingRow {
 fn mapping_json(row: MappingRow) -> Value {
     json!({
         "id": row.id,
-        "guild_id": row.guild_id,
-        "source_channel_id": row.source_channel_id,
-        "message_id": row.message_id,
+        "guild_id": discord_id_json(row.guild_id),
+        "source_channel_id": discord_id_json(row.source_channel_id),
+        "message_id": discord_id_json(row.message_id),
         "emoji": row.emoji,
-        "role_id": row.role_id,
+        "role_id": discord_id_json(row.role_id),
         "dm_enabled": row.dm_enabled,
         "dm_text": row.dm_text,
         "remove_on_unreact": row.remove_on_unreact,
@@ -301,10 +304,54 @@ fn is_unique_violation(err: &DashboardDbError) -> bool {
     }
 }
 
+#[derive(Default)]
+struct DiscordNames {
+    channels: HashMap<i64, String>,
+    roles: HashMap<i64, String>,
+}
+
+async fn load_names(pool: &PgPool) -> DashboardDbResult<DiscordNames> {
+    let channels = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT ON (c.channel_id) c.channel_id, c.name
+           FROM server_config.live_snapshot_channels c
+           JOIN bot.reaction_role_mappings m
+             ON m.source_channel_id = c.channel_id AND m.guild_id = c.guild_id
+          ORDER BY c.channel_id, c.captured_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let roles = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT ON (r.role_id) r.role_id, r.name
+           FROM server_config.live_snapshot_roles r
+           JOIN bot.reaction_role_mappings m
+             ON m.role_id = r.role_id AND m.guild_id = r.guild_id
+          ORDER BY r.role_id, r.captured_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(DiscordNames {
+        channels: channels.into_iter().collect(),
+        roles: roles.into_iter().collect(),
+    })
+}
+
+fn named_mapping_json(row: MappingRow, names: &DiscordNames) -> Value {
+    let channel_name = names.channels.get(&row.source_channel_id).cloned();
+    let role_name = names.roles.get(&row.role_id).cloned();
+    let mut mapping = mapping_json(row);
+    mapping["source_channel_name"] = json!(channel_name);
+    mapping["role_name"] = json!(role_name);
+    mapping
+}
+
 pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
+    let names = load_names(app.pool()).await.unwrap_or_else(|err| {
+        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, IDs bleiben sichtbar");
+        DiscordNames::default()
+    });
     let result = sqlx::query!(
         r#"
         SELECT id, guild_id, source_channel_id, message_id, emoji, role_id,
@@ -321,21 +368,24 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
     .map(|rows| {
         rows.into_iter()
             .map(|row| {
-                mapping_json(MappingRow {
-                    id: row.id,
-                    guild_id: row.guild_id,
-                    source_channel_id: row.source_channel_id,
-                    message_id: row.message_id,
-                    emoji: row.emoji,
-                    role_id: row.role_id,
-                    dm_enabled: row.dm_enabled,
-                    dm_text: row.dm_text,
-                    remove_on_unreact: row.remove_on_unreact,
-                    backfill_pending: row.backfill_pending,
-                    active: row.active,
-                    created_at: Some(row.created_at),
-                    updated_at: Some(row.updated_at),
-                })
+                named_mapping_json(
+                    MappingRow {
+                        id: row.id,
+                        guild_id: row.guild_id,
+                        source_channel_id: row.source_channel_id,
+                        message_id: row.message_id,
+                        emoji: row.emoji,
+                        role_id: row.role_id,
+                        dm_enabled: row.dm_enabled,
+                        dm_text: row.dm_text,
+                        remove_on_unreact: row.remove_on_unreact,
+                        backfill_pending: row.backfill_pending,
+                        active: row.active,
+                        created_at: Some(row.created_at),
+                        updated_at: Some(row.updated_at),
+                    },
+                    &names,
+                )
             })
             .collect::<Vec<_>>()
     });
@@ -549,7 +599,7 @@ mod tests {
             .await?
             .expect("updated mapping");
         assert_eq!(updated["id"].as_i64(), Some(saved_id));
-        assert_eq!(updated["role_id"].as_u64(), Some(777));
+        assert_eq!(updated["role_id"].as_str(), Some("777"));
         Ok(())
     }
 
@@ -570,7 +620,42 @@ mod tests {
             .expect_err("unique conflict");
 
         assert!(is_unique_violation(&err));
-        assert_eq!(first["message_id"].as_u64(), Some(100));
+        assert_eq!(first["message_id"].as_str(), Some("100"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn mapping_keeps_discord_ids_exact_and_adds_names() {
+        let row = MappingRow {
+            id: 7,
+            guild_id: 1289721245281292289,
+            source_channel_id: 1371952264620806215,
+            message_id: 1420000000000000003,
+            emoji: "✅".to_string(),
+            role_id: 1520849762851618817,
+            dm_enabled: false,
+            dm_text: None,
+            remove_on_unreact: true,
+            backfill_pending: false,
+            active: true,
+            created_at: None,
+            updated_at: None,
+        };
+        let names = DiscordNames {
+            channels: HashMap::new(),
+            roles: HashMap::from([(1520849762851618817, "Coach".to_string())]),
+        };
+        let mapping = named_mapping_json(row, &names);
+        assert_eq!(mapping["guild_id"], "1289721245281292289");
+        assert_eq!(mapping["source_channel_id"], "1371952264620806215");
+        assert_eq!(mapping["message_id"], "1420000000000000003");
+        assert_eq!(mapping["role_id"], "1520849762851618817");
+        assert_eq!(mapping["role_name"], "Coach");
+        assert!(mapping["source_channel_name"].is_null());
     }
 }
