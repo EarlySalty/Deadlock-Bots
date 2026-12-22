@@ -61,40 +61,39 @@
         if (document.getElementById('operating-settings-style')) return;
         const node = element('style'); node.id = 'operating-settings-style';
         node.textContent = `
-        #operating-config-cards .settings-service {padding:24px;background:linear-gradient(160deg,rgba(255,255,255,0.025),transparent 60%),var(--card,#161616);border:1px solid var(--border,rgba(239,212,157,0.24));border-radius:var(--radius-card,16px);box-shadow:var(--shadow-card-soft,0 12px 24px rgba(0,0,0,0.42));margin-bottom:20px;}
-        .settings-service {font-size:14px;line-height:1.5;min-width:0;}
-        .settings-service h2 {margin:0;font-size:20px;color:var(--text-strong,#ffffff);}
-        .settings-header,.settings-tools,.settings-actions {display:flex;align-items:center;gap:12px;flex-wrap:wrap;}
-        .settings-header {justify-content:space-between;margin-bottom:14px;}
-        .settings-count,.settings-hint,.settings-path {color:var(--muted,#9d968a);font-size:12px;}
-        .settings-status {display:grid;gap:6px;margin:12px 0 18px;}
-        .settings-status span {border-left:2px solid var(--primary,#C5A059);padding:4px 10px;border-radius:0 8px 8px 0;background:rgba(197,160,89,0.06);color:var(--text,#f2eee6);font-size:13px;}
-        .settings-error {color:#ffc2b5;white-space:pre-wrap;padding:10px 14px;border-radius:var(--radius-inner,12px);border:1px solid rgba(255,90,60,0.35);background:var(--danger-soft,rgba(255,90,60,0.15));}
+        #operating-config-cards .settings-service {padding:0;border:0;background:none;margin-bottom:2.5rem;}
+        .settings-service {min-width:0;}
+        .settings-header,.settings-tools,.settings-actions {display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;}
+        .settings-header {justify-content:space-between;margin-bottom:.75rem;}
+        .settings-count,.settings-hint,.settings-path {color:var(--muted);font-size:.8125rem;}
+        .settings-status {display:grid;gap:.25rem;margin:0 0 1rem;color:var(--muted);font-size:.875rem;}
+        .settings-error {color:var(--parchment);white-space:pre-wrap;padding:.625rem .75rem;border-radius:var(--radius);border:1px solid var(--crimson);background:var(--crimson-bg);}
         .settings-error:empty {display:none;}
-        .settings-tools {margin:16px 0;}
+        .settings-tools {margin:1rem 0;}
+        .settings-tools label {display:flex;align-items:center;gap:.5rem;min-height:44px;}
         .settings-search {flex:1;min-width:min(100%,240px);}
-        .settings-service input:not([type=checkbox]),.settings-service select,.settings-service textarea {box-sizing:border-box;width:100%;font:inherit;color:var(--text,#f2eee6);background:var(--bg,#0d0d0d);border:1px solid var(--border,rgba(239,212,157,0.24));border-radius:var(--radius-inner,12px);padding:9px 12px;min-height:40px;}
-        .settings-service input:focus,.settings-service select:focus,.settings-service textarea:focus {outline:2px solid rgba(197,160,89,0.72);outline-offset:2px;border-color:var(--primary,#C5A059);}
+        .settings-field input:not([type=checkbox]),.settings-field select,.settings-field textarea {box-sizing:border-box;width:100%;}
         .settings-service :disabled {opacity:.55;}
         .settings-service fieldset {border:0;padding:0;margin:0;min-width:0;}
-        .settings-group {border:1px solid var(--border,rgba(239,212,157,0.24));border-radius:var(--radius-inner,12px);margin:12px 0;overflow:hidden;background:var(--surface-inset,#121212);box-shadow:var(--shadow-inset,inset 0 1px 3px rgba(0,0,0,0.3));}
-        .settings-group>summary {cursor:pointer;padding:14px 16px;font-weight:600;color:var(--accent,#D6B676);background:rgba(255,255,255,0.02);margin-bottom:0;}
-        .settings-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;padding:16px;border-top:1px solid var(--border-subtle,rgba(239,212,157,0.14));}
-        .settings-field {min-width:0;padding:12px;border-left:2px solid transparent;border-radius:var(--radius-sm,8px);}
-        .settings-field.is-changed {border-left-color:var(--primary,#C5A059);background:rgba(197,160,89,0.08);}
-        .settings-label {display:block;font-weight:600;font-size:13px;color:var(--text-strong,#ffffff);margin-bottom:7px;}
-        .settings-field .settings-hint {margin:8px 0 0;}
-        .settings-path {overflow-wrap:anywhere;margin:6px 0 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;}
-        .settings-override {display:flex;gap:7px;align-items:center;margin-bottom:7px;font-size:12px;color:var(--text,#f2eee6);}
-        .settings-actions {position:sticky;bottom:0;z-index:2;padding:14px 16px;background:rgba(13,13,13,0.86);backdrop-filter:blur(16px);border:1px solid var(--border-strong,rgba(239,212,157,0.38));border-radius:var(--radius-inner,12px);margin-top:16px;box-shadow:0 -8px 24px rgba(0,0,0,0.45);}
-        .settings-actions button {padding:10px 16px;min-height:40px;border-radius:var(--radius-inner,12px);}
-        .settings-actions button[type="submit"] {background:var(--gradient-dash,linear-gradient(135deg,#C5A059,#D6B676));border-color:rgba(214,182,118,0.45);color:var(--on-gold,#241A12);}
-        .settings-diff {margin:16px 0;border-top:1px solid var(--border,rgba(239,212,157,0.24));padding-top:12px;}
-        .settings-diff li {margin:10px 0;overflow-wrap:anywhere;}
-        .settings-diff code {font-size:12px;white-space:pre-wrap;color:var(--accent-hover,#E8CFA0);}
-        .settings-empty {padding:16px;color:var(--muted,#9d968a);}
+        .settings-group {border-top:1px solid var(--line);}
+        .settings-group>summary {margin-bottom:0;padding:.25rem 0;}
+        .settings-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:1.25rem;padding:.75rem 0 1.5rem;}
+        .settings-field {min-width:0;}
+        .settings-field.is-changed .settings-label {color:var(--brass-bright);}
+        .settings-field.is-changed :is(input,select,textarea) {border-color:var(--brass);}
+        .settings-label {display:block;font-weight:600;font-size:.875rem;margin-bottom:.375rem;}
+        .settings-field .settings-hint {margin:.375rem 0 0;}
+        .settings-path {overflow-wrap:anywhere;margin:.25rem 0 0;}
+        .settings-override {display:flex;gap:.5rem;align-items:center;min-height:44px;font-size:.875rem;}
+        .settings-actions {position:sticky;bottom:0;z-index:2;padding:.75rem 0;background:var(--bg-0);border-top:1px solid var(--line-hover);margin-top:1rem;}
+        .settings-actions button[type="submit"] {background:var(--brass);border-color:var(--brass);color:var(--brass-ink);}
+        .settings-actions button[type="button"] {border-color:transparent;color:var(--muted);}
+        .settings-diff {margin:1rem 0;border-top:1px solid var(--line);}
+        .settings-diff li {margin:.625rem 0;overflow-wrap:anywhere;}
+        .settings-diff code {font-size:.8125rem;white-space:pre-wrap;color:var(--brass-bright);}
+        .settings-empty {padding:1rem 0;color:var(--muted);}
         .settings-field[hidden],.settings-group[hidden] {display:none!important;}
-        @media(max-width:720px){#operating-config-cards .settings-service{padding:16px}.settings-fields{padding:10px;gap:10px}.settings-actions{position:static}.settings-tools{align-items:stretch;flex-direction:column}}
+        @media(max-width:720px){.settings-actions{position:static}.settings-tools{align-items:stretch;flex-direction:column}}
         `;
         document.head.append(node);
     }
@@ -109,7 +108,7 @@
         const error = element('p', undefined, 'settings-error'); error.setAttribute('role', 'alert');
         const form = element('form'); form.noValidate = true;
         const tools = element('div', undefined, 'settings-tools');
-        const search = element('input', undefined, 'settings-search'); search.type = 'search'; search.placeholder = 'Einstellung suchen: Modell, Voice, Rolle, Timeout …'; search.setAttribute('aria-label', `${definition.title}-Einstellungen durchsuchen`);
+        const search = element('input', undefined, 'settings-search'); search.type = 'search'; search.placeholder = 'Einstellung suchen: Modell, Voice, Rolle, Wartezeit …'; search.setAttribute('aria-label', `${definition.title}-Einstellungen durchsuchen`);
         function filterControl(text) { const label = element('label'); const input = element('input'); input.type = 'checkbox'; label.append(input, document.createTextNode(` ${text}`)); tools.append(label); return input; }
         tools.append(search);
         const changedOnly = filterControl('Nur geändert'); const protectedToo = filterControl('Geschützte Infrastruktur anzeigen');
@@ -122,7 +121,7 @@
         const reload = button('Stand neu laden', () => { void load(true); });
         const draftStatus = element('span', 'Keine ungespeicherten Änderungen', 'settings-count');
         actions.append(submit, reload, draftStatus);
-        form.append(tools, fieldset, empty, diff, element('p', 'Speichern ändert die Betriebsdatei, startet aber keinen Dienst neu. „Dienststandard“ entfernt einen optionalen Override; es ist keine Aussage über den gerade laufenden Wert.', 'settings-hint'), actions);
+        form.append(tools, fieldset, empty, diff, element('p', 'Speichern ändert die Betriebsdatei, startet aber keinen Dienst neu. „Dienststandard“ entfernt deinen eigenen Wert. Welcher Wert gerade läuft, steht hier nicht.', 'settings-hint'), actions);
         card.append(heading, status, error, form); root.append(card);
         const state = { loaded: null, entries: new Map(), groups: [], dirty: false, busy: false };
         function read(entry) {
@@ -175,7 +174,7 @@
         function busy(value) { state.busy = value; fieldset.disabled = value; reload.disabled = value; submit.disabled = value || !state.dirty; }
         function render(data) {
             if (!data.catalog || data.catalog.version !== 1 || !Array.isArray(data.catalog.fields) || !data.catalog.values || !/^[a-f0-9]{64}$/i.test(data.revision)) {
-                throw new Error('Dieser Dienst liefert noch keinen vollständigen Einstellungskatalog. Die Dienstversion muss aktualisiert werden. Vorhandene Entwürfe bleiben erhalten.');
+                throw new Error('Dieser Dienst liefert seine Einstellungen noch nicht vollständig und muss aktualisiert werden. Dein Entwurf bleibt erhalten.');
             }
             const reportedServices = definition.key === 'discord' ? data.services : data.active;
             if (!Array.isArray(reportedServices) || data.catalog.fields.some(field => field.writable && !Object.hasOwn(data.catalog.values, field.path))) {
@@ -192,13 +191,13 @@
             state.loaded = data; state.entries = new Map(); state.groups = []; fieldset.replaceChildren();
             const editable = data.catalog.fields.filter(field => field.writable).length;
             count.textContent = `${editable} änderbar · ${data.catalog.fields.length - editable} geschützt`;
-            status.replaceChildren(...services.map(item => element('span', `${item.name}: ${item.restart_required === null ? 'Aktiver Stand nicht bestätigt' : item.restart_required ? 'Gespeichert, Neustart noch ausstehend' : 'Gespeicherter Stand ist aktiv'}`)));
+            status.replaceChildren(...services.map(item => element('span', `${item.name}: ${item.restart_required === null ? 'Laufender Stand unbekannt' : item.restart_required ? 'Gespeichert, Neustart noch ausstehend' : 'Gespeicherter Stand ist aktiv'}`)));
             if (definition.key === 'discord') {
                 const selection = data.llm_selection;
                 const selected = selection?.model;
                 fieldset.append(element('p', selected
                     ? `Automatisch: neuestes DeepSeek Flash. Aktiv: ${selected}.`
-                    : 'Automatische Modellauswahl momentan nicht verfügbar. KI-Aufrufe bleiben angehalten.', 'settings-hint'));
+                    : 'Die automatische Modellauswahl ist gerade nicht verfügbar. KI-Anfragen sind so lange angehalten.', 'settings-hint'));
             }
             const byGroup = new Map();
             for (const field of data.catalog.fields) { if (!byGroup.has(field.group)) byGroup.set(field.group, []); byGroup.get(field.group).push(field); }

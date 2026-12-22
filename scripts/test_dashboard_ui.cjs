@@ -19,6 +19,7 @@ const backend = fs.readFileSync(path.join(__dirname,'../rust/crates/dl-dashboard
 const routes = [...backend.matchAll(/\.route\(\s*"([^"]+)"/g)].map(match=>new RegExp('^'+match[1].replace(/\{[^}]+\}/g,'[^/]+')+'$'));
 let voiceDelay = false;
 let searchFails = false;
+let clipsFail = false;
 let insightsFail = false;
 let insightsDelay = false;
 let authStatus = 200;
@@ -122,6 +123,7 @@ function payload(url) {
     if (uri.pathname === '/api/scrims') return {teams:[{id:1,name:'Erstes Team',members:[]},{id:2,name:'Zweites Team',members:[]}],matches:[{id:12,team_a_id:1,team_b_id:2,status:'planned',lobby_state:'planned',scheduled_at:1788850000}],participants:[],match_request_summaries:[],lagebilder:[],lagebild_enabled:false};
     if (uri.pathname === '/api/scrims/match-requests/defaults') return {templates:[],presets:[]};
     if (uri.pathname === '/api/reaction-roles') return [];
+    if (uri.pathname === '/api/clips/overview') return {waiting:3,ready:1,open_projects:2,failed_tasks:0};
     if (uri.pathname === '/api/deadlock/heroes') return {heroes:[]};
     if (uri.pathname === '/api/audit-log') return {entries:[],total:0,noise_hidden:0};
     if (uri.pathname === '/api/repo-activity') return {available:true,generated_at:new Date().toISOString(),repos:[{name:'Diagramme – Prüfung',days:[{d:new Date().toISOString().slice(0,10),c:3,a:20,r:2,f:1}],total_commits:3}]};
@@ -166,7 +168,7 @@ const dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
             if (uri.pathname === '/api/auth/me') { await wait(180); authResolvedAt = Date.now(); }
             if (insightsDelay && uri.pathname.startsWith('/api/insights/') && uri.searchParams.get('from') === '2026-08-01') await wait(70);
             if (voiceDelay && uri.pathname==='/api/voice-history' && uri.searchParams.get('user_id')===ID_A) await wait(70);
-            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || (insightsFail && uri.pathname.startsWith('/api/insights/'));
+            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
             const body=payload(url);
             return {ok:!fail,status:uri.pathname === '/api/auth/me' ? authStatus : (mutationDenied && options.method === 'POST') ? 403 : fail?503:200,statusText:fail?'Nicht verfügbar':'OK',headers:{get(){return null;}},async json(){return body;},async text(){return fail?'Vorübergehend nicht verfügbar':JSON.stringify(body);}};
         };
@@ -178,7 +180,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
 (async()=>{
     await wait(60);
     assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','direct Insights link opens correct tab');
-    assert.equal(document.querySelectorAll('.tab-panel').length,9);
+    assert.equal(document.querySelectorAll('.tab-panel').length,10);
     assert.equal(new Set([...document.querySelectorAll('[id]')].map(x=>x.id)).size,document.querySelectorAll('[id]').length,'all IDs unique');
     assert.equal(document.querySelectorAll('.tab-panel').length,document.querySelectorAll('#dashboard-main > .tab-panel').length,'panels share shell');
     const voiceChartBox=window.getComputedStyle($('voice-hourly-chart').parentElement);
@@ -288,6 +290,9 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     window.location.hash='#dashboard-main';await wait(20);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','content anchors do not change tabs');
     for(const name of ['deadlock','audit','entwicklung','overview']){await tab(name);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,name);assert.equal(window.location.hash,'#'+name);}
     await tab('deadlock');assert.equal($('reaction-role-message').textContent,'','loading reaction roles successfully shows no error');assert.equal($('reaction-role-backfill').checked,false,'a new reaction role does not message members by default');await tab('overview');
+    await tab('clips');assert.deepEqual([...$('clips-counts').querySelectorAll('dd')].map(x=>x.textContent),['3','1','2','0']);
+    clipsFail=true;$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,0,'a failed clip request never shows numbers');assert.match($('clips-counts').textContent,/konnte nicht geladen werden/);
+    await tab('overview');await wait(20);assert.match($('attention-list').parentElement.textContent,/Nicht geprüft/,'the overview names sources it could not read');clipsFail=false;
     $('server-stats-refresh').click();await wait(20);
     const refreshedCharts=chartCalls.slice(beforeDefaultMutation);
     for(const canvas of document.querySelectorAll('canvas')) {

@@ -15,6 +15,9 @@
         retrievalResults: byId('brain-map-retrieval-results'),
     };
     const relationLabels = {documents: 'belegt', shared_evidence: 'gemeinsamer Beleg', calls: 'ruft auf', contains: 'enthält', defines: 'definiert', imports: 'importiert', imports_from: 'importiert aus', uses: 'nutzt', references: 'verweist auf', depends_on: 'hängt ab von', rationale_for: 'begründet', method: 'Methode'};
+    const dateFormat = new Intl.DateTimeFormat('de-DE', {day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit'});
+    const formatDate = value => dateFormat.format(new Date(value));
+    const displayStand = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().map(Number).join('.') : /^\d{4}-\d{2}-\d{2}T/.test(value) ? formatDate(value) : value;
     let graph = null;
     let nodes = new Map();
     let neighbors = new Map();
@@ -122,7 +125,7 @@
         const codeOption = ui.filter.querySelector('option[value="code"]');
         const allOption = ui.filter.querySelector('option[value="all"]');
         if (codeOption) codeOption.disabled = mode === 'knowledge';
-        if (allOption) allOption.textContent = mode === 'knowledge' ? 'Gesamtes Wissen' : 'Gesamter Graph';
+        if (allOption) allOption.textContent = mode === 'knowledge' ? 'Gesamtes Wissen' : 'Alle Bereiche';
         ui.knowledgeMode.setAttribute('aria-pressed', String(mode === 'knowledge'));
         ui.systemMode.setAttribute('aria-pressed', String(mode === 'system'));
         showResults();
@@ -201,7 +204,7 @@
     function showResults() {
         if (!graph) return;
         const matchesList = graph.nodes.filter(matches).sort((a, b) => (a.kind === 'document' ? 0 : 1) - (b.kind === 'document' ? 0 : 1) || a.label.localeCompare(b.label, 'de'));
-        ui.count.textContent = matchesList.length + (matchesList.length === 1 ? ' Treffer' : ' Treffer');
+        ui.count.textContent = matchesList.length + ' Treffer';
         ui.results.replaceChildren();
         for (const node of matchesList.slice(0, pageSize)) {
             const button = document.createElement('button');
@@ -232,7 +235,7 @@
         ui.retrievalResults.hidden = false;
         ui.retrievalResults.replaceChildren();
         const loading = document.createElement('p');
-        loading.textContent = 'Hybrid Retrieval durchsucht BM25, Vektorsuche und Reranking …';
+        loading.textContent = 'Das Wissen wird durchsucht …';
         ui.retrievalResults.append(loading);
         ui.layout.classList.add('brain-results-open');
         const controller = new AbortController();
@@ -249,7 +252,7 @@
                 const rejection = await readAgentError(response, 'POST /api/brain/retrieve');
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('POST /api/brain/retrieve', response.status);
-                throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
+                throw new Error('Die Wissenssuche ist gerade nicht verfügbar. Bitte später erneut versuchen.');
             }
             const data = await response.json();
             window.clearAgentRejection?.('POST /api/brain/retrieve');
@@ -261,7 +264,7 @@
                 const empty = document.createElement('p');
                 empty.textContent = 'Nicht gefunden. Im freigegebenen Wissensstand gibt es keinen belegten Treffer.';
                 ui.retrievalResults.append(empty);
-                ui.status.textContent = 'Hybrid Retrieval: kein belegter Treffer.';
+                ui.status.textContent = 'Kein belegter Treffer.';
                 return;
             }
             for (const item of data.evidence) {
@@ -271,21 +274,21 @@
                 const title = document.createElement('strong');
                 title.textContent = item.source.title;
                 const meta = document.createElement('small');
-                meta.textContent = item.source.path + (item.observed_at ? ' · Stand ' + item.observed_at : '');
+                meta.textContent = item.source.path + (item.observed_at ? ' · Stand ' + displayStand(item.observed_at) : '');
                 const body = document.createElement('p');
                 body.textContent = item.text;
                 article.append(title, meta, body);
                 ui.retrievalResults.append(article);
             }
-            ui.status.textContent = data.evidence.length + ' belegte Passage' + (data.evidence.length === 1 ? '' : 'n') + ' aus dem Hybrid Retrieval.';
+            ui.status.textContent = data.evidence.length + ' belegte Textstelle' + (data.evidence.length === 1 ? '' : 'n') + ' gefunden.';
         } catch (error) {
             ui.retrievalResults.replaceChildren();
             const failed = document.createElement('p');
             failed.textContent = error.name === 'AbortError'
-                ? 'Die hybride Wissenssuche hat ihr Zeitbudget überschritten.'
+                ? 'Die Wissenssuche hat zu lange gedauert. Bitte erneut versuchen.'
                 : error.message;
             ui.retrievalResults.append(failed);
-            ui.status.textContent = error && error.isAgentRejection ? error.message : 'Hybrid Retrieval nicht verfügbar.';
+            ui.status.textContent = error && error.isAgentRejection ? error.message : 'Wissenssuche nicht verfügbar.';
         } finally {
             clearTimeout(timer);
             ui.semanticSearch.disabled = false;
@@ -342,7 +345,7 @@
                 ? 'Wähle ein Wissensgebiet oder suche direkt nach einem Thema.'
                 : 'Wähle einen Bereich, um technische Belege und Abhängigkeiten zu erkunden.';
             ui.scope.textContent = knowledgeMode
-                ? 'Die Startansicht bündelt Wissensdokumente nach Thema. Technische Knoten erscheinen erst in der Technikansicht.'
+                ? 'Die Dokumente sind nach Thema gebündelt. Code erscheint nur in der Technikansicht.'
                 : 'Die Technikansicht zeigt Dokumente, Codebereiche und die vorhandenen Belegbeziehungen.';
         } else {
             let ids;
@@ -378,7 +381,7 @@
                     relation: edge.relation,
                     color: '#7d776d'
                 }));
-                ui.scope.textContent = entries.length + ' Wissensknoten · ' + edges.length + ' abgeleitete Beziehungen. Eine gestrichelte Linie bedeutet, dass Dokumente mindestens denselben technischen Beleg referenzieren.';
+                ui.scope.textContent = entries.length + ' Dokumente · ' + edges.length + ' Verbindungen. Eine gestrichelte Linie heißt: Beide Dokumente stützen sich auf denselben Code.';
             } else {
                 edges = graph.links
                     .filter(edge => ids.has(edge.source) && ids.has(edge.target))
@@ -388,9 +391,9 @@
                         label: relationLabels[edge.relation] || edge.relation,
                         dashes: edge.confidence === 'INFERRED',
                         relation: edge.relation,
-                        color: edge.relation === 'documents' ? '#C5A059' : '#6c675e'
+                        color: edge.relation === 'documents' ? '#cfa85c' : '#6c675e'
                     }));
-                ui.scope.textContent = entries.length + ' Knoten · ' + edges.length + ' Beziehungen. Gestrichelte Linien sind abgeleitet.';
+                ui.scope.textContent = entries.length + ' Einträge · ' + edges.length + ' Verbindungen. Gestrichelte Linien sind abgeleitet.';
             }
         }
 
@@ -443,7 +446,7 @@
                     subtitle: group.members.length + ' Knoten · ' + group.internal + ' interne Beziehungen'
                 }))
             ];
-            ui.scope.textContent = originals.length + ' Knoten in dieser Nachbarschaft. Knoten derselben Quelldatei sind gebündelt und lassen sich aufklappen.';
+            ui.scope.textContent = originals.length + ' Einträge in der Umgebung. Einträge aus derselben Datei sind gebündelt und lassen sich aufklappen.';
         }
 
         entries.sort((a, b) =>
@@ -482,19 +485,19 @@
                     size,
                     ...(usePhysics ? {} : position(entry, index)),
                     color: {
-                        background: knowledge ? '#C5A059' : '#3f3c37',
-                        border: entry.id === selected ? '#F1D9A6' : knowledge ? '#D6B676' : '#7d776d',
-                        highlight: {background: knowledge ? '#E6C78F' : '#57524b', border: '#ffffff'},
-                        hover: {background: knowledge ? '#D6B676' : '#4d4942', border: '#E8CFA0'}
+                        background: knowledge ? '#cfa85c' : '#3f3c37',
+                        border: entry.id === selected ? '#e0bc73' : knowledge ? '#e0bc73' : '#7d776d',
+                        highlight: {background: knowledge ? '#e0bc73' : '#57524b', border: '#ffffff'},
+                        hover: {background: knowledge ? '#e0bc73' : '#4d4942', border: '#e0bc73'}
                     },
                     borderWidth: entry.id === selected ? 3 : 1.5,
                     font: {
-                        color: '#f2eee6',
+                        color: '#f2ece1',
                         size: cluster ? 15 : 13,
                         face: 'system-ui',
                         vadjust: -6,
                         strokeWidth: 5,
-                        strokeColor: '#0d0d0d'
+                        strokeColor: '#0e0d0b'
                     },
                     shadow: {enabled: true, color: '#00000080', size: 10, x: 0, y: 4}
                 };
@@ -506,9 +509,9 @@
                 width: edge.width || 1,
                 font: {
                     size: 10,
-                    color: '#9d968a',
+                    color: '#9e9689',
                     strokeWidth: 4,
-                    strokeColor: '#0d0d0d',
+                    strokeColor: '#0e0d0b',
                     align: 'horizontal'
                 },
                 smooth: {enabled: true, type: 'continuous', roundness: .16}
@@ -623,7 +626,7 @@
                     : 'Interne Dokumentation')
                 : 'Technischer Beleg',
             node.group,
-            node.stand ? 'Stand: ' + node.stand : ''
+            node.stand ? 'Stand: ' + displayStand(node.stand) : ''
         ].filter(Boolean).join(' · ');
         ui.source.value = [node.source_file, node.source_location].filter(Boolean).join(':');
 
@@ -648,7 +651,7 @@
                 ? documents.length + ' direkte technische Belege sind mit diesem Dokument verknüpft.'
                 : 'Für dieses Dokument ist in der aktuellen Karte noch kein technischer Beleg hinterlegt.';
         } else {
-            ui.evidence.textContent = 'Dieser Knoten gehört zur technischen Belegebene. Abgeleitete Beziehungen sind gestrichelt dargestellt.';
+            ui.evidence.textContent = 'Dieser Eintrag stammt aus dem Code. Abgeleitete Verbindungen sind gestrichelt.';
         }
 
         ui.links.replaceChildren();
@@ -682,8 +685,8 @@
         if (!incident.length) {
             const empty = document.createElement('p');
             empty.textContent = mapMode === 'knowledge'
-                ? 'In der aktuellen Wissenslandschaft sind noch keine verwandten Dokumente über gemeinsame Belege verknüpft.'
-                : 'In dieser Karte sind noch keine Verbindungen für den Knoten hinterlegt.';
+                ? 'Noch keine verwandten Dokumente mit gemeinsamen Belegen.'
+                : 'Für diesen Eintrag sind noch keine Verbindungen hinterlegt.';
             ui.links.append(empty);
         }
         ui.status.textContent = 'Ausgewählt: ' + (node.label || node.id) + '.';
@@ -693,12 +696,12 @@
     function renderGameStatus(snapshot) {
         const summary=byId('brain-game-summary'), sources=byId('brain-game-sources');
         sources.replaceChildren();
-        if(!snapshot) { summary.textContent='Kein bestätigter Spielquellenstand verfügbar. Community- und Spielwissen haben getrennte Quellenstände.'; return; }
-        const date=value=>value?new Date(value).toLocaleString('de-DE'):'nicht belegt';
-        summary.textContent=snapshot.entries+' Wissenseinträge. Darstellung erstellt: '+date(snapshot.rendered_at)+'. Das ist kein neuer Abruf der Spielquellen und keine Bestätigung des heutigen Spielstands.';
+        if(!snapshot) { summary.textContent='Kein bestätigter Stand der Spielquellen verfügbar.'; return; }
+        const date=value=>value?formatDate(value):'nicht belegt';
+        summary.textContent=snapshot.entries+' Wissenseinträge. Übersicht erstellt: '+date(snapshot.rendered_at)+'. Die Spielquellen wurden dabei nicht neu abgerufen.';
         for(const [name,source] of Object.entries(snapshot.provenance)) {
             const item=document.createElement('p');
-            const revisions=Object.entries(source.revisions).map(([sha,at])=>date(at)+' · Revision '+sha.slice(0,12)).join('; ') || 'Quellrevision nicht belegt';
+            const revisions=Object.entries(source.revisions).map(([sha,at])=>date(at)+' · Version '+sha.slice(0,12)).join('; ') || 'nicht belegt';
             const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':name;
             item.textContent=label+': '+source.entries+' Einträge. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
         }
@@ -729,20 +732,20 @@
             renderGameStatus(status.game_snapshot);
             summary.textContent=totals.public_documents+' öffentliche Dokumente · '+totals.verified_documents+' sachlich geprüft · '+totals.pending_review+' noch zu prüfen · '+totals.excluded_documents+' ausgeschlossen.';
             const generated=new Date(status.generated_at);
-            stamp.textContent='Statuslauf: '+generated.toLocaleString('de-DE')+'. Zuletzt bestätigter Indexstand: '+(status.active_snapshot || 'nicht belegt')+'. Der Statuslauf ist keine neue fachliche Prüfung.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
+            stamp.textContent='Stand: '+formatDate(generated)+'. Zuletzt bestätigter Wissensstand: '+(status.active_snapshot || 'nicht belegt')+'. Die Inhalte wurden dabei nicht neu geprüft.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
             for(const repo of status.repositories) {
                 const section=document.createElement('section');
                 const title=document.createElement('h5');title.textContent=repo.label;
                 const text=document.createElement('p');
-                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Quellenrevision: '+repo.revision+'. Letzte belegte Fachprüfung: '+(repo.last_verified_at ? new Date(repo.last_verified_at).toLocaleString('de-DE') : 'noch keine')+'.';
+                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Version: '+repo.revision+'. Zuletzt inhaltlich geprüft: '+(repo.last_verified_at ? formatDate(repo.last_verified_at) : 'noch nie')+'.';
                 section.append(title,text);repositories.append(section);
             }
             for(const gap of status.gaps) {
                 const item=document.createElement('li');
                 item.textContent=gap.title+': '+gap.reason+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
-            if(!status.gaps.length) { const item=document.createElement('li');item.textContent='In diesem Statuslauf sind keine einzelnen Lücken aufgeführt. Das ist keine Zusage vollständigen Wissens.';gaps.append(item); }
-        } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Noch kein belegter Wissensprüfstand verfügbar.';stamp.textContent='Die Wissenskarte darunter bleibt eine separate Systemübersicht. Daraus lässt sich kein aktueller fachlicher Prüfstand ableiten.';} }
+            if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
+        } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';} }
         finally {clearTimeout(timer);}
     }
 
@@ -776,8 +779,8 @@
                 neighbors.get(link.source).push(link);
                 if (link.source !== link.target) neighbors.get(link.target).push(link);
             }
-            const stamp = new Date(data.generated_at).toLocaleString('de-DE');
-            ui.summary.textContent = data.corpus_nodes + ' kartierte Dokumente · ' + data.nodes.length + ' Knoten · ' + data.links.length + ' Verbindungen. Ausschnitt: Wissensbasis, belegte Code-Bezüge und deren direkte Nachbarn. ' + data.unlinked_documents + ' Dokumente haben in der Ausgangskarte noch keine Code-Belege. Erzeugt: ' + stamp + '. Das Erzeugungsdatum bestätigt keine sachliche Prüfung der Inhalte.' + (data.omitted_nodes || data.omitted_links ? ' Die Größe ist begrenzt; ' + data.omitted_nodes + ' weitere Nachbarn und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
+            const stamp = formatDate(data.generated_at);
+            ui.summary.textContent = data.corpus_nodes + ' Dokumente · ' + data.nodes.length + ' Einträge · ' + data.links.length + ' Verbindungen. ' + data.unlinked_documents + ' Dokumente haben noch keine Belege im Code. Karte erstellt: ' + stamp + '.' + (data.omitted_nodes || data.omitted_links ? ' Die Karte ist gekürzt: ' + data.omitted_nodes + ' weitere Einträge und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
             ui.layout.hidden = false;
             showResults();
             const initial = data.nodes.find(node => node.id === selected) || data.nodes.find(node => node.kind === 'document' && /concierge/.test(node.source_file) && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document' && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document') || data.nodes[0];
