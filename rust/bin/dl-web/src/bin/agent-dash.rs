@@ -88,14 +88,43 @@ fn succeeded(reply: &Value) -> bool {
 }
 
 fn finish(issuer: &Issuer, session_id: &str) -> anyhow::Result<Value> {
+    finish_with(issuer, session_id, RESET_WAIT, RESET_SETTLE, POLL_INTERVAL)
+}
+
+fn finish_with(
+    issuer: &Issuer,
+    session_id: &str,
+    reset_wait: Duration,
+    reset_settle: Duration,
+    poll_interval: Duration,
+) -> anyhow::Result<Value> {
     let mut reply = send(issuer, &json!({ "op": "finish", "session_id": session_id }))?;
     let started = Instant::now();
-    while succeeded(&reply) && started.elapsed() < RESET_WAIT {
-        if reply["open"] == json!(0) && started.elapsed() >= RESET_SETTLE {
+    let mut last_poll_error: Option<anyhow::Error> = None;
+    while succeeded(&reply) && started.elapsed() < reset_wait {
+        if reply["open"] == json!(0)
+            && started.elapsed() >= reset_settle
+            && last_poll_error.is_none()
+        {
             break;
         }
-        std::thread::sleep(POLL_INTERVAL);
-        reply = send(issuer, &json!({ "op": "status", "session_id": session_id }))?;
+        std::thread::sleep(poll_interval);
+        match send(issuer, &json!({ "op": "status", "session_id": session_id })) {
+            Ok(next) => {
+                reply = next;
+                last_poll_error = None;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Status-Abfrage fehlgeschlagen, versuche erneut: {error:#}"
+                );
+                last_poll_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = last_poll_error {
+        return Err(error);
     }
     Ok(reply)
 }
@@ -136,4 +165,114 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stderr().lock(), "{error:#}");
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn finish_survives_single_failed_status_poll() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        let response = match count {
+                            0 => Some(
+                                r#"{"ok":true,"state":"ended","end_reason":"finished","open":1}"#,
+                            ),
+                            1 => None, // simulates dropped connection / timeout on first status poll
+                            _ => Some(
+                                r#"{"ok":true,"state":"ended","end_reason":"finished","open":0}"#,
+                            ),
+                        };
+                        count += 1;
+                        if let Some(body) = response {
+                            let _ = stream.write_all(format!("{body}\n").as_bytes());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let issuer = Issuer {
+            socket: socket_path,
+            timeout: Duration::from_secs(2),
+        };
+        let reply = finish_with(
+            &issuer,
+            "session-1",
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+            Duration::from_millis(15),
+        )
+        .expect("finish should recover from one failed poll");
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["open"], 0);
+    }
+
+    #[test]
+    fn finish_errors_when_all_status_polls_fail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        if count == 0 {
+                            let _ = stream.write_all(
+                                b"{\"ok\":true,\"state\":\"ended\",\"end_reason\":\"finished\",\"open\":0}\n",
+                            );
+                        }
+                        count += 1;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let issuer = Issuer {
+            socket: socket_path,
+            timeout: Duration::from_secs(2),
+        };
+        let err = finish_with(
+            &issuer,
+            "session-2",
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            Duration::from_millis(15),
+        )
+        .expect_err("persistent status failure must not succeed silently");
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        assert!(!err.to_string().is_empty());
+    }
 }

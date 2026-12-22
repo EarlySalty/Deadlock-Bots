@@ -55,6 +55,7 @@ The live release path must equal the deployed `origin/main` SHA.
 - Paten program: the onboarding offer and the Paten panel. Channel IDs are set in `runtime.community` (`concierge_pate_panel_channel_id`, `concierge_pate_help_channel_id`).
 - Rank panel (`deadlock-rang`): published by `rust/bin/dl-bot/src/serversync/rang_guide_publish.rs` through `POST /serversync/rang-guide-apply` (requires `confirm`). Restore after an overwrite: clear the stored `rang_guide_payload_hash` serversync value, then call the apply endpoint again.
 - Scrim lobby automation runs on the Steam-Bot side in its own repository; this repo does not contain it.
+- Agent dashboard access: the login targets belong to separate services — the Twitch service owns `/twitch/dashboard` and `/twitch/admin`, `dl-web` owns `/admin` and `/builds/`, the tournament service owns `/turnier`, and the website service owns `/coaching/`. The reverse proxy must set and overwrite `X-DDC-Client-IP` with the client's remote address on every proxied request so client-supplied values cannot bypass the allowlist.
 
 ## Documentation
 
