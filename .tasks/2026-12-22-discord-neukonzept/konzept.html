@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Discord Neukonzept</title>
+<style>
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:16px/1.5 var(--font-sans,system-ui,sans-serif);color:var(--foreground)}
+h2{font-size:26px;line-height:1.15;margin:0 0 6px}
+h2:not(:first-of-type){margin-top:52px}
+p{margin:0 0 14px;max-width:68ch}
+.why{color:var(--muted-foreground)}
+.pair{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr);gap:24px;align-items:start;margin-top:18px}
+.lab{font-size:14px;font-weight:600;margin:0 0 8px}
+.old{border:1px dashed var(--border);border-radius:var(--radius,8px);padding:10px;display:grid;gap:6px;font-size:13px;line-height:1.35;color:var(--muted-foreground)}
+.old div{background:var(--muted);border-radius:4px;padding:6px 8px}
+.dc{background:#1a1a1e;color:#dbdee1;border-radius:10px;padding:16px;font:15px/1.4 "gg sans","Noto Sans",system-ui,sans-serif}
+.dc+.dc,.dc+.lab{margin-top:16px}
+.msg{display:grid;grid-template-columns:36px minmax(0,1fr);gap:12px}
+.msg+.msg{margin-top:18px}
+.av{width:36px;height:36px;border-radius:50%;background:#0d0c0a}
+.who{font-weight:600;color:#f2f3f5;font-size:15px;margin-bottom:5px}
+.who b{background:#5865f2;color:#fff;font-size:11px;border-radius:4px;padding:1px 5px;margin-left:5px;vertical-align:1px}
+.c{background:#242429;border:1px solid #36363d;border-radius:8px;padding:15px 16px;max-width:500px}
+.c+.c{margin-top:8px}
+.c h3{margin:0;font-size:19px;line-height:1.25;color:#f2f3f5}
+.c h4{margin:14px 0 0;font-size:15px;color:#f2f3f5}
+.c h4:first-child{margin-top:0}
+.c small{display:block;font-size:13px;color:#a5a7ae;line-height:1.4}
+.c hr{border:0;border-top:1px solid #3a3a42;margin:13px 0}
+.c img.ban{display:block;width:100%;border-radius:6px;margin-bottom:13px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.b{display:inline-flex;align-items:center;gap:7px;background:#38383f;color:#f2f3f5;border-radius:8px;padding:7px 13px;font-size:14px;font-weight:500;line-height:18px}
+.b img{width:18px;height:18px}.b.off{opacity:.42}
+.ch{color:#c9cdfb;background:#3a3d6b;border-radius:3px;padding:0 3px;font-weight:500;white-space:nowrap}
+.nav{display:grid;grid-template-columns:104px minmax(0,1fr);gap:9px 10px;line-height:1.65;font-size:14px}
+.nav b{color:#f2f3f5}
+.st{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:center;font-size:13px;color:#b5bac1;margin-top:6px}
+.st img{width:15px;height:15px;vertical-align:-3px;margin-right:4px}
+.trio{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px;margin-top:14px}
+.trio .dc{margin:0}
+.opt{border:1px solid #45454d;border-radius:8px;padding:8px 11px;margin-top:7px;font-size:14px;color:#f2f3f5}
+.opt small{color:#a5a7ae;font-size:13px;display:block}
+.in{background:#121215;border:1px solid #45454d;border-radius:6px;padding:9px 11px;margin:6px 0 8px;color:#f2f3f5}
+.srv{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:20px 14px;color:#a5a7ae;font-size:14px;line-height:1.75}
+.srv b{display:block;color:#f2f3f5;font-size:13px}
+.srv i{font-style:normal;color:#e8c98d}
+table{width:100%;border-collapse:collapse;font-size:15px}
+td{padding:9px 12px 9px 0;border-top:1px solid var(--border);vertical-align:top}
+td:first-child{font-weight:600;width:33%}
+@media(max-width:560px){.pair{grid-template-columns:minmax(0,1fr)}.dc{padding:12px}.msg{grid-template-columns:minmax(0,1fr)}.av{display:none}}
+</style></head><body>
+
+<h2>Voice: ein ruhiges Panel direkt im Sprachkanal</h2>
+<p class="why">Heute teilen sich alle ein großes Panel. Es kann deshalb nie zeigen, was in deinem Kanal gerade eingestellt ist.</p>
+<div class="pair">
+<div><p class="lab">Heute</p><div class="old">
+<div>Banner</div><div>Lane erstellen, 3 Buttons</div><div>Banner</div><div>Lane verwalten, 8 Buttons in 3 Farben</div><div>Banner, Anleitung als Textblock</div><div>Banner, Mitspieler finden</div></div>
+<p class="why" style="font-size:14px;margin-top:10px">Umbenennen (171) und Limit (49) sind die meistgenutzten erkennbaren Verwaltungs-Buttons der letzten 30 Tage. Kick, Ban und Entbannen kommen zusammen auf 12.</p></div>
+<div><p class="lab">Neu, im Chat jedes Sprachkanals</p>
+<div class="dc"><div class="msg"><img class="av" src="../../assets/welcome-banners/logo-badge.png" alt=""><div><div class="who">Deadlock Voice<b>APP</b></div>
+<div class="c"><h3>Ranked Lane 3</h3><div class="st"><span><img src="../../assets/router-emojis/dl_crown.png" alt="">Haze</span><span><img src="../../assets/router-emojis/dl_limit.png" alt="">4 von 6</span><span><img src="../../assets/router-emojis/dl_ranked.png" alt="">Ranked</span><span>Offen für alle Ränge</span></div></div>
+<div class="c"><h3>Kanal verwalten</h3><small>Für den Owner. Ausgegraute Buttons passen gerade nicht.</small><hr>
+<h4>Kanal</h4><small>Name, Plätze und Modus ändern.</small><div class="row"><span class="b"><img src="../../assets/router-emojis/dl_rename.png" alt="">Umbenennen</span><span class="b"><img src="../../assets/router-emojis/dl_limit.png" alt="">Limit</span><span class="b"><img src="../../assets/router-emojis/dl_mode.png" alt="">Modus</span></div>
+<h4>Zutritt</h4><small>Nur Spieler in deinem Rangbereich reinlassen.</small><div class="row"><span class="b"><img src="../../assets/router-emojis/dl_ranked.png" alt="">Rang-Gate einschalten</span></div>
+<h4>Owner</h4><small>Ist der Owner weg, kannst du übernehmen.</small><div class="row"><span class="b off"><img src="../../assets/router-emojis/dl_crown.png" alt="">Übernehmen</span></div>
+<h4>Moderation</h4><small>Spieler rauswerfen oder für diesen Kanal sperren.</small><div class="row"><span class="b"><img src="../../assets/router-emojis/dl_kick.png" alt="">Kick</span><span class="b"><img src="../../assets/router-emojis/dl_ban.png" alt="">Ban</span><span class="b"><img src="../../assets/router-emojis/dl_unban.png" alt="">Entbannen</span></div><hr>
+<h4>Mitspieler gesucht?</h4><small>Dein Gesuch landet in <span class="ch">🔎mitspieler-suche</span>.</small><div class="row"><span class="b"><img src="../../assets/lfg-tag-emojis/dl_lfg_sucht.png" alt="">Gesuch posten</span></div></div>
+</div></div>
+<div class="msg"><img class="av" src="../../assets/welcome-banners/logo-badge.png" alt=""><div><div class="who">Deadlock Voice<b>APP</b></div><div class="c"><h4>Dieser Kanal ist frei</h4><small>Der Owner ist weg. Wer übernimmt, kann den Kanal verwalten.</small><div class="row"><span class="b"><img src="../../assets/router-emojis/dl_crown.png" alt="">Übernehmen</span></div></div></div></div></div>
+</div></div>
+
+<div class="trio">
+<div><p class="lab">📖sprachkanal-verwalten</p><div class="dc"><div class="c"><h3>Sprachkanal öffnen</h3><small>Geh in <span class="ch">➕Sprachkanal erstellen</span>. Sitzt du schon in Voice, reicht ein Klick.</small><div class="row"><span class="b"><img src="../../assets/router-emojis/dl_casual.png" alt="">Casual</span><span class="b"><img src="../../assets/router-emojis/dl_ranked.png" alt="">Ranked</span><span class="b"><img src="../../assets/router-emojis/dl_brawl.png" alt="">Street Brawl</span></div><hr><div class="row" style="margin-top:0"><span class="b">Voreinstellungen</span><span class="b">Anleitung</span></div></div></div></div>
+<div><p class="lab">Klick auf „Umbenennen“</p><div class="dc"><div class="c"><h3>Kanal umbenennen</h3><small style="margin-top:10px">Neuer Name</small><div class="in">Abendrunde</div><div class="row" style="justify-content:flex-end"><span class="b">Abbrechen</span><span class="b" style="background:#5865f2">Speichern</span></div></div></div></div>
+<div><p class="lab">Antwort, nur für dich</p><div class="dc"><div class="c"><h4>Name geändert</h4><small>Dein Kanal heißt jetzt <b style="color:#f2f3f5">Abendrunde</b>.</small></div><div class="c"><h4>Das hat nicht geklappt</h4><small>Discord bremst Umbenennungen gerade. Versuch es in ein paar Minuten nochmal.</small></div></div></div>
+</div>
+
+<h2>Kompass: eine Nachricht statt fünf</h2>
+<p class="why">Oben drei Schritte für Neue, darunter sechs Ziele. Jeder Kanalname ist anklickbar.</p>
+<div class="pair">
+<div><p class="lab">Heute</p><div class="old"><div>Banner und Begrüßung</div><div>Liste fast aller Kanäle, dreimal mit „Beschreibung folgt.“</div><div>Link auf dev-updates, den Mitglieder nicht sehen</div><div>Team-Liste</div><div>Links und Socials</div><div>Schnellstart, ganz unten</div></div></div>
+<div><p class="lab">Neu, 🧭willkommen</p><div class="dc"><div class="msg"><img class="av" src="../../assets/welcome-banners/logo-badge.png" alt=""><div><div class="who">Deadlock Bot<b>APP</b></div><div class="c"><img class="ban" src="../../assets/welcome-banners/hero.png" alt="Deutsche Deadlock Community">
+<h3>In drei Schritten dabei</h3>
+<h4>1. Rang verknüpfen</h4><small>In <span class="ch">🔗deadlock-rang</span> holst du dir deine Rang-Rolle.</small>
+<h4>2. Mitspieler finden</h4><small>Schreib in <span class="ch">🔎mitspieler-suche</span>, was du spielen willst.</small>
+<h4>3. Losspielen</h4><small>Geh in <span class="ch">➕Sprachkanal erstellen</span>. Dein eigener Kanal öffnet sich.</small><hr>
+<div class="nav">
+<b>Neu im Spiel</b><span><span class="ch">💌deadlock-invite</span> <span class="ch">🆕Neue Spieler Lane</span> <span class="ch">💬frag-die-community</span></span>
+<b>Spielen</b><span><span class="ch">🧩custom-games-chat</span> <span class="ch">turnier-ankündigungen</span></span>
+<b>Besser werden</b><span><span class="ch">🛠️ich-brauch-einen-coach</span> <span class="ch">🐍tipps-und-tricks</span></span>
+<b>Reden</b><span><span class="ch">🌐allgemein</span> <span class="ch">🎲off-topic</span> <span class="ch">📼gameplay-clips</span></span>
+<b>Neuigkeiten</b><span><span class="ch">📢ankündigungen</span> <span class="ch">📝patchnotes</span> <span class="ch">🎥deadlock-streamer</span></span>
+<b>Hilfe</b><span><span class="ch">❓server-faq</span> <span class="ch">🎟️support-ticket</span> <span class="ch">📜regelwerk</span></span></div>
+<div class="row" style="margin-top:15px"><span class="b">Website ↗</span><span class="b">Twitch ↗</span><span class="b">Team</span><span class="b">Mitmachen</span></div></div></div></div></div></div></div>
+
+<h2>Onboarding: drei Fragen statt vier</h2>
+<p class="why">Wer heute „Ich brauche noch einen Invite“ wählt, bekommt nur eine Rolle, aber keinen Weg zum Invite-Kanal. Künftig zeigen die ersten beiden Fragen direkt den passenden Kanal. Der Zusatzpunkt „Account verknüpfen“ entfällt, das ist Schritt 1 im Kompass.</p>
+<div class="trio">
+<div class="dc"><b>Was brauchst du gerade?</b><div class="opt">Mitspieler<small>führt zu mitspieler-suche</small></div><div class="opt">Einen Deadlock-Invite<small>führt zu deadlock-invite</small></div><div class="opt">Hilfe beim Einstieg<small>führt zur Neue Spieler Lane, ein Pate hilft dir</small></div></div>
+<div class="dc"><b>Welchen Rang hast du?</b><div class="opt">Initiate bis Eternus<small>die elf Ränge wie bisher</small></div><div class="opt">Neu oder noch ohne Rang<small>führt zu deadlock-rang</small></div></div>
+<div class="dc"><b>Worüber willst du Bescheid wissen?</b><div class="opt">Spielersuche</div><div class="opt">Patchnotes</div><div class="opt">Streams</div><div class="opt">Turniere, Scrims, Custom Games<small>drei einzelne Antworten, freiwillig</small></div></div>
+</div>
+<p style="margin-top:16px">Der Server-Guide bekommt dieselben drei Schritte wie der Kompass. Als feste Seiten stehen dort willkommen, regelwerk und server-faq. Der Spendenkanal fällt dort raus, weil „server-support“ nach Hilfe klingt.</p>
+
+<h2>Neue Kanalordnung</h2>
+<p class="why">Golden ist, was umzieht, zusammengelegt oder umbenannt wird. Interne Bereiche bleiben unverändert.</p>
+<div class="dc srv">
+<div><b>Start</b>🧭willkommen<br>📜regelwerk<br>🔗deadlock-rang<br><i>❓server-faq</i><br><i>🎟️support-ticket</i></div>
+<div><b>Neuigkeiten</b>📢ankündigungen<br>📝patchnotes<br>🎥deadlock-streamer<br>🤝teil-vom-team-werden<br><i>💛server-unterstützen</i></div>
+<div><b>Spielen</b><i>🔎mitspieler-suche, nur noch eine</i><br><i>💌deadlock-invite</i><br>📖sprachkanal-verwalten<br>➕Sprachkanal erstellen<br><i>🆕Neue Spieler Lane</i><br><i>🧩custom-games-chat</i></div>
+<div><b>Community</b>🌐allgemein<br>💬frag-die-community<br>🎲off-topic<br>📼gameplay-clips, 📺yt-videos<br>🏆rank-ups, ❓feedback-kanal<br>Spaßkanäle wie bisher</div>
+<div><b>Besser werden</b><i>🛠️ich-brauch-einen-coach</i><br>🎓coaching-anfragen<br>💬coaching-chat<br>🎖️erfahrungsberichte<br><i>🐍tipps-und-tricks mit movement</i></div>
+<div><b>Turniere</b>turnier-regeln<br>turnier-ankündigungen<br>turnier-allgemein<br><i>spielersuche, aus drei Kanälen</i><br>pug-chat</div>
+</div>
+
+<h2>Alles andere</h2>
+<table>
+<tr><td>Bleibt</td><td>Regelwerk, Team-Bewerbung und Stream-Karten.</td></tr>
+<tr><td>Wird kürzer</td><td>deadlock-rang: eine Karte mit den Schritten, die Fehlerhilfe hinter einem Button. server-support: eine Nachricht statt drei.</td></tr>
+<tr><td>Neuer Look</td><td>FAQ, Coaching und die Bot-Antworten bekommen denselben Aufbau wie das Voice-Panel.</td></tr>
+<tr><td>Auf Deutsch</td><td>Das Ticket-Panel. Es kommt von einem fremden Bot und ist englisch.</td></tr>
+<tr><td>Aufräumen</td><td>Drei alte Voice-Panels im Archiv, 16 geschlossene Tickets, zwei leere versteckte Kanäle. Gelöscht wird erst nach deinem Ja.</td></tr>
+<tr><td>Im Code</td><td>Ein gemeinsamer Baukasten ersetzt rund ein Dutzend Kopien. Jede Nachricht hat genau eine zuständige Stelle. Links auf versteckte Kanäle und Platzhaltertexte werden vor dem Posten abgefangen.</td></tr>
+</table>
+</body></html>
