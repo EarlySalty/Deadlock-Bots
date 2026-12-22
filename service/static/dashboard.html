@@ -4206,7 +4206,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     throw rejection;
                 }
                 if (!response.ok) {
-                    if (response.status === 401) lastAuthInfo = {};
+                    if (!isTemporaryStatus(response.status)) renderAuth({});
                     settleAgentRejection('/api/auth/me', response.status);
                     throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
                 }
@@ -9217,7 +9217,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     clearReactionRoleForm();
 
     ensureAuth().catch(error => {
-        if (agentRefusalSeen && !lastAuthInfo) {
+        if (agentRefusalSeen) {
             syncAgentHeader();
         } else if (!(error && error.isAgentRejection)) {
             authUserLabel.textContent = error.message;
