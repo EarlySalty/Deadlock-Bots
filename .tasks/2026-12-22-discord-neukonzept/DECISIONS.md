@@ -17,7 +17,7 @@
 
 | # | Question | Recommendation | State |
 |---|---|---|---|
-| 1 | Banner 1 goldsmith, 2 clockwork, 3 Art Nouveau | 2 | OPEN |
+| 1 | Goldsmith, clockwork and Art Nouveau plates were too much. Owner wants the goldsmith direction, calmer: ornate outer frame, brown field with a subtle pattern. Shown: A damask, B engraved tendrils | B | OPEN |
 | 2 | YouTube channel link | none, never guess; the button stays out until it is known | OPEN |
 | 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | OPEN |
 | 4 | Brain: knowledge only, or also look and voice | knowledge only | OPEN |
