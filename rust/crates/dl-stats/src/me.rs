@@ -12,7 +12,7 @@ use sqlx::PgPool;
 
 use crate::public::resolve_display_names;
 use crate::timeutil::{hour, to_iso, utc_naive, weekday_mon0};
-use crate::{internal_error, parse_positive_int, require_session, session_user_id, SharedApp};
+use crate::{internal_error, parse_positive_int, require_viewer, session_user_id, SharedApp};
 
 type Params = Query<HashMap<String, String>>;
 
@@ -42,7 +42,7 @@ pub(crate) fn avatar_url(user_id: &Value, avatar: Option<&str>) -> Value {
 
 /// `GET /api/public/me`.
 pub async fn handle_me(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -155,7 +155,7 @@ async fn me_stats_payload(pool: &PgPool, user_id: i64) -> Result<Value, sqlx::Er
 
 /// `GET /api/public/me/stats`.
 pub async fn handle_me_stats(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -226,7 +226,7 @@ pub async fn handle_me_voice_history(
     headers: HeaderMap,
     Query(params): Params,
 ) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -575,7 +575,7 @@ pub async fn handle_me_text_history(
     headers: HeaderMap,
     Query(params): Params,
 ) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -829,7 +829,7 @@ pub async fn handle_me_heatmap(
     headers: HeaderMap,
     Query(params): Params,
 ) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -904,7 +904,7 @@ pub async fn handle_me_co_players(
     headers: HeaderMap,
     Query(params): Params,
 ) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };

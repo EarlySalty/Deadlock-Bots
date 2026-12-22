@@ -2,6 +2,17 @@
 //! (public_stats.py / tierlist_public.py), damit dieselbe systemd-Umgebung
 //! beide Welten versorgt.
 
+use std::time::Duration;
+
+use dl_core::runtime_config::{
+    AGENT_ACCESS_VALIDATE_TIMEOUT_DEFAULT_MS, AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE,
+};
+
+pub const AGENT_VALIDATE_TIMEOUT_KEY: &str = "AGENT_ACCESS_VALIDATE_TIMEOUT_MS";
+pub const AGENT_VALIDATE_TIMEOUT_DEFAULT_MS: u64 = AGENT_ACCESS_VALIDATE_TIMEOUT_DEFAULT_MS;
+pub const AGENT_VALIDATE_TIMEOUT_MIN_MS: u64 = *AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE.start();
+pub const AGENT_VALIDATE_TIMEOUT_MAX_MS: u64 = *AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE.end();
+
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// Session-Secret: PUBLIC_STATS_SESSION_SECRET → SESSIONS_ENCRYPTION_KEY
@@ -27,6 +38,7 @@ pub struct WebConfig {
     /// Tierlist-Refresh-Loop aktiv? (DL_TIERLIST_REFRESH; beim Parallel-Test
     /// gegen die Prod-DB ausschalten, sonst schreiben zwei Welten Snapshots)
     pub tierlist_refresh_enabled: bool,
+    pub agent_validate_timeout: Duration,
 }
 
 impl WebConfig {
@@ -68,6 +80,23 @@ impl WebConfig {
             None => default_cors_origins(),
         };
 
+        let agent_validate_timeout_ms = match lookup(AGENT_VALIDATE_TIMEOUT_KEY) {
+            None => AGENT_VALIDATE_TIMEOUT_DEFAULT_MS,
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(ms) if AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE.contains(&ms) => ms,
+                _ => {
+                    tracing::warn!(
+                        key = AGENT_VALIDATE_TIMEOUT_KEY,
+                        default_ms = AGENT_VALIDATE_TIMEOUT_DEFAULT_MS,
+                        min_ms = AGENT_VALIDATE_TIMEOUT_MIN_MS,
+                        max_ms = AGENT_VALIDATE_TIMEOUT_MAX_MS,
+                        "invalid agent validate timeout; using default"
+                    );
+                    AGENT_VALIDATE_TIMEOUT_DEFAULT_MS
+                }
+            },
+        };
+
         Self {
             session_secret: get("PUBLIC_STATS_SESSION_SECRET")
                 .or_else(|| get("SESSIONS_ENCRYPTION_KEY")),
@@ -87,6 +116,7 @@ impl WebConfig {
             tierlist_host: get("TIERLIST_PUBLIC_HOST").unwrap_or_else(|| "127.0.0.1".to_string()),
             static_dir: get("DL_STATIC_DIR").unwrap_or_else(|| "service/static".to_string()),
             tierlist_refresh_enabled: flag("DL_TIERLIST_REFRESH", true),
+            agent_validate_timeout: Duration::from_millis(agent_validate_timeout_ms),
         }
     }
 }
@@ -114,6 +144,97 @@ mod tests {
         assert_eq!(cfg.dashboard_base, "http://127.0.0.1:8766");
         assert_eq!(cfg.stats_host, "127.0.0.1");
         assert!(cfg.tierlist_refresh_enabled);
+        assert_eq!(
+            cfg.agent_validate_timeout,
+            Duration::from_millis(AGENT_VALIDATE_TIMEOUT_DEFAULT_MS)
+        );
+    }
+
+    #[test]
+    fn agent_validate_timeout_reaches_from_bot_config_and_warns_on_invalid() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
+
+        struct Collector(String);
+        impl Visit for Collector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                self.0.push_str(&format!("{}={value:?}", field.name()));
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = Collector(String::new());
+                event.record(&mut collector);
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push((*event.metadata().level(), collector.0));
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let bot_cfg = dl_core::bot_config::BotConfig::parse(
+            "schema_version=1\n[runtime.web]\nagent_validate_timeout_ms=1500\n",
+        )
+        .expect("bot config");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Capture(Arc::clone(&events));
+        let expected_ms = 1_500;
+        let cfg = tracing::subscriber::with_default(subscriber, || {
+            WebConfig::from_lookup(|k| bot_cfg.runtime_value(k))
+        });
+        assert_eq!(
+            cfg.agent_validate_timeout,
+            Duration::from_millis(expected_ms)
+        );
+        assert!(events.lock().expect("lock").is_empty());
+
+        for invalid in ["0", "50", "30001", "secret-raw-bad-val", ""] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = Capture(Arc::clone(&captured));
+            let map = HashMap::from([(AGENT_VALIDATE_TIMEOUT_KEY, invalid)]);
+            let cfg = tracing::subscriber::with_default(subscriber, || {
+                WebConfig::from_lookup(|k| map.get(k).map(|v| v.to_string()))
+            });
+            assert_eq!(
+                cfg.agent_validate_timeout,
+                Duration::from_millis(AGENT_VALIDATE_TIMEOUT_DEFAULT_MS),
+                "invalid value {invalid}"
+            );
+            let logged = captured.lock().expect("lock");
+            assert_eq!(logged.len(), 1, "expected 1 warn for {invalid}");
+            assert_eq!(logged[0].0, Level::WARN);
+            assert!(
+                logged[0].1.contains(AGENT_VALIDATE_TIMEOUT_KEY),
+                "missing key in warn: {}",
+                logged[0].1
+            );
+            if invalid.len() > 2 {
+                assert!(
+                    !logged[0].1.contains(invalid),
+                    "raw value leaked in warn: {}",
+                    logged[0].1
+                );
+            }
+        }
     }
 
     #[test]

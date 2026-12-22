@@ -91,7 +91,9 @@ pub async fn ensure_defaults(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn read_settings(pool: &PgPool) -> Result<Settings> {
-    ensure_defaults(pool).await?;
+    if dl_webcore::agent_access::current().is_none() {
+        ensure_defaults(pool).await?;
+    }
     let rows = sqlx::query!(
         r#"
         SELECT k, v

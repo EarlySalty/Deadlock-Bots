@@ -21,12 +21,11 @@ use crate::DashboardApp;
 pub(crate) use rejections::RejectionAggregator;
 pub use socket::spawn;
 
-pub const COOKIE_NAME: &str = "agent_dash_session";
-pub const TOKEN_PREFIX: &str = "agt_";
+use dl_webcore::agent_access::CLIENT_IP_HEADER;
+pub use dl_webcore::agent_access::{AGENT_COOKIE as COOKIE_NAME, TOKEN_PREFIX};
 
 const COOKIE_DOMAIN: &str = "deutsche-deadlock-community.de";
 const LOGIN_ORIGIN: &str = "https://deutsche-deadlock-community.de";
-const CLIENT_IP_HEADER: &str = "x-ddc-client-ip";
 const SESSION_SECONDS: i64 = 45 * 60;
 const MAX_LIVE_SESSIONS: i64 = 8;
 const MAX_CODE_TTL_SECONDS: u32 = 60;

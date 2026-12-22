@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         web_cfg.dashboard_base.clone(),
         web_cfg.relay_token.clone(),
         web_cfg.twitch_token.clone(),
+        web_cfg.agent_validate_timeout,
     );
 
     // Tierlist :8771
@@ -72,7 +73,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("Public-Stats-Port binden: {stats_addr}"))?;
     tracing::info!(addr = %stats_addr, "Public-Stats gebunden");
-    let stats_server = axum::serve(stats_listener, dl_stats::router(stats));
+    let stats_server = axum::serve(
+        stats_listener,
+        dl_stats::router(stats).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
 
     // Master-Dashboard :8766 — Auth-Provider (Phase 9a). Stats/Tierlist
     // delegieren ihre Anmeldung hierher. Die internen Routen sind loopback-only,
@@ -80,7 +84,8 @@ async fn main() -> anyhow::Result<()> {
     let dashboard_cfg = dl_dashboard::DashboardConfig::from_env();
     let dashboard = dl_dashboard::DashboardApp::from_config(dashboard_cfg, central_pool.clone())
         .await
-        .context("Dashboard-App initialisieren")?;
+        .context("Dashboard-App initialisieren")?
+        .with_agent_issuer(dashboard.agent_issuer());
     let dashboard_host = dl_core::runtime_config::lookup("DASHBOARD_HOST")
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let dashboard_addr = format!("{dashboard_host}:{}", cfg.ports.dashboard);

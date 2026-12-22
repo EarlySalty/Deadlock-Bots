@@ -58,6 +58,8 @@ pub const RUNTIME_SPAN_RANGE: RangeInclusive<i64> = 1..=RUNTIME_SPAN_MAX as i64;
 pub const BROKER_SECONDS_RANGE: RangeInclusive<f64> = 0.001..=RUNTIME_SPAN_MAX as f64;
 pub const BRAIN_API_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 1..=120_000;
 pub const BRAIN_API_DEFAULT_TIMEOUT_MS: u64 = 65_000;
+pub const AGENT_ACCESS_VALIDATE_TIMEOUT_DEFAULT_MS: u64 = 3_000;
+pub const AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=30_000;
 pub const BROKER_IDEMPOTENCY_MAX_ENTRIES_RANGE: RangeInclusive<usize> = 1..=1_000_000;
 pub const BRAIN_DAILY_USER_LIMIT_RANGE: RangeInclusive<usize> = 1..=i64::MAX as usize;
 pub const BRAIN_DAILY_DEFAULT_USER_LIMIT: usize = 500;
@@ -273,6 +275,7 @@ section!(WebOptions {
     tierlist_host: IpAddr => "TIERLIST_PUBLIC_HOST",
     static_dir: PathBuf => "DL_STATIC_DIR",
     tierlist_refresh: bool => "DL_TIERLIST_REFRESH",
+    agent_validate_timeout_ms: u64 => "AGENT_ACCESS_VALIDATE_TIMEOUT_MS",
 });
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -386,6 +389,7 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
+    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
@@ -491,6 +495,10 @@ impl RuntimeConfig {
             .dashboard
             .repo_refresh_timeout_seconds
             .is_some_and(|seconds| !REPO_REFRESH_TIMEOUT_SECONDS_RANGE.contains(&seconds))
+            || self
+                .web
+                .agent_validate_timeout_ms
+                .is_some_and(|ms| !AGENT_ACCESS_VALIDATE_TIMEOUT_MS_RANGE.contains(&ms))
         {
             return Err(invalid());
         }
@@ -1168,12 +1176,21 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
+        assert_eq!(
+            super::AiOptions::default().brain_discord_build_publish_enabled,
+            None
+        );
+        assert_eq!(
+            config.runtime.ai.brain_discord_build_publish_enabled,
+            Some(true)
+        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
+            "runtime.ai.brain_discord_build_publish_enabled",
             "runtime.ai.brain_retrieval_url",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",

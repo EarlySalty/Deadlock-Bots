@@ -158,6 +158,7 @@ body::before {
 }
 .card-hd {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 20px;
@@ -492,6 +493,55 @@ body::before {
   padding: 60px;
   color: var(--danger);
 }
+.agent-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 24px;
+  padding: 16px 20px;
+  background: linear-gradient(160deg, rgba(16,38,53,.96), rgba(10,30,42,.96));
+  border: 1px solid rgba(255,122,24,.42);
+  border-radius: var(--r);
+  color: var(--text-primary);
+}
+.agent-notice[hidden],
+.main.agent-refused .tabs,
+.main.agent-refused .tab-content {
+  display: none;
+}
+.agent-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agent-notice-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--warning);
+}
+.agent-notice-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, var(--primary), var(--accent));
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .nav { padding: 0 16px; }
+  .main { padding: 20px 14px 60px; }
+  .card { padding: 18px; }
+  .agent-notice-link { width: 100%; }
+}
 
 /* ── Tab Content ── */
 .tab-content { display: none; }
@@ -578,6 +628,14 @@ body::before {
 </nav>
 
 <main class="main">
+
+  <section id="agentNotice" class="agent-notice" role="alert" hidden>
+    <div class="agent-notice-text">
+      <strong class="agent-notice-title">Agenten-Sitzung</strong>
+      <span id="agentNoticeMessage"></span>
+    </div>
+    <a class="agent-notice-link" href="https://deutsche-deadlock-community.de/agent-login">Agenten-Sitzung beenden</a>
+  </section>
 
   <!-- Tab Navigation -->
   <div class="tabs" id="tabNav">
@@ -696,6 +754,120 @@ function _escHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+async function readAgentRejection(response) {
+  if (response.ok) return null;
+  const readable = typeof response.clone === 'function' ? response.clone() : response;
+  const body = await readable.json().catch(() => null);
+  if (!body || !String(body.error || '').startsWith('agent_')) return null;
+  const message = String(body.message || body.detail || '').trim();
+  if (!message) return null;
+  const err = new Error(message);
+  err.isAgentRejection = true;
+  err.agentError = String(body.error);
+  err.agentStatus = response.status;
+  return err;
+}
+
+async function fetchStatsJson(url) {
+  const response = await fetch(url, { credentials: 'same-origin' });
+  if (!response.ok) {
+    const rejection = await readAgentRejection(response);
+    if (rejection) throw rejection;
+    throw new Error('HTTP ' + response.status);
+  }
+  return response.json();
+}
+
+const agentFailures = new Map();
+const agentRetryTimers = new Map();
+let agentSessionEnded = false;
+let lastUpdatedText = '';
+
+function stopAgentRetry(key) {
+  const entry = agentRetryTimers.get(key);
+  if (entry && entry.timer) clearTimeout(entry.timer);
+  agentRetryTimers.delete(key);
+}
+
+function stopAllAgentRetries() {
+  for (const key of [...agentRetryTimers.keys()]) stopAgentRetry(key);
+}
+
+function scheduleAgentRetry(key, task) {
+  if (agentSessionEnded) return;
+  const existing = agentRetryTimers.get(key);
+  if (existing && existing.timer) clearTimeout(existing.timer);
+  const nextDelay = existing ? Math.min(existing.delayMs * 2, 300000) : 5000;
+  const entry = { timer: null, delayMs: nextDelay };
+  entry.timer = setTimeout(async () => {
+    entry.timer = null;
+    try {
+      await task();
+    } catch (error) {
+      console.error('Agent retry failed:', error);
+    }
+    if (agentRetryTimers.get(key) === entry && !entry.timer) scheduleAgentRetry(key, task);
+  }, nextDelay);
+  agentRetryTimers.set(key, entry);
+}
+
+async function loadTogether(requests) {
+  const results = await Promise.allSettled(requests);
+  const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  if (failed.length) throw failed.find(error => error && error.isAgentRejection) || failed[0];
+  return results.map(result => result.value);
+}
+
+function syncAgentNotice() {
+  const notice = document.getElementById('agentNotice');
+  const message = document.getElementById('agentNoticeMessage');
+  const updated = document.getElementById('lastUpdated');
+  const main = document.querySelector('.main');
+  const hasFailure = agentFailures.size > 0;
+  if (notice && message) {
+    if (hasFailure) {
+      const active = [...agentFailures.values()].pop();
+      message.textContent = active.message;
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+    }
+  }
+  if (updated) {
+    if (hasFailure) {
+      updated.textContent = 'Agenten-Sitzung';
+    } else if (lastUpdatedText) {
+      updated.textContent = lastUpdatedText;
+    }
+  }
+  if (main) {
+    main.classList.toggle('agent-refused', !globalTimeline.generated_at && agentFailures.has('core'));
+  }
+}
+
+function recordAgentFailure(key, error, retryTask) {
+  if (!error || !error.isAgentRejection) return;
+  const invalid = error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
+  const unavailable = error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
+  agentFailures.set(key, error);
+  if (invalid) {
+    agentSessionEnded = true;
+    stopAllAgentRetries();
+  } else if (unavailable && typeof retryTask === 'function') {
+    scheduleAgentRetry(key, retryTask);
+  } else {
+    stopAgentRetry(key);
+  }
+  syncAgentNotice();
+}
+
+function clearAgentFailure(key) {
+  stopAgentRetry(key);
+  if (agentFailures.delete(key)) {
+    syncAgentNotice();
+  }
+}
+
 let timelineChart = null;
 let donutChart = null;
 let weeklyChart = null;
@@ -750,12 +922,19 @@ function setMetric(metric) {
 // ── Voice History ─────────────────────────────────────────────────────────────
 async function loadVoiceHistory() {
   try {
-    const data = await fetch(`/api/voice-history?range=14&mode=${currentVoiceMode}`).then(r => r.json());
+    const data = await fetchStatsJson(`/api/voice-history?range=14&mode=${currentVoiceMode}`);
+    clearAgentFailure('voice');
     globalVoiceHistory = data;
     renderVoiceChart();
     renderVoiceSummary();
   } catch (e) {
-    console.error('Failed to load voice history:', e);
+    if (e && e.isAgentRejection) {
+      recordAgentFailure('voice', e, loadVoiceHistory);
+      const summary = document.getElementById('voiceSummary');
+      if (summary) summary.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
+    } else {
+      console.error('Failed to load voice history:', e);
+    }
   }
 }
 
@@ -825,17 +1004,23 @@ function renderVoiceSummary() {
 // ── Load All Data ──────────────────────────────────────────────────────────────
 async function loadAllData() {
   try {
-    const [tl, dist] = await Promise.all([
-      fetch(`/api/timeline?metric=${currentMetric}`).then(r => r.json()),
-      fetch('/api/rank-distribution').then(r => r.json())
+    const [tl, dist] = await loadTogether([
+      fetchStatsJson(`/api/timeline?metric=${currentMetric}`),
+      fetchStatsJson('/api/rank-distribution')
     ]);
     globalTimeline = tl;
     globalDist = dist;
-    document.getElementById('lastUpdated').textContent = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
+    lastUpdatedText = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
+    clearAgentFailure('core');
+    syncAgentNotice();
     renderTimeline();
     renderDistribution();
   } catch (e) {
-    console.error('Failed to load data:', e);
+    if (e && e.isAgentRejection) {
+      recordAgentFailure('core', e, loadAllData);
+    } else {
+      console.error('Failed to load data:', e);
+    }
   }
 }
 
@@ -996,13 +1181,23 @@ function renderDistribution() {
 async function loadBestTimes() {
   const rank = document.getElementById('rankSelect').value;
   const grid = document.getElementById('bestTimesGrid');
-  if (!rank) { grid.innerHTML = '<div class="loading">Wähle einen Rang aus</div>'; return; }
+  if (!rank) {
+    clearAgentFailure('besttimes');
+    grid.innerHTML = '<div class="loading">Wähle einen Rang aus</div>';
+    return;
+  }
   grid.innerHTML = '<div class="loading">Lade...</div>';
   try {
-    const data = await fetch(`/api/best-times?rank=${rank}`).then(r => r.json());
+    const data = await fetchStatsJson(`/api/best-times?rank=${rank}`);
+    clearAgentFailure('besttimes');
     renderBestTimes(data, rank);
   } catch (e) {
-    grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
+    if (e && e.isAgentRejection) {
+      recordAgentFailure('besttimes', e, loadBestTimes);
+      grid.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
+    } else {
+      grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
+    }
   }
 }
 
