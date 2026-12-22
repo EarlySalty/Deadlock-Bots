@@ -348,7 +348,7 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
         return resp;
     }
     let names = load_names(app.pool()).await.unwrap_or_else(|err| {
-        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, IDs bleiben sichtbar");
+        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, Kanal- und Rollennamen fehlen in der Ansicht");
         DiscordNames::default()
     });
     let result = sqlx::query!(

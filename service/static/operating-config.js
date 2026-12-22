@@ -245,10 +245,13 @@
             fieldset.replaceChildren(); status.replaceChildren(); diffList.replaceChildren(); diffTitle.textContent = ''; diff.hidden = true;
             draftStatus.textContent = 'Keine ungespeicherten Änderungen'; reload.textContent = 'Stand neu laden'; submit.disabled = true;
         }
-        async function load(confirmDiscard) {
+        async function load(confirmDiscard, keepDraft = false) {
             if (state.busy || (confirmDiscard && state.dirty && !window.confirm('Ungespeicherte Änderungen wirklich verwerfen und den aktuellen Stand laden?'))) return;
             busy(true); error.textContent = ''; empty.hidden = true;
-            try { render(await fetchJSON(definition.endpoint, { cache: 'no-store' })); }
+            try {
+                const data = await fetchJSON(definition.endpoint, { cache: 'no-store' });
+                if (!(keepDraft && state.dirty)) render(data);
+            }
             catch (problem) {
                 const code = problem.agentStatus || problem.status;
                 const temporary = !code || code >= 500 || code === 408 || code === 429;
@@ -256,7 +259,7 @@
                 if (!temporary) discard();
                 error.textContent = state.loaded ? `Aktualisieren fehlgeschlagen. Du siehst den zuletzt geladenen Stand. ${reason}` : reason;
                 if (!state.loaded) count.textContent = 'Nicht geladen';
-                window.handleLoadError?.(definition.endpoint, problem, () => load(false));
+                window.handleLoadError?.(definition.endpoint, problem, () => load(false, true));
             }
             finally { busy(false); }
         }

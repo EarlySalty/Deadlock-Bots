@@ -8200,7 +8200,6 @@ async function loadCoNetwork() {
         coNetworkList.replaceChildren();
         coNetworkGenerated.textContent = '';
     }
-    coNetworkList.querySelector('.empty-state')?.remove();
     try {
         const data = await fetchJSON('/api/co-player-network?' + params.toString());
         if (sequence !== coNetworkSequence) return null;
