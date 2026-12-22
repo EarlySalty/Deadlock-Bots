@@ -447,7 +447,6 @@ async fn publication_states(pool: &PgPool, license: &str) -> anyhow::Result<()> 
 
 async fn seed_full(pool: &PgPool, license: &str) -> anyhow::Result<()> {
     let guild = id(GUILD);
-    publication_states(pool, license).await?;
     let mut voted = Vec::new();
     for (creator, name) in [
         (MEMBER, "hakenwurf-mitte"),
@@ -495,6 +494,7 @@ async fn seed_full(pool: &PgPool, license: &str) -> anyhow::Result<()> {
     projects::set_items(pool, next.id, next.revision, &open).await?;
     failed_jobs(pool, publication.id, open[0]).await?;
     closed_vote(pool, license).await?;
+    publication_states(pool, license).await?;
     decided_clips(pool, license).await
 }
 
