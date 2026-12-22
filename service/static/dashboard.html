@@ -4170,7 +4170,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         return authReady;
     }
-    async function fetchJSON(url, options = {}) {
+    async function fetchJSON(url, { trackAgentFailure = true, ...options } = {}) {
         const method = String(options.method || 'GET').toUpperCase();
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : '/api/auth/me';
@@ -4180,10 +4180,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
-                notifyAgentRejection(rejection, failureKey, retryTask);
+                if (trackAgentFailure || rejection.agentStatus === 401) notifyAgentRejection(rejection, failureKey, retryTask);
                 throw rejection;
             }
-            clearAgentRejection(failureKey);
+            if (trackAgentFailure) clearAgentRejection(failureKey);
             if (response.status === 401) {
                 const loginUrl = response.headers.get('X-Auth-Login');
                 if (loginUrl) {
@@ -4196,7 +4196,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const text = await response.text();
             throw new Error(text || response.statusText);
         }
-        clearAgentRejection(failureKey);
+        if (trackAgentFailure) clearAgentRejection(failureKey);
         return response.json();
     }
 
@@ -6125,11 +6125,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (!scrimBlockInitialized) applyScrimBlockSuggestion();
             renderScrims();
             if (scrimMessage && scrimMessage.classList.contains('error')) setScrimMessage('');
+            clearAgentRejection('/api/scrims:page');
             if (scrimUpdated) scrimUpdated.textContent = 'Liste aktualisiert';
         } catch (err) {
             setScrimMessage(err && err.isAgentRejection ? err.message : `Konnte Scrims nicht laden (${err.message || '-'})`, 'error');
             if (err && err.isAgentRejection && err.agentStatus === 503) {
-                scheduleAgentRetry('/api/scrims', loadScrims);
+                scheduleAgentRetry('/api/scrims:page', loadScrims);
             }
         }
     }
@@ -6394,7 +6395,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         hint.textContent = 'Mitglieder werden gesucht…';
         searchResults.appendChild(hint);
         try {
-            const data = await fetchJSON('/api/voice-history?search=' + encodeURIComponent(query));
+            const data = await fetchJSON('/api/voice-history?search=' + encodeURIComponent(query), { trackAgentFailure: false });
             if (sequence !== voiceSearchSequence) return;
             clearAgentRejection('/api/voice-history:search');
             searchResults.replaceChildren();
@@ -6420,6 +6421,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     if (voiceHistoryUser.value.trim() === query) return searchVoiceMembers();
                     clearAgentRejection('/api/voice-history:search');
                 });
+            } else {
+                clearAgentRejection('/api/voice-history:search');
             }
         }
     }
