@@ -34,6 +34,26 @@ pub fn discord_id_json(user_id: i64) -> Value {
     Value::String(user_id.to_string())
 }
 
+pub fn stringify_wide_integers(value: Value) -> Value {
+    const JS_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    match value {
+        Value::Number(number)
+            if number
+                .as_i64()
+                .is_some_and(|n| n.unsigned_abs() > JS_SAFE_INTEGER) =>
+        {
+            Value::String(number.to_string())
+        }
+        Value::Array(items) => items.into_iter().map(stringify_wide_integers).collect(),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, stringify_wide_integers(item)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 const STORED_NAMES: &str = r#"
     SELECT discord_id AS user_id,
            COALESCE(NULLIF(global_name, ''), NULLIF(username, '')) AS name,

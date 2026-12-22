@@ -2119,7 +2119,7 @@ async fn load_participants(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {
         .map(|row| {
             Ok(json!({
                 "id": row.try_get::<i64, _>("id")?,
-                "discord_id": row.try_get::<Option<i64>, _>("discord_id")?,
+                "discord_id": row.try_get::<Option<i64>, _>("discord_id")?.map(crate::names::discord_id_json),
                 "display_name": row.try_get::<String, _>("display_name")?,
                 "rank": row.try_get::<Option<String>, _>("rank")?,
                 "roles": row.try_get::<Option<String>, _>("roles")?,
@@ -2157,7 +2157,7 @@ async fn load_teams(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {
             "participant_id": row.try_get::<i64, _>("participant_id")?,
             "display_name": row.try_get::<String, _>("display_name")?,
             "rank": row.try_get::<Option<String>, _>("rank")?,
-            "discord_id": row.try_get::<Option<i64>, _>("discord_id")?,
+            "discord_id": row.try_get::<Option<i64>, _>("discord_id")?.map(crate::names::discord_id_json),
             "role": row.try_get::<Option<String>, _>("role")?,
             "is_captain": row.try_get::<bool, _>("is_captain")?,
             "is_bench": row.try_get::<bool, _>("is_bench")?,
@@ -2184,8 +2184,8 @@ async fn load_teams(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {
             "id": id,
             "name": row.try_get::<String, _>("name")?,
             "coach": row.try_get::<Option<String>, _>("coach")?,
-            "discord_role_id": row.try_get::<Option<i64>, _>("discord_role_id")?,
-            "discord_channel_id": row.try_get::<Option<i64>, _>("discord_channel_id")?,
+            "discord_role_id": row.try_get::<Option<i64>, _>("discord_role_id")?.map(crate::names::discord_id_json),
+            "discord_channel_id": row.try_get::<Option<i64>, _>("discord_channel_id")?.map(crate::names::discord_id_json),
             "members": members.remove(&id).unwrap_or_default(),
         }));
     }
@@ -2246,11 +2246,11 @@ fn match_json(row: sqlx::postgres::PgRow) -> DashboardDbResult<Value> {
             "lobby_code_source_user_id": row.try_get::<Option<String>, _>("lobby_code_source_user_id")?,
             "lobby_code_source_display_name": row.try_get::<Option<String>, _>("lobby_code_source_display_name")?,
             "lobby_code_updated_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("lobby_code_updated_at")?),
-            "lobby_code_message_ids": row.try_get::<Option<Value>, _>("lobby_code_message_ids")?.unwrap_or_else(|| json!({})),
-            "lobby_code_corrections": row.try_get::<Option<Value>, _>("lobby_code_corrections")?.unwrap_or_else(|| json!([])),
+            "lobby_code_message_ids": crate::names::stringify_wide_integers(row.try_get::<Option<Value>, _>("lobby_code_message_ids")?.unwrap_or_else(|| json!({}))),
+            "lobby_code_corrections": crate::names::stringify_wide_integers(row.try_get::<Option<Value>, _>("lobby_code_corrections")?.unwrap_or_else(|| json!([]))),
             "steam_match_id": row.try_get::<Option<i64>, _>("steam_match_id")?,
             "winner_team_id": row.try_get::<Option<i64>, _>("winner_team_id")?,
-            "coach_spectator_discord_id": row.try_get::<Option<i64>, _>("coach_spectator_discord_id")?,
+            "coach_spectator_discord_id": row.try_get::<Option<i64>, _>("coach_spectator_discord_id")?.map(crate::names::discord_id_json),
             "created_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("created_at")?),
         "updated_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("updated_at")?),
     }))

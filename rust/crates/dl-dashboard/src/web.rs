@@ -805,7 +805,7 @@ async fn auth_me(State(app): State<DashboardApp>, headers: HeaderMap) -> Respons
             "authenticated": true,
             "mode": "discord",
             "user": {
-                "id": session.user_id,
+                "id": session.user_id.to_string(),
                 "display_name": session.display_name,
                 "username": session.username,
             },
@@ -822,7 +822,7 @@ fn agent_me(agent: &AgentSession) -> Response {
         "authenticated": true,
         "mode": "agent",
         "user": {
-            "id": agent.discord_user_id(),
+            "id": agent.discord_user_id().to_string(),
             "display_name": agent.identity.display_name,
             "username": agent.identity.twitch_login,
         },
@@ -2469,7 +2469,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let me: Value = serde_json::from_str(&body).expect("json");
         assert_eq!(me["mode"], "agent");
-        assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID);
+        assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID.to_string());
         assert!(me.get("csrf_token").is_none());
 
         for path in [

@@ -481,7 +481,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = personal_groups.entry_or(&key, || {
-                    json!({ "label": label, "inviter_id": inviter_id, "invite_code": code2, "invite_url": url2, "count": 0 })
+                    json!({ "label": label, "inviter_id": inviter_id.map(crate::names::discord_id_json), "invite_code": code2, "invite_url": url2, "count": 0 })
                 });
                 Groups::bump(e);
                 fill_invite(e, &code, &url);
@@ -508,7 +508,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = bot_invite_groups.entry_or(&key, || {
-                    json!({ "label": label, "inviter_id": inviter_id, "invite_code": code2, "invite_url": url2, "count": 0 })
+                    json!({ "label": label, "inviter_id": inviter_id.map(crate::names::discord_id_json), "invite_code": code2, "invite_url": url2, "count": 0 })
                 });
                 Groups::bump(e);
             }
