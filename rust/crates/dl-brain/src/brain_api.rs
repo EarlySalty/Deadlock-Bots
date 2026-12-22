@@ -9,9 +9,9 @@ use brain_client::{
     BotTaskResult, ClientError, PublicAnswerResponse, Query, BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
-    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, TaskFailure, MAX_CHAT_LINES,
-    MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
-    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
+    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, TaskFailure,
+    BUILD_PUBLICATION_STATUS_QUESTION, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS,
+    MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
 use brain_contracts::invite::{
@@ -104,6 +104,67 @@ impl BrainApiAnswerer {
             images: Vec::new(),
             dialog: Vec::new(),
         })
+    }
+
+    async fn prepare_conversation(
+        &self,
+        request: &DiscordConversationRequest,
+    ) -> Result<(tokio::sync::SemaphorePermit<'_>, BotTaskRequest), BrainError> {
+        let permit = self
+            .admission
+            .acquire()
+            .await
+            .map_err(|_| backend_error())?;
+        let images = self
+            .images
+            .for_turn(request.user_id, &request.images, follows_up(&request.task))
+            .await?;
+        if crate::images::unusable_image_turn(
+            conversation_text(&request.task),
+            &request.images,
+            &images,
+        ) {
+            return Err(classified_backend_error("bild"));
+        }
+        let sequence = next_sequence(&self.sequence).ok_or_else(backend_error)?;
+        let task_request = BotTaskRequest {
+            contract_version: BOT_TASK_VERSION.to_owned(),
+            request_id: format!("{}-{sequence}", self.namespace),
+            identity: BotIdentity::Discord {
+                guild_id: request.guild_id,
+                channel_id: request.channel_id,
+                user_id: request.user_id,
+            },
+            task: BotTask::Conversation(conversation_task(&request.task, images)?),
+        };
+        Ok((permit, task_request))
+    }
+
+    async fn publish(
+        &self,
+        request: &DiscordConversationRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<ConversationReply, BrainError> {
+        let Ok(prepared) =
+            tokio::time::timeout_at(deadline, self.prepare_conversation(request)).await
+        else {
+            return Err(classified_backend_error("frist"));
+        };
+        let (_permit, task_request) = prepared?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(classified_backend_error("frist"));
+        }
+        let Ok(sent) = tokio::time::timeout_at(deadline, self.client.task(&task_request)).await
+        else {
+            tracing::warn!(klasse = "frist", "Build-Veröffentlichung ohne Antwort");
+            return Err(BrainError::PublishOutcomeUnknown);
+        };
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => return publication_error(error),
+        };
+        tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
+        project_conversation(response.result).map_err(|_| BrainError::PublishOutcomeUnknown)
     }
 
     async fn answer_ticket(
@@ -328,12 +389,14 @@ fn follows_up(task: &DiscordConversation) -> bool {
 fn conversation_text(task: &DiscordConversation) -> &str {
     match task {
         DiscordConversation::Concierge { question, .. }
+        | DiscordConversation::PublishBuild { question, .. }
         | DiscordConversation::Faq { question, .. } => question,
         DiscordConversation::PassiveHelp { message, .. }
         | DiscordConversation::VoiceHint { message } => message,
         DiscordConversation::InviteTurn { turn } => &turn.message,
         DiscordConversation::InviteHandled { check } => &check.request,
         DiscordConversation::InviteNotice { .. } => "",
+        DiscordConversation::BuildPublishStatus { .. } => BUILD_PUBLICATION_STATUS_QUESTION,
     }
 }
 
@@ -344,7 +407,9 @@ fn conversation_task(
     if !images.is_empty()
         && matches!(
             task,
-            DiscordConversation::VoiceHint { .. }
+            DiscordConversation::PublishBuild { .. }
+                | DiscordConversation::BuildPublishStatus { .. }
+                | DiscordConversation::VoiceHint { .. }
                 | DiscordConversation::InviteNotice { .. }
                 | DiscordConversation::InviteTurn { .. }
                 | DiscordConversation::InviteHandled { .. }
@@ -363,6 +428,25 @@ fn conversation_task(
             readable_channel_ids: bounded_readable(readable_channel_ids),
             member_facts: Vec::new(),
             images,
+            publish_origin: None,
+        },
+        DiscordConversation::PublishBuild {
+            question, origin, ..
+        } => ConversationTask::DiscordConcierge {
+            question: question.clone(),
+            history: Vec::new(),
+            readable_channel_ids: BTreeSet::from([origin.channel_id]),
+            member_facts: Vec::new(),
+            images: Vec::new(),
+            publish_origin: Some(*origin),
+        },
+        DiscordConversation::BuildPublishStatus { origin } => ConversationTask::DiscordConcierge {
+            question: BUILD_PUBLICATION_STATUS_QUESTION.to_owned(),
+            history: Vec::new(),
+            readable_channel_ids: BTreeSet::from([origin.channel_id]),
+            member_facts: Vec::new(),
+            images: Vec::new(),
+            publish_origin: Some(*origin),
         },
         DiscordConversation::Faq {
             question,
@@ -423,9 +507,23 @@ fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
 fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, BrainError> {
     match result {
         BotTaskResult::Conversation {
-            reply: BotReply::Answered { text, actions, .. },
+            reply:
+                BotReply::Answered {
+                    text,
+                    actions,
+                    signals,
+                    ..
+                },
             ..
-        } if !text.trim().is_empty() => Ok(ConversationReply::Answered { text, actions }),
+        } if !text.trim().is_empty() => match signals.as_slice() {
+            [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
+                Ok(ConversationReply::BuildPublication {
+                    text,
+                    update: *update,
+                })
+            }
+            _ => Ok(ConversationReply::Answered { text, actions }),
+        },
         BotTaskResult::Conversation {
             reply:
                 BotReply::Delivered {
@@ -488,6 +586,42 @@ fn next_sequence(counter: &AtomicU64) -> Option<u64> {
 fn classified_backend_error(class: &'static str) -> BrainError {
     tracing::warn!(klasse = class, "Brain-Anfrage fehlgeschlagen");
     backend_error()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishFailure {
+    Refused,
+    NotSent,
+    OutcomeUnknown,
+}
+
+fn publish_failure(error: &ClientError) -> PublishFailure {
+    match error {
+        ClientError::InvalidBaseUrl | ClientError::InvalidToken | ClientError::InvalidQuery(_) => {
+            PublishFailure::NotSent
+        }
+        ClientError::Http(transport) if transport.is_connect() => PublishFailure::NotSent,
+        ClientError::HttpStatus { status, .. } => match status.as_u16() {
+            401 | 429 => PublishFailure::NotSent,
+            400 | 403 | 413 => PublishFailure::Refused,
+            _ => PublishFailure::OutcomeUnknown,
+        },
+        ClientError::Http(_)
+        | ClientError::Contract(_)
+        | ClientError::InvalidResponse
+        | ClientError::ResponseTooLarge
+        | ClientError::BodyRead(_) => PublishFailure::OutcomeUnknown,
+    }
+}
+
+fn publication_error(error: ClientError) -> Result<ConversationReply, BrainError> {
+    let failure = publish_failure(&error);
+    let backend = client_error(error);
+    match failure {
+        PublishFailure::Refused => Ok(ConversationReply::Rejected),
+        PublishFailure::NotSent => Err(backend),
+        PublishFailure::OutcomeUnknown => Err(BrainError::PublishOutcomeUnknown),
+    }
 }
 
 fn client_error(error: ClientError) -> BrainError {
@@ -659,34 +793,11 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         request: &DiscordConversationRequest,
     ) -> Result<ConversationReply, BrainError> {
+        if let DiscordConversation::PublishBuild { deadline, .. } = &request.task {
+            return self.publish(request, *deadline).await;
+        }
         tokio::time::timeout(self.timeout, async {
-            let _permit = self
-                .admission
-                .acquire()
-                .await
-                .map_err(|_| backend_error())?;
-            let images = self
-                .images
-                .for_turn(request.user_id, &request.images, follows_up(&request.task))
-                .await?;
-            if crate::images::unusable_image_turn(
-                conversation_text(&request.task),
-                &request.images,
-                &images,
-            ) {
-                return Err(classified_backend_error("bild"));
-            }
-            let sequence = next_sequence(&self.sequence).ok_or_else(backend_error)?;
-            let task_request = BotTaskRequest {
-                contract_version: BOT_TASK_VERSION.to_owned(),
-                request_id: format!("{}-{sequence}", self.namespace),
-                identity: BotIdentity::Discord {
-                    guild_id: request.guild_id,
-                    channel_id: request.channel_id,
-                    user_id: request.user_id,
-                },
-                task: BotTask::Conversation(conversation_task(&request.task, images)?),
-            };
+            let (_permit, task_request) = self.prepare_conversation(request).await?;
             let response = self
                 .client
                 .task(&task_request)
@@ -1112,6 +1223,8 @@ mod tests {
                 task: BotTask::Conversation(conversation_task(task, Vec::new()).expect("Aufgabe")),
             };
             assert_eq!(request.validate(), Ok(()));
+            let wire = serde_json::to_value(&request).expect("Gesprächsaufgabe");
+            assert!(wire["task"].get("publish_origin").is_none());
         }
         let Ok(ConversationTask::DiscordConcierge { history, .. }) =
             conversation_task(&tasks[0], Vec::new())
@@ -1697,6 +1810,30 @@ mod tests {
         assert_eq!(
             listener.accept().expect_err("Keine HTTP-Anfrage").kind(),
             std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn publish_status_codes_separate_refused_not_sent_and_unknown() {
+        for (status, expected) in [
+            (400, PublishFailure::Refused),
+            (403, PublishFailure::Refused),
+            (413, PublishFailure::Refused),
+            (401, PublishFailure::NotSent),
+            (429, PublishFailure::NotSent),
+            (404, PublishFailure::OutcomeUnknown),
+            (500, PublishFailure::OutcomeUnknown),
+            (503, PublishFailure::OutcomeUnknown),
+        ] {
+            let error = ClientError::HttpStatus {
+                status: status.try_into().expect("Teststatus"),
+                body: "http_error".into(),
+            };
+            assert_eq!(publish_failure(&error), expected, "{status}");
+        }
+        assert_eq!(
+            publish_failure(&ClientError::InvalidResponse),
+            PublishFailure::OutcomeUnknown
         );
     }
 
