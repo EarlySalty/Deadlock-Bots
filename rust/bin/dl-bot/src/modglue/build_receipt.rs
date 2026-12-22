@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const ATTEMPT_BUDGET: Duration = Duration::from_secs(12);
+const DB_STEP_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, sqlx::FromRow)]
 struct Receipt {
@@ -72,6 +73,14 @@ fn origin_digest(content: &str) -> Vec<u8> {
     Sha256::digest(content.as_bytes()).to_vec()
 }
 
+async fn within_db_budget<T>(
+    step: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    tokio::time::timeout(DB_STEP_BUDGET, step)
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+}
+
 pub(super) async fn enqueue(
     pool: &PgPool,
     event: &MessageEvent,
@@ -114,10 +123,7 @@ pub(super) async fn enqueue(
         .await?;
         tx.commit().await
     };
-    tokio::time::timeout(Duration::from_secs(2), write)
-        .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)??;
-    Ok(())
+    within_db_budget(write).await
 }
 
 async fn claim(pool: &PgPool) -> Result<Option<Receipt>, sqlx::Error> {
@@ -425,9 +431,7 @@ pub(crate) fn spawn(
         loop {
             ticks.tick().await;
             if tokio::time::Instant::now() >= cleanup {
-                if let Ok(Err(error)) =
-                    tokio::time::timeout(Duration::from_secs(2), prune(&pool)).await
-                {
+                if let Err(error) = within_db_budget(prune(&pool)).await {
                     tracing::warn!(%error, "could not prune expired Brain build acknowledgements");
                 }
                 cleanup = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -435,13 +439,13 @@ pub(crate) fn spawn(
             let Some(handler) = active else {
                 continue;
             };
-            let receipt = match tokio::time::timeout(Duration::from_secs(2), claim(&pool)).await {
-                Ok(Ok(Some(row))) => row,
-                Ok(Err(error)) => {
+            let receipt = match within_db_budget(claim(&pool)).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
                     tracing::warn!(%error, "could not claim Brain build acknowledgement");
                     continue;
                 }
-                _ => continue,
             };
             let port = DiscordReceiptPort {
                 handler,
@@ -451,9 +455,7 @@ pub(crate) fn spawn(
             if let Ok(Ok(()) | Err(Next::Discard)) =
                 tokio::time::timeout(ATTEMPT_BUDGET, advance(&port, &receipt)).await
             {
-                if let Ok(Err(error)) =
-                    tokio::time::timeout(Duration::from_secs(2), discard(&pool, &receipt)).await
-                {
+                if let Err(error) = within_db_budget(discard(&pool, &receipt)).await {
                     tracing::warn!(%error, "could not remove closed Brain build acknowledgement");
                 }
             }
