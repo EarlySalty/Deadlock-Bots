@@ -3952,6 +3952,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     const agentRetryTimers = new Map();
     let lastAuthInfo = null;
     let agentInvalidMessage = null;
+    let agentRefusalSeen = false;
 
     function agentFailureKey(url) {
         return String(url || '').split(/[?#]/)[0] || String(url || '');
@@ -4065,20 +4066,36 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
     }
 
+    function showAgentHeaderMessage(message) {
+        if (authUserLabel) authUserLabel.textContent = message;
+        if (authLoginLink) authLoginLink.style.display = 'none';
+        if (authLogoutLink) authLogoutLink.style.display = 'none';
+        if (authAgentExitLink) {
+            authAgentExitLink.href = AGENT_EXIT_URL;
+            authAgentExitLink.style.display = 'inline-flex';
+        }
+    }
+
+    function retryUnknownAuth() {
+        if (agentRetryTimers.has('/api/auth/me')) return;
+        scheduleAgentRetry('/api/auth/me', () => ensureAuth(true).catch(() => {}));
+    }
+
     function syncAgentHeader() {
         const activeMessage = agentInvalidMessage
             || (agentFailures.size > 0 ? [...agentFailures.values()].pop().message : null);
         if (activeMessage) {
-            if (authUserLabel) authUserLabel.textContent = activeMessage;
-            if (authLoginLink) authLoginLink.style.display = 'none';
-            if (authLogoutLink) authLogoutLink.style.display = 'none';
-            if (authAgentExitLink) {
-                authAgentExitLink.href = AGENT_EXIT_URL;
-                authAgentExitLink.style.display = 'inline-flex';
-            }
+            showAgentHeaderMessage(activeMessage);
             return;
         }
-        applyAuthHeader(lastAuthInfo || {});
+        if (lastAuthInfo) {
+            applyAuthHeader(lastAuthInfo);
+            return;
+        }
+        if (agentRefusalSeen) {
+            showAgentHeaderMessage('Anmeldung noch nicht geprüft');
+            retryUnknownAuth();
+        }
     }
 
     function clearAgentRejection(key) {
@@ -4092,6 +4109,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function notifyAgentRejection(error, key = null, retryTask = null) {
         if (!error || !error.isAgentRejection) return;
+        agentRefusalSeen = true;
         const invalid = error.agentStatus === 401 || error.agentError === 'agent_session_invalid';
         const unavailable = error.agentStatus === 503 || error.agentError === 'agent_session_unavailable';
         const normalizedKey = key ? agentFailureKey(key) : null;
@@ -4188,6 +4206,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     throw rejection;
                 }
                 if (!response.ok) {
+                    if (response.status === 401) lastAuthInfo = {};
                     settleAgentRejection('/api/auth/me', response.status);
                     throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
                 }
@@ -9198,7 +9217,9 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     clearReactionRoleForm();
 
     ensureAuth().catch(error => {
-        if (!(error && error.isAgentRejection)) {
+        if (agentRefusalSeen && !lastAuthInfo) {
+            syncAgentHeader();
+        } else if (!(error && error.isAgentRejection)) {
             authUserLabel.textContent = error.message;
             authLoginLink.style.display = 'inline-flex';
         }
