@@ -1534,7 +1534,7 @@
         }
         .scrim-manual-card .scrim-form {
             display: grid;
-            grid-template-columns: 1fr 1fr;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
         }
         .scrim-form-label {
             color: var(--muted);
@@ -1551,10 +1551,10 @@
             align-items: center;
         }
         .scrim-slot-row {
-            grid-template-columns: minmax(90px, 1fr) minmax(105px, 1fr) minmax(105px, 1fr) auto;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
         }
         .scrim-block-match-row {
-            grid-template-columns: 1fr 1fr auto;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
             padding: 0.75rem 0;
             border-top: 1px solid var(--line);
         }
@@ -1566,6 +1566,15 @@
         }
         .scrim-small-button {
             width: auto;
+        }
+        .scrim-preset-editor {
+            display: grid;
+            gap: 14px;
+        }
+        .cell-actions, .brain-map-toolbar > div {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
         }
         .scrim-note {
             min-height: 60px;
@@ -2490,8 +2499,6 @@
                 display: none;
             }
             .brain-map-toolbar > div {
-                display: flex;
-                gap: 5px;
                 margin-left: auto;
             }
             .brain-map-results-panel {
@@ -2858,6 +2865,7 @@
                             <button class="namespace scrim-small-button" type="button" id="scrim-preset-apply">Zeitfenster übernehmen</button>
                         </div>
                         <details class="group"><summary>Zeitvorlagen bearbeiten</summary>
+                        <div class="scrim-preset-editor">
                         <button class="namespace scrim-small-button" type="button" id="scrim-preset-new">Neue Zeitvorlage</button>
                         <label>
                             Name der Zeitvorlage
@@ -2868,6 +2876,7 @@
                             <button class="namespace scrim-small-button" type="button" id="scrim-preset-add-slot">Zeitfenster hinzufügen</button>
                             <button class="namespace scrim-small-button" type="button" id="scrim-preset-save">Zeitvorlage speichern</button>
                             <button class="namespace scrim-small-button" type="button" id="scrim-preset-delete">Zeitvorlage löschen</button>
+                        </div>
                         </div>
                         </details>
                         <div class="scrim-form-label">Gemeinsame Zeitfenster</div>
@@ -4791,7 +4800,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             editBtn.type = 'button';
             editBtn.className = 'secondary';
             editBtn.textContent = 'Bearbeiten';
-            actionTd.appendChild(editBtn);
+            const cellActions = document.createElement('div');
+            cellActions.className = 'cell-actions';
+            actionTd.appendChild(cellActions);
+            cellActions.appendChild(editBtn);
             const deleteBtn = document.createElement('button');
             deleteBtn.type = 'button';
             deleteBtn.className = 'secondary';
@@ -4800,7 +4812,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 event.stopPropagation();
                 deleteReactionRole(mapping.id);
             });
-            actionTd.appendChild(deleteBtn);
+            cellActions.appendChild(deleteBtn);
             tr.appendChild(actionTd);
             tr.addEventListener('click', () => {
                 fillReactionRoleForm(mapping);

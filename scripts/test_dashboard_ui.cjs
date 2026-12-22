@@ -316,7 +316,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const roleCells=[...$('reaction-role-rows').rows].map(row=>row.cells[0].textContent);
     assert.equal(new Set(roleCells).size,2,'two mappings in one channel are distinguishable');assert.match(roleCells[0],/#regeln.*1500000000000000001/);
     let question='';window.confirm=text=>{question=text;return false;};
-    $('reaction-role-rows').rows[1].cells[6].lastElementChild.click();
+    $('reaction-role-rows').rows[1].cells[6].querySelector('button:last-child').click();
     for(const part of ['#regeln','1500000000000000002','✅','Mitglied']) assert.ok(question.includes(part),'delete question names '+part);
     reactionRoles=[];await tab('deadlock');
     assert.match($('reaction-role-rows').textContent,/Noch keine Zuordnung/);
