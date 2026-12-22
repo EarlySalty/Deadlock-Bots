@@ -1130,6 +1130,7 @@
             background: var(--surface-hover);
         }
         .attention-list strong {
+            flex: none;
             min-width: 2ch;
             color: var(--brass-bright);
             font-size: 1.25rem;
@@ -7487,7 +7488,7 @@ function renderMemberSourceAnalytics(data) {
         (analytics.personal_breakdown || []).slice(0, 8),
         'Keine persönlichen Einladungen im Zeitraum.',
         (row) => ({
-            label: row.label || 'Sonstige Invite-Links',
+            label: row.label || 'Sonstige Einladungslinks',
             count: Number(row.count || 0),
         }),
     );

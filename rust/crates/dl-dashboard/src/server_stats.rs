@@ -368,7 +368,7 @@ fn build_member_sources(data: SourceData) -> Value {
     );
     public_groups.entry_or(
         "other",
-        || json!({ "kind": "other", "label": "Public (Sonstige)", "count": 0 }),
+        || json!({ "kind": "other", "label": "Sonstige öffentliche Beitritte", "count": 0 }),
     );
     let mut website_groups = Groups::default();
     let mut twitch_groups = Groups::default();
@@ -401,7 +401,7 @@ fn build_member_sources(data: SourceData) -> Value {
                     let e = public_groups.entry_or(&key, || {
                         json!({
                             "kind": "vanity",
-                            "label": code2.as_deref().map(|c| format!("discord.gg/{c}")).unwrap_or_else(|| "Vanity-Link".to_string()),
+                            "label": code2.as_deref().map(|c| format!("discord.gg/{c}")).unwrap_or_else(|| "Server-Link".to_string()),
                             "invite_code": code2,
                             "invite_url": url2,
                             "count": 0,
@@ -439,7 +439,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 let label = c
                     .twitch_login
                     .clone()
-                    .or_else(|| code.as_ref().map(|c| format!("Invite {c}")))
+                    .or_else(|| code.as_ref().map(|c| format!("Einladung {c}")))
                     .unwrap_or_else(|| "Unbekannt".to_string());
                 let (login2, code2, url2) = (c.twitch_login.clone(), code.clone(), url.clone());
                 let e = twitch_groups.entry_or(&key, || {
@@ -457,7 +457,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 let known = code
                     .as_deref()
                     .filter(|c| c.eq_ignore_ascii_case("xmnqmbuz7z"))
-                    .map(|_| "In-Game (Build Publisher)".to_string());
+                    .map(|_| "Im Spiel (Build-Publisher)".to_string());
                 let (key, label) = if let Some(k) = known {
                     (
                         format!("known:{}", code.as_deref().unwrap_or("").to_lowercase()),
@@ -480,10 +480,10 @@ fn build_member_sources(data: SourceData) -> Value {
                 } else if let Some(cd) = &code {
                     (
                         format!("code:{}", cd.to_lowercase()),
-                        format!("Invite {cd}"),
+                        format!("Einladung {cd}"),
                     )
                 } else {
-                    ("other".to_string(), "Sonstige Invite-Links".to_string())
+                    ("other".to_string(), "Sonstige Einladungslinks".to_string())
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = personal_groups.entry_or(&key, || {
@@ -510,7 +510,7 @@ fn build_member_sources(data: SourceData) -> Value {
                         inviter_name.clone(),
                     )
                 } else {
-                    ("bot_other".to_string(), "Bot Invite".to_string())
+                    ("bot_other".to_string(), "Bot-Einladung".to_string())
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = bot_invite_groups.entry_or(&key, || {
@@ -586,8 +586,8 @@ fn build_member_sources(data: SourceData) -> Value {
             "pretracking": count("pretracking"), "unknown": count("unknown"),
         },
         "bucket_labels": {
-            "public": "Public", "website": "Website", "twitch": "Twitch",
-            "personal": "Persönlich", "bot_invite": "Bot Invites",
+            "public": "Server entdecken", "website": "Website", "twitch": "Twitch",
+            "personal": "Persönlich", "bot_invite": "Bot-Einladungen",
             "pretracking": "Vor Tracking", "unknown": "Unbekannt",
         },
         "public_breakdown": public_breakdown,
@@ -668,7 +668,7 @@ async fn fetch_public_links(app: &DashboardApp, guild: Option<i64>) -> Vec<Value
             "guild_id": data.get("guild_id").and_then(Value::as_str),
             "guild_name": data.get("name"),
             "type": "vanity",
-            "label": "Vanity-Link",
+            "label": "Server-Link",
             "code": code,
             "url": format!("https://discord.gg/{code}"),
         })],

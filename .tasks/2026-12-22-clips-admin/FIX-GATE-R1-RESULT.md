@@ -20,8 +20,8 @@ Members (17): 9 tables in the markup, 8 built by script (2 of them by the insigh
 
 ### D: Discord IDs as strings
 Search: `_id` fields in `json!` and serialised rows in `rust/crates/dl-dashboard/src`.
-Members: invite groups (`server_stats.rs`, both), session and agent user id (`web.rs`), audit actor and target (`audit.rs`, `Snowflake`), analytics, names, scrims, reaction roles. All send strings.
-Exempt: `build_id`, `hero_id`, `clone_build_id`, `origin_build_id` in `deadlock.rs` are not Discord IDs and stay far below 2^53.
+Members (43 fields): analytics 13, scrims 13, reaction roles 4, `server_stats.rs` 4, `web.rs` 4, audit 3 (`Snowflake`), names 1, insights 1. All send strings.
+Exempt: team, match, participant, request, preset, batch, snapshot and row ids of the database, build and hero ids, Steam match and Twitch user ids. They are not Discord IDs. `PersistedSession.user_id` is stored server side and never sent to the browser.
 
 ### E: pollers and retry
 Search: `setInterval`, `createPoller`, `scheduleAgentRetry` in `service/static`.
@@ -29,21 +29,23 @@ Members (7 pollers): attention, clips, voice history, co-players (tab bound, now
 
 ### F: status text says what happened
 Search: status formatters and status maps, plus every value written by `dl-community/src/retention.rs`.
-Members: DM status (fixed, blocked and failed are no longer "Ja"), `SCRIM_STATUS_LABELS` (already correct).
+Members (5): DM status (fixed, blocked and failed are no longer "Ja"); `LEAVE_DELIVERY`, `SCRIM_STATUS_LABELS`, `deadlockBuildStatusMeta`, `reactionRoleStatus` (already correct).
 
 ### G: gaps and readable selects
 Search: flex and grid rules that exist only in a media query, blocks in `details.group` (8), cells with two buttons.
-Fixed: `.scrim-slot-row`, `.scrim-block-match-row`, `.scrim-manual-card .scrim-form` (selects at least 180 px), `.scrim-preset-editor` (gap), `.cell-actions` and `.brain-map-toolbar > div` (gap at every width), reaction role cell buttons, match action grid (stacks when narrow).
+Members: 8 fixed rules, 2 exempt rules, 8 `details.group` blocks checked.
+Fixed: `.scrim-slot-row`, `.scrim-block-match-row`, `.scrim-manual-card .scrim-form` (selects at least 180 px), `.scrim-preset-editor` (gap), `.cell-actions` and `.brain-map-toolbar > div` (gap at every width), reaction role cell buttons, match action grid (stacks when narrow). Found in the browser afterwards: the attention count shrank at 390 px and touched its text (`.attention-list strong`, now `flex: none`; no other `min-width` in `ch` exists).
 Exempt: `.nav-menu.open` is mobile only; `.stack-table td[data-label]` has a gap; the remaining rules without a gap hold no neighbouring controls; the other `details.group` blocks already have gaps.
 
 ### H: German texts without internals
 Search: raw `error` / `detail` / `message` / `kind` / `revision` values put into the page, English fallback labels.
-Fixed: 4xx and 503 bodies, import kind codes, knowledge status hash, snapshot and revision, scrim channel ids, audit field and action names, brain source and reason codes, operating config hint, chart wording, retention text, fallback label `User <id>` to `Mitglied <id>` (names, analytics, invite groups, session name).
+Members (15 fixed, 8 exempt groups).
+Fixed: 4xx and 503 bodies, import kind codes, knowledge status hash, snapshot and revision, scrim channel ids, audit field and action names, brain source and reason codes, operating config hint, chart wording, retention text, fallback label `User <id>` to `Mitglied <id>` (names, analytics, invite groups, session name), English member source labels (`Public`, `Invite <code>`, `Bot Invite`, `Invite-Links`, `Build Publisher`, `Vanity-Link`), now worded like the page (`Einladung`, `Server-Link`, `Server entdecken`).
 Exempt: entity numbers (match, team, build, hero) inform the reader; `Discord-ID` / `Mitglied <id>` is the only handle for unnamed members; audit keeps `name (id)` because the filters take IDs; file paths in the code map are content; `Aktiv: <model>` is information; chat messages are user text; server errors from `dl-core` and repo refresh are German; internal routes are not shown in the dashboard.
 
 ### I: sections appear complete
 Search: placeholder words in the overview and clips tab.
-Members: attention list, figures, clip counts, attention time. All fixed: one loading state per section, the time belongs to its list.
+Members (4): attention list, figures, clip counts, attention time. All fixed: one loading state per section, the time belongs to its list.
 Exempt: `Noch nicht geladen` stamps on other tabs are outside this class.
 
 ### J: fonts
@@ -66,14 +68,14 @@ Search: font tokens and `@font-face` in `D` and `activity_stats.html`. Barlow Co
 
 ## Browser check (T3 preview, test data)
 
-All 10 tabs measured at 390, 768, 1280 and 1440 px: no sideways scroll, no touching controls, no cut text. The clips tab was checked with numbers added by a local proxy, because the preview fixture has no clips endpoint.
+All 10 tabs measured at 390, 768, 1280 and 1440 px: no sideways scroll, no touching controls, no cut text. The last run compared text rectangles; the only contacts left are words of one sentence in separate elements. Overview screenshots at 390 and 1280, brain and audit at 390. A local proxy supplied clips, brain and audit data in the server shapes, because the preview fixture lacks or predates them.
 
 Accepted:
 - `.reload` text buttons pull 1rem to the left (existing rule); at 390 px the transparent hover box ends 4 px outside the screen, the text is fully visible.
 - The save bar in Einstellungen is sticky and lies over content while scrolling (existing behaviour).
 - The sidebar list has a 2 px gap.
 - Hidden table heads of stacked tables are clipped on purpose.
-- `undefined` as audit time and `Ohne Begründung (NaN)` in the brain tab come from the preview fixture, which uses older data shapes than the server sends (`AuditEntry.occurred_at`, `ReasonAgg`).
+- The preview fixture alone shows `undefined` as audit time and `Ohne Begründung (NaN)`, because it predates `AuditEntry.occurred_at` and `ReasonAgg`; with server shapes both render correctly.
 
 ## Open points
 
