@@ -265,6 +265,17 @@ fn id(value: u64) -> i64 {
     i64::try_from(value).unwrap_or_default()
 }
 
+fn clip_title(name: &str) -> Option<&'static str> {
+    match name {
+        "riskanter-sprung" => Some("Riskanter Sprung vom Dach direkt in den Teamfight"),
+        "hakenwurf-mitte" => Some("Hakenwurf durch die Mitte"),
+        "stummer-clip" => Some("Vier gegen einen am Patron"),
+        "zipline-ambush" => Some("Hinterhalt an der Zipline"),
+        "neuer-upload" => Some("Letzte Sekunde, letzter Schuss"),
+        _ => None,
+    }
+}
+
 async fn clip(
     pool: &PgPool,
     creator: u64,
@@ -290,6 +301,9 @@ async fn clip(
         },
     )
     .await?;
+    if let Some(title) = clip_title(name) {
+        clips::set_title(pool, clip_id, title).await?;
+    }
     if state != ClipState::Processing {
         let facts = MediaFacts {
             width: 1920,
@@ -707,6 +721,134 @@ mod session_tests {
         );
         for invalid in ["", "a1", "not-a-hex-preview-key", &"g".repeat(64)] {
             assert!(session_key_from(Some(invalid.into())).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    const KEY: &[u8] = b"flow-test-session-key";
+
+    struct Site {
+        app: Router,
+        origin: String,
+        _storage: tempfile::TempDir,
+    }
+
+    impl Site {
+        async fn new(pool: &PgPool) -> Self {
+            let storage = tempfile::tempdir().expect("storage");
+            let cfg = config(0, false, storage.path().to_path_buf());
+            let origin = cfg.public_origin.clone();
+            let shared = studio(pool.clone(), cfg, KEY.to_vec())
+                .await
+                .expect("studio");
+            Self {
+                app: public_router(Arc::new(shared)),
+                origin,
+                _storage: storage,
+            }
+        }
+
+        async fn send(&self, method: Method, path: &str, body: Value) -> (StatusCode, String) {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{BASE}{path}"))
+                .header(header::COOKIE, auth::tests::cookie_for(OWNER, KEY))
+                .header(header::ORIGIN, &self.origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 << 20).await.expect("body");
+            (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+        }
+
+        async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+            let (status, text) = self.send(Method::POST, path, body).await;
+            (status, serde_json::from_str(&text).expect("json"))
+        }
+    }
+
+    async fn seeded() -> (dl_central_db::testing::TestDb, Site) {
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let license = configure(db.pool()).await.expect("settings");
+        for name in ["erster-clip", "zweiter-clip"] {
+            clip(db.pool(), MEMBER, name, ClipState::Quarantine, &license)
+                .await
+                .expect("waiting clip");
+        }
+        let site = Site::new(db.pool()).await;
+        (db, site)
+    }
+
+    async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
+        clips::list_waiting(pool, id(GUILD), 1)
+            .await
+            .expect("waiting clips")
+            .remove(0)
+    }
+
+    fn queue_part(reply: &Value) -> &str {
+        let html = reply["html"].as_str().expect("html");
+        let start = html.find("id=\"queue\"").expect("queue region");
+        &html[start..]
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn a_note_hands_the_queue_the_revision_it_needs_to_decide() {
+        let (db, site) = seeded().await;
+        let clip = first_waiting(db.pool()).await;
+        let path = format!("/api/clips/{}", clip.id);
+        let (status, noted) = site
+            .post(
+                &format!("{path}/notes"),
+                json!({"rev": clip.revision, "note": "Gute Szene", "tags": ""}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let revision = first_waiting(db.pool()).await.revision;
+        assert!(revision > clip.revision);
+        let queue = queue_part(&noted);
+        assert!(queue.contains(&format!("name=\"rev\" value=\"{revision}\"")));
+        assert!(queue.contains("Gute Szene"));
+
+        let decide = |rev: i64| json!({"rev": rev, "from": "card", "state": "ready"});
+        let endpoint = format!("{path}/moderate");
+        let (status, stale) = site.post(&endpoint, decide(clip.revision)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stale["stale"], json!(true));
+
+        let (status, decided) = site.post(&endpoint, decide(revision)).await;
+        assert_eq!(status, StatusCode::OK);
+        let queue = queue_part(&decided);
+        assert!(!queue.contains(&format!("/clips/{}/moderate", clip.id)));
+        assert!(queue.contains("1 Clip wartet"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn the_archive_shows_waiting_clips_only_on_request() {
+        let (db, site) = seeded().await;
+        let card = format!("id=\"clip-{}\"", first_waiting(db.pool()).await.id);
+        for (path, listed) in [("/studio", false), ("/studio?state=quarantine", true)] {
+            let (status, page) = site.send(Method::GET, path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page.contains(&card), listed, "{path}");
         }
     }
 }

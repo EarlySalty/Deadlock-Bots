@@ -2,6 +2,7 @@ use crate::retention::{
     evidence_until, Plan, Snapshot, ACTIVE_PROJECT_DAYS, EVIDENCE_MONTHS, FINAL_VIDEO_DAYS,
     PROJECT_INFO_DAYS, UNUSED_ORIGINAL_DAYS,
 };
+use crate::store::audit;
 use crate::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -132,6 +133,7 @@ pub async fn begin_clip_deletion(
     let Some((consent_id, path)) = deleted else {
         return Ok(None);
     };
+    audit::remove_reasons(&mut *tx, clip_id).await?;
     if let Some(consent_id) = consent_id {
         sqlx::query(
             "UPDATE clip_studio.consents

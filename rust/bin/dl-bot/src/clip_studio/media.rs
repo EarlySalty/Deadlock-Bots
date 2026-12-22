@@ -14,6 +14,7 @@ use url::Url;
 use super::{upload, Studio};
 
 const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
+const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
 
 #[derive(Debug)]
@@ -305,7 +306,19 @@ pub async fn virustotal(studio: &Studio, sha256: &[u8; 32]) -> Reputation {
     }
 }
 
-async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String> {
+fn source_title(raw: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .map(|line| {
+            line.trim()
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect::<String>()
+        })
+        .find(|title| !title.is_empty() && title != "NA")
+}
+
+async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Option<String>, String> {
     let link = clip
         .source_url
         .as_deref()
@@ -318,6 +331,7 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
         .args(["--no-playlist", "--no-progress", "--no-config", "--quiet"])
+        .args(["--encoding", "utf-8", "--print", "after_move:title"])
         .args(["--max-filesize", &studio.cfg.max_upload_bytes.to_string()])
         .args(["-f", "bv*[height>=720]+ba/b[height>=720]"])
         .args(["--merge-output-format", "mp4"])
@@ -327,7 +341,18 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
         .arg(dir.join("media.%(ext)s"))
         .arg("--")
         .arg(&link.url);
-    run(command, studio.cfg.download_timeout).await.map(|_| ())
+    run(command, studio.cfg.download_timeout)
+        .await
+        .map(|output| source_title(&output))
+}
+
+async fn store_title(studio: &Studio, clip_id: i64, title: Option<&str>) {
+    let Some(title) = title else {
+        return;
+    };
+    if let Err(error) = clips::set_title(&studio.pool, clip_id, title).await {
+        tracing::warn!(clip_id, %error, "Clip Studio: Titel nicht gespeichert");
+    }
 }
 
 async fn clear_dir(dir: &Path) -> Result<(), String> {
@@ -417,12 +442,15 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
     let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);
     let dir = work_dir(studio, clip.id);
     if kind != SourceKind::File && staged_file(&dir).await.is_none() {
-        if let Err(error) = download(studio, &clip, &dir).await {
-            tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
-            if attempts >= 3 {
-                return reject(studio, &clip, "download_failed").await;
+        match download(studio, &clip, &dir).await {
+            Ok(title) => store_title(studio, clip.id, title.as_deref()).await,
+            Err(error) => {
+                tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
+                if attempts >= 3 {
+                    return reject(studio, &clip, "download_failed").await;
+                }
+                return Ok(Outcome::Retry(error));
             }
-            return Ok(Outcome::Retry(error));
         }
     }
     let Some(source) = staged_file(&dir).await else {

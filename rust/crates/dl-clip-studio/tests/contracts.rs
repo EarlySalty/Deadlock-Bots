@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use dl_central_db::testing::{test_pool, TestDb};
 use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, Rejection, SettingsPatch, SourceKind};
 use dl_clip_studio::store::clips::Decision;
-use dl_clip_studio::store::{clips, projects, publications, settings};
+use dl_clip_studio::store::{audit, clips, projects, publications, retention, settings};
 use dl_clip_studio::{consent, export, privacy, voting, Error};
 use sqlx::PgPool;
 use std::io::Read;
@@ -319,14 +319,132 @@ async fn rejection_reason_contract() {
         .expect("rejections");
     assert_eq!(found.get(&clip_id), Some(&Rejection::Team(reason.into())));
 
+    erase(pool, 601).await;
+    assert_eq!(audit_rows_with(pool, reason).await, 0);
+}
+
+async fn erase(pool: &PgPool, discord_id: i64) {
     let mut tx = pool.begin().await.expect("tx");
-    privacy::erase(&mut tx, 601).await.expect("erase");
+    privacy::erase(&mut tx, discord_id).await.expect("erase");
     tx.commit().await.expect("commit");
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM clip_studio.audit WHERE detail->>'reason' = $1")
-            .bind(reason)
+}
+
+async fn audit_rows_with(pool: &PgPool, text: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM clip_studio.audit WHERE strpos(detail::text, $1) > 0")
+        .bind(text)
+        .fetch_one(pool)
+        .await
+        .expect("audit")
+}
+
+async fn reject(pool: &PgPool, clip_id: i64, reason: &str) {
+    let revision = clips::get(pool, clip_id).await.expect("clip").revision;
+    clips::moderate(pool, clip_id, revision, Decision::Reject(reason), OWNER)
+        .await
+        .expect("reject");
+}
+
+async fn record_reason(pool: &PgPool, clip_id: i64, action: &str, reason: &str) {
+    audit::record(
+        pool,
+        None,
+        action,
+        &format!("clip:{clip_id}"),
+        &serde_json::json!({ "reason": reason }),
+    )
+    .await
+    .expect("audit");
+}
+
+async fn exported_reasons(pool: &PgPool, discord_id: i64) -> Vec<String> {
+    let exported = privacy::export(pool, discord_id).await.expect("export");
+    exported["clip_studio.clips"][0]["rejection_reasons"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["reason"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn reasons_leave_with_the_clip_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip_id = ready_clip(pool, 611, "weg", "611.mp4").await;
+    reject(pool, clip_id, "Erste Absage 611").await;
+    reject(pool, clip_id, "Zweite Absage 611").await;
+    clips::withdraw(pool, clip_id, 611).await.expect("withdraw");
+    retention::begin_clip_deletion(pool, clip_id, Utc::now())
+        .await
+        .expect("deletion")
+        .expect("clip is due")
+        .commit()
+        .await
+        .expect("commit");
+    assert!(matches!(
+        clips::get(pool, clip_id).await,
+        Err(Error::NotFound)
+    ));
+    erase(pool, 611).await;
+    assert_eq!(audit_rows_with(pool, "Absage 611").await, 0);
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM clip_studio.audit WHERE target = $1")
+            .bind(format!("clip:{clip_id}"))
             .fetch_one(pool)
             .await
             .expect("audit");
-    assert_eq!(left, 0);
+    assert_eq!(decisions, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn every_stored_reason_is_exported_and_erased_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip_id = ready_clip(pool, 621, "alle", "621.mp4").await;
+    record_reason(pool, clip_id, "clip_rejected", "code-621").await;
+    reject(pool, clip_id, "Absage 621").await;
+    let revision = clips::get(pool, clip_id).await.expect("clip").revision;
+    clips::moderate(pool, clip_id, revision, Decision::Approve, OWNER)
+        .await
+        .expect("approve");
+    assert_eq!(
+        exported_reasons(pool, 621).await,
+        ["code-621", "Absage 621"]
+    );
+    erase(pool, 621).await;
+    assert_eq!(audit_rows_with(pool, "621").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn reason_migration_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let live = ready_clip(pool, 631, "lebt", "631.mp4").await;
+    let erased = ready_clip(pool, 632, "geloescht", "632.mp4").await;
+    erase(pool, 632).await;
+    record_reason(pool, live, "clip_moderated", "bleibt-631").await;
+    record_reason(pool, erased, "clip_moderated", "weg-631").await;
+    record_reason(pool, erased + 1000, "clip_moderated", "weg-631").await;
+    let rows = audit_rows(pool).await;
+    sqlx::raw_sql(include_str!(
+        "../../dl-central-db/migrations/20261222130000_clip_studio_reason_privacy.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("migration runs again");
+    assert_eq!(audit_rows_with(pool, "weg-631").await, 0);
+    assert_eq!(audit_rows_with(pool, "bleibt-631").await, 1);
+    assert_eq!(audit_rows(pool).await, rows);
+}
+
+async fn audit_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM clip_studio.audit")
+        .fetch_one(pool)
+        .await
+        .expect("audit")
 }

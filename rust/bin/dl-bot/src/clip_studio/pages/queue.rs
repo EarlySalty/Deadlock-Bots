@@ -1,16 +1,31 @@
 use dl_clip_studio::model::{Action, Clip, ClipState, PoolCounts};
+use dl_clip_studio::store::clips;
 use maud::{html, Markup};
 
-use super::super::auth::Viewer;
 use super::fragments::{self, api};
-use super::{berlin_date, duration_label};
+use super::{berlin_date, duration_label, joined, path};
+use crate::clip_studio::auth::Viewer;
+use crate::clip_studio::Studio;
 
-pub const QUEUE_LENGTH: i64 = 6;
+const QUEUE_LENGTH: i64 = 6;
 
-pub struct Queue<'a> {
+pub struct Queue {
     pub counts: PoolCounts,
-    pub waiting: &'a [Clip],
-    pub submit_url: &'a str,
+    waiting: Vec<Clip>,
+    submit_url: Option<String>,
+}
+
+impl Queue {
+    pub async fn load(studio: &Studio) -> dl_clip_studio::Result<Self> {
+        let guild_id = studio.guild_id();
+        Ok(Self {
+            counts: clips::pool_counts(&studio.pool, guild_id).await?,
+            waiting: clips::list_waiting(&studio.pool, guild_id, QUEUE_LENGTH).await?,
+            submit_url: studio
+                .accepts_clips()
+                .then(|| studio.cfg.page_url("/einreichen")),
+        })
+    }
 }
 
 fn copy_link(url: &str) -> Markup {
@@ -20,6 +35,28 @@ fn copy_link(url: &str) -> Markup {
             input id="submit-link" type="text" readonly value=(url);
             button class="ccs-btn ccs-btn-primary" type="button" data-copy="submit-link" { "Link kopieren" }
         }
+    }
+}
+
+fn invitation(submit_url: Option<&str>, viewer: &Viewer, open: &str) -> Markup {
+    html! {
+        @if let Some(url) = submit_url {
+            p { (open) }
+            (copy_link(url))
+        } @else {
+            p { "Einreichungen sind gerade pausiert, deshalb kommen keine neuen Clips dazu." }
+            @if viewer.can(Action::Configure) {
+                p { a class="ccs-btn" href=(path("/studio/einstellungen")) { "Zu den Einstellungen" } }
+            }
+        }
+    }
+}
+
+fn reason_hint(clip: &Clip) -> &'static str {
+    if clip.creator_discord_id.is_some() {
+        "Die Person sieht den Text in „Meine Clips“."
+    } else {
+        "Der Grund bleibt intern. Zu diesem Clip gibt es kein Konto, das ihn sehen könnte."
     }
 }
 
@@ -63,7 +100,7 @@ pub fn decision(clip: &Clip, viewer: &Viewer, from: &str) -> Markup {
                             input type="hidden" name="state" value="blocked";
                             label for=(reason_id) { "Grund für die Ablehnung" }
                             textarea id=(reason_id) name="reason" rows="2" maxlength="500" required aria-describedby={ (reason_id) "-hint" } {}
-                            p id={ (reason_id) "-hint" } class="ccs-meta" { "Die Person sieht den Text in „Meine Clips“." }
+                            p id={ (reason_id) "-hint" } class="ccs-meta" { (reason_hint(clip)) }
                             button class="ccs-btn ccs-btn-danger" { "Clip ablehnen" }
                         }
                     }
@@ -80,6 +117,7 @@ fn first_clip(clip: &Clip, viewer: &Viewer) -> Markup {
             div class="ccs-next-clip-body" {
                 h3 id="next-clip-name" { (clip.credit_name) }
                 (fragments::clip_facts(clip))
+                p { (fragments::original_link(clip)) }
                 @if let Some(note) = clip.note.as_deref().filter(|note| !note.trim().is_empty()) {
                     p class="ccs-meta" { "Notiz: " (note) }
                 }
@@ -100,24 +138,31 @@ fn following(clips: &[Clip], left: i64) -> Markup {
                         div class="ccs-grow" {
                             strong { (clip.credit_name) }
                             p class="ccs-meta" {
-                                (fragments::source_label(&clip.source_kind)) " · " (duration_label(clip.duration_ms))
-                                " · eingereicht am " (berlin_date(clip.submitted_at))
+                                (joined([
+                                    Some(fragments::source_label(&clip.source_kind).into()),
+                                    duration_label(clip.duration_ms),
+                                    Some(format!("eingereicht am {}", berlin_date(clip.submitted_at))),
+                                ]))
                             }
                         }
                     }
                 }
             }
             @if left > 0 {
-                p class="ccs-meta" { "Und " (left) " weitere. Alle wartenden Clips findest du unten im Archiv." }
+                p class="ccs-meta" {
+                    "Und " (left) " weitere. "
+                    a class="ccs-touch" href=(path("/studio?state=quarantine#archiv")) { "Alle wartenden Clips ansehen" }
+                }
             }
         }
     }
 }
 
-pub fn work_queue(queue: &Queue<'_>, viewer: &Viewer) -> Markup {
+pub fn work_queue(queue: &Queue, viewer: &Viewer) -> Markup {
     let shown = i64::try_from(queue.waiting.len()).unwrap_or(i64::MAX);
+    let submit_url = queue.submit_url.as_deref();
     html! {
-        section id="queue" class="ccs-panel ccs-queue" aria-labelledby="queue-title" {
+        section id="queue" class="ccs-panel ccs-queue" data-row=(api("/queue")) data-kind="queue" aria-labelledby="queue-title" {
             @match queue.waiting.split_first() {
                 Some((first, rest)) => {
                     div class="ccs-queue-head" {
@@ -131,13 +176,11 @@ pub fn work_queue(queue: &Queue<'_>, viewer: &Viewer) -> Markup {
                 }
                 None if queue.counts.total == 0 => {
                     h2 id="queue-title" { "Noch keine Clips" }
-                    p { "Bisher hat niemand einen Clip eingereicht. Teile diesen Link mit der Community, dann erscheint der erste Clip hier." }
-                    (copy_link(queue.submit_url))
+                    (invitation(submit_url, viewer, "Bisher hat niemand einen Clip eingereicht. Teile diesen Link mit der Community, dann erscheint der erste Clip hier."))
                 }
                 None => {
                     h2 id="queue-title" { "Alles entschieden" }
-                    p { "Gerade wartet kein Clip auf eine Entscheidung. Mit diesem Link reichen Mitglieder neue Clips ein." }
-                    (copy_link(queue.submit_url))
+                    (invitation(submit_url, viewer, "Gerade wartet kein Clip auf eine Entscheidung. Mit diesem Link reichen Mitglieder neue Clips ein."))
                 }
             }
         }

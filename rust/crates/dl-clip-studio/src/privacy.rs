@@ -26,6 +26,7 @@ pub const HANDLED_COLUMNS: &[(&str, &str)] = &[
 pub const PERSONAL_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.clips", "source_url"),
     ("clip_studio.clips", "external_id"),
+    ("clip_studio.clips", "title"),
     ("clip_studio.clips", "credit_name"),
     ("clip_studio.clips", "profile_url"),
     ("clip_studio.clips", "consent_id"),
@@ -34,6 +35,7 @@ pub const PERSONAL_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.clips", "media_path"),
     ("clip_studio.publication_items", "credit_name"),
     ("clip_studio.publication_items", "profile_url"),
+    ("clip_studio.audit", "detail"),
     ("clip_studio.erasures", "subject_tag"),
     ("clip_studio.import_blocks", "subject_tag"),
 ];
@@ -142,7 +144,6 @@ pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.audit", "id"),
     ("clip_studio.audit", "action"),
     ("clip_studio.audit", "target"),
-    ("clip_studio.audit", "detail"),
     ("clip_studio.audit", "at"),
 ];
 
@@ -285,15 +286,15 @@ const ERASE_STEPS: &[(&str, &str)] = &[
     (
         "clip_studio.audit.reasons_removed",
         "UPDATE clip_studio.audit SET detail = detail - 'reason'
-          WHERE action = 'clip_moderated' AND detail ? 'reason'
+          WHERE detail ? 'reason'
             AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
                             WHERE creator_discord_id = $1 OR broadcaster_id = ANY($2))",
     ),
     (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
-             broadcaster_id = NULL, source_url = NULL, external_id = NULL, credit_name = '',
-             profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
+             broadcaster_id = NULL, source_url = NULL, external_id = NULL, title = NULL,
+             credit_name = '', profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
              media_delete_after = now(), revision = revision + 1
           WHERE (creator_discord_id = $1 OR broadcaster_id = ANY($2))",
     ),
@@ -419,14 +420,16 @@ fn export_queries() -> [(&'static str, String); 6] {
                   || CASE WHEN {OWN_CLIP} THEN jsonb_build_object('relation', 'own',
                           'creator_discord_id', c.creator_discord_id,
                           'source_url', c.source_url, 'external_id', c.external_id,
+                          'title', c.title,
                           'credit_name', c.credit_name, 'credit_hidden', c.credit_hidden,
                           'profile_url', c.profile_url, 'consent_id', c.consent_id,
                           'note', c.note, 'tags', c.tags,
-                          'rejection_reason', CASE WHEN c.state = 'blocked' THEN
-                              (SELECT a.detail->>'reason' FROM clip_studio.audit a
-                                WHERE a.target = 'clip:' || c.id
-                                  AND a.action IN ('clip_rejected', 'clip_moderated')
-                                ORDER BY a.id DESC LIMIT 1) END)
+                          'rejection_reasons', COALESCE(
+                              (SELECT jsonb_agg(jsonb_build_object('at', a.at,
+                                          'reason', a.detail->>'reason') ORDER BY a.id)
+                                 FROM clip_studio.audit a
+                                WHERE a.target = 'clip:' || c.id AND a.detail ? 'reason'),
+                              '[]'::jsonb))
                      WHEN c.source_kind = 'twitch' THEN jsonb_build_object(
                           'relation', 'broadcaster', 'source_url', c.source_url,
                           'external_id', c.external_id)
@@ -514,7 +517,7 @@ const REPLAY_STEPS: &[(&str, &str)] = &[
     (
         "clip_studio.audit.reasons_removed",
         "UPDATE clip_studio.audit SET detail = detail - 'reason'
-          WHERE action = 'clip_moderated' AND detail ? 'reason'
+          WHERE detail ? 'reason'
             AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
                             WHERE (creator_discord_id = $1 OR broadcaster_id = $2)
                               AND submitted_at <= $4)",
@@ -522,8 +525,8 @@ const REPLAY_STEPS: &[(&str, &str)] = &[
     (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
-             broadcaster_id = NULL, source_url = NULL, external_id = NULL, credit_name = '',
-             profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
+             broadcaster_id = NULL, source_url = NULL, external_id = NULL, title = NULL,
+             credit_name = '', profile_url = NULL, consent_id = NULL, note = NULL, tags = '{}',
              media_delete_after = now(), revision = revision + 1
           WHERE (creator_discord_id = $1 OR broadcaster_id = $2) AND submitted_at <= $4",
     ),

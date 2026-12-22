@@ -75,9 +75,9 @@ fn more_link(next: Option<i64>, base: &str) -> Markup {
     }
 }
 
-fn hero_action(access: &Access) -> Markup {
+fn hero_action(access: &Access, accepts_clips: bool) -> Markup {
     let (label, href) = match access {
-        Access::Member(viewer) if viewer.can(Action::Submit) => {
+        Access::Member(viewer) if accepts_clips && viewer.can(Action::Submit) => {
             ("Clip einreichen", path("/einreichen"))
         }
         Access::Member(_) => ("Meine Clips", path("/meine-clips")),
@@ -167,7 +167,7 @@ pub async fn home(State(studio): State<Shared>, headers: HeaderMap) -> Response 
                 (status_banner("Einreichungen pausiert.", "Das Team nimmt gerade keine neuen Clips an."))
             }
             div class="ccs-actions" {
-                (hero_action(&ctx.access))
+                (hero_action(&ctx.access, ctx.studio.accepts_clips()))
                 @if !latest.is_empty() {
                     a class="ccs-btn ccs-btn-lg" href=(path("/abstimmung")) { "Zur Abstimmung" }
                 }
@@ -229,8 +229,8 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
                 (hide_credit_box("hide-credit"))
                 section aria-labelledby="license-title" {
                     h2 id="license-title" { "Nutzungsbedingungen" }
-                    div class="ccs-license" { (text) }
-                    p class="ccs-meta" { "Version " (version) ". Angemeldet als " (viewer.session.name()) "." }
+                    div class="ccs-license" tabindex="0" role="region" aria-labelledby="license-title" { (text) }
+                    p class="ccs-meta" { (super::version_label(&version)) ". Angemeldet als " (viewer.session.name()) "." }
                 }
                 (accept_box(settings.license_checkbox.as_deref(), "accept"))
                 progress class="ccs-progress" max="100" value="0" hidden {}
@@ -279,7 +279,13 @@ pub async fn votes(
             p class="ccs-lead" { "Jedes Community-Video ist sieben Tage lang zur Abstimmung offen. Eine Stimme pro Video, du kannst sie jederzeit ändern." }
         }
         @if !running {
-            (super::empty_state(&ctx.studio, "vote", "Noch keine Abstimmung", "Das Team sammelt gerade Clips für das erste Community-Video. Einen Termin gibt es noch nicht.", html! { "Bis dahin kannst du " a href=(path("/einreichen")) { "eigene Clips einreichen" } "." }))
+            (super::empty_state(&ctx.studio, "vote", "Noch keine Abstimmung", "Das Team sammelt gerade Clips für das erste Community-Video. Einen Termin gibt es noch nicht.", html! {
+                @if ctx.studio.accepts_clips() {
+                    "Bis dahin kannst du " a class="ccs-touch" href=(path("/einreichen")) { "eigene Clips einreichen" } "."
+                } @else {
+                    "Einreichungen sind gerade pausiert."
+                }
+            }))
         } @else if page.rows.is_empty() && query.before.is_none() {
             (super::empty_state(&ctx.studio, "vote", "Gerade läuft keine Abstimmung", "Im Moment ist kein Community-Video zur Abstimmung offen.", "Sobald ein neues Video erscheint, startet hier die Abstimmung für sieben Tage."))
         } @else {
@@ -395,7 +401,14 @@ pub async fn mine(
             (super::section_head("eingereicht", "Eingereichte Clips"))
             div class="ccs-panel" {
                 @if page.rows.is_empty() {
-                    p class="ccs-empty" { "Du hast noch keine Clips eingereicht. " a href=(path("/einreichen")) { "Jetzt einreichen" } }
+                    p class="ccs-empty" {
+                        "Du hast noch keine Clips eingereicht. "
+                        @if ctx.studio.accepts_clips() {
+                            a class="ccs-touch" href=(path("/einreichen")) { "Jetzt einreichen" }
+                        } @else {
+                            "Einreichungen sind gerade pausiert."
+                        }
+                    }
                 } @else {
                     ul class="ccs-list" { @for clip in &page.rows { (fragments::my_clip_row(clip, rejections.get(&clip.id))) } }
                     (more_link(page.next_before_id, &here))
@@ -408,7 +421,7 @@ pub async fn mine(
                 div class="ccs-panel" {
                     @match active {
                         Some(row) => {
-                            p { "Du hast den Nutzungsbedingungen (Version " (row.license_version) ") am " (berlin_date(row.granted_at)) " zugestimmt." }
+                            p { "Du hast den Nutzungsbedingungen (" (super::version_label(&row.license_version)) ") am " (berlin_date(row.granted_at)) " zugestimmt." }
                             form data-api=(format!("POST {}", api("/me/consent/revoke"))) data-confirm="Zustimmung widerrufen? Deine noch nicht verwendeten Clips werden zurückgezogen. Bereits veröffentlichte Videos prüft das Team." {
                                 button class="ccs-btn" { "Zustimmung widerrufen" }
                             }

@@ -1,6 +1,6 @@
 pub mod fragments;
 mod member;
-mod queue;
+pub mod queue;
 pub mod steps;
 mod studio;
 
@@ -44,12 +44,20 @@ pub fn parse_berlin_input(raw: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-pub fn duration_label(ms: Option<i32>) -> String {
+pub fn duration_label(ms: Option<i32>) -> Option<String> {
     ms.map(|ms| {
         let seconds = ms.max(0) / 1000;
         format!("{}:{:02}", seconds / 60, seconds % 60)
     })
-    .unwrap_or_else(|| "unbekannt".into())
+}
+
+pub fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+pub fn version_label(version: &str) -> String {
+    let number = version.strip_prefix("ddc-v").unwrap_or(version);
+    format!("Version {number}")
 }
 
 pub fn path(rest: &str) -> String {

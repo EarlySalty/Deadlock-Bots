@@ -228,14 +228,10 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
     Ok((project, items))
 }
 
-fn clip_ids(items: &[ProjectItem]) -> serde_json::Value {
-    items.iter().map(|item| item.clip_id).collect()
-}
-
 pub async fn record_export(
     pool: &PgPool,
     project_id: i64,
-    items: &[ProjectItem],
+    clip_ids: &[i64],
     actor_id: i64,
 ) -> Result<()> {
     audit::record(
@@ -243,19 +239,20 @@ pub async fn record_export(
         Some(actor_id),
         "project_exported",
         &format!("project:{project_id}"),
-        &serde_json::json!({ "clip_ids": clip_ids(items) }),
+        &serde_json::json!({ "clip_ids": clip_ids }),
     )
     .await
 }
 
 pub async fn exported(pool: &PgPool, project_id: i64, items: &[ProjectItem]) -> Result<bool> {
+    let clip_ids: Vec<i64> = items.iter().map(|item| item.clip_id).collect();
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM clip_studio.audit
                         WHERE action = 'project_exported' AND target = $1
                           AND detail->'clip_ids' = $2::text::jsonb)",
     )
     .bind(format!("project:{project_id}"))
-    .bind(clip_ids(items).to_string())
+    .bind(serde_json::json!(clip_ids).to_string())
     .fetch_one(pool)
     .await?)
 }

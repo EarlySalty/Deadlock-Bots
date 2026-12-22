@@ -2,8 +2,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use dl_clip_studio::model::{
-    outbox_kind, Action, ClipState, FailedJob, PoolFilter, Project, ProjectItem, ProjectState,
-    SourceKind,
+    outbox_kind, Action, ClipState, FailedJob, PoolFilter, Project, ProjectState, SourceKind,
 };
 use dl_clip_studio::store::{clips, outbox, projects, publications};
 use maud::{html, Markup};
@@ -11,7 +10,7 @@ use serde::Deserialize;
 use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
-use super::queue::{work_queue, Queue, QUEUE_LENGTH};
+use super::queue::{work_queue, Queue};
 use super::steps::{self, Step};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::auth::Viewer;
@@ -25,7 +24,7 @@ pub struct PoolQuery {
 }
 
 const STATE_FILTERS: [(&str, &str); 6] = [
-    ("", "Alle"),
+    ("", "Alle außer wartenden"),
     ("quarantine", "Wartet auf Moderation"),
     ("ready", "Bereit"),
     ("processing", "Wird geprüft"),
@@ -71,6 +70,7 @@ pub async fn pool(
         state: ClipState::parse(&state),
         source_kind: SourceKind::parse(&source),
         before_id: query.before,
+        hide_waiting: ClipState::parse(&state).is_none(),
     };
     let page = match clips::list_pool(&ctx.studio.pool, ctx.studio.guild_id(), &filter).await {
         Ok(page) => page,
@@ -89,13 +89,8 @@ pub async fn pool(
         Ok(rejections) => rejections,
         Err(error) => return ctx.fail(error),
     };
-    let guild_id = ctx.studio.guild_id();
-    let counts = match clips::pool_counts(&ctx.studio.pool, guild_id).await {
-        Ok(counts) => counts,
-        Err(error) => return ctx.fail(error),
-    };
-    let waiting = match clips::list_waiting(&ctx.studio.pool, guild_id, QUEUE_LENGTH).await {
-        Ok(waiting) => waiting,
+    let queue = match Queue::load(&ctx.studio).await {
+        Ok(queue) => queue,
         Err(error) => return ctx.fail(error),
     };
     let active = match active_projects(&ctx.studio, &open_projects).await {
@@ -117,18 +112,12 @@ pub async fn pool(
         params.append_pair("before", &before.to_string());
         format!("{here}?{}#archiv", params.finish())
     });
-    let submit_url = ctx.studio.cfg.page_url("/einreichen");
-    let queue = Queue {
-        counts,
-        waiting: &waiting,
-        submit_url: &submit_url,
-    };
     let body = html! {
         h1 class="ccs-h1-compact" { "Studio" }
         (work_queue(&queue, &viewer))
         @if viewer.can(Action::BuildProject) { (project_panel(&active, &open_projects)) }
         (failed_jobs(&failures))
-        @if counts.total > 0 {
+        @if queue.counts.total > 0 {
             section class="ccs-section" id="archiv" aria-labelledby="archiv-title" {
                 (super::section_head("archiv-title", "Archiv"))
                 form class="ccs-toolbar" method="get" action={ (here) "#archiv" } {
@@ -145,7 +134,7 @@ pub async fn pool(
                 }
                 p class="ccs-meta ccs-search-empty" data-card-search-empty hidden { "Auf dieser Seite passt kein Clip zur Suche." }
                 @if page.rows.is_empty() {
-                    p class="ccs-empty" { "Keine Clips für diesen Filter." }
+                    p class="ccs-empty" { (archive_empty(filter.hide_waiting && source.is_empty() && query.before.is_none())) }
                 } @else {
                     div class="ccs-grid" data-live="clip" {
                         @for clip in &page.rows { (fragments::clip_card(clip, &viewer, rejections.get(&clip.id))) }
@@ -161,28 +150,20 @@ pub async fn pool(
     ctx.page("Studio", Nav::Studio, &here, body)
 }
 
+fn archive_empty(unfiltered: bool) -> &'static str {
+    if unfiltered {
+        "Noch ist kein Clip entschieden. Freigegebene und abgelehnte Clips erscheinen hier."
+    } else {
+        "Keine Clips für diesen Filter."
+    }
+}
+
 const ACTIVE_PROJECTS: usize = 5;
 
 struct ActiveProject {
     project: Project,
-    clips: usize,
-    length: String,
+    extent: String,
     step: Step,
-}
-
-async fn project_step(
-    studio: &Studio,
-    project: &Project,
-    items: &[ProjectItem],
-) -> dl_clip_studio::Result<Step> {
-    let publication = publications::latest_for_project(&studio.pool, project.id).await?;
-    let exported = projects::exported(&studio.pool, project.id, items).await?;
-    Ok(Step::current(
-        project,
-        items,
-        exported,
-        publication.as_ref(),
-    ))
 }
 
 async fn active_projects(
@@ -196,10 +177,9 @@ async fn active_projects(
         .take(ACTIVE_PROJECTS)
     {
         let (project, items) = projects::get(&studio.pool, project.id).await?;
-        let step = project_step(studio, &project, &items).await?;
+        let step = steps::load(studio, &project, &items).await?;
         active.push(ActiveProject {
-            clips: items.len(),
-            length: steps::total_length(&items),
+            extent: steps::extent(&items),
             step,
             project,
         });
@@ -220,12 +200,13 @@ fn project_panel(active: &[ActiveProject], all: &[Project]) -> Markup {
             } @else {
                 ul class="ccs-list" {
                     @for entry in active {
-                        li class="ccs-row" {
+                        li class="ccs-row ccs-project-row" {
                             div class="ccs-grow" {
                                 a class="ccs-row-link" href=(path(&format!("/studio/projekte/{}", entry.project.id))) { strong { (entry.project.title) } }
-                                p class="ccs-meta" { (steps::clip_count(entry.clips)) " · Gesamtlänge " (entry.length) }
-                                p { "Nächster Schritt: " (entry.step.next_text()) }
+                                p class="ccs-meta" { (entry.extent) }
                             }
+                            span class={ "ccs-badge ccs-badge-project-" (entry.project.state) } { (project_state(&entry.project.state)) }
+                            p class="ccs-project-next" { span class="ccs-meta" { "Nächster Schritt" } " " (entry.step.next_text()) }
                         }
                     }
                 }
@@ -275,7 +256,8 @@ fn bulk_bar(viewer: &Viewer, open_projects: &[dl_clip_studio::model::Project]) -
                     summary class="ccs-btn ccs-btn-danger" { "Ablehnen" }
                     div class="ccs-stack" {
                         label for="bulk-reason" { "Grund für alle ausgewählten Clips" }
-                        textarea id="bulk-reason" name="reason" rows="2" maxlength="500" {}
+                        textarea id="bulk-reason" name="reason" rows="2" maxlength="500" aria-describedby="bulk-reason-hint" {}
+                        p id="bulk-reason-hint" class="ccs-meta" { "Wer den Clip selbst eingereicht hat, sieht den Text in „Meine Clips“." }
                         button class="ccs-btn ccs-btn-danger" name="action" value="blocked" { "Ausgewählte ablehnen" }
                     }
                 }
@@ -305,7 +287,7 @@ pub async fn project(
         Ok(found) => found,
         Err(error) => return ctx.fail(error),
     };
-    let step = match project_step(&ctx.studio, &project, &items).await {
+    let step = match steps::load(&ctx.studio, &project, &items).await {
         Ok(step) => step,
         Err(error) => return ctx.fail(error),
     };
@@ -368,7 +350,7 @@ pub async fn publish(
     let body = html! {
         p { a class="ccs-row-link" href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
         h1 class="ccs-h1-compact" { "Veröffentlichen: " (project.title) }
-        p class="ccs-meta" { (steps::clip_count(items.len())) " · Gesamtlänge der Clips " (steps::total_length(&items)) }
+        p class="ccs-meta" { (steps::extent(&items)) }
         @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
         @if project.state == ProjectState::Completed.as_str() && retry && !blocked.is_empty() {
             section class="ccs-panel" {
@@ -682,7 +664,7 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
                         input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
                         label for="hashtags" { "Hashtags, durch Komma getrennt" }
                         input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
-                        p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
+                        p class="ccs-meta" { "Nutzungsbedingungen: " (settings.license_version.as_deref().map_or_else(|| "nicht gesetzt".into(), super::version_label)) "." }
                         input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
                     }
                 }

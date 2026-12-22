@@ -199,6 +199,11 @@ impl Studio {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
     }
 
+    pub fn accepts_clips(&self) -> bool {
+        let settings = self.settings();
+        settings.enabled && settings.license_version.is_some() && settings.license_text.is_some()
+    }
+
     pub fn guild_id(&self) -> i64 {
         i64::try_from(self.cfg.guild_id).unwrap_or_default()
     }
@@ -287,6 +292,7 @@ fn public_router(studio: Shared) -> axum::Router {
 pub struct Fail {
     pub status: StatusCode,
     pub message: String,
+    stale: bool,
 }
 
 impl Fail {
@@ -294,6 +300,14 @@ impl Fail {
         Self {
             status,
             message: message.into(),
+            stale: false,
+        }
+    }
+
+    fn stale(message: impl Into<String>) -> Self {
+        Self {
+            stale: true,
+            ..Self::new(StatusCode::CONFLICT, message)
         }
     }
 
@@ -322,8 +336,7 @@ impl From<dl_clip_studio::Error> for Fail {
         use dl_clip_studio::Error as E;
         match error {
             E::NotFound => Self::not_found(),
-            E::Conflict => Self::new(
-                StatusCode::CONFLICT,
+            E::Conflict => Self::stale(
                 "Das wurde gerade schon geändert. Seite neu laden und erneut versuchen.",
             ),
             E::Invalid(reason) => {
@@ -366,7 +379,7 @@ impl IntoResponse for Fail {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(json!({ "ok": false, "error": self.message })),
+            Json(json!({ "ok": false, "error": self.message, "stale": self.stale })),
         )
             .into_response()
     }

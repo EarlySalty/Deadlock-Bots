@@ -8,8 +8,8 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 const COLUMNS: &str = "id, guild_id, source_kind, source_url, external_id, creator_discord_id,
-    broadcaster_id, credit_name, credit_hidden, profile_url, consent_id, state, width, height, duration_ms,
-    media_path, note, tags, submitted_at, media_delete_after, revision";
+    broadcaster_id, title, credit_name, credit_hidden, profile_url, consent_id, state, width, height,
+    duration_ms, media_path, note, tags, submitted_at, media_delete_after, revision";
 
 pub const MIN_SHORT_EDGE: i32 = 720;
 
@@ -73,6 +73,15 @@ where
     outbox::enqueue_now(&mut *tx, outbox_kind::MEDIA_PROCESS, id).await?;
     tx.commit().await?;
     Ok(id)
+}
+
+pub async fn set_title(pool: &PgPool, id: i64, title: &str) -> Result<()> {
+    sqlx::query("UPDATE clip_studio.clips SET title = $2 WHERE id = $1 AND state = 'processing'")
+        .bind(id)
+        .bind(title)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn set_media(
@@ -267,6 +276,7 @@ pub async fn list_pool(pool: &PgPool, guild_id: i64, filter: &PoolFilter) -> Res
             AND ($2::text IS NULL OR state = $2)
             AND ($3::text IS NULL OR source_kind = $3)
             AND ($4::bigint IS NULL OR id < $4)
+            AND NOT ($6 AND state = 'quarantine')
           ORDER BY id DESC LIMIT $5"
     );
     let rows = sqlx::query_as(&sql)
@@ -275,6 +285,7 @@ pub async fn list_pool(pool: &PgPool, guild_id: i64, filter: &PoolFilter) -> Res
         .bind(filter.source_kind.map(|kind| kind.as_str()))
         .bind(filter.before_id)
         .bind(PAGE_SIZE + 1)
+        .bind(filter.hide_waiting)
         .fetch_all(pool)
         .await?;
     Ok(page(rows, |clip: &Clip| clip.id))

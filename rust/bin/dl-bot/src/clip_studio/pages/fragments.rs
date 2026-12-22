@@ -6,8 +6,8 @@ use dl_clip_studio::voting::{Ranked, Tally};
 use maud::{html, Markup};
 
 use super::super::auth::Viewer;
-use super::steps::{clip_count, total_length};
-use super::{berlin_date, berlin_datetime, duration_label, path, queue};
+use super::steps::extent;
+use super::{berlin_date, berlin_datetime, duration_label, icon, joined, path, queue};
 
 pub fn api(rest: &str) -> String {
     path(&format!("/api{rest}"))
@@ -95,10 +95,11 @@ pub fn has_media(clip: &Clip) -> bool {
 
 pub fn thumb(clip_id: i64, available: bool) -> Markup {
     html! {
-        @if available {
-            img class="ccs-thumb" src=(api(&format!("/clips/{clip_id}/poster"))) alt="" loading="lazy" width="160" height="90";
-        } @else {
-            div class="ccs-thumb ccs-thumb-empty" aria-hidden="true" {}
+        span class="ccs-thumb" {
+            span class="ccs-thumb-none" { (icon("film")) span { "Kein Bild" } }
+            @if available {
+                img src=(api(&format!("/clips/{clip_id}/poster"))) alt="" loading="lazy" width="160" height="90" data-poster;
+            }
         }
     }
 }
@@ -106,17 +107,24 @@ pub fn thumb(clip_id: i64, available: bool) -> Markup {
 pub fn clip_facts(clip: &Clip) -> Markup {
     html! {
         p class="ccs-meta" {
-            "#" (clip.id) " · " (source_label(&clip.source_kind)) " · " (duration_label(clip.duration_ms))
-            @if let (Some(w), Some(h)) = (clip.width, clip.height) { " · " (w) "×" (h) }
-            " · " (berlin_date(clip.submitted_at))
+            (joined([
+                Some(format!("#{}", clip.id)),
+                Some(source_label(&clip.source_kind).into()),
+                duration_label(clip.duration_ms),
+                clip.width.zip(clip.height).map(|(width, height)| format!("{width}×{height}")),
+                Some(berlin_date(clip.submitted_at)),
+            ]))
         }
-        @if clip.credit_hidden || clip.source_url.is_some() {
-            p class="ccs-meta ccs-inline" {
-                @if let Some(url) = &clip.source_url {
-                    a class="ccs-touch" href=(url) rel="noopener noreferrer" target="_blank" { "Original öffnen" }
-                }
-                @if clip.credit_hidden { span class="ccs-chip" { "Ohne Namensnennung" } }
-            }
+        @if clip.credit_hidden {
+            p class="ccs-inline" { span class="ccs-chip" { "Ohne Namensnennung" } }
+        }
+    }
+}
+
+pub fn original_link(clip: &Clip) -> Markup {
+    html! {
+        @if let Some(url) = &clip.source_url {
+            a class="ccs-original" href=(url) rel="noopener noreferrer" target="_blank" { "Original öffnen" }
         }
     }
 }
@@ -128,7 +136,7 @@ pub fn player(clip: &Clip) -> Markup {
                 poster=(api(&format!("/clips/{}/poster", clip.id)))
                 src=(api(&format!("/clips/{}/media", clip.id))) {}
         } @else {
-            div class="ccs-video ccs-video-empty" { span { (state_label(&clip.state)) } }
+            div class="ccs-video ccs-video-empty" { (icon("film")) span { "Kein Video vorhanden" } }
         }
     }
 }
@@ -171,6 +179,7 @@ pub fn clip_card(clip: &Clip, viewer: &Viewer, rejection: Option<&Rejection>) ->
             }
             div class="ccs-card-foot" {
                 (queue::decision(clip, viewer, "card"))
+                (original_link(clip))
                 @if viewer.can(Action::BuildProject) {
                     details class="ccs-notes" {
                         summary { "Notiz und Tags" }
@@ -199,27 +208,43 @@ pub fn file_picker(id: &str, input: Markup) -> Markup {
     }
 }
 
+fn own_title(clip: &Clip) -> &str {
+    clip.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| source_label(&clip.source_kind))
+}
+
 pub fn my_clip_row(clip: &Clip, rejection: Option<&Rejection>) -> Markup {
     let id = clip.id;
+    let title = own_title(clip);
+    let source = source_label(&clip.source_kind);
     let withdrawable = matches!(
         ClipState::parse(&clip.state),
         Some(ClipState::Processing | ClipState::Quarantine | ClipState::Ready | ClipState::Blocked)
     );
     html! {
-        li class="ccs-row ccs-row-tight" id={ "mine-" (id) } {
+        li class="ccs-row ccs-row-tight ccs-mine" id={ "mine-" (id) } {
             (thumb(id, has_media(clip)))
             div class="ccs-grow" {
                 div class="ccs-card-head" {
                     @match clip.source_url.as_deref() {
-                        Some(url) => { a class="ccs-touch" href=(url) rel="noopener noreferrer" target="_blank" { strong { (source_label(&clip.source_kind)) } } }
-                        None => { strong { (source_label(&clip.source_kind)) } }
+                        Some(url) => { a class="ccs-touch" href=(url) rel="noopener noreferrer" target="_blank" { strong { (title) } } }
+                        None => { strong { (title) } }
                     }
                     (badge(&clip.state))
                 }
                 @if ClipState::parse(&clip.state) == Some(ClipState::Blocked) {
                     p { "Grund: " (rejection_text(rejection)) }
                 }
-                p class="ccs-meta" { (berlin_date(clip.submitted_at)) " · " (duration_label(clip.duration_ms)) }
+                p class="ccs-meta" {
+                    (joined([
+                        (title != source).then(|| source.into()),
+                        Some(berlin_date(clip.submitted_at)),
+                        duration_label(clip.duration_ms),
+                    ]))
+                }
             }
             @if withdrawable {
                 form data-api=(format!("POST {}", api(&format!("/clips/{id}/withdraw")))) data-confirm="Clip wirklich zurückziehen? Er wird nicht mehr verwendet." {
@@ -237,7 +262,7 @@ pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -
             div class="ccs-queue-head" {
                 h2 { "Clips ordnen" }
                 @if !items.is_empty() {
-                    span class="ccs-meta" { (clip_count(items.len())) " · Gesamtlänge " (total_length(items)) }
+                    span class="ccs-meta" { (extent(items)) }
                 }
             }
             @if items.is_empty() {
@@ -251,8 +276,12 @@ pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -
                             div class="ccs-grow" {
                                 strong { (item.shown_name()) }
                                 p class="ccs-meta" {
-                                    "#" (item.clip_id) " · " (duration_label(item.duration_ms)) " · " (state_label(&item.state))
-                                    @if !item.consent_active { " · Zustimmung beendet" }
+                                    (joined([
+                                        Some(format!("#{}", item.clip_id)),
+                                        duration_label(item.duration_ms),
+                                        Some(state_label(&item.state).into()),
+                                        (!item.consent_active).then(|| "Zustimmung beendet".into()),
+                                    ]))
                                 }
                                 @if let Some(note) = &item.note { p class="ccs-meta" { (note) } }
                             }

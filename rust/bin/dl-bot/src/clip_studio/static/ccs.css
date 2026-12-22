@@ -593,6 +593,9 @@
 }
 
 .ccs-license {
+  max-height: min(20rem, 50vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   font-size: 0.9375rem;
   padding: 0.75rem;
@@ -923,14 +926,37 @@
 }
 
 .ccs-thumb {
+  position: relative;
+  display: grid;
   flex: none;
+  place-items: center;
   width: 7.5rem;
   aspect-ratio: 16 / 9;
-  height: auto;
-  object-fit: cover;
+  overflow: hidden;
   border-radius: var(--radius);
   background: var(--bg-1);
   border: 1px solid var(--line);
+}
+
+.ccs-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ccs-thumb-none {
+  display: grid;
+  justify-items: center;
+  gap: 0.125rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.2;
+}
+
+.ccs-thumb:has(img) .ccs-thumb-none {
+  visibility: hidden;
 }
 
 .ccs-grow {
@@ -1067,6 +1093,7 @@
 
 .ccs-video-empty {
   display: flex;
+  gap: 0.5rem;
   align-items: center;
   justify-content: center;
   color: var(--muted);
@@ -1105,6 +1132,19 @@
   white-space: nowrap;
 }
 
+.ccs-mine .ccs-card-head > a {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ccs-mine .ccs-card-head strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .ccs-note {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -1116,6 +1156,13 @@
   display: grid;
   gap: 0.25rem;
   grid-column: 1 / -1;
+}
+
+.ccs-original {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 0.875rem;
 }
 
 .ccs-card-foot:empty {
@@ -1243,6 +1290,7 @@
 
 .ccs-stat {
   display: grid;
+  align-content: start;
   gap: 0.125rem;
   padding: 1rem 1.125rem;
   background: var(--surface);
@@ -1591,6 +1639,33 @@
   margin-top: 1rem;
 }
 
+.ccs-project-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem 1rem;
+  padding-block: 0.5rem;
+}
+
+.ccs-project-row p {
+  margin: 0;
+}
+
+.ccs-project-row > .ccs-grow {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 0.75rem;
+}
+
+.ccs-project-row > .ccs-badge {
+  justify-self: start;
+}
+
+.ccs-project-next {
+  grid-column: 1 / -1;
+}
+
 .ccs-project {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1794,8 +1869,86 @@
     margin-left: auto;
   }
 
+  .ccs-mine {
+    display: grid;
+    grid-template-columns: 5rem minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0.25rem 0.75rem;
+  }
+
+  .ccs-mine > .ccs-thumb {
+    grid-row: 1 / span 2;
+  }
+
+  .ccs-mine :is(.ccs-grow, .ccs-card-head) {
+    display: contents;
+  }
+
+  .ccs-mine :is(.ccs-card-head > :first-child, p) {
+    grid-column: 2 / -1;
+    margin: 0;
+  }
+
+  .ccs-mine .ccs-meta {
+    order: 1;
+  }
+
+  .ccs-mine p:not(.ccs-meta) {
+    order: 2;
+  }
+
+  .ccs-mine .ccs-badge {
+    grid-column: 1 / 3;
+    order: 3;
+    align-self: center;
+    justify-self: start;
+  }
+
+  .ccs-mine > form {
+    grid-column: 3;
+    order: 4;
+  }
+
   .ccs-joined {
     flex-basis: 100%;
+  }
+
+  .ccs-new-project {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .ccs .ccs-new-project :is(input, .ccs-btn) {
+    border: 1px solid var(--line-hover);
+    border-radius: var(--radius);
+  }
+
+  .ccs-card {
+    grid-template-columns: 44px auto minmax(0, 1fr);
+    gap: 0.25rem 0.625rem;
+    padding: 0.5rem 0.625rem 0.5rem 0.25rem;
+  }
+
+  .ccs-card-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.625rem;
+    padding-left: 0.375rem;
+  }
+
+  .ccs-card-foot > .ccs-decide {
+    display: contents;
+  }
+
+  .ccs-card-foot > details[open] {
+    flex: 1 1 100%;
+  }
+
+  .ccs-card-foot > .ccs-decide > form .ccs-btn,
+  .ccs-card-foot .ccs-reject > summary {
+    padding-inline: 0.75rem;
+    font-size: 0.875rem;
   }
 
   .ccs-hero .ccs-actions .ccs-btn {
@@ -1907,12 +2060,35 @@
     flex-wrap: nowrap;
   }
 
+  .ccs-project-row {
+    grid-template-columns: minmax(0, 1.15fr) 11.5rem minmax(0, 1.1fr);
+    align-items: center;
+  }
+
+  .ccs-project-row > .ccs-grow {
+    grid-column: auto;
+  }
+
+  .ccs-project-next {
+    grid-column: auto;
+    text-align: right;
+  }
+
   .ccs-card {
     grid-template-columns: 44px auto minmax(0, 1fr) minmax(0, 17rem);
   }
 
   .ccs-card-foot {
     grid-column: auto;
+    justify-items: end;
+  }
+
+  .ccs-card-foot > .ccs-decide {
+    justify-content: flex-end;
+  }
+
+  .ccs-card-foot :is(details[open], .ccs-reject[open], details > form) {
+    width: 100%;
   }
 
   .ccs-next-clip {

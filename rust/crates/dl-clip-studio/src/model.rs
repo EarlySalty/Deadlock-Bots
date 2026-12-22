@@ -177,6 +177,7 @@ pub struct Clip {
     pub external_id: Option<String>,
     pub creator_discord_id: Option<i64>,
     pub broadcaster_id: Option<String>,
+    pub title: Option<String>,
     pub credit_name: String,
     pub credit_hidden: bool,
     pub profile_url: Option<String>,
@@ -268,6 +269,7 @@ pub struct MediaFacts {
 #[derive(Debug, Clone, Default)]
 pub struct PoolFilter {
     pub state: Option<ClipState>,
+    pub hide_waiting: bool,
     pub source_kind: Option<SourceKind>,
     pub before_id: Option<i64>,
 }

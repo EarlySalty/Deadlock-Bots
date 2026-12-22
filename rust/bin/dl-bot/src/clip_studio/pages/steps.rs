@@ -1,8 +1,10 @@
 use dl_clip_studio::model::{Project, ProjectItem, ProjectState, Publication, PublicationState};
+use dl_clip_studio::store::{projects, publications};
 use maud::{html, Markup};
 
 use super::fragments::api;
-use super::{duration_label, path};
+use super::{duration_label, joined, path};
+use crate::clip_studio::Studio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -71,15 +73,37 @@ fn in_publication(publication: Option<&Publication>) -> bool {
     })
 }
 
-pub fn total_length(items: &[ProjectItem]) -> String {
-    let total = items
-        .iter()
-        .filter_map(|item| item.duration_ms)
-        .fold(0_i32, i32::saturating_add);
-    duration_label(Some(total))
+pub async fn load(
+    studio: &Studio,
+    project: &Project,
+    items: &[ProjectItem],
+) -> dl_clip_studio::Result<Step> {
+    let publication = publications::latest_for_project(&studio.pool, project.id).await?;
+    let exported = projects::exported(&studio.pool, project.id, items).await?;
+    Ok(Step::current(
+        project,
+        items,
+        exported,
+        publication.as_ref(),
+    ))
 }
 
-pub fn clip_count(count: usize) -> String {
+fn length_label(items: &[ProjectItem]) -> Option<String> {
+    let known: Vec<i32> = items.iter().filter_map(|item| item.duration_ms).collect();
+    let total = known.iter().copied().reduce(i32::saturating_add);
+    let length = duration_label(total)?;
+    Some(if known.len() == items.len() {
+        format!("Gesamtlänge {length}")
+    } else {
+        format!("Gesamtlänge mindestens {length}")
+    })
+}
+
+pub fn extent(items: &[ProjectItem]) -> String {
+    joined([Some(clip_count(items.len())), length_label(items)])
+}
+
+fn clip_count(count: usize) -> String {
     match count {
         1 => "1 Clip".into(),
         count => format!("{count} Clips"),
@@ -117,7 +141,7 @@ fn action(step: Step, current: Step, project: &Project, has_items: bool) -> Mark
 
 pub fn step_list(project: &Project, has_items: bool, current: Step) -> Markup {
     html! {
-        section id="project-steps" class="ccs-panel" aria-labelledby="project-steps-title" {
+        section id="project-steps" class="ccs-panel" data-row=(api(&format!("/projects/{}/steps", project.id))) data-kind="project" data-id=(project.id) data-rev=(project.revision) aria-labelledby="project-steps-title" {
             h2 id="project-steps-title" { "Nächste Schritte" }
             ol class="ccs-flow" {
                 @for (index, step) in LISTED.into_iter().enumerate() {
