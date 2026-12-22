@@ -90,7 +90,7 @@
             font-weight: 700;
         }
         h2 {
-            margin: 0;
+            margin: 0 0 1rem;
             font-size: 1.25rem;
             font-weight: 700;
         }
@@ -167,6 +167,9 @@
             background: var(--surface-hover);
             border-color: transparent;
             color: var(--parchment);
+        }
+        .section-actions > button.reload:first-child {
+            margin-left: -1rem;
         }
         button.namespace, button.secondary, button.autostart-toggle {
             background: transparent;
@@ -426,7 +429,7 @@
             flex-wrap: wrap;
             margin-bottom: 1rem;
         }
-        .section-header h2 {
+        .section-header h2, summary h2, summary h3 {
             margin: 0;
         }
         .section-header small {
@@ -736,7 +739,8 @@
             gap: 12px;
             margin-top: 8px;
         }
-        .voice-table, .dev-table-wrap, .dl-build-table-wrap, .reaction-role-table-wrap {
+        .voice-table, .dev-table-wrap, .dl-build-table-wrap, .reaction-role-table-wrap, #member-events-container {
+            container: table-wrap / inline-size;
             width: 100%;
             max-width: 100%;
             overflow-x: auto;
@@ -1095,6 +1099,7 @@
         }
         .attention-list a > span:last-child {
             margin-left: auto;
+            flex: none;
             color: var(--muted);
             font-size: 0.875rem;
         }
@@ -1158,9 +1163,12 @@
         .dl-build-table input[type="text"],
         .dl-build-table input[type="number"] {
             width: 100%;
-            min-width: 110px;
-            padding: 0.5rem 0.625rem;
+            min-width: 76px;
+            padding: 0.5rem;
             font-size: 0.875rem;
+        }
+        .dl-build-table :is(th, td) {
+            padding-inline: 0.5rem;
         }
         .dl-build-table .toggle {
             display: inline-flex;
@@ -1171,7 +1179,7 @@
             display: flex;
             flex-direction: column;
             gap: 4px;
-            min-width: 170px;
+            min-width: 84px;
         }
         .dl-build-status-pill {
             display: inline-flex;
@@ -1237,6 +1245,9 @@
         }
         .reaction-role-table {
             min-width: 0;
+        }
+        .reaction-role-table td:nth-child(-n + 3) {
+            overflow-wrap: anywhere;
         }
         .reaction-role-row {
             cursor: pointer;
@@ -1378,8 +1389,8 @@
         .dev-kpi-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-            gap: 12px;
-            margin-top: 12px;
+            gap: 1.25rem 0.75rem;
+            margin: 0.75rem 0 2.5rem;
         }
         .dev-kpi .kpi-delta {
             font-size: 0.8125rem;
@@ -1399,8 +1410,10 @@
             font-size: 0.8125rem;
         }
         .dev-table th, .dev-table td {
-            white-space: nowrap;
             vertical-align: top;
+        }
+        .dev-table th, .dev-table td.num {
+            white-space: nowrap;
         }
         .dev-table th.num, .dev-table td.num {
             text-align: right;
@@ -1543,9 +1556,11 @@
         .scrim-match-controls .scrim-actions .scrim-lobby-request {
             grid-column: 1 / -1;
         }
-        .scrim-result-list {
+        div.scrim-result-list {
             display: grid;
             gap: 4px;
+        }
+        .scrim-result-list {
             color: var(--muted);
             font-size: 0.8125rem;
         }
@@ -2022,7 +2037,6 @@
         }
         .insights-panel .page-head {
             display: flex;
-            justify-content: space-between;
             gap: 16px;
             flex-wrap: wrap;
             align-items: end;
@@ -2053,6 +2067,9 @@
         }
         .insights-panel .grid {
             gap: 16px;
+        }
+        .insights-panel .card + .grid {
+            margin-top: 16px;
         }
         .insights-panel .grid.two {
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2165,6 +2182,12 @@
             max-height: 290px;
             overflow: auto;
         }
+        .insights-panel > .controls {
+            margin-bottom: 2rem;
+        }
+        .insights-panel .rate-values table {
+            min-width: 26rem;
+        }
         @media (min-width: 1250px) {
             .scrim-grid > .scrim-block-card,
             .scrim-grid > .scrim-manual-card {
@@ -2191,8 +2214,12 @@
             .tab-nav {
                 max-height: none;
                 overflow: visible;
-                padding: 14px;
+                margin: 0;
+                padding: 0;
                 gap: 8px;
+            }
+            .nav-brand {
+                padding: 0;
             }
             .nav-mobile-toggle {
                 display: flex;
@@ -2250,7 +2277,16 @@
                 display: none;
             }
         }
-        @media (max-width: 720px) {
+        @container table-wrap (max-width: 780px) {
+            .dev-table :is(th, td) {
+                padding-inline: 0.5rem;
+            }
+        }
+        @container table-wrap (max-width: 720px) {
+            .stack-table .toggle {
+                flex-direction: row;
+                justify-self: start;
+            }
             .stack-table, .stack-table tbody, .stack-table tr {
                 display: block;
                 width: 100%;
@@ -2282,6 +2318,14 @@
                 align-items: center;
                 gap: 0.25rem 0.75rem;
             }
+            .stack-table td:nth-child(n) {
+                width: 100%;
+                padding-inline: 0;
+                white-space: normal;
+            }
+            .stack-table td.num {
+                text-align: left;
+            }
             .stack-table td[data-label] > * {
                 grid-column: 2;
             }
@@ -2291,6 +2335,8 @@
                 color: var(--muted);
                 font-size: 0.8125rem;
             }
+        }
+        @media (max-width: 720px) {
             .dashboard-shell {
                 padding: 12px 12px 24px;
                 gap: 14px;
@@ -2317,6 +2363,9 @@
             }
             .section-actions {
                 gap: 8px;
+            }
+            .segmented + button.reload, .voice-meta + button.reload {
+                margin-left: -1rem;
             }
             .section-actions .voice-meta {
                 flex-basis: 100%;
@@ -2371,13 +2420,21 @@
             .audit-categories {
                 grid-column: span 1;
             }
-            .brain-map-head, .brain-map-controls {
-                padding-left: 14px;
-                padding-right: 14px;
+            .dev-kpi-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
             }
-            .brain-knowledge-status, .brain-map-data {
-                margin-left: 14px;
-                margin-right: 14px;
+            .brain-map {
+                padding: 0;
+                border: 0;
+                background: transparent;
+            }
+            .brain-map-head, .brain-map-controls, .brain-knowledge-status {
+                padding-left: 0;
+                padding-right: 0;
+            }
+            .brain-map-data, .brain-map-layout, #brain-map-status, #brain-map-error {
+                margin-left: 0;
+                margin-right: 0;
             }
             .brain-map-toolbar {
                 left: 8px;
@@ -3044,7 +3101,7 @@
 
             <div class="audit-table-card">
                 <div class="dev-table-wrap">
-                    <table class="dev-table audit-table">
+                    <table class="dev-table audit-table stack-table">
                         <thead>
                             <tr>
                                 <th>Zeit</th>
@@ -3128,7 +3185,7 @@
             <details class="group brain-technical"><summary><h3>Entscheidungen im Detail</h3></summary>
                 <p class="voice-meta">So hat das Zweitgehirn in dieser Woche entschieden, je Quelle.</p>
                 <div class="dev-table-wrap">
-                    <table class="dev-table" id="brain-ledger-table">
+                    <table class="dev-table stack-table" id="brain-ledger-table">
                         <thead>
                             <tr>
                                 <th>Quelle</th>
@@ -3189,7 +3246,7 @@
             <div class="dev-block">
                 <h2>Nach Projekt</h2>
                 <div class="dev-table-wrap">
-                    <table class="dev-table" id="repo-activity-table">
+                    <table class="dev-table stack-table" id="repo-activity-table">
                         <thead>
                             <tr>
                                 <th>Projekt</th>
@@ -3305,8 +3362,8 @@
   <section id="insights-invites">
     <h3>Beliebteste Einladungen</h3>
     <p class="hint">Beitritte der letzten 28 Tage, nach Einladungslink.</p>
-    <div class="card">
-      <table id="insights-invitesTable">
+    <div class="dev-table-wrap">
+      <table id="insights-invitesTable" class="stack-table">
         <thead><tr><th>Einladungslink</th><th>Eingeladen von</th><th class="num">Beitritte</th></tr></thead>
         <tbody><tr><td colspan="3" class="empty">Lade…</td></tr></tbody>
       </table>
@@ -4580,14 +4637,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return 'Aktiv';
     }
 
-    function renderReactionRoles() {
+    function renderReactionRoles(emptyText = 'Noch keine Zuordnung angelegt.') {
         if (!reactionRoleRows) return;
         reactionRoleRows.innerHTML = '';
         if (!reactionRoleMappings.length) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
             td.colSpan = 7;
-            td.textContent = 'Noch keine Zuordnung angelegt.';
+            td.textContent = emptyText;
             td.className = 'cell-hint';
             tr.appendChild(td);
             reactionRoleRows.appendChild(tr);
@@ -4652,6 +4709,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Laden fehlgeschlagen', 'error');
+            renderReactionRoles('Die Zuordnungen konnten nicht geladen werden. Bitte neu laden.');
             handleLoadError('/api/reaction-roles', err, loadReactionRoles);
         }
     }
@@ -4741,6 +4799,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 ? err.message
                 : 'Die Zuständigkeit konnte nicht geladen werden. Bitte lade die Seite neu.';
             scrimRuntimeMessage.className = 'scrim-message error';
+            const operationalState = document.getElementById('scrim-operational-state');
+            operationalState.textContent = 'Ob der Bot gerade Scrims verwaltet, konnte nicht geprüft werden. Bitte neu laden.';
+            operationalState.classList.add('status-error');
             handleLoadError('/api/scrim-runtime-control', err, loadScrimRuntimeControl);
         }
     }
@@ -4801,6 +4862,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     const SCRIM_STATUS_LABELS = {
+        active: 'Aktiv',
+        inactive: 'Inaktiv',
         draft: 'Entwurf',
         planned: 'Geplant',
         scheduled: 'Geplant',
@@ -5965,7 +6028,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 participant.rank,
                 participant.roles,
                 participant.availability,
-                participant.status,
+                scrimStatusLabel(participant.status),
             ].forEach((value) => {
                 const td = document.createElement('td');
                 td.textContent = scrimCell(value);
@@ -7174,7 +7237,7 @@ function renderMemberSourceAnalytics(data) {
     renderMemberSourceList(
         memberSourceBotInvite,
         (analytics.bot_invite_breakdown || []).slice(0, 8),
-        'Keine Bot Invites.',
+        'Keine Bot-Einladungen.',
         (row) => ({
             label: row.label || 'Bot',
             href: row.invite_url || '',
@@ -7223,6 +7286,7 @@ function renderMemberEvents(data, totals) {
     }
 
     const table = document.createElement('table');
+    table.className = 'stack-table';
     const thead = document.createElement('thead');
     thead.innerHTML = '<tr><th>Mitglied</th><th>Was</th><th>Wann</th></tr>';
     table.appendChild(thead);
@@ -7243,6 +7307,7 @@ function renderMemberEvents(data, totals) {
     });
 
     table.appendChild(tbody);
+    labelCells(tbody);
     memberEventsContainer.appendChild(table);
 
     if (events.length > 15) {
@@ -7350,6 +7415,7 @@ function renderUserRetention(data) {
         const wrapper = document.createElement('div');
         wrapper.className = 'voice-table';
         const table = document.createElement('table');
+        table.className = 'stack-table';
         const thead = document.createElement('thead');
         thead.innerHTML = '<tr><th>Mitglied</th><th>Tage inaktiv</th><th>Letzte Aktivität</th><th>Aktivität</th><th>Nachricht</th></tr>';
         table.appendChild(thead);
@@ -7395,6 +7461,7 @@ function renderUserRetention(data) {
         });
 
         table.appendChild(tbody);
+        labelCells(tbody);
         wrapper.appendChild(table);
         retentionRecent.appendChild(wrapper);
     }
@@ -7895,6 +7962,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             const max = Math.max(...vals, 1);
             const W = 120, H = 26, n = vals.length;
             const step = n > 1 ? W / (n - 1) : 0;
+            if (n === 1) {
+                return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><circle cx="4" cy="${H / 2}" r="3" fill="#cfa85c" /></svg>`;
+            }
             const pts = vals.map((v, i) => `${(i * step).toFixed(1)},${(H - (v / max) * (H - 3) - 1.5).toFixed(1)}`).join(' ');
             return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`
                 + `<polyline points="${pts}" fill="none" stroke="#cfa85c" stroke-width="1.5" /></svg>`;
@@ -7913,7 +7983,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }).sort((x, y) => y.c - x.c);
             tbody.innerHTML = rows.map(({ repo, i, c, a, r, f }) => `
                 <tr>
-                    <td><span class="dev-repo-dot" style="background:${REPO_COLORS[i % REPO_COLORS.length]}"></span>${esc(repo.name)}</td>
+                    <td><span><span class="dev-repo-dot" style="background:${REPO_COLORS[i % REPO_COLORS.length]}"></span>${esc(repo.name)}</span></td>
                     <td class="num">${fmtInt(c)}</td>
                     <td class="num dev-add">${fmtInt(a)}</td>
                     <td class="num dev-del">${fmtInt(r)}</td>
@@ -7921,6 +7991,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     <td>${sparkline(repo, cutoff)}</td>
                     <td class="voice-meta">${esc(shortDay(repo.first_commit))} bis ${esc(shortDay(repo.last_commit))}, insgesamt ${fmtInt(repo.total_commits)}</td>
                 </tr>`).join('');
+            labelCells(tbody);
         }
 
         let pollTimer = null;
@@ -8143,6 +8214,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             try {
                 const data = await fetchJSON(`/api/audit-log?${query()}`);
                 tbody.insertAdjacentHTML('beforeend', data.entries.map(row).join(''));
+                labelCells(tbody);
                 loaded += data.entries.length;
                 offset = loaded;
                 total = data.total;
@@ -8238,6 +8310,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 }).join('');
                 return `<tr><td>${esc(source)}</td>${cells}</tr>`;
             }).join('');
+            labelCells(body);
         }
 
         function renderReasons(reasons) {
@@ -8329,7 +8402,7 @@ async function fetchJson(url) {
     location.href = "/auth/discord/login?next=%2Finsights";
     throw httpError(res.status, "nicht angemeldet");
   }
-  if (!res.ok) throw httpError(res.status, `${url} → HTTP ${res.status}`);
+  if (!res.ok) throw httpError(res.status, 'Der Server hat einen Fehler gemeldet. Bitte neu laden.');
   return res.json();
 }
 
@@ -8796,6 +8869,7 @@ function renderInvites(top) {
       <td>${esc(r.inviter_label ?? (r.inviter_id ? `Mitglied ${r.inviter_id}` : "unbekannt"))}</td>
       <td class="num">${nf.format(r.joins)}</td>
     </tr>`).join("");
+  labelCells(body);
 }
 
 async function ensureCsrf() {

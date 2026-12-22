@@ -245,6 +245,7 @@
             try { render(await fetchJSON(definition.endpoint, { cache: 'no-store' })); }
             catch (problem) {
                 error.textContent = problem.message || 'Einstellungen konnten nicht geladen werden.';
+                if (!state.loaded) count.textContent = 'Nicht geladen';
                 window.handleLoadError?.(definition.endpoint, problem, () => load(false));
             }
             finally { busy(false); }
