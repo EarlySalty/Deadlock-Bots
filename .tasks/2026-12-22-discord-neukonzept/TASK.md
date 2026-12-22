@@ -1,6 +1,6 @@
 # Discord server redesign
 
-Source of truth for the look: `konzept.html` (German mockups). Status: proposal, not yet approved by the owner.
+Source of truth for the look: `konzept.html` (German mockups). Status: approved by the owner on 2026-12-22 with the changes in `DECISIONS.md`; those win over any older line here.
 
 ## Goal
 A calm, ordered server: grouped grey buttons, one message per job, every useful channel linked.
@@ -10,6 +10,7 @@ Reference: a RobRun panel supplied by the owner (small status card, then titled 
 With a fresh test account that has only the default member role: every panel, compass, onboarding and server guide link opens a visible channel, no placeholder text is shown, and each redesigned channel holds exactly the messages drawn in `konzept.html`.
 
 ## Out of scope
+Channel order, categories, names, moves and merges (owner: stay exactly as they are). Clip submissions and admin dashboard (own thread, see `REGISTER.md`).
 Scrims, Moderation, VIP, Streamer and Archive areas; PUG logic; voice engine behaviour; AI features.
 
 ## Findings with evidence (live state 2026-12-22, origin/main 394c1a3fe)
@@ -27,14 +28,17 @@ Scrims, Moderation, VIP, Streamer and Archive areas; PUG logic; voice engine beh
 2. Voice: one owner in `router.rs`, retire the panel part of `voice_ux_publish.rs`, new open panel, lane panel in the lane chat, modals and replies. Reuse the existing engine calls.
 3. Compass as one message from `assets/welcome_texts.toml`.
 4. Onboarding and server guide.
-5. Rank guide, donation page, FAQ, coaching, tickets.
-6. Channel moves, merges and clean-up.
+5. Account linking (channel deadlock-rang), donation page, FAQ, coaching, tickets.
+6. New banner set, file names unchanged.
+7. Clean-up, only after an explicit yes.
+
+Separate branches and pull requests: Deadlock-Steam-Bot (link without friend request and rank role), Deadlock-Brain (complete server knowledge, after the wording is final). New "no friend request" wording goes live only after the Steam bot change.
 
 ## Constraints
-- Keep every live `custom_id` working. The gate is one toggle (`tv_rank_gate`), so it is one button whose label follows the state.
+- Keep every live `custom_id` working. The rank gate (`tv_rank_gate*`) is switched off by one constant or config value: button and advert hidden, old buttons answer that it is off, engine code stays.
 - Do not remove the empty categories Ranked (1412804540994162789) and Street Brawl (1357422957017698478): the voice code refers to them.
-- `mitspieler-suche` 1376335502919335936 is hard-wired in `dl-activity` (`LFG_CHANNEL_ID`); keep this one when merging.
+- `mitspieler-suche` 1376335502919335936 is hard-wired in `dl-activity` (`LFG_CHANNEL_ID`).
 - `so-läufts-hier` 1562083323507900517 is used by `config/bot.toml`; keep it.
 - The rank question also grants the base role Deadlocker, so it stays required.
 - The archived legacy panels are still edited at startup; remove their rows together with the messages.
-- Drafts go to the internal log channel first. Deletions, channel moves and the greeting in the owner's name need an explicit yes.
+- Drafts go to the internal log channel first. Deletions and the greeting in the owner's name need an explicit yes.

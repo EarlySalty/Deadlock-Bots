@@ -1,13 +1,33 @@
 # Decisions
 
-All OPEN until the owner answers. Recommendation first.
+## Owner, 2026-12-22
 
-| # | Question | Options | Recommendation and reason | State |
-|---|---|---|---|---|
-| 1 | Where is a voice channel managed? | in its own chat / central channel | Own chat: only there can the panel show owner, limit and greyed-out buttons. Reverses the central panel of 2026-07-03 (c9f5ac86e); that commit gives no reason for moving away from the old flow. | OPEN |
-| 2 | Which teammate search stays? | COMMUNITY / both | COMMUNITY: 245 writers in 90 days against 25, and the bot is wired to it. Loses the protected spot for beginners. | OPEN |
-| 3 | Ticket panel | keep Ticket Tool with German texts / own bot tickets | Keep and translate: least work, no migration of ticket history. | OPEN |
-| 4 | Channel moves and renames | as drawn / looks only | As drawn. | OPEN |
-| 5 | Deletions (3 legacy panels, 16 closed tickets, 2 empty hidden channels) | yes / no | Asked separately with the list before step 6, never by timeout. | OPEN |
+| Topic | Decision |
+|---|---|
+| Channel order | Nothing moves, merges or gets renamed. Both teammate searches stay. Support ticket stays its own category. |
+| Rank gate | Switched off, code stays. |
+| Linking | "Rang verknüpfen" becomes "Account verknüpfen": voluntary, friendly wording, no friend request, no rank. Purpose: estimate MMR and where people fit. |
+| Promotion | Link the own Twitch channels, the YouTube channel, the website and the streamer programme. |
+| Onboarding | Three questions. The rank question keeps its wording and all twelve answers. Ping answers stay separate. |
+| Banners | Keep the heavy amber look, one logo. Variants A, B and C (flat and minimal) rejected. Wanted: steampunk game art with rich 18th/19th century ornament. |
+| Brain | Knows the whole server and can explain it. |
+| Clips | Submissions and admin dashboard go to another agent. |
 
-Own design choices, not wishes of the owner: "Sprachkanal" replaces Lane and Router in user texts, no banners except on the compass, gold only in icons, three onboarding questions, team list behind a button.
+## Asked on 2026-12-22, open
+
+| # | Question | Recommendation | State |
+|---|---|---|---|
+| 1 | Banner 1 goldsmith, 2 clockwork, 3 Art Nouveau | 2 | OPEN |
+| 2 | YouTube channel link | none, never guess; the button stays out until it is known | OPEN |
+| 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | OPEN |
+| 4 | Brain: knowledge only, or also look and voice | knowledge only | OPEN |
+| 5 | Deletions (3 legacy panels, 16 closed tickets, 2 empty hidden channels) | ask with the list, never by timeout | OPEN |
+
+## Own choices, not wishes of the owner
+
+- "dachlog" is read as `https://www.twitch.tv/dach_lock`.
+- The ping answers sit as separate answers in the third onboarding question.
+- The voice panel moves into the chat of each voice channel; only there can it show owner and limit. This reverses the central panel of 2026-07-03 (c9f5ac86e). The old buttons keep working.
+- Ticket Tool stays, its panel gets German texts.
+- "Sprachkanal" replaces Lane and Router in user texts.
+- Banner plates are generated with the image tool of the local Codex CLI from a generic style prompt; logo and lettering (Cinzel, OFL) are set on top by script.
