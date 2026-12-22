@@ -866,9 +866,7 @@ pub async fn voice_history(
                 SELECT CASE
                         WHEN $1 = 'hour' THEN to_char(utc_started, 'HH24')
                         WHEN $1 = 'day' THEN EXTRACT(DOW FROM utc_started)::INT::TEXT
-                        WHEN $1 = 'week' THEN to_char(utc_started, 'YYYY-') ||
-                            lpad(((EXTRACT(DOY FROM utc_started)::INT - 1 -
-                                ((8 - EXTRACT(ISODOW FROM date_trunc('year', utc_started))::INT) % 7) + 7) / 7)::TEXT, 2, '0')
+                        WHEN $1 = 'week' THEN to_char(utc_started, 'IYYY-IW')
                         ELSE to_char(utc_started, 'YYYY-MM')
                        END AS bucket,
                        duration_seconds,

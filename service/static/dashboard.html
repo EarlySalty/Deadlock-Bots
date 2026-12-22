@@ -1214,6 +1214,11 @@
             font-size: 0.8125rem;
             line-height: 1.4;
         }
+        .stale-hint {
+            flex: 1 0 100%;
+            grid-column: 1 / -1;
+            color: var(--crimson-text);
+        }
         .dl-build-empty {
             padding: 14px;
         }
@@ -2775,9 +2780,7 @@
                             </span>
                         </label>
                     </div>
-                    <div class="reaction-role-warning" id="reaction-role-backfill-warning">
-                        Beim Speichern bekommen alle, die schon reagiert haben, die Rolle und sofort eine Direktnachricht. Das lässt sich nicht zurückholen.
-                    </div>
+                    <div class="reaction-role-warning" id="reaction-role-backfill-warning"></div>
                     <div class="reaction-role-actions">
                         <button id="reaction-role-save" class="btn-primary">Speichern</button>
                         <button id="reaction-role-delete" class="btn-danger">Löschen</button>
@@ -3031,7 +3034,7 @@
                         <option value="72">Nachricht gelöscht</option>
                         <option value="73">Nachrichten gesammelt gelöscht</option>
                         <option value="74">Nachricht angepinnt</option>
-                        <option value="75">Nachricht losgelöst</option>
+                        <option value="75">Nachricht nicht mehr angepinnt</option>
                         <option value="80">Integration erstellt</option>
                         <option value="81">Integration geändert</option>
                         <option value="82">Integration gelöscht</option>
@@ -3057,9 +3060,9 @@
                         <option value="143">AutoMod hat Nachricht blockiert</option>
                         <option value="144">AutoMod hat gemeldet</option>
                         <option value="145">AutoMod hat stummgeschaltet</option>
-                        <option value="163">Begrüßung-Frage erstellt</option>
-                        <option value="164">Begrüßung-Frage geändert</option>
-                        <option value="165">Begrüßung-Frage gelöscht</option>
+                        <option value="163">Begrüßungsfrage erstellt</option>
+                        <option value="164">Begrüßungsfrage geändert</option>
+                        <option value="165">Begrüßungsfrage gelöscht</option>
                         <option value="166">Begrüßung erstellt</option>
                         <option value="167">Begrüßung geändert</option>
                         <option value="190">Startseite erstellt</option>
@@ -4375,7 +4378,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (heroTargetBuildNameOverrideInput) heroTargetBuildNameOverrideInput.value = '';
         heroActiveInput.checked = true;
         setHeroBuildDraftRows([]);
-        setHeroMessage('', 'success');
+        setHeroMessage(heroesLoadError, heroesLoadError ? 'error' : 'success');
         if (heroDeleteBtn) heroDeleteBtn.disabled = true;
     }
 
@@ -4400,7 +4403,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 'success'
             );
         } else {
-            setHeroMessage('', 'success');
+            setHeroMessage(heroesLoadError, heroesLoadError ? 'error' : 'success');
         }
         setHeroBuildDraftRows(builds);
         if (heroDeleteBtn) heroDeleteBtn.disabled = false;
@@ -4411,7 +4414,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         heroList.innerHTML = '';
         if (!deadlockHeroes || deadlockHeroes.length === 0) {
             const empty = document.createElement('div');
-            empty.textContent = 'Noch keine Helden eingetragen.';
+            empty.textContent = heroesEmptyText;
             empty.className = 'cell-hint';
             heroList.appendChild(empty);
             return;
@@ -4454,11 +4457,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     async function loadDeadlockHeroes() {
-        if (!heroList) return;
+        if (!heroList) return false;
         try {
             heroesLoading = true;
             const res = await fetchJSON('/api/deadlock/heroes');
             deadlockHeroes = res.heroes || [];
+            heroesEmptyText = 'Noch keine Helden eingetragen.';
+            heroesLoadError = '';
             deadlockConfig = res.config || { global_target_build_name: '' };
             if (globalBuildNameInput) {
                 globalBuildNameInput.value = deadlockConfig.global_target_build_name || '';
@@ -4477,12 +4482,24 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             }
             if (heroMsg && heroMsg.classList.contains('error')) setHeroMessage('');
             renderHeroList();
+            return true;
         } catch (err) {
-            setHeroMessage(err.message || 'Laden fehlgeschlagen', 'error');
+            heroesLoadError = err.message || 'Laden fehlgeschlagen';
+            heroesEmptyText = 'Die Helden konnten nicht geladen werden. Bitte neu laden.';
+            setHeroMessage(heroesLoadError, 'error');
+            renderHeroList();
             handleLoadError('/api/deadlock/heroes', err, loadDeadlockHeroes);
+            return false;
         } finally {
             heroesLoading = false;
         }
+    }
+
+    const RELOAD_FAILED_HINT = 'Die Ansicht konnte danach nicht neu geladen werden und zeigt vielleicht noch den alten Stand.';
+
+    async function reloadAfterChange(load, show, text, type = 'success') {
+        const reloaded = await load();
+        show(reloaded ? text : `${text} ${RELOAD_FAILED_HINT}`, reloaded ? type : 'error');
     }
 
     async function saveDeadlockHero(ev) {
@@ -4518,16 +4535,16 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify(payload),
             });
             selectedHeroId = res.hero?.hero_id || heroId;
-            await loadDeadlockHeroes();
+            const showSaved = (text, type) => reloadAfterChange(loadDeadlockHeroes, setHeroMessage, text, type);
             const sync = res.sync_summary || null;
             if (sync && sync.unavailable_target_schema) {
-                setHeroMessage('Gespeichert. Die Builds ließen sich nicht übertragen, weil die Zieltabelle fehlt.', 'error');
+                await showSaved('Gespeichert. Die Builds ließen sich nicht übertragen, weil die Zieltabelle fehlt.', 'error');
             } else if (sync) {
                 const timedOut = sync.timed_out ? ' Die Übertragung läuft noch.' : '';
                 const msg = `Gespeichert. Builds: ${sync.builds_to_clone || 0} neu, ${sync.builds_to_update || 0} aktualisiert, ${sync.missing_sources || 0} ohne Quelle, ${sync.errors || 0} mit Fehler.${timedOut}`;
-                setHeroMessage(msg, (sync.errors || 0) > 0 || !sync.ok ? 'error' : 'success');
+                await showSaved(msg, (sync.errors || 0) > 0 || !sync.ok ? 'error' : 'success');
             } else {
-                setHeroMessage('Gespeichert.', 'success');
+                await showSaved('Gespeichert.', 'success');
             }
         } catch (err) {
             setHeroMessage(err.message || 'Speichern fehlgeschlagen', 'error');
@@ -4548,8 +4565,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (globalBuildNameInput) {
                 globalBuildNameInput.value = deadlockConfig.global_target_build_name;
             }
-            await loadDeadlockHeroes();
-            setHeroMessage('Build-Name für alle Helden gespeichert.', 'success');
+            await reloadAfterChange(loadDeadlockHeroes, setHeroMessage, 'Build-Name für alle Helden gespeichert.');
         } catch (err) {
             setHeroMessage(err.message || 'Build-Name konnte nicht gespeichert werden', 'error');
         }
@@ -4561,16 +4577,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setHeroMessage('Wähle zuerst einen Helden aus.', 'error');
             return;
         }
-        if (!confirm('Diesen Helden mit allen eingetragenen Builds löschen?')) return;
+        const heroId = selectedHeroId;
+        const hero = deadlockHeroes.find((entry) => entry.hero_id === heroId);
+        if (!confirm(`${hero?.name || 'Unbenannter Held'} (Nr. ${heroId}) mit allen eingetragenen Builds löschen?`)) return;
         try {
-            const res = await fetchJSON(`/api/deadlock/heroes/${selectedHeroId}`, { method: 'DELETE' });
+            const res = await fetchJSON(`/api/deadlock/heroes/${heroId}`, { method: 'DELETE' });
             const sync = res.sync_summary || null;
             const msg = sync
                 ? `Held gelöscht. ${sync.removed_clones || 0} eigene Kopien entfernt, ${sync.delete_tasks_created || 0} weitere werden noch gelöscht.`
                 : 'Held gelöscht.';
-            selectedHeroId = null;
-            await loadDeadlockHeroes();
-            setHeroMessage(msg, 'success');
+            deadlockHeroes = deadlockHeroes.filter((entry) => entry.hero_id !== heroId);
+            clearHeroForm();
+            await reloadAfterChange(loadDeadlockHeroes, setHeroMessage, msg);
         } catch (err) {
             setHeroMessage(err.message || 'Löschen fehlgeschlagen', 'error');
         }
@@ -4587,12 +4605,19 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function updateReactionRoleBackfillWarning() {
         if (!reactionRoleBackfillWarning || !reactionRoleBackfillInput) return;
         reactionRoleBackfillWarning.classList.toggle('visible', !!reactionRoleBackfillInput.checked);
+        const received = reactionRoleDmEnabledInput?.checked ? 'die Rolle und eine Direktnachricht' : 'die Rolle';
+        reactionRoleBackfillWarning.textContent = `Beim nächsten Start des Bots bekommen alle, die schon reagiert haben, ${received}. Das lässt sich danach nicht zurückholen.`;
     }
 
     function showReactionRoleNames(mapping) {
         document.getElementById('reaction-role-channel-name').textContent = mapping && mapping.source_channel_name ? `#${mapping.source_channel_name}` : '';
         document.getElementById('reaction-role-role-name').textContent = mapping && mapping.role_name ? mapping.role_name : '';
     }
+
+    let reactionRolesEmptyText = 'Wird geladen…';
+    let reactionRolesLoadError = '';
+    let heroesEmptyText = 'Wird geladen…';
+    let heroesLoadError = '';
 
     function clearReactionRoleForm() {
         selectedReactionRoleId = null;
@@ -4608,7 +4633,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = false;
         if (reactionRoleDeleteBtn) reactionRoleDeleteBtn.disabled = true;
         showReactionRoleNames(null);
-        setReactionRoleMessage('', 'success');
+        setReactionRoleMessage(reactionRolesLoadError, 'error');
         updateReactionRoleBackfillWarning();
         renderReactionRoles();
     }
@@ -4631,25 +4656,42 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = !!mapping.backfill_pending;
         if (reactionRoleDeleteBtn) reactionRoleDeleteBtn.disabled = false;
         showReactionRoleNames(mapping);
-        setReactionRoleMessage('', 'success');
+        setReactionRoleMessage(reactionRolesLoadError, 'error');
         updateReactionRoleBackfillWarning();
         renderReactionRoles();
     }
 
+    function reactionRoleChannel(mapping) {
+        return mapping.source_channel_name ? `#${mapping.source_channel_name}` : `Kanal ${mapping.source_channel_id || 'unbekannt'}`;
+    }
+
+    function reactionRoleDeleteQuestion(id) {
+        const mapping = reactionRoleMappings.find((entry) => entry.id === id);
+        if (!mapping) return `Zuordnung Nr. ${id} löschen?`;
+        return [
+            'Diese Zuordnung löschen?',
+            '',
+            `Kanal: ${reactionRoleChannel(mapping)}`,
+            `Nachrichten-ID: ${mapping.message_id || 'unbekannt'}`,
+            `Emoji: ${mapping.emoji || 'unbekannt'}`,
+            `Rolle: ${mapping.role_name || mapping.role_id || 'unbekannt'}`,
+        ].join('\n');
+    }
+
     function reactionRoleStatus(mapping) {
         if (!mapping.active) return 'Inaktiv';
-        if (mapping.backfill_pending) return 'Wird nachgeholt';
+        if (mapping.backfill_pending) return 'Wird beim nächsten Bot-Start nachgeholt';
         return 'Aktiv';
     }
 
-    function renderReactionRoles(emptyText = 'Noch keine Zuordnung angelegt.') {
+    function renderReactionRoles() {
         if (!reactionRoleRows) return;
         reactionRoleRows.innerHTML = '';
         if (!reactionRoleMappings.length) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
             td.colSpan = 7;
-            td.textContent = emptyText;
+            td.textContent = reactionRolesEmptyText;
             td.className = 'cell-hint';
             tr.appendChild(td);
             reactionRoleRows.appendChild(tr);
@@ -4659,7 +4701,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const tr = document.createElement('tr');
             tr.className = 'reaction-role-row' + (selectedReactionRoleId === mapping.id ? ' active' : '');
             const values = [
-                mapping.source_channel_name ? `#${mapping.source_channel_name}` : `Nachricht ${mapping.message_id || '-'}`,
+                reactionRoleChannel(mapping),
                 mapping.emoji || '',
                 mapping.role_name || mapping.role_id || '',
                 mapping.dm_enabled ? 'an' : 'aus',
@@ -4671,6 +4713,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 td.textContent = String(value);
                 tr.appendChild(td);
             });
+            const messageId = document.createElement('div');
+            messageId.className = 'stat-sub';
+            messageId.textContent = `Nachricht ${mapping.message_id || 'unbekannt'}`;
+            tr.firstElementChild.appendChild(messageId);
             const actionTd = document.createElement('td');
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
@@ -4697,10 +4743,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     async function loadReactionRoles() {
-        if (!reactionRoleRows) return;
+        if (!reactionRoleRows) return false;
         try {
             const mappings = await fetchJSON('/api/reaction-roles');
             reactionRoleMappings = Array.isArray(mappings) ? mappings : [];
+            reactionRolesEmptyText = 'Noch keine Zuordnung angelegt.';
+            reactionRolesLoadError = '';
             if (selectedReactionRoleId) {
                 const selected = reactionRoleMappings.find((mapping) => mapping.id === selectedReactionRoleId);
                 if (selected) {
@@ -4712,10 +4760,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 renderReactionRoles();
             }
             if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
+            return true;
         } catch (err) {
-            setReactionRoleMessage(err.message || 'Laden fehlgeschlagen', 'error');
-            renderReactionRoles('Die Zuordnungen konnten nicht geladen werden. Bitte neu laden.');
+            reactionRolesLoadError = err.message || 'Laden fehlgeschlagen';
+            reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+            setReactionRoleMessage(reactionRolesLoadError, 'error');
+            renderReactionRoles();
             handleLoadError('/api/reaction-roles', err, loadReactionRoles);
+            return false;
         }
     }
 
@@ -4744,21 +4796,19 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify(payload),
             });
             selectedReactionRoleId = res.mapping ? res.mapping.id : selectedReactionRoleId;
-            await loadReactionRoles();
-            setReactionRoleMessage('Gespeichert.', 'success');
+            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gespeichert.');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Speichern fehlgeschlagen', 'error');
         }
     }
 
     async function deleteReactionRole(id = selectedReactionRoleId) {
-        if (!id || !confirm('Diese Zuordnung löschen?')) return;
+        if (!id || !confirm(reactionRoleDeleteQuestion(id))) return;
         try {
             await fetchJSON(`/api/reaction-roles/${id}`, { method: 'DELETE' });
-            selectedReactionRoleId = null;
+            reactionRoleMappings = reactionRoleMappings.filter((mapping) => mapping.id !== id);
             clearReactionRoleForm();
-            await loadReactionRoles();
-            setReactionRoleMessage('Gelöscht.', 'success');
+            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gelöscht.');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Löschen fehlgeschlagen', 'error');
         }
@@ -4799,6 +4849,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     async function loadScrimRuntimeControl() {
         try {
             renderScrimRuntimeControl(await fetchJSON('/api/scrim-runtime-control'));
+            return true;
         } catch (err) {
             scrimRuntimeMessage.textContent = err && err.isAgentRejection
                 ? err.message
@@ -4808,6 +4859,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             operationalState.textContent = 'Ob der Bot gerade Scrims verwaltet, konnte nicht geprüft werden. Bitte neu laden.';
             operationalState.classList.add('status-error');
             handleLoadError('/api/scrim-runtime-control', err, loadScrimRuntimeControl);
+            return false;
         }
     }
 
@@ -4831,8 +4883,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 if (err.agentStatus === 403) await loadScrimRuntimeControl();
                 scrimRuntimeMessage.textContent = err.message;
             } else {
-                await loadScrimRuntimeControl();
-                scrimRuntimeMessage.textContent = 'Das Umschalten hat nicht geklappt. Oben steht der Zustand, der gerade wirklich gilt.';
+                scrimRuntimeMessage.textContent = await loadScrimRuntimeControl()
+                    ? 'Das Umschalten hat nicht geklappt. Oben steht der Zustand, der gerade wirklich gilt.'
+                    : 'Das Umschalten hat nicht geklappt. Welcher Zustand gerade gilt, konnte nicht geladen werden. Bitte lade die Seite neu.';
             }
             scrimRuntimeMessage.className = 'scrim-message error';
         } finally {
@@ -5170,21 +5223,23 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             });
             scrimSelectedPresetId = Number(result.preset.id);
             setScrimMessage('Zeitvorlage gespeichert.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(err.message || 'Zeitvorlage konnte nicht gespeichert werden.', 'error');
         }
     }
 
     async function deleteScrimPreset() {
-        if (scrimSelectedPresetId === null || !confirm('Diese Zeitvorlage wirklich löschen?')) return;
+        if (scrimSelectedPresetId === null) return;
+        const preset = (scrimDefaults.presets || []).find((item) => Number(item.id) === scrimSelectedPresetId);
+        if (!confirm(`Zeitvorlage „${preset?.name || `Nr. ${scrimSelectedPresetId}`}“ wirklich löschen?`)) return;
         try {
             await fetchJSON(`/api/scrims/slot-presets/${scrimSelectedPresetId}`, {
                 method: 'DELETE',
             });
             scrimSelectedPresetId = null;
             setScrimMessage('Zeitvorlage gelöscht.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(err.message || 'Zeitvorlage konnte nicht gelöscht werden.', 'error');
         }
@@ -5377,7 +5432,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             });
             setScrimMessage('Terminabfragen angelegt.', 'success');
             scrimBlockInitialized = false;
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Terminabfragen konnten nicht angelegt werden.'), 'error');
         } finally {
@@ -6072,8 +6127,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         renderScrimParticipants();
     }
 
+    async function reloadScrims() {
+        const done = scrimMessage ? scrimMessage.textContent : '';
+        await reloadAfterChange(loadScrims, setScrimMessage, done);
+    }
+
     async function loadScrims() {
-        if (!scrimMatchRows) return;
+        if (!scrimMatchRows) return false;
         loadScrimRuntimeControl();
         try {
             const [data, defaults] = await loadTogether([
@@ -6103,9 +6163,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             renderScrims();
             if (scrimMessage && scrimMessage.classList.contains('error')) setScrimMessage('');
             if (scrimUpdated) scrimUpdated.textContent = 'Liste aktualisiert';
+            return true;
         } catch (err) {
             setScrimMessage(err && err.isAgentRejection ? err.message : `Scrims konnten nicht geladen werden${err.message ? `: ${err.message}` : ''}`, 'error');
             handleLoadError('/api/scrims:page', err, loadScrims);
+            return false;
         }
     }
 
@@ -6148,7 +6210,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setScrimMessage('Match angelegt.', 'success');
             if (scrimScheduledAtInput) scrimScheduledAtInput.value = '';
             if (scrimCoachSpectatorInput) scrimCoachSpectatorInput.value = '';
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Match konnte nicht angelegt werden.'), 'error');
         } finally {
@@ -6165,7 +6227,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify({}),
             });
             setScrimMessage('Aktion ausgelöst. Der Bot übernimmt.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Aktion fehlgeschlagen.'), 'error');
         } finally {
@@ -6188,7 +6250,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             } else {
                 setScrimMessage('Die Lobby wird erstellt. Der Lobbycode erscheint gleich in den Teamkanälen.', 'success');
             }
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Lobby konnte nicht angefordert werden.'), 'error');
             if (button) button.disabled = false;
@@ -6203,7 +6265,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify({}),
             });
             setScrimMessage('Der Lobby-Knopf wird gleich in beiden Teamkanälen gepostet.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Lobby-Knopf konnte nicht angefordert werden.'), 'error');
             if (button) button.disabled = false;
@@ -6224,7 +6286,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify({ code }),
             });
             setScrimMessage('Lobbycode gespeichert.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Lobbycode konnte nicht gespeichert werden.'), 'error');
         } finally {
@@ -6248,7 +6310,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             });
             setScrimMessage('Match-ID gespeichert. Das Ergebnis wird gleich abgerufen.', 'success');
             if (input) input.value = '';
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Match-ID konnte nicht gespeichert werden.'), 'error');
         } finally {
@@ -6274,7 +6336,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 }),
             });
             setScrimMessage('Zeitfenster freigegeben.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Zeitfenster konnte nicht freigegeben werden.'), 'error');
         } finally {
@@ -6291,7 +6353,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify({ team_id: teamId, template }),
             });
             setScrimMessage('Erinnerung freigegeben. Der Bot schreibt gleich in den Teamkanal.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Erinnerung konnte nicht freigegeben werden.'), 'error');
         } finally {
@@ -6308,7 +6370,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 body: JSON.stringify({ notes }),
             });
             setScrimMessage('Notiz gespeichert.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Notiz konnte nicht gespeichert werden.'), 'error');
         } finally {
@@ -6330,7 +6392,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             });
             if (textarea) textarea.value = '';
             setScrimMessage('Korrektur gespeichert.', 'success');
-            await loadScrims();
+            await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Korrektur konnte nicht gespeichert werden.'), 'error');
         } finally {
@@ -6493,6 +6555,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     if (reactionRoleBackfillInput) {
         reactionRoleBackfillInput.addEventListener('change', updateReactionRoleBackfillWarning);
     }
+    reactionRoleDmEnabledInput?.addEventListener('change', updateReactionRoleBackfillWarning);
     [[reactionRoleSourceChannelInput, 'reaction-role-channel-name'], [reactionRoleRoleIdInput, 'reaction-role-role-name']].forEach(([input, id]) => {
         input?.addEventListener('input', () => { document.getElementById(id).textContent = ''; });
     });
@@ -6858,6 +6921,7 @@ function renderVoiceHistory(data) {
 }
 
 let voiceHistorySequence = 0;
+let voiceHistoryShown = '';
 async function loadVoiceHistory() {
     const sequence = ++voiceHistorySequence;
     voiceHistoryUpdated.textContent = 'Wird geladen…';
@@ -6872,12 +6936,21 @@ async function loadVoiceHistory() {
         if (userId) {
             params.set('user_id', userId);
         }
+        if (voiceHistoryShown !== params.toString()) keptStands.delete('voice-history');
         const data = await fetchJSON('/api/voice-history?' + params.toString());
-        if (sequence === voiceHistorySequence) renderVoiceHistory(data);
+        if (sequence !== voiceHistorySequence) return null;
+        renderVoiceHistory(data);
+        voiceHistoryShown = params.toString();
+        keptStands.set('voice-history', formatClock());
         return null;
     } catch (err) {
         if (sequence !== voiceHistorySequence) return err;
         log('Voice-Verlauf konnte nicht geladen werden: ' + err.message, 'error');
+        const hint = keptStandHint('voice-history', err);
+        if (hint) {
+            voiceHistoryUpdated.textContent = hint;
+            return err;
+        }
         voiceHistoryUpdated.textContent = err && err.isAgentRejection ? err.message : ('Laden fehlgeschlagen: ' + err.message);
         voiceUserSummary.replaceChildren();
         voiceUserSummary.style.display = 'none';
@@ -7008,37 +7081,69 @@ async function loadAttention() {
     return errors.find(error => error?.isAgentRejection) || errors[0] || null;
 }
 
-async function loadServerStats() {
-    try {
-        const [statsData, eventsData, messageData] = await loadTogether([
-            fetchJSON('/api/server-stats'),
-            fetchJSON('/api/member-events?limit=50'),
-            fetchJSON('/api/message-activity?limit=20'),
-        ]);
-        renderServerStats(statsData);
-        renderMemberEvents(eventsData, statsData.member_events || {});
-        renderMessageActivity(messageData);
-        if (serverStatsUpdated) {
-            serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
-        }
-        return null;
-    } catch (err) {
-        log('Die Kennzahlen konnten nicht geladen werden: ' + err.message, 'error');
-        if (serverStatsUpdated) serverStatsUpdated.textContent = '';
-        for (const container of [memberEventsContainer, messageActivityContainer, memberSourceSummary]) {
-            if (!container) continue;
-            const note = document.createElement('p');
-            note.className = 'voice-meta';
-            note.textContent = err && err.isAgentRejection ? err.message : 'Die Daten konnten nicht geladen werden. Bitte neu laden.';
+const keptStands = new Map();
+
+function keptStandHint(key, err) {
+    const stand = keptStands.get(key);
+    if (!stand || !isTemporaryStatus(err && (err.agentStatus || err.status))) return '';
+    return `Aktualisieren fehlgeschlagen. Du siehst den Stand von ${stand} Uhr.`;
+}
+
+function showLoadProblem(containers, key, err, fallback) {
+    const hint = keptStandHint(key, err);
+    if (!hint) keptStands.delete(key);
+    for (const container of containers) {
+        if (!container) continue;
+        const note = document.createElement('p');
+        note.className = hint ? 'voice-meta stale-hint' : 'voice-meta';
+        note.textContent = hint || (err && err.isAgentRejection ? err.message : fallback);
+        if (hint) {
+            container.querySelector(':scope > .stale-hint')?.remove();
+            container.prepend(note);
+        } else {
             container.replaceChildren(note);
         }
-        if (serverStatsSummary) {
-            serverStatsSummary.innerHTML = err && err.isAgentRejection
-                ? `<div class="voice-meta">${esc(err.message)}</div>`
-                : '<div class="voice-meta">Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.</div>';
-        }
+    }
+    return Boolean(hint);
+}
+
+async function loadPart(key, containers, fallback, task) {
+    try {
+        await task();
+        keptStands.set(key, formatClock());
+        return null;
+    } catch (err) {
+        log(`${fallback} ${err.message}`, 'error');
+        showLoadProblem(containers, key, err, fallback);
         return err;
     }
+}
+
+let memberEventTotals = null;
+async function loadServerStats() {
+    const statsLoad = loadPart('server-stats', [serverStatsSummary, memberSourceSummary],
+        'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
+            const data = await fetchJSON('/api/server-stats');
+            memberEventTotals = data.member_events || {};
+            renderServerStats(data);
+        });
+    const results = await Promise.all([
+        statsLoad,
+        loadPart('member-events', [memberEventsContainer],
+            'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
+                const [data] = await Promise.all([fetchJSON('/api/member-events?limit=50'), statsLoad]);
+                renderMemberEvents(data, memberEventTotals);
+            }),
+        loadPart('message-activity', [messageActivityContainer],
+            'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
+                renderMessageActivity(await fetchJSON('/api/message-activity?limit=20'));
+            }),
+    ]);
+    if (serverStatsUpdated) {
+        const stand = keptStands.get('server-stats');
+        serverStatsUpdated.textContent = stand ? `Stand ${stand} Uhr` : '';
+    }
+    return results.find(error => error?.isAgentRejection) || results.find(Boolean) || null;
 }
 
 function renderMemberSourceList(container, rows, emptyText, formatter) {
@@ -7278,7 +7383,7 @@ function renderMemberEvents(data, totals) {
 
     const summary = document.createElement('p');
     summary.className = 'voice-meta';
-    summary.textContent = `Seit Beginn der Aufzeichnung: ${[['join', 'Beitritte'], ['leave', 'Austritte'], ['ban', 'Bans']].map(([key, label]) => `${(Number(totals[key]) || 0).toLocaleString('de-DE')} ${label}`).join(', ')}`;
+    summary.textContent = !totals ? 'Die Gesamtzahlen konnten nicht geladen werden.' : `Seit Beginn der Aufzeichnung: ${[['join', 'Beitritte'], ['leave', 'Austritte'], ['ban', 'Bans']].map(([key, label]) => `${(Number(totals[key]) || 0).toLocaleString('de-DE')} ${label}`).join(', ')}`;
     memberEventsContainer.appendChild(summary);
 
     const events = data.events || [];
@@ -7511,6 +7616,7 @@ function buildLeaveSurveyImageUrl(token, filename) {
 const LEAVE_GROUPS = { A: 'Nur kurz da', B: 'Länger aktiv', C: 'Wenig aktiv' };
 const LEAVE_DELIVERY = { sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen' };
 const LEAVE_REASONS = {
+    unknown: 'Kein Grund angegeben',
     onboarding_failed: 'Verifizierung hat nicht geklappt',
     confusing: 'Server war unübersichtlich',
     not_found: 'Nicht gefunden, wonach gesucht wurde',
@@ -7732,17 +7838,15 @@ async function loadUserRetention() {
     try {
         const data = await fetchJSON('/api/user-retention');
         renderUserRetention(data);
+        keptStands.set('user-retention', formatClock());
         if (retentionUpdated) {
             retentionUpdated.textContent = `Stand ${formatClock()} Uhr`;
         }
         return null;
     } catch (err) {
         log('Mitgliederbindung konnte nicht geladen werden: ' + err.message, 'error');
-        if (retentionSummary) {
-            retentionSummary.innerHTML = err && err.isAgentRejection
-                ? `<div class="voice-meta">${esc(err.message)}</div>`
-                : '<div class="voice-meta">Die Aktivitätsdaten konnten nicht geladen werden. Bitte neu laden.</div>';
-        }
+        const kept = showLoadProblem([retentionSummary], 'user-retention', err, 'Die Aktivitätsdaten konnten nicht geladen werden. Bitte neu laden.');
+        if (!kept) retentionRecent?.replaceChildren();
         return err;
     }
 }
@@ -7751,28 +7855,24 @@ async function loadLeaveSurveys() {
     try {
         const data = await fetchJSON('/api/leave-surveys');
         renderLeaveSurveys(data);
+        keptStands.set('leave-surveys', formatClock());
         if (leaveSurveysUpdated) {
             leaveSurveysUpdated.textContent = `Stand ${formatClock()} Uhr`;
         }
         return null;
     } catch (err) {
         log('Rückmeldungen nach dem Austritt konnten nicht geladen werden: ' + err.message, 'error');
-        if (leaveSurveysSummary) {
-            leaveSurveysSummary.innerHTML = err && err.isAgentRejection
-                ? `<div class="voice-meta">${esc(err.message)}</div>`
-                : '<div class="voice-meta">Die Rückmeldungen konnten nicht geladen werden. Bitte neu laden.</div>';
-        }
-        if (leaveSurveysReasons) {
-            leaveSurveysReasons.innerHTML = '';
-        }
-        if (leaveSurveysRecent) {
-            leaveSurveysRecent.innerHTML = '';
+        const kept = showLoadProblem([leaveSurveysSummary], 'leave-surveys', err, 'Die Rückmeldungen konnten nicht geladen werden. Bitte neu laden.');
+        if (!kept) {
+            leaveSurveysReasons?.replaceChildren();
+            leaveSurveysRecent?.replaceChildren();
         }
         return err;
     }
 }
 
 let coNetworkSequence = 0;
+let coNetworkShown = '';
 function renderCoNetwork(data) {
     const nodes = Array.isArray(data?.nodes) ? data.nodes : [];
     const links = Array.isArray(data?.links) ? [...data.links].sort((a,b) => safeNumber(b.shared_seconds) - safeNumber(a.shared_seconds)) : [];
@@ -7811,12 +7911,21 @@ async function loadCoNetwork() {
     const params = new URLSearchParams({range: document.getElementById('co-network-range').value, limit: '50'});
     if (currentVoiceUser) params.set('user_id', currentVoiceUser);
     coNetworkMeta.textContent = 'Wird geladen…';
+    if (coNetworkShown !== params.toString()) keptStands.delete('co-network');
     try {
         const data = await fetchJSON('/api/co-player-network?' + params.toString());
-        if (sequence === coNetworkSequence) renderCoNetwork(data);
+        if (sequence !== coNetworkSequence) return null;
+        renderCoNetwork(data);
+        coNetworkShown = params.toString();
+        keptStands.set('co-network', formatClock());
         return null;
     } catch (error) {
         if (sequence !== coNetworkSequence) return error;
+        const hint = keptStandHint('co-network', error);
+        if (hint) {
+            coNetworkMeta.textContent = hint;
+            return error;
+        }
         coNetworkMeta.textContent = error && error.isAgentRejection ? '' : 'Laden fehlgeschlagen';
         coNetworkList.textContent = error && error.isAgentRejection ? error.message : ('Mitspieler konnten nicht geladen werden: ' + error.message);
         return error;
@@ -8077,13 +8186,13 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 }
                 data = await fetchJSON('/api/repo-activity', {});
                 renderAll();
+                if (data?.available) keptStands.set('repo-activity', formatClock());
             } catch (e) {
                 stopPolling();
                 updateCollectButton(false);
-                const grid = $('repo-kpi-grid');
-                if (grid) grid.innerHTML = e && e.isAgentRejection
-                    ? `<div class="voice-meta">${esc(e.message)}</div>`
-                    : `<div class="voice-meta">Die Projektdaten konnten nicht geladen werden: ${esc(e.message)}</div>`;
+                const hint = keptStandHint('repo-activity', e);
+                if (hint) $('repo-activity-updated').textContent = forceCollect ? `Neu zählen fehlgeschlagen: ${e.message}` : hint;
+                else showLoadProblem([$('repo-kpi-grid')], 'repo-activity', e, `Die Projektdaten konnten nicht geladen werden: ${e.message}`);
                 if (!forceCollect) handleLoadError('/api/repo-activity', e, () => load(false));
             }
         }
@@ -8228,7 +8337,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 total = data.total;
                 summary.textContent = `${loaded.toLocaleString('de-DE')} von ${total.toLocaleString('de-DE')} Einträgen`;
                 noiseHint.textContent = data.noise_hidden
-                    ? `${data.noise_hidden.toLocaleString('de-DE')} automatische Einträge ausgeblendet: Ränge, eigene Sprachkanäle, Threads, selbst gewählte Rollen, Kanalstatus und Einladungen.`
+                    ? `${data.noise_hidden.toLocaleString('de-DE')} automatische Einträge ausgeblendet: Ränge, eigene Sprachkanäle, Themen, selbst gewählte Rollen, Kanalstatus und Einladungen.`
                     : '';
                 empty.classList.toggle('audit-hidden', total !== 0);
                 more.classList.toggle('audit-hidden', loaded >= total);
@@ -9173,6 +9282,9 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             serverStatsPoller.runNow();
             attentionPoller.runNow();
         });
+    }
+    for (const id of ['insights-refreshInsights', 'voice-history-refresh']) {
+        document.getElementById(id).addEventListener('click', () => serverStatsPoller.runNow());
     }
     document.getElementById('clips-refresh').addEventListener('click', () => clipsPoller.runNow());
     if (coNetworkRefreshBtn) {

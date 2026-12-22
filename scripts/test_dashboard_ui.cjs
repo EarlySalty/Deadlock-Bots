@@ -20,6 +20,8 @@ const routes = [...backend.matchAll(/\.route\(\s*"([^"]+)"/g)].map(match=>new Re
 let voiceDelay = false;
 let searchFails = false;
 let clipsFail = false;
+const failingReads = new Set();
+let reactionRoles = [];
 let insightsFail = false;
 let insightsDelay = false;
 let authStatus = 200;
@@ -122,7 +124,9 @@ function payload(url) {
     if (uri.pathname === '/api/scrim-runtime-control') return {mode:'legacy',operational_writer:'dl-bots',epoch:1,updated_at:1788850000};
     if (uri.pathname === '/api/scrims') return {teams:[{id:1,name:'Erstes Team',members:[]},{id:2,name:'Zweites Team',members:[]}],matches:[{id:12,team_a_id:1,team_b_id:2,status:'planned',lobby_state:'planned',scheduled_at:1788850000}],participants:[],match_request_summaries:[],lagebilder:[],lagebild_enabled:false};
     if (uri.pathname === '/api/scrims/match-requests/defaults') return {templates:[],presets:[]};
-    if (uri.pathname === '/api/reaction-roles') return [];
+    if (uri.pathname === '/api/reaction-roles') return reactionRoles;
+    if (uri.pathname === '/api/message-activity') return {summary:{total_users:1,total_messages:7,avg_per_user:7},top_users:[{display_name:'Schreiber',message_count:7}]};
+    if (uri.pathname === '/api/leave-surveys') return {totals:{total:1},by_reason:[{reason_code:'unknown',count:1}],recent:[]};
     if (uri.pathname === '/api/clips/overview') return {waiting:3,ready:1,open_projects:2,failed_tasks:0};
     if (uri.pathname === '/api/deadlock/heroes') return {heroes:[]};
     if (uri.pathname === '/api/audit-log') return {entries:[],total:0,noise_hidden:0};
@@ -168,7 +172,7 @@ const dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
             if (uri.pathname === '/api/auth/me') { await wait(180); authResolvedAt = Date.now(); }
             if (insightsDelay && uri.pathname.startsWith('/api/insights/') && uri.searchParams.get('from') === '2026-08-01') await wait(70);
             if (voiceDelay && uri.pathname==='/api/voice-history' && uri.searchParams.get('user_id')===ID_A) await wait(70);
-            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
+            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || ((options.method||'GET') === 'GET' && failingReads.has(uri.pathname)) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
             const body=payload(url);
             return {ok:!fail,status:uri.pathname === '/api/auth/me' ? authStatus : (mutationDenied && options.method === 'POST') ? 403 : fail?503:200,statusText:fail?'Nicht verfügbar':'OK',headers:{get(){return null;}},async json(){return body;},async text(){return fail?'Vorübergehend nicht verfügbar':JSON.stringify(body);}};
         };
@@ -290,6 +294,41 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     window.location.hash='#dashboard-main';await wait(20);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','content anchors do not change tabs');
     for(const name of ['deadlock','audit','entwicklung','overview']){await tab(name);assert.equal(document.querySelector('.tab-panel.active').dataset.tab,name);assert.equal(window.location.hash,'#'+name);}
     await tab('deadlock');assert.equal($('reaction-role-message').textContent,'','loading reaction roles successfully shows no error');assert.equal($('reaction-role-backfill').checked,false,'a new reaction role does not message members by default');await tab('overview');
+    const auditSource=fs.readFileSync(path.join(__dirname,'../rust/crates/dl-dashboard/src/audit.rs'),'utf8');
+    const auditNames=auditSource.slice(auditSource.indexOf('fn action_name('),auditSource.indexOf('fn action_icon('));
+    const rowNames=Object.fromEntries([...auditNames.matchAll(/(\d+) => "([^"]+)"/g)].map(match=>[match[1],match[2]]));
+    assert.deepEqual(Object.fromEntries([...$('audit-action-type').options].filter(option=>option.value).map(option=>[option.value,option.textContent])),rowNames,'audit filter and rows use the same words');
+    assert.match($('leave-surveys-reasons').textContent,/Kein Grund angegeben/);
+    assert.match($('message-activity-container').textContent,/Schreiber/);
+    failingReads.add('/api/message-activity');
+    for(const refresh of ['server-stats-refresh','insights-refreshInsights']) {
+        $(refresh).click();await wait(30);
+        assert.match($('message-activity-container').textContent,/Schreiber/,'a failed poll keeps the last good data');
+        assert.equal($('message-activity-container').querySelectorAll('.stale-hint').length,1,'the kept data is marked once');
+        assert.equal($('server-stats-summary').querySelector('.stale-hint'),null,'a failed message request leaves the other figures alone');
+    }
+    failingReads.clear();$('insights-refreshInsights').click();await wait(30);
+    assert.equal($('message-activity-container').querySelector('.stale-hint'),null,'the statistics refresh also reloads message activity');
+    reactionRoles=['1500000000000000001','1500000000000000002'].map((message_id,index)=>({id:index+1,message_id,source_channel_id:ID_A,source_channel_name:'regeln',emoji:'✅',role_id:ID_B,role_name:'Mitglied',active:true}));
+    await tab('deadlock');
+    const roleCells=[...$('reaction-role-rows').rows].map(row=>row.cells[0].textContent);
+    assert.equal(new Set(roleCells).size,2,'two mappings in one channel are distinguishable');assert.match(roleCells[0],/#regeln.*1500000000000000001/);
+    let question='';window.confirm=text=>{question=text;return false;};
+    $('reaction-role-rows').rows[1].cells[6].lastElementChild.click();
+    for(const part of ['#regeln','1500000000000000002','✅','Mitglied']) assert.ok(question.includes(part),'delete question names '+part);
+    reactionRoles=[];await tab('deadlock');
+    assert.match($('reaction-role-rows').textContent,/Noch keine Zuordnung/);
+    failingReads.add('/api/reaction-roles');await tab('deadlock');$('reaction-role-new').click();
+    assert.doesNotMatch($('reaction-role-rows').textContent,/Noch keine Zuordnung/,'a failed load never claims an empty list');
+    assert.ok($('reaction-role-message').classList.contains('error'),'a new mapping keeps the load error visible');
+    const shown=[];
+    await window.eval('reloadAfterChange')(async()=>false,(text,type)=>shown.push(text,type),'Gelöscht.');
+    assert.match(shown[0],/^Gelöscht\. .*nicht neu geladen/);assert.equal(shown[1],'error');
+    $('reaction-role-backfill').checked=true;$('reaction-role-dm-enabled').checked=false;$('reaction-role-dm-enabled').dispatchEvent(new window.Event('change'));
+    assert.match($('reaction-role-backfill-warning').textContent,/nächsten Start des Bots/);assert.doesNotMatch($('reaction-role-backfill-warning').textContent,/Direktnachricht/);
+    $('reaction-role-dm-enabled').checked=true;$('reaction-role-dm-enabled').dispatchEvent(new window.Event('change'));
+    assert.match($('reaction-role-backfill-warning').textContent,/Direktnachricht/);
+    failingReads.clear();await tab('overview');
     await tab('clips');assert.deepEqual([...$('clips-counts').querySelectorAll('dd')].map(x=>x.textContent),['3','1','2','0']);
     clipsFail=true;$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,0,'a failed clip request never shows numbers');assert.match($('clips-counts').textContent,/konnte nicht geladen werden/);
     await tab('overview');await wait(20);assert.match($('attention-list').parentElement.textContent,/Nicht geprüft/,'the overview names sources it could not read');clipsFail=false;
