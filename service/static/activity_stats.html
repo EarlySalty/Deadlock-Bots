@@ -506,7 +506,8 @@ body::before {
   border-radius: var(--r);
   color: var(--text-primary);
 }
-.agent-notice[hidden] {
+.agent-notice[hidden],
+.main.agent-refused .tab-content {
   display: none;
 }
 .agent-notice-text {
@@ -785,11 +786,13 @@ function showAgentNotice(error) {
   }
   const updated = document.getElementById('lastUpdated');
   if (updated) updated.textContent = 'Agenten-Sitzung';
+  document.querySelector('.main').classList.toggle('agent-refused', !globalTimeline);
 }
 
 function clearAgentNotice() {
   const notice = document.getElementById('agentNotice');
   if (notice) notice.hidden = true;
+  document.querySelector('.main').classList.remove('agent-refused');
 }
 
 let timelineChart = null;
@@ -852,11 +855,12 @@ async function loadVoiceHistory() {
     renderVoiceChart();
     renderVoiceSummary();
   } catch (e) {
-    console.error('Failed to load voice history:', e);
     if (e && e.isAgentRejection) {
       showAgentNotice(e);
       const summary = document.getElementById('voiceSummary');
       if (summary) summary.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
+    } else {
+      console.error('Failed to load voice history:', e);
     }
   }
 }
@@ -938,9 +942,10 @@ async function loadAllData() {
     renderTimeline();
     renderDistribution();
   } catch (e) {
-    console.error('Failed to load data:', e);
     if (e && e.isAgentRejection) {
       showAgentNotice(e);
+    } else {
+      console.error('Failed to load data:', e);
     }
   }
 }
