@@ -28,6 +28,7 @@
     let libraryPromise = null;
     let statusController = null;
     let statusGeneration = 0;
+    let retrievalGeneration = 0;
     let mapMode = 'knowledge';
     let view = {type: 'overview'};
     let topics = new Map();
@@ -231,6 +232,7 @@
             ui.status.textContent = 'Gib zuerst eine Suchfrage ein.';
             return;
         }
+        const generation = ++retrievalGeneration;
         ui.semanticSearch.disabled = true;
         ui.retrievalResults.hidden = false;
         ui.retrievalResults.replaceChildren();
@@ -256,6 +258,7 @@
             }
             const data = await response.json();
             window.clearAgentRejection?.('POST /api/brain/retrieve');
+            if (generation !== retrievalGeneration) return;
             if (!Array.isArray(data.evidence) || !['ready', 'no_evidence'].includes(data.status)) {
                 throw new Error('Die Wissenssuche hat eine ungültige Antwort geliefert.');
             }
@@ -282,6 +285,7 @@
             }
             ui.status.textContent = data.evidence.length + ' belegte Textstelle' + (data.evidence.length === 1 ? '' : 'n') + ' gefunden.';
         } catch (error) {
+            if (generation !== retrievalGeneration) return;
             ui.retrievalResults.replaceChildren();
             const failed = document.createElement('p');
             failed.textContent = error.name === 'AbortError'
@@ -291,7 +295,7 @@
             ui.status.textContent = error && error.isAgentRejection ? error.message : 'Wissenssuche nicht verfügbar.';
         } finally {
             clearTimeout(timer);
-            ui.semanticSearch.disabled = false;
+            if (generation === retrievalGeneration) ui.semanticSearch.disabled = false;
         }
     }
 

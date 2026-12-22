@@ -26,6 +26,7 @@ const program = [
     slice(dashboard, 'async function ensureCsrf() {', '\n}\n'),
     slice(dashboard, 'async function uploadCsvs(files) {', '\n}\n'),
     slice(brain, '    async function readAgentError(', '\n    }\n'),
+    slice(brain, '    let retrievalGeneration = ', ';\n'),
     slice(brain, '    async function semanticSearch() {', '\n    }\n'),
     'function startPage() {',
     slice(dashboard, '    ensureAuth().catch(error => {', '\n    });\n'),

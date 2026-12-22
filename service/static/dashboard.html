@@ -3919,6 +3919,17 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return `${word} ${seen.get(raw)}`;
     }
 
+    function latestRuns() {
+        let sequence = 0;
+        let newest = null;
+        return task => {
+            const mine = ++sequence;
+            const isCurrent = () => mine === sequence;
+            newest = task(isCurrent).then(result => isCurrent() ? result : newest);
+            return newest;
+        };
+    }
+
     async function loadTogether(requests) {
         const results = await Promise.allSettled(requests);
         const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
@@ -4534,7 +4545,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         });
     }
 
-    async function loadDeadlockHeroes() {
+    const deadlockHeroRuns = latestRuns();
+
+    function loadDeadlockHeroes() {
+        return deadlockHeroRuns(loadDeadlockHeroesRun);
+    }
+
+    async function loadDeadlockHeroesRun(isCurrent) {
         if (!heroList) return false;
         if (!deadlockHeroes.length) {
             heroesEmptyText = 'Wird geladen…';
@@ -4544,6 +4561,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         try {
             heroesLoading = true;
             const res = await fetchJSON('/api/deadlock/heroes');
+            if (!isCurrent()) return false;
             deadlockHeroes = res.heroes || [];
             heroesEmptyText = 'Noch keine Helden eingetragen.';
             heroesLoadError = '';
@@ -4568,6 +4586,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             keptStands.set('heroes', formatClock());
             return true;
         } catch (err) {
+            if (!isCurrent()) return false;
             const hint = settleLoadFailure('heroes', err, () => {
                 deadlockHeroes = [];
                 deadlockConfig = { global_target_build_name: '' };
@@ -4582,7 +4601,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             handleLoadError('/api/deadlock/heroes', err, loadDeadlockHeroes);
             return false;
         } finally {
-            heroesLoading = false;
+            if (isCurrent()) heroesLoading = false;
         }
     }
 
@@ -4836,7 +4855,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         labelCells(reactionRoleRows);
     }
 
-    async function loadReactionRoles() {
+    const reactionRoleRuns = latestRuns();
+
+    function loadReactionRoles() {
+        return reactionRoleRuns(loadReactionRolesRun);
+    }
+
+    async function loadReactionRolesRun(isCurrent) {
         if (!reactionRoleRows) return false;
         if (!reactionRoleMappings.length) {
             reactionRolesEmptyText = 'Wird geladen…';
@@ -4844,6 +4869,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         try {
             const mappings = await fetchJSON('/api/reaction-roles');
+            if (!isCurrent()) return false;
             reactionRoleMappings = Array.isArray(mappings) ? mappings : [];
             reactionRolesEmptyText = 'Noch keine Zuordnung angelegt.';
             reactionRolesLoadError = '';
@@ -4861,6 +4887,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             keptStands.set('reaction-roles', formatClock());
             return true;
         } catch (err) {
+            if (!isCurrent()) return false;
             const hint = settleLoadFailure('reaction-roles', err, () => {
                 reactionRoleMappings = [];
                 reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
@@ -4949,12 +4976,21 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimRuntimeMessage.className = localWrites ? 'scrim-message' : 'scrim-message error';
     }
 
-    async function loadScrimRuntimeControl() {
+    const scrimRuntimeRuns = latestRuns();
+
+    function loadScrimRuntimeControl() {
+        return scrimRuntimeRuns(loadScrimRuntimeControlRun);
+    }
+
+    async function loadScrimRuntimeControlRun(isCurrent) {
         try {
-            renderScrimRuntimeControl(await fetchJSON('/api/scrim-runtime-control'));
+            const data = await fetchJSON('/api/scrim-runtime-control');
+            if (!isCurrent()) return false;
+            renderScrimRuntimeControl(data);
             keptStands.set('scrim-runtime', formatClock());
             return true;
         } catch (err) {
+            if (!isCurrent()) return false;
             const hint = settleLoadFailure('scrim-runtime', err, () => {
                 scrimRuntimeData = null;
                 for (const field of [scrimRuntimeMode, scrimRuntimeWriter, scrimRuntimeEpoch, scrimRuntimeUpdatedAt]) field.textContent = '-';
@@ -6271,7 +6307,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         await reloadAfterChange(loadScrims, setScrimMessage, done);
     }
 
-    async function loadScrims() {
+    const scrimRuns = latestRuns();
+
+    function loadScrims() {
+        return scrimRuns(loadScrimsRun);
+    }
+
+    async function loadScrimsRun(isCurrent) {
         if (!scrimMatchRows) return false;
         loadScrimRuntimeControl();
         try {
@@ -6279,6 +6321,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 fetchJSON('/api/scrims'),
                 fetchJSON('/api/scrims/match-requests/defaults'),
             ]);
+            if (!isCurrent()) return false;
             clearAgentRejection('/api/scrims:page');
             scrimData = {
                 teams: Array.isArray(data.teams) ? data.teams : [],
@@ -6305,6 +6348,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             keptStands.set('scrims', formatClock());
             return true;
         } catch (err) {
+            if (!isCurrent()) return false;
             const hint = settleLoadFailure('scrims', err, resetScrimView);
             if (scrimUpdated) scrimUpdated.textContent = hint;
             setScrimMessage(err && err.isAgentRejection ? err.message : `Scrims konnten nicht geladen werden${err.message ? `: ${err.message}` : ''}`, 'error');
@@ -7278,12 +7322,13 @@ function trackPageLoad(key, error, retryTask) {
     return error;
 }
 
-async function loadPart(key, containers, fallback, task, reset = () => {}) {
+async function loadPart(key, containers, fallback, task, reset = () => {}, isCurrent = () => true) {
     try {
         await task();
-        keptStands.set(key, formatClock());
+        if (isCurrent()) keptStands.set(key, formatClock());
         return null;
     } catch (err) {
+        if (!isCurrent()) return null;
         log(`${fallback} ${err.message}`, 'error');
         if (!showLoadProblem(containers, key, err, fallback)) reset();
         return err;
@@ -7297,25 +7342,34 @@ function resetServerStats() {
     for (const list of [memberSourcePublic, memberSourceWebsite, memberSourceTwitch, memberSourcePersonal, memberSourceBotInvite]) list?.replaceChildren();
 }
 
-async function loadServerStats() {
+const serverStatsRuns = latestRuns();
+
+function loadServerStats() {
+    return serverStatsRuns(loadServerStatsRun);
+}
+
+async function loadServerStatsRun(isCurrent) {
     const statsLoad = loadPart('server-stats', [serverStatsSummary, memberSourceSummary],
         'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
             const data = await fetchJSON('/api/server-stats');
+            if (!isCurrent()) return;
             memberEventTotals = data.member_events || {};
             renderServerStats(data);
-        }, resetServerStats);
+        }, resetServerStats, isCurrent);
     const results = await Promise.all([
         statsLoad,
         loadPart('member-events', [memberEventsContainer],
             'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
                 const [data] = await Promise.all([fetchJSON('/api/member-events?limit=50'), statsLoad]);
-                renderMemberEvents(data, memberEventTotals);
-            }),
+                if (isCurrent()) renderMemberEvents(data, memberEventTotals);
+            }, undefined, isCurrent),
         loadPart('message-activity', [messageActivityContainer],
             'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
-                renderMessageActivity(await fetchJSON('/api/message-activity?limit=20'));
-            }),
+                const data = await fetchJSON('/api/message-activity?limit=20');
+                if (isCurrent()) renderMessageActivity(data);
+            }, undefined, isCurrent),
     ]);
+    if (!isCurrent()) return null;
     if (serverStatsUpdated) {
         const stand = keptStands.get('server-stats');
         serverStatsUpdated.textContent = stand ? `Stand ${stand} Uhr` : '';
@@ -8023,9 +8077,16 @@ function renderLeaveSurveys(data) {
     }
 }
 
-async function loadUserRetention() {
+const userRetentionRuns = latestRuns();
+
+function loadUserRetention() {
+    return userRetentionRuns(loadUserRetentionRun);
+}
+
+async function loadUserRetentionRun(isCurrent) {
     try {
         const data = await fetchJSON('/api/user-retention');
+        if (!isCurrent()) return null;
         renderUserRetention(data);
         keptStands.set('user-retention', formatClock());
         if (retentionUpdated) {
@@ -8033,6 +8094,7 @@ async function loadUserRetention() {
         }
         return null;
     } catch (err) {
+        if (!isCurrent()) return null;
         log('Mitgliederbindung konnte nicht geladen werden: ' + err.message, 'error');
         const kept = showLoadProblem([retentionSummary], 'user-retention', err, 'Die Aktivitätsdaten konnten nicht geladen werden. Bitte neu laden.');
         if (!kept) {
@@ -8044,9 +8106,16 @@ async function loadUserRetention() {
     }
 }
 
-async function loadLeaveSurveys() {
+const leaveSurveyRuns = latestRuns();
+
+function loadLeaveSurveys() {
+    return leaveSurveyRuns(loadLeaveSurveysRun);
+}
+
+async function loadLeaveSurveysRun(isCurrent) {
     try {
         const data = await fetchJSON('/api/leave-surveys');
+        if (!isCurrent()) return null;
         renderLeaveSurveys(data);
         keptStands.set('leave-surveys', formatClock());
         if (leaveSurveysUpdated) {
@@ -8054,6 +8123,7 @@ async function loadLeaveSurveys() {
         }
         return null;
     } catch (err) {
+        if (!isCurrent()) return null;
         log('Rückmeldungen nach dem Austritt konnten nicht geladen werden: ' + err.message, 'error');
         const kept = showLoadProblem([leaveSurveysSummary], 'leave-surveys', err, 'Die Rückmeldungen konnten nicht geladen werden. Bitte neu laden.');
         if (!kept) {
@@ -8342,6 +8412,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         }
 
         let staleHint = '';
+        let repoSequence = 0;
 
         function clearRepoDetails() {
             if (chart) { chart.destroy(); chart = null; }
@@ -8390,6 +8461,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         }
 
         async function load(forceCollect) {
+            const sequence = forceCollect ? repoSequence : ++repoSequence;
             try {
                 if (forceCollect) {
                     updateCollectButton(true);
@@ -8401,12 +8473,15 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     await load(false);
                     return;
                 }
-                data = await fetchJSON('/api/repo-activity', {});
+                const fresh = await fetchJSON('/api/repo-activity', {});
+                if (sequence !== repoSequence) return;
+                data = fresh;
                 staleHint = '';
                 renderAll();
                 if (data && data.available !== false) keptStands.set('repo-activity', formatClock());
                 else keptStands.delete('repo-activity');
             } catch (e) {
+                if (!forceCollect && sequence !== repoSequence) return;
                 stopPolling();
                 updateCollectButton(false);
                 const upd = $('repo-activity-updated');
@@ -8602,7 +8677,10 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             more.classList.add('audit-hidden');
         }
 
+        let auditSequence = 0;
+
         async function load(reset = false) {
+            const sequence = ++auditSequence;
             if (reset) {
                 keptStands.delete('audit-log');
                 offset = 0;
@@ -8614,6 +8692,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             summary.textContent = 'Daten werden geladen.';
             try {
                 const data = await fetchJSON(`/api/audit-log?${query()}`);
+                if (sequence !== auditSequence) return;
                 tbody.insertAdjacentHTML('beforeend', data.entries.map(row).join(''));
                 labelCells(tbody);
                 loaded += data.entries.length;
@@ -8627,6 +8706,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 more.classList.toggle('audit-hidden', loaded >= total);
                 keptStands.set('audit-log', formatClock());
             } catch (error) {
+                if (sequence !== auditSequence) return;
                 const hint = settleLoadFailure('audit-log', error, () => {
                     offset = 0;
                     loaded = 0;
@@ -8638,7 +8718,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     : `Das Protokoll konnte nicht geladen werden: ${error.message}`);
                 handleLoadError('/api/audit-log', error, () => load(offset === 0));
             } finally {
-                more.disabled = false;
+                if (sequence === auditSequence) more.disabled = false;
             }
         }
 
@@ -8798,18 +8878,23 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }).join('');
         }
 
+        let overviewSequence = 0;
+
         async function loadOverview() {
+            const sequence = ++overviewSequence;
             statusEl.textContent = 'Wird geladen…';
             const ledgerEmpty = document.getElementById('brain-ledger-empty');
             ledgerEmpty.classList.add('audit-hidden');
             try {
                 const data = await fetchJSON('/api/brain/overview');
+                if (sequence !== overviewSequence) return;
                 renderReport(data.report, data.report_stale);
                 renderEffectiveness(data.effectiveness_week);
                 renderLedger(data.ledger_week);
                 renderReasons(data.top_reasons);
                 statusEl.textContent = `Stand ${formatClock()} Uhr`;
             } catch (error) {
+                if (sequence !== overviewSequence) return;
                 const msg = esc(error.message);
                 const agentError = Boolean(error && error.isAgentRejection);
                 statusEl.textContent = agentError ? error.message : `Fehler: ${error.message}`;
