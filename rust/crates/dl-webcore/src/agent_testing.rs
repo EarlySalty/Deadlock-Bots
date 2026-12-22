@@ -70,7 +70,12 @@ impl StubIssuer {
 
     #[must_use]
     pub fn issuer(&self) -> AgentIssuer {
-        AgentIssuer::new(&self.base, Some(STUB_SECRET))
+        self.issuer_with_timeout(Duration::from_secs(3))
+    }
+
+    #[must_use]
+    pub fn issuer_with_timeout(&self, timeout: Duration) -> AgentIssuer {
+        AgentIssuer::new(&self.base, Some(STUB_SECRET), timeout)
     }
 
     #[must_use]
@@ -304,6 +309,11 @@ pub async fn assert_blocked_routes_reject(router: &Router, rules: &[Rule]) -> us
         );
         let body: Value = serde_json::from_str(&body).expect("json error");
         assert_eq!(body["error"], "agent_action_blocked", "{method} {route}");
+        assert_eq!(
+            body["message"], "Diese Aktion ist in Agenten-Sitzungen gesperrt.",
+            "{method} {route}"
+        );
+        assert_eq!(body["detail"], body["message"], "{method} {route}");
         assert_eq!(body["category"], category.id(), "{method} {route}");
         rejected += 1;
     }

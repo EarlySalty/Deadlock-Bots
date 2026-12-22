@@ -132,6 +132,27 @@
             : 'Technikansicht aktiv. Dokumente, Code und belegte Beziehungen werden gemeinsam dargestellt.';
     }
 
+    async function readAgentError(response) {
+        if (typeof window.readAgentRejection === 'function') {
+            const rejection = await window.readAgentRejection(response);
+            if (rejection && typeof window.notifyAgentRejection === 'function') {
+                window.notifyAgentRejection(rejection);
+            }
+            return rejection;
+        }
+        if (response.ok) return null;
+        const readable = typeof response.clone === 'function' ? response.clone() : response;
+        const body = await readable.json().catch(() => null);
+        if (!body || !String(body.error || '').startsWith('agent_')) return null;
+        const message = String(body.message || body.detail || '').trim();
+        if (!message) return null;
+        const error = new Error(message);
+        error.isAgentRejection = true;
+        error.agentError = String(body.error);
+        error.agentStatus = response.status;
+        return error;
+    }
+
     function loadLibrary() {
         if (window.vis?.Network) return Promise.resolve();
         if (libraryPromise) return libraryPromise;
@@ -140,7 +161,19 @@
             const timer = setTimeout(() => { script.remove(); reject(new Error('Die Graphanzeige lädt zu lange. Bitte erneut versuchen.')); }, 15000);
             script.src = '/api/brain/graph-library.js';
             script.onload = () => { clearTimeout(timer); window.vis?.Network ? resolve() : reject(new Error('Die Graphanzeige ist nicht verfügbar.')); };
-            script.onerror = () => { clearTimeout(timer); script.remove(); reject(new Error('Die Graphanzeige ist nicht verfügbar. Bitte erneut anmelden oder später versuchen.')); };
+            script.onerror = async () => {
+                clearTimeout(timer);
+                script.remove();
+                try {
+                    const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin'});
+                    const rejection = await readAgentError(probe);
+                    if (rejection) {
+                        reject(rejection);
+                        return;
+                    }
+                } catch (_) {}
+                reject(new Error('Die Graphanzeige ist nicht verfügbar. Bitte erneut anmelden oder später versuchen.'));
+            };
             document.head.append(script);
         }).catch(error => { libraryPromise = null; throw error; });
         return libraryPromise;
@@ -212,8 +245,8 @@
                 signal: controller.signal
             });
             if (!response.ok) {
-                const failure = await response.json().catch(() => null);
-                if (failure && String(failure.error || '').startsWith('agent_')) throw new Error(failure.message);
+                const rejection = await readAgentError(response);
+                if (rejection) throw rejection;
                 throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
             }
             const data = await response.json();
@@ -249,7 +282,7 @@
                 ? 'Die hybride Wissenssuche hat ihr Zeitbudget überschritten.'
                 : error.message;
             ui.retrievalResults.append(failed);
-            ui.status.textContent = 'Hybrid Retrieval nicht verfügbar.';
+            ui.status.textContent = error && error.isAgentRejection ? error.message : 'Hybrid Retrieval nicht verfügbar.';
         } finally {
             clearTimeout(timer);
             ui.semanticSearch.disabled = false;
@@ -679,7 +712,11 @@
         statusController=controller;
         try {
             const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:controller.signal});
-            if (!response.ok) throw new Error('unavailable');
+            if (!response.ok) {
+                const rejection = await readAgentError(response);
+                if (rejection) throw rejection;
+                throw new Error('unavailable');
+            }
             const status=await response.json();
             if(generation!==statusGeneration) return;
             if(status.schema_version!==1 || !status.totals || !Array.isArray(status.repositories) || !Array.isArray(status.gaps)) throw new Error('invalid');
@@ -700,7 +737,7 @@
                 item.textContent=gap.title+': '+gap.reason+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
             if(!status.gaps.length) { const item=document.createElement('li');item.textContent='In diesem Statuslauf sind keine einzelnen Lücken aufgeführt. Das ist keine Zusage vollständigen Wissens.';gaps.append(item); }
-        } catch (_) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();summary.textContent='Noch kein belegter Wissensprüfstand verfügbar.';stamp.textContent='Die Wissenskarte darunter bleibt eine separate Systemübersicht. Daraus lässt sich kein aktueller fachlicher Prüfstand ableiten.'; }
+        } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Noch kein belegter Wissensprüfstand verfügbar.';stamp.textContent='Die Wissenskarte darunter bleibt eine separate Systemübersicht. Daraus lässt sich kein aktueller fachlicher Prüfstand ableiten.';} }
         finally {clearTimeout(timer);}
     }
 
@@ -715,7 +752,11 @@
         const timer = setTimeout(() => controller.abort(), 30000);
         try {
             const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal: controller.signal});
-            if (!response.ok) throw new Error(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.');
+            if (!response.ok) {
+                const rejection = await readAgentError(response);
+                if (rejection) throw rejection;
+                throw new Error(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.');
+            }
             const data = await response.json();
             if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw new Error('Die Wissenskarte enthält noch keine Dokumente.');
             graph = data;

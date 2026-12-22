@@ -2,6 +2,12 @@
 //! (public_stats.py / tierlist_public.py), damit dieselbe systemd-Umgebung
 //! beide Welten versorgt.
 
+use std::time::Duration;
+
+pub const AGENT_VALIDATE_TIMEOUT_DEFAULT_MS: u64 = 3_000;
+pub const AGENT_VALIDATE_TIMEOUT_MIN_MS: u64 = 100;
+pub const AGENT_VALIDATE_TIMEOUT_MAX_MS: u64 = 30_000;
+
 #[derive(Debug, Clone)]
 pub struct WebConfig {
     /// Session-Secret: PUBLIC_STATS_SESSION_SECRET → SESSIONS_ENCRYPTION_KEY
@@ -27,6 +33,7 @@ pub struct WebConfig {
     /// Tierlist-Refresh-Loop aktiv? (DL_TIERLIST_REFRESH; beim Parallel-Test
     /// gegen die Prod-DB ausschalten, sonst schreiben zwei Welten Snapshots)
     pub tierlist_refresh_enabled: bool,
+    pub agent_validate_timeout: Duration,
 }
 
 impl WebConfig {
@@ -68,6 +75,13 @@ impl WebConfig {
             None => default_cors_origins(),
         };
 
+        let agent_validate_timeout_ms = get("AGENT_ACCESS_VALIDATE_TIMEOUT_MS")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|ms| {
+                (AGENT_VALIDATE_TIMEOUT_MIN_MS..=AGENT_VALIDATE_TIMEOUT_MAX_MS).contains(ms)
+            })
+            .unwrap_or(AGENT_VALIDATE_TIMEOUT_DEFAULT_MS);
+
         Self {
             session_secret: get("PUBLIC_STATS_SESSION_SECRET")
                 .or_else(|| get("SESSIONS_ENCRYPTION_KEY")),
@@ -87,6 +101,7 @@ impl WebConfig {
             tierlist_host: get("TIERLIST_PUBLIC_HOST").unwrap_or_else(|| "127.0.0.1".to_string()),
             static_dir: get("DL_STATIC_DIR").unwrap_or_else(|| "service/static".to_string()),
             tierlist_refresh_enabled: flag("DL_TIERLIST_REFRESH", true),
+            agent_validate_timeout: Duration::from_millis(agent_validate_timeout_ms),
         }
     }
 }
@@ -114,6 +129,24 @@ mod tests {
         assert_eq!(cfg.dashboard_base, "http://127.0.0.1:8766");
         assert_eq!(cfg.stats_host, "127.0.0.1");
         assert!(cfg.tierlist_refresh_enabled);
+        assert_eq!(cfg.agent_validate_timeout, Duration::from_millis(3_000));
+    }
+
+    #[test]
+    fn agent_validate_timeout_liest_env_und_grenzt_ab() {
+        let valid = HashMap::from([("AGENT_ACCESS_VALIDATE_TIMEOUT_MS", "1500")]);
+        let cfg = WebConfig::from_lookup(|k| valid.get(k).map(|v| v.to_string()));
+        assert_eq!(cfg.agent_validate_timeout, Duration::from_millis(1_500));
+
+        for invalid in ["0", "50", "30001", "abc", ""] {
+            let map = HashMap::from([("AGENT_ACCESS_VALIDATE_TIMEOUT_MS", invalid)]);
+            let cfg = WebConfig::from_lookup(|k| map.get(k).map(|v| v.to_string()));
+            assert_eq!(
+                cfg.agent_validate_timeout,
+                Duration::from_millis(AGENT_VALIDATE_TIMEOUT_DEFAULT_MS),
+                "invalid value {invalid}"
+            );
+        }
     }
 
     #[test]

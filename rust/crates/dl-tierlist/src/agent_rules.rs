@@ -56,8 +56,13 @@ mod tests {
     }
 
     fn app(stub: &StubIssuer) -> Router {
-        let client =
-            DashboardClient::new(stub.base().to_string(), None, Some(STUB_SECRET.to_string()));
+        let config = dl_webcore::config::WebConfig::from_env();
+        let client = DashboardClient::new(
+            stub.base().to_string(),
+            None,
+            Some(STUB_SECRET.to_string()),
+            config.agent_validate_timeout,
+        );
         crate::router(crate::TierlistApp::new(
             lazy_pool(),
             client,

@@ -38,10 +38,16 @@ pub struct DashboardClient {
     base: String,
     relay_token: Option<String>,
     twitch_token: Option<String>,
+    agent_validate_timeout: Duration,
 }
 
 impl DashboardClient {
-    pub fn new(base: String, relay_token: Option<String>, twitch_token: Option<String>) -> Self {
+    pub fn new(
+        base: String,
+        relay_token: Option<String>,
+        twitch_token: Option<String>,
+        agent_validate_timeout: Duration,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -51,13 +57,14 @@ impl DashboardClient {
             base: base.trim_end_matches('/').to_string(),
             relay_token,
             twitch_token,
+            agent_validate_timeout,
         }
     }
 
     #[must_use]
     pub fn agent_issuer(&self) -> AgentIssuer {
         let token = self.twitch_token.as_deref().or(self.relay_token.as_deref());
-        AgentIssuer::new(&self.base, token)
+        AgentIssuer::new(&self.base, token, self.agent_validate_timeout)
     }
 
     async fn post(&self, token: Option<&str>, path: &str, payload: Value) -> Option<Value> {

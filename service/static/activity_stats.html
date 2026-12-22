@@ -492,6 +492,53 @@ body::before {
   padding: 60px;
   color: var(--danger);
 }
+.agent-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 24px;
+  padding: 16px 20px;
+  background: linear-gradient(160deg, rgba(16,38,53,.96), rgba(10,30,42,.96));
+  border: 1px solid rgba(255,122,24,.42);
+  border-radius: var(--r);
+  color: var(--text-primary);
+}
+.agent-notice[hidden] {
+  display: none;
+}
+.agent-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agent-notice-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--warning);
+}
+.agent-notice-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, var(--primary), var(--accent));
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .nav { padding: 0 16px; }
+  .main { padding: 20px 14px 60px; }
+  .card { padding: 18px; }
+  .agent-notice-link { width: 100%; }
+}
 
 /* ── Tab Content ── */
 .tab-content { display: none; }
@@ -578,6 +625,14 @@ body::before {
 </nav>
 
 <main class="main">
+
+  <section id="agentNotice" class="agent-notice" role="alert" hidden>
+    <div class="agent-notice-text">
+      <strong class="agent-notice-title">Agenten-Sitzung</strong>
+      <span id="agentNoticeMessage"></span>
+    </div>
+    <a class="agent-notice-link" href="https://deutsche-deadlock-community.de/agent-login">Agenten-Sitzung beenden</a>
+  </section>
 
   <!-- Tab Navigation -->
   <div class="tabs" id="tabNav">
@@ -696,6 +751,46 @@ function _escHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+async function readAgentRejection(response) {
+  if (response.ok) return null;
+  const readable = typeof response.clone === 'function' ? response.clone() : response;
+  const body = await readable.json().catch(() => null);
+  if (!body || !String(body.error || '').startsWith('agent_')) return null;
+  const message = String(body.message || body.detail || '').trim();
+  if (!message) return null;
+  const err = new Error(message);
+  err.isAgentRejection = true;
+  err.agentError = String(body.error);
+  err.agentStatus = response.status;
+  return err;
+}
+
+async function fetchStatsJson(url) {
+  const response = await fetch(url, { credentials: 'same-origin' });
+  if (!response.ok) {
+    const rejection = await readAgentRejection(response);
+    if (rejection) throw rejection;
+    throw new Error('HTTP ' + response.status);
+  }
+  return response.json();
+}
+
+function showAgentNotice(error) {
+  const notice = document.getElementById('agentNotice');
+  const message = document.getElementById('agentNoticeMessage');
+  if (notice && message) {
+    message.textContent = error.message;
+    notice.hidden = false;
+  }
+  const updated = document.getElementById('lastUpdated');
+  if (updated) updated.textContent = 'Agenten-Sitzung';
+}
+
+function clearAgentNotice() {
+  const notice = document.getElementById('agentNotice');
+  if (notice) notice.hidden = true;
+}
+
 let timelineChart = null;
 let donutChart = null;
 let weeklyChart = null;
@@ -750,12 +845,18 @@ function setMetric(metric) {
 // ── Voice History ─────────────────────────────────────────────────────────────
 async function loadVoiceHistory() {
   try {
-    const data = await fetch(`/api/voice-history?range=14&mode=${currentVoiceMode}`).then(r => r.json());
+    const data = await fetchStatsJson(`/api/voice-history?range=14&mode=${currentVoiceMode}`);
+    clearAgentNotice();
     globalVoiceHistory = data;
     renderVoiceChart();
     renderVoiceSummary();
   } catch (e) {
     console.error('Failed to load voice history:', e);
+    if (e && e.isAgentRejection) {
+      showAgentNotice(e);
+      const summary = document.getElementById('voiceSummary');
+      if (summary) summary.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
+    }
   }
 }
 
@@ -826,9 +927,10 @@ function renderVoiceSummary() {
 async function loadAllData() {
   try {
     const [tl, dist] = await Promise.all([
-      fetch(`/api/timeline?metric=${currentMetric}`).then(r => r.json()),
-      fetch('/api/rank-distribution').then(r => r.json())
+      fetchStatsJson(`/api/timeline?metric=${currentMetric}`),
+      fetchStatsJson('/api/rank-distribution')
     ]);
+    clearAgentNotice();
     globalTimeline = tl;
     globalDist = dist;
     document.getElementById('lastUpdated').textContent = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
@@ -836,6 +938,9 @@ async function loadAllData() {
     renderDistribution();
   } catch (e) {
     console.error('Failed to load data:', e);
+    if (e && e.isAgentRejection) {
+      showAgentNotice(e);
+    }
   }
 }
 
@@ -999,10 +1104,16 @@ async function loadBestTimes() {
   if (!rank) { grid.innerHTML = '<div class="loading">Wähle einen Rang aus</div>'; return; }
   grid.innerHTML = '<div class="loading">Lade...</div>';
   try {
-    const data = await fetch(`/api/best-times?rank=${rank}`).then(r => r.json());
+    const data = await fetchStatsJson(`/api/best-times?rank=${rank}`);
+    clearAgentNotice();
     renderBestTimes(data, rank);
   } catch (e) {
-    grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
+    if (e && e.isAgentRejection) {
+      showAgentNotice(e);
+      grid.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
+    } else {
+      grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
+    }
   }
 }
 

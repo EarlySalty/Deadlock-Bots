@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         web_cfg.dashboard_base.clone(),
         web_cfg.relay_token.clone(),
         web_cfg.twitch_token.clone(),
+        web_cfg.agent_validate_timeout,
     );
 
     // Tierlist :8771
