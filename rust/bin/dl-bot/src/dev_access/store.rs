@@ -40,7 +40,11 @@ fn request_from_row(row: &sqlx::postgres::PgRow) -> Result<Request, String> {
             .try_get::<Option<i64>, _>("prompt_message_id")
             .map_err(db)?
             .map(uid),
-        requested_by: uid(row.try_get("requested_by").map_err(db)?),
+        requested_by: row
+            .try_get::<Option<i64>, _>("requested_by")
+            .map_err(db)?
+            .map(uid)
+            .unwrap_or_default(),
         target_user_id: uid(row.try_get("target_user_id").map_err(db)?),
         github_login: row.try_get("github_login").map_err(db)?,
         github_user_id: row
@@ -283,7 +287,7 @@ impl DevAccessStore for PgDevAccessStore {
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String> {
         let rows = sqlx::query(
             "SELECT resource, github_login, github_user_id, external_id,
-                    link_sent_at IS NOT NULL AS link_sent
+                    link_sent_at IS NOT NULL AS link_sent, prior_share_unknown
                FROM core.dev_access_grants
               WHERE target_user_id = $1 AND revoked_at IS NULL
               ORDER BY granted_at DESC",
@@ -303,6 +307,7 @@ impl DevAccessStore for PgDevAccessStore {
                         .map(uid),
                     external_id: row.try_get("external_id").map_err(db)?,
                     link_sent: row.try_get("link_sent").map_err(db)?,
+                    prior_share_unknown: row.try_get("prior_share_unknown").map_err(db)?,
                 })
             })
             .collect()
@@ -316,8 +321,9 @@ impl DevAccessStore for PgDevAccessStore {
     ) -> Result<(), String> {
         sqlx::query(
             "INSERT INTO core.dev_access_grants
-                (target_user_id, resource, github_login, external_id, granted_request_id, github_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                (target_user_id, resource, github_login, external_id, granted_request_id, github_user_id,
+                 prior_share_unknown)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (target_user_id, resource) DO UPDATE
                 SET github_login = EXCLUDED.github_login,
                     github_user_id = EXCLUDED.github_user_id,
@@ -325,6 +331,9 @@ impl DevAccessStore for PgDevAccessStore {
                     granted_request_id = EXCLUDED.granted_request_id,
                     granted_at = now(),
                     link_sent_at = NULL,
+                    prior_share_unknown = EXCLUDED.prior_share_unknown
+                        OR (core.dev_access_grants.revoked_at IS NULL
+                            AND core.dev_access_grants.prior_share_unknown),
                     revoked_request_id = NULL,
                     revoked_at = NULL",
         )
@@ -334,6 +343,7 @@ impl DevAccessStore for PgDevAccessStore {
         .bind(&grant.external_id)
         .bind(request_id)
         .bind(grant.github_user_id.map(id))
+        .bind(grant.prior_share_unknown)
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -356,6 +366,24 @@ impl DevAccessStore for PgDevAccessStore {
         .execute(&self.pool)
         .await
         .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn account_holder(
+        &self,
+        github_user_id: u64,
+        except_target: u64,
+    ) -> Result<Option<u64>, String> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT target_user_id FROM core.dev_access_grants
+              WHERE github_user_id = $1 AND target_user_id <> $2 AND revoked_at IS NULL
+              ORDER BY granted_at DESC LIMIT 1",
+        )
+        .bind(id(github_user_id))
+        .bind(id(except_target))
+        .fetch_optional(&self.pool)
+        .await
+        .map(|holder| holder.map(uid))
         .map_err(db)
     }
 

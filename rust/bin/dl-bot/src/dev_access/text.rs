@@ -37,8 +37,8 @@ const RIGHT_WORDS: [&str; 8] = [
     "role",
     "access",
 ];
-const CHANGE_VERBS: [&str; 22] = [
-    "gib",
+const CHANGE_WORDS: [&str; 2] = ["gib", "add"];
+const CHANGE_VERBS: [&str; 20] = [
     "gebe",
     "vergib",
     "vergeb",
@@ -58,7 +58,6 @@ const CHANGE_VERBS: [&str; 22] = [
     "revoke",
     "remove",
     "give",
-    "add",
     "take",
 ];
 
@@ -94,9 +93,13 @@ pub fn is_dev_access_candidate(text: &str, bot_id: u64) -> bool {
     let words = words(text);
     names_dev_rights(&words)
         && (!target_ids(text, bot_id, None).is_empty()
-            || words
-                .iter()
-                .any(|word| starts_with_any(word, &CHANGE_VERBS)))
+            || words.iter().any(|word| {
+                CHANGE_WORDS.contains(&word.as_str()) || starts_with_any(word, &CHANGE_VERBS)
+            }))
+}
+
+fn is_tag(inner: &str) -> bool {
+    !inner.contains(|c: char| c == '<' || c.is_whitespace())
 }
 
 fn split_angle_segments(text: &str) -> (Vec<String>, String) {
@@ -106,15 +109,15 @@ fn split_angle_segments(text: &str) -> (Vec<String>, String) {
     while let Some(start) = remaining.find('<') {
         rest.push_str(&remaining[..start]);
         let after = &remaining[start + 1..];
-        match after.find('>') {
+        match after.find('>').filter(|end| is_tag(&after[..*end])) {
             Some(end) => {
                 segments.push(after[..end].to_owned());
                 rest.push(' ');
                 remaining = &after[end + 1..];
             }
             None => {
-                rest.push_str(&remaining[start..]);
-                remaining = "";
+                rest.push('<');
+                remaining = after;
             }
         }
     }
@@ -191,6 +194,23 @@ mod tests {
                 Some("123456789012345678")
             ),
             vec![555555555555555555]
+        );
+    }
+
+    #[test]
+    fn a_stray_angle_bracket_hides_no_mention() {
+        let a = 111111111111111111;
+        let b = 222222222222222222;
+        for text in [
+            format!("danke <3 gib <@{a}> Dev-Rechte"),
+            format!("<3<@{a}> Dev"),
+            format!("a <3 {a} -> Dev"),
+        ] {
+            assert_eq!(target_ids(&text, 1, None), vec![a], "{text}");
+        }
+        assert_eq!(
+            target_ids(&format!("<3 <@{a}> und <@{b}>"), 1, None),
+            vec![a, b]
         );
     }
 

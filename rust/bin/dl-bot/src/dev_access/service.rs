@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dl_community::brain_privacy::BrainPrivacyGate;
@@ -9,8 +9,8 @@ use tokio::time::Instant;
 
 use super::config::{valid_github_name, DevAccessConfig};
 use super::ports::{
-    Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, GithubInvite, GithubPort, Grant,
-    IntentExtractor, NewRequest, Request, StepRecord, StepState, TailscalePort,
+    Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, DiscordError, GithubInvite,
+    GithubPort, Grant, IntentExtractor, NewRequest, Request, StepRecord, StepState, TailscalePort,
 };
 use super::text::{is_dev_access_candidate, login_in_text, own_text, target_ids};
 use super::CUSTOM_ID_PREFIX;
@@ -24,6 +24,11 @@ const STALE_RUN: Duration = Duration::from_secs(15 * 60);
 const RECOVERY_EVERY: Duration = Duration::from_secs(60);
 const RECOVERY_EDIT_ATTEMPTS: u8 = 10;
 const INTERRUPTED_TEXT: &str = "Die Bearbeitung dieser Anfrage wurde unterbrochen. Mit „Erneut versuchen“ hole ich die offenen Schritte nach.";
+const REPO_MISSING: &str =
+    "GitHub findet das Repo nicht (gelöscht, umbenannt oder kein Zugriff), bitte von Hand prüfen";
+const MESSAGE_LIMIT: usize = 1900;
+const FINISH_ATTEMPTS: u8 = 3;
+const FINISH_PAUSE: Duration = Duration::from_millis(500);
 const ROLE_HELP_ADD: &str = "Rolle nicht vergeben. Die Bot-Rolle braucht „Rollen verwalten“ und muss über der Dev-Rolle stehen, dann erneut versuchen.";
 const ROLE_HELP_REMOVE: &str = "Rolle nicht entfernt. Die Bot-Rolle braucht „Rollen verwalten“ und muss über der Dev-Rolle stehen, dann erneut versuchen.";
 
@@ -36,6 +41,7 @@ pub struct DevAccess {
     store: Arc<dyn DevAccessStore>,
     privacy: PrivacyCheck,
     started: Instant,
+    unedited: Mutex<Vec<(Request, u8)>>,
 }
 
 pub struct PrivacyCheck {
@@ -81,6 +87,7 @@ impl DevAccess {
             store,
             privacy,
             started: Instant::now(),
+            unedited: Mutex::new(Vec::new()),
         })
     }
 
@@ -90,10 +97,26 @@ impl DevAccess {
             let mut unedited = Vec::new();
             loop {
                 let older_than = this.started.elapsed().min(STALE_RUN);
+                unedited.append(&mut this.take_unedited());
                 this.recover(older_than, None, &mut unedited).await;
                 tokio::time::sleep(RECOVERY_EVERY).await;
             }
         });
+    }
+
+    fn take_unedited(&self) -> Vec<(Request, u8)> {
+        self.unedited
+            .lock()
+            .map(|mut open| std::mem::take(&mut *open))
+            .unwrap_or_default()
+    }
+
+    async fn release_stale(&self, target: u64) {
+        let mut open = Vec::new();
+        self.recover(STALE_RUN, Some(target), &mut open).await;
+        if let Ok(mut unedited) = self.unedited.lock() {
+            unedited.append(&mut open);
+        }
     }
 
     pub(super) async fn recover(
@@ -203,7 +226,7 @@ impl DevAccess {
             Ok(Some(roles)) => self.config.may_act(user_id, &roles),
             Ok(None) => false,
             Err(err) => {
-                tracing::warn!(%err, user_id, "dev_access_author_roles_unavailable");
+                tracing::warn!(?err, user_id, "dev_access_author_roles_unavailable");
                 false
             }
         }
@@ -237,6 +260,13 @@ impl DevAccess {
         target: u64,
         login: Option<String>,
     ) -> Result<Prepared, String> {
+        match action {
+            Action::Grant => self.prepare_grant(target, login).await,
+            Action::Revoke => self.prepare_revoke(target, login).await,
+        }
+    }
+
+    async fn prepare_grant(&self, target: u64, login: Option<String>) -> Result<Prepared, String> {
         if let Some(message) = self.missing_access() {
             return Err(message);
         }
@@ -244,88 +274,126 @@ impl DevAccess {
             .github
             .clone()
             .ok_or_else(|| "GitHub-Zugang fehlt.".to_owned())?;
-        match action {
-            Action::Grant => {
-                let stored = self.stored_account(target).await?;
-                let login = login.ok_or_else(|| {
-                    "Für Dev-Rechte brauche ich den GitHub-Namen, zum Beispiel: GitHub-Name max-mustermann.".to_owned()
-                })?;
-                match self.discord.member_roles(self.config.guild_id, target).await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Err(format!("<@{target}> ist nicht auf dem Server.")),
-                    Err(_) => return Err("Ich konnte die Person auf Discord gerade nicht prüfen. Versuch es bitte gleich noch einmal.".into()),
-                }
-                let user = match github.user(&login).await {
-                    Ok(Some(user)) => user,
-                    Ok(None) | Err(ApiError::NotFound) => {
-                        return Err(format!("Ein GitHub-Konto `{login}` gibt es nicht."))
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "Ich konnte den GitHub-Namen nicht prüfen: {}.",
-                            err.german()
-                        ))
-                    }
-                };
-                if let Some(account) = stored.filter(|account| !account.is(user.id, &user.login)) {
+        let stored = self.stored_account(target).await?;
+        let login = login.ok_or_else(|| {
+            "Für Dev-Rechte brauche ich den GitHub-Namen, zum Beispiel: GitHub-Name max-mustermann."
+                .to_owned()
+        })?;
+        match self.discord.member_roles(self.config.guild_id, target).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(DiscordError::MemberGone) => {
+                return Err(format!("<@{target}> ist nicht auf dem Server."))
+            }
+            Err(DiscordError::Forbidden | DiscordError::Refused(_)) => {
+                return Err("Ich darf die Person auf Discord nicht prüfen. Bitte die Rechte der Bot-Rolle prüfen.".into())
+            }
+            Err(_) => return Err("Ich konnte die Person auf Discord gerade nicht prüfen. Versuch es bitte gleich noch einmal.".into()),
+        }
+        let user = match github.user(&login).await {
+            Ok(Some(user)) => user,
+            Ok(None) | Err(ApiError::NotFound) => {
+                return Err(format!("Ein GitHub-Konto `{login}` gibt es nicht."))
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Ich konnte den GitHub-Namen nicht prüfen: {}.",
+                    err.german()
+                ))
+            }
+        };
+        if let Some(account) = stored.filter(|account| !account.is(user.id, &user.login)) {
+            return Err(format!(
+                "Für <@{target}> ist schon das GitHub-Konto `{}` eingetragen. Entzieh zuerst die Dev-Rechte und vergib sie dann neu.",
+                account.login
+            ));
+        }
+        if let Some(holder) = self.account_holder(user.id, target).await? {
+            return Err(format!(
+                "Das GitHub-Konto `{}` ist schon für <@{holder}> eingetragen. Entzieh dort zuerst die Dev-Rechte.",
+                user.login
+            ));
+        }
+        Ok(Prepared {
+            action: Action::Grant,
+            target,
+            github_login: Some(user.login),
+            github_user_id: Some(user.id),
+        })
+    }
+
+    async fn prepare_revoke(&self, target: u64, login: Option<String>) -> Result<Prepared, String> {
+        let (github_login, github_user_id) = match self.stored_account(target).await? {
+            Some(account) => self.revoke_stored_account(target, account, login).await?,
+            None => match login {
+                Some(named) => self.revoke_named_account(target, named).await?,
+                None => (None, None),
+            },
+        };
+        Ok(Prepared {
+            action: Action::Revoke,
+            target,
+            github_login,
+            github_user_id,
+        })
+    }
+
+    async fn revoke_stored_account(
+        &self,
+        target: u64,
+        account: Account,
+        named: Option<String>,
+    ) -> Result<(Option<String>, Option<u64>), String> {
+        let current = match &self.github {
+            Some(github) => self.prompt_login(github.as_ref(), &account).await.ok(),
+            None => None,
+        };
+        let Some(current) = current else {
+            return Ok((Some(account.login), account.user_id));
+        };
+        if let Some(named) = named.filter(|named| {
+            !named.eq_ignore_ascii_case(&current) && !named.eq_ignore_ascii_case(&account.login)
+        }) {
+            return Err(format!(
+                "Für <@{target}> ist das GitHub-Konto `{current}` eingetragen, nicht `{named}`. Schreib die Anfrage ohne GitHub-Namen."
+            ));
+        }
+        Ok((Some(current), account.user_id))
+    }
+
+    async fn revoke_named_account(
+        &self,
+        target: u64,
+        named: String,
+    ) -> Result<(Option<String>, Option<u64>), String> {
+        let Some(github) = &self.github else {
+            return Err(format!(
+                "Ohne GitHub-Zugang kann ich `{named}` nicht prüfen. Schreib die Anfrage ohne GitHub-Namen."
+            ));
+        };
+        match github.user(&named).await {
+            Ok(Some(user)) => {
+                if let Some(holder) = self.account_holder(user.id, target).await? {
                     return Err(format!(
-                        "Für <@{target}> ist schon das GitHub-Konto `{}` eingetragen. Entzieh zuerst die Dev-Rechte und vergib sie dann neu.",
-                        account.login
+                        "Das GitHub-Konto `{}` ist für <@{holder}> eingetragen, nicht für <@{target}>. Schreib die Anfrage ohne GitHub-Namen.",
+                        user.login
                     ));
                 }
-                Ok(Prepared {
-                    action,
-                    target,
-                    github_login: Some(user.login),
-                    github_user_id: Some(user.id),
-                })
+                Ok((Some(user.login), Some(user.id)))
             }
-            Action::Revoke => {
-                let (github_login, github_user_id) = match self.stored_account(target).await? {
-                    Some(account) => {
-                        let current =
-                            self.prompt_login(github.as_ref(), &account)
-                                .await
-                                .map_err(|err| {
-                                    format!(
-                                        "Ich konnte das GitHub-Konto nicht prüfen: {}.",
-                                        err.german()
-                                    )
-                                })?;
-                        if let Some(named) = login.filter(|named| {
-                            !named.eq_ignore_ascii_case(&current)
-                                && !named.eq_ignore_ascii_case(&account.login)
-                        }) {
-                            return Err(format!(
-                                "Für <@{target}> ist das GitHub-Konto `{current}` eingetragen, nicht `{named}`. Schreib die Anfrage ohne GitHub-Namen."
-                            ));
-                        }
-                        (Some(current), account.user_id)
-                    }
-                    None => match login {
-                        None => (None, None),
-                        Some(named) => match github.user(&named).await {
-                            Ok(Some(user)) => (Some(user.login), Some(user.id)),
-                            Ok(None) | Err(ApiError::NotFound) => {
-                                return Err(format!("Ein GitHub-Konto `{named}` gibt es nicht."))
-                            }
-                            Err(err) => {
-                                return Err(format!(
-                                    "Ich konnte den GitHub-Namen nicht prüfen: {}.",
-                                    err.german()
-                                ))
-                            }
-                        },
-                    },
-                };
-                Ok(Prepared {
-                    action,
-                    target,
-                    github_login,
-                    github_user_id,
-                })
-            }
+            Ok(None) | Err(ApiError::NotFound) => Err(format!(
+                "Ein GitHub-Konto `{named}` gibt es nicht. Prüf den Namen oder schreib die Anfrage ohne GitHub-Namen."
+            )),
+            Err(err) => Err(format!(
+                "Ich konnte den GitHub-Namen nicht prüfen: {}. Du kannst die Anfrage auch ohne GitHub-Namen schreiben.",
+                err.german()
+            )),
         }
+    }
+
+    async fn account_holder(&self, user_id: u64, target: u64) -> Result<Option<u64>, String> {
+        self.store.account_holder(user_id, target).await.map_err(|_| {
+            "Die gespeicherten Dev-Rechte sind gerade nicht lesbar. Versuch es bitte gleich noch einmal.".to_owned()
+        })
     }
 
     async fn stored_account(&self, target: u64) -> Result<Option<Account>, String> {
@@ -450,21 +518,28 @@ impl DevAccess {
         let repo_count = scope.repos.len();
         let repos = scope.repos.join(", ");
         let machines = scope.machines.join(", ");
-        let login = login
-            .map(|login| format!("`{login}`"))
-            .unwrap_or_else(|| "unbekannt".into());
+        let github = match (action, login) {
+            (Action::Grant, login) => format!(
+                "• GitHub `{}`: Schreibzugriff auf {repo_count} Repos ({repos})",
+                login.unwrap_or_default()
+            ),
+            (Action::Revoke, Some(login)) => format!(
+                "• GitHub `{login}`: Zugriff und offene Einladungen auf {repo_count} Repos entfernen ({repos})"
+            ),
+            (Action::Revoke, None) => format!(
+                "• GitHub: kein Name bekannt, dort passiert nichts. Bitte die {repo_count} Repos von Hand prüfen ({repos})"
+            ),
+        };
         match action {
             Action::Grant => vec![
                 format!("• Discord-Rolle <@&{}>", self.config.dev_role_id),
-                format!("• GitHub {login}: Schreibzugriff auf {repo_count} Repos ({repos})"),
+                github,
                 format!("• Tailscale-Freigabe der Server {machines}"),
                 format!("• Die Tailscale-Einladungslinks schicke ich <@{target}> per DM"),
             ],
             Action::Revoke => vec![
                 format!("• Discord-Rolle <@&{}> entfernen", self.config.dev_role_id),
-                format!(
-                    "• GitHub {login}: Zugriff und offene Einladungen auf {repo_count} Repos entfernen ({repos})"
-                ),
+                github,
                 format!("• Vom Bot erstellte Tailscale-Einladungen der Server {machines} löschen"),
             ],
         }
@@ -583,8 +658,7 @@ impl DevAccess {
                 }
             };
         }
-        self.recover(STALE_RUN, Some(request.target_user_id), &mut Vec::new())
-            .await;
+        self.release_stale(request.target_user_id).await;
         let mut claimed = match self.store.claim(id, interaction.user_id).await {
             Ok(Claim::Claimed(request)) => request,
             Ok(Claim::TargetBusy) => {
@@ -635,14 +709,58 @@ impl DevAccess {
         let retry = results
             .iter()
             .any(|result| result.record.state == StepState::Failed);
-        match self.store.finish(request.id, request.claim, !retry).await {
-            Ok(true) => {}
-            Ok(false) => return self.abandon(request).await,
-            Err(err) => tracing::warn!(%err, request_id = request.id, "dev_access_finish_failed"),
+        if !self.finish_run(request, !retry).await {
+            return self.abandon(request).await;
         }
-        let summary = self.summary(request, &results);
-        self.edit_prompt(request, &summary, retry).await;
-        ephemeral(&summary)
+        let mut parts = self.summary(request, &results).into_iter();
+        let first = parts.next().unwrap_or_default();
+        self.edit_prompt(request, &first, retry).await;
+        let rest: Vec<String> = parts.collect();
+        if rest.is_empty() {
+            return ephemeral(&first);
+        }
+        let note = if self.post_rest(request, &rest).await {
+            "Der Rest steht an der Anfrage im Kanal."
+        } else {
+            "Den Rest konnte ich nicht in den Kanal schreiben."
+        };
+        ephemeral(&format!("{first}\n{note}"))
+    }
+
+    async fn finish_run(&self, request: &Request, complete: bool) -> bool {
+        for attempt in 1..=FINISH_ATTEMPTS {
+            match self.store.finish(request.id, request.claim, complete).await {
+                Ok(true) => return true,
+                Ok(false) => return attempt > 1 && self.still_claimed(request).await,
+                Err(err) => {
+                    tracing::warn!(%err, request_id = request.id, "dev_access_finish_failed");
+                    tokio::time::sleep(FINISH_PAUSE).await;
+                }
+            }
+        }
+        true
+    }
+
+    async fn still_claimed(&self, request: &Request) -> bool {
+        matches!(self.store.get(request.id).await, Ok(Some(current)) if current.claim == request.claim)
+    }
+
+    async fn post_rest(&self, request: &Request, parts: &[String]) -> bool {
+        let Some(message_id) = request.prompt_message_id else {
+            return false;
+        };
+        let mut posted = true;
+        for part in parts {
+            if let Err(err) = self
+                .discord
+                .reply(request.channel_id, message_id, message_body(part, None))
+                .await
+            {
+                tracing::warn!(%err, request_id = request.id, "dev_access_summary_send_failed");
+                posted = false;
+            }
+        }
+        posted
     }
 
     async fn abandon(&self, request: &Request) -> BridgeReply {
@@ -656,7 +774,7 @@ impl DevAccess {
         ephemeral("Diese Bearbeitung wurde abgebrochen. Den aktuellen Stand siehst du an der Anfrage selbst.")
     }
 
-    fn summary(&self, request: &Request, results: &[StepResult]) -> String {
+    fn summary(&self, request: &Request, results: &[StepResult]) -> Vec<String> {
         let has = |state: StepState| results.iter().any(|result| result.record.state == state);
         let target = request.target_user_id;
         let head = if has(StepState::Failed) {
@@ -673,22 +791,11 @@ impl DevAccess {
             }
         };
         let mut lines = vec![head];
-        lines.extend(results.iter().map(|result| {
-            let icon = match result.record.state {
-                StepState::Ok => "✅",
-                StepState::Manual => "⚠️",
-                StepState::Failed => "❌",
-            };
-            format!("{icon} {}: {}", result.label, result.record.detail)
-        }));
+        lines.extend(result_lines(results));
         if has(StepState::Failed) {
             lines.push("Mit „Erneut versuchen“ hole ich die offenen Schritte nach.".into());
         }
-        let mut text = lines.join("\n");
-        if text.chars().count() > 1900 {
-            text = text.chars().take(1890).collect::<String>() + " …";
-        }
-        text
+        split_messages(&lines)
     }
 
     async fn hold(&self, request: &Request) -> Result<(), Lost> {
@@ -732,7 +839,7 @@ impl DevAccess {
             let done = previous.get(&key);
             let record = if key == STEP_DM {
                 self.deliver_links(request, &results, done).await?
-            } else if let Some(step) = done.filter(|step| step.state == StepState::Ok) {
+            } else if let Some(step) = done.filter(|step| reusable(request.action, step)) {
                 step.clone()
             } else {
                 match request.action {
@@ -784,10 +891,7 @@ impl DevAccess {
                 .await;
             return Ok(match added {
                 Ok(()) => ok(key, None, "Rolle vergeben"),
-                Err(err) => {
-                    tracing::warn!(%err, request_id = request.id, "dev_access_role_add_failed");
-                    failed(key, ROLE_HELP_ADD)
-                }
+                Err(err) => role_add_failure(key, err),
             });
         }
         if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
@@ -821,19 +925,33 @@ impl DevAccess {
         }
         self.hold(request).await?;
         let login = match resolve_login(github.as_ref(), named, request.github_user_id).await {
-            Ok(login) => login,
-            Err(detail) => return Ok(failed(key, &detail)),
-        };
-        self.hold(request).await?;
-        let (external_id, detail) = match github.invite(repo, &login).await {
-            Ok(GithubInvite::Invited(id)) => (id.to_string(), "Einladung verschickt"),
-            Ok(GithubInvite::AlreadyCollaborator) => {
-                ("collaborator".to_owned(), "hatte schon Zugriff")
+            Ok(Some(login)) => login,
+            Ok(None) => {
+                return Ok(manual(
+                    key,
+                    "das GitHub-Konto ist nicht mehr auffindbar, bitte zuerst die Dev-Rechte entziehen und dann mit einem gültigen Konto neu vergeben",
+                ))
             }
-            Err(err) => return Ok(failed(key, &err.german())),
+            Err(err) => return Ok(api_failure(key, "GitHub-Konto nicht prüfbar", &err)),
+        };
+        let (external_id, detail) = if self.owns_repos(&login) {
+            (
+                "collaborator".to_owned(),
+                "gehört das Repo, Zugriff besteht schon",
+            )
+        } else {
+            self.hold(request).await?;
+            match github.invite(repo, &login).await {
+                Ok(GithubInvite::Invited(id)) => (id.to_string(), "Einladung verschickt"),
+                Ok(GithubInvite::AlreadyCollaborator) => {
+                    ("collaborator".to_owned(), "hatte schon Zugriff")
+                }
+                Err(ApiError::NotFound) => return Ok(manual(key, REPO_MISSING)),
+                Err(err) => return Ok(api_failure(key, "", &err)),
+            }
         };
         if self
-            .remember_grant(request, key, Some(&login), &external_id)
+            .remember_grant(request, key, Some(&login), &external_id, false)
             .await
             .is_err()
         {
@@ -855,33 +973,29 @@ impl DevAccess {
         let Some(tailscale) = &self.tailscale else {
             return Ok(failed(key, "Tailscale-Zugang fehlt"));
         };
+        let mut prior_share_unknown = false;
         if let Some(existing) = grant.and_then(|grant| grant.external_id.as_deref()) {
             self.hold(request).await?;
             match tailscale.invite(existing).await {
                 Ok(Some(_)) => {
                     return Ok(ok(key, Some(existing.to_owned()), "Freigabe besteht schon"))
                 }
-                Ok(None) | Err(ApiError::NotFound) => {}
-                Err(err) => return Ok(failed(key, &err.german())),
+                Ok(None) | Err(ApiError::NotFound) => prior_share_unknown = true,
+                Err(err) => return Ok(api_failure(key, "", &err)),
             }
         }
         self.hold(request).await?;
         let device = match tailscale.device_id(machine).await {
             Ok(device) => device,
-            Err(err) => {
-                return Ok(failed(
-                    key,
-                    &format!("Server nicht gefunden: {}", err.german()),
-                ))
-            }
+            Err(err) => return Ok(api_failure(key, "Server nicht gefunden", &err)),
         };
         self.hold(request).await?;
         let invite = match tailscale.create_invite(&device).await {
             Ok(invite) => invite,
-            Err(err) => return Ok(failed(key, &err.german())),
+            Err(err) => return Ok(api_failure(key, "", &err)),
         };
         if self
-            .remember_grant(request, key, None, &invite.id)
+            .remember_grant(request, key, None, &invite.id, prior_share_unknown)
             .await
             .is_ok()
         {
@@ -902,6 +1016,7 @@ impl DevAccess {
         key: &str,
         login: Option<&str>,
         external_id: &str,
+        prior_share_unknown: bool,
     ) -> Result<(), String> {
         let grant = Grant {
             resource: key.to_owned(),
@@ -909,6 +1024,7 @@ impl DevAccess {
             github_user_id: login.and(request.github_user_id),
             external_id: Some(external_id.to_owned()),
             link_sent: false,
+            prior_share_unknown,
         };
         self.store
             .record_grant(request.target_user_id, request.id, &grant)
@@ -960,13 +1076,16 @@ impl DevAccess {
                     links.push(format!("• {machine}: {}", invite.url));
                     pending.push((key, invite_id));
                 }
-                Ok(_) => {}
-                Err(err) => {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(ApiError::NotFound) => {
                     return Ok(failed(
                         STEP_DM,
-                        &format!("Einladung nicht lesbar: {}", err.german()),
+                        &format!(
+                            "die Einladung für {machine} ist nicht mehr da, bitte erneut versuchen"
+                        ),
                     ))
                 }
+                Err(err) => return Ok(api_failure(STEP_DM, "Einladung nicht lesbar", &err)),
             }
         }
         if links.is_empty() {
@@ -980,19 +1099,8 @@ impl DevAccess {
             links.join("\n")
         );
         self.hold(request).await?;
-        if self
-            .discord
-            .send_dm(request.target_user_id, &text)
-            .await
-            .is_err()
-        {
-            return Ok(failed(
-                STEP_DM,
-                &format!(
-                    "DM an <@{}> ging nicht raus. Die Links poste ich nicht öffentlich. Die Person muss DMs vom Server erlauben und darf Bot-Nachrichten nicht abbestellt haben, dann erneut versuchen.",
-                    request.target_user_id
-                ),
-            ));
+        if let Err(err) = self.discord.send_dm(request.target_user_id, &text).await {
+            return Ok(dm_failure(request.target_user_id, err));
         }
         for (key, invite_id) in pending {
             if let Err(err) = self
@@ -1038,18 +1146,17 @@ impl DevAccess {
         let Err(err) = removed else {
             return Ok(ok(key, None, "Rolle entfernt"));
         };
-        tracing::warn!(%err, request_id = request.id, "dev_access_role_remove_failed");
-        self.hold(request).await?;
-        Ok(
-            match self
+        if err != DiscordError::MemberGone {
+            self.hold(request).await?;
+            let member = self
                 .discord
                 .member_roles(self.config.guild_id, request.target_user_id)
-                .await
-            {
-                Ok(None) => ok(key, None, "nicht mehr auf dem Server"),
-                _ => failed(key, ROLE_HELP_REMOVE),
-            },
-        )
+                .await;
+            if !matches!(member, Ok(None) | Err(DiscordError::MemberGone)) {
+                return Ok(role_remove_failure(key, err));
+            }
+        }
+        Ok(ok(key, None, "nicht mehr auf dem Server"))
     }
 
     async fn revoke_github(
@@ -1070,39 +1177,98 @@ impl DevAccess {
         };
         self.hold(request).await?;
         let login = match resolve_login(github.as_ref(), &identity.login, identity.user_id).await {
-            Ok(login) => login,
-            Err(detail) => return Ok(failed(key, &detail)),
+            Ok(Some(login)) => login,
+            Ok(None) => return self.revoke_gone_account(request, key, repo, identity).await,
+            Err(err) => return Ok(api_failure(key, "GitHub-Konto nicht prüfbar", &err)),
         };
-        self.hold(request).await?;
-        if let Err(err) = github.remove_collaborator(repo, &login).await {
-            return Ok(failed(key, &err.german()));
+        if self.owns_repos(&login) {
+            return Ok(self
+                .close_grant(
+                    request,
+                    key,
+                    settled(
+                        key,
+                        "gehört das Repo, dieser Zugriff lässt sich nicht entziehen",
+                    ),
+                )
+                .await);
         }
         self.hold(request).await?;
         let pending = match github.pending_invitations(repo, &login).await {
             Ok(pending) => pending,
-            Err(err) => {
-                return Ok(failed(
-                    key,
-                    &format!("offene Einladungen nicht lesbar: {}", err.german()),
-                ))
-            }
+            Err(ApiError::NotFound) => return Ok(self.repo_gone(request, key).await),
+            Err(err) => return Ok(api_failure(key, "offene Einladungen nicht lesbar", &err)),
         };
         for invitation in &pending {
             self.hold(request).await?;
             if let Err(err) = github.delete_invitation(repo, *invitation).await {
-                return Ok(failed(
-                    key,
-                    &format!("Einladung nicht zurückgezogen: {}", err.german()),
-                ));
+                return Ok(api_failure(key, "Einladung nicht zurückgezogen", &err));
             }
         }
-        if self.forget_grant(request, key).await.is_err() {
-            return Ok(failed(
-                key,
-                "entfernt, aber nicht gespeichert, bitte erneut versuchen",
-            ));
+        self.hold(request).await?;
+        if let Err(err) = github.remove_collaborator(repo, &login).await {
+            return Ok(api_failure(key, "", &err));
         }
-        Ok(ok(key, None, "Zugriff entfernt"))
+        Ok(self
+            .close_grant(request, key, ok(key, None, "Zugriff entfernt"))
+            .await)
+    }
+
+    async fn revoke_gone_account(
+        &self,
+        request: &Request,
+        key: &str,
+        repo: &str,
+        identity: &Account,
+    ) -> Result<StepRecord, Lost> {
+        let (Some(github), Some(user_id)) = (&self.github, identity.user_id) else {
+            return Ok(manual(
+                key,
+                &format!(
+                    "GitHub zeigt kein Konto `{}`, bitte im Repo von Hand prüfen",
+                    identity.login
+                ),
+            ));
+        };
+        self.hold(request).await?;
+        Ok(match github.account_on_repo(repo, user_id).await {
+            Ok(false) => {
+                self.close_grant(
+                    request,
+                    key,
+                    ok(
+                        key,
+                        None,
+                        "Konto nicht mehr abrufbar, im Repo stehen weder Zugriff noch Einladung dafür",
+                    ),
+                )
+                .await
+            }
+            Ok(true) => failed(
+                key,
+                &format!(
+                    "GitHub zeigt das Konto `{}` nicht mehr an, im Repo steht aber noch ein Zugriff oder eine Einladung. Bitte dort von Hand entfernen und dann erneut versuchen",
+                    identity.login
+                ),
+            ),
+            Err(ApiError::NotFound) => self.repo_gone(request, key).await,
+            Err(err) => api_failure(key, "Zugriff nicht prüfbar", &err),
+        })
+    }
+
+    async fn repo_gone(&self, request: &Request, key: &str) -> StepRecord {
+        let record = settled(key, REPO_MISSING);
+        self.close_grant(request, key, record).await
+    }
+
+    async fn close_grant(&self, request: &Request, key: &str, record: StepRecord) -> StepRecord {
+        if self.forget_grant(request, key).await.is_err() {
+            return failed(
+                key,
+                "bearbeitet, aber nicht gespeichert, bitte erneut versuchen",
+            );
+        }
+        record
     }
 
     async fn revoke_tailscale(
@@ -1115,25 +1281,43 @@ impl DevAccess {
         let Some(tailscale) = &self.tailscale else {
             return Ok(failed(key, "Tailscale-Zugang fehlt"));
         };
-        let Some(invite_id) = grant.and_then(|grant| grant.external_id.as_deref()) else {
+        let Some((grant, invite_id)) =
+            grant.and_then(|grant| Some((grant, grant.external_id.as_deref()?)))
+        else {
             return Ok(manual(
                 key,
                 "keine vom Bot erstellte Freigabe erfasst, bitte in Tailscale von Hand prüfen",
             ));
         };
         self.hold(request).await?;
+        let accepted = match tailscale.invite(invite_id).await {
+            Ok(invite) => invite.map(|invite| invite.accepted),
+            Err(ApiError::NotFound) => None,
+            Err(err) => return Ok(api_failure(key, "Einladung nicht lesbar", &err)),
+        };
+        let unused = accepted == Some(false) && !grant.prior_share_unknown;
+        self.hold(request).await?;
         match tailscale.delete_invite(invite_id).await {
             Ok(()) | Err(ApiError::NotFound) => {}
-            Err(err) => return Ok(failed(key, &err.german())),
+            Err(ApiError::Refused(_)) if !unused => {
+                let record = record(
+                    key,
+                    StepState::Manual,
+                    Some(invite_id.to_owned()),
+                    "die Einladung ließ sich nicht löschen, bitte die Freigabe in der Tailscale-Konsole prüfen und entfernen",
+                );
+                return Ok(self.close_grant(request, key, record).await);
+            }
+            Err(err) => return Ok(api_failure(key, "", &err)),
         }
         self.hold(request).await?;
         let listed = match tailscale.device_id(machine).await {
             Ok(device) => {
                 self.hold(request).await?;
                 tailscale
-                    .invite_ids(&device)
+                    .device_invites(&device)
                     .await
-                    .map(|ids| ids.iter().any(|id| id == invite_id))
+                    .map(|invites| invites.iter().any(|invite| invite.id == invite_id))
             }
             Err(ApiError::NotFound) => {
                 self.hold(request).await?;
@@ -1147,24 +1331,21 @@ impl DevAccess {
         match listed {
             Ok(false) | Err(ApiError::NotFound) => {}
             Ok(true) => return Ok(failed(key, "Einladung ist nach dem Löschen noch vorhanden")),
-            Err(err) => {
-                return Ok(failed(
-                    key,
-                    &format!("Prüfung fehlgeschlagen: {}", err.german()),
-                ))
-            }
+            Err(err) => return Ok(api_failure(key, "Prüfung fehlgeschlagen", &err)),
         }
-        if self.forget_grant(request, key).await.is_err() {
-            return Ok(failed(
-                key,
-                "gelöscht, aber nicht gespeichert, bitte erneut versuchen",
-            ));
-        }
-        Ok(ok(
-            key,
-            Some(invite_id.to_owned()),
-            "Einladung gelöscht und nicht mehr gelistet",
-        ))
+        let (state, detail) = if unused {
+            (StepState::Ok, "Einladung gelöscht und nicht mehr gelistet")
+        } else if accepted == Some(true) {
+            (StepState::Manual, "Einladung gelöscht. Sie war schon angenommen, bitte in der Tailscale-Konsole prüfen, ob die Freigabe noch besteht")
+        } else {
+            (StepState::Manual, "ob eine Einladung angenommen wurde, ist nicht mehr feststellbar, bitte die Freigabe in der Tailscale-Konsole prüfen")
+        };
+        let record = record(key, state, Some(invite_id.to_owned()), detail);
+        Ok(self.close_grant(request, key, record).await)
+    }
+
+    fn owns_repos(&self, login: &str) -> bool {
+        login.eq_ignore_ascii_case(&self.config.github.owner)
     }
 
     async fn forget_grant(&self, request: &Request, key: &str) -> Result<(), String> {
@@ -1216,17 +1397,160 @@ async fn resolve_login(
     github: &dyn GithubPort,
     login: &str,
     user_id: Option<u64>,
-) -> Result<String, String> {
-    let Some(user_id) = user_id else {
-        return Ok(login.to_owned());
+) -> Result<Option<String>, ApiError> {
+    let found = match user_id {
+        Some(user_id) => github.login_by_id(user_id).await,
+        None => github
+            .user(login)
+            .await
+            .map(|user| user.map(|user| user.login)),
     };
-    match github.login_by_id(user_id).await {
-        Ok(Some(current)) => Ok(current),
-        Ok(None) | Err(ApiError::NotFound) => Err(format!(
-            "das GitHub-Konto `{login}` ist nicht mehr auffindbar, bitte im Repo von Hand prüfen"
-        )),
-        Err(err) => Err(format!("GitHub-Konto nicht prüfbar: {}", err.german())),
+    match found {
+        Err(ApiError::NotFound) => Ok(None),
+        found => found,
     }
+}
+
+fn reusable(action: Action, step: &StepRecord) -> bool {
+    match action {
+        Action::Grant => step.state == StepState::Ok && !step.key.starts_with(TAILSCALE_PREFIX),
+        Action::Revoke => {
+            step.state == StepState::Ok
+                || (step.state == StepState::Manual && step.external_id.is_some())
+        }
+    }
+}
+
+fn api_failure(key: &str, context: &str, err: &ApiError) -> StepRecord {
+    let detail = if context.is_empty() {
+        err.german()
+    } else {
+        format!("{context}: {}", err.german())
+    };
+    match err {
+        ApiError::Refused(_) => manual(key, &detail),
+        _ => failed(key, &detail),
+    }
+}
+
+fn role_add_failure(key: &str, err: DiscordError) -> StepRecord {
+    match err {
+        DiscordError::MemberGone => manual(
+            key,
+            "Rolle nicht vergeben, die Person ist nicht mehr auf dem Server. Wenn sie zurück ist, schreib die Anfrage neu.",
+        ),
+        DiscordError::Forbidden => failed(key, ROLE_HELP_ADD),
+        DiscordError::Refused(code) => manual(
+            key,
+            &format!("Rolle nicht vergeben, Discord hat das abgelehnt (Fehler {code}). Bitte die eingestellte Dev-Rolle prüfen."),
+        ),
+        _ => failed(
+            key,
+            "Rolle nicht vergeben, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+        ),
+    }
+}
+
+fn role_remove_failure(key: &str, err: DiscordError) -> StepRecord {
+    match err {
+        DiscordError::Forbidden => failed(key, ROLE_HELP_REMOVE),
+        DiscordError::Refused(code) => manual(
+            key,
+            &format!("Rolle nicht entfernt, Discord hat das abgelehnt (Fehler {code}). Bitte von Hand prüfen."),
+        ),
+        _ => failed(
+            key,
+            "Rolle nicht entfernt, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+        ),
+    }
+}
+
+fn dm_failure(target: u64, err: DiscordError) -> StepRecord {
+    let failed = |reason: &str| {
+        failed(
+            STEP_DM,
+            &format!(
+                "DM an <@{target}> ging nicht raus, {reason} Die Links poste ich nicht öffentlich."
+            ),
+        )
+    };
+    match err {
+        DiscordError::MemberGone => manual(
+            STEP_DM,
+            &format!("die Links sind nicht angekommen, <@{target}> ist nicht mehr auf dem Server."),
+        ),
+        DiscordError::Refused(code) => manual(
+            STEP_DM,
+            &format!("die Links sind nicht angekommen, Discord hat die DM an <@{target}> abgelehnt (Fehler {code})."),
+        ),
+        DiscordError::DmClosed | DiscordError::Forbidden => {
+            failed("die Person muss DMs vom Server erlauben, dann erneut versuchen.")
+        }
+        DiscordError::DmOptedOut => failed(
+            "die Person hat Bot-Nachrichten abbestellt und muss sie erst wieder erlauben, dann erneut versuchen.",
+        ),
+        DiscordError::Temporary => {
+            failed("Discord ist gerade nicht erreichbar, bitte erneut versuchen.")
+        }
+    }
+}
+
+fn result_lines(results: &[StepResult]) -> Vec<String> {
+    let mut groups: Vec<(StepState, &str, &str, Vec<&str>)> = Vec::new();
+    for state in [StepState::Failed, StepState::Manual, StepState::Ok] {
+        for result in results.iter().filter(|result| result.record.state == state) {
+            let key = result.record.key.as_str();
+            let (family, name) = if let Some(repo) = key.strip_prefix(GITHUB_PREFIX) {
+                ("GitHub", Some(repo))
+            } else if let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) {
+                ("Tailscale", Some(machine))
+            } else {
+                (result.label.as_str(), None)
+            };
+            let detail = result.record.detail.as_str();
+            match groups
+                .iter_mut()
+                .find(|group| (group.0, group.1, group.2) == (state, family, detail))
+            {
+                Some(group) => group.3.extend(name),
+                None => groups.push((state, family, detail, name.into_iter().collect())),
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(state, family, detail, names)| {
+            let icon = match state {
+                StepState::Ok => "✅",
+                StepState::Manual => "⚠️",
+                StepState::Failed => "❌",
+            };
+            let label = if names.is_empty() {
+                family.to_owned()
+            } else {
+                format!("{family} {}", names.join(", "))
+            };
+            format!("{icon} {label}: {detail}")
+        })
+        .collect()
+}
+
+fn split_messages(lines: &[String]) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        for piece in chars.chunks(MESSAGE_LIMIT) {
+            let piece: String = piece.iter().collect();
+            match parts.last_mut() {
+                Some(part) if part.chars().count() + piece.chars().count() < MESSAGE_LIMIT => {
+                    part.push('\n');
+                    part.push_str(&piece);
+                }
+                _ => parts.push(piece),
+            }
+        }
+    }
+    parts
 }
 
 fn step_plan(action: Action, scope: &Scope) -> Vec<(String, String)> {
@@ -1264,6 +1588,10 @@ fn ok(key: &str, external_id: Option<String>, detail: &str) -> StepRecord {
 
 fn manual(key: &str, detail: &str) -> StepRecord {
     record(key, StepState::Manual, None, detail)
+}
+
+fn settled(key: &str, detail: &str) -> StepRecord {
+    record(key, StepState::Manual, Some("closed".to_owned()), detail)
 }
 
 fn failed(key: &str, detail: &str) -> StepRecord {

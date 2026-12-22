@@ -9,9 +9,9 @@ use serde_json::{Map, Value};
 
 use super::config::DevAccessConfig;
 use super::ports::{
-    Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, ExtractedIntent, GithubInvite,
-    GithubPort, GithubUser, Grant, IntentExtractor, NewRequest, ReminderMailer, Request,
-    StepRecord, StepState, TailscaleInvite, TailscalePort,
+    Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, DiscordError, ExtractedIntent,
+    GithubInvite, GithubPort, GithubUser, Grant, IntentExtractor, NewRequest, ReminderMailer,
+    Request, StepRecord, StepState, TailscaleInvite, TailscalePort,
 };
 use super::reminder::{ReminderOutcome, TokenReminder};
 use super::service::{DevAccess, PrivacyCheck};
@@ -43,35 +43,35 @@ struct FakeDiscord {
     log: Log,
     roles: HashMap<u64, Vec<u64>>,
     dm_fails: bool,
-    role_fails: AtomicBool,
+    role_error: Mutex<Option<DiscordError>>,
     bodies: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
 impl DiscordAccessPort for FakeDiscord {
-    async fn member_roles(&self, _guild: u64, user: u64) -> Result<Option<Vec<u64>>, String> {
+    async fn member_roles(&self, _guild: u64, user: u64) -> Result<Option<Vec<u64>>, DiscordError> {
         push(&self.log, format!("discord.member_roles {user}"));
         Ok(self.roles.get(&user).cloned())
     }
-    async fn add_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), String> {
+    async fn add_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.add_role {user} {role}"));
         tokio::task::yield_now().await;
-        if self.role_fails.load(Ordering::SeqCst) {
-            return Err("Missing Permissions 50013".into());
+        match self.role_error.lock().ok().and_then(|error| *error) {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-        Ok(())
     }
-    async fn remove_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), String> {
+    async fn remove_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.remove_role {user} {role}"));
         Ok(())
     }
-    async fn send_dm(&self, user: u64, text: &str) -> Result<(), String> {
+    async fn send_dm(&self, user: u64, text: &str) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.send_dm {user}"));
         if let Ok(mut bodies) = self.bodies.lock() {
             bodies.push(format!("DM:{text}"));
         }
         if self.dm_fails {
-            Err("Cannot send messages to this user".into())
+            Err(DiscordError::DmClosed)
         } else {
             Ok(())
         }
@@ -97,12 +97,18 @@ struct FakeGithub {
     fail_repo: Mutex<Option<String>>,
     renamed: Mutex<Option<String>>,
     gone: AtomicBool,
+    still_on_repo: AtomicBool,
+    repo_missing: AtomicBool,
+    lookup_fails: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl GithubPort for FakeGithub {
     async fn user(&self, login: &str) -> Result<Option<GithubUser>, ApiError> {
         push(&self.log, format!("github.user {login}"));
+        if self.lookup_fails.load(Ordering::SeqCst) {
+            return Err(ApiError::Failed("HTTP 502".into()));
+        }
         let id = match login {
             "max-dev" => 42,
             "other-dev" => 43,
@@ -115,6 +121,9 @@ impl GithubPort for FakeGithub {
     }
     async fn login_by_id(&self, user_id: u64) -> Result<Option<String>, ApiError> {
         push(&self.log, format!("github.login_by_id {user_id}"));
+        if self.lookup_fails.load(Ordering::SeqCst) {
+            return Err(ApiError::Failed("HTTP 502".into()));
+        }
         if self.gone.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -141,7 +150,17 @@ impl GithubPort for FakeGithub {
             &self.log,
             format!("github.pending_invitations {repo} {login}"),
         );
+        if self.repo_missing.load(Ordering::SeqCst) {
+            return Err(ApiError::NotFound);
+        }
         Ok(vec![77])
+    }
+    async fn account_on_repo(&self, repo: &str, user_id: u64) -> Result<bool, ApiError> {
+        push(
+            &self.log,
+            format!("github.account_on_repo {repo} {user_id}"),
+        );
+        Ok(self.still_on_repo.load(Ordering::SeqCst))
     }
     async fn delete_invitation(&self, repo: &str, id: u64) -> Result<(), ApiError> {
         push(&self.log, format!("github.delete_invitation {repo} {id}"));
@@ -193,12 +212,12 @@ impl TailscalePort for FakeTailscale {
         }
         Ok(())
     }
-    async fn invite_ids(&self, device: &str) -> Result<Vec<String>, ApiError> {
-        push(&self.log, format!("tailscale.invite_ids {device}"));
+    async fn device_invites(&self, device: &str) -> Result<Vec<TailscaleInvite>, ApiError> {
+        push(&self.log, format!("tailscale.device_invites {device}"));
         Ok(self
             .invites
             .lock()
-            .map(|i| i.keys().cloned().collect())
+            .map(|i| i.values().cloned().collect())
             .unwrap_or_default())
     }
     async fn token_expiry(&self) -> Result<Option<i64>, ApiError> {
@@ -493,6 +512,21 @@ impl DevAccessStore for FakeStore {
             Ok(())
         })?
     }
+    async fn account_holder(
+        &self,
+        github_user_id: u64,
+        except_target: u64,
+    ) -> Result<Option<u64>, String> {
+        self.with(|state| {
+            state
+                .grants
+                .iter()
+                .find(|((target, _), grant)| {
+                    *target != except_target && grant.github_user_id == Some(github_user_id)
+                })
+                .map(|((target, _), _)| *target)
+        })
+    }
     async fn reminder_sent(&self, key: &str) -> Result<bool, String> {
         self.with(|state| state.reminders.iter().any(|sent| sent == key))
     }
@@ -534,7 +568,7 @@ fn discord_with(
             (TARGET, target_roles),
         ]),
         dm_fails,
-        role_fails: AtomicBool::new(false),
+        role_error: Mutex::new(None),
         bodies: bodies.clone(),
     })
 }
@@ -567,6 +601,9 @@ fn harness(answer: ExtractedIntent, dm_fails: bool) -> Harness {
         fail_repo: Mutex::new(None),
         renamed: Mutex::new(None),
         gone: AtomicBool::new(false),
+        still_on_repo: AtomicBool::new(false),
+        repo_missing: AtomicBool::new(false),
+        lookup_fails: AtomicBool::new(false),
     });
     let tailscale = Arc::new(FakeTailscale {
         log: log.clone(),
@@ -777,14 +814,15 @@ async fn revoke_after_grant_undoes_everything() {
     let mut expected = vec![format!("discord.remove_role {TARGET} {DEV_ROLE}")];
     for repo in repos() {
         expected.push("github.login_by_id 42".into());
-        expected.push(format!("github.remove_collaborator {repo} max-dev"));
         expected.push(format!("github.pending_invitations {repo} max-dev"));
         expected.push(format!("github.delete_invitation {repo} 77"));
+        expected.push(format!("github.remove_collaborator {repo} max-dev"));
     }
     for machine in ["v50671-kde", "ionos-linux-rdp"] {
+        expected.push(format!("tailscale.invite inv-dev-{machine}"));
         expected.push(format!("tailscale.delete_invite inv-dev-{machine}"));
         expected.push(format!("tailscale.device_id {machine}"));
-        expected.push(format!("tailscale.invite_ids dev-{machine}"));
+        expected.push(format!("tailscale.device_invites dev-{machine}"));
     }
     assert_eq!(without_reads(entries(&h.log)), expected);
     assert_eq!(h.store.status(id), "done");
@@ -1020,24 +1058,29 @@ async fn failed_dm_keeps_links_out_of_channel() {
 }
 
 #[tokio::test]
-async fn retry_runs_only_failed_steps() {
+async fn a_grant_retry_repeats_failed_steps_without_a_second_link() {
     let h = harness(grant_intent(), false);
     if let Ok(mut fail) = h.github.fail_repo.lock() {
         *fail = Some("uplink".into());
     }
     let id = open_grant(&h, MODERATOR).await;
-    h.service
-        .handle_click(&click(
-            MODERATOR,
-            vec![MOD_ROLE],
-            &format!("devzugang:ok:{id}"),
-        ))
-        .await;
+    confirm_as_moderator(&h, id).await;
     assert_eq!(h.store.status(id), "partial");
     if let Ok(mut fail) = h.github.fail_repo.lock() {
         *fail = None;
     }
     clear(&h);
+    confirm_as_moderator(&h, id).await;
+    assert_eq!(
+        calls(&h, "github.invite"),
+        vec!["github.invite uplink max-dev".to_owned()]
+    );
+    assert!(calls(&h, "tailscale.create_invite").is_empty());
+    assert!(calls(&h, "discord.send_dm").is_empty());
+    assert_eq!(h.store.status(id), "done");
+}
+
+async fn confirm_as_moderator(h: &Harness, id: i64) {
     h.service
         .handle_click(&click(
             MODERATOR,
@@ -1045,14 +1088,6 @@ async fn retry_runs_only_failed_steps() {
             &format!("devzugang:ok:{id}"),
         ))
         .await;
-    assert_eq!(
-        without_reads(entries(&h.log)),
-        vec![
-            "github.login_by_id 42".to_owned(),
-            "github.invite uplink max-dev".to_owned()
-        ]
-    );
-    assert_eq!(h.store.status(id), "done");
 }
 
 fn last_body(h: &Harness) -> String {
@@ -1162,6 +1197,7 @@ async fn revoke_covers_recorded_grants_the_config_no_longer_lists() {
             github_user_id: user_id,
             external_id: Some(external.into()),
             link_sent: false,
+            prior_share_unknown: false,
         };
         assert!(h.store.record_grant(TARGET, id, &grant).await.is_ok());
     }
@@ -1192,24 +1228,186 @@ async fn revoke_covers_recorded_grants_the_config_no_longer_lists() {
     assert_eq!(latest(&h), revoke + 1);
 }
 
-#[tokio::test]
-async fn an_unresolvable_github_id_is_a_visible_failure() {
-    let h = harness(grant_intent(), false);
-    let id = open_grant(&h, OWNER).await;
-    confirm(&h, id).await;
-    h.github.gone.store(true, Ordering::SeqCst);
-    let service = intent_service(&h, revoke_intent());
+async fn granted_then_revoke(h: &Harness) -> (Arc<DevAccess>, i64) {
+    let id = open_grant(h, OWNER).await;
+    confirm(h, id).await;
+    open_revoke(h).await
+}
+
+async fn open_revoke(h: &Harness) -> (Arc<DevAccess>, i64) {
+    let service = intent_service(h, revoke_intent());
     assert!(
         service
             .handle_message(&message(OWNER, &revoke_text()), BOT)
             .await
     );
-    let revoke = latest(&h);
+    let id = latest(h);
+    (service, id)
+}
+
+#[tokio::test]
+async fn a_vanished_github_account_without_access_closes_the_grant() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    h.github.gone.store(true, Ordering::SeqCst);
+    let (service, revoke) = open_revoke(&h).await;
     let reply = press(&h, &service, revoke).await;
-    assert!(reply.contains("nicht mehr auffindbar"));
+    assert!(reply.contains("Konto nicht mehr abrufbar"));
+    assert_eq!(calls(&h, "github.account_on_repo").len(), repos().len());
     assert!(calls(&h, "github.remove_collaborator").is_empty());
+    assert_eq!(h.store.status(revoke), "done");
+    assert_eq!(h.store.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn a_hidden_github_account_with_access_stays_a_visible_failure() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    h.github.gone.store(true, Ordering::SeqCst);
+    h.github.still_on_repo.store(true, Ordering::SeqCst);
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("von Hand entfernen"));
     assert_eq!(h.store.status(revoke), "partial");
     assert_eq!(h.store.grant_count(), repos().len());
+}
+
+#[tokio::test]
+async fn a_missing_repo_is_manual_and_does_not_block_later_grants() {
+    let h = harness(grant_intent(), false);
+    let (service, revoke) = granted_then_revoke(&h).await;
+    h.github.repo_missing.store(true, Ordering::SeqCst);
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("GitHub findet das Repo nicht"));
+    assert!(repos().iter().all(|repo| reply.contains(repo.as_str())));
+    assert!(reply.chars().count() <= 2000);
+    assert!(!reply.contains("Erneut versuchen"));
+    assert_eq!(h.store.status(revoke), "done");
+    assert_eq!(h.store.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_name_lookup_does_not_stop_a_revoke() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    h.github.lookup_fails.store(true, Ordering::SeqCst);
+    let (service, revoke) = open_revoke(&h).await;
+    assert_eq!(revoke, id + 1);
+    press(&h, &service, revoke).await;
+    assert_eq!(calls(&h, "discord.remove_role").len(), 1);
+    assert_eq!(calls(&h, "tailscale.delete_invite").len(), 2);
+    assert_eq!(h.store.status(revoke), "partial");
+}
+
+#[tokio::test]
+async fn an_unchecked_name_opens_no_revoke() {
+    let h = harness(grant_intent(), false);
+    h.github.lookup_fails.store(true, Ordering::SeqCst);
+    let service = intent_service(
+        &h,
+        ExtractedIntent {
+            action: Some(Action::Revoke),
+            github_login: Some("max-dev".into()),
+        },
+    );
+    let text = format!("{}, GitHub max-dev", revoke_text());
+    assert!(service.handle_message(&message(OWNER, &text), BOT).await);
+    assert_eq!(latest(&h), 0);
+    assert!(last_body(&h).contains("ohne GitHub-Namen"));
+}
+
+#[tokio::test]
+async fn an_accepted_invite_is_never_reported_as_removed() {
+    let h = harness(grant_intent(), false);
+    let (service, revoke) = granted_then_revoke(&h).await;
+    if let Ok(mut invites) = h.tailscale.invites.lock() {
+        if let Some(invite) = invites.get_mut("inv-dev-v50671-kde") {
+            invite.accepted = true;
+        }
+    }
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("⚠️ Tailscale v50671-kde: Einladung gelöscht. Sie war schon angenommen"));
+    assert!(reply.contains("✅ Tailscale ionos-linux-rdp"));
+    assert_eq!(h.store.status(revoke), "done");
+    assert_eq!(h.store.grant_count(), 0);
+}
+
+#[tokio::test]
+async fn a_vanished_invite_gets_a_new_link_and_stays_unconfirmed_on_revoke() {
+    let h = harness(grant_intent(), true);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    assert_eq!(h.store.status(id), "partial");
+    if let Ok(mut invites) = h.tailscale.invites.lock() {
+        invites.remove("inv-dev-ionos-linux-rdp");
+    }
+    let service = intent_service(&h, grant_intent());
+    press(&h, &service, id).await;
+    assert_eq!(h.store.status(id), "done");
+    assert_eq!(
+        calls(&h, "tailscale.create_invite"),
+        vec!["tailscale.create_invite dev-ionos-linux-rdp".to_owned()]
+    );
+    assert!(dms(&h)
+        .last()
+        .is_some_and(|dm| dm.contains("geheim-dev-ionos-linux-rdp")));
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(reply.contains("⚠️ Tailscale ionos-linux-rdp: ob eine Einladung angenommen wurde"));
+    assert!(reply.contains("✅ Tailscale v50671-kde"));
+}
+
+#[tokio::test]
+async fn role_errors_name_their_real_cause() {
+    for (error, text, status) in [
+        (
+            DiscordError::MemberGone,
+            "nicht mehr auf dem Server",
+            "done",
+        ),
+        (DiscordError::Forbidden, "Rollen verwalten", "partial"),
+        (
+            DiscordError::Temporary,
+            "gerade nicht erreichbar",
+            "partial",
+        ),
+    ] {
+        let h = harness(grant_intent(), false);
+        if let Ok(mut role_error) = h.discord.role_error.lock() {
+            *role_error = Some(error);
+        }
+        let id = open_grant(&h, OWNER).await;
+        let reply = press(&h, &h.service, id).await;
+        assert!(reply.contains(text), "{reply}");
+        assert_eq!(h.store.status(id), status);
+    }
+}
+
+#[tokio::test]
+async fn the_repo_owner_needs_no_invitation() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    if let Ok(mut renamed) = h.github.renamed.lock() {
+        *renamed = Some("earlysalty".into());
+    }
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("Zugriff besteht schon"));
+    assert!(calls(&h, "github.invite").is_empty());
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test]
+async fn one_github_account_belongs_to_one_person() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    let text = format!("<@{BOT}> gib <@{STRANGER}> Dev-Rechte, GitHub Name max-dev");
+    assert!(h.service.handle_message(&message(OWNER, &text), BOT).await);
+    assert_eq!(latest(&h), id);
+    assert!(last_body(&h).contains("schon für"));
 }
 
 #[tokio::test]
@@ -1370,7 +1568,9 @@ async fn opt_out_is_checked_before_any_text_reaches_the_ai() {
 #[tokio::test]
 async fn raw_discord_errors_never_reach_the_user() {
     let h = harness(grant_intent(), true);
-    h.discord.role_fails.store(true, Ordering::SeqCst);
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Forbidden);
+    }
     let id = open_grant(&h, OWNER).await;
     let reply = press(&h, &h.service, id).await;
     assert!(reply.contains("Rollen verwalten"));
@@ -1404,6 +1604,19 @@ fn a_rate_limit_is_not_reported_as_a_token_problem() {
         super::adapters::status_error(&response(403, None)),
         ApiError::Rejected(403)
     );
+    assert!(matches!(
+        super::adapters::status_error(&response(422, None)),
+        ApiError::Refused(_)
+    ));
+    for (status, code, expected) in [
+        (404, 10007, DiscordError::MemberGone),
+        (403, 50007, DiscordError::DmClosed),
+        (403, 50013, DiscordError::Forbidden),
+        (400, 30005, DiscordError::Refused(400)),
+        (500, 0, DiscordError::Temporary),
+    ] {
+        assert_eq!(super::adapters::classify_discord(status, code), expected);
+    }
     assert!(super::adapters::status_error(&response(502, None))
         .german()
         .contains("Fehler 502"));
@@ -1644,6 +1857,7 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
         github_user_id: Some(42),
         external_id: Some("1006".into()),
         link_sent: false,
+        prior_share_unknown: false,
     };
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
@@ -1661,10 +1875,35 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     assert!(store.active_grants(TARGET).await?[0].link_sent);
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant]);
+    assert_eq!(store.account_holder(42, TARGET).await?, None);
+    assert_eq!(store.account_holder(42, STRANGER).await?, Some(TARGET));
+    sqlx::query("UPDATE core.dev_access_requests SET requested_by = NULL WHERE id = $1")
+        .bind(id)
+        .execute(db.pool())
+        .await?;
+    assert_eq!(store.get(id).await?.map(|r| r.requested_by), Some(0));
 
     assert!(!store.reminder_sent("tailscale:expires:1").await?);
     store.mark_reminder("tailscale:expires:1").await?;
     store.mark_reminder("tailscale:expires:1").await?;
     assert!(store.reminder_sent("tailscale:expires:1").await?);
+
+    for user in [MODERATOR, TARGET] {
+        dl_community::privacy::delete_user_data(
+            db.pool(),
+            i64::try_from(user)?,
+            "test".into(),
+            1_800_000_000,
+        )
+        .await?;
+    }
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM core.dev_access_requests)
+              + (SELECT count(*) FROM core.dev_access_steps)
+              + (SELECT count(*) FROM core.dev_access_grants)",
+    )
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(left, 0);
     Ok(())
 }

@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 pub enum ApiError {
     Rejected(u16),
     NotFound,
+    Refused(String),
     Failed(String),
 }
 
@@ -16,7 +17,7 @@ impl ApiError {
             Self::NotFound => {
                 "nicht gefunden, bitte Namen und Rechte des Tokens prüfen".into()
             }
-            Self::Failed(reason) => reason.clone(),
+            Self::Refused(reason) | Self::Failed(reason) => reason.clone(),
         }
     }
 }
@@ -49,6 +50,16 @@ impl std::fmt::Debug for TailscaleInvite {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordError {
+    MemberGone,
+    Forbidden,
+    DmClosed,
+    DmOptedOut,
+    Refused(u16),
+    Temporary,
+}
+
 #[async_trait::async_trait]
 pub trait GithubPort: Send + Sync {
     async fn user(&self, login: &str) -> Result<Option<GithubUser>, ApiError>;
@@ -57,6 +68,7 @@ pub trait GithubPort: Send + Sync {
     async fn remove_collaborator(&self, repo: &str, login: &str) -> Result<(), ApiError>;
     async fn pending_invitations(&self, repo: &str, login: &str) -> Result<Vec<u64>, ApiError>;
     async fn delete_invitation(&self, repo: &str, invitation_id: u64) -> Result<(), ApiError>;
+    async fn account_on_repo(&self, repo: &str, user_id: u64) -> Result<bool, ApiError>;
 }
 
 #[async_trait::async_trait]
@@ -65,7 +77,7 @@ pub trait TailscalePort: Send + Sync {
     async fn create_invite(&self, device_id: &str) -> Result<TailscaleInvite, ApiError>;
     async fn invite(&self, invite_id: &str) -> Result<Option<TailscaleInvite>, ApiError>;
     async fn delete_invite(&self, invite_id: &str) -> Result<(), ApiError>;
-    async fn invite_ids(&self, device_id: &str) -> Result<Vec<String>, ApiError>;
+    async fn device_invites(&self, device_id: &str) -> Result<Vec<TailscaleInvite>, ApiError>;
     async fn token_expiry(&self) -> Result<Option<i64>, ApiError>;
 }
 
@@ -76,10 +88,20 @@ pub trait ReminderMailer: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait DiscordAccessPort: Send + Sync {
-    async fn member_roles(&self, guild_id: u64, user_id: u64) -> Result<Option<Vec<u64>>, String>;
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String>;
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String>;
-    async fn send_dm(&self, user_id: u64, text: &str) -> Result<(), String>;
+    async fn member_roles(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Result<Option<Vec<u64>>, DiscordError>;
+    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64)
+        -> Result<(), DiscordError>;
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+    ) -> Result<(), DiscordError>;
+    async fn send_dm(&self, user_id: u64, text: &str) -> Result<(), DiscordError>;
     async fn reply(
         &self,
         channel_id: u64,
@@ -205,6 +227,7 @@ pub struct Grant {
     pub github_user_id: Option<u64>,
     pub external_id: Option<String>,
     pub link_sent: bool,
+    pub prior_share_unknown: bool,
 }
 
 #[async_trait::async_trait]
@@ -242,6 +265,11 @@ pub trait DevAccessStore: Send + Sync {
         request_id: i64,
         resource: &str,
     ) -> Result<(), String>;
+    async fn account_holder(
+        &self,
+        github_user_id: u64,
+        except_target: u64,
+    ) -> Result<Option<u64>, String>;
     async fn reminder_sent(&self, key: &str) -> Result<bool, String>;
     async fn mark_reminder(&self, key: &str) -> Result<(), String>;
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::dm_gate::DmIntent;
+use dl_discord::dm_gate::{DmError, DmIntent};
 use dl_discord::DiscordAdapter;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 use serenity::all::{ChannelId, GuildId, MessageId, RoleId, UserId};
 
 use super::ports::{
-    Action, ApiError, DiscordAccessPort, ExtractedIntent, GithubInvite, GithubPort, GithubUser,
-    IntentExtractor, TailscaleInvite, TailscalePort,
+    Action, ApiError, DiscordAccessPort, DiscordError, ExtractedIntent, GithubInvite, GithubPort,
+    GithubUser, IntentExtractor, TailscaleInvite, TailscalePort,
 };
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -36,6 +36,9 @@ pub(super) fn status_error(response: &reqwest::Response) -> ApiError {
         429 => rate_limited(),
         code @ (401 | 403) => ApiError::Rejected(code),
         404 => ApiError::NotFound,
+        code @ (400..=499) if !matches!(code, 408 | 409 | 425) => ApiError::Refused(format!(
+            "der Dienst hat das abgelehnt (Fehler {code}), ein neuer Versuch ändert daran nichts, bitte von Hand prüfen"
+        )),
         code => ApiError::Failed(format!(
             "der Dienst hat mit Fehler {code} geantwortet, bitte später erneut versuchen"
         )),
@@ -78,6 +81,8 @@ struct GithubInvitationBody {
 
 #[derive(Deserialize)]
 struct GithubLoginBody {
+    #[serde(default)]
+    id: u64,
     login: String,
 }
 
@@ -108,6 +113,36 @@ impl GithubHttp {
 
     fn repo_path(&self, repo: &str, rest: &str) -> String {
         format!("/repos/{}/{repo}{rest}", self.owner)
+    }
+
+    async fn repo_list<T: serde::de::DeserializeOwned>(
+        &self,
+        repo: &str,
+        list: &str,
+    ) -> Result<Vec<T>, ApiError> {
+        let mut entries = Vec::new();
+        for page in 1..=10 {
+            let response = self
+                .request(
+                    Method::GET,
+                    &self.repo_path(repo, &format!("/{list}?per_page=100&page={page}")),
+                )
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if !response.status().is_success() {
+                return Err(status_error(&response));
+            }
+            let body: Vec<T> = response.json().await.map_err(body_error)?;
+            let full = body.len() == 100;
+            entries.extend(body);
+            if !full {
+                return Ok(entries);
+            }
+        }
+        Err(ApiError::Refused(
+            "die Liste im Repo ist zu lang für die Prüfung, bitte im Repo von Hand prüfen".into(),
+        ))
     }
 }
 
@@ -185,36 +220,17 @@ impl GithubPort for GithubHttp {
     }
 
     async fn pending_invitations(&self, repo: &str, login: &str) -> Result<Vec<u64>, ApiError> {
-        let mut ids = Vec::new();
-        for page in 1..=10 {
-            let response = self
-                .request(
-                    Method::GET,
-                    &self.repo_path(repo, &format!("/invitations?per_page=100&page={page}")),
-                )
-                .send()
-                .await
-                .map_err(transport_error)?;
-            if !response.status().is_success() {
-                return Err(status_error(&response));
-            }
-            let body: Vec<GithubInvitationBody> = response.json().await.map_err(body_error)?;
-            let full = body.len() == 100;
-            ids.extend(
-                body.into_iter()
-                    .filter(|invitation| {
-                        invitation
-                            .invitee
-                            .as_ref()
-                            .is_some_and(|invitee| invitee.login.eq_ignore_ascii_case(login))
-                    })
-                    .map(|invitation| invitation.id),
-            );
-            if !full {
-                return Ok(ids);
-            }
-        }
-        Err(ApiError::Failed("zu viele offene Einladungen".into()))
+        let invitations: Vec<GithubInvitationBody> = self.repo_list(repo, "invitations").await?;
+        Ok(invitations
+            .into_iter()
+            .filter(|invitation| {
+                invitation
+                    .invitee
+                    .as_ref()
+                    .is_some_and(|invitee| invitee.login.eq_ignore_ascii_case(login))
+            })
+            .map(|invitation| invitation.id)
+            .collect())
     }
 
     async fn delete_invitation(&self, repo: &str, invitation_id: u64) -> Result<(), ApiError> {
@@ -231,6 +247,19 @@ impl GithubPort for GithubHttp {
             StatusCode::NOT_FOUND => Ok(()),
             _ => Err(status_error(&response)),
         }
+    }
+
+    async fn account_on_repo(&self, repo: &str, user_id: u64) -> Result<bool, ApiError> {
+        let collaborators: Vec<GithubLoginBody> = self.repo_list(repo, "collaborators").await?;
+        if collaborators.iter().any(|user| user.id == user_id) {
+            return Ok(true);
+        }
+        let invitations: Vec<GithubInvitationBody> = self.repo_list(repo, "invitations").await?;
+        Ok(invitations.into_iter().any(|invitation| {
+            invitation
+                .invitee
+                .is_none_or(|invitee| invitee.id == user_id)
+        }))
     }
 }
 
@@ -328,7 +357,9 @@ impl TailscalePort for TailscaleHttp {
             return Err(ApiError::NotFound);
         };
         if matches.next().is_some() {
-            return Err(ApiError::Failed(format!("{machine} ist mehrdeutig")));
+            return Err(ApiError::Refused(format!(
+                "mehrere Geräte heißen {machine}, bitte in Tailscale eindeutig benennen"
+            )));
         }
         Ok(if device.node_id.is_empty() {
             device.id
@@ -382,7 +413,7 @@ impl TailscalePort for TailscaleHttp {
         }
     }
 
-    async fn invite_ids(&self, device_id: &str) -> Result<Vec<String>, ApiError> {
+    async fn device_invites(&self, device_id: &str) -> Result<Vec<TailscaleInvite>, ApiError> {
         let response = self
             .request(Method::GET, &format!("/device/{device_id}/device-invites"))
             .send()
@@ -392,7 +423,7 @@ impl TailscalePort for TailscaleHttp {
             return Err(status_error(&response));
         }
         let body: Vec<TailscaleInviteBody> = response.json().await.map_err(body_error)?;
-        Ok(body.into_iter().map(|invite| invite.id).collect())
+        Ok(body.into_iter().map(TailscaleInvite::from).collect())
     }
 
     async fn token_expiry(&self) -> Result<Option<i64>, ApiError> {
@@ -445,17 +476,37 @@ impl DiscordAccess {
     }
 }
 
-fn unknown_member(err: &serenity::Error) -> bool {
-    matches!(
-        err,
-        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp))
-            if matches!(resp.error.code, 10007 | 10013)
-    )
+fn discord_error(err: &serenity::Error) -> DiscordError {
+    let serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)) = err
+    else {
+        return DiscordError::Temporary;
+    };
+    classify_discord(response.status_code.as_u16(), response.error.code)
+}
+
+pub fn classify_discord(status: u16, code: isize) -> DiscordError {
+    match (status, code) {
+        (_, 10007 | 10013) => DiscordError::MemberGone,
+        (_, 50007) => DiscordError::DmClosed,
+        (401 | 403, _) | (_, 50001 | 50013) => DiscordError::Forbidden,
+        (408 | 429, _) => DiscordError::Temporary,
+        (400..=499, _) => DiscordError::Refused(status),
+        _ => DiscordError::Temporary,
+    }
+}
+
+fn logged(err: &serenity::Error, call: &str) -> DiscordError {
+    tracing::warn!(%err, call, "dev_access_discord_call_failed");
+    discord_error(err)
 }
 
 #[async_trait::async_trait]
 impl DiscordAccessPort for DiscordAccess {
-    async fn member_roles(&self, guild_id: u64, user_id: u64) -> Result<Option<Vec<u64>>, String> {
+    async fn member_roles(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Result<Option<Vec<u64>>, DiscordError> {
         match self
             .adapter
             .http
@@ -463,12 +514,17 @@ impl DiscordAccessPort for DiscordAccess {
             .await
         {
             Ok(member) => Ok(Some(member.roles.iter().map(|role| role.get()).collect())),
-            Err(err) if unknown_member(&err) => Ok(None),
-            Err(err) => Err(err.to_string()),
+            Err(err) if discord_error(&err) == DiscordError::MemberGone => Ok(None),
+            Err(err) => Err(logged(&err, "member_roles")),
         }
     }
 
-    async fn add_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String> {
+    async fn add_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+    ) -> Result<(), DiscordError> {
         self.adapter
             .http
             .add_member_role(
@@ -478,12 +534,16 @@ impl DiscordAccessPort for DiscordAccess {
                 Some("Dev-Rechte über das Deadlock Brain"),
             )
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| logged(&err, "add_role"))
     }
 
-    async fn remove_role(&self, guild_id: u64, user_id: u64, role_id: u64) -> Result<(), String> {
-        match self
-            .adapter
+    async fn remove_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+    ) -> Result<(), DiscordError> {
+        self.adapter
             .http
             .remove_member_role(
                 GuildId::new(guild_id),
@@ -492,14 +552,10 @@ impl DiscordAccessPort for DiscordAccess {
                 Some("Dev-Rechte über das Deadlock Brain entzogen"),
             )
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) if unknown_member(&err) => Ok(()),
-            Err(err) => Err(err.to_string()),
-        }
+            .map_err(|err| logged(&err, "remove_role"))
     }
 
-    async fn send_dm(&self, user_id: u64, text: &str) -> Result<(), String> {
+    async fn send_dm(&self, user_id: u64, text: &str) -> Result<(), DiscordError> {
         let mut body = Map::new();
         body.insert("content".into(), Value::String(text.to_owned()));
         body.insert("allowed_mentions".into(), json!({ "parse": [] }));
@@ -507,7 +563,11 @@ impl DiscordAccessPort for DiscordAccess {
             .deliver_dm(user_id, DmIntent::Proactive("dev_access_links"), &body)
             .await
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| match err {
+                DmError::OptedOut => DiscordError::DmOptedOut,
+                DmError::GateUnavailable(_) => DiscordError::Temporary,
+                DmError::Discord(err) => logged(&err, "send_dm"),
+            })
     }
 
     async fn reply(

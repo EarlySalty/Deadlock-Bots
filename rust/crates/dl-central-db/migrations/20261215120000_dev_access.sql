@@ -6,7 +6,7 @@ CREATE TABLE core.dev_access_requests (
     channel_id BIGINT NOT NULL,
     source_message_id BIGINT NOT NULL,
     prompt_message_id BIGINT,
-    requested_by BIGINT NOT NULL,
+    requested_by BIGINT,
     target_user_id BIGINT NOT NULL,
     github_login TEXT,
     github_user_id BIGINT,
@@ -37,6 +37,7 @@ CREATE TABLE core.dev_access_grants (
     github_user_id BIGINT,
     external_id TEXT,
     link_sent_at TIMESTAMPTZ,
+    prior_share_unknown BOOLEAN NOT NULL DEFAULT false,
     granted_request_id BIGINT NOT NULL REFERENCES core.dev_access_requests (id),
     granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_request_id BIGINT REFERENCES core.dev_access_requests (id),
@@ -50,19 +51,20 @@ CREATE TABLE core.dev_access_reminders (
 INSERT INTO core.privacy_field_registry
 (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
 VALUES
-    ('core', 'dev_access_requests', 'requested_by', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Discord id of the moderator who asked for the change'),
-    ('core', 'dev_access_requests', 'target_user_id', 'user_id', 'retain_audit', 'manual_review', 'dl-bot', 'Discord id of the person whose dev access changes'),
-    ('core', 'dev_access_requests', 'github_login', 'pseudonym', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub login named in the request'),
-    ('core', 'dev_access_grants', 'target_user_id', 'user_id', 'retain_operational', 'manual_review', 'dl-bot', 'Discord id of the person holding the access'),
-    ('core', 'dev_access_grants', 'github_login', 'pseudonym', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub login that was granted access'),
-    ('core', 'dev_access_requests', 'github_user_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Verified GitHub account id of the login'),
-    ('core', 'dev_access_steps', 'external_id', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
-    ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'manual_review', 'dl-bot', 'Bot-written step result text'),
-    ('core', 'dev_access_grants', 'github_user_id', 'free_text', 'retain_operational', 'manual_review', 'dl-bot', 'Verified GitHub account id of the granted login'),
-    ('core', 'dev_access_grants', 'external_id', 'free_text', 'retain_operational', 'manual_review', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link');
+    ('core', 'dev_access_requests', 'requested_by', 'user_id', 'retain_audit', 'redact_on_user_delete', 'dl-bot', 'Discord id of the moderator who asked for the change'),
+    ('core', 'dev_access_requests', 'target_user_id', 'user_id', 'retain_audit', 'delete_row_on_user_delete', 'dl-bot', 'Discord id of the person whose dev access changes'),
+    ('core', 'dev_access_requests', 'github_login', 'pseudonym', 'retain_audit', 'delete_row_on_user_delete', 'dl-bot', 'GitHub login named in the request'),
+    ('core', 'dev_access_grants', 'target_user_id', 'user_id', 'retain_operational', 'delete_row_on_user_delete', 'dl-bot', 'Discord id of the person holding the access'),
+    ('core', 'dev_access_grants', 'github_login', 'pseudonym', 'retain_operational', 'delete_row_on_user_delete', 'dl-bot', 'GitHub login that was granted access'),
+    ('core', 'dev_access_requests', 'github_user_id', 'free_text', 'retain_audit', 'delete_row_on_user_delete', 'dl-bot', 'Verified GitHub account id of the login'),
+    ('core', 'dev_access_steps', 'external_id', 'free_text', 'retain_audit', 'delete_row_on_user_delete', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link'),
+    ('core', 'dev_access_steps', 'detail', 'free_text', 'retain_audit', 'delete_row_on_user_delete', 'dl-bot', 'Bot-written step result text'),
+    ('core', 'dev_access_grants', 'github_user_id', 'free_text', 'retain_operational', 'delete_row_on_user_delete', 'dl-bot', 'Verified GitHub account id of the granted login'),
+    ('core', 'dev_access_grants', 'external_id', 'free_text', 'retain_operational', 'delete_row_on_user_delete', 'dl-bot', 'GitHub invitation or Tailscale device invite id, never the invite link');
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
         GRANT SELECT, INSERT, UPDATE ON core.dev_access_requests, core.dev_access_steps, core.dev_access_grants, core.dev_access_reminders TO deadlock;
+        GRANT DELETE ON core.dev_access_requests, core.dev_access_grants TO deadlock;
         GRANT USAGE, SELECT ON SEQUENCE core.dev_access_requests_id_seq TO deadlock;
     END IF;
 END $$;
