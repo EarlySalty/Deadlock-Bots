@@ -12,7 +12,7 @@ TEXT_X = 175
 TEXT_WIDTH = 720
 LOGO_X = 1105
 LOGO_WIDTH = 222
-LOGO_BRIGHTNESS = 0.87
+LOGO_TINT = (0.84, 0.76, 0.62)
 GOLD = [
     (0, (250, 222, 160)),
     (0.42, (222, 172, 92)),
@@ -83,7 +83,7 @@ def add_logo(image):
     logo = Image.open(HERE / "logo.png").convert("RGBA")
     logo = logo.resize((LOGO_WIDTH, round(LOGO_WIDTH * logo.height / logo.width)), Image.LANCZOS)
     pixels = np.asarray(logo, float).copy()
-    pixels[..., :3] *= LOGO_BRIGHTNESS
+    pixels[..., :3] *= LOGO_TINT
     logo = Image.fromarray(pixels.astype("uint8"), "RGBA")
     image.alpha_composite(logo, (LOGO_X - LOGO_WIDTH // 2, CENTER_Y - logo.height // 2))
 
