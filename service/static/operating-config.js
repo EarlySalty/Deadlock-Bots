@@ -246,9 +246,7 @@
             try { render(await fetchJSON(definition.endpoint, { cache: 'no-store' })); }
             catch (problem) {
                 error.textContent = problem.message || 'Einstellungen konnten nicht geladen werden.';
-                if (problem && problem.isAgentRejection && problem.agentStatus === 503) {
-                    window.scheduleAgentRetry?.(definition.endpoint, () => load(false));
-                }
+                window.handleLoadError?.(definition.endpoint, problem, () => load(false));
             }
             finally { busy(false); }
         }

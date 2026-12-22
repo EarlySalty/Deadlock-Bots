@@ -799,11 +799,23 @@ function scheduleAgentRetry(key, task) {
   if (existing && existing.timer) clearTimeout(existing.timer);
   const nextDelay = existing ? Math.min(existing.delayMs * 2, 300000) : 5000;
   const entry = { timer: null, delayMs: nextDelay };
-  entry.timer = setTimeout(() => {
+  entry.timer = setTimeout(async () => {
     entry.timer = null;
-    void task();
+    try {
+      await task();
+    } catch (error) {
+      console.error('Agent retry failed:', error);
+    }
+    if (agentRetryTimers.get(key) === entry && !entry.timer) scheduleAgentRetry(key, task);
   }, nextDelay);
   agentRetryTimers.set(key, entry);
+}
+
+async function loadTogether(requests) {
+  const results = await Promise.allSettled(requests);
+  const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  if (failed.length) throw failed.find(error => error && error.isAgentRejection) || failed[0];
+  return results.map(result => result.value);
 }
 
 function syncAgentNotice() {
@@ -911,17 +923,16 @@ function setMetric(metric) {
 async function loadVoiceHistory() {
   try {
     const data = await fetchStatsJson(`/api/voice-history?range=14&mode=${currentVoiceMode}`);
+    clearAgentFailure('voice');
     globalVoiceHistory = data;
     renderVoiceChart();
     renderVoiceSummary();
-    clearAgentFailure('voice');
   } catch (e) {
     if (e && e.isAgentRejection) {
       recordAgentFailure('voice', e, loadVoiceHistory);
       const summary = document.getElementById('voiceSummary');
       if (summary) summary.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
     } else {
-      clearAgentFailure('voice');
       console.error('Failed to load voice history:', e);
     }
   }
@@ -993,22 +1004,21 @@ function renderVoiceSummary() {
 // ── Load All Data ──────────────────────────────────────────────────────────────
 async function loadAllData() {
   try {
-    const [tl, dist] = await Promise.all([
+    const [tl, dist] = await loadTogether([
       fetchStatsJson(`/api/timeline?metric=${currentMetric}`),
       fetchStatsJson('/api/rank-distribution')
     ]);
     globalTimeline = tl;
     globalDist = dist;
     lastUpdatedText = 'Aktualisiert: ' + new Date(tl.generated_at).toLocaleTimeString('de-DE');
-    renderTimeline();
-    renderDistribution();
     clearAgentFailure('core');
     syncAgentNotice();
+    renderTimeline();
+    renderDistribution();
   } catch (e) {
     if (e && e.isAgentRejection) {
       recordAgentFailure('core', e, loadAllData);
     } else {
-      clearAgentFailure('core');
       console.error('Failed to load data:', e);
     }
   }
@@ -1179,14 +1189,13 @@ async function loadBestTimes() {
   grid.innerHTML = '<div class="loading">Lade...</div>';
   try {
     const data = await fetchStatsJson(`/api/best-times?rank=${rank}`);
-    renderBestTimes(data, rank);
     clearAgentFailure('besttimes');
+    renderBestTimes(data, rank);
   } catch (e) {
     if (e && e.isAgentRejection) {
       recordAgentFailure('besttimes', e, loadBestTimes);
       grid.innerHTML = `<div class="error-state">${_escHtml(e.message)}</div>`;
     } else {
-      clearAgentFailure('besttimes');
       grid.innerHTML = '<div class="error-state">Fehler beim Laden</div>';
     }
   }
