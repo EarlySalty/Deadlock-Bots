@@ -4858,6 +4858,7 @@ mod privacy_contract_tests {
         for (relation, column) in [
             ("core.dev_access_requests", "github_user_id"),
             ("core.dev_access_grants", "github_user_id"),
+            ("core.agent_access_switch", "changed_by"),
         ] {
             out.insert((relation.to_string(), column.to_string()));
         }

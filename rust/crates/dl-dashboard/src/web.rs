@@ -80,6 +80,7 @@ struct Inner {
     guild_stats_cache: Mutex<Option<(Value, f64)>>,
     /// Laufstatus des asynchronen `dl-repostats`-Collectors.
     repo_refresh: Arc<tokio::sync::Mutex<crate::repo_activity::RepoRefreshState>>,
+    agent_rejections: crate::agent_access::RejectionAggregator,
 }
 
 struct LoginState {
@@ -166,6 +167,7 @@ impl DashboardApp {
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),
+                agent_rejections: crate::agent_access::RejectionAggregator::default(),
             }),
         })
     }
@@ -202,6 +204,10 @@ impl DashboardApp {
 
     pub(crate) fn pool(&self) -> &PgPool {
         &self.inner.pool
+    }
+
+    pub(crate) fn agent_rejections(&self) -> &crate::agent_access::RejectionAggregator {
+        &self.inner.agent_rejections
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -547,6 +553,7 @@ pub fn router(app: DashboardApp) -> Router {
             "/api/public/guild-stats",
             get(crate::public::guild_stats).options(crate::public::public_cors),
         )
+        .merge(crate::agent_access::router())
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(app);
     guard.protect(router)
@@ -2057,7 +2064,11 @@ async fn coaching_no_show_ban(
 
 // ── Guards ──────────────────────────────────────────────────────────────────
 
-fn guard_any(app: &DashboardApp, peer: &SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn guard_any(
+    app: &DashboardApp,
+    peer: &SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
     auth::check_internal_any(
         peer.ip().is_loopback(),
         header_token(headers),
@@ -2080,7 +2091,7 @@ fn guard_turnier(
     .map_err(reject)
 }
 
-fn guard_twitch(
+pub(crate) fn guard_twitch(
     app: &DashboardApp,
     peer: &SocketAddr,
     headers: &HeaderMap,
@@ -3475,6 +3486,7 @@ mod visual_brain_route_tests {
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),
+                agent_rejections: crate::agent_access::RejectionAggregator::default(),
             }),
         };
         let routes = router(app);
