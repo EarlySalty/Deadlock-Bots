@@ -7640,12 +7640,12 @@ function renderUserRetention(data) {
             const sentAt = row.last_message_at || row.last_miss_you_sent_at;
             const count = Number(row.miss_you_count) || 0;
             if (!status && !sentAt && !count) return 'Noch keine Nachricht';
-            const parts = [];
+            const delivered = status === 'sent' || (!status && Boolean(row.last_miss_you_sent_at));
+            const label = delivered ? 'Ja' : ({blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen'})[status] || 'Nicht zugestellt';
+            const parts = [label];
             if (sentAt) parts.push(formatTimestamp(sentAt));
-            if (status && status !== 'sent') parts.push(({failed: 'Versand fehlgeschlagen', forbidden: 'DM nicht möglich', blocked: 'DM blockiert', pending: 'Ausstehend'})[status] || status);
-            if (count > 1) parts.push(`${count} Mal`);
-            const prefix = status === 'sent' || count > 0 ? 'Ja' : 'Versuch';
-            return [prefix, ...parts].join(', ');
+            if (status === 'sent' && count > 1) parts.push(`${count} Mal`);
+            return parts.join(', ');
         };
 
         const wrapper = document.createElement('div');
