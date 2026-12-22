@@ -9,7 +9,7 @@
 | Linking | "Rang verknüpfen" becomes "Account verknüpfen": voluntary, friendly wording, no friend request, no rank. Purpose: estimate MMR and where people fit. |
 | Promotion | Link the own Twitch channels, the YouTube channel, the website and the streamer programme. |
 | Onboarding | Three questions. The rank question keeps its wording and all twelve answers. Ping answers stay separate. |
-| Banners | Keep the heavy amber look, one logo. Flat variants A, B, C rejected; clockwork, Art Nouveau and medallion plates too busy; the calm frame too plain and too light. Current direction: rich 1880s goldsmith frame, dark brown field with a subtle pattern. The original logo is used as it is: no recolouring, no embossing. Final approval still open. |
+| Banners | Keep the heavy amber look, one logo. Flat variants A, B, C rejected; clockwork, Art Nouveau and medallion plates too busy; the calm frame too plain and too light. Current direction: rich 1880s goldsmith frame, dark brown field with a subtle pattern. The original logo keeps its shape and cream tone, only slightly darkened (brightness 0.87). Approved. Thirteen banners rendered with `rust/scripts/welcome-banners/generate.py`. Still in the old look: rang-guide-schritt-2 to 4 (titles depend on the new linking text), bot-profile-banner, and files no code uses. |
 | Brain | Knows the whole server and can explain it. |
 | Clips | Submissions and admin dashboard go to another agent. |
 
