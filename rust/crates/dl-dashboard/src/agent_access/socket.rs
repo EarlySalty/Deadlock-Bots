@@ -17,7 +17,6 @@ use crate::{token, DashboardApp};
 
 const MAX_CONNECTIONS: usize = 8;
 const MAX_REQUEST_BYTES: u64 = 4096;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_LABEL_CHARS: usize = 80;
 const KILL_ACTOR: &str = "agent-dash";
@@ -84,18 +83,13 @@ impl From<IssueError> for Failure {
 }
 
 pub fn spawn(app: DashboardApp) {
-    let Some(path) = app
-        .cfg()
-        .agent_access
-        .as_ref()
-        .map(|settings| settings.socket_path.clone())
-    else {
+    let Some(settings) = app.cfg().agent_access.clone() else {
         tracing::info!("agent access is not configured");
         return;
     };
     tokio::spawn(sweep(app.clone()));
     tokio::spawn(async move {
-        if let Err(error) = serve(app, &path).await {
+        if let Err(error) = serve(app, &settings).await {
             tracing::error!(%error, "agent access socket unavailable, nobody can sign in");
         }
     });
@@ -132,8 +126,9 @@ pub(super) fn peer_allowed(peer: Option<u32>, own: u32) -> bool {
     peer == Some(own)
 }
 
-async fn serve(app: DashboardApp, path: &Path) -> io::Result<()> {
-    let listener = bind(path)?;
+async fn serve(app: DashboardApp, settings: &Settings) -> io::Result<()> {
+    let listener = bind(&settings.socket_path)?;
+    let request_timeout = settings.request_timeout;
     let own = own_uid()?;
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -156,18 +151,22 @@ async fn serve(app: DashboardApp, path: &Path) -> io::Result<()> {
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle(&app, stream).await {
+            if let Err(error) = handle(&app, stream, request_timeout).await {
                 tracing::debug!(%error, "agent access connection closed");
             }
         });
     }
 }
 
-async fn handle(app: &DashboardApp, stream: UnixStream) -> io::Result<()> {
+async fn handle(
+    app: &DashboardApp,
+    stream: UnixStream,
+    request_timeout: Duration,
+) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
     let mut reader = BufReader::new(reader.take(MAX_REQUEST_BYTES));
-    tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut line)).await??;
+    tokio::time::timeout(request_timeout, reader.read_line(&mut line)).await??;
     let mut reply = respond(app, &line)
         .await
         .unwrap_or_else(Failure::body)

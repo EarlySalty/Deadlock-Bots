@@ -11,6 +11,7 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -86,10 +87,17 @@ pub struct AgentAccessConfig {
     pub allowed_client_ips: Vec<String>,
     pub enabled_services: Vec<String>,
     pub code_ttl_seconds: u32,
+    pub request_timeout_seconds: u32,
     pub twitch_user_id: String,
     pub twitch_login: String,
     pub discord_user_id: String,
     pub display_name: String,
+}
+
+impl AgentAccessConfig {
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.request_timeout_seconds.max(1)))
+    }
 }
 
 impl Default for AgentAccessConfig {
@@ -99,6 +107,7 @@ impl Default for AgentAccessConfig {
             allowed_client_ips: Vec::new(),
             enabled_services: Vec::new(),
             code_ttl_seconds: 30,
+            request_timeout_seconds: 10,
             twitch_user_id: String::new(),
             twitch_login: String::new(),
             discord_user_id: String::new(),

@@ -8,6 +8,7 @@ mod tests;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::http::{header, HeaderMap};
 use axum::Router;
@@ -73,6 +74,7 @@ pub struct Settings {
     pub allowed_client_ips: Vec<IpAddr>,
     pub enabled_services: Vec<String>,
     pub code_ttl_seconds: u32,
+    pub request_timeout: Duration,
     pub identity: Identity,
 }
 
@@ -96,6 +98,7 @@ impl Settings {
             allowed_client_ips,
             enabled_services: config.enabled_services.clone(),
             code_ttl_seconds: config.code_ttl_seconds.clamp(1, MAX_CODE_TTL_SECONDS),
+            request_timeout: config.request_timeout(),
             identity: Identity {
                 twitch_user_id: required(&config.twitch_user_id)?,
                 twitch_login: required(&config.twitch_login)?,

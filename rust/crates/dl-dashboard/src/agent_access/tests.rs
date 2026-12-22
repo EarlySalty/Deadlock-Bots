@@ -60,6 +60,7 @@ fn settings(dir: &Path) -> Settings {
         allowed_client_ips: vec![IP.parse().expect("ip")],
         enabled_services: vec!["twitch".to_string()],
         code_ttl_seconds: 30,
+        request_timeout: dl_core::bot_config::AgentAccessConfig::default().request_timeout(),
         identity: Identity {
             twitch_user_id: "1001".to_string(),
             twitch_login: "testowner".to_string(),

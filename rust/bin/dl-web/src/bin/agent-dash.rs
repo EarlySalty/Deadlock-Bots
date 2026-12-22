@@ -9,7 +9,6 @@ use clap::{Parser, Subcommand};
 use dl_core::bot_config::BotConfig;
 use serde_json::{json, Value};
 
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RESET_WAIT: Duration = Duration::from_secs(30);
 const RESET_SETTLE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -50,25 +49,34 @@ fn default_config() -> anyhow::Result<PathBuf> {
     Ok(base.join("deadlock-bots").join("web.toml"))
 }
 
-fn socket_path(config: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+struct Issuer {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+fn issuer(config: Option<PathBuf>) -> anyhow::Result<Issuer> {
     let path = match config {
         Some(path) => path,
         None => default_config()?,
     };
     let config = BotConfig::load(&path).context("Konfiguration laden")?;
-    let socket = config.agent_access.socket_path;
+    let access = config.agent_access;
+    let socket = access.socket_path.trim();
     anyhow::ensure!(
-        !socket.trim().is_empty(),
+        !socket.is_empty(),
         "Der Agentenzugang ist nicht eingerichtet."
     );
-    Ok(PathBuf::from(socket.trim()))
+    Ok(Issuer {
+        socket: PathBuf::from(socket),
+        timeout: access.request_timeout(),
+    })
 }
 
-fn send(socket: &Path, request: &Value) -> anyhow::Result<Value> {
+fn send(issuer: &Issuer, request: &Value) -> anyhow::Result<Value> {
     let mut stream =
-        UnixStream::connect(socket).context("Der Agentenzugang ist nicht erreichbar.")?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        UnixStream::connect(&issuer.socket).context("Der Agentenzugang ist nicht erreichbar.")?;
+    stream.set_read_timeout(Some(issuer.timeout))?;
+    stream.set_write_timeout(Some(issuer.timeout))?;
     stream.write_all(format!("{request}\n").as_bytes())?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
@@ -79,38 +87,38 @@ fn succeeded(reply: &Value) -> bool {
     reply["ok"] == Value::Bool(true)
 }
 
-fn finish(socket: &Path, session_id: &str) -> anyhow::Result<Value> {
-    let mut reply = send(socket, &json!({ "op": "finish", "session_id": session_id }))?;
+fn finish(issuer: &Issuer, session_id: &str) -> anyhow::Result<Value> {
+    let mut reply = send(issuer, &json!({ "op": "finish", "session_id": session_id }))?;
     let started = Instant::now();
     while succeeded(&reply) && started.elapsed() < RESET_WAIT {
         if reply["open"] == json!(0) && started.elapsed() >= RESET_SETTLE {
             break;
         }
         std::thread::sleep(POLL_INTERVAL);
-        reply = send(socket, &json!({ "op": "status", "session_id": session_id }))?;
+        reply = send(issuer, &json!({ "op": "status", "session_id": session_id }))?;
     }
     Ok(reply)
 }
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    let socket = socket_path(cli.config)?;
+    let issuer = issuer(cli.config)?;
     let (reply, waits_for_reset) = match cli.command {
         Command::Login { target, label } => (
             send(
-                &socket,
+                &issuer,
                 &json!({ "op": "issue", "label": label, "target": target }),
             )?,
             false,
         ),
-        Command::Finish { session_id } => (finish(&socket, &session_id)?, true),
+        Command::Finish { session_id } => (finish(&issuer, &session_id)?, true),
         Command::Status { session_id } => (
             send(
-                &socket,
+                &issuer,
                 &json!({ "op": "status", "session_id": session_id }),
             )?,
             false,
         ),
-        Command::Kill => (send(&socket, &json!({ "op": "kill" }))?, false),
+        Command::Kill => (send(&issuer, &json!({ "op": "kill" }))?, false),
     };
     let mut out = std::io::stdout().lock();
     writeln!(out, "{reply:#}")?;
