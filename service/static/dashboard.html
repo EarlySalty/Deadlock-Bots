@@ -2094,6 +2094,10 @@
             min-height: 0;
             margin-top: 16px;
         }
+        .insights-panel .chart-wrap canvas {
+            max-width: 100%;
+        }
+
         .insights-panel .chart-wrap.tall {
             height: 280px;
         }
@@ -7448,7 +7452,10 @@ function renderUserRetention(data) {
             lastActiveTd.textContent = formatTimestamp(row.last_active_at);
 
             const activityTd = document.createElement('td');
-            activityTd.textContent = `${activeDays} Tage, ${weekly} Mal pro Woche`;
+            const activityParts = [];
+            if (activeDays !== 'unbekannt') activityParts.push(`${activeDays} ${activeDaysNumber === 1 ? 'Tag' : 'Tage'}`);
+            if (weekly !== 'unbekannt') activityParts.push(`${weekly} Mal pro Woche`);
+            activityTd.textContent = activityParts.join(', ') || 'Nicht bekannt';
 
             const dmTd = document.createElement('td');
             dmTd.textContent = formatDmStatus(row);
