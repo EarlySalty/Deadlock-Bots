@@ -1,4 +1,5 @@
 use super::*;
+use chrono::{DateTime, Utc};
 
 const MAX_EFFECT_ATTEMPTS: i32 = 5;
 const EFFECT_BACKOFF_SECS: f64 = 60.0;
@@ -164,6 +165,56 @@ impl CoachingRequests {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    pub(super) async fn claim_effect(
+        &self,
+        effect: &str,
+        subject: &str,
+        claimed_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let claimed = sqlx::query(
+            r#"
+            INSERT INTO coaching.effect_attempts AS ea(effect, subject, gave_up_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (effect, subject) DO UPDATE
+               SET gave_up_at = $3
+             WHERE ea.gave_up_at IS NULL
+            "#,
+        )
+        .bind(effect)
+        .bind(subject)
+        .bind(claimed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if claimed == 0 {
+            return Err(format!("{effect} läuft bereits oder ist abgeschlossen"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn release_effect(
+        &self,
+        effect: &str,
+        subject: &str,
+        claimed_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            r#"
+            UPDATE coaching.effect_attempts
+               SET gave_up_at = NULL
+             WHERE effect = $1 AND subject = $2 AND gave_up_at = $3
+            "#,
+        )
+        .bind(effect)
+        .bind(subject)
+        .bind(claimed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn clear_effect(&self, effect: &str, subject: &str) -> Result<(), String> {

@@ -274,7 +274,7 @@ async fn future_only_unconfirmed_welcome_is_neither_marked_delivered_nor_repeate
 }
 
 #[tokio::test]
-async fn future_only_opt_out_is_terminal_and_closed_dms_fall_back_once() {
+async fn future_only_opt_out_is_terminal_and_closed_dms_stay_silent() {
     let world = LiveWorld::active().await;
     world
         .port
@@ -295,10 +295,7 @@ async fn future_only_opt_out_is_terminal_and_closed_dms_fall_back_once() {
         world.welcome_channel(NEW_COACH).await.as_deref(),
         Some("opted_out")
     );
-    assert_eq!(
-        world.welcome_channel(OTHER_COACH).await.as_deref(),
-        Some("mention")
-    );
+    assert_eq!(world.welcome_channel(OTHER_COACH).await, None);
 
     world
         .port
@@ -314,10 +311,15 @@ async fn future_only_opt_out_is_terminal_and_closed_dms_fall_back_once() {
         .clear();
     for coach in [NEW_COACH, OTHER_COACH] {
         world.gain(coach).await;
-        assert_eq!(dm_texts_to(&world.port, coach).len(), 1);
+        world.gain(coach).await;
+        assert_eq!(coach_chat_posts_for(&world.port, coach), 0);
     }
-    assert_eq!(coach_chat_posts_for(&world.port, NEW_COACH), 0);
-    assert_eq!(coach_chat_posts_for(&world.port, OTHER_COACH), 1);
+    assert_eq!(dm_texts_to(&world.port, NEW_COACH).len(), 1);
+    assert_eq!(dm_texts_to(&world.port, OTHER_COACH).len(), 2);
+    assert_eq!(
+        world.welcome_channel(OTHER_COACH).await.as_deref(),
+        Some("dm")
+    );
 }
 
 #[tokio::test]
