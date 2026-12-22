@@ -12,14 +12,14 @@ use crate::web::{err_text, ok_json, DashboardApp};
 const FAILED_WINDOW_DAYS: i32 = 30;
 
 #[derive(Debug, PartialEq, Serialize, sqlx::FromRow)]
-struct ClipCounts {
+pub(crate) struct ClipCounts {
     waiting: i64,
     ready: i64,
     open_projects: i64,
     failed_tasks: i64,
 }
 
-async fn load_counts(pool: &PgPool) -> DashboardDbResult<ClipCounts> {
+pub(crate) async fn load_counts(pool: &PgPool) -> DashboardDbResult<ClipCounts> {
     Ok(sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM clip_studio.clips WHERE state = 'quarantine') AS waiting,

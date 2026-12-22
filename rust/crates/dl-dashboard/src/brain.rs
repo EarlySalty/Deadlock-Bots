@@ -35,7 +35,13 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
-    let pool = app.pool();
+    match load_overview(app.pool()).await {
+        Ok(data) => ok_json(data),
+        Err(resp) => resp,
+    }
+}
+
+pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
     let now = Utc::now();
     let start = now - Duration::days(7);
 
@@ -51,10 +57,10 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(row) => row,
         Err(err) => {
             tracing::error!(%err, "bot.brain_reports konnte nicht gelesen werden");
-            return err_text(
+            return Err(err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
+            ));
         }
     };
 
@@ -62,20 +68,20 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger konnte nicht aggregiert werden");
-            return err_text(
+            return Err(err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
+            ));
         }
     };
     let top_reasons = match load_reasons(pool, start, now).await {
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger Gründe unlesbar");
-            return err_text(
+            return Err(err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
+            ));
         }
     };
 
@@ -86,7 +92,10 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(value) => value,
         Err(err) => {
             tracing::error!(%err, "Zweitgehirn-Wirkungsübersicht nicht lesbar");
-            return err_text(500, "Zweitgehirn-Auswertung konnte nicht geladen werden");
+            return Err(err_text(
+                500,
+                "Zweitgehirn-Auswertung konnte nicht geladen werden",
+            ));
         }
     };
     let report = report.map(|r| {
@@ -97,7 +106,7 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
             "kpis": r.kpis,
         })
     });
-    ok_json(json!({
+    Ok(json!({
         "report": report,
         "ledger_week": ledger,
         "top_reasons": top_reasons,

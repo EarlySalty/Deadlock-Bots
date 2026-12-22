@@ -106,7 +106,16 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    match load_server_stats(&app, guild).await {
+        Ok(data) => ok_json(data),
+        Err(resp) => resp,
+    }
+}
 
+pub(crate) async fn load_server_stats(
+    app: &DashboardApp,
+    guild: Option<i64>,
+) -> Result<Value, Response> {
     // ── Top-Level-Aggregate ────────────────────────────────────────────────
     let aggregates: DashboardDbResult<Value> = async {
         let mut member_events = Map::new();
@@ -185,10 +194,10 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "server_stats Aggregate fehlgeschlagen");
-            return err_text(
+            return Err(err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
+            ));
         }
     };
 
@@ -198,19 +207,19 @@ pub async fn server_stats(
         Ok(d) => build_member_sources(d),
         Err(err) => {
             tracing::error!(%err, "server_stats Quellen fehlgeschlagen");
-            return err_text(
+            return Err(err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
+            ));
         }
     };
     // Vanity-Links über die guild-stats-Broker-Bridge (statt Bot-Cache).
-    let public_links = fetch_public_links(&app, guild).await;
+    let public_links = fetch_public_links(app, guild).await;
     if let Value::Object(ref mut m) = source {
         m.insert("public_links".into(), json!(public_links));
     }
     payload["member_sources_30d"] = source;
-    ok_json(payload)
+    Ok(payload)
 }
 
 async fn load_source_data(pool: &PgPool, guild: Option<i64>) -> DashboardDbResult<SourceData> {

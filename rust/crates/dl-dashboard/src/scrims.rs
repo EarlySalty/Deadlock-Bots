@@ -1763,7 +1763,10 @@ async fn load_runtime_control(pool: &PgPool) -> DashboardDbResult<Value> {
     }))
 }
 
-async fn load_overview(pool: &PgPool, lagebild_enabled: bool) -> DashboardDbResult<Value> {
+pub(crate) async fn load_overview(
+    pool: &PgPool,
+    lagebild_enabled: bool,
+) -> DashboardDbResult<Value> {
     let participants = load_participants(pool).await?;
     let teams = load_teams(pool).await?;
     let matches = load_matches(pool).await?;

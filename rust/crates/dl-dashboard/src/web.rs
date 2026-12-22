@@ -36,6 +36,8 @@ use crate::oauth::{
     extract_steam_connection_ids, extract_twitch_connection, DiscordUser, OAuthClient,
 };
 use crate::oauth_state::{NewOAuthState, OAuthStateStore};
+use crate::operating_config::no_store;
+use crate::page_data::{self, PageRights};
 use crate::session::{NewSession, SessionStore};
 use crate::{now_unix, now_unix_f64};
 
@@ -733,27 +735,97 @@ async fn load_static_html(app: &DashboardApp, name: &str) -> Option<String> {
         .ok()
 }
 
-/// Setzt die drei Auth-Platzhalter in eine SPA-Datei ein (Nutzer-Label
-/// HTML-escaped; `next` steuert das Login-Ziel) und liefert die HTML-Antwort.
-fn render_spa(html: String, display_name: &str, login_next: &str) -> Response {
-    let login_url = format!("/auth/discord/login?next={login_next}");
-    let rendered = html
-        .replace("{{AUTH_USER_LABEL}}", &html_escape_attr(display_name))
-        .replace("{{DISCORD_LOGIN_URL}}", &login_url)
-        .replace("{{AUTH_LOGOUT_URL}}", "/auth/logout");
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        rendered,
-    )
-        .into_response()
+enum Viewer {
+    Agent(String),
+    Member { name: String, full: bool },
+    Anonymous,
 }
 
-/// `/` und `/admin` — liefert die Dashboard-SPA mit eingesetzten Auth-Platzhaltern
+impl Viewer {
+    fn label(&self) -> String {
+        match self {
+            Self::Agent(name) => format!("Agenten-Sitzung: {}", known_name(name)),
+            Self::Member { name, .. } => format!("Angemeldet: {}", known_name(name)),
+            Self::Anonymous => "Nicht angemeldet".to_string(),
+        }
+    }
+
+    fn rights(&self) -> PageRights {
+        let full = match self {
+            Self::Agent(_) => true,
+            Self::Member { full, .. } => *full,
+            Self::Anonymous => false,
+        };
+        PageRights { read: true, full }
+    }
+
+    fn link_display(&self) -> [&'static str; 3] {
+        match self {
+            Self::Anonymous => ["inline-flex", "none", "none"],
+            Self::Member { .. } => ["none", "inline-flex", "none"],
+            Self::Agent(_) => ["none", "none", "inline-flex"],
+        }
+    }
+}
+
+fn known_name(name: &str) -> &str {
+    if name.is_empty() {
+        "Unbekannt"
+    } else {
+        name
+    }
+}
+
+fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let found = values
+            .iter()
+            .find(|(placeholder, _)| rest[start..].starts_with(placeholder));
+        let (end, skip, value) = match found {
+            Some((placeholder, value)) => (start, placeholder.len(), *value),
+            None => (start + 1, 0, ""),
+        };
+        filled.push_str(&rest[..end]);
+        filled.push_str(value);
+        rest = &rest[end + skip..];
+    }
+    filled.push_str(rest);
+    filled
+}
+
+fn render_spa(template: &str, viewer: &Viewer, page_data: &Value) -> Response {
+    let label = html_escape_attr(&viewer.label());
+    let data = page_data::script_json(page_data);
+    let [login, logout, agent_exit] = viewer.link_display();
+    let rendered = fill_placeholders(
+        template,
+        &[
+            ("{{AUTH_USER_LABEL}}", &label),
+            ("{{DISCORD_LOGIN_URL}}", "/auth/discord/login?next=%2Fadmin"),
+            ("{{AUTH_LOGOUT_URL}}", "/auth/logout"),
+            ("{{AUTH_LOGIN_DISPLAY}}", login),
+            ("{{AUTH_LOGOUT_DISPLAY}}", logout),
+            ("{{AUTH_AGENT_EXIT_DISPLAY}}", agent_exit),
+            ("{{PAGE_DATA}}", &data),
+        ],
+    );
+    no_store(
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            rendered,
+        )
+            .into_response(),
+    )
+}
+
+/// `/` und `/admin` — liefert die Dashboard-SPA mit Anmeldestand und Startdaten
 /// (Port von `_handle_index`). Bei erzwungener Auth ohne Session → Discord-Login.
 async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     if let Some(agent) = agent_access::current() {
-        return spa(&app, &agent.identity.display_name).await;
+        return spa(&app, Viewer::Agent(agent.identity.display_name.clone())).await;
     }
     if app.cfg().auth_misconfigured() {
         return misconfigured_page("/admin");
@@ -764,14 +836,17 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
     if app.cfg().auth_enforced() && session.is_none() {
         return redirect("/auth/discord/login?next=%2Fadmin", None);
     }
-    let display_name = session
-        .as_ref()
-        .map(|s| s.display_name.clone())
-        .unwrap_or_else(|| "Nicht angemeldet".to_string());
-    spa(&app, &display_name).await
+    let viewer = match session {
+        Some(session) => Viewer::Member {
+            full: session.has_full_access(),
+            name: session.display_name,
+        },
+        None => Viewer::Anonymous,
+    };
+    spa(&app, viewer).await
 }
 
-async fn spa(app: &DashboardApp, display_name: &str) -> Response {
+async fn spa(app: &DashboardApp, viewer: Viewer) -> Response {
     let Some(html) = load_static_html(app, "dashboard.html").await else {
         return ErrorPage {
             status: 500,
@@ -782,7 +857,8 @@ async fn spa(app: &DashboardApp, display_name: &str) -> Response {
         }
         .into_response();
     };
-    render_spa(html, display_name, "%2Fadmin")
+    let data = page_data::load(app, viewer.rights()).await;
+    render_spa(&html, &viewer, &data)
 }
 
 /// Alte Insights-Adresse: gleiche Auth wie bisher, anschließend gemeinsame Shell.
@@ -2151,8 +2227,6 @@ fn auth_misconfigured_response() -> Response {
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
 }
 
-// ── Fehlerseiten der Browser-Routen ─────────────────────────────────────────
-
 fn misconfigured_page(retry_href: &str) -> Response {
     ErrorPage {
         status: 503,
@@ -2619,6 +2693,27 @@ mod tests {
         assert_eq!(me["mode"], "agent");
         assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID.to_string());
         assert!(me.get("csrf_token").is_none());
+
+        let (status, headers, html) =
+            send(&router, agent_request("GET", "/admin", VALID_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::CACHE_CONTROL]
+            .to_str()
+            .expect("header")
+            .contains("no-store"));
+        assert_eq!(part_names(&page_data_of(&html)), ALL_PARTS);
+        assert!(html.contains("class=\"auth-user\">Agenten-Sitzung: "));
+        for path in [
+            "/api/server-stats",
+            "/api/clips/overview",
+            "/api/scrims",
+            "/api/brain/overview",
+        ] {
+            assert!(
+                AGENT_RULES.contains(&("GET", path, Access::Read)),
+                "{path} is delivered inside /admin"
+            );
+        }
 
         for path in [
             "/api/server-stats",
@@ -3388,6 +3483,218 @@ mod tests {
             let (_, way) = assert_error_page(response, StatusCode::INTERNAL_SERVER_ERROR).await;
             assert_eq!(way, retry);
         }
+    }
+
+    fn page_data_of(html: &str) -> Value {
+        let block = html
+            .split("<script type=\"application/json\" id=\"page-data\">")
+            .nth(1)
+            .expect("data block")
+            .split("</script>")
+            .next()
+            .expect("closed data block");
+        serde_json::from_str(block).expect("data block is JSON")
+    }
+
+    fn assert_header(html: &str, label: &str, displays: [&str; 3]) {
+        assert!(
+            html.contains(&format!("class=\"auth-user\">{label}</span>")),
+            "{label}"
+        );
+        for (link, display) in [
+            "auth-login-link",
+            "auth-logout-link",
+            "auth-agent-exit-link",
+        ]
+        .into_iter()
+        .zip(displays)
+        {
+            let tag = html
+                .split(&format!("<a id=\"{link}\""))
+                .nth(1)
+                .expect(link)
+                .split('>')
+                .next()
+                .expect(link);
+            assert!(
+                tag.contains(&format!("style=\"display:{display}\"")),
+                "{link}: {tag}"
+            );
+        }
+    }
+
+    fn part_names(data: &Value) -> Vec<&str> {
+        let mut names: Vec<&str> = data
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    const ALL_PARTS: [&str; 4] = ["brain", "clips", "scrims", "server_stats"];
+
+    async fn dashboard_session(app: &DashboardApp, name: &str, level: AccessLevel) -> String {
+        app.inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id: 42,
+                    username: "admin".to_string(),
+                    display_name: name.to_string(),
+                    reason: "test".to_string(),
+                    access_level: level,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session")
+    }
+
+    async fn dashboard_page(router: &Router, session_id: &str) -> (HeaderMap, String) {
+        let mut request = loopback_get("/admin");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+        );
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        (headers, body_string(response).await)
+    }
+
+    #[tokio::test]
+    async fn page_data_and_names_cannot_leave_their_place_in_the_html() {
+        let hostile = "</script><img src=x>\"'&\u{2028}\u{2029}{{AUTH_LOGOUT_URL}}{{PAGE_DATA}}";
+        let template = include_str!("../../../../service/static/dashboard.html");
+        let data = json!({"scrims": {"teams": [{"name": hostile}]}});
+        for (viewer, label, displays) in [
+            (
+                Viewer::Member {
+                    name: hostile.to_string(),
+                    full: true,
+                },
+                format!("Angemeldet: {}", html_escape_attr(hostile)),
+                ["none", "inline-flex", "none"],
+            ),
+            (
+                Viewer::Agent("Prüfer".to_string()),
+                "Agenten-Sitzung: Prüfer".to_string(),
+                ["none", "none", "inline-flex"],
+            ),
+            (
+                Viewer::Anonymous,
+                "Nicht angemeldet".to_string(),
+                ["inline-flex", "none", "none"],
+            ),
+        ] {
+            let filled = fill_placeholders(
+                template,
+                &[("{{AUTH_USER_LABEL}}", &html_escape_attr(&viewer.label()))],
+            );
+            assert!(filled.contains(&format!("class=\"auth-user\">{label}</span>")));
+            let response = render_spa(template, &viewer, &data);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let html = body_string(response).await;
+            assert_header(&html, &label, displays);
+            assert_eq!(page_data_of(&html), data);
+            let block = page_data::script_json(&data);
+            assert!(!block.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
+            assert!(html.contains(&block));
+            assert!(html.contains("href=\"/auth/discord/login?next=%2Fadmin\""));
+            assert!(html.contains("href=\"/auth/logout\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_page_carries_the_parts_the_viewer_may_read() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let full = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let limited = dashboard_session(&app, "Turnier", AccessLevel::TurnierOnly).await;
+        let router = router(app);
+
+        let (headers, html) = dashboard_page(&router, &full).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_header(&html, "Angemeldet: Admin", ["none", "inline-flex", "none"]);
+        assert!(!html.contains("{{AUTH_"));
+        let data = page_data_of(&html);
+        assert_eq!(part_names(&data), ALL_PARTS);
+        assert_eq!(
+            data["clips"],
+            json!({"waiting": 0, "ready": 0, "open_projects": 0, "failed_tasks": 0})
+        );
+        for (part, path) in [
+            ("server_stats", "/api/server-stats"),
+            ("clips", "/api/clips/overview"),
+            ("scrims", "/api/scrims"),
+        ] {
+            let mut request = loopback_get(path);
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={full}")).expect("cookie"),
+            );
+            let response = router.clone().oneshot(request).await.expect("response");
+            let mut body: Value =
+                serde_json::from_str(&body_string(response).await).expect("api json");
+            let mut delivered = data[part].clone();
+            for value in [&mut body, &mut delivered] {
+                if let Some(block) = value
+                    .get_mut("suggested_block")
+                    .and_then(Value::as_object_mut)
+                {
+                    block.remove("deadline_at");
+                }
+            }
+            assert_eq!(delivered, body, "{part}");
+        }
+
+        let (_, html) = dashboard_page(&router, &limited).await;
+        assert_eq!(part_names(&page_data_of(&html)), ["server_stats"]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_hanging_part_is_left_out_of_the_page() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        for (part, schema, table) in [
+            ("server_stats", "activity", "member_events"),
+            ("clips", "clip_studio", "outbox"),
+            ("scrims", "scrim", "participants"),
+            ("brain", "bot", "brain_reports"),
+        ] {
+            sqlx::query(&format!("ALTER TABLE {schema}.{table} RENAME TO gone"))
+                .execute(db.pool())
+                .await
+                .expect("rename");
+            let (_, html) = dashboard_page(&router, &session_id).await;
+            let expected: Vec<&str> = ALL_PARTS.into_iter().filter(|name| *name != part).collect();
+            assert_eq!(part_names(&page_data_of(&html)), expected, "{part}");
+            sqlx::query(&format!("ALTER TABLE {schema}.gone RENAME TO {table}"))
+                .execute(db.pool())
+                .await
+                .expect("restore");
+        }
+
+        let mut lock = db.pool().begin().await.expect("transaction");
+        sqlx::query("LOCK TABLE clip_studio.outbox IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock");
+        let started = std::time::Instant::now();
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(
+            part_names(&page_data_of(&html)),
+            ["brain", "scrims", "server_stats"]
+        );
+        lock.rollback().await.expect("rollback");
     }
 
     #[tokio::test]

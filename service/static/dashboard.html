@@ -2606,13 +2606,13 @@
         </div>
         <div class="top-nav-left">
             <span id="auth-user-label" class="auth-user">{{AUTH_USER_LABEL}}</span>
-            <a id="auth-login-link" href="{{DISCORD_LOGIN_URL}}" rel="nofollow">Mit Discord anmelden</a>
-            <a id="auth-logout-link" href="{{AUTH_LOGOUT_URL}}" rel="nofollow">Abmelden</a>
-            <a id="auth-agent-exit-link" href="https://deutsche-deadlock-community.de/agent-login" rel="nofollow" style="display:none">Agenten-Sitzung beenden</a>
+            <a id="auth-login-link" href="{{DISCORD_LOGIN_URL}}" rel="nofollow" style="display:{{AUTH_LOGIN_DISPLAY}}">Mit Discord anmelden</a>
+            <a id="auth-logout-link" href="{{AUTH_LOGOUT_URL}}" rel="nofollow" style="display:{{AUTH_LOGOUT_DISPLAY}}">Abmelden</a>
+            <a id="auth-agent-exit-link" href="https://deutsche-deadlock-community.de/agent-login" rel="nofollow" style="display:{{AUTH_AGENT_EXIT_DISPLAY}}">Agenten-Sitzung beenden</a>
         </div>
     </header>
     <main id="dashboard-main" tabindex="-1">
-    <p id="tab-loading" class="voice-meta tab-loading" role="status">Wird geladen…</p>
+    <p id="tab-loading" class="voice-meta tab-loading" role="status" hidden>Wird geladen…</p>
     <div class="tab-panel" data-tab="betrieb">
         <div id="operating-config-cards"></div>
     </div>
@@ -3561,6 +3561,7 @@
     </main>
     </div>
 </div>
+<script type="application/json" id="page-data">{{PAGE_DATA}}</script>
 <script>
     const DASHBOARD_CHART_THEME = Object.freeze({
         text: '#e8e5dd', ticks: '#c8c5bd', grid: 'rgba(255,255,255,0.14)',
@@ -3790,9 +3791,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     };
     let reactionRoleMappings = [];
     let selectedReactionRoleId = null;
-    if (authLogoutLink) {
-        authLogoutLink.style.display = 'none';
-    }
 
     function log(message, type='info') {
         const entry = document.createElement('div');
@@ -3958,20 +3956,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function applyAuthHeader(info = {}) {
         const user = info.user || null;
         const isAgent = info.mode === 'agent';
-        const display = user && user.display_name
-            ? user.display_name
-            : 'Nicht angemeldet';
+        const display = user && user.display_name ? user.display_name : 'Unbekannt';
         if (authUserLabel) {
             authUserLabel.textContent = isAgent
                 ? ('Agenten-Sitzung: ' + display)
                 : (user ? ('Angemeldet: ' + display) : 'Nicht angemeldet');
         }
         if (authLoginLink) {
-            authLoginLink.href = info.login_url || '{{DISCORD_LOGIN_URL}}';
+            if (info.login_url) authLoginLink.href = info.login_url;
             authLoginLink.style.display = !user && !isAgent ? 'inline-flex' : 'none';
         }
         if (authLogoutLink) {
-            authLogoutLink.href = info.logout_url || '{{AUTH_LOGOUT_URL}}';
+            if (info.logout_url) authLogoutLink.href = info.logout_url;
             authLogoutLink.style.display = user && !isAgent ? 'inline-flex' : 'none';
         }
         if (authAgentExitLink) {
@@ -7189,6 +7185,34 @@ async function fetchClipCounts() {
     return data;
 }
 
+function renderClipCounts(data) {
+    const box = document.getElementById('clips-counts');
+    const rows = [
+        ['warten auf dich', data.waiting, data.waiting ? 'needs-action' : ''],
+        ['bereit', data.ready, ''],
+        [data.open_projects === 1 ? 'Projekt offen' : 'Projekte offen', data.open_projects, ''],
+        ['fehlgeschlagen in 30 Tagen', data.failed_tasks, data.failed_tasks ? 'failed' : ''],
+    ];
+    const list = document.createElement('dl');
+    for (const [label, value, tone] of rows) {
+        const item = document.createElement('div');
+        const term = document.createElement('dt');
+        const count = document.createElement('dd');
+        term.textContent = label;
+        count.textContent = value.toLocaleString('de-DE');
+        count.className = tone;
+        item.append(term, count);
+        list.appendChild(item);
+    }
+    box.replaceChildren(list);
+    if (rows.every(row => row[1] === 0)) {
+        const empty = document.createElement('p');
+        empty.className = 'voice-meta';
+        empty.textContent = 'Gerade ist nichts offen. Neue Einsendungen erscheinen hier.';
+        box.appendChild(empty);
+    }
+}
+
 let clipsSequence = 0;
 async function loadClips() {
     const sequence = ++clipsSequence;
@@ -7196,31 +7220,8 @@ async function loadClips() {
     try {
         const data = await fetchClipCounts();
         if (sequence !== clipsSequence) return null;
-        const rows = [
-            ['warten auf dich', data.waiting, data.waiting ? 'needs-action' : ''],
-            ['bereit', data.ready, ''],
-            [data.open_projects === 1 ? 'Projekt offen' : 'Projekte offen', data.open_projects, ''],
-            ['fehlgeschlagen in 30 Tagen', data.failed_tasks, data.failed_tasks ? 'failed' : ''],
-        ];
-        const list = document.createElement('dl');
-        for (const [label, value, tone] of rows) {
-            const item = document.createElement('div');
-            const term = document.createElement('dt');
-            const count = document.createElement('dd');
-            term.textContent = label;
-            count.textContent = value.toLocaleString('de-DE');
-            count.className = tone;
-            item.append(term, count);
-            list.appendChild(item);
-        }
         clearAgentRejection('/api/clips:page');
-        box.replaceChildren(list);
-        if (rows.every(row => row[1] === 0)) {
-            const empty = document.createElement('p');
-            empty.className = 'voice-meta';
-            empty.textContent = 'Gerade ist nichts offen. Neue Einsendungen erscheinen hier.';
-            box.appendChild(empty);
-        }
+        renderClipCounts(data);
         return null;
     } catch (error) {
         if (sequence !== clipsSequence) return error;
@@ -7242,6 +7243,7 @@ function countDueAppointments(data) {
 const ATTENTION_SOURCES = [
     {
         name: 'Clips',
+        seed: 'clips',
         load: fetchClipCounts,
         items: data => [
             { count: data.waiting, one: 'Clip wartet auf deine Entscheidung', many: 'Clips warten auf deine Entscheidung', href: STUDIO_URL, target: 'Studio öffnen' },
@@ -7250,6 +7252,7 @@ const ATTENTION_SOURCES = [
     },
     {
         name: 'Scrims',
+        seed: 'scrims',
         load: () => fetchJSON('/api/scrims'),
         items: data => [
             { count: countDueAppointments(data), one: 'Scrim-Termin kann festgelegt werden', many: 'Scrim-Termine können festgelegt werden', href: '#scrims', target: 'Zu den Scrims' },
@@ -7257,6 +7260,7 @@ const ATTENTION_SOURCES = [
     },
     {
         name: 'Zweitgehirn',
+        seed: 'brain',
         load: () => fetchJSON('/api/brain/overview'),
         items: data => [
             { count: data?.report_stale ? 1 : 0, one: 'Wochenbericht des Zweitgehirns fehlt', many: '', href: '#brain', target: 'Zum Zweitgehirn' },
@@ -7286,18 +7290,24 @@ function attentionNote(text, failed) {
     return item;
 }
 
+function renderAttention(found, failed, pending) {
+    const nodes = found.filter(entry => entry.count > 0).map(attentionItem);
+    if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
+    if (pending.length) nodes.push(attentionNote(`Wird geprüft: ${pending.join(', ')}.`, false));
+    if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
+    document.getElementById('attention-list').replaceChildren(...nodes);
+    const unchecked = failed.length + pending.length;
+    document.getElementById('attention-updated').textContent = unchecked === ATTENTION_SOURCES.length ? '' : `Stand ${formatClock()} Uhr`;
+}
+
 let attentionSequence = 0;
 async function loadAttention() {
     const sequence = ++attentionSequence;
     const results = await Promise.allSettled(ATTENTION_SOURCES.map(async source => source.items(await source.load())));
     if (sequence !== attentionSequence) return null;
-    const open = results.flatMap(result => result.status === 'fulfilled' ? result.value : []).filter(entry => entry.count > 0);
+    const found = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
     const failed = ATTENTION_SOURCES.filter((_, index) => results[index].status === 'rejected').map(source => source.name);
-    const nodes = open.map(attentionItem);
-    if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
-    if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
-    document.getElementById('attention-list').replaceChildren(...nodes);
-    document.getElementById('attention-updated').textContent = failed.length === ATTENTION_SOURCES.length ? '' : `Stand ${formatClock()} Uhr`;
+    renderAttention(found, failed, []);
     const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
     const failure = errors.find(error => error?.isAgentRejection) || errors[0] || null;
     return trackPageLoad('/api/attention:page', failure, loadAttention);
@@ -7357,6 +7367,7 @@ async function loadPart(key, containers, fallback, task, reset = () => {}, isCur
 }
 
 let memberEventTotals = null;
+let seededServerStats = null;
 function resetServerStats() {
     memberEventTotals = null;
     if (memberSourceChart) { memberSourceChart.destroy(); memberSourceChart = null; }
@@ -7372,7 +7383,9 @@ function loadServerStats() {
 async function loadServerStatsRun(isCurrent) {
     const statsLoad = loadPart('server-stats', [serverStatsSummary, memberSourceSummary],
         'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
-            const data = await fetchJSON('/api/server-stats');
+            const seeded = seededServerStats;
+            seededServerStats = null;
+            const data = seeded || await fetchJSON('/api/server-stats');
             if (!isCurrent()) return;
             memberEventTotals = data.member_events || {};
             renderServerStats(data);
@@ -9664,7 +9677,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
 
 })();
 
-    (function() {
+    const activateTab = (function() {
         const buttons = [...document.querySelectorAll('.tab-btn')];
         const panels = [...document.querySelectorAll('.tab-panel')];
         const mobileToggle = document.getElementById('nav-mobile-toggle');
@@ -9726,7 +9739,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             if (target === 'brain') return [scriptsReady.then(() => window.loadBrain?.())];
             return [];
         }
-        function activate(target, updateHash = true) {
+        function activate(target, updateHash = true, complete = null) {
             const button = buttons.find(item => item.dataset.tab === target) || buttons[0];
             target = button.dataset.tab;
             for (const item of buttons) { item.classList.toggle('active', item === button); if (item === button) item.setAttribute('aria-current','page'); else item.removeAttribute('aria-current'); }
@@ -9738,7 +9751,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             document.title = button.textContent + ' · Discord-Verwaltung';
             if (updateHash && location.hash !== '#' + target) history.pushState(null,'','#'+target);
             const panel = panels.find(item => item.dataset.tab === target);
-            const started = startLoads(target);
+            const started = complete?.has(target) ? [] : startLoads(target);
             if (!firstLoads.has(target)) firstLoads.set(target, Promise.allSettled(started).then(() => reveal(panel)));
             showTabState();
         }
@@ -9753,7 +9766,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             main.focus({ preventScroll: true });
             main.scrollIntoView({ block: 'start' });
         });
-        setTimeout(() => activate(location.hash.slice(1) || 'overview', false),0);
+        return activate;
     })();
 
     const activeTab = () => document.querySelector('.tab-panel.active')?.dataset.tab;
@@ -9774,13 +9787,45 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     ensureAuth().catch(error => {
         if (agentRefusalSeen) {
             syncAgentHeader();
-        } else if (!(error && error.isAgentRejection)) {
-            authUserLabel.textContent = error.message;
-            authLoginLink.style.display = 'inline-flex';
+        } else if (error.status === 401) {
+            applyAuthHeader();
         }
         log(error.message, 'error');
     });
 
+    function readPageData() {
+        try {
+            return JSON.parse(document.getElementById('page-data').textContent) || {};
+        } catch {
+            return {};
+        }
+    }
+
+    function renderPageData() {
+        const data = readPageData();
+        const panel = name => document.querySelector(`.tab-panel[data-tab="${name}"]`);
+        const complete = new Set();
+        if (data.clips) {
+            renderClipCounts(data.clips);
+            panel('clips').classList.add('ready');
+            complete.add('clips');
+        }
+        seededServerStats = data.server_stats || null;
+        const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
+        const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
+        if (!data.server_stats && !known.length) return complete;
+        renderAttention(known.flatMap(source => source.items(data[source.seed])), [], missing);
+        if (data.server_stats) {
+            serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
+        } else {
+            serverStatsSummary.textContent = 'Wird geladen…';
+        }
+        panel('overview').classList.add('ready');
+        if (!missing.length) complete.add('overview');
+        return complete;
+    }
+
+    const completeTabs = renderPageData();
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     const serverStatsFirst = serverStatsPoller.runNow();
 
@@ -9799,6 +9844,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             coNetworkPoller.runNow();
         });
     }
+    activateTab(location.hash.slice(1) || 'overview', false, completeTabs);
         </script>
 </body>
 </html>

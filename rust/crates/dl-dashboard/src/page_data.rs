@@ -1,0 +1,75 @@
+use std::future::Future;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::web::DashboardApp;
+
+const PART_TIME_LIMIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+pub(crate) struct PageRights {
+    pub(crate) read: bool,
+    pub(crate) full: bool,
+}
+
+pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
+    let (server_stats, clips, scrims, brain) = tokio::join!(
+        part("server_stats", rights.read, async {
+            crate::server_stats::load_server_stats(app, None).await.ok()
+        }),
+        part("clips", rights.full, async {
+            crate::clips::load_counts(app.pool())
+                .await
+                .map_err(|err| tracing::error!(%err, "Clip-Zahlen laden fehlgeschlagen"))
+                .ok()
+                .map(|counts| json!(counts))
+        }),
+        part("scrims", rights.full, async {
+            crate::scrims::load_overview(app.pool(), app.lagebild_enabled())
+                .await
+                .map_err(|err| tracing::error!(%err, "scrims_overview fehlgeschlagen"))
+                .ok()
+        }),
+        part("brain", rights.full, async {
+            crate::brain::load_overview(app.pool()).await.ok()
+        }),
+    );
+    let parts: Map<String, Value> = [
+        ("server_stats", server_stats),
+        ("clips", clips),
+        ("scrims", scrims),
+        ("brain", brain),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|value| (name.to_string(), value)))
+    .collect();
+    Value::Object(parts)
+}
+
+async fn part(
+    name: &'static str,
+    allowed: bool,
+    load: impl Future<Output = Option<Value>>,
+) -> Option<Value> {
+    if !allowed {
+        return None;
+    }
+    match tokio::time::timeout(PART_TIME_LIMIT, load).await {
+        Ok(value) => value,
+        Err(_) => {
+            tracing::warn!(part = name, "Seitendaten: Zeitlimit überschritten");
+            None
+        }
+    }
+}
+
+pub(crate) fn script_json(value: &Value) -> String {
+    value
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}

@@ -184,11 +184,157 @@ function richPayload(url) {
     if (uri.pathname === '/api/insights/top-invites') return {live:{top_invites:[{invite_code:'MrkEinladung',label:'MrkEinladung',joins:n,uses:n}]}};
     return payload(url);
 }
+const VIEWERS = {
+    member: {label:'Angemeldet: Testadmin', links:['none','inline-flex','none'], me:{authenticated:true,csrf_token:'fixture-csrf-test-only',user:{display_name:'Testadmin'}}},
+    agent: {label:'Agenten-Sitzung: Testagent', links:['none','none','inline-flex'], me:{mode:'agent',authenticated:true,user:{display_name:'Testagent'}}},
+    anonymous: {label:'Nicht angemeldet', links:['inline-flex','none','none'], me:{enabled:false,authenticated:false,mode:'none'}},
+};
+function deliver(viewer = 'member', data = {}) {
+    const {label, links} = VIEWERS[viewer];
+    const values = {
+        AUTH_USER_LABEL: label,
+        DISCORD_LOGIN_URL: '/auth/discord/login?next=%2Fadmin',
+        AUTH_LOGOUT_URL: '/auth/logout',
+        AUTH_LOGIN_DISPLAY: links[0],
+        AUTH_LOGOUT_DISPLAY: links[1],
+        AUTH_AGENT_EXIT_DISPLAY: links[2],
+        PAGE_DATA: JSON.stringify(data).replace(/</g, '\\u003c'),
+    };
+    return html.replace(/<script src=[^>]+><\/script>/g, '').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
+}
+const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', brain:'/api/brain/overview'};
+const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
+function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = []} = {}) {
+    const page = {calls:[], errors:[], aborts:[]};
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on('jsdomError', error => page.errors.push(error.message));
+    page.dom = new JSDOM(deliver(viewer, data), {
+        url:'https://admin.example.test/admin'+hash,runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
+        beforeParse(window) {
+            const realSet = window.setTimeout.bind(window);
+            window.setTimeout = (task, delay, ...rest) => delay >= 4000 ? 0 : realSet(task, delay, ...rest);
+            window.setInterval = () => 1;
+            window.console.error = () => {};
+            window.matchMedia = () => ({matches:false,addListener(){},addEventListener(){}});
+            window.HTMLElement.prototype.scrollIntoView = function(){};
+            window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
+            window.Chart = class { constructor(canvas,config) {this.data=config.data;this.options=config.options;} destroy(){} resize(){} update(){} };
+            window.Chart.defaults={};
+            window.AbortSignal.timeout = () => {
+                const controller = new window.AbortController();
+                page.aborts.push(() => controller.abort(new window.DOMException('timeout','TimeoutError')));
+                return controller.signal;
+            };
+            window.fetch = async function(url,options={}) {
+                const uri = new URL(url,'https://admin.example.test');
+                page.calls.push(uri.pathname);
+                const isAuth = uri.pathname === '/api/auth/me';
+                if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+                const status = isAuth && auth !== 'ok' ? auth : failing.includes(uri.pathname) ? 503 : 200;
+                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : richPayload(url);
+                const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
+                response.clone = () => response;
+                return response;
+            };
+        },
+    });
+    return page;
+}
+const paintReady = async () => { for (let turn = 0; turn < 20; turn++) await null; };
+function headerState(document) {
+    const links = ['auth-login-link','auth-logout-link','auth-agent-exit-link'].map(id => document.getElementById(id));
+    return {label:document.getElementById('auth-user-label').textContent, visible:links.filter(link => link.style.display !== 'none').map(link => link.id)};
+}
+const expectedHeader = viewer => ({label:VIEWERS[viewer].label, visible:[['auth-login-link','auth-logout-link','auth-agent-exit-link'][VIEWERS[viewer].links.indexOf('inline-flex')]]});
+function assertStartView(page, label) {
+    const {document} = page.dom.window;
+    const panel = document.querySelector('.tab-panel[data-tab="overview"]');
+    assert.ok(panel.classList.contains('ready') && document.getElementById('tab-loading').hidden, label+': no shared loading state');
+    assert.doesNotMatch(panel.textContent, LOADING, label+': no part is still loading');
+    assert.ok(document.querySelectorAll('#attention-list li').length, label+': the attention list is there');
+    assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 4, label+': the figures are there');
+    assert.match(document.getElementById('attention-updated').textContent, /^Stand /, label);
+    assert.match(document.getElementById('server-stats-updated').textContent, /^Stand /, label);
+}
+function assertClipCounts(page, label) {
+    const {document} = page.dom.window;
+    assert.equal(document.querySelectorAll('#clips-counts dd').length, 4, label+': the clip counts are there');
+    assert.ok(document.querySelector('.tab-panel[data-tab="clips"]').classList.contains('ready'), label+': the clips tab is ready');
+}
+async function checkDeliveredPage() {
+    const partRequests = page => page.calls.filter(path => Object.values(PART_PATHS).includes(path));
+    for (const viewer of Object.keys(VIEWERS)) {
+        for (const hash of ['', '#clips']) {
+            const label = viewer+(hash || '#overview');
+            const page = openDelivered({viewer, hash, auth:'slow'});
+            const {document} = page.dom.window;
+            await paintReady();
+            assert.deepEqual(headerState(document), expectedHeader(viewer), label+': header before the check answers');
+            assertStartView(page, label);
+            assertClipCounts(page, label);
+            assert.ok(document.getElementById('tab-loading').hidden, label+': the opened tab shows no loading state');
+            await wait(30);
+            assert.deepEqual(partRequests(page), [], label+': delivered parts are not fetched again');
+            for (const abort of page.aborts.splice(0)) abort();
+            await wait(30);
+            assert.deepEqual(headerState(document), expectedHeader(viewer), label+': header after the check timed out');
+            assert.deepEqual(page.errors, [], label);
+            page.dom.window.close();
+        }
+        for (const auth of ['ok', 500, 401]) {
+            const page = openDelivered({viewer, auth});
+            await wait(30);
+            const state = headerState(page.dom.window.document);
+            const signedOut = auth === 401;
+            assert.deepEqual(state, expectedHeader(signedOut ? 'anonymous' : viewer), viewer+': header after auth/me '+auth);
+            assert.equal(page.dom.window.document.getElementById('auth-login-link').getAttribute('href'), '/auth/discord/login?next=%2Fadmin');
+            page.dom.window.close();
+        }
+    }
+    const empty = openDelivered({data:{server_stats:richPayload(PART_PATHS.server_stats), clips:{waiting:0,ready:0,open_projects:0,failed_tasks:0}, scrims:{match_request_summaries:[]}, brain:{report_stale:false}}});
+    await paintReady();
+    assertStartView(empty, 'nothing open');
+    assert.equal(empty.dom.window.document.getElementById('attention-list').textContent, 'Nichts offen.');
+    assert.match(empty.dom.window.document.getElementById('clips-counts').textContent, /Gerade ist nichts offen/);
+    empty.dom.window.close();
+    for (const [part, url] of Object.entries(PART_PATHS)) {
+        for (const failing of [[], [url]]) {
+            const label = 'without '+part+(failing.length ? ', request fails' : '');
+            const data = fullPageData();
+            delete data[part];
+            const page = openDelivered({data, failing, hash:part === 'clips' ? '#clips' : ''});
+            const {document} = page.dom.window;
+            await paintReady();
+            if (part === 'server_stats') assert.ok(document.querySelectorAll('#attention-list li').length, label+': the list is visible at once');
+            else assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 4, label+': the figures are visible at once');
+            assert.ok(document.querySelector('.tab-panel[data-tab="overview"]').classList.contains('ready'), label);
+            assert.doesNotMatch(document.getElementById('attention-list').textContent, /Nichts offen/, label+': an unchecked source is not reported as done');
+            await wait(60);
+            assert.ok(page.calls.includes(url), label+': the missing part is loaded the existing way');
+            const active = document.querySelector('.tab-panel.active');
+            assertShown(page, active, label);
+            assert.doesNotMatch(active.textContent, LOADING, label);
+            if (failing.length) assert.match(active.textContent, /Nicht geprüft|konnten? nicht geladen werden/, label+': the failure is named');
+            assert.deepEqual(page.errors, [], label);
+            page.dom.window.close();
+        }
+    }
+    const later = openDelivered();
+    await wait(30);
+    later.dom.window.document.getElementById('server-stats-refresh').click();
+    later.dom.window.document.getElementById('clips-refresh').click();
+    await wait(60);
+    for (const url of Object.values(PART_PATHS)) assert.ok(later.calls.includes(url), 'refresh reads '+url+' again');
+    assertStartView(later, 'after refresh');
+    assertClipCounts(later, 'after refresh');
+    assert.deepEqual(later.errors, []);
+    later.dom.window.close();
+}
 function loadPage(mode = 'ok', hang = null) {
     const page = {mode, errors:[], timers:new Map(), charts:[], aborts:[], held:[], hang, hold:null};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
-    page.dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
+    page.dom = new JSDOM(deliver(), {
         url:'https://admin.example.test/admin#betrieb',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
         beforeParse(window) {
             const realSet = window.setTimeout.bind(window), realClear = window.clearTimeout.bind(window);
@@ -399,7 +545,7 @@ async function checkWording() {
 }
 const virtualConsole = new VirtualConsole();
 virtualConsole.on('jsdomError', error => errors.push(error.message));
-const dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
+const dom = new JSDOM(deliver(), {
     url:'https://admin.example.test/admin#insights',runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
     beforeParse(window) {
         window.setInterval = () => 1;
@@ -614,10 +760,11 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.deepEqual(errors,[],'no unhandled DOM/script errors');
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
+    await checkDeliveredPage();
     await checkTabGate();
     await checkStaleAnswers();
     await checkWording();
     const tabCount = await sweepEveryView();
-    console.log('PASS: tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});

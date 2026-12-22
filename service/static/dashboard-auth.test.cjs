@@ -334,15 +334,17 @@ for (const [name, late] of Object.entries(answers)) {
     });
 }
 
-test('Ohne Agenten-Ablehnung bleiben Texte wie bisher und keine Prüfung wird geplant', async () => {
+test('Ohne Agenten-Ablehnung ändert nur eine klare Antwort die Kopfzeile und keine Prüfung wird geplant', async () => {
+    const delivered = ['Startwert', undefined];
+    const signedOut = ['Nicht angemeldet', 'inline-flex'];
     const expected = {
         user200: ['Angemeldet: Test', 'none'],
-        signedOut200: ['Für Änderungen ist eine gültige Discord-Anmeldung nötig.', 'inline-flex'],
-        broken200: ['Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.', 'inline-flex'],
-        plain401: ['Bitte melde dich erneut mit Discord an.', 'inline-flex'],
-        plain500: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
-        plain502: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
-        network: ['Keine Verbindung zum Server. Bitte versuche es erneut.', 'inline-flex'],
+        signedOut200: signedOut,
+        plain401: signedOut,
+        broken200: delivered,
+        plain500: delivered,
+        plain502: delivered,
+        network: delivered,
     };
     for (const [name, [text, loginDisplay]] of Object.entries(expected)) {
         const page = createPage();
