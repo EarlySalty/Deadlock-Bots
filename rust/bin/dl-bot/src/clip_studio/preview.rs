@@ -37,7 +37,30 @@ const MEMBER: u64 = 900_000_000_000_000_004;
 const UNREACHABLE: u64 = 900_000_000_000_000_006;
 const CUTTER_ROLE: u64 = 800_000_000_000_000_001;
 const MOD_ROLE: u64 = 800_000_000_000_000_002;
-const SESSION_KEY: &[u8] = b"ccs-preview-only-key-not-a-secret";
+fn new_preview_session_key() -> Vec<u8> {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+    .into_bytes()
+}
+
+fn preview_session_key() -> anyhow::Result<Vec<u8>> {
+    session_key_from(std::env::var_os("CCS_PREVIEW_SESSION_KEY"))
+}
+
+fn session_key_from(configured: Option<std::ffi::OsString>) -> anyhow::Result<Vec<u8>> {
+    let Some(configured) = configured else {
+        return Ok(new_preview_session_key());
+    };
+    configured
+        .into_string()
+        .ok()
+        .filter(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(String::into_bytes)
+        .context("CCS_PREVIEW_SESSION_KEY ungültig")
+}
 
 struct Options {
     port: u16,
@@ -420,7 +443,7 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
     }
 }
 
-async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
+async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Result<Studio> {
     let guild = i64::try_from(cfg.guild_id)?;
     let current = settings::ensure(&pool, guild).await?;
     let http = http_client(cfg.http_timeout)?;
@@ -442,7 +465,7 @@ async fn studio(pool: PgPool, cfg: Config) -> anyhow::Result<Studio> {
         events: events::Bus::new(),
         limiter: auth::Limiter::default(),
         http,
-        session_secret: Some(SESSION_KEY.to_vec()),
+        session_secret: Some(session_key),
         internal_token: "ccs-preview".into(),
         vt_key: None,
         assets: assets::Assets::new(),
@@ -467,6 +490,7 @@ async fn shutdown() {
 }
 
 async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    let session_key = preview_session_key()?;
     let cluster = Cluster::start(&options.pg_bin)?;
     let _ =
         dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)));
@@ -475,7 +499,7 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
         .context("Vorschau-Datenbank")?;
     seed(db.pool()).await.context("Vorschau-Daten")?;
     let cfg = config(options.port, cluster.dir.join("storage"));
-    let shared = Arc::new(studio(db.pool().clone(), cfg).await?);
+    let shared = Arc::new(studio(db.pool().clone(), cfg, session_key).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)
         .route(
@@ -508,4 +532,25 @@ pub async fn run() -> anyhow::Result<()> {
 
 pub fn requested() -> bool {
     std::env::args().nth(1).as_deref() == Some("ccs-preview")
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn preview_session_keys_are_fresh_or_exactly_the_configured_one() {
+        let first = session_key_from(None).expect("fresh key");
+        let second = session_key_from(None).expect("fresh key");
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+        let configured = "a1".repeat(32);
+        assert_eq!(
+            session_key_from(Some(configured.clone().into())).expect("configured key"),
+            configured.into_bytes()
+        );
+        for invalid in ["", "a1", "not-a-hex-preview-key", &"g".repeat(64)] {
+            assert!(session_key_from(Some(invalid.into())).is_err());
+        }
+    }
 }
