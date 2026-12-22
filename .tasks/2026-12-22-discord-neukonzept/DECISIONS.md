@@ -9,7 +9,7 @@
 | Linking | "Rang verknüpfen" becomes "Account verknüpfen": voluntary, friendly wording, no friend request, no rank. Purpose: estimate MMR and where people fit. |
 | Promotion | Link the own Twitch channels, the YouTube channel, the website and the streamer programme. |
 | Onboarding | Three questions. The rank question keeps its wording and all twelve answers. Ping answers stay separate. |
-| Banners | Keep the heavy amber look, one logo. Variants A, B and C (flat and minimal) rejected. Wanted: steampunk game art with rich 18th/19th century ornament. |
+| Banners | Keep the heavy amber look, one logo. Flat variants A, B, C rejected; clockwork, Art Nouveau and medallion plates too busy; the calm frame too plain and too light. Current direction: rich 1880s goldsmith frame, dark brown field with a subtle pattern. The original logo is used as it is: no recolouring, no embossing. Final approval still open. |
 | Brain | Knows the whole server and can explain it. |
 | Clips | Submissions and admin dashboard go to another agent. |
 
