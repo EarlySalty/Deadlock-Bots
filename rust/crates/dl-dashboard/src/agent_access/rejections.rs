@@ -9,8 +9,6 @@ use super::event::{Event, Kind};
 use super::store;
 
 pub(super) const WINDOW_SECONDS: i64 = 60;
-/// Senders retry failed batches up to 120 times every 5 seconds (600 s); keep seen
-/// `event_id`s longer than that window so redeliveries never count twice.
 pub(super) const SEEN_EVENT_ID_TTL_SECONDS: i64 = 15 * 60;
 pub(super) const MAX_SEEN_EVENT_IDS: usize = 16_384;
 const MAX_REJECT_BUCKETS_PER_SESSION: usize = 64;
