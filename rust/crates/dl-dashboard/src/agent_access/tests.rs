@@ -665,7 +665,6 @@ async fn finish_over_http_handles_origin_address_and_cookie_rules() {
     let (session_id, token) = harness.sign_in().await;
     let cookie = format!("master_dash_session=x; agent_dash_session={token}");
 
-    // Foreign origin changes nothing (no cookie clear, session stays active)
     let (status, headers, body) = harness
         .call(
             "/agent-login/finish",
@@ -683,7 +682,6 @@ async fn finish_over_http_handles_origin_address_and_cookie_rules() {
     assert!(!headers.contains_key(header::SET_COOKIE));
     assert_eq!(harness.validate(&token, IP, "twitch").await["active"], true);
 
-    // Disallowed address removes cookie in browser, leaves server session active, logs rejection
     let (status, headers, body) = harness
         .call(
             "/agent-login/finish",
@@ -990,7 +988,6 @@ async fn login_page_and_finish_still_work_when_feature_is_off() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"], "agent_access_off", "{body}");
 
-    // Seed an active session row directly to verify finish ends it even while feature is off
     let session_id = uuid::Uuid::new_v4().to_string();
     let token = "agt_seeded_feature_off_token";
     let now = Utc::now();
@@ -1010,7 +1007,6 @@ async fn login_page_and_finish_still_work_when_feature_is_off() {
     .expect("seed");
 
     let cookie = format!("agent_dash_session={token}");
-    // Foreign origin still changes nothing
     let (status, headers, body) = harness
         .call(
             "/agent-login/finish",
@@ -1023,7 +1019,6 @@ async fn login_page_and_finish_still_work_when_feature_is_off() {
     assert_eq!(body["error"], "agent_origin_not_allowed");
     assert!(!headers.contains_key(header::SET_COOKIE));
 
-    // Same origin finishes session row and clears cookie
     let (status, headers, body) = harness
         .call(
             "/agent-login/finish",
@@ -1061,7 +1056,6 @@ async fn issue_refuses_targets_whose_service_is_not_enabled() {
         .expect("count");
     assert_eq!(sessions, 0);
 
-    // twitch-admin maps to the enabled "twitch" service
     let issued = harness
         .socket(json!({ "op": "issue", "label": "agent", "target": "twitch-admin" }))
         .await;
@@ -1088,7 +1082,6 @@ async fn issue_refuses_targets_whose_service_is_not_enabled() {
 #[tokio::test]
 async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     let harness = harness().await;
-    // 5 identical redeem rejections within 60s produce 1 immediate DB row (occurrences=1)
     for _ in 0..5 {
         let (status, _, body) = harness
             .call(
@@ -1110,7 +1103,6 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     .expect("rows");
     assert_eq!(rows, vec![1]);
 
-    // Flushing after 60s writes 1 summary row carrying the remaining 4 occurrences
     let flushed = harness
         .app
         .agent_rejections()
@@ -1130,7 +1122,6 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     .expect("rows");
     assert_eq!(rows, vec![1, 4]);
 
-    // Validate rejections for unknown tokens and ended sessions are also bounded
     let (session_id, token) = harness.sign_in().await;
     harness
         .socket(json!({ "op": "finish", "session_id": session_id }))
@@ -1173,7 +1164,6 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     .expect("ended");
     assert_eq!(ended_rows, vec![1, 3]);
 
-    // Service reject events are aggregated by (session, service, category, method, route)
     for _ in 0..4 {
         let reject_batch = json!({ "service": "twitch", "events": [{
             "event_id": uuid::Uuid::new_v4().to_string(),
@@ -1213,7 +1203,6 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     .expect("service rejects after flush");
     assert_eq!(service_rejects_after, vec![1, 3]);
 
-    // Service reject validation: unknown session, query string in route, overlong route, zero occurrences, write occurrences > 1
     let bad_unknown_session = json!({ "service": "twitch", "events": [{
         "event_id": uuid::Uuid::new_v4().to_string(),
         "session_id": uuid::Uuid::new_v4().to_string(),
@@ -1276,7 +1265,6 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
         StatusCode::BAD_REQUEST
     );
 
-    // Retention sweep deletes only rejection kinds older than retention_days, never other kinds
     sqlx::query("UPDATE core.agent_access_events SET at = now() - interval '31 days'")
         .execute(harness.db.pool())
         .await
@@ -1297,7 +1285,7 @@ async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
     let purged = store::purge_old_rejections(harness.db.pool(), Utc::now(), 30)
         .await
         .expect("purge");
-    assert_eq!(purged, 8); // 2 redeem_rejected + 4 validate_rejected + 2 old reject
+    assert_eq!(purged, 8);
     let remaining_kinds: Vec<String> = harness.event_kinds().await;
     assert_eq!(remaining_kinds, vec!["issue", "redeem", "finish", "reject"]);
 }

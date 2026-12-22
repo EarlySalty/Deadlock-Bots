@@ -194,7 +194,7 @@ mod tests {
                             0 => Some(
                                 r#"{"ok":true,"state":"ended","end_reason":"finished","open":1}"#,
                             ),
-                            1 => None, // simulates dropped connection / timeout on first status poll
+                            1 => None,
                             _ => Some(
                                 r#"{"ok":true,"state":"ended","end_reason":"finished","open":0}"#,
                             ),
