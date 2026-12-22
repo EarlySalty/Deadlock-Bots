@@ -32,6 +32,8 @@ const ADDRESS_NOT_ALLOWED_FINISH: &str =
     "Das Sitzungs-Cookie wurde in diesem Browser entfernt, aber von dieser Adresse kann die \
      Sitzung auf dem Server nicht beendet werden. Sie endet dort nach höchstens 45 Minuten \
      automatisch.";
+const ADDRESS_NOT_ALLOWED_FINISH_NO_COOKIE: &str =
+    "Diese Adresse ist für den Agentenzugang nicht freigegeben.";
 const ORIGIN_NOT_ALLOWED_REDEEM: &str =
     "Die Anmeldung muss direkt über diese Anmeldeseite gestartet werden.";
 const ORIGIN_NOT_ALLOWED_FINISH: &str =
@@ -315,12 +317,17 @@ async fn finish(
         if let Err(error) = record_http_rejection(&app, FINISH_ROUTE, rejection).await {
             tracing::error!(%error, "agent access finish rejection not logged");
         }
-        let mut response = failure(
-            StatusCode::FORBIDDEN,
-            "agent_address_not_allowed",
-            ADDRESS_NOT_ALLOWED_FINISH,
-        );
-        clear_cookie(&mut response);
+        let cookies = super::agent_cookies(&headers);
+        let has_agent_cookie = cookies.iter().any(|value| !value.is_empty());
+        let message = if has_agent_cookie {
+            ADDRESS_NOT_ALLOWED_FINISH
+        } else {
+            ADDRESS_NOT_ALLOWED_FINISH_NO_COOKIE
+        };
+        let mut response = failure(StatusCode::FORBIDDEN, "agent_address_not_allowed", message);
+        if !cookies.is_empty() {
+            clear_cookie(&mut response);
+        }
         return response;
     }
 

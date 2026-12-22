@@ -272,15 +272,16 @@ fn bounded_field(value: Option<&str>, max_chars: usize, forbid_query: bool) -> b
 fn service_event(mut raw: Value, service: &str) -> Option<Event> {
     raw.as_object_mut()?
         .insert("service".to_string(), Value::String(service.to_string()));
-    let event: Event = serde_json::from_value(raw).ok()?;
-    let ids_valid = is_uuid(&event.event_id) && event.session_id.as_deref().is_some_and(is_uuid);
+    let mut event: Event = serde_json::from_value(raw).ok()?;
+    event.event_id = uuid::Uuid::parse_str(&event.event_id).ok()?.to_string();
+    let session_id_valid = event.session_id.as_deref().is_some_and(is_uuid);
     let occurrences_valid =
         event.occurrences >= 1 && (event.kind == Kind::Reject || event.occurrences == 1);
     let reject_fields_valid = event.kind != Kind::Reject
         || (bounded_field(event.method.as_deref(), MAX_METHOD_CHARS, false)
             && bounded_field(event.category.as_deref(), MAX_CATEGORY_CHARS, false)
             && bounded_field(event.route.as_deref(), MAX_ROUTE_CHARS, true));
-    (event.kind.sent_by_services() && ids_valid && occurrences_valid && reject_fields_valid)
+    (event.kind.sent_by_services() && session_id_valid && occurrences_valid && reject_fields_valid)
         .then_some(event)
 }
 

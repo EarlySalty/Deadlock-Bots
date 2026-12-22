@@ -1312,3 +1312,560 @@ async fn finish_db_error_keeps_cookie() {
     assert_eq!(body["error"], "agent_session_unavailable");
     assert!(!headers.contains_key(header::SET_COOKIE));
 }
+
+#[tokio::test]
+async fn finish_from_disallowed_address_without_cookie_omits_cookie_claim() {
+    let harness = harness().await;
+    for (cookie, expect_clear) in [
+        (None, false),
+        (Some("master_dash_session=x"), false),
+        (Some("agent_dash_session="), true),
+    ] {
+        let mut headers = vec![("X-DDC-Client-IP", OTHER_IP), ("Origin", ORIGIN)];
+        if let Some(value) = cookie {
+            headers.push(("Cookie", value));
+        }
+        let (status, resp_headers, body) = harness
+            .call("/agent-login/finish", LOCAL, &headers, json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{cookie:?}: {body}");
+        assert_eq!(body["error"], "agent_address_not_allowed", "{body}");
+        let message = body["message"].as_str().expect("message");
+        assert!(message.contains("Adresse"), "{message}");
+        assert!(!message.contains("Cookie"), "{message}");
+        assert!(!message.contains("45 Minuten"), "{message}");
+        assert_eq!(
+            resp_headers.contains_key(header::SET_COOKIE),
+            expect_clear,
+            "{cookie:?}"
+        );
+    }
+}
+
+fn reject_event(event_id: &str, session_id: &str, route: &str) -> Value {
+    json!({
+        "event_id": event_id,
+        "session_id": session_id,
+        "kind": "reject",
+        "at": Utc::now(),
+        "method": "POST",
+        "route": route,
+        "category": "chat",
+    })
+}
+
+#[tokio::test]
+async fn service_reject_batch_redelivery_counts_once() {
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+    let write_id = uuid::Uuid::new_v4().to_string();
+    let e1 = uuid::Uuid::new_v4().to_string();
+    let e2 = uuid::Uuid::new_v4().to_string();
+    let e3 = uuid::Uuid::new_v4().to_string();
+    let batch = json!({
+        "service": "twitch",
+        "events": [
+            {
+                "event_id": write_id,
+                "session_id": session_id,
+                "kind": "write",
+                "at": Utc::now(),
+                "method": "POST",
+                "route": "/api/settings",
+                "setting": "demo",
+                "entry_id": uuid::Uuid::new_v4().to_string(),
+            },
+            reject_event(&e1, &session_id, "/api/redeliver"),
+            reject_event(&e2, &session_id, "/api/redeliver"),
+            reject_event(&e3, &session_id, "/api/redeliver"),
+        ]
+    });
+    for _ in 0..2 {
+        let (status, body) = harness.internal("events", batch.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "accepted": 4 }));
+    }
+    let uppercase_duplicate = json!({
+        "service": "twitch",
+        "events": [reject_event(&e2.to_ascii_uppercase(), &session_id, "/api/redeliver")]
+    });
+    let (status, body) = harness.internal("events", uppercase_duplicate).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let flushed = harness
+        .app
+        .agent_rejections()
+        .flush_all(harness.db.pool())
+        .await
+        .expect("flush_all");
+    assert_eq!(flushed, 1);
+
+    let rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/redeliver' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("rows");
+    assert_eq!(rows, vec![1, 2]);
+    let writes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM core.agent_access_events WHERE kind = 'write' AND event_id = $1",
+    )
+    .bind(&write_id)
+    .fetch_one(harness.db.pool())
+    .await
+    .expect("writes");
+    assert_eq!(writes, 1);
+}
+
+#[tokio::test]
+async fn service_reject_partial_batch_failure_is_idempotent_on_retry() {
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION core.fail_on_route() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.route = '/api/fail-once' THEN \
+                 RAISE EXCEPTION 'simulated db failure'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_on_route_trg \
+         BEFORE INSERT ON core.agent_access_events \
+         FOR EACH ROW EXECUTE FUNCTION core.fail_on_route();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("trigger");
+
+    let e1 = uuid::Uuid::new_v4().to_string();
+    let e2 = uuid::Uuid::new_v4().to_string();
+    let e3 = uuid::Uuid::new_v4().to_string();
+    let batch = json!({
+        "service": "twitch",
+        "events": [
+            reject_event(&e1, &session_id, "/api/ok"),
+            reject_event(&e2, &session_id, "/api/ok"),
+            reject_event(&e3, &session_id, "/api/fail-once"),
+        ]
+    });
+
+    let (status, _) = harness.internal("events", batch.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER fail_on_route_trg ON core.agent_access_events; \
+         DROP FUNCTION core.fail_on_route();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("drop trigger");
+
+    let (status, body) = harness.internal("events", batch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "accepted": 3 }));
+
+    let flushed = harness
+        .app
+        .agent_rejections()
+        .flush_all(harness.db.pool())
+        .await
+        .expect("flush_all");
+    assert_eq!(flushed, 1);
+
+    let ok_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/ok' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("ok_rows");
+    assert_eq!(ok_rows, vec![1, 1]);
+
+    let recovered_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/fail-once' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("recovered_rows");
+    assert_eq!(recovered_rows, vec![1]);
+}
+
+#[tokio::test]
+async fn failed_immediate_reject_whose_bucket_was_removed_counts_on_retry() {
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION core.fail_immediate() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.route = '/api/immediate-fail' THEN \
+                 RAISE EXCEPTION 'simulated immediate failure'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_immediate_trg \
+         BEFORE INSERT ON core.agent_access_events \
+         FOR EACH ROW EXECUTE FUNCTION core.fail_immediate();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("trigger");
+
+    let e1 = uuid::Uuid::new_v4().to_string();
+    let batch = json!({
+        "service": "twitch",
+        "events": [reject_event(&e1, &session_id, "/api/immediate-fail")]
+    });
+    let (status, _) = harness.internal("events", batch.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(harness.app.agent_rejections().bucket_len(), 0);
+    assert_eq!(harness.app.agent_rejections().seen_len(), 0);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER fail_immediate_trg ON core.agent_access_events; \
+         DROP FUNCTION core.fail_immediate();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("drop trigger");
+
+    let (status, body) = harness.internal("events", batch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT event_id, occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/immediate-fail' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("rows");
+    assert_eq!(rows, vec![(e1, 1)]);
+}
+
+#[tokio::test]
+async fn reject_counted_into_pending_when_earlier_window_flush_fails_does_not_double_count() {
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+    let aggregator = super::rejections::RejectionAggregator::default();
+    let t0 = Utc::now();
+    let make_record = |id: &str, at: chrono::DateTime<Utc>| super::rejections::RejectionRecord {
+        event_id: Some(id.to_string()),
+        kind: super::event::Kind::Reject,
+        service: "twitch",
+        method: Some("POST".to_string()),
+        route: Some("/api/flush-fail".to_string()),
+        reason: "chat".to_string(),
+        session_id: Some(session_id.clone()),
+        agent_label: Some("test agent".to_string()),
+        occurrences: 1,
+        at,
+    };
+
+    let e1 = uuid::Uuid::new_v4().to_string();
+    let e2 = uuid::Uuid::new_v4().to_string();
+    let e3 = uuid::Uuid::new_v4().to_string();
+    let e4 = uuid::Uuid::new_v4().to_string();
+
+    aggregator
+        .record(harness.db.pool(), make_record(&e1, t0), t0)
+        .await
+        .expect("e1");
+    aggregator
+        .record(harness.db.pool(), make_record(&e2, t0), t0)
+        .await
+        .expect("e2");
+    aggregator
+        .record(harness.db.pool(), make_record(&e3, t0), t0)
+        .await
+        .expect("e3");
+
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION core.fail_flush() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.route = '/api/flush-fail' THEN \
+                 RAISE EXCEPTION 'simulated flush failure'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_flush_trg \
+         BEFORE INSERT ON core.agent_access_events \
+         FOR EACH ROW EXECUTE FUNCTION core.fail_flush();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("trigger");
+
+    let t1 = t0 + chrono::Duration::seconds(super::rejections::WINDOW_SECONDS + 1);
+    let err = aggregator
+        .record(harness.db.pool(), make_record(&e4, t1), t1)
+        .await;
+    assert!(err.is_err(), "expected flush error");
+
+    sqlx::raw_sql(
+        "DROP TRIGGER fail_flush_trg ON core.agent_access_events; \
+         DROP FUNCTION core.fail_flush();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("drop trigger");
+
+    let t2 = t1 + chrono::Duration::seconds(1);
+    aggregator
+        .record(harness.db.pool(), make_record(&e4, t1), t2)
+        .await
+        .expect("e4 retry must succeed without double counting");
+
+    let flushed = aggregator
+        .flush_due(harness.db.pool(), t2)
+        .await
+        .expect("flush_due");
+    assert_eq!(flushed, 1);
+
+    let rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/flush-fail' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("rows");
+    assert_eq!(rows, vec![1, 3]);
+}
+
+#[tokio::test]
+async fn concurrent_requests_with_same_reject_id_count_once() {
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION core.slow_concurrent_ok() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.route = '/api/concurrent-ok' THEN \
+                 PERFORM pg_sleep(0.15); \
+             END IF; \
+             RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER slow_concurrent_ok_trg \
+         BEFORE INSERT ON core.agent_access_events \
+         FOR EACH ROW EXECUTE FUNCTION core.slow_concurrent_ok();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("trigger");
+
+    let e1 = uuid::Uuid::new_v4().to_string();
+    let batch1 = json!({
+        "service": "twitch",
+        "events": [reject_event(&e1, &session_id, "/api/concurrent-ok")]
+    });
+    let ((s1, _), (s2, _)) = tokio::join!(
+        harness.internal("events", batch1.clone()),
+        harness.internal("events", batch1),
+    );
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(s2, StatusCode::OK);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER slow_concurrent_ok_trg ON core.agent_access_events; \
+         DROP FUNCTION core.slow_concurrent_ok();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("drop trigger");
+
+    assert_eq!(
+        harness
+            .app
+            .agent_rejections()
+            .flush_all(harness.db.pool())
+            .await
+            .expect("flush_all"),
+        0
+    );
+    let ok_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/concurrent-ok' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("ok_rows");
+    assert_eq!(ok_rows, vec![1]);
+
+    sqlx::raw_sql(
+        "CREATE SEQUENCE core.test_fail_once_seq; \
+         CREATE OR REPLACE FUNCTION core.fail_first_concurrent() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.route = '/api/concurrent-fail-first' THEN \
+                 PERFORM pg_sleep(0.10); \
+                 IF nextval('core.test_fail_once_seq') = 1 THEN \
+                     RAISE EXCEPTION 'first attempt fails'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_first_concurrent_trg \
+         BEFORE INSERT ON core.agent_access_events \
+         FOR EACH ROW EXECUTE FUNCTION core.fail_first_concurrent();",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("trigger fail-first");
+
+    let e2 = uuid::Uuid::new_v4().to_string();
+    let batch2 = json!({
+        "service": "twitch",
+        "events": [reject_event(&e2, &session_id, "/api/concurrent-fail-first")]
+    });
+    let ((r1, _), (r2, _)) = tokio::join!(
+        harness.internal("events", batch2.clone()),
+        harness.internal("events", batch2),
+    );
+    let mut statuses = [r1, r2];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER fail_first_concurrent_trg ON core.agent_access_events; \
+         DROP FUNCTION core.fail_first_concurrent(); \
+         DROP SEQUENCE core.test_fail_once_seq;",
+    )
+    .execute(harness.db.pool())
+    .await
+    .expect("cleanup fail-first");
+
+    assert_eq!(
+        harness
+            .app
+            .agent_rejections()
+            .flush_all(harness.db.pool())
+            .await
+            .expect("flush_all"),
+        0
+    );
+    let fail_first_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/concurrent-fail-first' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("fail_first_rows");
+    assert_eq!(fail_first_rows, vec![1]);
+}
+
+#[tokio::test]
+async fn seen_event_id_memory_bound_evicts_oldest_and_sweep_drops_expired() {
+    const {
+        assert!(super::rejections::SEEN_EVENT_ID_TTL_SECONDS > 120 * 5);
+        assert!(super::rejections::MAX_SEEN_EVENT_IDS >= 1_000);
+    }
+
+    let harness = harness().await;
+    let (session_id, _) = harness.sign_in().await;
+    let aggregator = super::rejections::RejectionAggregator::with_max_seen(4);
+    let t0 = Utc::now();
+    let make_record = |id: Option<String>, kind: super::event::Kind, route: Option<&str>| {
+        super::rejections::RejectionRecord {
+            event_id: id,
+            kind,
+            service: "twitch",
+            method: Some("POST".to_string()),
+            route: route.map(str::to_string),
+            reason: "chat".to_string(),
+            session_id: Some(session_id.clone()),
+            agent_label: Some("test agent".to_string()),
+            occurrences: 1,
+            at: t0,
+        }
+    };
+
+    let ids: Vec<String> = (0..6).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for id in &ids {
+        aggregator
+            .record(
+                harness.db.pool(),
+                make_record(
+                    Some(id.clone()),
+                    super::event::Kind::Reject,
+                    Some("/api/bound"),
+                ),
+                t0,
+            )
+            .await
+            .expect("record");
+    }
+    assert_eq!(aggregator.seen_len(), 4);
+
+    for id in &ids[2..6] {
+        aggregator
+            .record(
+                harness.db.pool(),
+                make_record(
+                    Some(id.clone()),
+                    super::event::Kind::Reject,
+                    Some("/api/bound"),
+                ),
+                t0,
+            )
+            .await
+            .expect("dedup newest");
+    }
+    assert_eq!(aggregator.seen_len(), 4);
+
+    aggregator
+        .record(
+            harness.db.pool(),
+            make_record(
+                Some(ids[0].clone()),
+                super::event::Kind::Reject,
+                Some("/api/bound"),
+            ),
+            t0,
+        )
+        .await
+        .expect("evicted oldest counts again");
+    assert_eq!(aggregator.seen_len(), 4);
+
+    let after_ttl =
+        t0 + chrono::Duration::seconds(super::rejections::SEEN_EVENT_ID_TTL_SECONDS + 1);
+    let flushed = aggregator
+        .flush_due(harness.db.pool(), after_ttl)
+        .await
+        .expect("flush_due");
+    assert_eq!(flushed, 1);
+    assert_eq!(aggregator.seen_len(), 0);
+
+    let bound_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/bound' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("bound_rows");
+    assert_eq!(bound_rows, vec![1, 6]);
+
+    for _ in 0..3 {
+        aggregator
+            .record(
+                harness.db.pool(),
+                make_record(None, super::event::Kind::ValidateRejected, None),
+                after_ttl,
+            )
+            .await
+            .expect("issuer event without id");
+    }
+    assert_eq!(aggregator.seen_len(), 0);
+    assert_eq!(
+        aggregator
+            .flush_all(harness.db.pool())
+            .await
+            .expect("flush issuer"),
+        1
+    );
+    let issuer_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'validate_rejected' AND category = 'chat' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("issuer_rows");
+    assert_eq!(issuer_rows, vec![1, 2]);
+}
