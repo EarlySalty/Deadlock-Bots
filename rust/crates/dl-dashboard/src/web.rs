@@ -516,6 +516,7 @@ pub fn router(app: DashboardApp) -> Router {
             "/api/deadlock/heroes/{hero_id}",
             axum::routing::delete(crate::deadlock::deadlock_delete_hero),
         )
+        .route("/api/clips/overview", get(crate::clips::overview))
         .route(
             "/api/reaction-roles",
             get(crate::reaction_roles::reaction_roles)
@@ -2483,6 +2484,7 @@ mod tests {
             "/api/insights/overview",
             "/api/deadlock/config",
             "/api/deadlock/heroes",
+            "/api/clips/overview",
             "/api/reaction-roles",
             "/api/scrim-runtime-control",
             "/api/scrims",

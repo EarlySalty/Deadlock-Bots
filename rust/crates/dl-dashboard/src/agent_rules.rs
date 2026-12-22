@@ -137,6 +137,7 @@ pub const AGENT_RULES: &[Rule] = &[
         "/api/deadlock/heroes/{hero_id}",
         Blocked(Category::Delete),
     ),
+    ("GET", "/api/clips/overview", Read),
     ("GET", "/api/reaction-roles", Read),
     ("POST", "/api/reaction-roles", Blocked(Category::Roles)),
     (
