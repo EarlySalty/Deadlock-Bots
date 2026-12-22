@@ -2437,8 +2437,10 @@
             .section-actions {
                 gap: 8px;
             }
+            .section-actions > button.reload:first-child,
             .segmented + button.reload, .voice-meta + button.reload {
-                margin-left: -1rem;
+                margin-left: -0.75rem;
+                padding-left: 0.75rem;
             }
             .section-actions .voice-meta {
                 flex-basis: 100%;
@@ -8953,12 +8955,12 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 "use strict";
 
 const SOURCES = [
-  { key: "personal", label: "Einladung",        color: DASHBOARD_CHART_COLORS.orange },
+  { key: "personal", label: "Persönlich",       color: DASHBOARD_CHART_COLORS.orange },
   { key: "website",  label: "Website",          color: DASHBOARD_CHART_COLORS.blue },
-  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.rose },
+  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.gold },
   { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.purple },
   { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.teal },
-  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.gold },
+  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.rose },
   { key: "unknown",  label: "Unbekannt",        color: DASHBOARD_CHART_COLORS.neutral },
 ];
 const SURFACE = DASHBOARD_CHART_THEME.surface;
@@ -9446,7 +9448,7 @@ function renderInvites(top) {
   }
   body.innerHTML = rows.map(r => `
     <tr>
-      <td><code>discord.gg/${esc(r.invite_code ?? "?")}</code></td>
+      <td>${r.invite_code ? `<code>discord.gg/${esc(r.invite_code)}</code>` : "Kein Link bekannt"}</td>
       <td>${esc(r.inviter_label ?? (r.inviter_id ? `Mitglied ${r.inviter_id}` : "unbekannt"))}</td>
       <td class="num">${nf.format(r.joins)}</td>
     </tr>`).join("");
