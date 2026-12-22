@@ -6951,6 +6951,7 @@ async function loadVoiceHistory() {
             voiceHistoryUpdated.textContent = hint;
             return err;
         }
+        keptStands.delete('voice-history');
         voiceHistoryUpdated.textContent = err && err.isAgentRejection ? err.message : ('Laden fehlgeschlagen: ' + err.message);
         voiceUserSummary.replaceChildren();
         voiceUserSummary.style.display = 'none';
@@ -7926,6 +7927,7 @@ async function loadCoNetwork() {
             coNetworkMeta.textContent = hint;
             return error;
         }
+        keptStands.delete('co-network');
         coNetworkMeta.textContent = error && error.isAgentRejection ? '' : 'Laden fehlgeschlagen';
         coNetworkList.textContent = error && error.isAgentRejection ? error.message : ('Mitspieler konnten nicht geladen werden: ' + error.message);
         return error;
@@ -8159,6 +8161,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             if (!data || data.available === false) {
                 const msg = (refresh && refresh.last_error) || (data && data.error) || 'Keine Daten verfügbar.';
                 if (grid) grid.innerHTML = `<div class="voice-meta">${esc(msg)}</div>`;
+                if (upd && !(refresh && refresh.running)) {
+                    upd.textContent = refresh && refresh.last_error ? 'Die letzte Zählung ist fehlgeschlagen.' : 'Noch nicht gezählt';
+                }
                 return;
             }
             if (upd && !(refresh && refresh.running)) {
@@ -8186,14 +8191,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 }
                 data = await fetchJSON('/api/repo-activity', {});
                 renderAll();
-                if (data?.available) keptStands.set('repo-activity', formatClock());
+                if (data && data.available !== false) keptStands.set('repo-activity', formatClock());
+                else keptStands.delete('repo-activity');
             } catch (e) {
                 stopPolling();
                 updateCollectButton(false);
+                const upd = $('repo-activity-updated');
+                if (forceCollect) {
+                    upd.textContent = `Neu zählen fehlgeschlagen: ${e.message}`;
+                    return;
+                }
                 const hint = keptStandHint('repo-activity', e);
-                if (hint) $('repo-activity-updated').textContent = forceCollect ? `Neu zählen fehlgeschlagen: ${e.message}` : hint;
-                else showLoadProblem([$('repo-kpi-grid')], 'repo-activity', e, `Die Projektdaten konnten nicht geladen werden: ${e.message}`);
-                if (!forceCollect) handleLoadError('/api/repo-activity', e, () => load(false));
+                upd.textContent = hint || 'Laden fehlgeschlagen';
+                if (!hint) showLoadProblem([$('repo-kpi-grid')], 'repo-activity', e, `Die Projektdaten konnten nicht geladen werden: ${e.message}`);
+                handleLoadError('/api/repo-activity', e, () => load(false));
             }
         }
 

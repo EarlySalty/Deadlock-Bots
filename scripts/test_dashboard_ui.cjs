@@ -21,6 +21,8 @@ let voiceDelay = false;
 let searchFails = false;
 let clipsFail = false;
 const failingReads = new Set();
+const deniedReads = new Set();
+let repoMissing = false;
 let reactionRoles = [];
 let insightsFail = false;
 let insightsDelay = false;
@@ -130,7 +132,7 @@ function payload(url) {
     if (uri.pathname === '/api/clips/overview') return {waiting:3,ready:1,open_projects:2,failed_tasks:0};
     if (uri.pathname === '/api/deadlock/heroes') return {heroes:[]};
     if (uri.pathname === '/api/audit-log') return {entries:[],total:0,noise_hidden:0};
-    if (uri.pathname === '/api/repo-activity') return {available:true,generated_at:new Date().toISOString(),repos:[{name:'Diagramme – Prüfung',days:[{d:new Date().toISOString().slice(0,10),c:3,a:20,r:2,f:1}],total_commits:3}]};
+    if (uri.pathname === '/api/repo-activity') return repoMissing?{available:false,error:'Noch keine Daten',refresh:{running:false,last_error:'Zählung kaputt'}}:{generated_at:new Date().toISOString(),repos:[{name:'Diagramme – Prüfung',days:[{d:new Date().toISOString().slice(0,10),c:3,a:20,r:2,f:1}],total_commits:3}]};
     if (uri.pathname === '/api/brain/overview') return {report:{period_start:'2026-07-27T00:00:00Z',period_end:'2026-08-02T00:00:00Z',report_text:'Alter Bericht'},report_stale:true,effectiveness_week:{decisions:5028,shadow_decisions:5024,snapshots_created:4,measured_outcomes:16,successful_outcomes:0},ledger_week:[],top_reasons:[]};
     if (uri.pathname.startsWith('/api/insights/')) {
         if (uri.pathname.endsWith('/import')) return {files:1,rows:1,results:[]};
@@ -172,9 +174,9 @@ const dom = new JSDOM(html.replace(/<script src=[^>]+><\/script>/g,''), {
             if (uri.pathname === '/api/auth/me') { await wait(180); authResolvedAt = Date.now(); }
             if (insightsDelay && uri.pathname.startsWith('/api/insights/') && uri.searchParams.get('from') === '2026-08-01') await wait(70);
             if (voiceDelay && uri.pathname==='/api/voice-history' && uri.searchParams.get('user_id')===ID_A) await wait(70);
-            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || ((options.method||'GET') === 'GET' && failingReads.has(uri.pathname)) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
+            const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || ((options.method||'GET') === 'GET' && (failingReads.has(uri.pathname) || deniedReads.has(uri.pathname))) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
             const body=payload(url);
-            return {ok:!fail,status:uri.pathname === '/api/auth/me' ? authStatus : (mutationDenied && options.method === 'POST') ? 403 : fail?503:200,statusText:fail?'Nicht verfügbar':'OK',headers:{get(){return null;}},async json(){return body;},async text(){return fail?'Vorübergehend nicht verfügbar':JSON.stringify(body);}};
+            return {ok:!fail,status:uri.pathname === '/api/auth/me' ? authStatus : (mutationDenied && options.method === 'POST') || deniedReads.has(uri.pathname) ? 403 : fail?503:200,statusText:fail?'Nicht verfügbar':'OK',headers:{get(){return null;}},async json(){return body;},async text(){return fail?'Vorübergehend nicht verfügbar':JSON.stringify(body);}};
         };
     },
 });
@@ -329,6 +331,25 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     $('reaction-role-dm-enabled').checked=true;$('reaction-role-dm-enabled').dispatchEvent(new window.Event('change'));
     assert.match($('reaction-role-backfill-warning').textContent,/Direktnachricht/);
     failingReads.clear();await tab('overview');
+    await tab('entwicklung');$('repo-activity-refresh').click();await wait(20);
+    failingReads.add('/api/repo-activity');$('repo-activity-refresh').click();await wait(20);
+    assert.match($('repo-activity-updated').textContent,/Du siehst den Stand von/,'a failed project reload marks the kept figures');
+    assert.doesNotMatch($('repo-kpi-grid').textContent,/konnten nicht geladen werden/,'a failed project reload keeps the figures');
+    failingReads.clear();mutationDenied=true;$('repo-activity-collect').click();await wait(20);mutationDenied=false;
+    assert.match($('repo-activity-updated').textContent,/^Neu zählen fehlgeschlagen/);
+    assert.doesNotMatch($('repo-kpi-grid').textContent,/konnten nicht geladen werden/,'a denied count keeps the figures');
+    repoMissing=true;$('repo-activity-collect').click();await wait(20);repoMissing=false;
+    assert.match($('repo-activity-updated').textContent,/Zählung ist fehlgeschlagen/,'a failed count without data does not stay on running');
+    $('repo-activity-refresh').click();await wait(20);
+    await tab('activity');await wait(20);
+    for(const [url,refresh,status] of [['/api/voice-history','voice-history-refresh','voice-history-updated'],['/api/co-player-network','co-network-refresh','co-network-meta'],['/api/repo-activity','repo-activity-refresh','repo-activity-updated']]) {
+        deniedReads.add(url);$(refresh).click();await wait(20);deniedReads.clear();
+        failingReads.add(url);$(refresh).click();await wait(20);failingReads.clear();
+        assert.doesNotMatch($(status).textContent,/Du siehst den Stand von/,url+': a cleared view never claims an older state');
+        assert.match($(status).textContent,/fehlgeschlagen/,url+': the status names the failure');
+        $(refresh).click();await wait(20);
+    }
+    await tab('overview');
     await tab('clips');assert.deepEqual([...$('clips-counts').querySelectorAll('dd')].map(x=>x.textContent),['3','1','2','0']);
     clipsFail=true;$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,0,'a failed clip request never shows numbers');assert.match($('clips-counts').textContent,/konnte nicht geladen werden/);
     await tab('overview');await wait(20);assert.match($('attention-list').parentElement.textContent,/Nicht geprüft/,'the overview names sources it could not read');clipsFail=false;
@@ -349,7 +370,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     $('scrim-team-a').value='1';$('scrim-team-b').value='2';$('scrim-create-form').dispatchEvent(new window.Event('submit',{bubbles:true,cancelable:true}));await wait(210);
     assert.match($('scrim-message').textContent,/melde dich|Anmeldung/i,'expired session has useful feedback');
     assert.deepEqual(errors,[],'no unhandled DOM/script errors');
-    const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,3,'only the two explicit Scrim submits and CSV fixture upload mutate');
+    const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     console.log('PASS: native Insights, date filters, snapshots, all 8 tabs, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
