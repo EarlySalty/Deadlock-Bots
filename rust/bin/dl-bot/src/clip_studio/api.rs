@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dl_clip_studio::model::{
-    Action, ClipState, ConsentMode, NewClip, SettingsPatch, SourceKind, SubjectKind,
+    Action, Clip, ClipState, ConsentMode, NewClip, SettingsPatch, SourceKind, SubjectKind,
 };
 use dl_clip_studio::store::{clips, projects, publications, settings as settings_store};
 use dl_clip_studio::{consent, export, privacy, voting};
@@ -23,6 +23,7 @@ use tower_http::services::ServeFile;
 
 use super::auth::{self, Bucket, Viewer};
 use super::jobs::{self, kind};
+use super::pages::steps::{self, Step};
 use super::pages::{self, fragments, ApiPath};
 use super::upload::{self, UploadKind};
 use super::{events, media, route_probe, ApiResult, Fail, Shared, Studio, BASE};
@@ -277,9 +278,14 @@ async fn withdraw(
     let clip = clips::withdraw(&studio.pool, id, creator).await?;
     studio.events.publish("clip", clip.id, clip.revision);
     Reply::new()
-        .html(fragments::my_clip_row(&clip))
+        .html(fragments::my_clip_row(&clip, None))
         .toast("Clip zurückgezogen.")
         .done()
+}
+
+async fn card(studio: &Studio, clip: &Clip, viewer: &Viewer) -> ApiResult<Markup> {
+    let rejections = clips::rejections(&studio.pool, &[clip.id]).await?;
+    Ok(fragments::clip_card(clip, viewer, rejections.get(&clip.id)))
 }
 
 async fn clip_row(
@@ -290,7 +296,7 @@ async fn clip_row(
     let viewer = read_guard(&studio, &headers, Action::ViewPool).await?;
     let clip = clips::get(&studio.pool, id).await?;
     Reply::new()
-        .html(fragments::clip_card(&clip, &viewer))
+        .html(card(&studio, &clip, &viewer).await?)
         .done()
 }
 
@@ -373,6 +379,24 @@ async fn clip_poster(
 struct ModerateBody {
     rev: i64,
     state: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    from: String,
+}
+
+fn decision<'a>(state: &str, reason: &'a str) -> ApiResult<clips::Decision<'a>> {
+    match state {
+        "ready" => Ok(clips::Decision::Approve),
+        "blocked" if reason.trim().is_empty() => Err(Fail::bad_request(
+            "Bitte schreib kurz, warum der Clip abgelehnt wird.",
+        )),
+        "blocked" if reason.chars().count() > 500 => Err(Fail::bad_request(
+            "Der Grund darf höchstens 500 Zeichen lang sein.",
+        )),
+        "blocked" => Ok(clips::Decision::Reject(reason)),
+        _ => Err(Fail::bad_request("Unbekannter Status.")),
+    }
 }
 
 async fn moderate(
@@ -382,12 +406,18 @@ async fn moderate(
     Json(body): Json<ModerateBody>,
 ) -> Out {
     let viewer = write_guard(&studio, &headers, Action::Moderate, Bucket::Write).await?;
-    let state =
-        ClipState::parse(&body.state).ok_or_else(|| Fail::bad_request("Unbekannter Status."))?;
-    let clip = clips::moderate(&studio.pool, id, body.rev, state, viewer.discord_id()).await?;
+    let decision = decision(&body.state, &body.reason)?;
+    let clip = clips::moderate(&studio.pool, id, body.rev, decision, viewer.discord_id()).await?;
     studio.events.publish("clip", clip.id, clip.revision);
+    if body.from == "queue" {
+        let toast = match decision {
+            clips::Decision::Approve => "Clip freigegeben.",
+            clips::Decision::Reject(_) => "Clip abgelehnt.",
+        };
+        return Reply::new().toast(toast).reload().done();
+    }
     Reply::new()
-        .html(fragments::clip_card(&clip, &viewer))
+        .html(card(&studio, &clip, &viewer).await?)
         .done()
 }
 
@@ -428,7 +458,7 @@ async fn notes(
     .await?;
     studio.events.publish("clip", clip.id, clip.revision);
     Reply::new()
-        .html(fragments::clip_card(&clip, &viewer))
+        .html(card(&studio, &clip, &viewer).await?)
         .toast("Gespeichert.")
         .done()
 }
@@ -439,6 +469,8 @@ struct BulkBody {
     ids: Vec<i64>,
     action: String,
     project_id: Option<i64>,
+    #[serde(default)]
+    reason: String,
 }
 
 async fn bulk(State(studio): State<Shared>, headers: HeaderMap, Json(body): Json<BulkBody>) -> Out {
@@ -448,8 +480,7 @@ async fn bulk(State(studio): State<Shared>, headers: HeaderMap, Json(body): Json
     match body.action.as_str() {
         "ready" | "blocked" => {
             let viewer = write_guard(&studio, &headers, Action::Moderate, Bucket::Write).await?;
-            let state = ClipState::parse(&body.action)
-                .ok_or_else(|| Fail::bad_request("Unbekannte Aktion."))?;
+            let decision = decision(&body.action, &body.reason)?;
             let mut changed = 0;
             for id in &body.ids {
                 let Ok(clip) = clips::get(&studio.pool, *id).await else {
@@ -459,7 +490,7 @@ async fn bulk(State(studio): State<Shared>, headers: HeaderMap, Json(body): Json
                     &studio.pool,
                     clip.id,
                     clip.revision,
-                    state,
+                    decision,
                     viewer.discord_id(),
                 )
                 .await
@@ -578,8 +609,13 @@ async fn set_items(
     studio
         .events
         .publish("project", project.id, project.revision);
+    let exported = projects::exported(&studio.pool, project.id, &items).await?;
+    let step = Step::current(&project, &items, exported, None);
     Reply::new()
-        .html(fragments::project_items(&project, &items, true))
+        .html(maud::html! {
+            (fragments::project_items(&project, &items, true))
+            (steps::step_list(&project, !items.is_empty(), step))
+        })
         .rev(project.revision)
         .done()
 }
@@ -634,7 +670,7 @@ async fn export_zip(
 }
 
 async fn export_stream(studio: &Studio, access: &auth::Access, id: i64) -> ApiResult<Response> {
-    access.require(Action::Export)?;
+    let actor = access.require(Action::Export)?.discord_id();
     let bundle = projects::load_export(&studio.pool, id).await?;
     let root = studio.cfg.storage_root.clone();
     let missing = missing_media(&bundle, &root).await;
@@ -648,8 +684,15 @@ async fn export_stream(studio: &Studio, access: &auth::Access, id: i64) -> ApiRe
     );
     let (mut writer, reader) = tokio::io::duplex(256 * 1024);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+    let pool = studio.pool.clone();
+    let (_, items) = projects::get(&pool, id).await?;
     tokio::spawn(async move {
         let result = export::write_zip(&mut writer, &bundle, root, None).await;
+        if result.is_ok() {
+            if let Err(error) = projects::record_export(&pool, id, &items, actor).await {
+                tracing::warn!(%error, project_id = id, "Clip Studio: Schnittpaket nicht vermerkt");
+            }
+        }
         if let Err(error) = &result {
             tracing::warn!(%error, project_id = id, "Clip Studio: Schnittpaket abgebrochen");
         }

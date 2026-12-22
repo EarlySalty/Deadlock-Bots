@@ -215,7 +215,8 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
         .ok_or(Error::NotFound)?;
     let items = sqlx::query_as(&format!(
         "SELECT i.position, c.id AS clip_id, c.credit_name, c.credit_hidden, c.state, c.duration_ms, c.note,
-                {USABLE_CONSENT} AS consent_active, {usable} AS usable
+                {USABLE_CONSENT} AS consent_active, {usable} AS usable,
+                c.media_path IS NOT NULL AS has_media
            FROM clip_studio.project_items i
            JOIN clip_studio.clips c ON c.id = i.clip_id
           WHERE i.project_id = $1 ORDER BY i.position",
@@ -225,6 +226,38 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
     .fetch_all(pool)
     .await?;
     Ok((project, items))
+}
+
+fn clip_ids(items: &[ProjectItem]) -> serde_json::Value {
+    items.iter().map(|item| item.clip_id).collect()
+}
+
+pub async fn record_export(
+    pool: &PgPool,
+    project_id: i64,
+    items: &[ProjectItem],
+    actor_id: i64,
+) -> Result<()> {
+    audit::record(
+        pool,
+        Some(actor_id),
+        "project_exported",
+        &format!("project:{project_id}"),
+        &serde_json::json!({ "clip_ids": clip_ids(items) }),
+    )
+    .await
+}
+
+pub async fn exported(pool: &PgPool, project_id: i64, items: &[ProjectItem]) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clip_studio.audit
+                        WHERE action = 'project_exported' AND target = $1
+                          AND detail->'clip_ids' = $2::text::jsonb)",
+    )
+    .bind(format!("project:{project_id}"))
+    .bind(clip_ids(items).to_string())
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn list(pool: &PgPool, guild_id: i64, before_id: Option<i64>) -> Result<Page<Project>> {

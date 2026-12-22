@@ -16,12 +16,14 @@
   function swap(html) {
     const tpl = document.createElement('template')
     tpl.innerHTML = html.trim()
-    const next = tpl.content.firstElementChild
-    if (!next || !next.id) return null
-    const current = document.getElementById(next.id)
-    if (!current) return null
-    current.replaceWith(next)
-    return next
+    let first = null
+    for (const next of Array.from(tpl.content.children)) {
+      const current = next.id && document.getElementById(next.id)
+      if (!current) continue
+      current.replaceWith(next)
+      first = first || next
+    }
+    return first
   }
 
   async function call(method, url, body) {
@@ -75,7 +77,7 @@
   function collect(form, submitter) {
     const out = {}
     for (const el of form.elements) {
-      if (!el.name || el.disabled || el.type === 'file') continue
+      if (!el.name || el.matches(':disabled') || el.type === 'file') continue
       if ((el.type === 'submit' || el.tagName === 'BUTTON') && el !== submitter) continue
       const list = el.name.endsWith('[]')
       const key = list ? el.name.slice(0, -2) : el.name
@@ -211,7 +213,7 @@
     const input = form.querySelector('input[type=file]:not([data-extra-upload])')
     const file = input && input.files && input.files[0]
     if (!file) return
-    const button = form.querySelector('button')
+    const button = form.querySelector('button:not([type=button])')
     const progress = form.querySelector('progress')
     button.disabled = true
     progress.hidden = false
@@ -243,16 +245,58 @@
     }
   }
 
+  function wantsUpload(form) {
+    if (!form.dataset.upload) return false
+    return !('choice' in form.dataset) || form.elements.source.value === 'file'
+  }
+
   document.addEventListener('submit', (event) => {
     const form = event.target
-    if (form.dataset.api) {
-      event.preventDefault()
-      submitApi(form, event.submitter)
-    } else if (form.dataset.upload) {
+    if (wantsUpload(form)) {
       event.preventDefault()
       submitUpload(form)
+    } else if (form.dataset.api) {
+      event.preventDefault()
+      submitApi(form, event.submitter)
     }
   })
+
+  const choiceForm = document.querySelector('form[data-choice]')
+
+  function syncChoice() {
+    choiceForm.querySelectorAll('[data-choice-for]').forEach((group) => {
+      const active = group.dataset.choiceFor === choiceForm.elements.source.value
+      group.hidden = !active
+      group.disabled = !active
+    })
+  }
+
+  if (choiceForm) {
+    choiceForm.addEventListener('change', syncChoice)
+    choiceForm.addEventListener('reset', () => setTimeout(syncChoice))
+    window.addEventListener('pageshow', syncChoice)
+    syncChoice()
+  }
+
+  document.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-copy]')
+    const field = button && document.getElementById(button.dataset.copy)
+    if (!field) return
+    try {
+      await navigator.clipboard.writeText(field.value)
+      toast('Link kopiert.')
+    } catch (_) {
+      field.select()
+      toast('Kopieren hat nicht geklappt. Der Link ist markiert.', true)
+    }
+  })
+
+  document.addEventListener('toggle', (event) => {
+    const box = event.target
+    if (!box.open || !box.matches('.ccs-reject')) return
+    const reason = box.querySelector('textarea')
+    if (reason) reason.focus({ preventScroll: true })
+  }, true)
 
   document.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-move]')
@@ -330,4 +374,8 @@
     }
   } catch (_) {}
   updateBulk()
+
+  const tabs = document.querySelector('.ccs-nav')
+  const current = tabs?.querySelector('[aria-current="page"]')
+  if (current) tabs.scrollLeft = current.offsetLeft - (tabs.clientWidth - current.offsetWidth) / 2
 })()

@@ -1,10 +1,11 @@
 use super::{audit, cas_miss, outbox, page};
 use crate::model::{
     outbox_kind, BroadcasterClip, BroadcasterPage, Clip, ClipCursor, ClipState, ClipUsage,
-    MediaFacts, NewClip, Page, PoolFilter, SubjectKind,
+    MediaFacts, NewClip, Page, PoolCounts, PoolFilter, Rejection, SubjectKind,
 };
 use crate::{privacy, Error, Result, PAGE_SIZE};
 use sqlx::PgPool;
+use std::collections::HashMap;
 
 const COLUMNS: &str = "id, guild_id, source_kind, source_url, external_id, creator_discord_id,
     broadcaster_id, credit_name, credit_hidden, profile_url, consent_id, state, width, height, duration_ms,
@@ -113,20 +114,47 @@ pub async fn set_media(
     Ok(clip)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Decision<'a> {
+    Approve,
+    Reject(&'a str),
+}
+
+impl Decision<'_> {
+    fn record(self) -> Result<(ClipState, serde_json::Value)> {
+        match self {
+            Self::Approve => {
+                let state = ClipState::Ready;
+                Ok((state, serde_json::json!({ "state": state.as_str() })))
+            }
+            Self::Reject(reason) => {
+                let reason = reason.trim();
+                if reason.is_empty() {
+                    return Err(Error::Invalid("a rejection needs a reason"));
+                }
+                let state = ClipState::Blocked;
+                Ok((
+                    state,
+                    serde_json::json!({ "state": state.as_str(), "reason": reason }),
+                ))
+            }
+        }
+    }
+}
+
 pub async fn moderate(
     pool: &PgPool,
     id: i64,
     expected_revision: i64,
-    state: ClipState,
+    decision: Decision<'_>,
     actor_id: i64,
 ) -> Result<Clip> {
-    if !matches!(state, ClipState::Ready | ClipState::Blocked) {
-        return Err(Error::Invalid("moderation sets ready or blocked"));
-    }
+    let (state, detail) = decision.record()?;
     let mut tx = pool.begin().await?;
     let sql = format!(
         "UPDATE clip_studio.clips SET state = $3, revision = revision + 1
           WHERE id = $1 AND revision = $2 AND state IN ('ready', 'blocked', 'quarantine')
+            AND ($3 <> 'ready' OR media_path IS NOT NULL)
           RETURNING {COLUMNS}"
     );
     let row: Option<Clip> = sqlx::query_as(&sql)
@@ -147,7 +175,7 @@ pub async fn moderate(
         Some(actor_id),
         "clip_moderated",
         &format!("clip:{id}"),
-        &serde_json::json!({ "state": state.as_str() }),
+        &detail,
     )
     .await?;
     tx.commit().await?;
@@ -250,6 +278,56 @@ pub async fn list_pool(pool: &PgPool, guild_id: i64, filter: &PoolFilter) -> Res
         .fetch_all(pool)
         .await?;
     Ok(page(rows, |clip: &Clip| clip.id))
+}
+
+pub async fn pool_counts(pool: &PgPool, guild_id: i64) -> Result<PoolCounts> {
+    Ok(sqlx::query_as(
+        "SELECT count(*) AS total, count(*) FILTER (WHERE state = 'quarantine') AS waiting
+           FROM clip_studio.clips WHERE guild_id = $1 AND state <> 'erased'",
+    )
+    .bind(guild_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn list_waiting(pool: &PgPool, guild_id: i64, limit: i64) -> Result<Vec<Clip>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM clip_studio.clips
+          WHERE guild_id = $1 AND state = 'quarantine'
+          ORDER BY submitted_at, id LIMIT $2"
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(guild_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
+}
+
+pub async fn rejections(pool: &PgPool, clip_ids: &[i64]) -> Result<HashMap<i64, Rejection>> {
+    let rows: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT c.id, a.reason, a.automatic
+           FROM clip_studio.clips c
+          CROSS JOIN LATERAL (
+                SELECT detail->>'reason' AS reason, action = 'clip_rejected' AS automatic
+                  FROM clip_studio.audit
+                 WHERE target = 'clip:' || c.id AND action IN ('clip_rejected', 'clip_moderated')
+                 ORDER BY id DESC LIMIT 1) a
+          WHERE c.id = ANY($1) AND c.state = 'blocked' AND a.reason IS NOT NULL",
+    )
+    .bind(clip_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, reason, automatic)| {
+            let rejection = if automatic {
+                Rejection::Automatic(reason)
+            } else {
+                Rejection::Team(reason)
+            };
+            (id, rejection)
+        })
+        .collect())
 }
 
 pub async fn list_by_creator(

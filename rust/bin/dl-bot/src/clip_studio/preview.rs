@@ -11,9 +11,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use dl_clip_studio::model::{
-    failure_code, outbox_kind, ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind,
+    failure_code, outbox_kind, ClipState, MediaFacts, NewClip, Publication, SettingsPatch,
+    SourceKind,
 };
-use dl_clip_studio::store::{clips, projects, publications, settings};
+use dl_clip_studio::store::clips::{self, Decision};
+use dl_clip_studio::store::{projects, publications, settings};
 use dl_clip_studio::{consent, voting};
 use dl_discord::DiscordAdapter;
 use serde_json::json;
@@ -62,8 +64,28 @@ fn session_key_from(configured: Option<std::ffi::OsString>) -> anyhow::Result<Ve
         .context("CCS_PREVIEW_SESSION_KEY ungültig")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Empty,
+    OneWaiting,
+    Full,
+}
+
+impl Scenario {
+    fn parse(value: Option<&str>) -> anyhow::Result<Self> {
+        match value {
+            None | Some("full") => Ok(Self::Full),
+            Some("empty") => Ok(Self::Empty),
+            Some("one-waiting") => Ok(Self::OneWaiting),
+            Some(other) => bail!("--scenario {other} ungültig: empty, one-waiting oder full"),
+        }
+    }
+}
+
 struct Options {
     port: u16,
+    scenario: Scenario,
+    publishing: bool,
     brand: PathBuf,
     pg_bin: PathBuf,
 }
@@ -81,6 +103,8 @@ fn options() -> anyhow::Result<Options> {
             .context("--port fehlt")?
             .parse()
             .context("--port ungültig")?,
+        scenario: Scenario::parse(value("--scenario").as_deref())?,
+        publishing: args.iter().any(|arg| arg == "--publishing"),
         brand: value("--brand").context("--brand fehlt")?.into(),
         pg_bin: value("--pg-bin")
             .unwrap_or_else(|| "/usr/lib/postgresql/16/bin".into())
@@ -279,7 +303,7 @@ async fn clip(
     Ok(clip_id)
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<()> {
+async fn configure(pool: &PgPool) -> anyhow::Result<String> {
     let guild = id(GUILD);
     let current = settings::ensure(pool, guild).await?;
     let license = current
@@ -300,34 +324,137 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
         enabled: true,
     };
     settings::update(pool, guild, current.revision, &patch, id(OWNER)).await?;
+    Ok(license)
+}
+
+async fn seed(pool: &PgPool, scenario: Scenario) -> anyhow::Result<()> {
+    let license = configure(pool).await?;
+    match scenario {
+        Scenario::Empty => Ok(()),
+        Scenario::OneWaiting => {
+            clip(
+                pool,
+                MEMBER,
+                "riskanter-sprung",
+                ClipState::Quarantine,
+                &license,
+            )
+            .await?;
+            Ok(())
+        }
+        Scenario::Full => seed_full(pool, &license).await,
+    }
+}
+
+async fn decided_clips(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    let refused = clip(pool, MEMBER, "stummer-clip", ClipState::Quarantine, license).await?;
+    let current = clips::get(pool, refused).await?;
+    let reason = "Der Ton fehlt ab der Hälfte. Lade den Clip bitte noch einmal mit Ton hoch.";
+    clips::moderate(
+        pool,
+        refused,
+        current.revision,
+        Decision::Reject(reason),
+        id(MODERATOR),
+    )
+    .await?;
+    let broken = clip(pool, MEMBER, "zu-klein", ClipState::Processing, license).await?;
+    clips::reject_processing(pool, broken, 1, "below_720p").await?;
+    let withdrawn = clip(pool, MEMBER, "doch-nicht", ClipState::Ready, license).await?;
+    clips::withdraw(pool, withdrawn, id(MEMBER)).await?;
+    for (creator, name) in [
+        (CUTTER, "dreifach-kill"),
+        (MODERATOR, "rettung-in-letzter-sekunde"),
+        (MEMBER, "zipline-ambush"),
+    ] {
+        clip(pool, creator, name, ClipState::Quarantine, license).await?;
+    }
+    Ok(())
+}
+
+async fn finished_project(pool: &PgPool, title: &str, license: &str) -> anyhow::Result<(i64, i64)> {
+    let owner = id(OWNER);
+    let mut chosen = Vec::new();
+    for (creator, part) in [(MEMBER, "a"), (CUTTER, "b")] {
+        let name = format!("{}-{part}", title.to_lowercase().replace(' ', "-"));
+        chosen.push(clip(pool, creator, &name, ClipState::Ready, license).await?);
+    }
+    let project = projects::create(pool, id(GUILD), title, None, owner).await?;
+    let project = projects::set_items(pool, project.id, project.revision, &chosen).await?;
+    let project = projects::complete(pool, project.id, project.revision, owner).await?;
+    Ok((project.id, project.revision))
+}
+
+async fn publication_in(
+    pool: &PgPool,
+    title: &str,
+    license: &str,
+    steps: usize,
+) -> anyhow::Result<Publication> {
+    let (project, revision) = finished_project(pool, title, license).await?;
+    let final_path = format!("final/{project}.mp4");
+    let video_id = format!("preview-{project}");
+    let mut publication =
+        publications::create(pool, project, revision, &final_path, id(OWNER)).await?;
+    if steps > 0 {
+        publication =
+            publications::set_uploaded(pool, publication.id, publication.revision, &video_id)
+                .await?;
+    }
+    if steps > 1 {
+        let at = Utc::now() + chrono::Duration::days(2);
+        publication =
+            publications::schedule(pool, publication.id, publication.revision, at).await?;
+    }
+    if steps > 2 {
+        publication =
+            publications::begin_public(pool, publication.id, publication.revision).await?;
+    }
+    Ok(publication)
+}
+
+async fn publication_states(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    finished_project(pool, "Fertig geschnitten", license).await?;
+    for (steps, title) in [
+        "Upload läuft",
+        "Privat bei YouTube",
+        "Fest geplant",
+        "Geht online",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        publication_in(pool, title, license, steps).await?;
+    }
+    let failed = publication_in(pool, "Upload fehlgeschlagen", license, 0).await?;
+    publications::mark_failed(pool, failed.id, failed.revision, "upload_failed").await?;
+    Ok(())
+}
+
+async fn seed_full(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    let guild = id(GUILD);
+    publication_states(pool, license).await?;
     let mut voted = Vec::new();
     for (creator, name) in [
         (MEMBER, "hakenwurf-mitte"),
         (CUTTER, "ult-über-drei"),
         (MODERATOR, "seelen-klau"),
     ] {
-        voted.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+        voted.push(clip(pool, creator, name, ClipState::Ready, license).await?);
     }
     let mut open = Vec::new();
     for (creator, name) in [(MEMBER, "verteidigung-patron"), (CUTTER, "flanke-links")] {
-        open.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+        open.push(clip(pool, creator, name, ClipState::Ready, license).await?);
     }
     clip(
         pool,
         MEMBER,
         "riskanter-sprung",
         ClipState::Quarantine,
-        &license,
+        license,
     )
     .await?;
-    clip(
-        pool,
-        MEMBER,
-        "neuer-upload",
-        ClipState::Processing,
-        &license,
-    )
-    .await?;
+    clip(pool, MEMBER, "neuer-upload", ClipState::Processing, license).await?;
     let owner = id(OWNER);
     let project =
         projects::create(pool, guild, "Woche 49", Some("Top-Clips der Woche"), owner).await?;
@@ -353,7 +480,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
     let next = projects::create(pool, guild, "Woche 50", Some("Entwurf"), owner).await?;
     projects::set_items(pool, next.id, next.revision, &open).await?;
     failed_jobs(pool, publication.id, open[0]).await?;
-    closed_vote(pool, &license).await
+    closed_vote(pool, license).await?;
+    decided_clips(pool, license).await
 }
 
 async fn failed_jobs(pool: &PgPool, publication_id: i64, clip_id: i64) -> anyhow::Result<()> {
@@ -417,7 +545,7 @@ async fn closed_vote(pool: &PgPool, license: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn config(port: u16, storage_root: PathBuf) -> Config {
+fn config(port: u16, publishing: bool, storage_root: PathBuf) -> Config {
     Config {
         guild_id: GUILD,
         bind: SocketAddr::from(([127, 0, 0, 1], port)),
@@ -429,7 +557,7 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
         ytdlp_path: PathBuf::from("/nonexistent/yt-dlp"),
         ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
         ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
-        tb_api_base: None,
+        tb_api_base: publishing.then(|| "http://127.0.0.1:9".into()),
         tb_dashboard_url: None,
         broker_base: "http://127.0.0.1:9".into(),
         probe_timeout: seconds(None, DEFAULT_PROBE_TIMEOUT_SECS),
@@ -443,6 +571,28 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
     }
 }
 
+async fn sample_media(storage_root: &Path, clip_id: i64, media_path: &str) -> anyhow::Result<()> {
+    let video = storage_root.join(media_path);
+    let poster = storage_root.join("posters").join(format!("{clip_id}.jpg"));
+    let picture = format!(
+        "testsrc2=size=640x360:rate=10:duration=2,hue=h={}",
+        (clip_id * 47) % 360
+    );
+    let drawn = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&video)
+        .args(["-frames:v", "1"])
+        .arg(&poster)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await;
+    if !drawn.is_ok_and(|status| status.success()) {
+        tokio::fs::write(&video, b"ccs-preview").await?;
+    }
+    Ok(())
+}
+
 async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Result<Studio> {
     let guild = i64::try_from(cfg.guild_id)?;
     let current = settings::ensure(&pool, guild).await?;
@@ -450,12 +600,12 @@ async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Resu
     for dir in ["clips", "posters", "finals", "incoming", "work"] {
         tokio::fs::create_dir_all(cfg.storage_root.join(dir)).await?;
     }
-    let media: Vec<String> =
-        sqlx::query_scalar("SELECT media_path FROM clip_studio.clips WHERE media_path IS NOT NULL")
+    let media: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, media_path FROM clip_studio.clips WHERE media_path IS NOT NULL")
             .fetch_all(&pool)
             .await?;
-    for path in media {
-        tokio::fs::write(cfg.storage_root.join(path), b"ccs-preview").await?;
+    for (clip_id, path) in media {
+        sample_media(&cfg.storage_root, clip_id, &path).await?;
     }
     Ok(Studio {
         pool,
@@ -497,8 +647,14 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
     let db = dl_central_db::testing::test_pool_with_options(cluster.options())
         .await
         .context("Vorschau-Datenbank")?;
-    seed(db.pool()).await.context("Vorschau-Daten")?;
-    let cfg = config(options.port, cluster.dir.join("storage"));
+    seed(db.pool(), options.scenario)
+        .await
+        .context("Vorschau-Daten")?;
+    let cfg = config(
+        options.port,
+        options.publishing,
+        cluster.dir.join("storage"),
+    );
     let shared = Arc::new(studio(db.pool().clone(), cfg, session_key).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)

@@ -1,5 +1,7 @@
 pub mod fragments;
 mod member;
+mod queue;
+pub mod steps;
 mod studio;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
@@ -126,7 +128,7 @@ pub fn empty_state(
     icon_name: &str,
     title: &str,
     text: &str,
-    next: &str,
+    next: impl maud::Render,
 ) -> Markup {
     html! {
         section class="ccs-empty-card" {

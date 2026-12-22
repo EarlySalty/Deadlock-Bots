@@ -265,6 +265,12 @@ async fn has_rows(tx: &mut Transaction<'_, Postgres>, subjects: &Subjects) -> Re
     .await?)
 }
 
+pub async fn has_data(pool: &PgPool, discord_id: i64) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let subjects = subjects(&mut tx, discord_id).await?;
+    has_rows(&mut tx, &subjects).await
+}
+
 async fn count(tx: &mut Transaction<'_, Postgres>, sql: &str, subjects: &Subjects) -> Result<i64> {
     let done = sqlx::query(sql)
         .bind(subjects.discord_id)
@@ -276,6 +282,13 @@ async fn count(tx: &mut Transaction<'_, Postgres>, sql: &str, subjects: &Subject
 }
 
 const ERASE_STEPS: &[(&str, &str)] = &[
+    (
+        "clip_studio.audit.reasons_removed",
+        "UPDATE clip_studio.audit SET detail = detail - 'reason'
+          WHERE action = 'clip_moderated' AND detail ? 'reason'
+            AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
+                            WHERE creator_discord_id = $1 OR broadcaster_id = ANY($2))",
+    ),
     (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
@@ -408,7 +421,12 @@ fn export_queries() -> [(&'static str, String); 6] {
                           'source_url', c.source_url, 'external_id', c.external_id,
                           'credit_name', c.credit_name, 'credit_hidden', c.credit_hidden,
                           'profile_url', c.profile_url, 'consent_id', c.consent_id,
-                          'note', c.note, 'tags', c.tags)
+                          'note', c.note, 'tags', c.tags,
+                          'rejection_reason', CASE WHEN c.state = 'blocked' THEN
+                              (SELECT a.detail->>'reason' FROM clip_studio.audit a
+                                WHERE a.target = 'clip:' || c.id
+                                  AND a.action IN ('clip_rejected', 'clip_moderated')
+                                ORDER BY a.id DESC LIMIT 1) END)
                      WHEN c.source_kind = 'twitch' THEN jsonb_build_object(
                           'relation', 'broadcaster', 'source_url', c.source_url,
                           'external_id', c.external_id)
@@ -493,6 +511,14 @@ pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, V
 }
 
 const REPLAY_STEPS: &[(&str, &str)] = &[
+    (
+        "clip_studio.audit.reasons_removed",
+        "UPDATE clip_studio.audit SET detail = detail - 'reason'
+          WHERE action = 'clip_moderated' AND detail ? 'reason'
+            AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
+                            WHERE (creator_discord_id = $1 OR broadcaster_id = $2)
+                              AND submitted_at <= $4)",
+    ),
     (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,

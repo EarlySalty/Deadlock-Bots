@@ -272,6 +272,18 @@ pub struct PoolFilter {
     pub before_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct PoolCounts {
+    pub total: i64,
+    pub waiting: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    Automatic(String),
+    Team(String),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Page<T> {
     pub rows: Vec<T>,
@@ -303,6 +315,7 @@ pub struct ProjectItem {
     pub note: Option<String>,
     pub consent_active: bool,
     pub usable: bool,
+    pub has_media: bool,
 }
 
 impl ProjectItem {

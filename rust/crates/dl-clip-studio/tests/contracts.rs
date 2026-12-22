@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use dl_central_db::testing::{test_pool, TestDb};
-use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind};
+use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, Rejection, SettingsPatch, SourceKind};
+use dl_clip_studio::store::clips::Decision;
 use dl_clip_studio::store::{clips, projects, publications, settings};
 use dl_clip_studio::{consent, export, privacy, voting, Error};
 use sqlx::PgPool;
@@ -288,4 +289,44 @@ async fn erasure_contract() {
 
     let mut tx = pool.begin().await.expect("tx");
     assert!(privacy::erase(&mut tx, 499).await.expect("noop").is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn rejection_reason_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip_id = ready_clip(pool, 601, "abgelehnt", "601.mp4").await;
+    let revision = clips::get(pool, clip_id).await.expect("clip").revision;
+    for empty in ["", "  \n "] {
+        assert!(matches!(
+            clips::moderate(pool, clip_id, revision, Decision::Reject(empty), OWNER).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    let untouched = clips::get(pool, clip_id).await.expect("clip");
+    assert_eq!(
+        (untouched.state.as_str(), untouched.revision),
+        ("ready", revision)
+    );
+
+    let reason = "Der Ton fehlt.";
+    clips::moderate(pool, clip_id, revision, Decision::Reject(reason), OWNER)
+        .await
+        .expect("reject");
+    let found = clips::rejections(pool, &[clip_id])
+        .await
+        .expect("rejections");
+    assert_eq!(found.get(&clip_id), Some(&Rejection::Team(reason.into())));
+
+    let mut tx = pool.begin().await.expect("tx");
+    privacy::erase(&mut tx, 601).await.expect("erase");
+    tx.commit().await.expect("commit");
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM clip_studio.audit WHERE detail->>'reason' = $1")
+            .bind(reason)
+            .fetch_one(pool)
+            .await
+            .expect("audit");
+    assert_eq!(left, 0);
 }
