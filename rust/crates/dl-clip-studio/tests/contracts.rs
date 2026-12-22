@@ -399,6 +399,80 @@ async fn reasons_leave_with_the_clip_contract() {
     assert_eq!(decisions, 2);
 }
 
+async fn wait_for_blocked_erasure(pool: &PgPool) {
+    for _ in 0..200 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                            WHERE datname = current_database() AND wait_event_type = 'Lock'
+                              AND query LIKE 'UPDATE clip_studio.clips SET state = ''erased''%')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the erasure never waited for the decision");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn reason_saved_during_an_erasure_is_removed_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip_id = ready_clip(pool, 631, "gleichzeitig", "631.mp4").await;
+    let mut decision = pool.begin().await.expect("tx");
+    sqlx::query(
+        "UPDATE clip_studio.clips SET state = 'blocked', revision = revision + 1 WHERE id = $1",
+    )
+    .bind(clip_id)
+    .execute(&mut *decision)
+    .await
+    .expect("decision");
+    audit::record(
+        &mut *decision,
+        Some(OWNER),
+        "clip_moderated",
+        &format!("clip:{clip_id}"),
+        &serde_json::json!({ "state": "blocked", "reason": "Absage 631" }),
+    )
+    .await
+    .expect("audit");
+    let erasure = tokio::spawn({
+        let pool = pool.clone();
+        async move { erase(&pool, 631).await }
+    });
+    wait_for_blocked_erasure(pool).await;
+    decision.commit().await.expect("commit");
+    erasure.await.expect("erasure");
+    assert_eq!(audit_rows_with(pool, "Absage 631").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn replayed_erasure_removes_a_restored_reason_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    ready_clip(pool, 632, "vorher", "632.mp4").await;
+    erase(pool, 632).await;
+    let restored = ready_clip(pool, 632, "backup", "632-backup.mp4").await;
+    reject(pool, restored, "Absage 632").await;
+    sqlx::query(
+        "UPDATE clip_studio.clips SET submitted_at = now() - interval '1 day' WHERE id = $1",
+    )
+    .bind(restored)
+    .execute(pool)
+    .await
+    .expect("restored date");
+    assert_eq!(audit_rows_with(pool, "Absage 632").await, 1);
+    privacy::replay_erasures(pool).await.expect("replay");
+    let state = clips::get(pool, restored).await.expect("clip").state;
+    assert_eq!(state, ClipState::Erased.as_str());
+    assert_eq!(audit_rows_with(pool, "Absage 632").await, 0);
+}
+
 #[tokio::test]
 #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
 async fn every_stored_reason_is_exported_and_erased_contract() {

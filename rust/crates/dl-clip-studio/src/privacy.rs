@@ -282,14 +282,14 @@ async fn count(tx: &mut Transaction<'_, Postgres>, sql: &str, subjects: &Subject
     Ok(i64::try_from(done.rows_affected()).unwrap_or(i64::MAX))
 }
 
+const REMOVE_REASONS: (&str, &str) = (
+    "clip_studio.audit.reasons_removed",
+    "UPDATE clip_studio.audit SET detail = detail - 'reason'
+      WHERE detail ? 'reason'
+        AND target IN (SELECT 'clip:' || id FROM clip_studio.clips WHERE state = 'erased')",
+);
+
 const ERASE_STEPS: &[(&str, &str)] = &[
-    (
-        "clip_studio.audit.reasons_removed",
-        "UPDATE clip_studio.audit SET detail = detail - 'reason'
-          WHERE detail ? 'reason'
-            AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
-                            WHERE creator_discord_id = $1 OR broadcaster_id = ANY($2))",
-    ),
     (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
@@ -298,6 +298,7 @@ const ERASE_STEPS: &[(&str, &str)] = &[
              media_delete_after = now(), revision = revision + 1
           WHERE (creator_discord_id = $1 OR broadcaster_id = ANY($2))",
     ),
+    REMOVE_REASONS,
     (
         "clip_studio.publication_items.redacted",
         "UPDATE clip_studio.publication_items SET creator_discord_id = NULL,
@@ -515,14 +516,6 @@ pub async fn export(pool: &PgPool, discord_id: i64) -> Result<BTreeMap<String, V
 
 const REPLAY_STEPS: &[(&str, &str)] = &[
     (
-        "clip_studio.audit.reasons_removed",
-        "UPDATE clip_studio.audit SET detail = detail - 'reason'
-          WHERE detail ? 'reason'
-            AND target IN (SELECT 'clip:' || id FROM clip_studio.clips
-                            WHERE (creator_discord_id = $1 OR broadcaster_id = $2)
-                              AND submitted_at <= $4)",
-    ),
-    (
         "clip_studio.clips.erased",
         "UPDATE clip_studio.clips SET state = 'erased', creator_discord_id = NULL,
              broadcaster_id = NULL, source_url = NULL, external_id = NULL, title = NULL,
@@ -530,6 +523,7 @@ const REPLAY_STEPS: &[(&str, &str)] = &[
              media_delete_after = now(), revision = revision + 1
           WHERE (creator_discord_id = $1 OR broadcaster_id = $2) AND submitted_at <= $4",
     ),
+    REMOVE_REASONS,
     (
         "clip_studio.publication_items.redacted",
         "UPDATE clip_studio.publication_items i SET creator_discord_id = NULL,
