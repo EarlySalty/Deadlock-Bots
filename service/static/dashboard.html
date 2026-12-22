@@ -4123,7 +4123,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (response.status === 401) { authReady = null; csrfToken = ''; throw httpError(response.status, 'Bitte melde dich erneut mit Discord an.'); }
             if (response.status === 403) throw httpError(response.status, 'Für diese Aktion fehlt die Berechtigung oder die Sitzung ist abgelaufen. Bitte erneut anmelden.');
             const text = await response.text();
-            throw httpError(response.status, text || response.statusText);
+            const serverFault = response.status >= 500 && response.status !== 503;
+            throw httpError(response.status, serverFault ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.' : text || response.statusText);
         }
         const data = await response.json();
         if (trackAgentFailure) clearAgentRejection(failureKey);
