@@ -16,7 +16,7 @@ fn dynamic_dashboard_html_is_escaped() {
     );
 
     for escaped_sink in [
-        "${esc(r.invite_code ?? \"?\")}",
+        "${esc(r.invite_code)}",
         "${esc(data.error ?? \"unbekannter Fehler\")}",
         "${esc(r.file)}",
         "${esc(importKindLabel(r.import_kind))}",
@@ -27,7 +27,7 @@ fn dynamic_dashboard_html_is_escaped() {
 
     for escaped_sink in [
         "${esc(formatDate(entry.occurred_at))}",
-        "${esc(entry.action_name)}",
+        "${esc(actionLabel(entry))}",
         "${esc(displayId(entry.actor))}",
         "${esc(displayId(entry.target))}",
         "${esc(formatDetails(entry.changes, entry.options))}",
