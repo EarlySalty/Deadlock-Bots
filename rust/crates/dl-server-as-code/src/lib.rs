@@ -23,8 +23,8 @@ pub use db::{
     persist_diff_preview, DiffPreview,
 };
 pub use diff::{
-    diff_models, diff_models_with_options, BlockedDiff, DiffAction, DiffChange, DiffOptions,
-    FieldDiff, FilterReason, ServerDiff,
+    diff_models, diff_models_with_options, effective_channel_permissions, BlockedDiff, DiffAction,
+    DiffChange, DiffOptions, FieldDiff, FilterReason, ServerDiff,
 };
 pub use drift::{detect_and_record_drift, AutoRevertRule, DriftRecord};
 pub use import::{import_live_guild_snapshot, SnapshotImportReport};

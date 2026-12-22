@@ -1,12 +1,14 @@
 #![allow(clippy::result_large_err)]
 
 pub(crate) mod faq_publish;
+pub(crate) mod publish_check;
 pub(crate) mod rang_guide_publish;
 pub(crate) mod regelwerk_publish;
 pub(crate) mod support_publish;
 mod twitch_link;
 pub(crate) mod voice_ux_publish;
 mod welcome_publish;
+mod welcome_team;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -41,7 +43,8 @@ pub use faq_publish::FaqPublishOutput;
 pub use rang_guide_publish::RangGuidePublishOutput;
 pub use support_publish::SupportPublishOutput;
 pub use voice_ux_publish::VoiceUxPublishOutput as RouterApplyOutput;
-pub use welcome_publish::{WelcomePublishOutput, WelcomeTeamMember};
+pub use welcome_publish::WelcomePublishOutput;
+use welcome_team::WelcomeTeamMember;
 
 pub const GUILD_ID: u64 = dl_server_as_code::DEFAULT_GUILD_ID;
 pub const PORT: u16 = 8901;
@@ -1779,14 +1782,14 @@ impl ServerSyncService {
             .load_serversync_kv_prefix("welcome_message_id_")
             .await?;
         let mut ids = BTreeMap::new();
-        for section in welcome_publish::welcome_sections() {
+        for section_id in welcome_publish::welcome_stored_section_ids() {
             let mut by_index = BTreeMap::<usize, u64>::new();
-            let legacy_key = welcome_publish::welcome_legacy_message_id_key(section.id);
+            let legacy_key = welcome_publish::welcome_legacy_message_id_key(section_id);
             if let Some(raw) = indexed.get(&legacy_key) {
                 by_index.insert(0, parse_stored_discord_id(&legacy_key, raw)?);
             }
 
-            let prefix = welcome_publish::welcome_message_id_key_prefix(section.id);
+            let prefix = welcome_publish::welcome_message_id_key_prefix(section_id);
             for (key, raw) in indexed
                 .iter()
                 .filter(|(key, _)| key.starts_with(prefix.as_str()))
@@ -1797,40 +1800,25 @@ impl ServerSyncService {
                 by_index.insert(message_index, parse_stored_discord_id(key, raw)?);
             }
             if !by_index.is_empty() {
-                ids.insert(section.id.to_string(), by_index.into_values().collect());
+                ids.insert((*section_id).to_string(), by_index.into_values().collect());
             }
         }
         Ok(ids)
     }
 
-    async fn store_welcome_message_id(
-        &self,
-        section_id: &str,
-        message_index: usize,
-        message_id: u64,
-    ) -> ServerSyncResult<()> {
+    async fn store_welcome_message_id(&self, message_id: u64) -> ServerSyncResult<()> {
         self.store_serversync_kv(
-            &welcome_publish::welcome_message_id_key(section_id, message_index),
+            &welcome_publish::welcome_message_id_key(welcome_publish::WELCOME_MESSAGE_SECTION, 0),
             &stored_discord_id(message_id),
         )
-        .await?;
-        if message_index == 0 {
-            self.delete_serversync_kv(&welcome_publish::welcome_legacy_message_id_key(section_id))
-                .await?;
-        }
-        Ok(())
+        .await
     }
 
-    async fn clear_welcome_message_id_keys(
-        &self,
-        _stored_message_ids: &BTreeMap<String, Vec<u64>>,
-    ) -> ServerSyncResult<()> {
+    async fn clear_welcome_message_id_keys(&self, keep: Option<&str>) -> ServerSyncResult<()> {
         let keys = self
             .load_serversync_kv_prefix("welcome_message_id_")
-            .await?
-            .into_keys()
-            .collect::<Vec<_>>();
-        for key in keys {
+            .await?;
+        for key in keys.into_keys().filter(|key| Some(key.as_str()) != keep) {
             self.delete_serversync_kv(&key).await?;
         }
         Ok(())
@@ -2867,17 +2855,8 @@ impl ServerSyncService {
     async fn delete_welcome_messages(
         &self,
         channel_id: u64,
-        stored_message_ids: &BTreeMap<String, Vec<u64>>,
-        discovered_message_ids: &BTreeMap<String, Vec<u64>>,
+        message_ids: &[u64],
     ) -> ServerSyncResult<Vec<u64>> {
-        let mut message_ids = stored_message_ids
-            .values()
-            .chain(discovered_message_ids.values())
-            .flat_map(|ids| ids.iter().copied())
-            .collect::<Vec<_>>();
-        message_ids.sort_unstable();
-        message_ids.dedup();
-
         let mut deleted = Vec::new();
         for message_id in message_ids {
             if self
@@ -2886,10 +2865,58 @@ impl ServerSyncService {
                 )
                 .await?
             {
-                deleted.push(message_id);
+                deleted.push(*message_id);
             }
         }
         Ok(deleted)
+    }
+
+    async fn publish_welcome_message(
+        &self,
+        output: &mut WelcomePublishOutput,
+        known_message_ids: &[u64],
+    ) -> ServerSyncResult<()> {
+        let (action, message_id) = if known_message_ids.is_empty() {
+            let message_id = self
+                .post_welcome_message(output.channel_id, &output.payload)
+                .await?;
+            ("posted", message_id)
+        } else {
+            let message_id = self
+                .edit_first_welcome_message(output, known_message_ids)
+                .await?;
+            ("edited", message_id)
+        };
+        self.store_welcome_message_id(message_id).await?;
+        output.settle(action, Some(message_id), known_message_ids);
+        output.deleted_message_ids = self
+            .delete_welcome_messages(output.channel_id, &output.surplus_message_ids)
+            .await?;
+        let current_key =
+            welcome_publish::welcome_message_id_key(welcome_publish::WELCOME_MESSAGE_SECTION, 0);
+        self.clear_welcome_message_id_keys(Some(&current_key))
+            .await?;
+        self.store_welcome_payload_format().await
+    }
+
+    async fn edit_first_welcome_message(
+        &self,
+        output: &WelcomePublishOutput,
+        known_message_ids: &[u64],
+    ) -> ServerSyncResult<u64> {
+        for message_id in known_message_ids {
+            if let Some(edited) = self
+                .edit_welcome_message(output.channel_id, *message_id, &output.payload)
+                .await?
+            {
+                return Ok(edited);
+            }
+        }
+        self.clear_welcome_message_id_keys(None).await?;
+        Err(ServerSyncError::internal(format!(
+            "Keine der gemerkten Willkommensnachrichten existiert noch: {known_message_ids:?}. \
+             Es wurde nichts gepostet; der nächste Aufruf postet neu"
+        )))
     }
 
     async fn fetch_welcome_marker_message_ids(
@@ -2951,11 +2978,11 @@ impl ServerSyncService {
         &self,
         channel_id: u64,
         message_id: u64,
-        section: &welcome_publish::WelcomeSectionOutput,
+        payload: &welcome_publish::WelcomeMessagePayload,
     ) -> ServerSyncResult<Option<u64>> {
         let url = self.discord_api_url(&format!("/channels/{channel_id}/messages/{message_id}"));
         let response = self
-            .send_welcome_message_payload("PATCH", url, &section.payload)
+            .send_welcome_message_payload("PATCH", url, payload)
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -2968,11 +2995,11 @@ impl ServerSyncService {
     async fn post_welcome_message(
         &self,
         channel_id: u64,
-        section: &welcome_publish::WelcomeSectionOutput,
+        payload: &welcome_publish::WelcomeMessagePayload,
     ) -> ServerSyncResult<u64> {
         let url = self.discord_api_url(&format!("/channels/{channel_id}/messages"));
         let response = self
-            .send_welcome_message_payload("POST", url, &section.payload)
+            .send_welcome_message_payload("POST", url, payload)
             .await?;
         let message: DiscordMessageWriteResponse =
             discord_regelwerk_json_response(response, "POST")?;
@@ -4373,190 +4400,36 @@ impl ServerSyncOps for ServerSyncService {
     }
 
     async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput> {
-        let live = self.fetch_live_guild_model_bounded().await?;
-        let team_members = self.fetch_welcome_team_members().await?;
-        let stored_message_ids = self.load_welcome_message_ids().await?;
-        let stored_payload_format = self.load_welcome_payload_format().await?;
-        let bot_user_id = self.fetch_current_bot_user_id().await.ok();
-        welcome_publish::build_welcome_publish_output(
-            &live,
-            &team_members,
-            &welcome_publish::welcome_repo_root(),
-            &stored_message_ids,
-            stored_payload_format.as_deref(),
-            true,
-            bot_user_id,
-        )
-        .map_err(ServerSyncError::bad_request)
+        self.welcome_apply(false).await
     }
 
     async fn welcome_apply(&self, confirm: bool) -> ServerSyncResult<WelcomePublishOutput> {
         let _apply_guard = self.panel_apply_lock.lock().await;
         let live = self.fetch_live_guild_model_bounded().await?;
-        let team_members = self.fetch_welcome_team_members().await?;
         let stored_message_ids = self.load_welcome_message_ids().await?;
         let stored_payload_format = self.load_welcome_payload_format().await?;
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
         let mut output = welcome_publish::build_welcome_publish_output(
             &live,
-            &team_members,
             &welcome_publish::welcome_repo_root(),
             &stored_message_ids,
             stored_payload_format.as_deref(),
             !confirm,
-            Some(bot_user_id),
         )
         .map_err(ServerSyncError::bad_request)?;
-
+        let bot_user_id = self.fetch_current_bot_user_id().await?;
         let discovered_message_ids = self
             .fetch_welcome_marker_message_ids(output.channel_id, bot_user_id)
             .await?;
-        let mut hero_message_id = output
-            .sections
-            .iter()
-            .find(|section| section.section_id == "hero")
-            .and_then(|section| section.message_id)
-            .or_else(|| {
-                discovered_message_ids
-                    .get("hero")
-                    .and_then(|ids| ids.first())
-                    .copied()
-            });
-
-        if !confirm {
-            if !output.repost_required {
-                for section in &mut output.sections {
-                    if section.stored_message_id.is_none() {
-                        if let Some(discovered) = discovered_message_ids
-                            .get(&section.section_id)
-                            .and_then(|ids| ids.get(section.message_index))
-                        {
-                            section.action = "planned_edit".to_string();
-                            section.message_id = Some(*discovered);
-                        }
-                    }
-                }
-                hero_message_id = output
-                    .sections
-                    .iter()
-                    .find(|section| section.section_id == "hero")
-                    .and_then(|section| section.message_id);
-            } else {
-                for section in &mut output.sections {
-                    let discovered = discovered_message_ids
-                        .get(&section.section_id)
-                        .and_then(|ids| ids.get(section.message_index))
-                        .copied();
-                    section.message_id = section.stored_message_id.or(discovered);
-                    section.action = if section.message_id.is_some() {
-                        "planned_repost".to_string()
-                    } else {
-                        "planned_post".to_string()
-                    };
-                }
-            }
-            welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-            return Ok(output);
-        }
-
-        if output.repost_required {
-            self.delete_welcome_messages(
-                output.channel_id,
-                &stored_message_ids,
-                &discovered_message_ids,
-            )
-            .await?;
-            self.clear_welcome_message_id_keys(&stored_message_ids)
+        let known_message_ids = welcome_publish::welcome_known_message_ids(
+            &stored_message_ids,
+            &discovered_message_ids,
+        );
+        if confirm {
+            self.publish_welcome_message(&mut output, &known_message_ids)
                 .await?;
-            hero_message_id = None;
-
-            for section_index in 0..output.sections.len() {
-                if output.sections[section_index].section_id == "quickstart" {
-                    welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-                }
-                let section = &mut output.sections[section_index];
-                let section_id = section.section_id.clone();
-                let message_index = section.message_index;
-                let message_id = self
-                    .post_welcome_message(output.channel_id, section)
-                    .await?;
-                self.store_welcome_message_id(&section_id, message_index, message_id)
-                    .await?;
-                section.action = "posted".to_string();
-                section.message_id = Some(message_id);
-                output
-                    .posted_message_ids
-                    .entry(section_id.clone())
-                    .or_default()
-                    .push(message_id);
-                if section_id == "hero" {
-                    hero_message_id = Some(message_id);
-                }
-            }
-            self.store_welcome_payload_format().await?;
-        } else {
-            for section_index in 0..output.sections.len() {
-                if output.sections[section_index].section_id == "quickstart" {
-                    welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-                }
-                let section = &mut output.sections[section_index];
-                let section_id = section.section_id.clone();
-                let message_index = section.message_index;
-                let discovered_message_id = discovered_message_ids
-                    .get(&section_id)
-                    .and_then(|ids| ids.get(message_index))
-                    .copied();
-                let candidates = welcome_publish::welcome_candidate_message_ids(
-                    section.stored_message_id,
-                    discovered_message_id,
-                );
-                let mut edited_message_id = None;
-                for candidate in candidates {
-                    if let Some(message_id) = self
-                        .edit_welcome_message(output.channel_id, candidate, section)
-                        .await?
-                    {
-                        edited_message_id = Some(message_id);
-                        break;
-                    }
-                }
-
-                if let Some(message_id) = edited_message_id {
-                    self.store_welcome_message_id(&section.section_id, message_index, message_id)
-                        .await?;
-                    section.action = "edited".to_string();
-                    section.message_id = Some(message_id);
-                    output
-                        .edited_message_ids
-                        .entry(section_id.clone())
-                        .or_default()
-                        .push(message_id);
-                    if section_id == "hero" {
-                        hero_message_id = Some(message_id);
-                    }
-                } else {
-                    let message_id = self
-                        .post_welcome_message(output.channel_id, section)
-                        .await?;
-                    self.store_welcome_message_id(&section_id, message_index, message_id)
-                        .await?;
-                    section.action = "posted".to_string();
-                    section.message_id = Some(message_id);
-                    output
-                        .posted_message_ids
-                        .entry(section_id.clone())
-                        .or_default()
-                        .push(message_id);
-                    if section_id == "hero" {
-                        hero_message_id = Some(message_id);
-                    }
-                }
-            }
-            self.store_welcome_payload_format().await?;
+        } else if let Some(message_id) = known_message_ids.first() {
+            output.settle("planned_edit", Some(*message_id), &known_message_ids);
         }
-
-        output.dry_run = false;
-        output.repost_required = false;
         Ok(output)
     }
 
@@ -7674,6 +7547,13 @@ pub fn register_faq_components(router: &mut dl_discord::InteractionRouter) {
     faq_publish::register_components(router);
 }
 
+pub fn register_welcome_components(
+    router: &mut dl_discord::InteractionRouter,
+    service: Arc<ServerSyncService>,
+) {
+    welcome_team::register_components(router, service);
+}
+
 /// Button "Twitch verknüpfen" im Verify-Panel: holt den Discord-Link beim
 /// Dashboard (`dashboard_base`, loopback) mit dem internen Token.
 /// Registriert den Verify-Panel-Knopf und liefert dieselbe Link-Quelle für
@@ -9733,69 +9613,10 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     fn mock_welcome_output(dry_run: bool) -> WelcomePublishOutput {
-        WelcomePublishOutput {
-            guild_id: GUILD_ID,
-            channel_id: 9001,
-            channel_name: "🧭willkommen".to_string(),
-            dry_run,
-            payload_format: welcome_publish::WELCOME_PAYLOAD_FORMAT.to_string(),
-            stored_payload_format: Some(welcome_publish::WELCOME_PAYLOAD_FORMAT.to_string()),
-            repost_required: false,
-            warnings: vec!["banner fehlt".to_string()],
-            team_roles: vec![welcome_publish::WelcomeTeamRoleOutput {
-                key: "community-moderator".to_string(),
-                aliases: vec![
-                    "Community Moderator".to_string(),
-                    "Community Mod".to_string(),
-                ],
-                matched_role_id: Some(42),
-                matched_role_name: Some("Community Moderator".to_string()),
-                member_ids: vec![100],
-                member_mentions: vec!["<@100>".to_string()],
-            }],
-            bot_team: Some(welcome_publish::WelcomeTeamBotOutput {
-                user_id: 999,
-                mention: "<@999>".to_string(),
-                group_title: "🤖 Server-Management".to_string(),
-                description:
-                    "unser Bot: verwaltet Rollen, Voice-Lanes, Onboarding, Coaching und diesen Hub."
-                        .to_string(),
-            }),
-            sections: vec![welcome_publish::WelcomeSectionOutput {
-                section_id: "hero".to_string(),
-                message_index: 0,
-                message_key: "welcome:hero".to_string(),
-                marker: welcome_publish::welcome_marker("hero"),
-                action: if dry_run { "planned_edit" } else { "edited" }.to_string(),
-                stored_message_id: Some(7001),
-                message_id: Some(7001),
-                banner: Some(welcome_publish::WelcomeBannerOutput {
-                    filename: "hero.png".to_string(),
-                    relative_path: "assets/welcome-banners/hero.png".to_string(),
-                    present: false,
-                }),
-                payload: welcome_publish::WelcomeMessagePayload {
-                    flags: welcome_publish::WELCOME_COMPONENTS_V2_FLAG,
-                    allowed_mentions: welcome_publish::WelcomeAllowedMentions { parse: Vec::new() },
-                    components: vec![json!({
-                        "type": 17,
-                        "accent_color": welcome_publish::WELCOME_ACCENT_GOLD,
-                        "components": [{
-                            "type": 10,
-                            "content": "Platzhalter",
-                        }],
-                    })],
-                    attachments: Vec::new(),
-                },
-            }],
-            stored_message_ids: BTreeMap::from([("hero".to_string(), vec![7001])]),
-            posted_message_ids: BTreeMap::new(),
-            edited_message_ids: if dry_run {
-                BTreeMap::new()
-            } else {
-                BTreeMap::from([("hero".to_string(), vec![7001])])
-            },
-        }
+        let action = if dry_run { "planned_edit" } else { "edited" };
+        let mut output = welcome_publish::tests::shipped_output(dry_run);
+        output.settle(action, Some(7001), &[7001, 7002]);
+        output
     }
 
     fn mock_rang_guide_output(dry_run: bool) -> RangGuidePublishOutput {
@@ -12330,6 +12151,90 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         );
     }
 
+    async fn seed_old_welcome_messages(service: &ServerSyncService) {
+        for (section_id, message_id) in [
+            ("hero", 7001),
+            ("navigation", 7002),
+            ("team", 7003),
+            ("socials", 7004),
+            ("quickstart", 7005),
+        ] {
+            service
+                .store_serversync_kv(
+                    &welcome_publish::welcome_message_id_key(section_id, 0),
+                    &stored_discord_id(message_id),
+                )
+                .await
+                .expect("seed welcome id");
+        }
+    }
+
+    #[tokio::test]
+    async fn welcome_apply_edits_the_first_message_and_deletes_the_surplus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("central test database");
+        let messages = (7001..=7005)
+            .map(|id| fake_discord_message(id, 42, 0, Vec::new(), Vec::new()))
+            .collect();
+        let fake = spawn_fake_discord(42, messages, Vec::new()).await;
+        let service = ServerSyncService::new_for_test(
+            db.clone(),
+            fake.base_url.clone(),
+            std::env::temp_dir(),
+        );
+        seed_old_welcome_messages(&service).await;
+        let stored = service.load_welcome_message_ids().await.expect("stored");
+        let known = welcome_publish::welcome_known_message_ids(&stored, &BTreeMap::new());
+        let mut output = welcome_publish::tests::shipped_output(false);
+
+        fake.state
+            .patch_overrides
+            .lock()
+            .expect("patch overrides")
+            .insert(7001, StatusCode::BAD_REQUEST);
+        service
+            .publish_welcome_message(&mut output, &known)
+            .await
+            .expect_err("failed edit");
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert!(fake.state.delete_calls.lock().expect("deletes").is_empty());
+        assert_eq!(
+            service.load_welcome_message_ids().await.expect("unchanged"),
+            stored
+        );
+
+        fake.state
+            .patch_overrides
+            .lock()
+            .expect("patch overrides")
+            .clear();
+        service
+            .publish_welcome_message(&mut output, &known)
+            .await
+            .expect("apply");
+        assert_eq!(output.action, "edited");
+        assert_eq!(output.message_id, Some(7001));
+        assert_eq!(output.deleted_message_ids, [7002, 7003, 7004, 7005]);
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert_eq!(
+            service.load_welcome_message_ids().await.expect("settled"),
+            BTreeMap::from([("hero".to_string(), vec![7001])])
+        );
+
+        fake.state.messages.lock().expect("messages").clear();
+        service
+            .publish_welcome_message(&mut output, &[7001])
+            .await
+            .expect_err("message is gone");
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert!(service
+            .load_welcome_message_ids()
+            .await
+            .expect("forgotten")
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn welcome_preview_http_liefert_komplette_payload_shape() {
         let service = Arc::new(MockServerSync::default());
@@ -12348,29 +12253,18 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["channel_name"], "🧭willkommen");
         assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["sections"][0]["section_id"], "hero");
+        assert_eq!(body["result"]["action"], "planned_edit");
+        assert_eq!(body["result"]["surplus_message_ids"], json!([7002]));
+        let payload = &body["result"]["payload"];
         assert_eq!(
-            body["result"]["sections"][0]["payload"]["flags"],
-            welcome_publish::WELCOME_COMPONENTS_V2_FLAG
+            payload["flags"],
+            dl_discord::components_v2::COMPONENTS_V2_FLAG
         );
-        assert!(body["result"]["sections"][0]["payload"]["content"].is_null());
-        assert!(body["result"]["sections"][0]["payload"]["embeds"].is_null());
-        assert_eq!(
-            body["result"]["sections"][0]["payload"]["allowed_mentions"]["parse"]
-                .as_array()
-                .expect("parse")
-                .len(),
-            0
-        );
-        assert_eq!(
-            body["result"]["sections"][0]["payload"]["components"][0]["components"][0]["content"],
-            "Platzhalter"
-        );
-        assert_eq!(
-            body["result"]["team_roles"][0]["matched_role_name"],
-            "Community Moderator"
-        );
-        assert_eq!(body["result"]["sections"][0]["banner"]["present"], false);
+        assert!(payload["content"].is_null());
+        assert!(payload["embeds"].is_null());
+        assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(payload["components"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["result"]["banner"]["present"], true);
     }
 
     #[tokio::test]
@@ -12386,7 +12280,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let (status, body) = response_json(dry_run).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["sections"][0]["action"], "planned_edit");
+        assert_eq!(body["result"]["action"], "planned_edit");
 
         let confirmed = app
             .oneshot(request(
@@ -12399,8 +12293,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let (status, body) = response_json(confirmed).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["dry_run"], false);
-        assert_eq!(body["result"]["sections"][0]["action"], "edited");
-        assert_eq!(body["result"]["edited_message_ids"]["hero"][0], 7001);
+        assert_eq!(body["result"]["action"], "edited");
+        assert_eq!(body["result"]["message_id"], 7001);
         assert_eq!(
             service
                 .welcome_apply_calls
@@ -14947,7 +14841,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .as_array()
             .expect("mode buttons");
         assert!(mode_buttons.iter().all(|button| button["style"] == 2));
-        // Verwalten-Reihe endet ohne ⚙️ Voreinstellungen.
         let lane_row = messages[1]["payload"]["components"][0]["components"][8]["components"]
             .as_array()
             .expect("lane row");

@@ -729,7 +729,7 @@ fn explicit_visibility_opening_allowed(spec: &PermissionOverwriteSpec) -> bool {
         })
 }
 
-fn effective_channel_permissions(
+pub fn effective_channel_permissions(
     model: &GuildModel,
     channel_id: DiscordId,
     target_kind: TargetKind,
