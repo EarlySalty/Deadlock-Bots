@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::agent_access::TOKEN_PREFIX;
 use crate::config::AccessLevel;
 use crate::db::DashboardDbResult;
 use crate::token;
@@ -85,7 +86,10 @@ impl SessionStore {
 
     /// Legt eine neue Session an und liefert ihre opake ID.
     pub async fn create(&self, new: NewSession, now: f64) -> DashboardDbResult<String> {
-        let session_id = token::session_token();
+        let mut session_id = token::session_token();
+        while session_id.starts_with(TOKEN_PREFIX) {
+            session_id = token::session_token();
+        }
         let session = Session {
             user_id: new.user_id,
             username: new.username,
@@ -117,7 +121,7 @@ impl SessionStore {
         now: f64,
     ) -> DashboardDbResult<bool> {
         let session_id = session_id.trim();
-        if session_id.is_empty() {
+        if session_id.is_empty() || session_id.starts_with(TOKEN_PREFIX) {
             return Ok(false);
         }
         let session = Session {
@@ -144,7 +148,7 @@ impl SessionStore {
     /// Kopie. `None`, wenn unbekannt oder abgelaufen.
     pub async fn touch(&self, session_id: &str, now: f64) -> DashboardDbResult<Option<Session>> {
         let session_id = session_id.trim();
-        if session_id.is_empty() {
+        if session_id.is_empty() || session_id.starts_with(TOKEN_PREFIX) {
             return Ok(None);
         }
         let result = {

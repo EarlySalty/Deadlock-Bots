@@ -21,6 +21,7 @@
 // fertige Fehlerantwort zurück (wie in dl-broker/dl-stats).
 #![allow(clippy::result_large_err)]
 
+pub mod agent_access;
 pub mod analytics;
 pub mod audit;
 pub mod auth;

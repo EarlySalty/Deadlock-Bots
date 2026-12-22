@@ -88,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("Dashboard-Port binden: {dashboard_addr}"))?;
     tracing::info!(addr = %dashboard_addr, "Master-Dashboard gebunden");
+    dl_dashboard::agent_access::spawn(dashboard.clone());
     let dashboard_server = axum::serve(
         dashboard_listener,
         dl_dashboard::router(dashboard)

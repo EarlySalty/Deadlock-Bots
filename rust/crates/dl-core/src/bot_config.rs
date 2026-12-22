@@ -75,6 +75,36 @@ pub struct BotConfig {
     pub twitch_invites: TwitchInvitesConfig,
     #[serde(default)]
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub agent_access: AgentAccessConfig,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentAccessConfig {
+    pub socket_path: String,
+    pub allowed_client_ips: Vec<String>,
+    pub enabled_services: Vec<String>,
+    pub code_ttl_seconds: u32,
+    pub twitch_user_id: String,
+    pub twitch_login: String,
+    pub discord_user_id: String,
+    pub display_name: String,
+}
+
+impl Default for AgentAccessConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: String::new(),
+            allowed_client_ips: Vec::new(),
+            enabled_services: Vec::new(),
+            code_ttl_seconds: 30,
+            twitch_user_id: String::new(),
+            twitch_login: String::new(),
+            discord_user_id: String::new(),
+            display_name: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

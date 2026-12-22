@@ -527,6 +527,7 @@ pub fn router(app: DashboardApp) -> Router {
             "/api/public/guild-stats",
             get(crate::public::guild_stats).options(crate::public::public_cors),
         )
+        .merge(crate::agent_access::router())
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(app)
 }
@@ -2010,7 +2011,11 @@ async fn coaching_no_show_ban(
 
 // ── Guards ──────────────────────────────────────────────────────────────────
 
-fn guard_any(app: &DashboardApp, peer: &SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn guard_any(
+    app: &DashboardApp,
+    peer: &SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
     auth::check_internal_any(
         peer.ip().is_loopback(),
         header_token(headers),
@@ -2033,7 +2038,7 @@ fn guard_turnier(
     .map_err(reject)
 }
 
-fn guard_twitch(
+pub(crate) fn guard_twitch(
     app: &DashboardApp,
     peer: &SocketAddr,
     headers: &HeaderMap,
