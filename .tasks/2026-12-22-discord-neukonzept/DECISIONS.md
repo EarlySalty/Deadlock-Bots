@@ -17,8 +17,8 @@
 
 | # | Question | Recommendation | State |
 |---|---|---|---|
-| 1 | Goldsmith, clockwork and Art Nouveau plates were too much. Owner wants the goldsmith direction, calmer: ornate outer frame, brown field with a subtle pattern. Shown: A damask, B engraved tendrils | B | OPEN |
-| 2 | YouTube channel link | none, never guess; the button stays out until it is known | OPEN |
+| 1 | Banner direction | goldsmith frame, dark brown field, original logo shape in cream gold | APPROVED 2026-12-22 ("ja das ist gut") |
+| 2 | YouTube channel link | `https://www.youtube.com/@earlysalty` (shows the dach_lock streams, links to the community site). "Dach Lock oder DDL" from the owner may mean the button label | URL found by lookup, label OPEN |
 | 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | OPEN |
 | 4 | Brain: knowledge only, or also look and voice | knowledge only | OPEN |
 | 5 | Deletions (3 legacy panels, 16 closed tickets, 2 empty hidden channels) | ask with the list, never by timeout | OPEN |
