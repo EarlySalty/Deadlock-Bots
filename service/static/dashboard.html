@@ -3101,9 +3101,9 @@
                         <option value="100">Event erstellt</option>
                         <option value="101">Event geändert</option>
                         <option value="102">Event gelöscht</option>
-                        <option value="110">Thema erstellt</option>
-                        <option value="111">Thema geändert</option>
-                        <option value="112">Thema gelöscht</option>
+                        <option value="110">Thread erstellt</option>
+                        <option value="111">Thread geändert</option>
+                        <option value="112">Thread gelöscht</option>
                         <option value="121">Befehlsrechte geändert</option>
                         <option value="130">Soundboard-Sound erstellt</option>
                         <option value="131">Soundboard-Sound geändert</option>
@@ -3492,7 +3492,7 @@
       </div>
       <div class="card">
         <h3>Nachrichtenaktivität</h3>
-        <div class="sub">Den Schnitt pro Person siehst du beim Antippen eines Punkts.</div>
+        <div class="sub">Den Schnitt pro Person siehst du beim Antippen eines Balkens.</div>
         <div class="chart-wrap"><canvas id="insights-messagesChart"></canvas></div>
       </div>
       <div class="card">
@@ -3908,9 +3908,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         throw germanFetchError(error);
     }
 
-    function plainText(value, fallback) {
-        const text = String(value ?? '').trim();
-        return text && !/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(text) ? text : fallback;
+    const unknownNames = new Map();
+
+    function unknownLabel(word, value) {
+        const raw = String(value ?? '').trim();
+        if (!raw) return word;
+        const seen = unknownNames.get(word) ?? new Map();
+        unknownNames.set(word, seen);
+        if (!seen.has(raw)) seen.set(raw, seen.size + 1);
+        return `${word} ${seen.get(raw)}`;
     }
 
     async function loadTogether(requests) {
@@ -4244,6 +4250,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (status === 'missing') return { label: 'Quelle fehlt', className: 'missing' };
         if (status === 'error') return { label: 'Fehler', className: 'error' };
         if (status === 'deleted') return { label: 'Gelöscht', className: 'deleted' };
+        if (status) return { label: unknownLabel('Unbekannter Stand', status), className: '' };
         return { label: row.suggested ? 'Vorschlag' : 'Unbekannt', className: '' };
     }
 
@@ -4932,8 +4939,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const operationalState = document.getElementById('scrim-operational-state');
         operationalState.textContent = localWrites ? 'Der Bot verwaltet Anmeldungen und Terminabfragen.' : 'Scrims sind gerade pausiert. Änderungen werden abgelehnt. Details unter Technischer Betrieb.';
         operationalState.classList.toggle('status-error', !localWrites);
-        scrimRuntimeMode.textContent = SCRIM_RUNTIME_LABELS[data.mode] || 'Unbekannt';
-        scrimRuntimeWriter.textContent = SCRIM_RUNTIME_LABELS[data.operational_writer] || 'Unbekannt';
+        scrimRuntimeMode.textContent = SCRIM_RUNTIME_LABELS[data.mode] || unknownLabel('Unbekannter Dienst', data.mode);
+        scrimRuntimeWriter.textContent = SCRIM_RUNTIME_LABELS[data.operational_writer] || unknownLabel('Unbekannter Dienst', data.operational_writer);
         scrimRuntimeEpoch.textContent = String(data.epoch);
         scrimRuntimeUpdatedAt.textContent = scrimDate(data.updated_at);
         scrimRuntimeModeSelect.value = data.mode;
@@ -5012,7 +5019,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function scrimRoleLabel(role) {
         const labels = { player: 'Spieler', coach: 'Coach', captain: 'Kapitän', substitute: 'Ersatz', bench: 'Ersatz' };
-        return role ? labels[String(role).toLowerCase()] || plainText(role, '') : '';
+        return role ? labels[String(role).toLowerCase()] || String(role) : '';
     }
 
     function scrimCell(value) {
@@ -5059,12 +5066,29 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         ai: 'KI',
         match: 'Nach Match',
         correction: 'Korrigiert',
+        new: 'Neu',
+        assigned: 'Eingeteilt',
+        bench: 'Ersatzbank',
+        waitlist: 'Warteliste',
+        fetching: 'Wird abgerufen',
+        user: 'Teammitglied',
+        assistant: 'KI',
     };
 
     function scrimStatusLabel(value) {
         if (value === null || value === undefined || value === '') return '-';
         const raw = String(value);
-        return SCRIM_STATUS_LABELS[raw] || 'Unbekannt';
+        return SCRIM_STATUS_LABELS[raw] || unknownLabel('Unbekannter Status', raw);
+    }
+
+    function scrimLagebildOccasion(value) {
+        const raw = String(value ?? '').trim();
+        if (!raw) return '-';
+        if (raw === 'weekly') return 'Wöchentlich';
+        const [, kind, id] = raw.match(/^(match|correction):(.+)$/) ?? [];
+        if (kind === 'match') return `Zu Match ${id}`;
+        if (kind === 'correction') return `Korrektur ${id}`;
+        return unknownLabel('Unbekannter Anlass', raw);
     }
 
     function scrimTeamLabel(team) {
@@ -6106,7 +6130,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     row.className = 'scrim-lagebild-timeline-item';
                     if (snapshot.id === (current && current.id)) row.open = true;
                     const summary = document.createElement('summary');
-                    summary.textContent = `${scrimDate(snapshot.generated_at)} · ${scrimStatusLabel(snapshot.source)} · ${snapshot.generated_for || '-'}`;
+                    summary.textContent = `${scrimDate(snapshot.generated_at)} · ${scrimStatusLabel(snapshot.source)} · ${scrimLagebildOccasion(snapshot.generated_for)}`;
                     row.appendChild(summary);
                     appendScrimLagebildText(row, snapshot.text, '-');
                     appendScrimLagebildEvidences(row, snapshot.evidences);
@@ -7345,10 +7369,12 @@ function renderMemberSourceAnalytics(data) {
 
     const series = [
         { key: 'public', label: 'Server entdecken', color: DASHBOARD_CHART_COLORS.teal },
+        { key: 'vanity', label: 'Server-Link', color: DASHBOARD_CHART_COLORS.gold },
         { key: 'website', label: 'Website', color: DASHBOARD_CHART_COLORS.blue },
         { key: 'twitch', label: 'Twitch', color: DASHBOARD_CHART_COLORS.purple },
         { key: 'personal', label: 'Persönlich', color: DASHBOARD_CHART_COLORS.orange },
         { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.rose },
+        { key: 'pretracking', label: 'Vor Tracking', color: '#6c675e' },
         { key: 'unknown', label: 'Unbekannt', color: DASHBOARD_CHART_COLORS.neutral },
     ];
 
@@ -7561,7 +7587,7 @@ function renderMemberEvents(data, totals) {
         const userTd = document.createElement('td');
         userTd.textContent = event.display_name || `Mitglied ${event.user_id}`;
         const eventTd = document.createElement('td');
-        eventTd.textContent = MEMBER_EVENT_LABELS[event.event_type] || 'Sonstiges';
+        eventTd.textContent = MEMBER_EVENT_LABELS[event.event_type] || unknownLabel('Unbekanntes Ereignis', event.event_type);
         const timeTd = document.createElement('td');
         timeTd.textContent = formatTimestamp(event.timestamp);
         tr.appendChild(userTd);
@@ -7670,7 +7696,8 @@ function renderUserRetention(data) {
             const count = Number(row.miss_you_count) || 0;
             if (!status && !sentAt && !count) return 'Noch keine Nachricht';
             const delivered = status === 'sent' || (!status && Boolean(row.last_miss_you_sent_at));
-            const label = delivered ? 'Ja' : ({blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen'})[status] || 'Nicht zugestellt';
+            const known = {blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen'}[status];
+            const label = delivered ? 'Ja' : known ?? (status ? unknownLabel('Unbekannter Versandstand', status) : 'Nicht zugestellt');
             const parts = [label];
             if (sentAt) parts.push(formatTimestamp(sentAt));
             if (status === 'sent' && count > 1) parts.push(`${count} Mal`);
@@ -7769,7 +7796,8 @@ function buildLeaveSurveyImageUrl(token, filename) {
 }
 
 const LEAVE_GROUPS = { A: 'Nur kurz da', B: 'Länger aktiv', C: 'Wenig aktiv' };
-const LEAVE_DELIVERY = { sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen' };
+const LEAVE_DELIVERY = { unknown: 'Unbekannt', sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen' };
+
 const LEAVE_REASONS = {
     unknown: 'Kein Grund angegeben',
     onboarding_failed: 'Verifizierung hat nicht geklappt',
@@ -7789,6 +7817,10 @@ const LEAVE_REASONS = {
     no_time: 'Keine Zeit oder Discord aufgeräumt',
     disliked: 'Hat nicht gefallen',
 };
+
+function leaveReasonLabel(code) {
+    return LEAVE_REASONS[code] || (code ? unknownLabel('Unbekannter Grund', code) : 'Kein Grund angegeben');
+}
 
 function renderLeaveSurveys(data) {
     const totals = (data && data.totals) || {};
@@ -7837,7 +7869,7 @@ function renderLeaveSurveys(data) {
             statusEntries.forEach(([status, count]) => {
                 const line = document.createElement('div');
                 line.className = 'stat-sub';
-                line.textContent = `${LEAVE_DELIVERY[status] || status}: ${Number(count || 0).toLocaleString('de-DE')}`;
+                line.textContent = `${LEAVE_DELIVERY[status] || unknownLabel('Unbekannter Versandstand', status)}: ${Number(count || 0).toLocaleString('de-DE')}`;
                 dmStatusValue.appendChild(line);
             });
         }
@@ -7864,7 +7896,7 @@ function renderLeaveSurveys(data) {
                 const count = Number(row.count) || 0;
                 const tr = document.createElement('tr');
                 const reasonTd = document.createElement('td');
-                reasonTd.textContent = LEAVE_REASONS[row.reason_code] || (row.reason_code ? 'Anderer Grund' : 'Kein Grund angegeben');
+                reasonTd.textContent = leaveReasonLabel(row.reason_code);
                 const countTd = document.createElement('td');
                 countTd.textContent = count.toLocaleString('de-DE');
                 const shareTd = document.createElement('td');
@@ -7906,10 +7938,10 @@ function renderLeaveSurveys(data) {
             userTd.textContent = row.display_name || 'Mitglied ohne gespeicherten Namen';
 
             const bucketTd = document.createElement('td');
-            bucketTd.textContent = LEAVE_GROUPS[row.user_bucket] || 'unbekannt';
+            bucketTd.textContent = LEAVE_GROUPS[row.user_bucket] || unknownLabel('Unbekannte Gruppe', row.user_bucket);
 
             const reasonTd = document.createElement('td');
-            reasonTd.textContent = LEAVE_REASONS[row.reason_code] || (row.reason_code ? 'Anderer Grund' : 'Kein Grund angegeben');
+            reasonTd.textContent = leaveReasonLabel(row.reason_code);
 
             const detailsTd = document.createElement('td');
             appendLeaveSurveyDetail(detailsTd, 'Nachfrage', row.follow_up_question);
@@ -8483,12 +8515,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             temporary: 'Befristete Mitgliedschaft', deaf: 'Server-taub', mute: 'Server-stumm',
             communication_disabled_until: 'Auszeit bis', archived: 'Archiviert', locked: 'Gesperrt',
             auto_archive_duration: 'Archivierung nach Minuten', enabled: 'Aktiv', avatar_hash: 'Profilbild',
-            icon_hash: 'Symbol', banner_hash: 'Banner',
+            icon_hash: 'Symbol', banner_hash: 'Banner', afk_channel_id: 'AFK-Kanal',
+            afk_timeout: 'AFK-Zeit in Sekunden', system_channel_id: 'Systemkanal', rules_channel_id: 'Regelkanal',
+            public_updates_channel_id: 'Kanal für Community-Neuigkeiten', verification_level: 'Prüfstufe',
+            default_message_notifications: 'Standard-Benachrichtigungen', explicit_content_filter: 'Inhaltsfilter',
+            vanity_url_code: 'Server-Link', preferred_locale: 'Sprache', rtc_region: 'Voice-Region', region: 'Region',
+            video_quality_mode: 'Videoqualität', flags: 'Merkmale', available_tags: 'Verfügbare Tags',
+            applied_tags: 'Vergebene Tags', privacy_level: 'Sichtbarkeit', status: 'Status',
+            scheduled_start_time: 'Beginn', scheduled_end_time: 'Ende', invitable: 'Einladen erlaubt',
+            unicode_emoji: 'Emoji-Symbol', default_auto_archive_duration: 'Standard-Archivierung nach Minuten',
         }));
-        const UNNAMED = { channel: 'Unbekannter Kanal', role: 'Unbekannte Rolle', user: 'Mitglied' };
+        const UNNAMED = { channel: 'Unbekannter Kanal', role: 'Unbekannte Rolle', user: 'Mitglied', webhook: 'Unbekannter Webhook', emoji: 'Unbekanntes Emoji', integration: 'Unbekannte Integration', sonstiges: 'Unbekanntes Ziel' };
 
         function changeLabel(key) {
-            return CHANGE_LABELS.get(key) ?? 'Einstellung';
+            return CHANGE_LABELS.get(key) ?? unknownLabel('Weitere Einstellung', key);
         }
 
         function displayId(value) {
@@ -8497,13 +8537,13 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             if (value.name && value.id) return `${prefix}${value.name} (${value.id})`;
             if (value.name) return `${prefix}${value.name}`;
             if (!value.id) return '–';
-            const unnamed = value.kind === undefined ? UNNAMED.user : UNNAMED[value.kind] ?? 'Ohne Namen';
+            const unnamed = value.kind === undefined ? UNNAMED.user : UNNAMED[value.kind] ?? unknownLabel('Unbekanntes Ziel', value.kind);
             return `${unnamed} (ID ${value.id})`;
         }
 
         function compact(value, key) {
             if (value === null || value === undefined || value === '') return 'leer';
-            if (key?.endsWith('_hash')) return 'neues Bild';
+            if (key?.endsWith('_hash')) return 'Bild';
             if (Array.isArray(value)) return value.map(item => compact(item)).join(', ') || 'leer';
             if (typeof value === 'object') {
                 if (value.name && value.id) return `${value.name} (${value.id})`;
@@ -8517,7 +8557,18 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         function formatChange(change) {
             if (!change || typeof change !== 'object') return compact(change);
             const key = String(change.key ?? '');
-            return `${changeLabel(key)}: ${compact(change.old_value, key)} → ${compact(change.new_value, key)}`;
+            return `${changeLabel(key)}: ${describeChange(change, key)}`;
+        }
+
+        function describeChange(change, key) {
+            const before = change.old_value;
+            const after = change.new_value;
+            const missing = value => value === null || value === undefined || value === '';
+            const same = JSON.stringify(before ?? null) === JSON.stringify(after ?? null);
+            if (key === '$add' || key === '$remove') return compact(after);
+            if (same) return `unverändert ${compact(after, key)}`;
+            if (key.endsWith('_hash')) return missing(before) ? 'Bild hinzugefügt' : missing(after) ? 'Bild entfernt' : 'Bild ersetzt';
+            return `${compact(before, key)} → ${compact(after, key)}`;
         }
 
         function formatDetails(changes, options) {
@@ -8528,10 +8579,15 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             return parts.join('; ') || '–';
         }
 
+        function actionLabel(entry) {
+            if (entry.action_name !== 'Unbekannte Aktion') return entry.action_name;
+            return unknownLabel('Unbekannte Aktion', entry.action_type);
+        }
+
         function row(entry) {
             return `<tr>
                 <td>${esc(formatDate(entry.occurred_at))}</td>
-                <td>${esc(entry.action_name)}</td>
+                <td>${esc(actionLabel(entry))}</td>
                 <td>${esc(displayId(entry.actor))}</td>
                 <td>${esc(displayId(entry.target))}</td>
                 <td>${esc(formatDetails(entry.changes, entry.options))}</td>
@@ -8565,7 +8621,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 total = data.total;
                 summary.textContent = `${loaded.toLocaleString('de-DE')} von ${total.toLocaleString('de-DE')} Einträgen`;
                 noiseHint.textContent = data.noise_hidden
-                    ? `${data.noise_hidden.toLocaleString('de-DE')} automatische Einträge ausgeblendet: Ränge, eigene Sprachkanäle, Themen, selbst gewählte Rollen, Kanalstatus und Einladungen.`
+                    ? `${data.noise_hidden.toLocaleString('de-DE')} automatische Einträge ausgeblendet: Ränge, eigene Sprachkanäle, Threads, selbst gewählte Rollen, Kanalstatus und Einladungen.`
                     : '';
                 empty.classList.toggle('audit-hidden', total !== 0);
                 more.classList.toggle('audit-hidden', loaded >= total);
@@ -8672,10 +8728,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             ai_generation_failed: 'Erzeugung fehlgeschlagen',
             ai_revision_failed: 'Überarbeitung fehlgeschlagen',
             channel_history_fetch_failed: 'Teamchat nicht abrufbar',
+            llm_timeout: 'KI hat nicht rechtzeitig geantwortet',
+            ok: 'Vorschlag in Ordnung',
+            beanstandet: 'Vorschlag beanstandet',
+            lagebild_korrigiert: 'Lagebild korrigiert',
+            erklaerung_ohne_lagebild: 'Erklärung ohne neues Lagebild',
+            keine_operativen_daten: 'Keine Teamdaten vorhanden',
+        }));
+        const LEDGER_PREFIXES = new Map(Object.entries({
+            antwort_unlesbar: 'Antwort der KI unlesbar',
+            llm_fehler: 'KI-Aufruf fehlgeschlagen',
         }));
 
         function sourceLabel(value) {
-            return LEDGER_SOURCES.get(value) ?? 'Weitere Automatik';
+            return LEDGER_SOURCES.get(value) ?? unknownLabel('Weitere Automatik', value);
         }
 
         function reasonLabel(value) {
@@ -8683,8 +8749,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             if (LEDGER_REASONS.has(text)) return LEDGER_REASONS.get(text);
             if (text.startsWith('llm:')) return text.slice(4).trim() || 'Ohne Begründung';
             if (text.startsWith('anchor:')) return 'Anlass gefunden';
-            if (/^[a-z0-9_.]+:/i.test(text)) return 'Technischer Fehler';
-            if (/^[a-z0-9_.=;-]*$/.test(text)) return text ? 'Ohne Klartext' : 'Ohne Begründung';
+            const [, prefix] = text.match(/^([a-z0-9_.]+):/i) ?? [];
+            if (prefix) return LEDGER_PREFIXES.get(prefix) ?? unknownLabel('Technischer Fehler', prefix);
+            if (/^[a-z0-9_.=;-]*$/.test(text)) return text ? unknownLabel('Unbekannter Grund', text) : 'Ohne Begründung';
             return text;
         }
 
@@ -8786,6 +8853,7 @@ const SOURCES = [
   { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.rose },
   { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.purple },
   { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.teal },
+  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.gold },
   { key: "unknown",  label: "Unbekannt",        color: DASHBOARD_CHART_COLORS.neutral },
 ];
 const SURFACE = DASHBOARD_CHART_THEME.surface;
@@ -9354,7 +9422,7 @@ function renderImportedKinds(overview) {
 const IMPORT_KINDS = {activation:'Neue Mitglieder', engagement:'Beteiligung', joins_by_source:'Beitritte', leavers:'Abgänge', membership:'Mitglieder', muters:'Stummschaltungen', retention:'Rückkehr', popular_text:'Beliebte Textkanäle', popular_voice:'Beliebte Sprachkanäle', referrer:'Verweisende Seiten', top_invites:'Beliebte Einladungen'};
 
 function importKindLabel(kind) {
-    return IMPORT_KINDS[kind] || 'Weitere Discord-Auswertung';
+    return IMPORT_KINDS[kind] || unknownLabel('Weitere Discord-Auswertung', kind);
 }
 
 const IMPORT_METRICS = {
@@ -9369,7 +9437,7 @@ const IMPORT_METRICS = {
 let importedRows = [];
 function importMetricInfo(row) {
     const known = IMPORT_METRICS[row.import_kind]?.[row.dimension];
-    return {key: JSON.stringify([row.import_kind,row.dimension]),label: known?.[0] || importKindLabel(row.import_kind) + ' · ' + plainText(row.dimension, 'Weiterer Wert'),unit: known?.[1] || 'Wert'};
+    return {key: JSON.stringify([row.import_kind,row.dimension]),label: known?.[0] || [importKindLabel(row.import_kind), row.dimension].filter(Boolean).join(' · '),unit: known?.[1] || 'Wert'};
 }
 function renderDiscordImports(overview) {
     importedRows = Array.isArray(overview.imported) ? overview.imported : [];

@@ -388,7 +388,7 @@
                     .map(edge => ({
                         from: edge.source,
                         to: edge.target,
-                        label: relationLabels[edge.relation] || edge.relation,
+                        label: relationLabels[edge.relation] || window.unknownLabel('Andere Verbindung', edge.relation),
                         dashes: edge.confidence === 'INFERRED',
                         relation: edge.relation,
                         color: edge.relation === 'documents' ? '#cfa85c' : '#6c675e'
@@ -669,7 +669,7 @@
                 button.textContent = '↔ Gemeinsamer technischer Beleg: ' + (target.label || target.id);
             } else {
                 const direction = link.source === id ? '→' : '←';
-                button.textContent = direction + ' ' + (relationLabels[link.relation] || link.relation || 'Verbindung') + ': '
+                button.textContent = direction + ' ' + (relationLabels[link.relation] || window.unknownLabel('Andere Verbindung', link.relation)) + ': '
                     + (target.label || target.id) + (link.confidence === 'INFERRED' ? ' (abgeleitet)' : '');
             }
             button.addEventListener('click', () => {
@@ -708,7 +708,7 @@
         for(const [name,source] of Object.entries(snapshot.provenance)) {
             const item=document.createElement('p');
             const revisions=Object.values(source.revisions).map(date).join('; ') || 'nicht belegt';
-            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':'Weitere Quelle';
+            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':window.unknownLabel('Weitere Quelle', name);
             item.textContent=label+': '+source.entries+' Einträge. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
         }
     }
@@ -748,7 +748,7 @@
             }
             for(const gap of status.gaps) {
                 const item=document.createElement('li');
-                item.textContent=gap.title+(/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(gap.reason)?'':': '+gap.reason)+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
+                item.textContent=gap.title+': '+(/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(gap.reason)?window.unknownLabel('Grund ohne Klartext', gap.reason):gap.reason)+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
             if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
         } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';} }

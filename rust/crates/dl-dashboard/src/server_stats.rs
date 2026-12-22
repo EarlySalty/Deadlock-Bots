@@ -548,6 +548,7 @@ fn build_member_sources(data: SourceData) -> Value {
 
     let count = |b: &str| *bucket_counts.get(b).unwrap_or(&0);
     let known_joins = count("public")
+        + count("vanity")
         + count("website")
         + count("twitch")
         + count("personal")
@@ -586,12 +587,12 @@ fn build_member_sources(data: SourceData) -> Value {
         "known_joins": known_joins,
         "unknown_joins": count("unknown"),
         "bucket_counts": {
-            "public": count("public"), "website": count("website"), "twitch": count("twitch"),
+            "public": count("public"), "vanity": count("vanity"), "website": count("website"), "twitch": count("twitch"),
             "personal": count("personal"), "bot_invite": count("bot_invite"),
             "pretracking": count("pretracking"), "unknown": count("unknown"),
         },
         "bucket_labels": {
-            "public": "Server entdecken", "website": "Website", "twitch": "Twitch",
+            "public": "Server entdecken", "vanity": "Server-Link", "website": "Website", "twitch": "Twitch",
             "personal": "Persönlich", "bot_invite": "Bot-Einladungen",
             "pretracking": "Vor Tracking", "unknown": "Unbekannt",
         },
