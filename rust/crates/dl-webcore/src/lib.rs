@@ -10,6 +10,10 @@
 //! - [`client_ip`] — Client-IP-Ermittlung (X-Forwarded-For)
 //! - [`config`] — Web-spezifische ENV-Konfiguration (Namen wie im Original)
 
+pub mod agent_access;
+#[cfg(any(test, feature = "testing"))]
+pub mod agent_testing;
+
 pub mod client_ip;
 pub mod config;
 pub mod dashboard;

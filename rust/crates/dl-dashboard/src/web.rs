@@ -21,9 +21,11 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dl_webcore::agent_access::{self, AgentGuard, AgentIssuer, AgentSession, Service};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
+use crate::agent_rules::AGENT_RULES;
 use crate::auth::{self, InternalReject};
 use crate::authority::{decide_access, BrokerMemberLookup, MemberLookup};
 use crate::config::{AccessLevel, DashboardConfig};
@@ -56,6 +58,7 @@ Discord OAuth Client-ID/Secret fehlen im Windows-Tresor (DeadlockBot).";
 #[derive(Clone)]
 pub struct DashboardApp {
     inner: Arc<Inner>,
+    agent_issuer: AgentIssuer,
 }
 
 struct Inner {
@@ -146,6 +149,7 @@ impl DashboardApp {
             SessionStore::persistent(pool.clone(), cfg.session_ttl_secs, now_unix_f64()).await?;
         let data_dir = cfg.data_dir.clone();
         Ok(Self {
+            agent_issuer: AgentIssuer::unconfigured(),
             inner: Arc::new(Inner {
                 cfg,
                 pool,
@@ -180,6 +184,12 @@ impl DashboardApp {
             None
         };
         Self::build(cfg, pool, lookup, names, ai, lagebild_enabled).await
+    }
+
+    #[must_use]
+    pub fn with_agent_issuer(mut self, issuer: AgentIssuer) -> Self {
+        self.agent_issuer = issuer;
+        self
     }
 
     pub(crate) fn cfg(&self) -> &DashboardConfig {
@@ -253,6 +263,9 @@ impl DashboardApp {
     /// Auth-Gate für lesende `/api`-Routen: ohne erzwungene Auth offen, sonst
     /// gültige Session nötig (wie `_check_auth` ohne CSRF/Full-Access).
     pub(crate) async fn guard_read(&self, headers: &HeaderMap) -> Result<(), Response> {
+        if agent_access::current().is_some() {
+            return Ok(());
+        }
         if self.cfg().auth_misconfigured() {
             return Err(auth_misconfigured_response());
         }
@@ -269,6 +282,9 @@ impl DashboardApp {
     /// Gate für Routen mit `required=True, require_full_access=True`: immer
     /// erzwungen, gültige Session mit Voll-Zugriff nötig (401/403 wie Original).
     pub(crate) async fn guard_full(&self, headers: &HeaderMap) -> Result<(), Response> {
+        if agent_access::current().is_some() {
+            return Ok(());
+        }
         if self.cfg().auth_misconfigured() {
             return Err(auth_misconfigured_response());
         }
@@ -343,7 +359,10 @@ impl DashboardApp {
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<crate::session::Session>, Response> {
-        if self.cfg().auth_misconfigured() || !self.cfg().auth_enforced() {
+        let real_sessions_apply = agent_access::current().is_none()
+            && !self.cfg().auth_misconfigured()
+            && self.cfg().auth_enforced();
+        if !real_sessions_apply {
             return Ok(None);
         }
         for session_id in read_cookies(headers, SESSION_COOKIE) {
@@ -363,7 +382,8 @@ impl DashboardApp {
 // ── Router ──────────────────────────────────────────────────────────────────
 
 pub fn router(app: DashboardApp) -> Router {
-    Router::new()
+    let guard = AgentGuard::new(app.agent_issuer.clone(), Service::DiscordAdmin, AGENT_RULES);
+    let router = Router::new()
         .route(
             "/api/admin/betriebskonfiguration",
             get(crate::operating_config::get).patch(crate::operating_config::save),
@@ -534,8 +554,10 @@ pub fn router(app: DashboardApp) -> Router {
             get(crate::public::guild_stats).options(crate::public::public_cors),
         )
         .merge(crate::agent_access::router())
+        .with_state(app);
+    guard
+        .protect(router)
         .layer(axum::middleware::from_fn(security_headers))
-        .with_state(app)
 }
 
 fn scrim_router(app: DashboardApp) -> Router<DashboardApp> {
@@ -717,6 +739,9 @@ fn render_spa(html: String, display_name: &str, login_next: &str) -> Response {
 /// `/` und `/admin` — liefert die Dashboard-SPA mit eingesetzten Auth-Platzhaltern
 /// (Port von `_handle_index`). Bei erzwungener Auth ohne Session → Discord-Login.
 async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+    if let Some(agent) = agent_access::current() {
+        return spa(&app, &agent.identity.display_name).await;
+    }
     if app.cfg().auth_misconfigured() {
         return auth_misconfigured_response();
     }
@@ -731,14 +756,21 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
         .as_ref()
         .map(|s| s.display_name.clone())
         .unwrap_or_else(|| "Nicht angemeldet".to_string());
-    let Some(html) = load_static_html(&app, "dashboard.html").await else {
+    spa(&app, &display_name).await
+}
+
+async fn spa(app: &DashboardApp, display_name: &str) -> Response {
+    let Some(html) = load_static_html(app, "dashboard.html").await else {
         return err_text(500, "dashboard.html nicht ladbar");
     };
-    render_spa(html, &display_name, "%2Fadmin")
+    render_spa(html, display_name, "%2Fadmin")
 }
 
 /// Alte Insights-Adresse: gleiche Auth wie bisher, anschließend gemeinsame Shell.
 async fn insights_page(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+    if agent_access::current().is_some() {
+        return redirect("/admin#insights", None);
+    }
     if app.cfg().auth_misconfigured() {
         return auth_misconfigured_response();
     }
@@ -753,6 +785,9 @@ async fn insights_page(State(app): State<DashboardApp>, headers: HeaderMap) -> R
 }
 
 async fn auth_me(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+    if let Some(agent) = agent_access::current() {
+        return agent_me(&agent);
+    }
     if app.cfg().auth_misconfigured() {
         return auth_misconfigured_response();
     }
@@ -778,6 +813,19 @@ async fn auth_me(State(app): State<DashboardApp>, headers: HeaderMap) -> Respons
         Ok(None) => err_text(401, "Authentication required"),
         Err(resp) => resp,
     }
+}
+
+fn agent_me(agent: &AgentSession) -> Response {
+    ok_json(json!({
+        "enabled": true,
+        "authenticated": true,
+        "mode": "agent",
+        "user": {
+            "id": agent.discord_user_id(),
+            "display_name": agent.identity.display_name,
+            "username": agent.identity.twitch_login,
+        },
+    }))
 }
 
 async fn login(
@@ -2379,6 +2427,75 @@ mod tests {
         (dir, db, app)
     }
 
+    #[tokio::test]
+    async fn agent_session_reads_the_admin_and_writes_nothing() {
+        use crate::agent_rules::AGENT_RULES;
+        use dl_webcore::agent_access::Access;
+        use dl_webcore::agent_testing::{
+            agent_request, assert_blocked_routes_reject, assert_every_route_classified, send,
+            StubIssuer, STUB_DISCORD_USER_ID, VALID_TOKEN,
+        };
+
+        let stub = StubIssuer::start().await;
+        let (_dir, _db, app) = test_app(DashboardConfig::from_lookup(|_| None)).await;
+        let router = router(app.with_agent_issuer(stub.issuer()));
+        assert_every_route_classified(&router, AGENT_RULES);
+        let blocked = AGENT_RULES
+            .iter()
+            .filter(|(_, _, access)| *access != Access::Read)
+            .count();
+        assert_eq!(
+            assert_blocked_routes_reject(&router, AGENT_RULES).await,
+            blocked
+        );
+
+        let (refusal_status, refusal_headers, _) = send(
+            &router,
+            agent_request("POST", "/api/scrims/matches", VALID_TOKEN),
+        )
+        .await;
+        assert_eq!(refusal_status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal_headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(refusal_headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(refusal_headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            refusal_headers[header::REFERRER_POLICY],
+            "strict-origin-when-cross-origin"
+        );
+
+        let (status, _, body) =
+            send(&router, agent_request("GET", "/api/auth/me", VALID_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        let me: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(me["mode"], "agent");
+        assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID);
+        assert!(me.get("csrf_token").is_none());
+
+        for path in [
+            "/api/server-stats",
+            "/api/member-events",
+            "/api/message-activity",
+            "/api/voice-history",
+            "/api/voice-stats",
+            "/api/user-retention",
+            "/api/audit-log",
+            "/api/co-player-network",
+            "/api/insights/overview",
+            "/api/deadlock/config",
+            "/api/deadlock/heroes",
+            "/api/reaction-roles",
+            "/api/scrim-runtime-control",
+            "/api/scrims",
+            "/api/scrims/match-requests/defaults",
+        ] {
+            let (status, _, _) = send(&router, agent_request("GET", path, VALID_TOKEN)).await;
+            assert!(
+                status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                "{path}: {status}"
+            );
+        }
+    }
+
     async fn test_router(
         cfg: DashboardConfig,
     ) -> (tempfile::TempDir, dl_central_db::TestDb, Router) {
@@ -3362,6 +3479,7 @@ mod visual_brain_route_tests {
             );
         }
         let app = DashboardApp {
+            agent_issuer: AgentIssuer::unconfigured(),
             inner: Arc::new(Inner {
                 oauth: OAuthClient::new(
                     cfg.discord_client_id.clone(),

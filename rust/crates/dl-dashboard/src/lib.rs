@@ -22,6 +22,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod agent_access;
+pub mod agent_rules;
 pub mod analytics;
 pub mod audit;
 pub mod auth;

@@ -18,7 +18,8 @@ use sqlx::PgPool;
 use crate::public::resolve_display_names;
 use crate::timeutil::isoformat_utc;
 use crate::{
-    internal_error, parse_positive_int, require_session, session_user_id, SharedApp, StatsApp,
+    internal_error, parse_positive_int, require_session, require_viewer, session_user_id,
+    SharedApp, StatsApp,
 };
 
 const MAIN_GUILD_ID: i64 = 1_289_721_245_281_292_288;
@@ -194,7 +195,7 @@ fn allowed_visibility_values(viewer_is_member: bool) -> Vec<String> {
 }
 
 fn optional_session_user_id(app: &StatsApp, headers: &HeaderMap) -> Option<i64> {
-    let session = require_session(app, headers).ok()?;
+    let session = require_viewer(app, headers).ok()?;
     session_user_id(&session).ok()
 }
 
@@ -530,7 +531,7 @@ pub async fn handle_me_rank_history(
     headers: HeaderMap,
     Query(params): Params,
 ) -> Response {
-    let session = match require_session(&app, &headers) {
+    let session = match require_viewer(&app, &headers) {
         Ok(session) => session,
         Err(resp) => return resp,
     };

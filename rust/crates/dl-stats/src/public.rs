@@ -883,6 +883,7 @@ mod tests {
                 "http://dashboard.invalid".to_string(),
                 None,
                 None,
+                std::time::Duration::from_secs(3),
             ),
             cookie_secure: false,
             cors_origins: std::collections::HashSet::new(),
