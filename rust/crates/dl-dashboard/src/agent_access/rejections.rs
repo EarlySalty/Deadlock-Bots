@@ -308,7 +308,7 @@ impl RejectionAggregator {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testing"))]
     pub(super) fn seen_len(&self) -> usize {
         self.state
             .lock()
@@ -318,7 +318,7 @@ impl RejectionAggregator {
             .len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testing"))]
     pub(super) fn bucket_len(&self) -> usize {
         self.state
             .lock()

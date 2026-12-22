@@ -867,7 +867,7 @@ impl EventHandler for Handler {
                     guild_id,
                     user_id,
                     channel_id,
-                    was_muted: old.as_ref().map(&muted).unwrap_or(false),
+                    was_muted: old.as_ref().map(muted).unwrap_or(false),
                     is_muted: muted(&new),
                 }
             }
@@ -996,7 +996,7 @@ pub async fn build_loopback_gateway(
     adapter: Arc<DiscordAdapter>,
     router: Arc<InteractionRouter>,
     pool: sqlx::PgPool,
-) -> serenity::Result<serenity::Client> {
+) -> Result<serenity::Client, Box<serenity::Error>> {
     assert!(addr.ip().is_loopback());
     let http = serenity::http::HttpBuilder::new("fixture-only-not-a-token")
         .proxy(format!("http://{addr}"))
@@ -1023,7 +1023,8 @@ pub async fn build_loopback_gateway(
         recording_readiness: Arc::new(AtomicBool::new(false)),
         recording_guild_id: 123,
     })
-    .await?;
+    .await
+    .map_err(Box::new)?;
     assert!(client.ws_url.lock().await.starts_with("ws://127.0.0.1:"));
     adapter.link_cache(client.cache.clone());
     Ok(client)

@@ -1252,9 +1252,9 @@ step1_title = ""
             assert_eq!(attachment.id as usize, index);
         }
         // Jeder Abschnitts-Container beginnt mit seinem Banner (type 12)
-        for container_index in 0..=5 {
+        for (container_index, container) in payload.components[..=5].iter().enumerate() {
             assert_eq!(
-                payload.components[container_index]["components"][0]["type"],
+                container["components"][0]["type"],
                 json!(12),
                 "Container {container_index} ohne Banner-Media"
             );

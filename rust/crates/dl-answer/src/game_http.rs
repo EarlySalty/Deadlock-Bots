@@ -191,7 +191,8 @@ mod tests {
 
     #[test]
     fn oeffentliche_prosa_wird_nicht_als_creator_verifiziert() {
-        let result = validate_wire(wire("answered", vec![item("prose")]), "probe").unwrap();
+        let result = validate_wire(wire("answered", vec![item("prose")]), "probe")
+            .expect("belegte Antwort muss die Validierung bestehen");
         assert!(matches!(
             &result.evidence[0].source,
             Source::GameData { .. }
@@ -203,7 +204,7 @@ mod tests {
     fn fehlende_belege_sind_keine_transportstoerung() {
         assert!(
             validate_wire(wire("insufficient_evidence", vec![]), "probe")
-                .unwrap()
+                .expect("fehlende Belege sind eine gueltige Antwort")
                 .evidence
                 .is_empty()
         );

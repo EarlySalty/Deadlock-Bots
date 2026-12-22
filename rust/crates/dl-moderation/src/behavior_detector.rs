@@ -1444,8 +1444,7 @@ mod tests {
         let joined_at = Some(now - 30 * 24 * 3600);
 
         let mut old_chat = event(555, 1, 1001, "normale nachricht", created_at, joined_at);
-        old_chat.message_created_at =
-            chrono::DateTime::from_timestamp(now - 1200, 0).expect("ts");
+        old_chat.message_created_at = chrono::DateTime::from_timestamp(now - 1200, 0).expect("ts");
         let mut recent_chat = event(555, 2, 1002, "auch normal", created_at, joined_at);
         recent_chat.message_created_at =
             chrono::DateTime::from_timestamp(now - 200, 0).expect("ts");
@@ -1460,9 +1459,21 @@ mod tests {
         img_b.image_attachment_count = 1;
         img_b.image_attachment_urls = vec!["https://img/b.png".to_string()];
 
-        assert!(detector.detect(1, &old_chat, false).await.into_signal().is_none());
-        assert!(detector.detect(1, &recent_chat, false).await.into_signal().is_none());
-        assert!(detector.detect(1, &img_a, false).await.into_signal().is_none());
+        assert!(detector
+            .detect(1, &old_chat, false)
+            .await
+            .into_signal()
+            .is_none());
+        assert!(detector
+            .detect(1, &recent_chat, false)
+            .await
+            .into_signal()
+            .is_none());
+        assert!(detector
+            .detect(1, &img_a, false)
+            .await
+            .into_signal()
+            .is_none());
         let sig = detector
             .detect(1, &img_b, false)
             .await

@@ -1097,11 +1097,14 @@ mod tests {
             client
                 .invite_from_bot(99, 7, "123456789", 42)
                 .await
-                .unwrap(),
+                .expect("Lounge-Einladung muss die Handler-Antwort liefern"),
             response
         );
         assert_eq!(
-            received.lock().unwrap().as_slice(),
+            received
+                .lock()
+                .expect("Mock-Empfangsliste darf nicht vergiftet sein")
+                .as_slice(),
             &[json!({
                 "kind": "slash_command",
                 "interaction": {
@@ -1111,7 +1114,13 @@ mod tests {
             })]
         );
         assert!(client.invite_from_bot(0, 7, "123456789", 42).await.is_err());
-        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(
+            received
+                .lock()
+                .expect("Mock-Empfangsliste darf nicht vergiftet sein")
+                .len(),
+            1
+        );
         server.abort();
     }
 

@@ -415,7 +415,7 @@ pub(crate) mod tests {
             })
             .to_string(),
         )
-        .unwrap()
+        .expect("fixture receipt keys")
     }
 
     #[test]
@@ -443,7 +443,10 @@ pub(crate) mod tests {
                 "{field}"
             );
             let mut absent = ack.clone();
-            absent.as_object_mut().unwrap().remove(field);
+            absent
+                .as_object_mut()
+                .expect("ACK fixture is an object")
+                .remove(field);
             assert!(
                 validate_ack(&absent, 42, "op", 1, "erase", None).is_err(),
                 "{field} missing"
@@ -453,7 +456,7 @@ pub(crate) mod tests {
         replay["status"] = json!("replayed");
         assert!(validate_ack(&replay, 42, "op", 1, "erase", None).is_ok());
         let floor = DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")
-            .unwrap()
+            .expect("fixture floor timestamp")
             .with_timezone(&Utc);
         let mut consent = replay;
         consent["action"] = json!("consent");
@@ -568,7 +571,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn delta_privacy_pending_delete_guard_and_exact_retry_schedule() {
-        let db = dl_central_db::testing::test_pool().await.unwrap();
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test database");
         let pool = db.pool();
         let keys = fixture_keys();
         let remote = Arc::new(Mutex::new(Remote {
@@ -576,13 +581,15 @@ pub(crate) mod tests {
             ..Remote::default()
         }));
         let (client, server) = server(remote.clone()).await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = pool.begin().await.expect("begin transaction");
         crate::privacy::lock_user_privacy(&mut tx, 42)
             .await
-            .unwrap();
-        enqueue(&mut tx, 42, "erase").await.unwrap();
-        enqueue(&mut tx, 42, "consent").await.unwrap();
-        tx.commit().await.unwrap();
+            .expect("lock user privacy");
+        enqueue(&mut tx, 42, "erase").await.expect("enqueue erase");
+        enqueue(&mut tx, 42, "consent")
+            .await
+            .expect("enqueue consent");
+        tx.commit().await.expect("commit transaction");
         assert!(
             sqlx::query("DELETE FROM community.scout_privacy_outbox WHERE discord_id=42")
                 .execute(pool)
@@ -592,21 +599,21 @@ pub(crate) mod tests {
         assert!(deliver_pending_with_receipts(pool, &client, Some(&keys))
             .await
             .is_err());
-        let pending:Vec<(i64,i32,bool)>=sqlx::query_as("SELECT epoch,attempts,next_attempt_at>clock_timestamp() FROM community.scout_privacy_outbox ORDER BY epoch").fetch_all(pool).await.unwrap();
+        let pending:Vec<(i64,i32,bool)>=sqlx::query_as("SELECT epoch,attempts,next_attempt_at>clock_timestamp() FROM community.scout_privacy_outbox ORDER BY epoch").fetch_all(pool).await.expect("pending outbox rows");
         assert_eq!(pending, vec![(1, 1, true), (2, 0, false)]);
         deliver_pending_with_receipts(pool, &client, Some(&keys))
             .await
-            .unwrap();
-        assert_eq!(remote.lock().unwrap().requests.len(), 1);
-        sqlx::query("UPDATE community.scout_privacy_outbox SET next_attempt_at=clock_timestamp() WHERE epoch=1").execute(pool).await.unwrap();
+            .expect("delivery after retry window");
+        assert_eq!(remote.lock().expect("test state").requests.len(), 1);
+        sqlx::query("UPDATE community.scout_privacy_outbox SET next_attempt_at=clock_timestamp() WHERE epoch=1").execute(pool).await.expect("reset retry window");
         deliver_pending_with_receipts(pool, &client, Some(&keys))
             .await
-            .unwrap();
+            .expect("final delivery");
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM community.scout_privacy_outbox")
                 .fetch_one(pool)
                 .await
-                .unwrap(),
+                .expect("outbox count"),
             0
         );
         assert_eq!(
@@ -615,7 +622,7 @@ pub(crate) mod tests {
             )
             .fetch_one(pool)
             .await
-            .unwrap(),
+            .expect("receipt count"),
             2
         );
         server.abort();
@@ -676,7 +683,7 @@ pub(crate) mod tests {
             sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
                 .fetch_one(pool)
                 .await
-                .unwrap();
+                .expect("receipt count after rollback");
         assert_eq!(receipts, 0);
         sqlx::query("DROP TRIGGER reject_scout_ack ON community.scout_privacy_outbox")
             .execute(pool)
@@ -715,21 +722,21 @@ pub(crate) mod tests {
             sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_ack_receipts")
                 .fetch_one(pool)
                 .await
-                .unwrap();
+                .expect("receipt count after delivery");
         assert_eq!(receipts, 2);
         sqlx::query("INSERT INTO community.scout_privacy_outbox(operation_id,discord_id,epoch,action) VALUES($1,42,1,'erase')")
-            .bind(&original[0].0).execute(pool).await.unwrap();
-        let calls = remote.lock().unwrap().requests.len();
+            .bind(&original[0].0).execute(pool).await.expect("reinsert acknowledged operation");
+        let calls = remote.lock().expect("test state").requests.len();
         deliver_user_with_receipts(pool, &client, 42, Some(&keys))
             .await
             .expect("Authenticated local receipt replay");
-        assert_eq!(remote.lock().unwrap().requests.len(), calls);
-        assert_eq!(remote.lock().unwrap().epoch, 2);
+        assert_eq!(remote.lock().expect("test state").requests.len(), calls);
+        assert_eq!(remote.lock().expect("test state").epoch, 2);
         let pending: i64 =
             sqlx::query_scalar("SELECT count(*) FROM community.scout_privacy_outbox")
                 .fetch_one(pool)
                 .await
-                .unwrap();
+                .expect("outbox count after replay");
         assert_eq!(pending, 0);
 
         crate::privacy::set_opt_in(pool, 42, Utc::now().timestamp())

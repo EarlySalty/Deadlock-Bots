@@ -2315,7 +2315,8 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             let client = client.clone();
             let semaphore = semaphore.clone();
             join_set.spawn(async move {
-                let Ok(_permit) = tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
+                let Ok(_permit) =
+                    tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
                 else {
                     return None;
                 };

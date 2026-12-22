@@ -2338,9 +2338,9 @@ fn router_dm_stay_reply(mode: &str, lane_id: u64) -> BridgeReply {
 
 fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) -> BridgeReply {
     match outcome {
-        RouterSpawnOutcome::Created { lane_id } => {
-            router_dm_reply(format!("Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."))
-        }
+        RouterSpawnOutcome::Created { lane_id } => router_dm_reply(format!(
+            "Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."
+        )),
         RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
             router_dm_reply(format!("Du bist schon in deiner Lane <#{lane_id}>."))
         }

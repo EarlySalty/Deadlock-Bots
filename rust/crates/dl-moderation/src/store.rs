@@ -309,8 +309,7 @@ impl ModerationStore {
             .flatten()
             .and_then(|value| db_id_to_u64(value, "mod_review_message_id"));
         let wave_messages = wave_messages_from_ai_raw(ai_raw.as_deref(), channel_id, message_id);
-        let image_urls =
-            image_urls_from_case_json(ai_raw.as_deref(), attachments_raw.as_deref());
+        let image_urls = image_urls_from_case_json(ai_raw.as_deref(), attachments_raw.as_deref());
         let matched_hash_id = matched_hash_id_from_ai_raw(ai_raw.as_deref());
 
         Some(CaseRecord {
@@ -438,9 +437,7 @@ impl ModerationStore {
 
         match result {
             Ok(row) => {
-                let privacy_hidden = row
-                    .try_get::<bool, _>("privacy_hidden")
-                    .unwrap_or(false);
+                let privacy_hidden = row.try_get::<bool, _>("privacy_hidden").unwrap_or(false);
                 let prior_confirmed_offenses = row
                     .try_get::<i64, _>("prior_confirmed_offenses")
                     .ok()
@@ -793,7 +790,10 @@ pub(crate) fn wave_messages_from_ai_raw(
 ) -> Vec<(u64, u64)> {
     let mut targets = Vec::new();
     if let Some(value) = raw.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) {
-        if let Some(messages) = value.pointer("/behavior/messages").and_then(|v| v.as_array()) {
+        if let Some(messages) = value
+            .pointer("/behavior/messages")
+            .and_then(|v| v.as_array())
+        {
             for item in messages {
                 if let (Some(ch), Some(msg)) = (
                     item.get("channel_id").and_then(json_u64),
@@ -867,8 +867,8 @@ pub(crate) fn image_urls_from_case_json(
             }
         }
     }
-    if let Some(attachments) = attachments_raw
-        .and_then(|text| serde_json::from_str::<Vec<CaseAttachment>>(text).ok())
+    if let Some(attachments) =
+        attachments_raw.and_then(|text| serde_json::from_str::<Vec<CaseAttachment>>(text).ok())
     {
         for attachment in attachments {
             if attachment.content_type.starts_with("image/")

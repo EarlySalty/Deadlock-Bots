@@ -767,18 +767,26 @@ mod tests {
                 {"source":"neighbor", "target":"unrelated", "relation":"calls"}
             ]
         }))
-        .unwrap();
-        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).unwrap();
+        .expect("test graph JSON matches RawGraph");
+        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).expect("test graph reduces");
         assert_eq!(graph.nodes.len(), 4);
         assert_eq!(graph.links.len(), 2);
         assert_eq!(graph.unlinked_documents, 1);
-        let document = graph.nodes.iter().find(|node| node.id == "doc").unwrap();
-        let code = graph.nodes.iter().find(|node| node.id == "code").unwrap();
+        let document = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == "doc")
+            .expect("doc node is kept");
+        let code = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == "code")
+            .expect("code node is kept");
         assert_eq!(document.layer, "knowledge");
         assert_eq!(document.visibility, "internal");
         assert_eq!(code.layer, "evidence");
         assert_eq!(code.visibility, "internal");
-        let encoded = serde_json::to_string(&graph).unwrap();
+        let encoded = serde_json::to_string(&graph).expect("graph serializes");
         assert!(!encoded.contains("file://"));
         assert!(!encoded.contains("unrelated"));
     }
@@ -826,8 +834,9 @@ mod tests {
             nodes.push(serde_json::json!({"id":format!("code-{index}")}));
             links.push(serde_json::json!({"source":"doc", "target":format!("code-{index}"), "relation":"documents"}));
         }
-        let raw = serde_json::from_value(serde_json::json!({"nodes":nodes,"links":links})).unwrap();
-        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).unwrap();
+        let raw = serde_json::from_value(serde_json::json!({"nodes":nodes,"links":links}))
+            .expect("generated graph JSON matches RawGraph");
+        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).expect("generated graph reduces");
         assert_eq!(graph.nodes.len(), MAX_NODES);
         assert_eq!(graph.omitted_nodes, 101);
         assert_eq!(graph.unlinked_documents, 0);
@@ -836,7 +845,7 @@ mod tests {
                 .nodes
                 .iter()
                 .find(|node| node.id == "doc")
-                .unwrap()
+                .expect("doc node is kept")
                 .evidence_links,
             1600
         );
@@ -844,22 +853,26 @@ mod tests {
 
     #[tokio::test]
     async fn cache_wird_beim_neuen_dateistand_erneuert() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("temp dir is created");
         let path = dir.path().join("graph.json");
         std::fs::write(
             &path,
             r#"{"nodes":[{"id":"a","metadata":{"kind":"corpus"}}],"links":[]}"#,
         )
-        .unwrap();
-        let first = cached_graph(path.clone()).await.unwrap();
-        let same = cached_graph(path.clone()).await.unwrap();
+        .expect("initial graph file is written");
+        let first = cached_graph(path.clone())
+            .await
+            .expect("initial graph loads");
+        let same = cached_graph(path.clone())
+            .await
+            .expect("cached graph loads");
         assert_eq!(first.as_ptr(), same.as_ptr());
         std::fs::write(
             &path,
             r#"{"nodes":[{"id":"neuer-stand","metadata":{"kind":"corpus"}}],"links":[]}"#,
         )
-        .unwrap();
-        let updated = cached_graph(path).await.unwrap();
+        .expect("updated graph file is written");
+        let updated = cached_graph(path).await.expect("updated graph loads");
         assert_ne!(first, updated);
         assert!(String::from_utf8_lossy(&updated).contains("neuer-stand"));
     }

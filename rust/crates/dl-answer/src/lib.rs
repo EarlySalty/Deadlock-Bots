@@ -627,7 +627,10 @@ mod tests {
         #[async_trait::async_trait]
         impl Retriever for Capture {
             async fn retrieve(&self, question: &str) -> Result<Retrieved, AnswerError> {
-                self.0.lock().unwrap().push(question.into());
+                self.0
+                    .lock()
+                    .expect("Fragenprotokoll darf nicht vergiftet sein")
+                    .push(question.into());
                 Ok(Retrieved {
                     evidence: vec![evidence("C1")],
                     ..Default::default()
@@ -666,7 +669,13 @@ mod tests {
                 .await,
             Ok(Answer::Grounded { .. })
         ));
-        assert_eq!(*capture.0.lock().unwrap(), vec!["Was ist ein Pate?"]);
+        assert_eq!(
+            *capture
+                .0
+                .lock()
+                .expect("Fragenprotokoll darf nicht vergiftet sein"),
+            vec!["Was ist ein Pate?"]
+        );
     }
     #[tokio::test]
     async fn ein_quellenausfall_erhaelt_andere_belege_mit_unvermeidbarem_hinweis() {
