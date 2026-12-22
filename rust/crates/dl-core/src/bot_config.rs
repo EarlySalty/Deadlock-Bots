@@ -80,7 +80,7 @@ pub struct BotConfig {
     pub agent_access: AgentAccessConfig,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentAccessConfig {
     pub socket_path: String,
@@ -88,6 +88,7 @@ pub struct AgentAccessConfig {
     pub enabled_services: Vec<String>,
     pub code_ttl_seconds: u32,
     pub request_timeout_seconds: u32,
+    pub rejection_retention_days: u32,
     pub twitch_user_id: String,
     pub twitch_login: String,
     pub discord_user_id: String,
@@ -108,6 +109,7 @@ impl Default for AgentAccessConfig {
             enabled_services: Vec::new(),
             code_ttl_seconds: 30,
             request_timeout_seconds: 10,
+            rejection_retention_days: 30,
             twitch_user_id: String::new(),
             twitch_login: String::new(),
             discord_user_id: String::new(),

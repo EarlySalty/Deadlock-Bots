@@ -89,14 +89,25 @@ pub struct DashboardConfig {
     /// Tokens für die Twitch-internen Routen (validate/import-session).
     pub twitch_tokens: Vec<String>,
     pub agent_access: Option<Settings>,
+    pub agent_access_config_error: Option<crate::agent_access::ConfigError>,
 }
 
 impl DashboardConfig {
     pub fn from_env() -> Self {
         let mut config = Self::from_lookup(dl_core::runtime_config::lookup);
-        config.agent_access = dl_core::config::process_bot_config()
-            .ok()
-            .and_then(|operating| Settings::from_config(&operating.snapshot().agent_access));
+        if let Ok(operating) = dl_core::config::process_bot_config() {
+            match Settings::from_config(&operating.snapshot().agent_access) {
+                Ok(settings) => config.agent_access = settings,
+                Err(error) => {
+                    tracing::error!(
+                        field = error.field,
+                        reason = error.reason,
+                        "agent access configuration invalid; feature disabled"
+                    );
+                    config.agent_access_config_error = Some(error);
+                }
+            }
+        }
         config
     }
 
@@ -178,6 +189,7 @@ impl DashboardConfig {
             turnier_tokens,
             twitch_tokens,
             agent_access: None,
+            agent_access_config_error: None,
         }
     }
 

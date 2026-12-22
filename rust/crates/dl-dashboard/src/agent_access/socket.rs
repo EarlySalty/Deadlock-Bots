@@ -35,6 +35,7 @@ enum Failure {
     InvalidRequest,
     InvalidLabel,
     InvalidTarget,
+    ServiceNotEnabled,
     UnknownSession,
     SwitchedOff,
     TooMany,
@@ -50,6 +51,10 @@ impl Failure {
                 "Die Bezeichnung muss 1 bis 80 Zeichen ohne Steuerzeichen haben.",
             ),
             Self::InvalidTarget => ("invalid_target", "Dieses Ziel ist unbekannt."),
+            Self::ServiceNotEnabled => (
+                "service_not_enabled",
+                "Der Dienst für dieses Ziel ist für den Agentenzugang nicht freigeschaltet.",
+            ),
             Self::UnknownSession => ("unknown_session", "Diese Sitzung ist unbekannt."),
             Self::SwitchedOff => ("switched_off", "Der Agentenzugang ist abgeschaltet."),
             Self::TooMany => (
@@ -84,10 +89,16 @@ impl From<IssueError> for Failure {
 
 pub fn spawn(app: DashboardApp) {
     let Some(settings) = app.cfg().agent_access.clone() else {
-        tracing::info!("agent access is not configured");
+        if app.cfg().agent_access_config_error.is_none() {
+            tracing::info!("agent access is not configured");
+        }
         return;
     };
-    tokio::spawn(sweep(app.clone()));
+    tokio::spawn(sweep(app.clone(), settings.rejection_retention_days));
+    spawn_socket(app, settings);
+}
+
+pub(super) fn spawn_socket(app: DashboardApp, settings: Settings) {
     tokio::spawn(async move {
         if let Err(error) = serve(app, &settings).await {
             tracing::error!(%error, "agent access socket unavailable, nobody can sign in");
@@ -95,12 +106,19 @@ pub fn spawn(app: DashboardApp) {
     });
 }
 
-async fn sweep(app: DashboardApp) {
+async fn sweep(app: DashboardApp, retention_days: u32) {
     let mut interval = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         interval.tick().await;
-        if let Err(error) = store::sweep_expired(app.pool(), Utc::now()).await {
+        let now = Utc::now();
+        if let Err(error) = store::sweep_expired(app.pool(), now).await {
             tracing::warn!(%error, "agent session expiry not recorded");
+        }
+        if let Err(error) = app.agent_rejections().flush_due(app.pool(), now).await {
+            tracing::warn!(%error, "agent access rejection summary not recorded");
+        }
+        if let Err(error) = store::purge_old_rejections(app.pool(), now, retention_days).await {
+            tracing::warn!(%error, "expired agent access rejections not purged");
         }
     }
 }
@@ -211,7 +229,10 @@ async fn issue(
     if length == 0 || length > MAX_LABEL_CHARS || label.chars().any(char::is_control) {
         return Err(Failure::InvalidLabel);
     }
-    super::target_url(target).ok_or(Failure::InvalidTarget)?;
+    let target_spec = super::lookup_target(target).ok_or(Failure::InvalidTarget)?;
+    if !settings.service_enabled(target_spec.service) {
+        return Err(Failure::ServiceNotEnabled);
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let code = token::token_urlsafe(SECRET_BYTES);
     let now = Utc::now();

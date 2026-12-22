@@ -91,16 +91,39 @@ async fn main() -> anyhow::Result<()> {
     dl_dashboard::agent_access::spawn(dashboard.clone());
     let dashboard_server = axum::serve(
         dashboard_listener,
-        dl_dashboard::router(dashboard)
+        dl_dashboard::router(dashboard.clone())
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     );
 
     tracing::info!("dl-web läuft — beenden mit Ctrl+C");
-    tokio::select! {
-        result = tierlist_server => result.context("Tierlist-Server")?,
-        result = stats_server => result.context("Public-Stats-Server")?,
-        result = dashboard_server => result.context("Dashboard-Server")?,
-        _ = tokio::signal::ctrl_c() => tracing::info!("dl-web beendet"),
+    let server_result = tokio::select! {
+        result = tierlist_server => result.context("Tierlist-Server"),
+        result = stats_server => result.context("Public-Stats-Server"),
+        result = dashboard_server => result.context("Dashboard-Server"),
+        _ = shutdown_signal() => {
+            tracing::info!("dl-web beendet");
+            Ok(())
+        }
+    };
+    dl_dashboard::agent_access::flush(&dashboard).await;
+    server_result
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "SIGTERM handler not installed");
+            }
+        }
     }
-    Ok(())
+    let _ = tokio::signal::ctrl_c().await;
 }

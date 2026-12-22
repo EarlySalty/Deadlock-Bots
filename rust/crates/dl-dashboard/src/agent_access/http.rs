@@ -10,7 +10,8 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::event::{Event, Kind};
+use super::event::{Kind, ISSUER};
+use super::rejections::RejectionRecord;
 use super::{store, Settings, COOKIE_DOMAIN, COOKIE_NAME, SESSION_SECONDS, TOKEN_PREFIX};
 use crate::{token, DashboardApp};
 
@@ -20,8 +21,26 @@ const LOGIN_CSS: &str = include_str!("login.css");
 pub(super) const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                          connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const REDEEM_ROUTE: &str = "/agent-login/redeem";
-const SESSION_INVALID: &str = "Die Agenten-Sitzung ist abgelaufen oder ungültig.";
+const FINISH_ROUTE: &str = "/agent-login/finish";
+
+const LINK_INVALID: &str =
+    "Dieser Anmeldelink ist ungültig, abgelaufen oder schon benutzt. Fordere einen neuen Link an.";
+const ADDRESS_NOT_ALLOWED_REDEEM: &str =
+    "Diese Adresse ist für den Agentenzugang nicht freigegeben. Der Anmeldelink wurde nicht \
+     verbraucht; ein neuer Link hilft hier nicht.";
+const ADDRESS_NOT_ALLOWED_FINISH: &str =
+    "Das Sitzungs-Cookie wurde in diesem Browser entfernt, aber von dieser Adresse kann die \
+     Sitzung auf dem Server nicht beendet werden. Sie endet dort nach höchstens 45 Minuten \
+     automatisch.";
+const ORIGIN_NOT_ALLOWED_REDEEM: &str =
+    "Die Anmeldung muss direkt über diese Anmeldeseite gestartet werden.";
+const ORIGIN_NOT_ALLOWED_FINISH: &str =
+    "Diese Anfrage stammt nicht von dieser Seite und wurde abgelehnt.";
+const ACCESS_OFF: &str =
+    "Der Agentenzugang ist auf diesem Server nicht eingerichtet. Falls in diesem Browser noch \
+     eine Agenten-Sitzung aktiv ist, kannst du sie hier beenden.";
 const UNAVAILABLE: &str = "Die Agenten-Sitzung kann gerade nicht geprüft werden.";
+const SESSION_ENDED: &str = "In diesem Browser läuft jetzt keine Agenten-Sitzung mehr.";
 
 #[derive(Debug, Clone, Copy)]
 enum Rejection {
@@ -53,25 +72,27 @@ pub(super) fn router() -> Router<DashboardApp> {
         .route("/agent-login/app.js", get(script))
         .route("/agent-login/app.css", get(style))
         .route(REDEEM_ROUTE, post(redeem))
-        .route("/agent-login/finish", post(finish))
+        .route(FINISH_ROUTE, post(finish))
 }
 
 async fn page(State(app): State<DashboardApp>) -> Response {
-    asset(&app, "text/html; charset=utf-8", LOGIN_HTML)
+    let body = if app.cfg().agent_access.is_some() {
+        LOGIN_HTML.to_string()
+    } else {
+        LOGIN_HTML.replace("data-agent-access=\"on\"", "data-agent-access=\"off\"")
+    };
+    asset("text/html; charset=utf-8", body)
 }
 
-async fn script(State(app): State<DashboardApp>) -> Response {
-    asset(&app, "text/javascript; charset=utf-8", LOGIN_JS)
+async fn script() -> Response {
+    asset("text/javascript; charset=utf-8", LOGIN_JS)
 }
 
-async fn style(State(app): State<DashboardApp>) -> Response {
-    asset(&app, "text/css; charset=utf-8", LOGIN_CSS)
+async fn style() -> Response {
+    asset("text/css; charset=utf-8", LOGIN_CSS)
 }
 
-fn asset(app: &DashboardApp, content_type: &'static str, body: &'static str) -> Response {
-    if app.cfg().agent_access.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
@@ -84,22 +105,29 @@ fn asset(app: &DashboardApp, content_type: &'static str, body: &'static str) -> 
         .into_response()
 }
 
-fn check_request<'a>(
+fn check_redeem<'a>(
     app: &'a DashboardApp,
     peer: &SocketAddr,
     headers: &HeaderMap,
-) -> Result<&'a Settings, Rejection> {
-    let settings = app.cfg().agent_access.as_ref();
+) -> Result<&'a Settings, RedeemCheckError> {
     if !peer.ip().to_canonical().is_loopback() {
-        return Err(Rejection::Peer);
+        return Err(RedeemCheckError::Rejected(Rejection::Peer));
     }
-    let settings = settings
-        .filter(|settings| super::client_ip(headers).is_some_and(|ip| settings.allows(ip)))
-        .ok_or(Rejection::ClientIp)?;
+    let Some(settings) = app.cfg().agent_access.as_ref() else {
+        return Err(RedeemCheckError::FeatureOff);
+    };
+    if !super::client_ip(headers).is_some_and(|ip| settings.allows(ip)) {
+        return Err(RedeemCheckError::Rejected(Rejection::ClientIp));
+    }
     if !same_origin(headers) {
-        return Err(Rejection::Origin);
+        return Err(RedeemCheckError::Rejected(Rejection::Origin));
     }
     Ok(settings)
+}
+
+enum RedeemCheckError {
+    FeatureOff,
+    Rejected(Rejection),
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
@@ -117,14 +145,6 @@ fn failure(status: StatusCode, error: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn invalid() -> Response {
-    failure(
-        StatusCode::UNAUTHORIZED,
-        "agent_session_invalid",
-        SESSION_INVALID,
-    )
-}
-
 fn unavailable() -> Response {
     failure(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -133,19 +153,69 @@ fn unavailable() -> Response {
     )
 }
 
-async fn reject_redeem(app: &DashboardApp, rejection: Rejection) -> Response {
-    if app.cfg().agent_access.is_none() {
-        return invalid();
+fn feature_off() -> Response {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_access_off",
+        ACCESS_OFF,
+    )
+}
+
+fn redeem_failure(rejection: Rejection) -> Response {
+    match rejection {
+        Rejection::Peer | Rejection::ClientIp => failure(
+            StatusCode::FORBIDDEN,
+            "agent_address_not_allowed",
+            ADDRESS_NOT_ALLOWED_REDEEM,
+        ),
+        Rejection::Origin => failure(
+            StatusCode::FORBIDDEN,
+            "agent_origin_not_allowed",
+            ORIGIN_NOT_ALLOWED_REDEEM,
+        ),
+        Rejection::Code => failure(
+            StatusCode::UNAUTHORIZED,
+            "agent_session_invalid",
+            LINK_INVALID,
+        ),
     }
-    let mut event = Event::issuer(Kind::RedeemRejected, None, Utc::now());
-    event.method = Some("POST".to_string());
-    event.route = Some(REDEEM_ROUTE.to_string());
-    event.category = Some(rejection.category().to_string());
-    if let Err(error) = store::insert_event(app.pool(), &event).await {
+}
+
+async fn record_http_rejection(
+    app: &DashboardApp,
+    route: &'static str,
+    rejection: Rejection,
+) -> Result<(), sqlx::Error> {
+    if app.cfg().agent_access.is_none() {
+        return Ok(());
+    }
+    let now = Utc::now();
+    app.agent_rejections()
+        .record(
+            app.pool(),
+            RejectionRecord {
+                event_id: None,
+                kind: Kind::RedeemRejected,
+                service: ISSUER,
+                method: Some("POST".to_string()),
+                route: Some(route.to_string()),
+                reason: rejection.category().to_string(),
+                session_id: None,
+                agent_label: None,
+                occurrences: 1,
+                at: now,
+            },
+            now,
+        )
+        .await
+}
+
+async fn reject_redeem(app: &DashboardApp, rejection: Rejection) -> Response {
+    if let Err(error) = record_http_rejection(app, REDEEM_ROUTE, rejection).await {
         tracing::error!(%error, "agent access rejection not logged");
         return unavailable();
     }
-    invalid()
+    redeem_failure(rejection)
 }
 
 async fn redeem(
@@ -154,8 +224,12 @@ async fn redeem(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(rejection) = check_request(&app, &peer, &headers) {
-        return reject_redeem(&app, rejection).await;
+    match check_redeem(&app, &peer, &headers) {
+        Ok(_settings) => {}
+        Err(RedeemCheckError::FeatureOff) => return feature_off(),
+        Err(RedeemCheckError::Rejected(rejection)) => {
+            return reject_redeem(&app, rejection).await;
+        }
     }
     let Ok(request) = serde_json::from_slice::<Redeem>(&body) else {
         return reject_redeem(&app, Rejection::Code).await;
@@ -191,6 +265,12 @@ fn cookie(value: &str, max_age: i64) -> Option<(HeaderName, HeaderValue)> {
         .map(|value| (header::SET_COOKIE, value))
 }
 
+fn clear_cookie(response: &mut Response) {
+    if let Some((name, value)) = cookie("", 0) {
+        response.headers_mut().insert(name, value);
+    }
+}
+
 fn signed_in(session_token: &str, target: &str) -> Response {
     let (Some(cookie), Some(next)) = (
         cookie(session_token, SESSION_SECONDS),
@@ -211,21 +291,49 @@ async fn finish(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if check_request(&app, &peer, &headers).is_err() {
-        return invalid();
+    if !same_origin(&headers) {
+        if let Err(error) = record_http_rejection(&app, FINISH_ROUTE, Rejection::Origin).await {
+            tracing::error!(%error, "agent access finish rejection not logged");
+        }
+        return failure(
+            StatusCode::FORBIDDEN,
+            "agent_origin_not_allowed",
+            ORIGIN_NOT_ALLOWED_FINISH,
+        );
     }
+
+    let address_rejection = if !peer.ip().to_canonical().is_loopback() {
+        Some(Rejection::Peer)
+    } else if let Some(settings) = app.cfg().agent_access.as_ref() {
+        (!super::client_ip(&headers).is_some_and(|ip| settings.allows(ip)))
+            .then_some(Rejection::ClientIp)
+    } else {
+        None
+    };
+
+    if let Some(rejection) = address_rejection {
+        if let Err(error) = record_http_rejection(&app, FINISH_ROUTE, rejection).await {
+            tracing::error!(%error, "agent access finish rejection not logged");
+        }
+        let mut response = failure(
+            StatusCode::FORBIDDEN,
+            "agent_address_not_allowed",
+            ADDRESS_NOT_ALLOWED_FINISH,
+        );
+        clear_cookie(&mut response);
+        return response;
+    }
+
     if let Err(error) = end_cookie_sessions(&app, &headers).await {
         tracing::error!(%error, "agent session not ended");
         return unavailable();
     }
     let mut response = (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "ok": true })),
+        Json(json!({ "ok": true, "message": SESSION_ENDED })),
     )
         .into_response();
-    if let Some((name, value)) = cookie("", 0) {
-        response.headers_mut().insert(name, value);
-    }
+    clear_cookie(&mut response);
     response
 }
 

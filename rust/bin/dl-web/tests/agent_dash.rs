@@ -97,7 +97,7 @@ async fn serve(dir: &Path, config: &Path, pool: sqlx::PgPool) -> Web {
     cfg.data_dir = dir.to_path_buf();
     cfg.broker_base = "http://127.0.0.1:9".to_string();
     let file = BotConfig::load(config).expect("config");
-    cfg.agent_access = Some(Settings::from_config(&file.agent_access).expect("settings"));
+    cfg.agent_access = Settings::from_config(&file.agent_access).expect("valid settings");
     let app = DashboardApp::from_config(cfg, pool).await.expect("app");
     agent_access::spawn(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -147,6 +147,24 @@ async fn agent_dash_drives_a_whole_session() {
         .expect("test_pool");
     let config = write_config(dir.path());
     let web = serve(dir.path(), &config, db.pool().clone()).await;
+
+    let refused = agent_dash(
+        &config,
+        &["login", "--target", "tierlist", "--label", "e2e"],
+    )
+    .await;
+    assert!(!refused.status.success());
+    let refused_body = reply(&refused);
+    assert_eq!(
+        refused_body["error"], "service_not_enabled",
+        "{refused_body}"
+    );
+    assert!(
+        refused_body["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "{refused_body}"
+    );
 
     let (session_id, token) = sign_in(&web, &config).await;
     assert_eq!(web.validate(&token).await["active"], true);

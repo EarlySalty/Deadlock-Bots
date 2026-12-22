@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub(super) const ISSUER: &str = "issuer";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Issue,
@@ -46,6 +46,10 @@ impl Kind {
     }
 }
 
+fn default_occurrences() -> i32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Event {
     pub event_id: String,
@@ -75,6 +79,8 @@ pub(super) struct Event {
     pub category: Option<String>,
     #[serde(default)]
     pub entry_id: Option<String>,
+    #[serde(default = "default_occurrences")]
+    pub occurrences: i32,
 }
 
 impl Event {
@@ -95,6 +101,7 @@ impl Event {
             result: None,
             category: None,
             entry_id: None,
+            occurrences: 1,
         }
     }
 }

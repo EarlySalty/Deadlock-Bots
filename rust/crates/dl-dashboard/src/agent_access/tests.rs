@@ -61,12 +61,40 @@ fn settings(dir: &Path) -> Settings {
         enabled_services: vec!["twitch".to_string()],
         code_ttl_seconds: 30,
         request_timeout: dl_core::bot_config::AgentAccessConfig::default().request_timeout(),
+        rejection_retention_days: 30,
         identity: Identity {
             twitch_user_id: "1001".to_string(),
             twitch_login: "testowner".to_string(),
             discord_user_id: "2002".to_string(),
             display_name: "Test Owner".to_string(),
         },
+    }
+}
+
+async fn harness_with_settings(agent_access: Option<Settings>) -> Harness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dl_central_db::testing::test_pool()
+        .await
+        .expect("test_pool");
+    let mut cfg = DashboardConfig::from_lookup(|key| {
+        (key == "TWITCH_INTERNAL_API_TOKEN").then(|| TOKEN.to_string())
+    });
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.discord_client_id = Some("test-client".to_string());
+    cfg.discord_client_secret = Some("test-secret".to_string());
+    cfg.agent_access = agent_access.clone();
+    let app = DashboardApp::new(cfg, db.pool().clone(), Arc::new(Nobody), Arc::new(Nobody))
+        .await
+        .expect("app");
+    let router = crate::router(app.clone());
+    if let Some(settings) = agent_access {
+        super::socket::spawn_socket(app.clone(), settings);
+    }
+    Harness {
+        dir,
+        db,
+        app,
+        router,
     }
 }
 
@@ -81,12 +109,13 @@ async fn harness() -> Harness {
     cfg.data_dir = dir.path().to_path_buf();
     cfg.discord_client_id = Some("test-client".to_string());
     cfg.discord_client_secret = Some("test-secret".to_string());
-    cfg.agent_access = Some(settings(dir.path()));
+    let agent_settings = settings(dir.path());
+    cfg.agent_access = Some(agent_settings.clone());
     let app = DashboardApp::new(cfg, db.pool().clone(), Arc::new(Nobody), Arc::new(Nobody))
         .await
         .expect("app");
     let router = crate::router(app.clone());
-    super::spawn(app.clone());
+    super::socket::spawn_socket(app.clone(), agent_settings);
     Harness {
         dir,
         db,
@@ -278,7 +307,7 @@ fn only_the_own_uid_passes_the_socket() {
 }
 
 #[test]
-fn incomplete_config_turns_the_feature_off() {
+fn incomplete_config_reports_field_without_value() {
     let complete = dl_core::bot_config::AgentAccessConfig {
         socket_path: "/run/example/agent.sock".to_string(),
         allowed_client_ips: vec![IP.to_string()],
@@ -289,21 +318,70 @@ fn incomplete_config_turns_the_feature_off() {
         display_name: "A".to_string(),
         ..Default::default()
     };
-    let settings = Settings::from_config(&complete).expect("complete");
+    let settings = Settings::from_config(&complete)
+        .expect("valid")
+        .expect("configured");
     assert_eq!(settings.code_ttl_seconds, 60);
+    assert_eq!(settings.rejection_retention_days, 30);
     assert!(settings.enabled_services.is_empty());
-    assert!(Settings::from_config(&Default::default()).is_none());
-    let broken: [fn(&mut dl_core::bot_config::AgentAccessConfig); 5] = [
-        |config| config.socket_path = "relative.sock".to_string(),
-        |config| config.allowed_client_ips.clear(),
-        |config| config.allowed_client_ips.push("not-an-ip".to_string()),
-        |config| config.enabled_services.push("brain".to_string()),
-        |config| config.twitch_login = "  ".to_string(),
+    assert!(Settings::from_config(&Default::default())
+        .expect("default is unconfigured")
+        .is_none());
+
+    type ConfigMutation = fn(&mut dl_core::bot_config::AgentAccessConfig);
+    let broken: [(&str, Option<&str>, ConfigMutation); 9] = [
+        ("socket_path", Some("relative.sock"), |config| {
+            config.socket_path = "relative.sock".to_string();
+        }),
+        ("allowed_client_ips", None, |config| {
+            config.allowed_client_ips.clear();
+        }),
+        ("allowed_client_ips", Some("secret-not-an-ip"), |config| {
+            config
+                .allowed_client_ips
+                .push("secret-not-an-ip".to_string());
+        }),
+        ("enabled_services", Some("secret-brain"), |config| {
+            config.enabled_services.push("secret-brain".to_string());
+        }),
+        ("rejection_retention_days", None, |config| {
+            config.rejection_retention_days = 0;
+        }),
+        ("twitch_user_id", None, |config| {
+            config.twitch_user_id = "  ".to_string();
+        }),
+        ("twitch_login", None, |config| {
+            config.twitch_login = "  ".to_string();
+        }),
+        ("discord_user_id", None, |config| {
+            config.discord_user_id = "  ".to_string();
+        }),
+        ("display_name", None, |config| {
+            config.display_name = "  ".to_string();
+        }),
     ];
-    for change in broken {
+    for (expected_field, secret_value, change) in broken {
         let mut config = complete.clone();
         change(&mut config);
-        assert!(Settings::from_config(&config).is_none());
+        let error = Settings::from_config(&config).expect_err(expected_field);
+        assert_eq!(error.field, expected_field);
+        let rendered = error.to_string();
+        assert!(rendered.contains(expected_field), "{rendered}");
+        if let Some(secret) = secret_value {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn every_target_maps_to_a_known_service() {
+    for target in super::TARGETS {
+        assert!(
+            super::SERVICES.contains(&target.service),
+            "target {} refers to unknown service {}",
+            target.name,
+            target.service
+        );
     }
 }
 
@@ -388,7 +466,7 @@ async fn issue_redeem_validate_finish() {
 async fn redemption_rejections_do_not_consume_the_code() {
     let harness = harness().await;
     let (session_id, code) = harness.issue().await;
-    let wrong: [&[(&str, &str)]; 8] = [
+    let wrong_address: [&[(&str, &str)]; 5] = [
         &[("X-DDC-Client-IP", OTHER_IP), ("Origin", ORIGIN)],
         &[("Origin", ORIGIN)],
         &[
@@ -405,6 +483,21 @@ async fn redemption_rejections_do_not_consume_the_code() {
             ("X-Real-IP", IP),
             ("Origin", ORIGIN),
         ],
+    ];
+    for headers in wrong_address {
+        let (status, resp_headers, body) = harness
+            .call(
+                "/agent-login/redeem",
+                LOCAL,
+                headers,
+                json!({ "code": code }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(body["error"], "agent_address_not_allowed", "{body}");
+        assert!(!resp_headers.contains_key(header::SET_COOKIE));
+    }
+    let wrong_origin: [&[(&str, &str)]; 3] = [
         &[("X-DDC-Client-IP", IP)],
         &[("X-DDC-Client-IP", IP), ("Origin", "https://example.org")],
         &[
@@ -413,12 +506,20 @@ async fn redemption_rejections_do_not_consume_the_code() {
             ("Origin", "https://example.org"),
         ],
     ];
-    for headers in wrong {
-        let (status, token) = harness.redeem(&code, headers).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
-        assert!(token.is_none());
+    for headers in wrong_origin {
+        let (status, resp_headers, body) = harness
+            .call(
+                "/agent-login/redeem",
+                LOCAL,
+                headers,
+                json!({ "code": code }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(body["error"], "agent_origin_not_allowed", "{body}");
+        assert!(!resp_headers.contains_key(header::SET_COOKIE));
     }
-    let (status, headers, _) = harness
+    let (status, headers, body) = harness
         .call(
             "/agent-login/redeem",
             REMOTE,
@@ -426,15 +527,27 @@ async fn redemption_rejections_do_not_consume_the_code() {
             json!({ "code": code }),
         )
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "agent_address_not_allowed", "{body}");
     assert!(!headers.contains_key(header::SET_COOKIE));
 
     let (status, token) = harness.redeem(&code, &good_headers()).await;
     assert_eq!(status, StatusCode::OK);
     assert!(token.is_some());
-    let (status, second) = harness.redeem(&code, &good_headers()).await;
+    let (status, second_headers, second_body) = harness
+        .call(
+            "/agent-login/redeem",
+            LOCAL,
+            &good_headers(),
+            json!({ "code": code }),
+        )
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(second.is_none());
+    assert_eq!(
+        second_body["error"], "agent_session_invalid",
+        "{second_body}"
+    );
+    assert!(!second_headers.contains_key(header::SET_COOKIE));
 
     let (expired_id, expired_code) = harness.issue().await;
     assert_ne!(expired_id, session_id);
@@ -470,7 +583,11 @@ async fn validation_rejects_ip_service_expiry_and_unknown_tokens() {
     let swept = store::sweep_expired(harness.db.pool(), Utc::now())
         .await
         .expect("sweep");
-    assert!(swept <= 1);
+    assert_eq!(swept, 1);
+    let swept_again = store::sweep_expired(harness.db.pool(), Utc::now())
+        .await
+        .expect("second sweep");
+    assert_eq!(swept_again, 0);
     let reply = harness
         .socket(json!({ "op": "finish", "session_id": session_id }))
         .await;
@@ -543,11 +660,31 @@ async fn at_most_eight_live_sessions() {
 }
 
 #[tokio::test]
-async fn finish_over_http_always_clears_the_cookie() {
+async fn finish_over_http_handles_origin_address_and_cookie_rules() {
     let harness = harness().await;
     let (session_id, token) = harness.sign_in().await;
     let cookie = format!("master_dash_session=x; agent_dash_session={token}");
-    let (status, headers, _) = harness
+
+    // Foreign origin changes nothing (no cookie clear, session stays active)
+    let (status, headers, body) = harness
+        .call(
+            "/agent-login/finish",
+            LOCAL,
+            &[
+                ("X-DDC-Client-IP", IP),
+                ("Origin", "https://example.org"),
+                ("Cookie", &cookie),
+            ],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "agent_origin_not_allowed", "{body}");
+    assert!(!headers.contains_key(header::SET_COOKIE));
+    assert_eq!(harness.validate(&token, IP, "twitch").await["active"], true);
+
+    // Disallowed address removes cookie in browser, leaves server session active, logs rejection
+    let (status, headers, body) = harness
         .call(
             "/agent-login/finish",
             LOCAL,
@@ -559,9 +696,27 @@ async fn finish_over_http_always_clears_the_cookie() {
             json!({}),
         )
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(!headers.contains_key(header::SET_COOKIE));
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "agent_address_not_allowed", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("45 Minuten")),
+        "{body}"
+    );
+    let cleared = headers[header::SET_COOKIE].to_str().expect("cookie");
+    assert!(cleared.starts_with("agent_dash_session=;"), "{cleared}");
+    assert!(cleared.contains("Max-Age=0"));
     assert_eq!(harness.validate(&token, IP, "twitch").await["active"], true);
+
+    let finish_rejections: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM core.agent_access_events \
+         WHERE kind = 'redeem_rejected' AND route = '/agent-login/finish' AND category = 'client_ip'",
+    )
+    .fetch_one(harness.db.pool())
+    .await
+    .expect("count");
+    assert_eq!(finish_rejections, 1);
 
     for value in [
         cookie.as_str(),
@@ -806,4 +961,366 @@ async fn login_page_and_script_carry_one_strict_policy() {
             assert_eq!(values, [expected], "{uri}: {name}");
         }
     }
+}
+
+#[tokio::test]
+async fn login_page_and_finish_still_work_when_feature_is_off() {
+    let harness = harness_with_settings(None).await;
+    let (status, headers, body) = harness.get("/agent-login").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-agent-access=\"off\""), "{body}");
+    assert_eq!(
+        headers[header::CONTENT_SECURITY_POLICY],
+        super::http::LOGIN_CSP
+    );
+    for uri in ["/agent-login/app.js", "/agent-login/app.css"] {
+        let (status, _, asset) = harness.get(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(!asset.is_empty(), "{uri}");
+    }
+
+    let (status, _, body) = harness
+        .call(
+            "/agent-login/redeem",
+            LOCAL,
+            &good_headers(),
+            json!({ "code": "anything" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "agent_access_off", "{body}");
+
+    // Seed an active session row directly to verify finish ends it even while feature is off
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let token = "agt_seeded_feature_off_token";
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO core.agent_access_sessions \
+         (session_id, label, target, code_hash, token_hash, created_at, code_expires_at, redeemed_at, expires_at) \
+         VALUES ($1, 'seeded', 'twitch', $2, $3, $4, $5, $4, $6)",
+    )
+    .bind(&session_id)
+    .bind(super::lookup_hash("seeded-code"))
+    .bind(super::lookup_hash(token))
+    .bind(now)
+    .bind(now + chrono::Duration::seconds(30))
+    .bind(now + chrono::Duration::minutes(45))
+    .execute(harness.db.pool())
+    .await
+    .expect("seed");
+
+    let cookie = format!("agent_dash_session={token}");
+    // Foreign origin still changes nothing
+    let (status, headers, body) = harness
+        .call(
+            "/agent-login/finish",
+            LOCAL,
+            &[("Origin", "https://example.org"), ("Cookie", &cookie)],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "agent_origin_not_allowed");
+    assert!(!headers.contains_key(header::SET_COOKIE));
+
+    // Same origin finishes session row and clears cookie
+    let (status, headers, body) = harness
+        .call(
+            "/agent-login/finish",
+            LOCAL,
+            &[("Origin", ORIGIN), ("Cookie", &cookie)],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    let cleared = headers[header::SET_COOKIE].to_str().expect("cookie");
+    assert!(cleared.starts_with("agent_dash_session=;"), "{cleared}");
+    assert!(cleared.contains("Max-Age=0"));
+    let end_reason: Option<String> = sqlx::query_scalar(
+        "SELECT end_reason FROM core.agent_access_sessions WHERE session_id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(harness.db.pool())
+    .await
+    .expect("reason");
+    assert_eq!(end_reason.as_deref(), Some("finished"));
+}
+
+#[tokio::test]
+async fn issue_refuses_targets_whose_service_is_not_enabled() {
+    let harness = harness().await;
+    let refused = harness
+        .socket(json!({ "op": "issue", "label": "agent", "target": "tierlist" }))
+        .await;
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["error"], "service_not_enabled", "{refused}");
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM core.agent_access_sessions")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(sessions, 0);
+
+    // twitch-admin maps to the enabled "twitch" service
+    let issued = harness
+        .socket(json!({ "op": "issue", "label": "agent", "target": "twitch-admin" }))
+        .await;
+    assert_eq!(issued["ok"], true, "{issued}");
+    let code = issued["url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("https://deutsche-deadlock-community.de/agent-login#"))
+        .expect("code");
+    let (status, _, body) = harness
+        .call(
+            "/agent-login/redeem",
+            LOCAL,
+            &good_headers(),
+            json!({ "code": code }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["next"],
+        "https://admin.deutsche-deadlock-community.de/twitch/admin"
+    );
+}
+
+#[tokio::test]
+async fn rejections_are_aggregated_per_window_and_purged_by_retention() {
+    let harness = harness().await;
+    // 5 identical redeem rejections within 60s produce 1 immediate DB row (occurrences=1)
+    for _ in 0..5 {
+        let (status, _, body) = harness
+            .call(
+                "/agent-login/redeem",
+                LOCAL,
+                &[("X-DDC-Client-IP", OTHER_IP), ("Origin", ORIGIN)],
+                json!({ "code": "any" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "agent_address_not_allowed");
+    }
+    let rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'redeem_rejected' AND category = 'client_ip' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("rows");
+    assert_eq!(rows, vec![1]);
+
+    // Flushing after 60s writes 1 summary row carrying the remaining 4 occurrences
+    let flushed = harness
+        .app
+        .agent_rejections()
+        .flush_due(
+            harness.db.pool(),
+            Utc::now() + chrono::Duration::seconds(61),
+        )
+        .await
+        .expect("flush_due");
+    assert_eq!(flushed, 1);
+    let rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'redeem_rejected' AND category = 'client_ip' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("rows");
+    assert_eq!(rows, vec![1, 4]);
+
+    // Validate rejections for unknown tokens and ended sessions are also bounded
+    let (session_id, token) = harness.sign_in().await;
+    harness
+        .socket(json!({ "op": "finish", "session_id": session_id }))
+        .await;
+    for _ in 0..4 {
+        assert_eq!(
+            harness
+                .validate("agt_made_up", IP, "arbitrary-untrusted")
+                .await["reason"],
+            "unknown"
+        );
+        assert_eq!(
+            harness.validate(&token, IP, "twitch").await["reason"],
+            "ended"
+        );
+    }
+    let unknown_before: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT service, occurrences FROM core.agent_access_events \
+         WHERE kind = 'validate_rejected' AND category = 'unknown' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("unknown");
+    assert_eq!(unknown_before, vec![("issuer".to_string(), 1)]);
+
+    let shutdown_flushed = harness
+        .app
+        .agent_rejections()
+        .flush_all(harness.db.pool())
+        .await
+        .expect("flush_all");
+    assert_eq!(shutdown_flushed, 2);
+    let ended_rows: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'validate_rejected' AND category = 'ended' AND session_id = $1 ORDER BY seq",
+    )
+    .bind(&session_id)
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("ended");
+    assert_eq!(ended_rows, vec![1, 3]);
+
+    // Service reject events are aggregated by (session, service, category, method, route)
+    for _ in 0..4 {
+        let reject_batch = json!({ "service": "twitch", "events": [{
+            "event_id": uuid::Uuid::new_v4().to_string(),
+            "session_id": session_id,
+            "kind": "reject",
+            "at": Utc::now(),
+            "method": "POST",
+            "route": "/api/chat/send",
+            "category": "chat",
+        }] });
+        let (status, body) = harness.internal("events", reject_batch).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accepted"], 1);
+    }
+    let service_rejects_before: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/chat/send' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("service rejects before flush");
+    assert_eq!(service_rejects_before, vec![1]);
+
+    let reject_flushed = harness
+        .app
+        .agent_rejections()
+        .flush_all(harness.db.pool())
+        .await
+        .expect("flush service rejects");
+    assert_eq!(reject_flushed, 1);
+    let service_rejects_after: Vec<i32> = sqlx::query_scalar(
+        "SELECT occurrences FROM core.agent_access_events \
+         WHERE kind = 'reject' AND route = '/api/chat/send' ORDER BY seq",
+    )
+    .fetch_all(harness.db.pool())
+    .await
+    .expect("service rejects after flush");
+    assert_eq!(service_rejects_after, vec![1, 3]);
+
+    // Service reject validation: unknown session, query string in route, overlong route, zero occurrences, write occurrences > 1
+    let bad_unknown_session = json!({ "service": "twitch", "events": [{
+        "event_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": uuid::Uuid::new_v4().to_string(),
+        "kind": "reject",
+        "at": Utc::now(),
+        "method": "POST",
+        "route": "/api/chat/send",
+        "category": "chat",
+    }] });
+    assert_eq!(
+        harness.internal("events", bad_unknown_session).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let bad_query_route = json!({ "service": "twitch", "events": [{
+        "event_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": session_id,
+        "kind": "reject",
+        "at": Utc::now(),
+        "method": "GET",
+        "route": "/api/secret?token=abc",
+        "category": "credentials",
+    }] });
+    assert_eq!(
+        harness.internal("events", bad_query_route).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let bad_long_route = json!({ "service": "twitch", "events": [{
+        "event_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": session_id,
+        "kind": "reject",
+        "at": Utc::now(),
+        "method": "GET",
+        "route": format!("/{}", "a".repeat(201)),
+        "category": "other",
+    }] });
+    assert_eq!(
+        harness.internal("events", bad_long_route).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let bad_zero = json!({ "service": "twitch", "events": [{
+        "event_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": session_id,
+        "kind": "reject",
+        "at": Utc::now(),
+        "occurrences": 0,
+    }] });
+    assert_eq!(
+        harness.internal("events", bad_zero).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let bad_write_occ = json!({ "service": "twitch", "events": [{
+        "event_id": uuid::Uuid::new_v4().to_string(),
+        "session_id": session_id,
+        "kind": "write",
+        "at": Utc::now(),
+        "occurrences": 2,
+    }] });
+    assert_eq!(
+        harness.internal("events", bad_write_occ).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Retention sweep deletes only rejection kinds older than retention_days, never other kinds
+    sqlx::query("UPDATE core.agent_access_events SET at = now() - interval '31 days'")
+        .execute(harness.db.pool())
+        .await
+        .expect("age all");
+    let fresh_reject_id = uuid::Uuid::new_v4().to_string();
+    let fresh_batch = json!({ "service": "twitch", "events": [{
+        "event_id": fresh_reject_id,
+        "session_id": session_id,
+        "kind": "reject",
+        "at": Utc::now(),
+        "method": "DELETE",
+        "route": "/api/raid",
+        "category": "raid",
+    }] });
+    let (status, _) = harness.internal("events", fresh_batch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let purged = store::purge_old_rejections(harness.db.pool(), Utc::now(), 30)
+        .await
+        .expect("purge");
+    assert_eq!(purged, 8); // 2 redeem_rejected + 4 validate_rejected + 2 old reject
+    let remaining_kinds: Vec<String> = harness.event_kinds().await;
+    assert_eq!(remaining_kinds, vec!["issue", "redeem", "finish", "reject"]);
+}
+
+#[tokio::test]
+async fn finish_db_error_keeps_cookie() {
+    let harness = harness().await;
+    let (_, token) = harness.sign_in().await;
+    harness.app.pool().close().await;
+    let cookie = format!("agent_dash_session={token}");
+    let (status, headers, body) = harness
+        .call(
+            "/agent-login/finish",
+            LOCAL,
+            &[
+                ("X-DDC-Client-IP", IP),
+                ("Origin", ORIGIN),
+                ("Cookie", &cookie),
+            ],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "agent_session_unavailable");
+    assert!(!headers.contains_key(header::SET_COOKIE));
 }

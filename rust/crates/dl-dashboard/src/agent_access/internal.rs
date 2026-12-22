@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
@@ -11,9 +12,10 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::event::{Event, Kind};
+use super::event::{Event, Kind, ISSUER};
+use super::rejections::RejectionRecord;
 use super::store::{self, EndReason, Session};
-use super::{Settings, SERVICES, TOKEN_PREFIX};
+use super::{Settings, TOKEN_PREFIX};
 use crate::web::{guard_any, guard_twitch};
 use crate::DashboardApp;
 
@@ -22,6 +24,9 @@ const MAX_EVENTS: usize = 500;
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 200;
 const MAX_ACTOR_CHARS: usize = 100;
+const MAX_METHOD_CHARS: usize = 16;
+const MAX_CATEGORY_CHARS: usize = 64;
+const MAX_ROUTE_CHARS: usize = 200;
 
 #[derive(Deserialize)]
 struct Validate {
@@ -171,7 +176,7 @@ fn rejection(
     if !super::parse_ip(&request.client_ip).is_some_and(|ip| settings.allows(ip)) {
         return Some("wrong_ip");
     }
-    if !settings.enabled_services.contains(&request.service) {
+    if !settings.service_enabled(&request.service) {
         return Some("service_not_enabled");
     }
     None
@@ -181,19 +186,28 @@ async fn rejected(
     app: &DashboardApp,
     request: &Validate,
     session: Option<&Session>,
-    reason: &str,
+    reason: &'static str,
 ) -> Result<Response, sqlx::Error> {
-    let mut event = Event::issuer(
-        Kind::ValidateRejected,
-        session.map(|session| session.session_id.as_str()),
-        Utc::now(),
-    );
-    event.agent_label = session.map(|session| session.label.clone());
-    if SERVICES.contains(&request.service.as_str()) {
-        event.service.clone_from(&request.service);
-    }
-    event.category = Some(reason.to_string());
-    store::insert_event(app.pool(), &event).await?;
+    let now = Utc::now();
+    let service = super::known_service(&request.service).unwrap_or(ISSUER);
+    app.agent_rejections()
+        .record(
+            app.pool(),
+            RejectionRecord {
+                event_id: None,
+                kind: Kind::ValidateRejected,
+                service,
+                method: None,
+                route: None,
+                reason: reason.to_string(),
+                session_id: session.map(|session| session.session_id.clone()),
+                agent_label: session.map(|session| session.label.clone()),
+                occurrences: 1,
+                at: now,
+            },
+            now,
+        )
+        .await?;
     Ok(ok(json!({ "active": false, "reason": reason })))
 }
 
@@ -245,12 +259,29 @@ fn is_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok()
 }
 
+fn bounded_field(value: Option<&str>, max_chars: usize, forbid_query: bool) -> bool {
+    let Some(text) = value else {
+        return true;
+    };
+    let len = text.chars().count();
+    len <= max_chars
+        && !text.chars().any(char::is_control)
+        && (!forbid_query || !text.contains('?'))
+}
+
 fn service_event(mut raw: Value, service: &str) -> Option<Event> {
     raw.as_object_mut()?
         .insert("service".to_string(), Value::String(service.to_string()));
     let event: Event = serde_json::from_value(raw).ok()?;
     let ids_valid = is_uuid(&event.event_id) && event.session_id.as_deref().is_some_and(is_uuid);
-    (event.kind.sent_by_services() && ids_valid).then_some(event)
+    let occurrences_valid =
+        event.occurrences >= 1 && (event.kind == Kind::Reject || event.occurrences == 1);
+    let reject_fields_valid = event.kind != Kind::Reject
+        || (bounded_field(event.method.as_deref(), MAX_METHOD_CHARS, false)
+            && bounded_field(event.category.as_deref(), MAX_CATEGORY_CHARS, false)
+            && bounded_field(event.route.as_deref(), MAX_ROUTE_CHARS, true));
+    (event.kind.sent_by_services() && ids_valid && occurrences_valid && reject_fields_valid)
+        .then_some(event)
 }
 
 async fn events(
@@ -266,21 +297,86 @@ async fn events(
         Ok(batch) => batch,
         Err(response) => return response,
     };
-    if !SERVICES.contains(&batch.service.as_str()) || batch.events.len() > MAX_EVENTS {
+    let Some(service) = super::known_service(&batch.service) else {
+        return bad_request();
+    };
+    if batch.events.len() > MAX_EVENTS {
         return bad_request();
     }
     let events: Option<Vec<Event>> = batch
         .events
         .into_iter()
-        .map(|raw| service_event(raw, &batch.service))
+        .map(|raw| service_event(raw, service))
         .collect();
     let Some(events) = events else {
         return bad_request();
     };
-    match store::insert_service_events(app.pool(), &events).await {
-        Ok(()) => ok(json!({ "accepted": events.len() })),
-        Err(error) => store_failed(error),
+    let total = events.len();
+    let ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| event.session_id.clone())
+        .collect();
+    let labels: BTreeMap<String, String> = match store::find_many(app.pool(), &ids).await {
+        Ok(sessions) => sessions
+            .into_iter()
+            .map(|session| (session.session_id, session.label))
+            .collect(),
+        Err(error) => return store_failed(error),
+    };
+    let mut durable = Vec::new();
+    let mut rejects = Vec::new();
+    for event in events {
+        if event.kind == Kind::Reject {
+            let Some(session_id) = event.session_id.as_deref() else {
+                return bad_request();
+            };
+            if !labels.contains_key(session_id) {
+                return bad_request();
+            }
+            rejects.push(event);
+        } else {
+            durable.push(event);
+        }
     }
+    if !durable.is_empty() {
+        if let Err(error) = store::insert_service_events(app.pool(), &durable, &labels).await {
+            return store_failed(error);
+        }
+    }
+    let now = Utc::now();
+    for event in rejects {
+        let label = event
+            .session_id
+            .as_ref()
+            .and_then(|id| labels.get(id).cloned());
+        let record = RejectionRecord {
+            event_id: Some(event.event_id),
+            kind: Kind::Reject,
+            service,
+            method: event
+                .method
+                .map(|method| method.trim().to_ascii_uppercase())
+                .filter(|value| !value.is_empty()),
+            route: event
+                .route
+                .map(|route| route.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            reason: event
+                .category
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            session_id: event.session_id,
+            agent_label: label,
+            occurrences: event.occurrences,
+            at: event.at,
+        };
+        if let Err(error) = app.agent_rejections().record(app.pool(), record, now).await {
+            return store_failed(error);
+        }
+    }
+    ok(json!({ "accepted": total }))
 }
 
 async fn list_events(

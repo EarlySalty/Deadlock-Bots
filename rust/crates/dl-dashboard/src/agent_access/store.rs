@@ -260,6 +260,22 @@ pub(super) async fn sweep_expired(pool: &PgPool, now: DateTime<Utc>) -> Result<u
     Ok(ended.len())
 }
 
+pub(super) async fn purge_old_rejections(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    retention_days: u32,
+) -> Result<u64> {
+    let cutoff = now - Duration::days(i64::from(retention_days.max(1)));
+    let result = sqlx::query(
+        "DELETE FROM core.agent_access_events \
+         WHERE kind IN ('redeem_rejected', 'validate_rejected', 'reject') AND at < $1",
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub(super) async fn switch<'e>(executor: impl PgExecutor<'e>) -> Result<Switch> {
     let row = sqlx::query(
         "SELECT enabled, changed_at, changed_by FROM core.agent_access_switch WHERE singleton",
@@ -340,8 +356,8 @@ pub(super) async fn insert_event<'e>(executor: impl PgExecutor<'e>, event: &Even
     sqlx::query(
         "INSERT INTO core.agent_access_events \
          (event_id, session_id, agent_label, service, kind, at, method, route, target, setting, \
-          old_value, new_value, result, category, entry_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+          old_value, new_value, result, category, entry_id, occurrences) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          ON CONFLICT (event_id) DO NOTHING",
     )
     .bind(&event.event_id)
@@ -359,21 +375,17 @@ pub(super) async fn insert_event<'e>(executor: impl PgExecutor<'e>, event: &Even
     .bind(without_nul(&event.result))
     .bind(without_nul(&event.category))
     .bind(without_nul(&event.entry_id))
+    .bind(event.occurrences)
     .execute(executor)
     .await?;
     Ok(())
 }
 
-pub(super) async fn insert_service_events(pool: &PgPool, events: &[Event]) -> Result<()> {
-    let ids: Vec<String> = events
-        .iter()
-        .filter_map(|event| event.session_id.clone())
-        .collect();
-    let labels: BTreeMap<String, String> = find_many(pool, &ids)
-        .await?
-        .into_iter()
-        .map(|session| (session.session_id, session.label))
-        .collect();
+pub(super) async fn insert_service_events(
+    pool: &PgPool,
+    events: &[Event],
+    labels: &BTreeMap<String, String>,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
     for event in events {
         let mut event = event.clone();
@@ -411,6 +423,7 @@ fn stored_event(row: &PgRow) -> Result<Event> {
         result: row.try_get("result")?,
         category: row.try_get("category")?,
         entry_id: row.try_get("entry_id")?,
+        occurrences: row.try_get("occurrences")?,
     })
 }
 
@@ -422,7 +435,7 @@ pub(super) async fn list_events(
 ) -> Result<(Vec<Event>, Option<i64>)> {
     let rows = sqlx::query(
         "SELECT seq, event_id, session_id, agent_label, service, kind, at, method, route, target, \
-                setting, old_value, new_value, result, category, entry_id \
+                setting, old_value, new_value, result, category, entry_id, occurrences \
          FROM core.agent_access_events \
          WHERE ($1::bigint IS NULL OR seq < $1) AND ($2::text IS NULL OR session_id = $2) \
          ORDER BY seq DESC LIMIT $3",

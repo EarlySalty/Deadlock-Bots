@@ -39,9 +39,11 @@ CREATE TABLE core.agent_access_events (
     new_value TEXT,
     result TEXT,
     category TEXT,
-    entry_id TEXT
+    entry_id TEXT,
+    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1)
 );
 CREATE INDEX agent_access_events_session_idx ON core.agent_access_events (session_id, seq);
+CREATE INDEX agent_access_events_rejections_at_idx ON core.agent_access_events (at) WHERE kind IN ('redeem_rejected', 'validate_rejected', 'reject');
 INSERT INTO core.privacy_field_registry
 (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
 VALUES
@@ -55,7 +57,7 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadlock') THEN
         GRANT SELECT, UPDATE ON core.agent_access_switch TO deadlock;
         GRANT SELECT, INSERT, UPDATE ON core.agent_access_sessions TO deadlock;
-        GRANT SELECT, INSERT ON core.agent_access_events TO deadlock;
+        GRANT SELECT, INSERT, DELETE ON core.agent_access_events TO deadlock;
         GRANT USAGE, SELECT ON SEQUENCE core.agent_access_events_seq_seq TO deadlock;
     END IF;
 END $$;
