@@ -4497,6 +4497,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function loadDeadlockHeroes() {
         if (!heroList) return false;
+        if (!deadlockHeroes.length) {
+            heroesEmptyText = 'Wird geladen…';
+            renderHeroList();
+            if (heroBuildEmpty) heroBuildEmpty.style.display = 'none';
+        }
         try {
             heroesLoading = true;
             const res = await fetchJSON('/api/deadlock/heroes');
@@ -4521,10 +4526,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             }
             if (heroMsg && heroMsg.classList.contains('error')) setHeroMessage('');
             renderHeroList();
+            keptStands.set('heroes', formatClock());
             return true;
         } catch (err) {
-            heroesLoadError = err.message || 'Laden fehlgeschlagen';
-            heroesEmptyText = 'Die Helden konnten nicht geladen werden. Bitte neu laden.';
+            const hint = settleLoadFailure('heroes', err, () => {
+                deadlockHeroes = [];
+                deadlockConfig = { global_target_build_name: '' };
+                if (globalBuildNameInput) globalBuildNameInput.value = '';
+                heroesEmptyText = 'Die Helden konnten nicht geladen werden. Bitte neu laden.';
+                clearHeroForm();
+                if (heroBuildEmpty) heroBuildEmpty.style.display = 'none';
+            });
+            heroesLoadError = hint || err.message || 'Laden fehlgeschlagen';
             setHeroMessage(heroesLoadError, 'error');
             renderHeroList();
             handleLoadError('/api/deadlock/heroes', err, loadDeadlockHeroes);
@@ -4783,6 +4796,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function loadReactionRoles() {
         if (!reactionRoleRows) return false;
+        if (!reactionRoleMappings.length) {
+            reactionRolesEmptyText = 'Wird geladen…';
+            renderReactionRoles();
+        }
         try {
             const mappings = await fetchJSON('/api/reaction-roles');
             reactionRoleMappings = Array.isArray(mappings) ? mappings : [];
@@ -4799,10 +4816,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 renderReactionRoles();
             }
             if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
+            keptStands.set('reaction-roles', formatClock());
             return true;
         } catch (err) {
-            reactionRolesLoadError = err.message || 'Laden fehlgeschlagen';
-            reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+            const hint = settleLoadFailure('reaction-roles', err, () => {
+                reactionRoleMappings = [];
+                reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+                clearReactionRoleForm();
+            });
+            reactionRolesLoadError = hint || err.message || 'Laden fehlgeschlagen';
             setReactionRoleMessage(reactionRolesLoadError, 'error');
             renderReactionRoles();
             handleLoadError('/api/reaction-roles', err, loadReactionRoles);
@@ -4888,8 +4910,22 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     async function loadScrimRuntimeControl() {
         try {
             renderScrimRuntimeControl(await fetchJSON('/api/scrim-runtime-control'));
+            keptStands.set('scrim-runtime', formatClock());
             return true;
         } catch (err) {
+            const hint = settleLoadFailure('scrim-runtime', err, () => {
+                scrimRuntimeData = null;
+                for (const field of [scrimRuntimeMode, scrimRuntimeWriter, scrimRuntimeEpoch, scrimRuntimeUpdatedAt]) field.textContent = '-';
+                scrimRuntimeModeSelect.value = '';
+                scrimRuntimeWriterSelect.value = '';
+                scrimRuntimeControl.classList.remove('warning');
+            });
+            if (hint) {
+                scrimRuntimeMessage.textContent = hint;
+                scrimRuntimeMessage.className = 'scrim-message error';
+                handleLoadError('/api/scrim-runtime-control', err, loadScrimRuntimeControl);
+                return false;
+            }
             scrimRuntimeMessage.textContent = err && err.isAgentRejection
                 ? err.message
                 : 'Die Zuständigkeit konnte nicht geladen werden. Bitte lade die Seite neu.';
@@ -6166,6 +6202,20 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         renderScrimParticipants();
     }
 
+    function resetScrimView() {
+        scrimData = { teams: [], participants: [], matches: [], match_request_summaries: [], suggested_block: null, lagebilder: [] };
+        scrimDefaults = { templates: [], presets: [] };
+        scrimSelectedPresetId = null;
+        scrimPresetDraftName = '';
+        scrimPresetDraftSlots = [];
+        scrimBlockCommonSlots = [];
+        scrimBlockMatchDrafts = [];
+        scrimBlockInitialized = false;
+        for (const node of [scrimBlockTemplateSelect, scrimPresetSelect, scrimPresetSlots, scrimBlockSlots, scrimBlockMatches, scrimTeamASelect, scrimTeamBSelect, scrimMatchRows, scrimHistoryRows, scrimRequestSummaries, scrimTeamsContainer, scrimLagebilderContainer, scrimParticipantRows]) node?.replaceChildren();
+        if (scrimPresetNameInput) scrimPresetNameInput.value = '';
+        if (scrimUpdated) scrimUpdated.textContent = '';
+    }
+
     async function reloadScrims() {
         const done = scrimMessage ? scrimMessage.textContent : '';
         await reloadAfterChange(loadScrims, setScrimMessage, done);
@@ -6202,8 +6252,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             renderScrims();
             if (scrimMessage && scrimMessage.classList.contains('error')) setScrimMessage('');
             if (scrimUpdated) scrimUpdated.textContent = 'Liste aktualisiert';
+            keptStands.set('scrims', formatClock());
             return true;
         } catch (err) {
+            const hint = settleLoadFailure('scrims', err, resetScrimView);
+            if (scrimUpdated) scrimUpdated.textContent = hint;
             setScrimMessage(err && err.isAgentRejection ? err.message : `Scrims konnten nicht geladen werden${err.message ? `: ${err.message}` : ''}`, 'error');
             handleLoadError('/api/scrims:page', err, loadScrims);
             return false;
@@ -6959,6 +7012,14 @@ function renderVoiceHistory(data) {
     }
 }
 
+function resetVoiceHistoryView() {
+    voiceUserSummary.replaceChildren();
+    voiceUserSummary.style.display = 'none';
+    voiceRecentSessions.replaceChildren();
+    voiceRecentMeta.textContent = '';
+    if (voiceHourlyChart) { voiceHourlyChart.destroy(); voiceHourlyChart = null; }
+}
+
 let voiceHistorySequence = 0;
 let voiceHistoryShown = '';
 async function loadVoiceHistory() {
@@ -6975,7 +7036,10 @@ async function loadVoiceHistory() {
         if (userId) {
             params.set('user_id', userId);
         }
-        if (voiceHistoryShown !== params.toString()) keptStands.delete('voice-history');
+        if (voiceHistoryShown !== params.toString()) {
+            keptStands.delete('voice-history');
+            resetVoiceHistoryView();
+        }
         const data = await fetchJSON('/api/voice-history?' + params.toString());
         if (sequence !== voiceHistorySequence) return null;
         renderVoiceHistory(data);
@@ -6985,17 +7049,16 @@ async function loadVoiceHistory() {
     } catch (err) {
         if (sequence !== voiceHistorySequence) return err;
         log('Voice-Verlauf konnte nicht geladen werden: ' + err.message, 'error');
-        const hint = keptStandHint('voice-history', err);
+        handleLoadError('/api/voice-history', err, loadVoiceHistory);
+        const hint = settleLoadFailure('voice-history', err, () => {
+            voiceHistoryShown = '';
+            resetVoiceHistoryView();
+        });
         if (hint) {
             voiceHistoryUpdated.textContent = hint;
             return err;
         }
-        keptStands.delete('voice-history');
         voiceHistoryUpdated.textContent = err && err.isAgentRejection ? err.message : ('Laden fehlgeschlagen: ' + err.message);
-        voiceUserSummary.replaceChildren();
-        voiceUserSummary.style.display = 'none';
-        voiceRecentSessions.replaceChildren();
-        if (voiceHourlyChart) { voiceHourlyChart.destroy(); voiceHourlyChart = null; }
         voiceRecentMeta.textContent = err && err.isAgentRejection ? err.message : 'Die Daten konnten nicht geladen werden. Bitte erneut versuchen.';
         return err;
     }
@@ -7034,6 +7097,7 @@ async function loadClips() {
             item.append(term, count);
             list.appendChild(item);
         }
+        clearAgentRejection('/api/clips:page');
         box.replaceChildren(list);
         if (rows.every(row => row[1] === 0)) {
             const empty = document.createElement('p');
@@ -7048,7 +7112,7 @@ async function loadClips() {
         note.className = 'error';
         note.textContent = error.isAgentRejection ? error.message : 'Der Stand der Clips konnte nicht geladen werden. Bitte neu laden.';
         box.replaceChildren(note);
-        return error;
+        return trackPageLoad('/api/clips:page', error, loadClips);
     }
 }
 
@@ -7118,7 +7182,8 @@ async function loadAttention() {
     if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
     document.getElementById('attention-list').replaceChildren(...nodes);
     const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
-    return errors.find(error => error?.isAgentRejection) || errors[0] || null;
+    const failure = errors.find(error => error?.isAgentRejection) || errors[0] || null;
+    return trackPageLoad('/api/attention:page', failure, loadAttention);
 }
 
 const keptStands = new Map();
@@ -7147,26 +7212,46 @@ function showLoadProblem(containers, key, err, fallback) {
     return Boolean(hint);
 }
 
-async function loadPart(key, containers, fallback, task) {
+function settleLoadFailure(key, err, reset) {
+    const hint = keptStandHint(key, err);
+    if (hint) return hint;
+    keptStands.delete(key);
+    reset();
+    return '';
+}
+
+function trackPageLoad(key, error, retryTask) {
+    if (error) handleLoadError(key, error, retryTask);
+    else clearAgentRejection(key);
+    return error;
+}
+
+async function loadPart(key, containers, fallback, task, reset = () => {}) {
     try {
         await task();
         keptStands.set(key, formatClock());
         return null;
     } catch (err) {
         log(`${fallback} ${err.message}`, 'error');
-        showLoadProblem(containers, key, err, fallback);
+        if (!showLoadProblem(containers, key, err, fallback)) reset();
         return err;
     }
 }
 
 let memberEventTotals = null;
+function resetServerStats() {
+    memberEventTotals = null;
+    if (memberSourceChart) { memberSourceChart.destroy(); memberSourceChart = null; }
+    for (const list of [memberSourcePublic, memberSourceWebsite, memberSourceTwitch, memberSourcePersonal, memberSourceBotInvite]) list?.replaceChildren();
+}
+
 async function loadServerStats() {
     const statsLoad = loadPart('server-stats', [serverStatsSummary, memberSourceSummary],
         'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
             const data = await fetchJSON('/api/server-stats');
             memberEventTotals = data.member_events || {};
             renderServerStats(data);
-        });
+        }, resetServerStats);
     const results = await Promise.all([
         statsLoad,
         loadPart('member-events', [memberEventsContainer],
@@ -7183,7 +7268,8 @@ async function loadServerStats() {
         const stand = keptStands.get('server-stats');
         serverStatsUpdated.textContent = stand ? `Stand ${stand} Uhr` : '';
     }
-    return results.find(error => error?.isAgentRejection) || results.find(Boolean) || null;
+    const failure = results.find(error => error?.isAgentRejection) || results.find(Boolean) || null;
+    return trackPageLoad('/api/server-stats:page', failure, loadServerStats);
 }
 
 function renderMemberSourceList(container, rows, emptyText, formatter) {
@@ -7886,7 +7972,11 @@ async function loadUserRetention() {
     } catch (err) {
         log('Mitgliederbindung konnte nicht geladen werden: ' + err.message, 'error');
         const kept = showLoadProblem([retentionSummary], 'user-retention', err, 'Die Aktivitätsdaten konnten nicht geladen werden. Bitte neu laden.');
-        if (!kept) retentionRecent?.replaceChildren();
+        if (!kept) {
+            retentionRecent?.replaceChildren();
+            if (retentionUpdated) retentionUpdated.textContent = '';
+        }
+        handleLoadError('/api/user-retention', err, loadUserRetention);
         return err;
     }
 }
@@ -7906,7 +7996,9 @@ async function loadLeaveSurveys() {
         if (!kept) {
             leaveSurveysReasons?.replaceChildren();
             leaveSurveysRecent?.replaceChildren();
+            if (leaveSurveysUpdated) leaveSurveysUpdated.textContent = '';
         }
+        handleLoadError('/api/leave-surveys', err, loadLeaveSurveys);
         return err;
     }
 }
@@ -7951,7 +8043,12 @@ async function loadCoNetwork() {
     const params = new URLSearchParams({range: document.getElementById('co-network-range').value, limit: '50'});
     if (currentVoiceUser) params.set('user_id', currentVoiceUser);
     coNetworkMeta.textContent = 'Wird geladen…';
-    if (coNetworkShown !== params.toString()) keptStands.delete('co-network');
+    if (coNetworkShown !== params.toString()) {
+        keptStands.delete('co-network');
+        coNetworkList.replaceChildren();
+        coNetworkGenerated.textContent = '';
+    }
+    coNetworkList.querySelector('.empty-state')?.remove();
     try {
         const data = await fetchJSON('/api/co-player-network?' + params.toString());
         if (sequence !== coNetworkSequence) return null;
@@ -7961,12 +8058,15 @@ async function loadCoNetwork() {
         return null;
     } catch (error) {
         if (sequence !== coNetworkSequence) return error;
-        const hint = keptStandHint('co-network', error);
+        handleLoadError('/api/co-player-network', error, loadCoNetwork);
+        const hint = settleLoadFailure('co-network', error, () => {
+            coNetworkShown = '';
+            coNetworkGenerated.textContent = '';
+        });
         if (hint) {
             coNetworkMeta.textContent = hint;
             return error;
         }
-        keptStands.delete('co-network');
         coNetworkMeta.textContent = error && error.isAgentRejection ? '' : 'Laden fehlgeschlagen';
         coNetworkList.textContent = error && error.isAgentRejection ? error.message : ('Mitspieler konnten nicht geladen werden: ' + error.message);
         return error;
@@ -8178,6 +8278,15 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }, 3000);
         }
 
+        let staleHint = '';
+
+        function clearRepoDetails() {
+            if (chart) { chart.destroy(); chart = null; }
+            document.querySelector('#repo-activity-table tbody')?.replaceChildren();
+            const excludes = $('repo-activity-excludes');
+            if (excludes) excludes.textContent = '';
+        }
+
         function renderAll() {
             const grid = $('repo-kpi-grid');
             const refresh = data && data.refresh;
@@ -8199,6 +8308,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }
             if (!data || data.available === false) {
                 const msg = (refresh && refresh.last_error) || (data && data.error) || 'Keine Daten verfügbar.';
+                clearRepoDetails();
                 if (grid) grid.innerHTML = `<div class="voice-meta">${esc(msg)}</div>`;
                 if (upd && !(refresh && refresh.running)) {
                     upd.textContent = refresh && refresh.last_error ? 'Die letzte Zählung ist fehlgeschlagen.' : 'Noch nicht gezählt';
@@ -8207,7 +8317,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }
             if (upd && !(refresh && refresh.running)) {
                 const errSuffix = refresh && refresh.last_error ? '. Die letzte Zählung ist fehlgeschlagen: ' + refresh.last_error : '';
-                upd.textContent = 'Zuletzt gezählt: ' + fmtDate(data.generated_at) + errSuffix;
+                upd.textContent = staleHint || 'Zuletzt gezählt: ' + fmtDate(data.generated_at) + errSuffix;
             }
             const exEl = $('repo-activity-excludes');
             if (exEl) exEl.textContent = 'Nicht mitgezählt: ' + (data.excludes || []).join(', ');
@@ -8229,6 +8339,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     return;
                 }
                 data = await fetchJSON('/api/repo-activity', {});
+                staleHint = '';
                 renderAll();
                 if (data && data.available !== false) keptStands.set('repo-activity', formatClock());
                 else keptStands.delete('repo-activity');
@@ -8240,7 +8351,11 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     upd.textContent = `Neu zählen fehlgeschlagen: ${e.message}`;
                     return;
                 }
-                const hint = keptStandHint('repo-activity', e);
+                const hint = settleLoadFailure('repo-activity', e, () => {
+                    data = null;
+                    clearRepoDetails();
+                });
+                staleHint = hint;
                 upd.textContent = hint || 'Laden fehlgeschlagen';
                 if (!hint) showLoadProblem([$('repo-kpi-grid')], 'repo-activity', e, `Die Projektdaten konnten nicht geladen werden: ${e.message}`);
                 handleLoadError('/api/repo-activity', e, () => load(false));
@@ -8255,7 +8370,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     c.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
                     btn.classList.add('active');
                     setter(btn.dataset[attr]);
-                    renderAll();
+                    if (data) renderAll();
                 });
             });
         }
@@ -8370,11 +8485,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             </tr>`;
         }
 
+        function clearAuditView() {
+            tbody.replaceChildren();
+            noiseHint.textContent = '';
+            empty.classList.add('audit-hidden');
+            more.classList.add('audit-hidden');
+        }
+
         async function load(reset = false) {
             if (reset) {
+                keptStands.delete('audit-log');
                 offset = 0;
                 loaded = 0;
-                tbody.innerHTML = '';
+                total = 0;
+                clearAuditView();
             }
             more.disabled = true;
             summary.textContent = 'Daten werden geladen.';
@@ -8391,10 +8515,17 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     : '';
                 empty.classList.toggle('audit-hidden', total !== 0);
                 more.classList.toggle('audit-hidden', loaded >= total);
+                keptStands.set('audit-log', formatClock());
             } catch (error) {
-                summary.textContent = error && error.isAgentRejection
+                const hint = settleLoadFailure('audit-log', error, () => {
+                    offset = 0;
+                    loaded = 0;
+                    total = 0;
+                    clearAuditView();
+                });
+                summary.textContent = hint || (error && error.isAgentRejection
                     ? error.message
-                    : `Das Protokoll konnte nicht geladen werden: ${error.message}`;
+                    : `Das Protokoll konnte nicht geladen werden: ${error.message}`);
                 handleLoadError('/api/audit-log', error, () => load(offset === 0));
             } finally {
                 more.disabled = false;
@@ -8498,6 +8629,8 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         async function loadOverview() {
             statusEl.textContent = 'Wird geladen…';
+            const ledgerEmpty = document.getElementById('brain-ledger-empty');
+            ledgerEmpty.classList.add('audit-hidden');
             try {
                 const data = await fetchJSON('/api/brain/overview');
                 renderReport(data.report, data.report_stale);
@@ -8512,6 +8645,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 document.getElementById("brain-verdict").textContent = agentError ? "Agenten-Sitzung" : "Bilanz konnte nicht geladen werden";
                 document.getElementById("brain-evaluation-note").textContent = error.message;
                 document.getElementById("brain-effectiveness").replaceChildren();
+                const period = document.getElementById('brain-report-period');
+                period.textContent = '';
+                period.classList.remove('status-warn');
                 document.getElementById('brain-report-text').innerHTML = agentError
                     ? `<span class="status-error">${msg}</span>`
                     : `<span class="status-error">Der Wochenbericht konnte nicht geladen werden: ${msg}</span>`;
@@ -9167,11 +9303,14 @@ function renderImportedMetric() {
 }
 document.getElementById('insights-importMetric').addEventListener('change',renderImportedMetric);
 
+const memberTotalBasisDefault = document.getElementById("insights-memberTotalBasis").textContent;
+const tenureBasisDefault = document.getElementById("insights-tenureBasis").textContent;
 let insightsSequence = 0;
 async function loadAll() {
   const sequence = ++insightsSequence;
   const interval = document.getElementById("insights-interval").value;
   document.querySelector('.insights-panel').classList.add("loading");
+  document.getElementById('insights-importedEmpty').hidden = true;
   try {
     const query = qs();
     const [overview, growth, activation, retention, engagement, audience, invites] = await loadTogether([
@@ -9205,6 +9344,8 @@ async function loadAll() {
     document.getElementById('insights-importedValues').replaceChildren();
     document.getElementById('insights-metric-period').textContent = '';
     document.getElementById('insights-importedKinds').textContent = '';
+    document.getElementById("insights-memberTotalBasis").textContent = memberTotalBasisDefault;
+    document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
     document.getElementById('insights-importedChart').parentElement.hidden = true;
     const empty = document.getElementById('insights-importedEmpty');
     const agentError = Boolean(err && err.isAgentRejection);
@@ -9300,9 +9441,9 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
     })();
 
     const activeTab = () => document.querySelector('.tab-panel.active')?.dataset.tab;
-    const attentionPoller = createPoller(loadAttention, 60000, () => activeTab() === 'overview');
+    const attentionPoller = createPoller(loadAttention, 60000, () => activeTab() === 'overview' || hasAgentFailure('/api/attention:page'));
     attentionPoller.schedule();
-    const clipsPoller = createPoller(loadClips, 60000, () => activeTab() === 'clips');
+    const clipsPoller = createPoller(loadClips, 60000, () => activeTab() === 'clips' || hasAgentFailure('/api/clips:page'));
     clipsPoller.schedule();
     const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
     voiceHistoryPoller.schedule();
