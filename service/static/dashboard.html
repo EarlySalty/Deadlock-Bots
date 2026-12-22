@@ -1369,9 +1369,6 @@
             gap: 8px;
             margin: 0;
         }
-        .audit-checks input, .audit-toggle input {
-            width: auto;
-        }
         .audit-actions {
             display: flex;
             align-items: end;
@@ -1412,13 +1409,13 @@
             white-space: nowrap;
         }
         .audit-table td:nth-child(2) {
-            width: 14%;
+            width: 12%;
         }
         .audit-table td:nth-child(3), .audit-table td:nth-child(4) {
             width: 14%;
         }
         .audit-table td:nth-child(5) {
-            width: 28%;
+            width: 26%;
         }
         .audit-table td:nth-child(6) {
             width: 16%;
@@ -2262,6 +2259,9 @@
             margin-bottom: 2rem;
         }
         @media (min-width: 1250px) {
+            .audit-table td:nth-child(3), .audit-table td:nth-child(4) {
+                min-width: 13.25rem;
+            }
             .scrim-grid > .scrim-block-card,
             .scrim-grid > .scrim-manual-card {
                 width: calc(50% - 8px);
@@ -4236,7 +4236,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (response.status === 403) throw httpError(response.status, 'Für diese Aktion fehlt die Berechtigung oder die Sitzung ist abgelaufen. Bitte erneut anmelden.');
             const text = await response.text();
             const serverFault = response.status >= 500 && response.status !== 503;
-            throw httpError(response.status, serverFault ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.' : text || response.statusText);
+            throw httpError(response.status, serverFault ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.' : text || 'Die Anfrage wurde abgelehnt. Bitte die Seite neu laden.');
         }
         const data = await response.json().catch(rethrowFetchError);
         if (trackAgentFailure) clearAgentRejection(failureKey);
