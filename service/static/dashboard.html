@@ -1592,7 +1592,7 @@
         .scrim-match-controls .scrim-actions {
             width: min(300px, 100%);
             display: grid;
-            grid-template-columns: minmax(90px, 110px) minmax(0, 1fr);
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
             margin-top: 10px;
             gap: 8px;
         }
@@ -8518,7 +8518,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             const parts = [];
             if (Array.isArray(changes)) parts.push(...changes.map(formatChange));
             else if (changes && Object.keys(changes).length) parts.push(compact(changes));
-            if (options && Object.keys(options).length) parts.push(compact(options));
+            if (options && Object.keys(options).length) parts.push(`Optionen: ${compact(options)}`);
             return parts.join('; ') || '–';
         }
 
