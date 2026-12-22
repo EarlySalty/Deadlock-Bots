@@ -71,6 +71,7 @@ pub enum DiscordConversation {
     PublishBuild {
         question: String,
         origin: DiscordBuildPublishOrigin,
+        deadline: tokio::time::Instant,
     },
     BuildPublishStatus {
         origin: DiscordBuildPublishOrigin,

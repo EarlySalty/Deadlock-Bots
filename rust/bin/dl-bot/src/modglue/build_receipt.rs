@@ -188,10 +188,34 @@ async fn still_claimed(pool: &PgPool, r: &Receipt) -> Result<bool, sqlx::Error> 
     .await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cause {
+    StillPending,
+    BotIdentityUnknown,
+    Discord(Option<u16>),
+    Database(String),
+    Privacy(String),
+    Lookup(String),
+    UnexpectedReply(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Next {
-    Retry,
+    Retry(Cause),
+    Refused(u16),
     Discard,
+}
+
+fn reply_kind(reply: &ConversationReply) -> &'static str {
+    match reply {
+        ConversationReply::Answered { .. } => "answered",
+        ConversationReply::BuildPublication { .. } => "build_publication",
+        ConversationReply::Silent => "silent",
+        ConversationReply::Delivered { .. } => "delivered",
+        ConversationReply::Decided { .. } => "decided",
+        ConversationReply::Judged { .. } => "judged",
+        ConversationReply::Rejected => "rejected",
+    }
 }
 
 #[async_trait::async_trait]
@@ -206,7 +230,7 @@ trait ReceiptPort: Send + Sync {
 async fn advance(port: &impl ReceiptPort, receipt: &Receipt) -> Result<(), Next> {
     port.authorized(receipt).await?;
     let Some(text) = terminal_text(port.status(receipt).await?, receipt.english) else {
-        return Err(Next::Retry);
+        return Err(Next::Retry(Cause::StillPending));
     };
     port.authorized(receipt).await?;
     port.current_claim(receipt).await?;
@@ -220,12 +244,13 @@ struct DiscordReceiptPort<'a> {
 }
 
 fn discord_failure(error: serenity::Error) -> Next {
-    if matches!(error, serenity::Error::Http(ref error) if error.status_code().is_some_and(|code|
-        matches!(code.as_u16(), 401 | 403 | 404)
-    )) {
-        Next::Discard
-    } else {
-        Next::Retry
+    let status = match &error {
+        serenity::Error::Http(error) => error.status_code().map(|code| code.as_u16()),
+        _ => None,
+    };
+    match status {
+        Some(refused @ (401 | 403 | 404)) => Next::Refused(refused),
+        other => Next::Retry(Cause::Discord(other)),
     }
 }
 
@@ -357,12 +382,15 @@ impl ReceiptPort for DiscordReceiptPort<'_> {
             .get()
             .copied()
             .filter(|id| *id != 0)
-            .ok_or(Next::Retry)?;
+            .ok_or(Next::Retry(Cause::BotIdentityUnknown))?;
         before_disclosure(&self.handler.adapter, receipt, UserId::new(bot_id)).await?;
-        match self.privacy.withheld(receipt.author_id as u64).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(Next::Discard),
-            Err(_) => Err(Next::Retry),
+        let withheld =
+            async { Ok::<_, sqlx::Error>(self.privacy.withheld(receipt.author_id as u64).await) };
+        match within_db_budget(withheld).await {
+            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(true)) => Err(Next::Discard),
+            Ok(Err(error)) => Err(Next::Retry(Cause::Privacy(error))),
+            Err(error) => Err(Next::Retry(Cause::Privacy(error.to_string()))),
         }
     }
 
@@ -379,19 +407,17 @@ impl ReceiptPort for DiscordReceiptPort<'_> {
             .await
         {
             Ok(ConversationReply::BuildPublication { update, .. }) => Ok(update),
+            Ok(reply) => Err(Next::Retry(Cause::UnexpectedReply(reply_kind(&reply)))),
             Err(dl_brain::BrainError::Withheld) => Err(Next::Discard),
-            _ => Err(Next::Retry),
+            Err(error) => Err(Next::Retry(Cause::Lookup(error.to_string()))),
         }
     }
 
     async fn current_claim(&self, receipt: &Receipt) -> Result<(), Next> {
-        match still_claimed(self.pool, receipt).await {
+        match within_db_budget(still_claimed(self.pool, receipt)).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(Next::Discard),
-            Err(error) => {
-                tracing::warn!(%error, "Brain build acknowledgement claim could not be verified");
-                Err(Next::Retry)
-            }
+            Err(error) => Err(Next::Retry(Cause::Database(error.to_string()))),
         }
     }
 
@@ -412,6 +438,44 @@ impl ReceiptPort for DiscordReceiptPort<'_> {
             .await
             .map(|_| ())
             .map_err(discord_failure)
+    }
+}
+
+fn attempt_closes(receipt: &Receipt, attempted: Option<Result<(), Next>>) -> bool {
+    let message_id = receipt.original_message_id;
+    let attempt = receipt.attempt;
+    match attempted {
+        Some(Ok(()) | Err(Next::Discard)) => true,
+        Some(Err(Next::Refused(status))) => {
+            tracing::warn!(
+                message_id,
+                attempt,
+                status,
+                "Discord refused the Brain build acknowledgement, closing it"
+            );
+            true
+        }
+        Some(Err(Next::Retry(Cause::StillPending))) => {
+            tracing::info!(message_id, attempt, "Brain build publication still pending");
+            false
+        }
+        Some(Err(Next::Retry(cause))) => {
+            tracing::warn!(
+                message_id,
+                attempt,
+                ?cause,
+                "Brain build acknowledgement attempt failed"
+            );
+            false
+        }
+        None => {
+            tracing::warn!(
+                message_id,
+                attempt,
+                "Brain build acknowledgement attempt exceeded its budget"
+            );
+            false
+        }
     }
 }
 
@@ -452,11 +516,14 @@ pub(crate) fn spawn(
                 pool: &pool,
                 privacy: privacy.as_ref(),
             };
-            if let Ok(Ok(()) | Err(Next::Discard)) =
-                tokio::time::timeout(ATTEMPT_BUDGET, advance(&port, &receipt)).await
-            {
+            let attempted = tokio::time::timeout(ATTEMPT_BUDGET, advance(&port, &receipt)).await;
+            if attempt_closes(&receipt, attempted.ok()) {
                 if let Err(error) = within_db_budget(discard(&pool, &receipt)).await {
-                    tracing::warn!(%error, "could not remove closed Brain build acknowledgement");
+                    tracing::warn!(
+                        %error,
+                        message_id = receipt.original_message_id,
+                        "could not remove closed Brain build acknowledgement"
+                    );
                 }
             }
         }
@@ -467,6 +534,27 @@ pub(crate) fn spawn(
 mod tests {
     use super::*;
     use std::{num::NonZeroU64, sync::Mutex};
+
+    #[test]
+    fn every_final_build_state_follows_the_command_language() {
+        for (update, german, english) in [
+            (
+                Update::Published {
+                    build_id: NonZeroU64::new(7).expect("test setup"),
+                },
+                "Im Spiel veröffentlicht. Build-ID: 7.",
+                "Published in-game. Build ID: 7.",
+            ),
+            (
+                Update::NotPublished,
+                "Steam hat dieses Build nicht veröffentlicht.",
+                "Steam did not publish this build.",
+            ),
+        ] {
+            assert_eq!(terminal_text(update, false).as_deref(), Some(german));
+            assert_eq!(terminal_text(update, true).as_deref(), Some(english));
+        }
+    }
 
     type FakeState = (Update, bool, bool, Vec<(i64, String)>);
 
@@ -534,7 +622,10 @@ mod tests {
             state: Mutex::new((Update::Pending, true, false, Vec::new())),
         };
         let row = receipt();
-        assert_eq!(advance(&fake, &row).await, Err(Next::Retry));
+        assert_eq!(
+            advance(&fake, &row).await,
+            Err(Next::Retry(Cause::StillPending))
+        );
         assert!(fake.state.lock().expect("test setup").3.is_empty());
         fake.state.lock().expect("test setup").0 = Update::Published {
             build_id: NonZeroU64::new(73).expect("test setup"),

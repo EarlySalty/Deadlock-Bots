@@ -394,6 +394,7 @@ pub(crate) mod test_brain {
         let question =
             "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
         let task = DiscordConversation::PublishBuild {
+            deadline: tokio::time::Instant::now(),
             question: question.into(),
             origin: dl_brain::DiscordBuildPublishOrigin {
                 message_id: 1,

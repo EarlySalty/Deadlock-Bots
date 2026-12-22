@@ -48,6 +48,19 @@ const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung 
 const BRAIN_PUBLISH_NOT_SENT: &str = "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.";
 const BRAIN_PUBLISH_NOT_SENT_EN: &str =
     "No build was published because I could not send the request right now. Please try again later.";
+const BRAIN_PUBLISH_UNCONFIRMED_EN: &str = "The status of this build publication is unclear. Please do not start a new publication for the same build.";
+const BRAIN_PUBLISH_REJECTED: &str =
+    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.";
+const BRAIN_PUBLISH_REJECTED_EN: &str = "Brain rejected this build publication request.";
+const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN: &str =
+    "I cannot start a build publication in this channel.";
+const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN: &str =
+    "No build was published. To publish I need the item names as text, without an attachment.";
+const BRAIN_TOO_LONG_EN: &str =
+    "That is half a novel 😅. Please keep your request under {max} characters.";
+const BRAIN_DAILY_LIMIT_EN: &str =
+    "Your Brain questions for today are used up. You can continue tomorrow.";
+const BRAIN_OPTED_OUT_EN: &str = "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.";
 const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
     "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
 const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str = "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
@@ -60,6 +73,47 @@ const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
 const BRAIN_EPHEMERAL_FLAG: u64 = 1 << 6;
 const BRAIN_V2_TEXT_LIMIT: usize = 4000;
+
+fn pending_publication(english: bool) -> (Option<dl_brain::BrainOutcome>, Option<bool>) {
+    let text = build_receipt::pending_text(english).to_owned();
+    (Some(dl_brain::BrainOutcome::Answer(text)), Some(english))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PublishEnd {
+    Attachment,
+    TooLong,
+    Channel,
+    Rejected,
+    NotSent,
+    Unconfirmed,
+    DailyLimit,
+    OptedOut,
+}
+
+fn publish_end_text(end: PublishEnd, english: bool) -> &'static str {
+    let (german, translated) = match end {
+        PublishEnd::Attachment => (
+            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED,
+            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN,
+        ),
+        PublishEnd::TooLong => (BRAIN_TOO_LONG, BRAIN_TOO_LONG_EN),
+        PublishEnd::Channel => (
+            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE,
+            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN,
+        ),
+        PublishEnd::Rejected => (BRAIN_PUBLISH_REJECTED, BRAIN_PUBLISH_REJECTED_EN),
+        PublishEnd::NotSent => (BRAIN_PUBLISH_NOT_SENT, BRAIN_PUBLISH_NOT_SENT_EN),
+        PublishEnd::Unconfirmed => (BRAIN_PUBLISH_UNCONFIRMED, BRAIN_PUBLISH_UNCONFIRMED_EN),
+        PublishEnd::DailyLimit => (BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT_EN),
+        PublishEnd::OptedOut => (BRAIN_OPTED_OUT, BRAIN_OPTED_OUT_EN),
+    };
+    if english {
+        translated
+    } else {
+        german
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct BrainEmojiIndex {
@@ -1279,13 +1333,14 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         replies: &dyn BrainDirectReplyPort,
+        english: bool,
     ) {
         let user_id = event.author_id;
         if !self.privacy_notices.claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
         }
-        let body = brain_public_message_body(BRAIN_OPTED_OUT);
+        let body = brain_public_message_body(publish_end_text(PublishEnd::OptedOut, english));
         let delivery = timeout(
             self.privacy_notices.dm_timeout(),
             replies.privacy_notice_dm(user_id, &body),
@@ -1310,7 +1365,7 @@ impl BrainHandler {
     ) {
         if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
             if refused == dl_brain::BrainOutcome::OptedOut {
-                self.send_privacy_notice(event, replies).await;
+                self.send_privacy_notice(event, replies, false).await;
                 return;
             }
             let bodies = self.public_bodies_for_outcome(question, refused);
@@ -1327,7 +1382,7 @@ impl BrainHandler {
             .bounded_outcome_for_question(question, &context, deadline)
             .await;
         if outcome == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies).await;
+            self.send_privacy_notice(event, replies, false).await;
             return;
         }
         match &outcome {
@@ -1541,6 +1596,7 @@ impl BrainHandler {
     ) {
         let proactive = ask.proactive();
         let publication = ask == BrainAsk::AddressedPublication;
+        let english = publication && dl_brain::build_publish_is_english(question);
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
         {
@@ -1602,7 +1658,7 @@ impl BrainHandler {
         }
         let shared_channel = event.guild_id.is_some();
         if shared_channel && refused == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies).await;
+            self.send_privacy_notice(event, replies, english).await;
             return;
         }
         if feedback {
@@ -1619,7 +1675,7 @@ impl BrainHandler {
             refused
         } else if unsupported_attachment {
             Some(dl_brain::BrainOutcome::Answer(
-                BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED.into(),
+                publish_end_text(PublishEnd::Attachment, english).into(),
             ))
         } else if publication {
             let reads = replies.readable_channel_ids(event, self.asker_scope).await;
@@ -1628,7 +1684,7 @@ impl BrainHandler {
                 || !replies.can_reply(event).await
             {
                 Some(dl_brain::BrainOutcome::Answer(
-                    BRAIN_PUBLISH_CHANNEL_UNAVAILABLE.into(),
+                    publish_end_text(PublishEnd::Channel, english).into(),
                 ))
             } else {
                 let (outcome, pending) =
@@ -1668,7 +1724,7 @@ impl BrainHandler {
             if feedback {
                 let _ = replies.reaction(event, "👀", false).await;
             }
-            self.send_privacy_notice(event, replies).await;
+            self.send_privacy_notice(event, replies, english).await;
             return;
         }
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
@@ -1678,7 +1734,9 @@ impl BrainHandler {
                 Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
             );
         let text = match outcome {
-            Some(dl_brain::BrainOutcome::DailyLimit) => BRAIN_DAILY_LIMIT.to_owned(),
+            Some(dl_brain::BrainOutcome::DailyLimit) => {
+                publish_end_text(PublishEnd::DailyLimit, english).to_owned()
+            }
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
             _ if !ask.addressed() => {
                 tracing::info!(
@@ -1696,13 +1754,16 @@ impl BrainHandler {
                 self.clear_guide_pending(event, proactive).await;
                 return;
             }
-            Some(dl_brain::BrainOutcome::OptedOut) => BRAIN_OPTED_OUT.to_owned(),
+            Some(dl_brain::BrainOutcome::OptedOut) => {
+                publish_end_text(PublishEnd::OptedOut, english).to_owned()
+            }
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
-                BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
+                publish_end_text(PublishEnd::TooLong, english)
+                    .replace("{max}", &self.config.max_question_len.to_string())
             }
             None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
-                BRAIN_PUBLISH_UNCONFIRMED.to_owned()
+                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
             }
             None => {
                 tracing::warn!(
@@ -1756,7 +1817,11 @@ impl BrainHandler {
                         if let Err(error) =
                             build_receipt::enqueue(pool, event, message_id, english).await
                         {
-                            tracing::warn!(%error, "could not retain pending Brain build acknowledgement");
+                            tracing::warn!(
+                                %error,
+                                message_id = event.message_id,
+                                "could not retain pending Brain build acknowledgement"
+                            );
                         }
                     }
                 }
@@ -1829,52 +1894,54 @@ impl BrainHandler {
                         dl_brain::DiscordBuildPublishMode::Legacy
                     },
                 },
+                deadline,
             },
             images: Default::default(),
         };
-        let pending_acknowledgement = || {
-            let english = dl_brain::build_publish_is_english(question);
+        let english = dl_brain::build_publish_is_english(question);
+        let answered = |end| {
             (
-                Some(Outcome::Answer(
-                    build_receipt::pending_text(english).to_owned(),
-                )),
-                Some(english),
+                Some(Outcome::Answer(publish_end_text(end, english).to_owned())),
+                None,
             )
         };
-        match tokio::time::timeout_at(deadline, self.answerer.converse(&request)).await {
-            Ok(Ok(Reply::BuildPublication {
+        match self.answerer.converse(&request).await {
+            Ok(Reply::BuildPublication {
                 update: Update::Pending,
                 ..
-            })) if track_receipt => pending_acknowledgement(),
-            Ok(Ok(Reply::BuildPublication { text, .. })) => (Some(Outcome::Answer(text)), None),
-            Ok(Ok(Reply::Answered { text, actions })) if actions.is_empty() => {
+            }) if track_receipt => pending_publication(english),
+            Ok(Reply::BuildPublication { text, .. }) => (Some(Outcome::Answer(text)), None),
+            Ok(Reply::Answered { text, actions }) if actions.is_empty() => {
                 (Some(Outcome::Answer(text)), None)
             }
-            Ok(Ok(Reply::Rejected)) => {
-                let text = if dl_brain::build_publish_is_english(question) {
-                    "Brain rejected this build publication request."
-                } else {
-                    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt."
-                };
-                (Some(Outcome::Answer(text.to_owned())), None)
-            }
-            Ok(Err(dl_brain::BrainError::Withheld)) => (Some(Outcome::OptedOut), None),
-            Ok(Err(dl_brain::BrainError::Backend(error))) => {
+            Ok(Reply::Rejected) => answered(PublishEnd::Rejected),
+            Err(dl_brain::BrainError::Withheld) => (Some(Outcome::OptedOut), None),
+            Err(dl_brain::BrainError::Backend(error)) => {
                 tracing::warn!(
                     %error,
                     message_id = event.message_id,
                     "brain_build_publish_not_sent"
                 );
-                let text = if dl_brain::build_publish_is_english(question) {
-                    BRAIN_PUBLISH_NOT_SENT_EN
-                } else {
-                    BRAIN_PUBLISH_NOT_SENT
-                };
-                (Some(Outcome::Answer(text.to_owned())), None)
+                answered(PublishEnd::NotSent)
             }
-            _ if track_receipt => pending_acknowledgement(),
-            Err(_) => (None, None),
-            _ => (Some(Outcome::BackendError), None),
+            Ok(
+                Reply::Answered { .. }
+                | Reply::Silent
+                | Reply::Delivered { .. }
+                | Reply::Decided { .. }
+                | Reply::Judged { .. },
+            )
+            | Err(dl_brain::BrainError::PublishOutcomeUnknown) => {
+                tracing::warn!(
+                    message_id = event.message_id,
+                    "brain_build_publish_outcome_unknown"
+                );
+                if track_receipt {
+                    pending_publication(english)
+                } else {
+                    (Some(Outcome::BackendError), None)
+                }
+            }
         }
     }
 
@@ -6593,6 +6660,313 @@ mod tests {
             let sent = replies.sent.lock().await;
             assert_eq!(sent.len(), 1);
             assert_eq!(brain_v2_text(&sent[0].2), expected);
+        }
+    }
+
+    const PUBLISH_DE: &str =
+        "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+    const PUBLISH_EN: &str = "Publish a build for Warden in-game: Extra Health, Sprint Boots";
+    const PUBLISH_HOLD_BUDGET: Duration = Duration::from_secs(30);
+    const PUBLISH_SHORT_BUDGET: Duration = Duration::from_millis(500);
+    const PUBLISH_FIXTURE_WAIT: Duration = Duration::from_secs(10);
+
+    struct PublishEndBrain(Result<dl_brain::ConversationReply, dl_brain::BrainError>);
+
+    #[async_trait::async_trait]
+    impl dl_brain::AiAnswerer for PublishEndBrain {
+        async fn converse(
+            &self,
+            _request: &dl_brain::DiscordConversationRequest,
+        ) -> Result<dl_brain::ConversationReply, dl_brain::BrainError> {
+            self.0.clone()
+        }
+
+        async fn answer(
+            &self,
+            _question: &str,
+        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
+            Err(dl_brain::BrainError::Backend("nicht im Test".into()))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FlowEnd {
+        Attachment,
+        TooLong,
+        Channel,
+        Rejected,
+        NotSent,
+        Pending,
+        Unconfirmed,
+        DailyLimit,
+        OptedOut,
+    }
+
+    async fn publish_flow_text(end: FlowEnd, command: &str) -> String {
+        use dl_brain::{BrainError, BuildPublicationUpdate, ConversationReply};
+
+        let (mut handler, _) = direct_test_handler();
+        handler.build_publish_enabled = true;
+        let mut replies = RecordingBrainReplies::default();
+        let mut event = test_message_event(Some(1), &format!("<@42> {command}"));
+        let reply = match end {
+            FlowEnd::Rejected => Ok(ConversationReply::Rejected),
+            FlowEnd::Pending => {
+                handler.build_receipts = Some(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .acquire_timeout(PUBLISH_SHORT_BUDGET)
+                        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new().port(1)),
+                );
+                Ok(ConversationReply::BuildPublication {
+                    text: "offen".into(),
+                    update: BuildPublicationUpdate::Pending,
+                })
+            }
+            FlowEnd::Unconfirmed => Err(BrainError::PublishOutcomeUnknown),
+            FlowEnd::OptedOut => Err(BrainError::Withheld),
+            _ => Err(BrainError::Backend("Testfehler".into())),
+        };
+        handler.answerer = Arc::new(PublishEndBrain(reply));
+        match end {
+            FlowEnd::Attachment => event.attachment_count = 1,
+            FlowEnd::TooLong => {
+                handler.config = Arc::new(dl_brain::BrainConfig {
+                    max_question_len: 10,
+                })
+            }
+            FlowEnd::Channel => {
+                replies.askers_set = Some(std::collections::BTreeSet::from([999]));
+            }
+            FlowEnd::DailyLimit => handler.daily_limit = memory_daily_limit(0),
+            _ => {}
+        }
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        if matches!(end, FlowEnd::OptedOut) {
+            let notices = replies.notice_dms.lock().await;
+            assert_eq!(notices.len(), 1);
+            return brain_v2_text(&notices[0].1);
+        }
+        let sent = replies.sent.lock().await;
+        assert_eq!(sent.len(), 1, "{end:?}");
+        sent[0]
+            .2
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn every_build_publish_end_follows_the_command_language() {
+        for (end, german, english) in [
+            (
+                FlowEnd::Attachment,
+                "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.",
+                "No build was published. To publish I need the item names as text, without an attachment.",
+            ),
+            (
+                FlowEnd::TooLong,
+                "Das ist ja ein halber Roman 😅. Pack deine Frage in unter 10 Zeichen.",
+                "That is half a novel 😅. Please keep your request under 10 characters.",
+            ),
+            (
+                FlowEnd::Channel,
+                "In diesem Kanal kann ich keine Build-Veröffentlichung starten.",
+                "I cannot start a build publication in this channel.",
+            ),
+            (
+                FlowEnd::Rejected,
+                "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.",
+                "Brain rejected this build publication request.",
+            ),
+            (
+                FlowEnd::NotSent,
+                "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.",
+                "No build was published because I could not send the request right now. Please try again later.",
+            ),
+            (
+                FlowEnd::Pending,
+                "Steam hat noch keine Build-ID bestätigt. Bitte starte keine zweite Veröffentlichung.",
+                "No build ID from Steam yet. Do not start a new publication.",
+            ),
+            (
+                FlowEnd::Unconfirmed,
+                "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.",
+                "The status of this build publication is unclear. Please do not start a new publication for the same build.",
+            ),
+            (
+                FlowEnd::DailyLimit,
+                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
+                "Your Brain questions for today are used up. You can continue tomorrow.",
+            ),
+            (
+                FlowEnd::OptedOut,
+                dl_brain::BRAIN_OPTED_OUT_TEXT,
+                "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.",
+            ),
+        ] {
+            assert_eq!(publish_flow_text(end, PUBLISH_DE).await, german, "{end:?}");
+            assert_eq!(publish_flow_text(end, PUBLISH_EN).await, english, "{end:?}");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SilentBrain {
+        Hang,
+        Drop,
+    }
+
+    async fn silent_brain_server(mode: SilentBrain) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                if socket.read(&mut buffer).await.expect("test setup") == 0 {
+                    continue;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                match mode {
+                    SilentBrain::Hang => open.push(socket),
+                    SilentBrain::Drop => drop(socket),
+                }
+            }
+        });
+        (endpoint, requests)
+    }
+
+    fn real_brain(endpoint: &str) -> Arc<dl_brain::brain_api::BrainApiAnswerer> {
+        Arc::new(
+            dl_brain::brain_api::BrainApiAnswerer::new(
+                endpoint,
+                "fixture-brain-bearer",
+                PUBLISH_HOLD_BUDGET,
+                "discord-publish-test".into(),
+                std::collections::BTreeSet::from(["bot.public".into()]),
+            )
+            .expect("test setup"),
+        )
+    }
+
+    async fn published_reply_and_rows(
+        pool: &sqlx::PgPool,
+        endpoint_brain: Arc<dl_brain::brain_api::BrainApiAnswerer>,
+        budget: Duration,
+        message_id: u64,
+    ) -> (String, i64) {
+        let (mut handler, _) = direct_test_handler();
+        handler.build_publish_enabled = true;
+        handler.build_receipts = Some(pool.clone());
+        handler.answer_timeout = budget;
+        handler.answerer = endpoint_brain;
+        let replies = RecordingBrainReplies::default();
+        let mut event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
+        event.message_id = message_id;
+        event.message_created_at = chrono::Utc::now();
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        let sent = replies.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        let text = sent[0]
+            .2
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned);
+        let rows = sqlx::query_scalar(
+            "SELECT count(*) FROM bot.brain_build_receipt_followup WHERE original_message_id=$1",
+        )
+        .bind(i64::try_from(message_id).expect("test setup"))
+        .fetch_one(pool)
+        .await
+        .expect("test setup");
+        (text, rows)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+    async fn build_publish_is_pending_only_when_the_request_left_the_bot() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test setup");
+        let pool = db.pool();
+        let pending = build_receipt::pending_text(false).to_owned();
+        let not_sent = BRAIN_PUBLISH_NOT_SENT.to_owned();
+
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test setup");
+            format!("http://{}", listener.local_addr().expect("test setup"))
+        };
+        assert_eq!(
+            published_reply_and_rows(pool, real_brain(&closed), PUBLISH_HOLD_BUDGET, 101).await,
+            (not_sent.clone(), 0),
+            "connection refused"
+        );
+
+        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
+        let brain = real_brain(&endpoint);
+        let holders: Vec<_> = (0..4)
+            .map(|message_id| {
+                let brain = brain.clone();
+                tokio::spawn(async move {
+                    use dl_brain::AiAnswerer;
+                    let _held = brain
+                        .converse(&build_receipt::status_request(1, 1, 3, 200 + message_id))
+                        .await;
+                })
+            })
+            .collect();
+        tokio::time::timeout(PUBLISH_FIXTURE_WAIT, async {
+            while requests.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("four permits in use");
+        assert_eq!(
+            published_reply_and_rows(pool, brain, PUBLISH_SHORT_BUDGET, 102).await,
+            (not_sent.clone(), 0),
+            "all permits held"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        holders.iter().for_each(tokio::task::JoinHandle::abort);
+
+        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
+        let (mut handler, _) = direct_test_handler();
+        handler.build_publish_enabled = true;
+        handler.build_receipts = Some(pool.clone());
+        handler.answerer = real_brain(&endpoint);
+        let event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
+        assert_eq!(
+            handler
+                .publish_discord_build(&event, PUBLISH_DE, tokio::time::Instant::now())
+                .await,
+            (Some(dl_brain::BrainOutcome::Answer(not_sent.clone())), None),
+            "deadline already over"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        for (mode, budget, message_id) in [
+            (SilentBrain::Drop, PUBLISH_HOLD_BUDGET, 103),
+            (SilentBrain::Hang, PUBLISH_SHORT_BUDGET, 104),
+        ] {
+            let (endpoint, requests) = silent_brain_server(mode).await;
+            assert_eq!(
+                published_reply_and_rows(pool, real_brain(&endpoint), budget, message_id).await,
+                (pending.clone(), 1),
+                "request submitted and answer lost"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
         }
     }
 
