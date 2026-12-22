@@ -217,7 +217,7 @@ function loadPage(mode = 'ok', hang = null) {
                 if (page.hold === uri.pathname) return new Promise(resolve => page.held.push(body => resolve({ok:true,status:200,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}})));
                 const auth = uri.pathname === '/api/auth/me';
                 const mode = auth ? 'ok' : page.mode;
-                const status = {ok:200,denied:403,down:503,agent:503}[mode];
+                const status = {ok:200,expired:401,denied:403,down:503,agent:503}[mode];
                 const body = mode === 'agent' ? {error:'agent_session_unavailable',message:'Die Agenten-Sitzung ist gerade nicht verfügbar.'} : mode === 'ok' ? richPayload(url) : {};
                 const response = {ok:mode === 'ok',status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return mode === 'ok' || mode === 'agent' ? JSON.stringify(body) : 'Nicht verfügbar';}};
                 response.clone = () => response;
@@ -266,7 +266,7 @@ async function sweepEveryView() {
     const problems = [];
     const check = (assertion) => { try { assertion(); } catch (error) { problems.push(error.message.split('\n').slice(0,6).join(' | ')); } };
     for (const name of scripted) {
-        for (const failure of ['denied','down','agent']) {
+        for (const failure of ['expired','denied','down','agent']) {
             const page = loadPage();
             await wait(250);
             let panel = await openTab(page, name);
@@ -274,6 +274,7 @@ async function sweepEveryView() {
             page.mode = failure;
             panel = await openTab(page, name);
             if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403'));
+            if (failure === 'expired') check(() => assertCleared(page, panel, name+'/401'));
             if (failure === 'down') check(() => {
                 assertNothingPending(page, panel, name+'/503');
                 if (MARKER.test(panelText(panel))) assert.match(panel.textContent, /den Stand von/, name+'/503: kept data is marked as old');
@@ -294,7 +295,7 @@ async function sweepEveryView() {
                 }
                 check(() => assert.match(panelText(panel), MARKER, name+': the view recovers on its own after an agent failure'));
             }
-            check(() => assert.deepEqual(cold.errors, [], name+': no script errors'));
+            check(() => assert.deepEqual(cold.errors.filter(message => !(failure === 'expired' && /navigation to another Document/.test(message))), [], name+': no script errors'));
             cold.dom.window.close();
         }
     }
@@ -617,6 +618,6 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkStaleAnswers();
     await checkWording();
     const tabCount = await sweepEveryView();
-    console.log('PASS: tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    console.log('PASS: tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});

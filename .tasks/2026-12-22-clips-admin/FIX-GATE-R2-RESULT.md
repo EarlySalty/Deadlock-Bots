@@ -1,10 +1,10 @@
 # Admin dashboard: result of the fixes after gate run 2
 
-`D` = `service/static/dashboard.html`, `R` = `rust/crates/dl-dashboard/src`. Commits `418dcd1ad..b7645186c` on `clips/admin-dashboard`. Model: Claude Sonnet 5.6 (as given; the global rules say not to use Sonnet, so the integrator should know).
+`D` = `service/static/dashboard.html`, `R` = `rust/crates/dl-dashboard/src`. All commits after `8e29e3bed` on `clips/admin-dashboard`. Model: Claude Sonnet 5.6 (as given; the global rules say not to use Sonnet, so the integrator should know).
 
 ## Check results
 
-- `scripts/test_dashboard_ui.cjs`: PASS (tab gate, stale answers, labels, change wording; 9 script-driven tabs, `betrieb` has no fixture there).
+- `scripts/test_dashboard_ui.cjs`: PASS (tab gate, stale answers, labels, change wording, expired login; 9 script-driven tabs, `betrieb` has no fixture there).
 - `node --test service/static/*.test.cjs`: 86/86.
 - ionos, `cargo-slot test -p dl-dashboard --features testing` via `test-db-run`: 211 passed, 0 failed, 2 ignored; `static_xss_escaping` 1 passed.
 - `cargo fmt --check --package dl-dashboard`: clean. `clippy` lib with `-D warnings`: clean.
@@ -38,13 +38,15 @@ Shared helper `unknownLabel(word, value)`: empty value gives `word`, each differ
 | `SCRIM_RUNTIME_LABELS` | `legacy, dl-bots, draining, turniere` | migration 2026072408 |
 | `scrimLagebildOccasion` | `weekly, match:<id>, correction:<id>` | `dl-squads` `lagebild.rs:16,1003`, `R/scrims.rs` |
 | `LEDGER_SOURCES` | `brain.activation`, `agent.verbinder(.kritik, .auswertung)`, `scrim.lagebild.{generate,refresh,correction,channel_history}` | `dl-brain-community/lib.rs:88,117`, `dl-verbinder/lib.rs:14-16`, `dl-squads/lagebild.rs`, `R/scrims.rs` |
-| `LEDGER_REASONS` (added `llm_timeout, ok, beanstandet, lagebild_korrigiert, erklaerung_ohne_lagebild, keine_operativen_daten`) and `LEDGER_PREFIXES` (`antwort_unlesbar:, llm_fehler:`) | fixed codes and prefixes | `dl-verbinder/main.rs:225-387`, `dl-squads/lagebild.rs`, `R/scrims.rs:1106-1233` |
+| `LEDGER_REASONS` (added `llm_timeout, ok, beanstandet, lagebild_korrigiert, erklaerung_ohne_lagebild, keine_operativen_daten`) and `LEDGER_PREFIXES` (`antwort_unlesbar:, llm_fehler:`, added `lade_t1:` to `lade_t4:`; `llm:` and `anchor:` are handled before the lookup) | fixed codes and prefixes | `dl-verbinder/main.rs:172-387`, `dl-squads/lagebild.rs`, `R/scrims.rs:1106-1233` |
 | `CHANGE_LABELS` (67 keys) | Discord audit change keys | external (Discord); unknown gives `Weitere Einstellung N` |
 | audit action names | 66 names in `R/audit.rs`, all in the filter options | unknown gives `Unbekannte Aktion N` |
 | `UNNAMED` (added `webhook, emoji, integration, sonstiges`) | target kinds | `R/audit.rs:52-72` |
-| `MEMBER_EVENT_LABELS` | `join, leave, ban, unban` | `activity.member_events` (`dl-activity`) |
-| `formatDmStatus` | `sent, blocked, failed` | `dl-community/retention.rs:790` |
-| `LEAVE_DELIVERY`, `LEAVE_REASONS`, `LEAVE_GROUPS` | 4, 17 and 3 codes | leave survey writers |
+| `MEMBER_EVENT_LABELS` | `join, leave, ban, unban` | `dl-activity/analyzer.rs:517,538,550,560,791,1042` |
+| `formatDmStatus` | `sent, blocked, failed` | `dl-community/retention.rs:589-671` |
+| `LEAVE_DELIVERY` | `sent, blocked, failed`, plus `unknown` | `dl-community/leave_survey.rs:140-142` |
+| `LEAVE_REASONS` | `onboarding_failed, confusing, not_found, wrong_server, technical, other, mood_changed, conflict, inactive_server, stopped_playing, moderation, personal, never_warmed_up, low_activity, no_time, disliked`, plus `unknown` | `leave_survey.rs:32-63` |
+| `LEAVE_GROUPS` | `A, B, C` | `leave_survey.rs:110-125` |
 | build `sync_status` | `ok, queued, missing, error, deleted` | no writer in this repository; unknown gives `Unbekannter Stand N` |
 | join buckets (`SOURCES`, series, `bucket_labels`) | `public, vanity, website, twitch, personal, bot_invite, unknown, pretracking` | `dl-activity/join_source.rs:21`, `pretracking` computed |
 | `IMPORT_KINDS`, `IMPORT_METRICS` | 11 kinds, known dimensions | Discord import; unknown dimensions are data and shown unchanged |
@@ -76,6 +78,17 @@ Search: every async loader in `service/static` that writes to the page and can s
 
 - Guarded: heroes, reaction roles, scrim runtime, scrims, server stats, retention, leave surveys (`latestRuns()`); voice search and history, clips, attention, co-players, repo activity, audit log including paging counters, brain overview, insights (sequence numbers); visual brain retrieval, status and map; operating config (`state.busy`).
 
+## Edges covered in `test_dashboard_ui.cjs`
+
+- N: empty, null, one unknown and two different unknown values through `unknownLabel`. The `lade_t*` labels have no own assertion.
+- O: image added, removed and replaced, plus equal values.
+- P: every part fails (every tab, 401, 403, 503, agent failure), one request hangs until the timeout, tab changed while loading.
+- Q: filter against paging on the audit log, slow first answer after a fast second on reaction roles.
+
+`R/../tests/static_xss_escaping.rs` expects the two renamed sinks (`actionLabel(entry)`, `r.invite_code`); both stay escaped.
+
+The brief's "Discord-User" wording is gone; the only hit is the test that forbids it.
+
 ## Lows
 
 - 27 fixed: the range hint reaches the caller.
@@ -94,7 +107,7 @@ Six error pages and all 10 tabs at 390 and 1280 px in the T3 preview browser: no
 
 Limits of the preview (not product findings): no clips fixture (load error shown), the audit fixture is older than the API ("Zeit undefined"), font 404s, the knowledge map canvas is blank because `vis-network` is stubbed. The clips list with data and the real audit rows were therefore not seen.
 
-`SICHTPRUEFUNG[SP-1]: 10 Aufnahmen | 3 mit Befund | Bilder unter /home/nathanael/.t3/userdata/browser-artifacts/ | angesehen: browser-screenshot-localhost-mxzamp74-41fb36c2.png, ...mxzamsda-825ceb62.png, ...mxzanww1-2e54e55e.png, ...mxzao5sq-8f37f501.png, ...mxzaoksk-504946b6.png, ...mxzaoyse-f5c3b09a.png, ...mxzas7kb-5d51f74e.png, ...mxzauhj0-5833ccd9.png, ...mxzaupu3-d5e81559.png, ...mxzauypn-786921d7.png`
+`SICHTPRUEFUNG[SP-1]: 10 Aufnahmen | 3 mit Befund | Bilder unter /home/nathanael/.t3/userdata/browser-artifacts/ | angesehen: browser-screenshot-localhost-mxzamp74-41fb36c2.png, browser-screenshot-localhost-mxzamsda-825ceb62.png, browser-screenshot-localhost-mxzanww1-2e54e55e.png, browser-screenshot-localhost-mxzao5sq-8f37f501.png, browser-screenshot-localhost-mxzaoksk-504946b6.png, browser-screenshot-localhost-mxzaoyse-f5c3b09a.png, browser-screenshot-localhost-mxzas7kb-5d51f74e.png, browser-screenshot-localhost-mxzauhj0-5833ccd9.png, browser-screenshot-localhost-mxzaupu3-d5e81559.png, browser-screenshot-localhost-mxzauypn-786921d7.png`
 
 ## Own choices (not the user's wish)
 
