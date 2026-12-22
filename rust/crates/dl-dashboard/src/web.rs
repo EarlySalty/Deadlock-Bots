@@ -50,8 +50,8 @@ pub const TWITCH_LINK_SERVICE: &str = "twitch-link";
 pub const TWITCH_LINK_FLOW_TYPE: &str = "delegated:twitch-link";
 /// Oeffentliche Abschlussseite nach dem Discord-Callback.
 pub const TWITCH_LINK_DONE_PATH: &str = "/twitch-verknuepfen/fertig";
-const AUTH_MISCONFIGURED_MESSAGE: &str = "Dashboard Auth ist nicht korrekt konfiguriert. \
-Discord OAuth Client-ID/Secret fehlen im Windows-Tresor (DeadlockBot).";
+const AUTH_MISCONFIGURED_MESSAGE: &str =
+    "Die Anmeldung ist auf diesem Server gerade nicht eingerichtet.";
 
 // ── App-Zustand ─────────────────────────────────────────────────────────────
 
@@ -275,7 +275,7 @@ impl DashboardApp {
         if self.session_from_headers(headers).await?.is_some() {
             Ok(())
         } else {
-            Err(err_text(401, "Authentication required"))
+            Err(err_text(401, "Bitte melde dich mit Discord an."))
         }
     }
 
@@ -290,8 +290,8 @@ impl DashboardApp {
         }
         match self.session_from_headers(headers).await? {
             Some(session) if session.has_full_access() => Ok(()),
-            Some(_) => Err(err_text(403, "Full dashboard access required")),
-            None => Err(err_text(401, "Authentication required")),
+            Some(_) => Err(err_text(403, "Dafür fehlt dir die Berechtigung.")),
+            None => Err(err_text(401, "Bitte melde dich mit Discord an.")),
         }
     }
 
@@ -308,16 +308,22 @@ impl DashboardApp {
             return Err(auth_misconfigured_response());
         }
         let Some(session) = self.session_from_headers(headers).await? else {
-            return Err(err_text(401, "Authentication required"));
+            return Err(err_text(401, "Bitte melde dich mit Discord an."));
         };
         if !self.allowed_origin(headers) {
-            return Err(err_text(403, "Origin validation failed"));
+            return Err(err_text(
+                403,
+                "Die Anfrage kam von einer fremden Seite und wurde abgelehnt.",
+            ));
         }
         if !check_csrf(headers, &session) {
-            return Err(err_text(403, "CSRF validation failed"));
+            return Err(err_text(
+                403,
+                "Deine Sitzung ist abgelaufen. Bitte lade die Seite neu.",
+            ));
         }
         if require_full && !session.has_full_access() {
-            return Err(err_text(403, "Full dashboard access required"));
+            return Err(err_text(403, "Dafür fehlt dir die Berechtigung."));
         }
         Ok(session)
     }
@@ -371,7 +377,10 @@ impl DashboardApp {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-                    return Err(err_text(500, "Session persistence failed"));
+                    return Err(err_text(
+                        500,
+                        "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+                    ));
                 }
             }
         }
@@ -763,7 +772,7 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
 
 async fn spa(app: &DashboardApp, display_name: &str) -> Response {
     let Some(html) = load_static_html(app, "dashboard.html").await else {
-        return err_text(500, "dashboard.html nicht ladbar");
+        return err_text(500, "Das Dashboard konnte nicht geladen werden.");
     };
     render_spa(html, display_name, "%2Fadmin")
 }
@@ -812,7 +821,7 @@ async fn auth_me(State(app): State<DashboardApp>, headers: HeaderMap) -> Respons
             },
             "csrf_token": session.csrf_token,
         })),
-        Ok(None) => err_text(401, "Authentication required"),
+        Ok(None) => err_text(401, "Bitte melde dich mit Discord an."),
         Err(resp) => resp,
     }
 }
@@ -892,7 +901,10 @@ async fn callback(
     }
     let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() {
-        return err_text(400, "Fehlender OAuth state.");
+        return err_text(
+            400,
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        );
     }
     let now = now_unix();
     let state_data = match app.inner.states.validate(state, now).await {
@@ -902,19 +914,35 @@ async fn callback(
             if app.login_states().contains_key(state) {
                 return own_login_complete(&app, state, &params, &headers).await;
             }
-            return err_text(400, "OAuth state ungültig oder abgelaufen.");
+            return err_text(
+                400,
+                "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+            );
         }
-        Err(_) => return err_text(500, "OAuth state lookup failed."),
+        Err(_) => {
+            return err_text(
+                500,
+                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+            )
+        }
     };
     if state_data.provider.trim().to_lowercase() != "discord" {
-        return err_text(400, "OAuth state provider mismatch.");
+        return err_text(
+            400,
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        );
     }
 
     let is_delegated = state_data.flow_type.starts_with("delegated:");
     if !is_delegated {
         match app.inner.states.consume(state, now).await {
             Ok(true) => {}
-            _ => return err_text(400, "OAuth state ungültig oder bereits verwendet."),
+            _ => {
+                return err_text(
+                    400,
+                    "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+                )
+            }
         }
     }
 
@@ -1013,11 +1041,18 @@ async fn own_login_complete(
     }
     let error = params.get("error").map(|s| s.trim()).unwrap_or("");
     if !error.is_empty() {
-        return err_text(401, &format!("Discord OAuth Fehler: {error}"));
+        tracing::warn!(%error, "Discord OAuth abgelehnt");
+        return err_text(
+            401,
+            "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen.",
+        );
     }
     let code = params.get("code").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() || code.is_empty() {
-        return err_text(400, "Fehlender OAuth state/code.");
+        return err_text(
+            400,
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        );
     }
     let now = now_unix_f64();
     let login_state = {
@@ -1026,7 +1061,10 @@ async fn own_login_complete(
         states.remove(state)
     };
     let Some(login_state) = login_state else {
-        return err_text(400, "OAuth state ungültig oder abgelaufen.");
+        return err_text(
+            400,
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        );
     };
 
     let token = app
@@ -1035,7 +1073,10 @@ async fn own_login_complete(
         .exchange_code(code, &login_state.redirect_uri)
         .await;
     let Some(token) = token.filter(|t| !t.access_token.trim().is_empty()) else {
-        return err_text(401, "OAuth Austausch fehlgeschlagen.");
+        return err_text(
+            401,
+            "Die Anmeldung über Discord ist fehlgeschlagen. Bitte versuche es erneut.",
+        );
     };
     let Some(user) = app.inner.oauth.fetch_user(&token.access_token).await else {
         return err_text(401, "Discord-User konnte nicht geladen werden.");
@@ -1082,7 +1123,10 @@ async fn own_login_complete(
         Ok(session_id) => session_id,
         Err(error) => {
             tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-            return err_text(500, "Session persistence failed");
+            return err_text(
+                500,
+                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+            );
         }
     };
     let cookie = build_session_cookie(
@@ -1101,7 +1145,10 @@ async fn logout(State(app): State<DashboardApp>, headers: HeaderMap) -> Response
     for session_id in read_cookies(&headers, SESSION_COOKIE) {
         if let Err(error) = app.inner.sessions.remove(&session_id).await {
             tracing::warn!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
-            return err_text(500, "Session persistence failed");
+            return err_text(
+                500,
+                "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+            );
         }
     }
     let target = if app.cfg().auth_enforced() {
@@ -2184,6 +2231,11 @@ pub(crate) fn err_json(status: u16, code: &str) -> Response {
         Json(json!({ "error": code })),
     )
         .into_response()
+}
+
+pub(crate) fn invalid_input(detail: &str) -> Response {
+    tracing::debug!(detail, "Eingabe abgelehnt");
+    err_text(400, "Eine Eingabe ist ungültig. Bitte prüfe das Formular.")
 }
 
 pub(crate) fn err_text(status: u16, msg: &str) -> Response {

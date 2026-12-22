@@ -3472,7 +3472,7 @@
     <div class="grid three">
       <div class="card">
         <h3>Besucher und Aktive</h3>
-        <div class="sub">Den Anteil der Aktiven siehst du beim Antippen eines Punkts.</div>
+        <div class="sub">Den Anteil der Aktiven siehst du beim Antippen eines Balkens.</div>
         <div class="chart-wrap"><canvas id="insights-visitorsChart"></canvas></div>
       </div>
       <div class="card">
@@ -3883,6 +3883,21 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return error;
     }
 
+    function germanFetchError(error) {
+        if (error && error.name === 'TypeError') return new Error('Keine Verbindung zum Server. Bitte versuche es erneut.');
+        if (error && error.name === 'SyntaxError') return new Error('Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.');
+        return error;
+    }
+
+    function rethrowFetchError(error) {
+        throw germanFetchError(error);
+    }
+
+    function plainText(value, fallback) {
+        const text = String(value ?? '').trim();
+        return text && !/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(text) ? text : fallback;
+    }
+
     async function loadTogether(requests) {
         const results = await Promise.allSettled(requests);
         const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
@@ -4075,11 +4090,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     let authReady = null;
 
     async function requestAuth() {
-        const response = await fetch('/api/auth/me', { credentials: 'same-origin' });
+        const response = await fetch('/api/auth/me', { credentials: 'same-origin' }).catch(rethrowFetchError);
         const rejection = await readAgentRejection(response);
         if (rejection) throw rejection;
         if (!response.ok) throw httpError(response.status, response.status === 401 ? 'Bitte melde dich erneut mit Discord an.' : 'Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
-        const info = await response.json();
+        const info = await response.json().catch(rethrowFetchError);
         if (!info || typeof info !== 'object' || Array.isArray(info)) throw new Error('Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.');
         return info;
     }
@@ -4151,7 +4166,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
         if (!isRead) await ensureAuth();
-        const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } });
+        const response = await fetch(url, { ...options, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
@@ -4172,7 +4187,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const serverFault = response.status >= 500 && response.status !== 503;
             throw httpError(response.status, serverFault ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.' : text || response.statusText);
         }
-        const data = await response.json();
+        const data = await response.json().catch(rethrowFetchError);
         if (trackAgentFailure) clearAgentRejection(failureKey);
         return data;
     }
@@ -4219,9 +4234,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function deadlockBuildStatusNote(row = {}) {
         const parts = [];
-        if (row.sync_message) {
-            parts.push(String(row.sync_message));
-        }
         if (row.clone_build_id) {
             const version = row.clone_version ? `, Version ${row.clone_version}` : '';
             parts.push(`Eigene Kopie: ${row.clone_build_id}${version}`);
@@ -4714,7 +4726,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     function reactionRoleChannel(mapping) {
-        return mapping.source_channel_name ? `#${mapping.source_channel_name}` : `Kanal ${mapping.source_channel_id || 'unbekannt'}`;
+        return mapping.source_channel_name ? `#${mapping.source_channel_name}` : 'Unbekannter Kanal';
     }
 
     function reactionRoleDeleteQuestion(id) {
@@ -4726,7 +4738,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             `Kanal: ${reactionRoleChannel(mapping)}`,
             `Nachrichten-ID: ${mapping.message_id || 'unbekannt'}`,
             `Emoji: ${mapping.emoji || 'unbekannt'}`,
-            `Rolle: ${mapping.role_name || mapping.role_id || 'unbekannt'}`,
+            `Rolle: ${mapping.role_name || 'Unbekannte Rolle'}`,
         ].join('\n');
     }
 
@@ -4755,7 +4767,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const values = [
                 reactionRoleChannel(mapping),
                 mapping.emoji || '',
-                mapping.role_name || mapping.role_id || '',
+                mapping.role_name || 'Unbekannte Rolle',
                 mapping.dm_enabled ? 'an' : 'aus',
                 mapping.remove_on_unreact ? 'ja' : 'nein',
                 reactionRoleStatus(mapping),
@@ -4897,8 +4909,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const operationalState = document.getElementById('scrim-operational-state');
         operationalState.textContent = localWrites ? 'Der Bot verwaltet Anmeldungen und Terminabfragen.' : 'Scrims sind gerade pausiert. Änderungen werden abgelehnt. Details unter Technischer Betrieb.';
         operationalState.classList.toggle('status-error', !localWrites);
-        scrimRuntimeMode.textContent = SCRIM_RUNTIME_LABELS[data.mode] || data.mode;
-        scrimRuntimeWriter.textContent = SCRIM_RUNTIME_LABELS[data.operational_writer] || data.operational_writer;
+        scrimRuntimeMode.textContent = SCRIM_RUNTIME_LABELS[data.mode] || 'Unbekannt';
+        scrimRuntimeWriter.textContent = SCRIM_RUNTIME_LABELS[data.operational_writer] || 'Unbekannt';
         scrimRuntimeEpoch.textContent = String(data.epoch);
         scrimRuntimeUpdatedAt.textContent = scrimDate(data.updated_at);
         scrimRuntimeModeSelect.value = data.mode;
@@ -4971,22 +4983,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function scrimErrorMessage(error, fallback) {
         if (error && error.isAgentRejection) return error.message;
         const raw = String(error && error.message || '').trim();
-        const known = [
-            ['Match ID already exists', 'Diese Match-ID ist bereits gespeichert.'],
-            ['Deadline has not passed', 'Die Antwortfrist ist noch nicht abgelaufen.'],
-            ['Match request is not open', 'Diese Terminabfrage ist nicht mehr offen.'],
-            ['No recommended slot available', 'Es gibt kein empfohlenes Zeitfenster. Wähle selbst eins aus.'],
-            ['Lobby state is controlled by bot', 'Der Bot verarbeitet dieses Match gerade. Bitte warte kurz.'],
-            ['No missing responses', 'Für dieses Team fehlen keine Antworten mehr.'],
-            ['Team role missing for ambiguous reminder', 'Für dieses Team ist keine Teamrolle hinterlegt, die der Bot erwähnen darf. Ergänze die Rolle oder kläre die fehlenden Discord-Konten.'],
-            ['Original team query missing', 'Die ursprüngliche Terminabfrage wurde nicht gefunden.'],
-            ['Original team query channel mismatch', 'Die Terminabfrage liegt nicht mehr im aktuell hinterlegten Teamkanal. Prüfe die Kanalzuordnung, bevor du erinnerst.'],
-            ['Team channel missing', 'Für dieses Team ist kein Teamkanal hinterlegt.'],
-            ['Lobby cannot be requested in state', 'Für dieses Match kann gerade keine Lobby erstellt werden.'],
-            ['Lobby button cannot be posted in state', 'Für dieses Match kann gerade kein Lobby-Knopf gepostet werden.'],
-        ].find(([needle]) => raw.includes(needle));
-        if (known) return known[1];
-        return raw ? `${fallback}: ${raw}` : fallback;
+        if (!raw || (error && error.name === 'TypeError')) return fallback;
+        return raw;
+    }
+
+    function scrimRoleLabel(role) {
+        const labels = { player: 'Spieler', coach: 'Coach', captain: 'Kapitän', substitute: 'Ersatz', bench: 'Ersatz' };
+        return role ? labels[String(role).toLowerCase()] || plainText(role, '') : '';
     }
 
     function scrimCell(value) {
@@ -5038,7 +5041,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function scrimStatusLabel(value) {
         if (value === null || value === undefined || value === '') return '-';
         const raw = String(value);
-        return SCRIM_STATUS_LABELS[raw] || raw;
+        return SCRIM_STATUS_LABELS[raw] || 'Unbekannt';
     }
 
     function scrimTeamLabel(team) {
@@ -5084,7 +5087,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function scrimSlotLabel(slot) {
         if (!slot || typeof slot !== 'object') return '-';
-        const day = SCRIM_DAY_LABELS[slot.day] || slot.day || '-';
+        const day = SCRIM_DAY_LABELS[slot.day] || '-';
         return `${day} ${scrimTimeLabel(slot.from)}-${scrimTimeLabel(slot.to)}`;
     }
 
@@ -5550,7 +5553,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function scrimResultRefLabel(ref) {
         const status = ref.fetch_status || 'pending';
-        const error = ref.last_error ? ` · ${ref.last_error}` : '';
+        const error = ref.last_error ? ' · Der letzte Abruf ist fehlgeschlagen' : '';
         return `#${ref.steam_match_id || '-'} · ${scrimStatusLabel(status)}${error}`;
     }
 
@@ -5869,7 +5872,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                         const li = document.createElement('li');
                         const slot = need.slot || (scrimSlotEntry(match, Number(need.slot_index)) || {}).slot;
                         const team = need.team_name || (need.team_id ? `Team #${need.team_id}` : 'Team offen');
-                        const missing = need.missing_person || need.display_name || need.role || 'Rolle offen';
+                        const missing = need.missing_person || need.display_name || scrimRoleLabel(need.role) || 'Rolle offen';
                         li.textContent = `Match #${need.match_request_id || match.request_id} · ${team} · ${scrimSlotLabel(slot)} · ${missing} · ${need.reason || '-'}`;
                         list.appendChild(li);
                     });
@@ -5889,7 +5892,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     const row = document.createElement('div');
                     row.className = 'scrim-request-missing';
                     const names = missing
-                        .map((member) => member.display_name || `#${member.participant_id}`)
+                        .map((member) => member.display_name || 'Unbekanntes Mitglied')
                         .join(', ');
                     const label = document.createElement('span');
                     label.textContent = `${team.team_name}: offen bei ${names}`;
@@ -5945,7 +5948,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             card.appendChild(title);
             const meta = document.createElement('div');
             meta.className = 'voice-meta';
-            meta.textContent = [team.coach, team.discord_channel_id ? `#${team.discord_channel_id}` : '']
+            meta.textContent = [team.coach, team.discord_channel_id ? 'Teamkanal hinterlegt' : '']
                 .filter(Boolean)
                 .join(' · ') || '-';
             card.appendChild(meta);
@@ -5959,10 +5962,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             } else {
                 members.forEach((member) => {
                     const li = document.createElement('li');
-                    const flags = [member.role, member.is_captain ? 'Kapitän' : '', member.is_bench ? 'Ersatz' : '']
+                    const flags = [scrimRoleLabel(member.role), member.is_captain ? 'Kapitän' : '', member.is_bench ? 'Ersatz' : '']
                         .filter(Boolean)
                         .join(', ');
-                    li.textContent = `${member.display_name || member.participant_id}${flags ? ` (${flags})` : ''}`;
+                    li.textContent = `${member.display_name || 'Unbekanntes Mitglied'}${flags ? ` (${flags})` : ''}`;
                     list.appendChild(li);
                 });
             }
@@ -5999,7 +6002,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     link.textContent = evidence.label || evidence.url;
                     line.appendChild(link);
                 } else {
-                    line.textContent = evidence.label || evidence.reference_id || '-';
+                    line.textContent = evidence.label || 'Beleg ohne Titel';
                 }
                 list.appendChild(line);
             });
@@ -6041,7 +6044,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             if (current && current.error) {
                 const error = document.createElement('div');
                 error.className = 'scrim-message error';
-                error.textContent = `Lagebild konnte nicht vollständig erzeugt werden: ${current.error}`;
+                error.textContent = 'Das Lagebild konnte nicht vollständig erzeugt werden.';
                 card.appendChild(error);
             }
 
@@ -6964,7 +6967,7 @@ function renderVoiceRecentSessions(data) {
         duration.textContent = formatSeconds(session.duration_seconds);
 
         const channel = document.createElement('td');
-        channel.textContent = session.channel_name || session.channel_id || 'unbekannt';
+        channel.textContent = session.channel_name || 'Unbekannter Kanal';
         if (session.started_at) {
             const startMeta = document.createElement('div');
             startMeta.className = 'stat-sub';
@@ -7431,7 +7434,7 @@ function renderMemberSourceAnalytics(data) {
         publicRows,
         'Noch keine Beitritte über Server entdecken.',
         (row) => ({
-            label: row.label || row.kind || 'Server entdecken',
+            label: row.label || 'Server entdecken',
             href: row.invite_url || row.url || '',
             hrefLabel: (row.invite_url || row.url) ? 'Öffnen' : undefined,
             count: row.count === null || row.count === undefined ? null : Number(row.count || 0),
@@ -7533,7 +7536,7 @@ function renderMemberEvents(data, totals) {
         const userTd = document.createElement('td');
         userTd.textContent = event.display_name || `Mitglied ${event.user_id}`;
         const eventTd = document.createElement('td');
-        eventTd.textContent = MEMBER_EVENT_LABELS[event.event_type] || event.event_type;
+        eventTd.textContent = MEMBER_EVENT_LABELS[event.event_type] || 'Sonstiges';
         const timeTd = document.createElement('td');
         timeTd.textContent = formatTimestamp(event.timestamp);
         tr.appendChild(userTd);
@@ -7835,7 +7838,7 @@ function renderLeaveSurveys(data) {
                 const count = Number(row.count) || 0;
                 const tr = document.createElement('tr');
                 const reasonTd = document.createElement('td');
-                reasonTd.textContent = LEAVE_REASONS[row.reason_code] || row.reason_code || 'Kein Grund angegeben';
+                reasonTd.textContent = LEAVE_REASONS[row.reason_code] || (row.reason_code ? 'Anderer Grund' : 'Kein Grund angegeben');
                 const countTd = document.createElement('td');
                 countTd.textContent = count.toLocaleString('de-DE');
                 const shareTd = document.createElement('td');
@@ -7876,10 +7879,10 @@ function renderLeaveSurveys(data) {
             userTd.textContent = row.display_name || 'Mitglied ohne gespeicherten Namen';
 
             const bucketTd = document.createElement('td');
-            bucketTd.textContent = LEAVE_GROUPS[row.user_bucket] || row.user_bucket || 'unbekannt';
+            bucketTd.textContent = LEAVE_GROUPS[row.user_bucket] || 'unbekannt';
 
             const reasonTd = document.createElement('td');
-            reasonTd.textContent = LEAVE_REASONS[row.reason_code] || row.reason_code || 'Kein Grund angegeben';
+            reasonTd.textContent = LEAVE_REASONS[row.reason_code] || (row.reason_code ? 'Anderer Grund' : 'Kein Grund angegeben');
 
             const detailsTd = document.createElement('td');
             appendLeaveSurveyDetail(detailsTd, 'Nachfrage', row.follow_up_question);
@@ -7899,7 +7902,7 @@ function renderLeaveSurveys(data) {
                 list.className = 'leave-survey-answer-list';
                 answers.forEach(([key, value]) => {
                     const li = document.createElement('li');
-                    li.textContent = `${key}: ${formatLeaveSurveyAnswerValue(value)}`;
+                    li.textContent = `${/^[a-z0-9_.:-]+$/.test(key) ? 'Antwort' : key}: ${formatLeaveSurveyAnswerValue(value)}`;
                     list.appendChild(li);
                 });
                 answersBlock.appendChild(title);
@@ -8477,7 +8480,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         function row(entry) {
             return `<tr>
                 <td>${esc(formatDate(entry.occurred_at))}</td>
-                <td title="Aktion Nr. ${esc(entry.action_type)}">${esc(entry.action_name)}</td>
+                <td>${esc(entry.action_name)}</td>
                 <td>${esc(displayId(entry.actor))}</td>
                 <td>${esc(displayId(entry.target))}</td>
                 <td>${esc(formatDetails(entry.changes, entry.options))}</td>
@@ -8698,7 +8701,7 @@ function renderChart(id, config) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { credentials: "same-origin" });
+  const res = await fetch(url, { credentials: "same-origin" }).catch(rethrowFetchError);
   const rejection = await readAgentRejection(res);
   if (rejection) throw rejection;
   if (res.status === 401) {
@@ -8706,7 +8709,7 @@ async function fetchJson(url) {
     throw httpError(res.status, "nicht angemeldet");
   }
   if (!res.ok) throw httpError(res.status, 'Der Server hat einen Fehler gemeldet. Bitte neu laden.');
-  return res.json();
+  return res.json().catch(rethrowFetchError);
 }
 
 function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
@@ -9010,7 +9013,7 @@ function renderEngagement(engagement, interval) {
           maxBarThickness: 22,
         },
         {
-          label: "Beiträger",
+          label: "Aktive",
           data: rows.map(r => r.contributors),
           backgroundColor: DASHBOARD_CHART_COLORS.teal,
           borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
@@ -9204,7 +9207,7 @@ async function uploadCsvs(files) {
       credentials: "same-origin",
       headers: token ? { "X-CSRF-Token": token } : {},
       body: form,
-    });
+    }).catch(rethrowFetchError);
     const rejection = await readAgentRejection(res);
     if (rejection) {
       notifyAgentRejection(rejection, 'POST /api/insights/import');
@@ -9218,7 +9221,7 @@ async function uploadCsvs(files) {
       return;
     }
     log.innerHTML = `<div class="ok">Importiert: ${esc(data.files)} ${data.files === 1 ? 'Datei' : 'Dateien'} mit ${nf.format(data.rows)} Zeilen.</div>` +
-      (data.results ?? []).map(r => `<div>${esc(r.file)}: <code>${esc(r.import_kind)}</code> (${nf.format(r.rows)} Zeilen)</div>`).join("");
+      (data.results ?? []).map(r => `<div>${esc(r.file)}: ${esc(importKindLabel(r.import_kind))} (${nf.format(r.rows)} Zeilen)</div>`).join("");
     loadAll();
   } catch (err) {
     log.innerHTML = err && err.isAgentRejection
@@ -9240,10 +9243,16 @@ function wireImport() {
 
 function renderImportedKinds(overview) {
   const el = document.getElementById("insights-importedKinds");
-  const kinds = [...new Set((overview.imported ?? []).map(r => r.import_kind))];
+  const kinds = [...new Set((overview.imported ?? []).map(r => importKindLabel(r.import_kind)))];
   el.textContent = kinds.length
     ? `Vorhandene Import-Daten im gewählten Zeitraum: ${kinds.join(", ")}`
     : "Im gewählten Zeitraum sind noch keine Import-Daten vorhanden.";
+}
+
+const IMPORT_KINDS = {activation:'Neue Mitglieder', engagement:'Beteiligung', joins_by_source:'Beitritte', leavers:'Abgänge', membership:'Mitglieder', muters:'Stummschaltungen', retention:'Rückkehr', popular_text:'Beliebte Textkanäle', popular_voice:'Beliebte Sprachkanäle', referrer:'Verweisende Seiten', top_invites:'Beliebte Einladungen'};
+
+function importKindLabel(kind) {
+    return IMPORT_KINDS[kind] || 'Weitere Discord-Auswertung';
 }
 
 const IMPORT_METRICS = {
@@ -9258,9 +9267,7 @@ const IMPORT_METRICS = {
 let importedRows = [];
 function importMetricInfo(row) {
     const known = IMPORT_METRICS[row.import_kind]?.[row.dimension];
-    const kinds = {activation:'Neue Mitglieder', engagement:'Beteiligung', joins_by_source:'Beitritte', leavers:'Abgänge', membership:'Mitglieder', muters:'Stummschaltungen', retention:'Rückkehr', popular_channels:'Beliebte Kanäle', top_channels:'Beliebte Kanäle', referrers:'Verweisende Seiten', referrer_domains:'Verweisende Seiten', discovery:'Server entdecken'};
-    const fallback = kinds[row.import_kind] || 'Weitere Discord-Auswertung';
-    return {key: JSON.stringify([row.import_kind,row.dimension]),label: known?.[0] || fallback + ' · ' + row.dimension,unit: known?.[1] || 'Wert'};
+    return {key: JSON.stringify([row.import_kind,row.dimension]),label: known?.[0] || importKindLabel(row.import_kind) + ' · ' + plainText(row.dimension, 'Weiterer Wert'),unit: known?.[1] || 'Wert'};
 }
 function renderDiscordImports(overview) {
     importedRows = Array.isArray(overview.imported) ? overview.imported : [];

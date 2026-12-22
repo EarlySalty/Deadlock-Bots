@@ -396,7 +396,7 @@ pub async fn leave_survey_image(
     let token = token.trim().to_string();
     let filename = filename.trim().to_string();
     if !is_valid_token(&token) || !is_valid_filename(&filename) {
-        return err_text(404, "Image not found");
+        return err_text(404, "Bild nicht gefunden.");
     }
     let path = upload_dir(&app, &token).join(&filename);
     match tokio::fs::read(&path).await {
@@ -406,7 +406,7 @@ pub async fn leave_survey_image(
             bytes,
         )
             .into_response(),
-        Err(_) => err_text(404, "Image not found"),
+        Err(_) => err_text(404, "Bild nicht gefunden."),
     }
 }
 

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 use crate::db::DashboardDbResult;
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 const DEFAULT_DAYS: i64 = 56;
 const IMPORT_FILE_LIMIT: usize = 5 * 1024 * 1024;
@@ -99,7 +99,7 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => Interval::Weekly,
         Some(s) if s == "weekly" => Interval::Weekly,
         Some(s) if s == "daily" => Interval::Daily,
-        _ => return Err(err_text(400, "interval must be weekly or daily")),
+        _ => return Err(invalid_input("interval must be weekly or daily")),
     };
     let today = Utc::now().date_naive();
     let (default_from, default_to) = default_window(interval, today);
@@ -112,7 +112,10 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => default_to,
     };
     if from >= to {
-        return Err(err_text(400, "from must be before to"));
+        return Err(err_text(
+            400,
+            "Das Startdatum muss vor dem Enddatum liegen.",
+        ));
     }
     let guild_id = match params
         .get("guild_id")
@@ -122,7 +125,7 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => None,
         Some(raw) => Some(
             raw.parse::<i64>()
-                .map_err(|_| err_text(400, "guild_id must be an integer"))?,
+                .map_err(|_| invalid_input("guild_id must be an integer"))?,
         ),
     };
     Ok(InsightQuery {
@@ -383,7 +386,7 @@ pub async fn overview(
         Err(resp) => return resp,
     };
     let Some((current, previous)) = current_and_previous(&query, Utc::now().date_naive()) else {
-        return err_text(400, "no completed period in range");
+        return err_text(400, "Im gewählten Zeitraum gibt es noch keine abgeschlossene Woche oder keinen abgeschlossenen Tag.");
     };
     let read: DashboardDbResult<Value> = async {
         let joins_sql = "SELECT COUNT(*)::BIGINT AS value FROM activity.member_events WHERE event_type = 'join' AND ($1::BIGINT IS NULL OR guild_id = $1) AND occurred_at >= $2 AND occurred_at < $3";
@@ -475,7 +478,10 @@ pub async fn overview(
         }
         Err(err) => {
             tracing::error!(%err, "insights overview fehlgeschlagen");
-            err_text(500, "Insights overview unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -583,7 +589,10 @@ pub async fn growth(
         Ok(live) => with_imported(app.pool(), &query, live).await,
         Err(err) => {
             tracing::error!(%err, "insights growth fehlgeschlagen");
-            err_text(500, "Insights growth unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -816,7 +825,10 @@ pub async fn activation(
         Ok(live) => with_imported(app.pool(), &query, json!({ "periods": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights activation fehlgeschlagen");
-            err_text(500, "Insights activation unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -838,7 +850,10 @@ pub async fn retention(
         Ok(live) => with_imported(app.pool(), &query, json!({ "cohorts": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights retention fehlgeschlagen");
-            err_text(500, "Insights retention unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -878,7 +893,10 @@ pub async fn engagement(
         Ok(live) => with_imported(app.pool(), &query, json!({ "periods": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights engagement fehlgeschlagen");
-            err_text(500, "Insights engagement unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -931,7 +949,10 @@ pub async fn audience(
         Ok(live) => with_imported(app.pool(), &query, live).await,
         Err(err) => {
             tracing::error!(%err, "insights audience fehlgeschlagen");
-            err_text(500, "Insights audience unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -996,7 +1017,10 @@ pub async fn top_invites(
         Ok(live) => with_imported(app.pool(), &query, json!({ "top_invites": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights top-invites fehlgeschlagen");
-            err_text(500, "Insights top invites unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -1033,7 +1057,7 @@ pub async fn import(
         if !is_csv_upload(&content_type, &filename) {
             return import_error_json(
                 415,
-                "Datei ist keine CSV — bitte die Exporte aus dem Discord-Portal unverändert hochladen",
+                "Datei ist keine CSV. Bitte die Exporte aus dem Discord-Portal unverändert hochladen",
                 json!({ "file": filename, "content_type": content_type }),
             );
         }
@@ -1042,7 +1066,7 @@ pub async fn import(
             Err(_) => {
                 return import_error_json(
                     400,
-                    "Upload konnte nicht gelesen werden — bitte erneut versuchen",
+                    "Upload konnte nicht gelesen werden. Bitte erneut versuchen",
                     json!({ "file": filename }),
                 )
             }
@@ -1050,7 +1074,7 @@ pub async fn import(
         if bytes.len() > IMPORT_FILE_LIMIT {
             return import_error_json(
                 413,
-                "Datei ist größer als 5 MB — das ist kein Insights-Export",
+                "Datei ist größer als 5 MB. Das ist kein Insights-Export",
                 json!({ "file": filename }),
             );
         }
@@ -1059,7 +1083,7 @@ pub async fn import(
                 Ok(text) => text,
                 Err(_) => return import_error_json(
                     400,
-                    "Datei ist kein UTF-8-Text — bitte den Original-Export unverändert hochladen",
+                    "Datei ist kein UTF-8-Text. Bitte den Original-Export unverändert hochladen",
                     json!({ "file": filename }),
                 ),
             };
@@ -1068,7 +1092,7 @@ pub async fn import(
             Err(err) if err.starts_with("Export-Typ nicht erkannt") => {
                 return import_error_json(
                     400,
-                    "Export-Typ nicht erkannt — die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann",
+                    "Export-Typ nicht erkannt. Die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann.",
                     json!({ "file": filename, "detail": err }),
                 )
             }
@@ -1079,7 +1103,7 @@ pub async fn import(
                 tracing::error!(%err, "Insights-Import fehlgeschlagen");
                 return import_error_json(
                     500,
-                    "Import konnte nicht gespeichert werden — Details stehen im Server-Log",
+                    "Import konnte nicht gespeichert werden. Details stehen im Server-Log",
                     json!({ "file": filename }),
                 );
             }

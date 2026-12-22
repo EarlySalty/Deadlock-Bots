@@ -336,11 +336,11 @@ test('Ohne Agenten-Ablehnung bleiben Texte wie bisher und keine Prüfung wird ge
     const expected = {
         user200: ['Angemeldet: Test', 'none'],
         signedOut200: ['Für Änderungen ist eine gültige Discord-Anmeldung nötig.', 'inline-flex'],
-        broken200: ['Unexpected token', 'inline-flex'],
+        broken200: ['Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.', 'inline-flex'],
         plain401: ['Bitte melde dich erneut mit Discord an.', 'inline-flex'],
         plain500: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
         plain502: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
-        network: ['Failed to fetch', 'inline-flex'],
+        network: ['Keine Verbindung zum Server. Bitte versuche es erneut.', 'inline-flex'],
     };
     for (const [name, [text, loginDisplay]] of Object.entries(expected)) {
         const page = createPage();

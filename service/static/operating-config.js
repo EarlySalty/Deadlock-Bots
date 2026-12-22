@@ -7,7 +7,9 @@
     ];
     const mounted = new Map();
     const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const displayValue = value => value === null ? 'Dienststandard' : value === true ? 'An' : value === false ? 'Aus' : Array.isArray(value) ? (value.join(', ') || 'Leere Liste') : String(value);
+    const choiceLabels = new Map([['fireworks', 'Fireworks'], ['openai', 'OpenAI'], ['none', 'Aus'], ['low', 'Niedrig'], ['medium', 'Mittel'], ['high', 'Hoch'], ['broker', 'Über den Broker'], ['noop', 'Nichts senden'], ['guild', 'Nur dieser Server'], ['global', 'Alle Server'], ['both', 'Beides']]);
+    const choiceLabel = value => choiceLabels.get(value) ?? String(value);
+    const displayValue = value => value === null ? 'Dienststandard' : value === true ? 'An' : value === false ? 'Aus' : Array.isArray(value) ? (value.join(', ') || 'Leere Liste') : choiceLabel(value);
     function parseValue(field, raw) {
         if (raw === null) {
             if (!field.nullable) throw new Error('Dieses Feld braucht einen Wert.');
@@ -65,7 +67,7 @@
         .settings-service {min-width:0;}
         .settings-header,.settings-tools,.settings-actions {display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;}
         .settings-header {justify-content:space-between;margin-bottom:.75rem;}
-        .settings-count,.settings-hint,.settings-path {color:var(--muted);font-size:.8125rem;}
+        .settings-count,.settings-hint {color:var(--muted);font-size:.8125rem;}
         .settings-status {display:grid;gap:.25rem;margin:0 0 1rem;color:var(--muted);font-size:.875rem;}
         .settings-error {color:var(--parchment);white-space:pre-wrap;padding:.625rem .75rem;border-radius:var(--radius);border:1px solid var(--crimson);background:var(--crimson-bg);}
         .settings-error:empty {display:none;}
@@ -83,7 +85,6 @@
         .settings-field.is-changed :is(input,select,textarea) {border-color:var(--brass);}
         .settings-label {display:block;font-weight:600;font-size:.875rem;margin-bottom:.375rem;}
         .settings-field .settings-hint {margin:.375rem 0 0;}
-        .settings-path {overflow-wrap:anywhere;margin:.25rem 0 0;}
         .settings-override {display:flex;gap:.5rem;align-items:center;min-height:44px;font-size:.875rem;}
         .settings-actions {position:sticky;bottom:0;z-index:2;padding:.75rem 0;background:var(--bg-0);border-top:1px solid var(--line-hover);margin-top:1rem;}
         .settings-actions button[type="submit"] {background:var(--brass);border-color:var(--brass);color:var(--brass-ink);}
@@ -121,7 +122,7 @@
         const reload = button('Stand neu laden', () => { void load(true); });
         const draftStatus = element('span', 'Keine ungespeicherten Änderungen', 'settings-count');
         actions.append(submit, reload, draftStatus);
-        form.append(tools, fieldset, empty, diff, element('p', 'Speichern ändert die Betriebsdatei, startet aber keinen Dienst neu. „Dienststandard“ entfernt deinen eigenen Wert. Welcher Wert gerade läuft, steht hier nicht.', 'settings-hint'), actions);
+        form.append(tools, fieldset, empty, diff, element('p', 'Speichern ändert die Betriebsdatei, startet aber keinen Dienst neu. „Dienststandard“ entfernt deinen eigenen Wert. Ob ein Dienst den gespeicherten Stand schon nutzt, steht oben.', 'settings-hint'), actions);
         card.append(heading, status, error, form); root.append(card);
         const state = { loaded: null, entries: new Map(), groups: [], dirty: false, busy: false };
         function read(entry) {
@@ -215,12 +216,12 @@
                     const entry = { field, wrapper, changed: false, search: `${name} ${field.label} ${field.path} ${field.help}`.toLocaleLowerCase('de') };
                     groupState.entries.push(entry); grid.append(wrapper);
                     if (!field.writable) {
-                        caption.removeAttribute('for'); wrapper.append(element('p', field.help, 'settings-hint'), element('p', field.path, 'settings-path')); continue;
+                        caption.removeAttribute('for'); wrapper.append(element('p', field.help, 'settings-hint')); continue;
                     }
                     let control; let override = null;
                     if (field.kind === 'choice' || (field.kind === 'boolean' && field.nullable)) {
                         control = element('select');
-                        const options = field.kind === 'boolean' ? [['true', 'An'], ['false', 'Aus']] : field.choices.map(value => [value, value === 'fireworks' ? 'Fireworks' : value === 'openai' ? 'OpenAI' : value]);
+                        const options = field.kind === 'boolean' ? [['true', 'An'], ['false', 'Aus']] : field.choices.map(value => [value, choiceLabel(value)]);
                         if (field.nullable) options.unshift(['', 'Dienststandard']);
                         for (const [value, text] of options) { const option = element('option', text); option.value = value; control.append(option); }
                     } else if (field.kind.endsWith('_list')) { control = element('textarea'); control.rows = 3; control.placeholder = 'Ein Eintrag pro Zeile'; }
@@ -232,7 +233,7 @@
                     }
                     entry.control = control; entry.override = override;
                     const hint = element('p', field.help, 'settings-hint'); hint.id = `${id}-help`; control.setAttribute('aria-describedby', hint.id);
-                    wrapper.append(control, hint, element('p', field.path, 'settings-path'));
+                    wrapper.append(control, hint);
                     set(entry, data.catalog.values[field.path] ?? null);
                     control.addEventListener('input', draft); control.addEventListener('change', draft); state.entries.set(field.path, entry);
                 }

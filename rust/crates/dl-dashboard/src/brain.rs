@@ -51,7 +51,10 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(row) => row,
         Err(err) => {
             tracing::error!(%err, "bot.brain_reports konnte nicht gelesen werden");
-            return err_text(500, "brain overview unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -59,14 +62,20 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger konnte nicht aggregiert werden");
-            return err_text(500, "brain overview unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
     let top_reasons = match load_reasons(pool, start, now).await {
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger Gründe unlesbar");
-            return err_text(500, "brain overview unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 

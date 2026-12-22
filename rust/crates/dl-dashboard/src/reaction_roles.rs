@@ -13,7 +13,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::db::{utc_to_unix, DashboardDbError, DashboardDbResult};
 use crate::names::discord_id_json;
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
     obj.get(k1).or_else(|| obj.get(k2))
@@ -21,10 +21,9 @@ fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
 
 fn sqlite_positive_u64(value: u64, field: &str) -> Result<u64, Response> {
     if value == 0 || value > i64::MAX as u64 {
-        return Err(err_text(
-            400,
-            &format!("{field} must be u64 between 1 and i64::MAX"),
-        ));
+        return Err(invalid_input(&format!(
+            "{field} must be u64 between 1 and i64::MAX"
+        )));
     }
     Ok(value)
 }
@@ -33,12 +32,12 @@ fn parse_u64(raw: Option<&Value>, field: &str) -> Result<u64, Response> {
     let value = match raw {
         Some(Value::Number(n)) => n
             .as_u64()
-            .ok_or_else(|| err_text(400, &format!("{field} must be u64")))?,
+            .ok_or_else(|| invalid_input(&format!("{field} must be u64")))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u64>()
-            .map_err(|_| err_text(400, &format!("{field} must be u64")))?,
-        _ => return Err(err_text(400, &format!("{field} must be u64"))),
+            .map_err(|_| invalid_input(&format!("{field} must be u64")))?,
+        _ => return Err(invalid_input(&format!("{field} must be u64"))),
     };
     sqlite_positive_u64(value, field)
 }
@@ -54,7 +53,7 @@ fn parse_optional_id(raw: Option<&Value>, field: &str) -> Result<Option<i64>, Re
 fn parse_path_id(raw: &str, field: &str) -> Result<i64, Response> {
     raw.trim()
         .parse::<u64>()
-        .map_err(|_| err_text(400, &format!("{field} must be u64")))
+        .map_err(|_| invalid_input(&format!("{field} must be u64")))
         .and_then(|value| sqlite_positive_u64(value, field))
         .map(|value| value as i64)
 }
@@ -66,14 +65,14 @@ fn parse_bool(raw: Option<&Value>, default: bool, field: &str) -> Result<bool, R
         Some(Value::Number(n)) => match n.as_i64() {
             Some(0) => Ok(false),
             Some(1) => Ok(true),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" => Ok(false),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
-        Some(_) => Err(err_text(400, &format!("{field} must be boolean"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be boolean"))),
     }
 }
 
@@ -81,7 +80,7 @@ fn optional_string(raw: Option<&Value>, field: &str) -> Result<Option<String>, R
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.to_string())),
-        Some(_) => Err(err_text(400, &format!("{field} must be string"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be string"))),
     }
 }
 
@@ -108,7 +107,7 @@ fn parse_payload(payload: &Value) -> Result<ReactionRolePayload, Response> {
     let message_id = parse_u64(get2(payload, "message_id", "messageId"), "message_id")?;
     let emoji = canonical_emoji_input(payload.get("emoji").and_then(Value::as_str).unwrap_or(""));
     if emoji.is_empty() {
-        return Err(err_text(400, "emoji is required"));
+        return Err(err_text(400, "Bitte gib ein Emoji ein."));
     }
     let role_id = parse_u64(get2(payload, "role_id", "roleId"), "role_id")?;
     Ok(ReactionRolePayload {
@@ -393,7 +392,10 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
         Ok(mappings) => ok_json(json!(mappings)),
         Err(err) => {
             tracing::error!(%err, "Reaction-Roles laden fehlgeschlagen");
-            err_text(500, "Reaction roles unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -409,7 +411,7 @@ pub async fn reaction_role_upsert(
     };
     let raw = match serde_json::from_slice::<Value>(&body) {
         Ok(value) if value.is_object() => value,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let payload = match parse_payload(&raw) {
         Ok(payload) => payload,
@@ -430,13 +432,20 @@ pub async fn reaction_role_upsert(
             );
             ok_json(json!({ "mapping": mapping }))
         }
-        Ok(None) => err_text(404, "Reaction role mapping not found"),
-        Err(err) if is_unique_violation(&err) => {
-            err_text(409, "Reaction role mapping already exists")
-        }
+        Ok(None) => err_text(
+            404,
+            "Diese Reaktionsrolle gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
+        Err(err) if is_unique_violation(&err) => err_text(
+            409,
+            "Für dieses Emoji gibt es an der Nachricht schon eine Reaktionsrolle.",
+        ),
         Err(err) => {
             tracing::error!(%err, "Reaction-Role-Upsert fehlgeschlagen");
-            err_text(500, "Saving reaction role failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -492,7 +501,10 @@ pub async fn reaction_role_delete(
         }
         Err(err) => {
             tracing::error!(%err, "Reaction-Role-Löschen fehlgeschlagen");
-            err_text(500, "Delete reaction role failed")
+            err_text(
+                500,
+                "Löschen fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }

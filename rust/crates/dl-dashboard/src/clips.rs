@@ -41,7 +41,10 @@ pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Re
         Ok(counts) => ok_json(json!(counts)),
         Err(err) => {
             tracing::error!(%err, "Clip-Zahlen laden fehlgeschlagen");
-            err_text(500, "Clip counts unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     })
 }

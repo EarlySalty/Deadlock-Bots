@@ -8,7 +8,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use sqlx::FromRow;
 
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 pub const NOISE_ACTION_TYPES: &[i32] = &[10, 11, 12, 13, 14, 15, 25, 26, 110, 111, 112];
 const ALWAYS_NOISE_ACTION_TYPES: &[i32] = &[40, 41, 42, 192, 193];
@@ -240,7 +240,7 @@ fn parse_params(params: HashMap<String, String>, today: NaiveDate) -> Result<Aud
             .get(key)
             .map(|raw| {
                 NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
-                    .map_err(|_| err_text(400, &format!("{key} must be an ISO date")))
+                    .map_err(|_| invalid_input(&format!("{key} must be an ISO date")))
             })
             .transpose()
     };
@@ -248,9 +248,12 @@ fn parse_params(params: HashMap<String, String>, today: NaiveDate) -> Result<Aud
     let to = date("to")?
         .unwrap_or(today)
         .checked_add_signed(Duration::days(1))
-        .ok_or_else(|| err_text(400, "to date is out of range"))?;
+        .ok_or_else(|| invalid_input("to date is out of range"))?;
     if from >= to {
-        return Err(err_text(400, "from must be before to"));
+        return Err(err_text(
+            400,
+            "Das Startdatum muss vor dem Enddatum liegen.",
+        ));
     }
 
     let categories = params
@@ -269,7 +272,7 @@ fn parse_params(params: HashMap<String, String>, today: NaiveDate) -> Result<Aud
             "moderation" | "rollen" | "struktur" | "sonstiges"
         )
     }) {
-        return Err(err_text(400, "unknown category"));
+        return Err(invalid_input("unknown category"));
     }
 
     let integer = |key: &str| -> Result<Option<i64>, Response> {
@@ -280,19 +283,19 @@ fn parse_params(params: HashMap<String, String>, today: NaiveDate) -> Result<Aud
                     .parse::<i64>()
                     .ok()
                     .filter(|value| *value > 0)
-                    .ok_or_else(|| err_text(400, &format!("{key} must be a positive integer")))
+                    .ok_or_else(|| invalid_input(&format!("{key} must be a positive integer")))
             })
             .transpose()
     };
     let action_type = integer("action_type")?
-        .map(|value| i32::try_from(value).map_err(|_| err_text(400, "action_type is out of range")))
+        .map(|value| i32::try_from(value).map_err(|_| invalid_input("action_type is out of range")))
         .transpose()?;
     let actor = integer("actor")?;
     let target = integer("target")?;
     let hide_noise = match params.get("noise").map(|value| value.trim()) {
         None | Some("") | Some("hide") => true,
         Some("show") => false,
-        Some(_) => return Err(err_text(400, "noise must be hide or show")),
+        Some(_) => return Err(invalid_input("noise must be hide or show")),
     };
     let limit = integer("limit")?.unwrap_or(100).min(500) as usize;
     let offset = params
@@ -300,7 +303,7 @@ fn parse_params(params: HashMap<String, String>, today: NaiveDate) -> Result<Aud
         .map(|raw| {
             raw.trim()
                 .parse::<usize>()
-                .map_err(|_| err_text(400, "offset must be a non-negative integer"))
+                .map_err(|_| invalid_input("offset must be a non-negative integer"))
         })
         .transpose()?
         .unwrap_or(0);
@@ -445,7 +448,7 @@ pub async fn audit_log(
     };
     let bot_user_id = match i64::try_from(app.audit_bot_user_id()) {
         Ok(id) => id,
-        Err(_) => return err_text(500, "DISCORD_BOT_USER_ID is out of range"),
+        Err(_) => return err_text(500, "Das Protokoll ist gerade nicht verfügbar."),
     };
 
     // ponytail: Für die Namenslexika werden alle ~26k Zeilen gebraucht; bei >1 Mio. materialisieren.
@@ -462,7 +465,10 @@ pub async fn audit_log(
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "Audit-Log konnte nicht geladen werden");
-            return err_text(500, "Audit log unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -608,7 +614,10 @@ pub async fn audit_log(
         Ok(value) => ok_json(value),
         Err(err) => {
             tracing::error!(%err, "Audit-Log-Antwort konnte nicht serialisiert werden");
-            err_text(500, "Audit log unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }

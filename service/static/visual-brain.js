@@ -274,7 +274,7 @@
                 const title = document.createElement('strong');
                 title.textContent = item.source.title;
                 const meta = document.createElement('small');
-                meta.textContent = item.source.path + (item.observed_at ? ' · Stand ' + displayStand(item.observed_at) : '');
+                meta.textContent = item.observed_at ? 'Stand ' + displayStand(item.observed_at) : '';
                 const body = document.createElement('p');
                 body.textContent = item.text;
                 article.append(title, meta, body);
@@ -286,7 +286,7 @@
             const failed = document.createElement('p');
             failed.textContent = error.name === 'AbortError'
                 ? 'Die Wissenssuche hat zu lange gedauert. Bitte erneut versuchen.'
-                : error.message;
+                : failureText(error);
             ui.retrievalResults.append(failed);
             ui.status.textContent = error && error.isAgentRejection ? error.message : 'Wissenssuche nicht verfügbar.';
         } finally {
@@ -693,6 +693,12 @@
         draw();
     }
 
+    function failureText(error) {
+        if (error && error.name === 'TypeError') return 'Keine Verbindung zum Server. Bitte versuche es erneut.';
+        if (error && error.name === 'SyntaxError') return 'Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.';
+        return error.message;
+    }
+
     function renderGameStatus(snapshot) {
         const summary=byId('brain-game-summary'), sources=byId('brain-game-sources');
         sources.replaceChildren();
@@ -701,8 +707,8 @@
         summary.textContent=snapshot.entries+' Wissenseinträge. Übersicht erstellt: '+date(snapshot.rendered_at)+'. Die Spielquellen wurden dabei nicht neu abgerufen.';
         for(const [name,source] of Object.entries(snapshot.provenance)) {
             const item=document.createElement('p');
-            const revisions=Object.entries(source.revisions).map(([sha,at])=>date(at)+' · Version '+sha.slice(0,12)).join('; ') || 'nicht belegt';
-            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':name;
+            const revisions=Object.values(source.revisions).map(date).join('; ') || 'nicht belegt';
+            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':'Weitere Quelle';
             item.textContent=label+': '+source.entries+' Einträge. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
         }
     }
@@ -732,17 +738,17 @@
             renderGameStatus(status.game_snapshot);
             summary.textContent=totals.public_documents+' öffentliche Dokumente · '+totals.verified_documents+' sachlich geprüft · '+totals.pending_review+' noch zu prüfen · '+totals.excluded_documents+' ausgeschlossen.';
             const generated=new Date(status.generated_at);
-            stamp.textContent='Stand: '+formatDate(generated)+'. Zuletzt bestätigter Wissensstand: '+(status.active_snapshot || 'nicht belegt')+'. Die Inhalte wurden dabei nicht neu geprüft.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
+            stamp.textContent='Stand: '+formatDate(generated)+'. Die Inhalte wurden dabei nicht neu geprüft.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
             for(const repo of status.repositories) {
                 const section=document.createElement('section');
                 const title=document.createElement('h5');title.textContent=repo.label;
                 const text=document.createElement('p');
-                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Version: '+repo.revision+'. Zuletzt inhaltlich geprüft: '+(repo.last_verified_at ? formatDate(repo.last_verified_at) : 'noch nie')+'.';
+                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Zuletzt inhaltlich geprüft: '+(repo.last_verified_at ? formatDate(repo.last_verified_at) : 'noch nie')+'.';
                 section.append(title,text);repositories.append(section);
             }
             for(const gap of status.gaps) {
                 const item=document.createElement('li');
-                item.textContent=gap.title+': '+gap.reason+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
+                item.textContent=gap.title+(/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(gap.reason)?'':': '+gap.reason)+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
             if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
         } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';} }
@@ -795,7 +801,7 @@
             network = null;
             ui.layout.hidden = true;
             ui.status.textContent = '';
-            ui.error.textContent = error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : error.message;
+            ui.error.textContent = error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : failureText(error);
             ui.error.hidden = false;
         } finally {
             clearTimeout(timer);

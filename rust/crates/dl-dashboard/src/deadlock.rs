@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 
 use crate::db::{i64_to_i32, utc_to_json_unix, DashboardDbError, DashboardDbResult};
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 async fn global_target_build_name(app: &DashboardApp) -> String {
     dl_central_db::kv::get(app.pool(), "deadlock", "global_target_build_name")
@@ -49,18 +49,18 @@ fn normalize_target_name(raw: Option<&Value>, field: &str) -> Result<String, Res
             if value.chars().count() > 120 {
                 return Err(err_text(
                     400,
-                    &format!("{field} must be at most 120 characters"),
+                    "Ein Text ist zu lang. Erlaubt sind höchstens 120 Zeichen.",
                 ));
             }
             if value.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
                 return Err(err_text(
                     400,
-                    &format!("{field} contains unsupported control characters"),
+                    "Ein Text enthält Steuerzeichen, die nicht erlaubt sind.",
                 ));
             }
             Ok(value.to_string())
         }
-        Some(_) => Err(err_text(400, &format!("{field} must be string"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be string"))),
     }
 }
 
@@ -75,7 +75,7 @@ pub async fn deadlock_config_update(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     // dict.get(k1, dict.get(k2)): k1 nur fallen lassen, wenn der Schlüssel fehlt.
     let has_snake = payload
@@ -97,7 +97,10 @@ pub async fn deadlock_config_update(
         dl_central_db::kv::set(app.pool(), "deadlock", "global_target_build_name", &name).await
     {
         tracing::error!(%err, "global_target_build_name speichern fehlgeschlagen");
-        return err_text(500, "Saving config failed");
+        return err_text(
+            500,
+            "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+        );
     }
     tracing::info!(
         target: "audit",
@@ -214,7 +217,10 @@ pub async fn deadlock_heroes(State(app): State<DashboardApp>, headers: HeaderMap
         })),
         Err(err) => {
             tracing::error!(%err, "deadlock_heroes fehlgeschlagen");
-            err_text(500, "Deadlock heroes unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -251,14 +257,14 @@ fn coerce_req_bool(raw: Option<&Value>, default: bool, field: &str) -> Result<bo
         Some(Value::Number(n)) => match n.as_i64() {
             Some(0) => Ok(false),
             Some(1) => Ok(true),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" => Ok(false),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
-        Some(_) => Err(err_text(400, &format!("{field} must be boolean"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be boolean"))),
     }
 }
 
@@ -274,7 +280,7 @@ struct BuildRow {
 /// `_parse_deadlock_build_payload_row`.
 fn parse_build_row(raw: &Value, index: usize) -> Result<BuildRow, Response> {
     if !raw.is_object() {
-        return Err(err_text(400, &format!("builds[{index}] must be an object")));
+        return Err(invalid_input(&format!("builds[{index}] must be an object")));
     }
     let build_id = coerce_int(get2(raw, "build_id", "buildId"))
         .ok_or_else(|| err_text(400, &format!("builds[{index}].build_id must be integer")))?;
@@ -334,14 +340,14 @@ fn extract_builds(payload: &Value) -> Result<Option<Vec<BuildRow>>, Response> {
                 if !seen.insert(parsed.build_id) {
                     return Err(err_text(
                         400,
-                        &format!("Duplicate build_id in builds: {}", parsed.build_id),
+                        &format!("Diese Build-ID kommt doppelt vor: {}", parsed.build_id),
                     ));
                 }
                 builds.push(parsed);
             }
             Ok(Some(builds))
         }
-        Some(_) => Err(err_text(400, "builds must be an array")),
+        Some(_) => Err(invalid_input("builds must be an array")),
     }
 }
 
@@ -582,12 +588,12 @@ pub async fn deadlock_upsert_hero(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
 
     let hero_id = match coerce_int(get2(&payload, "hero_id", "heroId")) {
         Some(i) => i,
-        None => return err_text(400, "hero_id must be an integer"),
+        None => return invalid_input("hero_id must be an integer"),
     };
     let name = payload
         .get("name")
@@ -596,7 +602,7 @@ pub async fn deadlock_upsert_hero(
         .trim()
         .to_string();
     if name.is_empty() {
-        return err_text(400, "name is required");
+        return err_text(400, "Bitte gib einen Namen ein.");
     }
 
     let has_origin = has2(&payload, "origin_build_id", "originBuildId");
@@ -606,7 +612,7 @@ pub async fn deadlock_upsert_hero(
             Some(Value::String(s)) if s.is_empty() => None,
             other => match coerce_int(other) {
                 Some(i) => Some(i),
-                None => return err_text(400, "origin_build_id must be integer or null"),
+                None => return invalid_input("origin_build_id must be integer or null"),
             },
         }
     } else {
@@ -738,13 +744,20 @@ pub async fn deadlock_upsert_hero(
             );
             ok_json(json!({ "hero": hero, "sync_summary": Value::Null }))
         }
-        Ok((None, _, _)) => err_text(500, "Saving hero failed"),
-        Err(err) if is_unique_violation(&err) => {
-            err_text(409, "Hero with same ID or name already exists")
-        }
+        Ok((None, _, _)) => err_text(
+            500,
+            "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+        ),
+        Err(err) if is_unique_violation(&err) => err_text(
+            409,
+            "Einen Helden mit dieser ID oder diesem Namen gibt es schon.",
+        ),
         Err(err) => {
             tracing::error!(%err, "Deadlock-Held-Upsert fehlgeschlagen");
-            err_text(500, "Saving hero failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -762,7 +775,7 @@ pub async fn deadlock_delete_hero(
     };
     let hero_id: i64 = match hero_id_raw.trim().parse() {
         Ok(i) => i,
-        Err(_) => return err_text(400, "hero_id must be integer"),
+        Err(_) => return invalid_input("hero_id must be integer"),
     };
     let result: DashboardDbResult<u64> = async {
         let mut tx = app.pool().begin().await?;
@@ -802,7 +815,10 @@ pub async fn deadlock_delete_hero(
         }
         Err(err) => {
             tracing::error!(%err, "Deadlock-Held-Löschen fehlgeschlagen");
-            err_text(500, "Delete hero failed")
+            err_text(
+                500,
+                "Löschen fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }

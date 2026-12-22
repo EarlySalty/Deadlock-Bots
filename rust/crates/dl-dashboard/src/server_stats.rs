@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::db::DashboardDbResult;
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 const WEBSITE_SLUGS: [&str; 6] = [
     "landing",
@@ -60,7 +60,7 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
         Some(raw) => raw
             .parse::<i64>()
             .map(|v| (v != 0).then_some(v))
-            .map_err(|_| err_text(400, "guild_id must be an integer")),
+            .map_err(|_| invalid_input("guild_id must be an integer")),
     }
 }
 
@@ -185,7 +185,10 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "server_stats Aggregate fehlgeschlagen");
-            return err_text(500, "Server stats unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -195,7 +198,10 @@ pub async fn server_stats(
         Ok(d) => build_member_sources(d),
         Err(err) => {
             tracing::error!(%err, "server_stats Quellen fehlgeschlagen");
-            return err_text(500, "Server stats unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
     // Vanity-Links über die guild-stats-Broker-Bridge (statt Bot-Cache).

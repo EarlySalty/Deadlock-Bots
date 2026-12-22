@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::db::{i64_to_i32, DashboardDbResult};
 use crate::names::{discord_id_json, display_name_or_default, resolve_with_history, search_users};
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 // ── Parameter-Helfer (Fehlertexte wortgleich) ───────────────────────────────
 
@@ -24,10 +24,9 @@ fn parse_limit(params: &HashMap<String, String>, default: i64, max: i64) -> Resu
         None | Some("") => Ok(default),
         Some(raw) => match raw.parse::<i64>() {
             Ok(n) if n > 0 => Ok(n.min(max)),
-            _ => Err(err_text(
-                400,
-                &format!("limit must be a positive integer (max {max})"),
-            )),
+            _ => Err(invalid_input(&format!(
+                "limit must be a positive integer (max {max})"
+            ))),
         },
     }
 }
@@ -40,7 +39,7 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
         Some(raw) => raw
             .parse::<i64>()
             .map(|v| (v != 0).then_some(v))
-            .map_err(|_| err_text(400, "guild_id must be an integer")),
+            .map_err(|_| invalid_input("guild_id must be an integer")),
     }
 }
 
@@ -168,7 +167,10 @@ pub async fn member_events(
         Ok(payload) => ok_json(payload),
         Err(err) => {
             tracing::error!(%err, "member_events fehlgeschlagen");
-            err_text(500, "Member events unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -261,7 +263,10 @@ pub async fn message_activity(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "message_activity fehlgeschlagen");
-            return err_text(500, "Message activity unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -442,7 +447,10 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
         Ok(payload) => ok_json(payload),
         Err(err) => {
             tracing::error!(%err, "leave_surveys fehlgeschlagen");
-            err_text(500, "Failed to load leave surveys data")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -596,7 +604,7 @@ fn parse_capped(
         None | Some("") => Ok(default),
         Some(raw) => match raw.parse::<i64>() {
             Ok(n) if n > 0 => Ok(n.min(max)),
-            _ => Err(err_text(400, err)),
+            _ => Err(invalid_input(err)),
         },
     }
 }
@@ -789,7 +797,7 @@ pub async fn voice_history(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "hour".to_string());
     if !matches!(mode.as_str(), "hour" | "day" | "week" | "month") {
-        return err_text(400, "mode must be one of hour, day, week, month");
+        return invalid_input("mode must be one of hour, day, week, month");
     }
     let user_id = match parse_user_filter(&params) {
         Ok(value) => value,
@@ -1006,7 +1014,10 @@ pub async fn voice_history(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "voice_history fehlgeschlagen");
-            return err_text(500, "Voice history unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -1326,7 +1337,10 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "user_retention fehlgeschlagen");
-            return err_text(500, "Failed to load user retention data");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -1447,7 +1461,10 @@ pub async fn voice_stats(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "voice_stats fehlgeschlagen");
-            return err_text(500, "Voice stats unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 

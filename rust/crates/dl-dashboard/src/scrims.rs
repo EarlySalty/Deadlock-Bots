@@ -25,7 +25,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::db::{
     advisory_lock, i64_to_i32, unix_to_utc, utc_to_json_unix, DashboardDbError, DashboardDbResult,
 };
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 const MATCHES_LOCK: i64 = 42_060_004_003;
 const STATE_DRAFT: &str = "draft";
@@ -59,7 +59,10 @@ pub async fn scrims_overview(State(app): State<DashboardApp>, headers: HeaderMap
         Ok(data) => ok_json(data),
         Err(err) => {
             tracing::error!(%err, "scrims_overview fehlgeschlagen");
-            err_text(500, "Scrims unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -168,22 +171,30 @@ pub async fn scrims_create_match(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let input = match parse_create_match(&payload) {
         Ok(input) => input,
         Err(resp) => return resp,
     };
     if input.team_a_id == input.team_b_id {
-        return err_text(400, "team_a_id and team_b_id must differ");
+        return err_text(400, "Ein Team kann nicht gegen sich selbst spielen.");
     }
     for team_id in [input.team_a_id, input.team_b_id] {
         match team_exists(app.pool(), team_id).await {
             Ok(true) => {}
-            Ok(false) => return err_text(400, &format!("team_id {team_id} does not exist")),
+            Ok(false) => {
+                return err_text(
+                    400,
+                    "Ein gewähltes Team gibt es nicht mehr. Bitte lade die Seite neu.",
+                )
+            }
             Err(err) => {
                 tracing::error!(%err, team_id, "Scrim-Team-Validierung fehlgeschlagen");
-                return err_text(500, "Team validation failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
         }
     }
@@ -204,7 +215,10 @@ pub async fn scrims_create_match(
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, "Scrim-Match-Anlage fehlgeschlagen");
-            err_text(500, "Create match failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -220,7 +234,10 @@ pub async fn scrims_match_request_defaults(
         Ok(presets) => ok_json(match_request_defaults_json(presets)),
         Err(err) => {
             tracing::error!(%err, "Scrim-Slot-Presets konnten nicht geladen werden");
-            err_text(500, "Scrim slot presets unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -253,7 +270,10 @@ pub async fn scrims_create_slot_preset(
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, "Scrim-Slot-Preset konnte nicht angelegt werden");
-            err_text(500, "Create scrim slot preset failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -288,11 +308,17 @@ pub async fn scrims_update_slot_preset(
             );
             ok_json(json!({ "preset": preset }))
         }
-        Ok(None) => err_text(404, "Scrim slot preset not found"),
+        Ok(None) => err_text(
+            404,
+            "Diese Zeitvorlage gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, preset_id, "Scrim-Slot-Preset konnte nicht geändert werden");
-            err_text(500, "Update scrim slot preset failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -322,11 +348,17 @@ pub async fn scrims_delete_slot_preset(
             );
             ok_json(json!({ "deleted": true, "id": preset_id }))
         }
-        Ok(false) => err_text(404, "Scrim slot preset not found"),
+        Ok(false) => err_text(
+            404,
+            "Diese Zeitvorlage gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, preset_id, "Scrim-Slot-Preset konnte nicht gelöscht werden");
-            err_text(500, "Delete scrim slot preset failed")
+            err_text(
+                500,
+                "Löschen fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -342,7 +374,7 @@ pub async fn scrims_create_match_request_batch(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let input = match parse_match_request_batch(&payload, Utc::now()) {
         Ok(input) => input,
@@ -372,7 +404,10 @@ pub async fn scrims_create_match_request_batch(
         Err(MatchRequestCreateError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(MatchRequestCreateError::Db(err)) => {
             tracing::error!(%err, "Scrim-Match-Abfrage-Anlage fehlgeschlagen");
-            err_text(500, "Create match request failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -391,10 +426,16 @@ pub async fn scrims_match_request_summary(
     };
     match load_match_request_summary(app.pool(), batch_id).await {
         Ok(Some(summary)) => ok_json(summary),
-        Ok(None) => err_text(404, "Match request batch not found"),
+        Ok(None) => err_text(
+            404,
+            "Diese Terminabfrage gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(err) => {
             tracing::error!(%err, batch_id, "Scrim-Match-Abfrage-Auswertung fehlgeschlagen");
-            err_text(500, "Match request summary failed")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -415,7 +456,7 @@ pub async fn scrims_release_match_request(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let input = match parse_match_request_release(&payload) {
         Ok(input) => input,
@@ -445,17 +486,26 @@ pub async fn scrims_release_match_request(
         }
         Err(MatchRequestReleaseError::BadRequest(message)) => err_text(400, message),
         Err(MatchRequestReleaseError::Conflict(message)) => err_text(409, message),
-        Err(MatchRequestReleaseError::NotFound) => err_text(404, "Match request not found"),
+        Err(MatchRequestReleaseError::NotFound) => err_text(
+            404,
+            "Diese Terminabfrage gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(MatchRequestReleaseError::RuntimeGate(_)) => {
             err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE)
         }
         Err(MatchRequestReleaseError::Dashboard(err)) => {
             tracing::error!(%err, request_id, "Scrim-Match-Abfrage-Freigabe-Auswertung fehlgeschlagen");
-            err_text(500, "Release match request failed")
+            err_text(
+                500,
+                "Die Freigabe ist fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
         Err(MatchRequestReleaseError::Db(err)) => {
             tracing::error!(%err, request_id, "Scrim-Match-Abfrage-Freigabe fehlgeschlagen");
-            err_text(500, "Release match request failed")
+            err_text(
+                500,
+                "Die Freigabe ist fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -476,7 +526,7 @@ pub async fn scrims_create_match_request_reminder(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let team_id = match parse_i32(get2(&payload, "team_id", "teamId"), "team_id") {
         Ok(id) => id,
@@ -489,8 +539,8 @@ pub async fn scrims_create_match_request_reminder(
         {
             value
         }
-        Some(Value::String(_)) => return err_text(400, "Invalid reminder template"),
-        Some(_) => return err_text(400, "template must be string"),
+        Some(Value::String(_)) => return invalid_input("Invalid reminder template"),
+        Some(_) => return invalid_input("template must be string"),
     };
 
     match create_match_request_reminder_record(
@@ -517,14 +567,20 @@ pub async fn scrims_create_match_request_reminder(
             );
             ok_json(json!({ "reminder": reminder }))
         }
-        Ok(None) => err_text(404, "Match request team not found"),
+        Ok(None) => err_text(
+            404,
+            "Diese Terminabfrage gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(MatchRequestReminderCreateError::BadRequest(message)) => err_text(400, message),
         Err(MatchRequestReminderCreateError::RuntimeGate(_)) => {
             err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE)
         }
         Err(MatchRequestReminderCreateError::Db(err)) => {
             tracing::error!(%err, request_id, team_id, "Scrim-Reminder-Freigabe fehlgeschlagen");
-            err_text(500, "Create reminder failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -574,10 +630,13 @@ pub async fn scrims_start_match(
         ScrimLobbyRequest::Open { join_code } => {
             ok_json(json!({ "match_id": match_id, "result": "open", "join_code": join_code }))
         }
-        ScrimLobbyRequest::Unavailable { lobby_state } => err_text(
-            409,
-            &format!("Lobby cannot be requested in state: {lobby_state}"),
-        ),
+        ScrimLobbyRequest::Unavailable { lobby_state } => {
+            tracing::debug!(%lobby_state, "Lobby nicht anforderbar");
+            err_text(
+                409,
+                "Für dieses Match kann gerade keine Lobby erstellt werden.",
+            )
+        }
     }
 }
 
@@ -614,21 +673,30 @@ pub async fn scrims_post_lobby_card(
             );
             ok_json(json!({ "match_id": match_id, "lobby_state": "card_requested" }))
         }
-        Ok(ScrimLobbyCardRequest::Unavailable { lobby_state }) => err_text(
-            409,
-            &format!("Lobby button cannot be posted in state: {lobby_state}"),
-        ),
+        Ok(ScrimLobbyCardRequest::Unavailable { lobby_state }) => {
+            tracing::debug!(%lobby_state, "Lobby-Knopf nicht postbar");
+            err_text(
+                409,
+                "Für dieses Match kann gerade kein Lobby-Knopf gepostet werden.",
+            )
+        }
         Err(err) => scrim_lobby_error_response(err, match_id),
     }
 }
 
 fn scrim_lobby_error_response(err: ScrimMatchErr, match_id: i64) -> Response {
     match err {
-        ScrimMatchErr::MissingMatch(_) => err_text(404, "Match not found"),
+        ScrimMatchErr::MissingMatch(_) => err_text(
+            404,
+            "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         ScrimMatchErr::RuntimeGate(_) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         err => {
             tracing::error!(%err, match_id, "Scrim-Lobby-Anforderung fehlgeschlagen");
-            err_text(500, "Lobby request failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -649,7 +717,7 @@ pub async fn scrims_set_lobby_code(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let code = match parse_lobby_code(&payload) {
         Ok(code) => code,
@@ -677,18 +745,24 @@ pub async fn scrims_set_lobby_code(
             );
             ok_json(json!({ "match": scrim_match }))
         }
-        Ok(LobbyCodeUpdate::NotFound) => err_text(404, "Match not found"),
-        Ok(LobbyCodeUpdate::BotOwned(current)) => err_text(
-            409,
-            &format!(
-                "Lobby state is controlled by bot: {}",
-                current.unwrap_or_default()
-            ),
+        Ok(LobbyCodeUpdate::NotFound) => err_text(
+            404,
+            "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
+        Ok(LobbyCodeUpdate::BotOwned(current)) => {
+            tracing::debug!(?current, "Lobby gehört dem Bot");
+            err_text(
+                409,
+                "Der Bot verarbeitet dieses Match gerade. Bitte warte kurz.",
+            )
+        }
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, match_id, "Scrim-Lobbycode-Speicherung fehlgeschlagen");
-            err_text(500, "Save lobby code failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -709,7 +783,7 @@ pub async fn scrims_add_match_id(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let steam_match_id = match parse_match_result_id(&payload) {
         Ok(id) => id,
@@ -738,12 +812,20 @@ pub async fn scrims_add_match_id(
             );
             ok_json(json!({ "match": scrim_match }))
         }
-        Ok(MatchResultRefUpdate::Duplicate) => err_text(409, "Match ID already exists"),
-        Ok(MatchResultRefUpdate::NotFound) => err_text(404, "Match not found"),
+        Ok(MatchResultRefUpdate::Duplicate) => {
+            err_text(409, "Diese Match-ID ist bereits gespeichert.")
+        }
+        Ok(MatchResultRefUpdate::NotFound) => err_text(
+            404,
+            "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, match_id, steam_match_id, "Scrim-Match-ID-Speicherung fehlgeschlagen");
-            err_text(500, "Save match id failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -772,7 +854,7 @@ pub async fn scrims_update_participant_notes(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let notes = match parse_notes(&payload) {
         Ok(notes) => notes,
@@ -791,11 +873,17 @@ pub async fn scrims_update_participant_notes(
             );
             ok_json(json!({ "participant_id": participant_id, "notes": notes }))
         }
-        Ok(false) => err_text(404, "Participant not found"),
+        Ok(false) => err_text(
+            404,
+            "Diese Person ist nicht mehr eingetragen. Bitte lade die Seite neu.",
+        ),
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, participant_id, "Scrim-Participant-Notiz fehlgeschlagen");
-            err_text(500, "Save notes failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -819,7 +907,7 @@ pub async fn scrims_create_lagebild_correction(
     };
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let message =
         match parse_required_text(get2(&payload, "message", "correction"), "message", 4000) {
@@ -829,10 +917,18 @@ pub async fn scrims_create_lagebild_correction(
 
     let detail = match load_lagebild_detail(app.pool(), team_id).await {
         Ok(Some(detail)) => detail,
-        Ok(None) => return err_text(404, "Scrim team not found"),
+        Ok(None) => {
+            return err_text(
+                404,
+                "Dieses Team gibt es nicht mehr. Bitte lade die Seite neu.",
+            )
+        }
         Err(err) => {
             tracing::error!(%err, team_id, "Scrim-Lagebild konnte nicht geladen werden");
-            return err_text(500, "Lagebild unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
     let current_snapshot_id = detail
@@ -866,7 +962,10 @@ pub async fn scrims_create_lagebild_correction(
         Ok(value) => value,
         Err(err) => {
             tracing::error!(%err, team_id, "Scrim-Lagebild-Korrektur konnte nicht gespeichert werden");
-            return err_text(500, "Save correction failed");
+            return err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -875,7 +974,10 @@ pub async fn scrims_create_lagebild_correction(
             Ok(tx) => tx,
             Err(err) => {
                 tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Fehlertransaktion konnte nicht gestartet werden");
-                return err_text(500, "Save correction failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
         };
         let assistant_message = match insert_lagebild_correction(
@@ -892,7 +994,10 @@ pub async fn scrims_create_lagebild_correction(
             Ok(value) => value,
             Err(err) => {
                 tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Fehlerhinweis konnte nicht gespeichert werden");
-                return err_text(500, "Save correction failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
         };
         if let Err(err) = log_scrim_lagebild_decision(
@@ -915,11 +1020,17 @@ pub async fn scrims_create_lagebild_correction(
         .await
         {
             tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Entscheidung konnte nicht geloggt werden");
-            return err_text(500, "AI decision log failed");
+            return err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            );
         }
         if let Err(err) = tx.commit().await {
             tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Fehlertransaktion konnte nicht gespeichert werden");
-            return err_text(500, "Save correction failed");
+            return err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            );
         }
         return load_lagebild_correction_response(
             app.pool(),
@@ -945,7 +1056,10 @@ pub async fn scrims_create_lagebild_correction(
                 Ok(tx) => tx,
                 Err(err) => {
                     tracing::error!(%err, team_id, "Scrim-Lagebild-Korrekturtransaktion konnte nicht gestartet werden");
-                    return err_text(500, "Save correction failed");
+                    return err_text(
+                        500,
+                        "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                    );
                 }
             };
             let assistant_message = match insert_lagebild_correction(
@@ -962,7 +1076,10 @@ pub async fn scrims_create_lagebild_correction(
                 Ok(value) => value,
                 Err(err) => {
                     tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Antwort konnte nicht gespeichert werden");
-                    return err_text(500, "Save correction failed");
+                    return err_text(
+                        500,
+                        "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                    );
                 }
             };
             let mut snapshot_id = None;
@@ -991,7 +1108,10 @@ pub async fn scrims_create_lagebild_correction(
                     }
                     Err(err) => {
                         tracing::error!(%err, team_id, "Korrigiertes Scrim-Lagebild konnte nicht gespeichert werden");
-                        return err_text(500, "Save lagebild failed");
+                        return err_text(
+                            500,
+                            "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                        );
                     }
                 }
             } else {
@@ -1022,11 +1142,17 @@ pub async fn scrims_create_lagebild_correction(
             .await
             {
                 tracing::error!(%err, team_id, "Scrim-Lagebild-AI-Entscheidung konnte nicht geloggt werden");
-                return err_text(500, "AI decision log failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
             if let Err(err) = tx.commit().await {
                 tracing::error!(%err, team_id, "Scrim-Lagebild-Korrekturtransaktion konnte nicht gespeichert werden");
-                return err_text(500, "Save correction failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
             load_lagebild_correction_response(app.pool(), team_id, user_message, assistant_message)
                 .await
@@ -1038,7 +1164,10 @@ pub async fn scrims_create_lagebild_correction(
                 Ok(tx) => tx,
                 Err(db_err) => {
                     tracing::error!(%db_err, team_id, "Scrim-Lagebild-AI-Fehlertransaktion konnte nicht gestartet werden");
-                    return err_text(500, "Save correction failed");
+                    return err_text(
+                        500,
+                        "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                    );
                 }
             };
             let assistant_message = match insert_lagebild_correction(
@@ -1055,7 +1184,10 @@ pub async fn scrims_create_lagebild_correction(
                 Ok(value) => value,
                 Err(db_err) => {
                     tracing::error!(%db_err, team_id, "Scrim-Lagebild-AI-Fehlerantwort konnte nicht gespeichert werden");
-                    return err_text(500, "Save correction failed");
+                    return err_text(
+                        500,
+                        "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                    );
                 }
             };
             if let Err(db_err) = log_scrim_lagebild_decision(
@@ -1080,11 +1212,17 @@ pub async fn scrims_create_lagebild_correction(
             .await
             {
                 tracing::error!(%db_err, team_id, "Scrim-Lagebild-AI-Entscheidung konnte nicht geloggt werden");
-                return err_text(500, "AI decision log failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
             if let Err(db_err) = tx.commit().await {
                 tracing::error!(%db_err, team_id, "Scrim-Lagebild-AI-Fehlertransaktion konnte nicht gespeichert werden");
-                return err_text(500, "Save correction failed");
+                return err_text(
+                    500,
+                    "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+                );
             }
             load_lagebild_correction_response(app.pool(), team_id, user_message, assistant_message)
                 .await
@@ -1129,18 +1267,24 @@ async fn request_state(
             );
             ok_json(json!({ "match_id": match_id, "lobby_state": state }))
         }
-        Ok(LobbyRequest::NotFound) => err_text(404, "Match not found"),
-        Ok(LobbyRequest::BotOwned(current)) => err_text(
-            409,
-            &format!(
-                "Lobby state is controlled by bot: {}",
-                current.unwrap_or_default()
-            ),
+        Ok(LobbyRequest::NotFound) => err_text(
+            404,
+            "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
+        Ok(LobbyRequest::BotOwned(current)) => {
+            tracing::debug!(?current, "Lobby gehört dem Bot");
+            err_text(
+                409,
+                "Der Bot verarbeitet dieses Match gerade. Bitte warte kurz.",
+            )
+        }
         Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
         Err(err) => {
             tracing::error!(%err, match_id, "Scrim-Lobby-State-Request fehlgeschlagen");
-            err_text(500, "Lobby state update failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -1311,16 +1455,19 @@ fn parse_match_request_batch(
 ) -> Result<MatchRequestBatchInput, Response> {
     let template = match get2(payload, "template", "template") {
         Some(Value::String(value)) => value.trim().to_string(),
-        _ => return Err(err_text(400, "template must be string")),
+        _ => return Err(invalid_input("template must be string")),
     };
     if !["regular_scrim", "testmatch", "training"].contains(&template.as_str()) {
-        return Err(err_text(400, "Invalid match request template"));
+        return Err(invalid_input("Invalid match request template"));
     }
     let deadline_at =
         parse_optional_datetime(get2(payload, "deadline_at", "deadlineAt"), "deadline_at")?
             .unwrap_or_else(|| now + ChronoDuration::hours(MATCH_REQUEST_DEFAULT_DEADLINE_HOURS));
     if deadline_at <= now {
-        return Err(err_text(400, "deadline_at must be in the future"));
+        return Err(err_text(
+            400,
+            "Die Antwortfrist muss in der Zukunft liegen.",
+        ));
     }
     let common_slots = match get2(payload, "slots", "slotOptions") {
         Some(raw) => Some(parse_match_request_slots(raw)?),
@@ -1328,14 +1475,14 @@ fn parse_match_request_batch(
     };
     let raw_matches = match payload.get("matches") {
         Some(Value::Array(values)) if !values.is_empty() => values,
-        _ => return Err(err_text(400, "matches must be a non-empty array")),
+        _ => return Err(invalid_input("matches must be a non-empty array")),
     };
 
     let mut seen_team_ids = BTreeSet::new();
     let mut matches = Vec::with_capacity(raw_matches.len());
     for raw in raw_matches {
         let Some(obj) = raw.as_object() else {
-            return Err(err_text(400, "matches entries must be objects"));
+            return Err(invalid_input("matches entries must be objects"));
         };
         let team_a_id = parse_i32(
             obj.get("team_a_id").or_else(|| obj.get("teamAId")),
@@ -1346,10 +1493,13 @@ fn parse_match_request_batch(
             "team_b_id",
         )?;
         if team_a_id <= 0 || team_b_id.is_some_and(|id| id <= 0) {
-            return Err(err_text(400, "team ids must be positive"));
+            return Err(invalid_input("team ids must be positive"));
         }
         if team_b_id == Some(team_a_id) {
-            return Err(err_text(400, "team_a_id and team_b_id must differ"));
+            return Err(err_text(
+                400,
+                "Ein Team kann nicht gegen sich selbst spielen.",
+            ));
         }
         for team_id in [Some(team_a_id), team_b_id].into_iter().flatten() {
             if !seen_team_ids.insert(team_id) {
@@ -1363,7 +1513,7 @@ fn parse_match_request_batch(
             Some(raw) => parse_match_request_slots(raw)?,
             None => common_slots
                 .clone()
-                .ok_or_else(|| err_text(400, "Each match needs two to five slots"))?,
+                .ok_or_else(|| err_text(400, "Jedes Match braucht zwei bis fünf Zeitfenster."))?,
         };
         matches.push(MatchRequestInput {
             team_a_id,
@@ -1382,7 +1532,7 @@ fn parse_match_request_batch(
 fn parse_match_request_release(payload: &Value) -> Result<MatchRequestReleaseInput, Response> {
     let slot_index = parse_optional_i32(get2(payload, "slot_index", "slotIndex"), "slot_index")?;
     if slot_index.is_some_and(|index| index < 0) {
-        return Err(err_text(400, "slot_index must be non-negative"));
+        return Err(invalid_input("slot_index must be non-negative"));
     }
     Ok(MatchRequestReleaseInput {
         slot_index,
@@ -1393,45 +1543,48 @@ fn parse_match_request_release(payload: &Value) -> Result<MatchRequestReleaseInp
 fn parse_slot_preset_body(body: &[u8]) -> Result<SlotPresetInput, Response> {
     let payload = match serde_json::from_slice::<Value>(body) {
         Ok(value) if value.is_object() => value,
-        _ => return Err(err_text(400, "Invalid JSON body")),
+        _ => return Err(invalid_input("Invalid JSON body")),
     };
     Ok(SlotPresetInput {
         name: parse_required_text(payload.get("name"), "name", 100)?,
         slots: parse_match_request_slots(
             payload
                 .get("slots")
-                .ok_or_else(|| err_text(400, "slots must be an array"))?,
+                .ok_or_else(|| invalid_input("slots must be an array"))?,
         )?,
     })
 }
 
 fn parse_match_request_slots(raw: &Value) -> Result<Vec<Value>, Response> {
     let Some(items) = raw.as_array() else {
-        return Err(err_text(400, "slots must be an array"));
+        return Err(invalid_input("slots must be an array"));
     };
     if !(MATCH_REQUEST_MIN_SLOTS..=MATCH_REQUEST_MAX_SLOTS).contains(&items.len()) {
-        return Err(err_text(400, "Each match needs two to five slots"));
+        return Err(err_text(
+            400,
+            "Jedes Match braucht zwei bis fünf Zeitfenster.",
+        ));
     }
     items
         .iter()
         .map(|item| {
             let Some(obj) = item.as_object() else {
-                return Err(err_text(400, "slot entries must be objects"));
+                return Err(invalid_input("slot entries must be objects"));
             };
             let day = match obj.get("day") {
                 Some(Value::String(day)) => day.trim().to_ascii_lowercase(),
-                _ => return Err(err_text(400, "slot day must be string")),
+                _ => return Err(invalid_input("slot day must be string")),
             };
             if !matches!(
                 day.as_str(),
                 "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
             ) {
-                return Err(err_text(400, "slot day is invalid"));
+                return Err(err_text(400, "Ein Zeitfenster hat einen ungültigen Tag."));
             }
             let from = parse_i32(obj.get("from"), "from")?;
             let to = parse_i32(obj.get("to"), "to")?;
             if !(0 <= from && from < to && to <= 1440) {
-                return Err(err_text(400, "slot time window is invalid"));
+                return Err(err_text(400, "Ein Zeitfenster hat ungültige Zeiten."));
             }
             Ok(json!({ "day": day, "from": from, "to": to }))
         })
@@ -1444,19 +1597,19 @@ fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
 
 fn parse_i32(raw: Option<&Value>, field: &'static str) -> Result<i32, Response> {
     let value = parse_i64(raw, field)?;
-    i64_to_i32(value, field).map_err(|_| err_text(400, &format!("{field} must fit integer")))
+    i64_to_i32(value, field).map_err(|_| invalid_input(&format!("{field} must fit integer")))
 }
 
 fn parse_i64(raw: Option<&Value>, field: &str) -> Result<i64, Response> {
     match raw {
         Some(Value::Number(n)) => n
             .as_i64()
-            .ok_or_else(|| err_text(400, &format!("{field} must be integer"))),
+            .ok_or_else(|| invalid_input(&format!("{field} must be integer"))),
         Some(Value::String(s)) => s
             .trim()
             .parse::<i64>()
-            .map_err(|_| err_text(400, &format!("{field} must be integer"))),
-        _ => Err(err_text(400, &format!("{field} must be integer"))),
+            .map_err(|_| invalid_input(&format!("{field} must be integer"))),
+        _ => Err(invalid_input(&format!("{field} must be integer"))),
     }
 }
 
@@ -1472,7 +1625,7 @@ fn parse_optional_i32(raw: Option<&Value>, field: &'static str) -> Result<Option
     parse_optional_i64(raw, field).and_then(|value| match value {
         Some(value) => i64_to_i32(value, field)
             .map(Some)
-            .map_err(|_| err_text(400, &format!("{field} must fit integer"))),
+            .map_err(|_| invalid_input(&format!("{field} must fit integer"))),
         None => Ok(None),
     })
 }
@@ -1481,8 +1634,8 @@ fn parse_path_i32(raw: &str, field: &'static str) -> Result<i32, Response> {
     let value = raw
         .trim()
         .parse::<i64>()
-        .map_err(|_| err_text(400, &format!("{field} must be integer")))?;
-    i64_to_i32(value, field).map_err(|_| err_text(400, &format!("{field} must fit integer")))
+        .map_err(|_| invalid_input(&format!("{field} must be integer")))?;
+    i64_to_i32(value, field).map_err(|_| invalid_input(&format!("{field} must fit integer")))
 }
 
 fn parse_path_i64(raw: &str, field: &str) -> Result<i64, Response> {
@@ -1490,7 +1643,7 @@ fn parse_path_i64(raw: &str, field: &str) -> Result<i64, Response> {
         .parse::<i64>()
         .ok()
         .filter(|value| *value > 0)
-        .ok_or_else(|| err_text(400, &format!("{field} must be a positive integer")))
+        .ok_or_else(|| invalid_input(&format!("{field} must be a positive integer")))
 }
 
 fn parse_optional_datetime(
@@ -1503,10 +1656,10 @@ fn parse_optional_datetime(
         Some(Value::Number(n)) => {
             let ts = n
                 .as_i64()
-                .ok_or_else(|| err_text(400, &format!("{field} must be unix seconds")))?;
+                .ok_or_else(|| invalid_input(&format!("{field} must be unix seconds")))?;
             unix_to_utc(ts)
                 .map(Some)
-                .map_err(|_| err_text(400, &format!("{field} is out of range")))
+                .map_err(|_| invalid_input(&format!("{field} is out of range")))
         }
         Some(Value::String(s)) => {
             let value = s.trim();
@@ -1515,9 +1668,9 @@ fn parse_optional_datetime(
             }
             NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
                 .map(|dt| Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)))
-                .map_err(|_| err_text(400, &format!("{field} must be RFC3339 or unix seconds")))
+                .map_err(|_| invalid_input(&format!("{field} must be RFC3339 or unix seconds")))
         }
-        Some(_) => Err(err_text(400, &format!("{field} must be datetime"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be datetime"))),
     }
 }
 
@@ -1541,12 +1694,12 @@ fn parse_optional_text(
             if s.chars().count() > max_chars {
                 return Err(err_text(
                     400,
-                    &format!("{field} must be at most {max_chars} characters"),
+                    &format!("Ein Text ist zu lang. Erlaubt sind höchstens {max_chars} Zeichen."),
                 ));
             }
             Ok(Some(s.trim().to_string()))
         }
-        Some(_) => Err(err_text(400, &format!("{field} must be string"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be string"))),
     }
 }
 
@@ -1557,17 +1710,20 @@ fn parse_required_text(
 ) -> Result<String, Response> {
     match parse_optional_text(raw, field, max_chars)? {
         Some(value) => Ok(value),
-        None => Err(err_text(400, &format!("{field} must be string"))),
+        None => Err(invalid_input(&format!("{field} must be string"))),
     }
 }
 
 fn parse_lobby_code(payload: &Value) -> Result<String, Response> {
     let raw = match get2(payload, "code", "lobbyCode") {
         Some(Value::String(value)) => value.trim(),
-        _ => return Err(err_text(400, "code must be string")),
+        _ => return Err(invalid_input("code must be string")),
     };
     if raw.chars().count() != 5 || !raw.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-        return Err(err_text(400, "code must be exactly 5 letters or numbers"));
+        return Err(err_text(
+            400,
+            "Der Lobby-Code braucht genau 5 Buchstaben oder Zahlen.",
+        ));
     }
     Ok(raw.to_ascii_uppercase())
 }
@@ -1579,15 +1735,15 @@ fn parse_match_result_id(payload: &Value) -> Result<i64, Response> {
     let value = match raw {
         Some(Value::Number(number)) => number
             .as_i64()
-            .ok_or_else(|| err_text(400, "match_id must be a positive integer"))?,
+            .ok_or_else(|| err_text(400, "Die Match-ID muss eine positive Zahl sein."))?,
         Some(Value::String(value)) => value
             .trim()
             .parse::<i64>()
-            .map_err(|_| err_text(400, "match_id must be a positive integer"))?,
-        _ => return Err(err_text(400, "match_id must be a positive integer")),
+            .map_err(|_| err_text(400, "Die Match-ID muss eine positive Zahl sein."))?,
+        _ => return Err(err_text(400, "Die Match-ID muss eine positive Zahl sein.")),
     };
     if value <= 0 {
-        return Err(err_text(400, "match_id must be a positive integer"));
+        return Err(err_text(400, "Die Match-ID muss eine positive Zahl sein."));
     }
     Ok(value)
 }
@@ -2491,10 +2647,16 @@ async fn load_lagebild_correction_response(
                 "assistant_message": assistant_message,
             }))
         }
-        Ok(None) => err_text(404, "Scrim team not found"),
+        Ok(None) => err_text(
+            404,
+            "Dieses Team gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
         Err(err) => {
             tracing::error!(%err, team_id, "Scrim-Lagebild nach Korrektur konnte nicht geladen werden");
-            err_text(500, "Lagebild unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -2611,7 +2773,7 @@ async fn create_match_request_batch_record(
             .await?;
     if existing_team_count != team_ids.len() as i64 {
         return Err(MatchRequestCreateError::BadRequest(
-            "At least one team was not found",
+            "Mindestens ein Team gibt es nicht mehr. Bitte lade die Seite neu.",
         ));
     }
 
@@ -2765,14 +2927,14 @@ async fn release_match_request_slot(
     }
     if !matches!(status.as_str(), "open" | "post_failed") {
         return Err(MatchRequestReleaseError::Conflict(
-            "Match request is not open",
+            "Diese Terminabfrage ist nicht mehr offen.",
         ));
     }
 
     let deadline_at = row.try_get::<DateTime<Utc>, _>("deadline_at")?;
     if deadline_at > Utc::now() {
         return Err(MatchRequestReleaseError::Conflict(
-            "Deadline has not passed",
+            "Die Antwortfrist ist noch nicht abgelaufen.",
         ));
     }
 
@@ -2780,7 +2942,7 @@ async fn release_match_request_slot(
     let slots = slot_options
         .as_array()
         .ok_or(MatchRequestReleaseError::BadRequest(
-            "Stored slots are invalid",
+            "Die gespeicherten Zeitfenster sind fehlerhaft.",
         ))?;
     let summary = load_match_request_summary(pool, batch_id)
         .await?
@@ -2795,16 +2957,15 @@ async fn release_match_request_slot(
             .slot_index
             .or(recommended_slot_index)
             .ok_or(MatchRequestReleaseError::Conflict(
-                "No recommended slot available",
+                "Es gibt kein empfohlenes Zeitfenster. Wähle selbst eins aus.",
             ))?;
     let released_slot = slots
-        .get(
-            usize::try_from(released_slot_index)
-                .map_err(|_| MatchRequestReleaseError::BadRequest("slot_index is out of range"))?,
-        )
+        .get(usize::try_from(released_slot_index).map_err(|_| {
+            MatchRequestReleaseError::BadRequest("Dieses Zeitfenster gibt es nicht.")
+        })?)
         .cloned()
         .ok_or(MatchRequestReleaseError::BadRequest(
-            "slot_index is out of range",
+            "Dieses Zeitfenster gibt es nicht.",
         ))?;
     let override_reason =
         if input.slot_index.is_some() && Some(released_slot_index) != recommended_slot_index {
@@ -2921,32 +3082,32 @@ async fn create_match_request_reminder_record(
     let status = request.try_get::<String, _>("status")?;
     if status != "open" && status != "post_failed" {
         return Err(MatchRequestReminderCreateError::BadRequest(
-            "Match request is not open",
+            "Diese Terminabfrage ist nicht mehr offen.",
         ));
     }
     let channel_id = request
         .try_get::<Option<i64>, _>("discord_channel_id")?
         .filter(|id| *id > 0)
         .ok_or(MatchRequestReminderCreateError::BadRequest(
-            "Team channel missing",
+            "Für dieses Team ist kein Teamkanal hinterlegt.",
         ))?;
     let message_ids = request.try_get::<Value, _>("team_query_message_ids")?;
     let source =
         message_ids
             .get(team_id.to_string())
             .ok_or(MatchRequestReminderCreateError::BadRequest(
-                "Original team query missing",
+                "Die ursprüngliche Terminabfrage wurde nicht gefunden.",
             ))?;
     let source_channel_id = source
         .get("channel_id")
         .and_then(Value::as_i64)
         .filter(|id| *id > 0)
         .ok_or(MatchRequestReminderCreateError::BadRequest(
-            "Original team query missing",
+            "Die ursprüngliche Terminabfrage wurde nicht gefunden.",
         ))?;
     if source_channel_id != channel_id {
         return Err(MatchRequestReminderCreateError::BadRequest(
-            "Original team query channel mismatch",
+            "Die Terminabfrage liegt nicht mehr im aktuell hinterlegten Teamkanal. Prüfe die Kanalzuordnung, bevor du erinnerst.",
         ));
     }
     let source_message_id = source
@@ -2954,7 +3115,7 @@ async fn create_match_request_reminder_record(
         .and_then(Value::as_i64)
         .filter(|id| *id > 0)
         .ok_or(MatchRequestReminderCreateError::BadRequest(
-            "Original team query missing",
+            "Die ursprüngliche Terminabfrage wurde nicht gefunden.",
         ))?;
 
     let missing_rows = sqlx::query(
@@ -2979,7 +3140,7 @@ async fn create_match_request_reminder_record(
     .await?;
     if missing_rows.is_empty() {
         return Err(MatchRequestReminderCreateError::BadRequest(
-            "No missing responses",
+            "Für dieses Team fehlen keine Antworten mehr.",
         ));
     }
 
@@ -3008,11 +3169,14 @@ async fn create_match_request_reminder_record(
     };
     if target_kind == "team" && target_role_id.is_none() {
         return Err(MatchRequestReminderCreateError::BadRequest(
-            "Team role missing for ambiguous reminder",
+            "Für dieses Team ist keine Teamrolle hinterlegt, die der Bot erwähnen darf. Ergänze die Rolle oder kläre die fehlenden Discord-Konten.",
         ));
     }
-    let missing_count = i32::try_from(target_participant_ids.len())
-        .map_err(|_| MatchRequestReminderCreateError::BadRequest("Too many missing responses"))?;
+    let missing_count = i32::try_from(target_participant_ids.len()).map_err(|_| {
+        MatchRequestReminderCreateError::BadRequest(
+            "Es fehlen zu viele Antworten für eine Erinnerung.",
+        )
+    })?;
 
     let mut tx = pool.begin().await?;
     require_local_scrim_write_in_transaction(
