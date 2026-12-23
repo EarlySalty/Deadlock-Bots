@@ -153,7 +153,11 @@ fn parse_block(block: &Value) -> Result<Option<ContentBlock>, &'static str> {
 }
 
 fn unusable_stop(body: &Value) -> Option<&'static str> {
-    match body["stop_reason"].as_str()? {
+    unusable_stop_reason(body["stop_reason"].as_str()?)
+}
+
+pub(super) fn unusable_stop_reason(stop_reason: &str) -> Option<&'static str> {
+    match stop_reason {
         "refusal" => Some("refusal"),
         "schema_enforcement_failed" => Some("schema_enforcement_failed"),
         "model_context_window_exceeded" => Some("model_context_window_exceeded"),

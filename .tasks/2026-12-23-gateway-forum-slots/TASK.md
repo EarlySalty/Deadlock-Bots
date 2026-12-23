@@ -11,15 +11,15 @@ Both slots now run on `claude_plan_forum` (kind `claude_plan`, `concurrency` 2, 
 - Own semaphore per provider entry, so the job takes no place of the shared `claude_plan` entry. Both entries use the same `work_dir`; prompt files carry the process id and a process-wide counter.
 - The subscription window itself is shared. A forum run that exhausts it also blocks `claude_plan` for the live Brain slots. In the live config that is their first provider, so they move to antigravity and then to the paid API.
 - Data sent: system prompt, forum text and schema, plus what the CLI adds itself (working directory path, OS version, date, model name, a `metadata` field). Same command line as the other `claude_plan` slots: no tools, no MCP servers, no settings, no session persistence.
-- The CLI repeats a truncated structured answer itself, up to 5 attempts. The gateway then reports `max_tokens` and does not retry. With 20000 tokens the 600 s slot timeout can fire first.
-- The parser changes apply to every slot on a `claude_plan` provider.
+- The CLI alone would repeat a truncated answer up to 5 times. The gateway follows the stream, reports `max_tokens` after the first truncated generation and ends the CLI. That generation still has to end inside the 600 s slot timeout.
+- The parser changes apply to every slot on a `claude_plan` provider. Slots with a target behind `claude_plan` fall back as before. The `moderation_*` slots have it last: a refusal or exhausted output retries now end as 502 without a second attempt, before as 503 with one. Details in `GATE-SWEEP.md`.
 
 ### Bug fixed on the way: truncated CLI answers
 
 - Mechanism: with `stop_reason: max_tokens` the CLI ends with `error_max_structured_output_retries`. The parser mapped that to `Unavailable`, and the gateway repeated the whole call. Shown with the real CLI against a local stub.
 - Why it was possible: for failed results `parse_result` recognised a truncation only by the text "output token maximum" and never read `stop_reason`.
 - Why nobody noticed: no test covered a failed result with a stop reason, and the reported reason was only `result_error`.
-- Same pattern elsewhere: `antigravity_plan` and `chat_backend` still cannot report an upstream truncation (follow-up). `error_max_structured_output_retries` without `max_tokens` stays 503 and is repeated once.
+- Same pattern elsewhere: `antigravity_plan` and `chat_backend` still cannot report an upstream truncation (follow-up). The other billed endings of the CLI had the same defect and are fixed with it, see `GATE-SWEEP.md`.
 
 ## Boundaries
 
@@ -70,7 +70,7 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
 - Send header `x-dl-ai-slot` with the slot name and `output_schema` in the body. Both models reject a forced `tool_choice`.
 - Use the output only at `stop_reason = "end_turn"` and read the last text block. `max_tokens` means truncated; thinking counts toward the limit.
 - Success: `model`, `stop_reason`, `usage`. All-zero `usage` means the provider reported none.
-- HTTP 502 with `error.usage`: billed but unusable, with `error.model` and `error.stop_reason`. `error.stop_reason` is null and `error.message` names the cause when the reply had another defect, for example an unknown content block. `error.model` is empty when the reply named none. The gateway does not retry it. `schema_enforcement_failed` can succeed on resend, `refusal` usually repeats.
+- HTTP 502 with `error.usage`: billed but unusable, `error.usage` is null when the provider reported none, with `error.model` and `error.stop_reason`. `error.stop_reason` is null and `error.message` names the cause when the reply had another defect, for example an unknown content block. `error.model` is empty when the reply named none. The gateway does not retry it. `schema_enforcement_failed` can succeed on resend, `refusal` usually repeats.
 - HTTP 503 with message `cancelled: shutting_down`: the gateway is restarting. The gateway does not retry it; resend after it is back. A call that was already running may be billed.
 - Keep at most 2 calls in flight over both slots. More calls queue and end after 5 minutes as 529 `busy: queue_timeout`.
 - A call can take up to about 30 minutes including queue and retry. The client timeout has to cover that, or the caller sets `x-dl-ai-timeout-ms`.
@@ -80,7 +80,19 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
 
   `window` is the CLI's name (`five_hour`, `seven_day`), `resets_at` is Unix seconds; both can be null. The header `Retry-After` gives whole seconds until the reset and is present only when the reset is in the future.
 - Temporary rate limit: HTTP 429 with message `limit: rate_limit`, without `error.usage_limit` and without `Retry-After`. Before this change `claude_plan` reported these as `limit: usage_limit` too; status and type are unchanged.
-- Truncated: HTTP 502 with message `invalid_output: output_token_maximum`, `error.stop_reason = "max_tokens"`, `error.model` and `error.usage`.
+- Truncated, after the first truncated generation:
+
+  `{"type":"error","error":{"type":"api_error","message":"invalid_output: output_token_maximum","stop_reason":"max_tokens","model":"claude-opus-5-6","usage":{"input_tokens":10,"output_tokens":77,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}`
+
+- Same shape, other endings of a billed reply (message without the `invalid_output: ` prefix, then `error.stop_reason`): `refusal`, `schema_enforcement_failed` and `model_context_window_exceeded` with the same name; `structured_output_retries`, `missing_structured_output`, `unexpected_subtype`, `unknown_model`, `oversized_output` and `stop_reason` with null.
+- Only transport and outage failures stay HTTP 503 (`unavailable: result_error` and similar), without `model` and `usage`. The gateway has already tried them twice.
+
+## Checks, gate round 1 fix of the subscription change
+
+- Real CLI 2.1.355 through the example gateway against a local stub, dummy token: 17 reply shapes and 40 repeats of the truncated ones. Results and upstream call counts in `GATE-SWEEP.md`.
+- `cargo-slot test -p dl-ai -p dl-ai-gateway`: 237 and 17 passed, 2 ignored. Clippy for both crates: green. `rustfmt --check` on the changed files and `git diff --check`: green.
+- `--check-config` on the repo config: `config ok: 9 slots`.
+- Not checked: a real truncated answer from the subscription, and the forum slots themselves.
 
 ## Checks, subscription change
 
@@ -91,7 +103,6 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
 - `cargo-slot build --workspace --exclude dl-knowledge`: green. `dl-knowledge` needs OpenSSL headers that the build machine lacks.
 - Workspace clippy: red in `dl-tierlist`, `dl-answer`, `dl-community` and `dl-verbinder`, all in files this branch does not change. No code outside `tool_chat` builds a `BackendError` literal.
 - `cargo fmt --all -- --check`: red only on files outside this change.
-- Truncation over HTTP is covered by the parser test and the CLI stub run, not by one end-to-end run.
 - Not checked: a real call near 600 s or 20000 tokens.
 
 ## Checks, first version

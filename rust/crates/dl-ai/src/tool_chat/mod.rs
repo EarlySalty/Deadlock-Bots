@@ -3,6 +3,7 @@ mod antigravity_plan;
 mod backend;
 mod chat_backend;
 mod claude_plan;
+mod claude_reply;
 mod config;
 mod emulation;
 mod router;
