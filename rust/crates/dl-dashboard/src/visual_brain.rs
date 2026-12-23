@@ -20,7 +20,7 @@ use crate::web::{err_text, DashboardApp};
 
 const MAX_NODES: usize = 1500;
 const MAX_LINKS: usize = 6000;
-const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 const KNOWLEDGE_RETRIEVAL_URL: &str = "http://127.0.0.1:8896/public/v1/retrieve";
 const MAX_RETRIEVAL_BYTES: usize = 128 * 1024;
 

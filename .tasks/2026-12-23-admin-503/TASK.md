@@ -4,7 +4,7 @@ Goal: `GET /api/brain/graph` and `GET /api/admin/steam-betriebskonfiguration` st
 
 Acceptance: a graph file with null in any defaulted field loads like one without that field; the Steam proxy sends the snapshot token, not the environment one.
 
-State: code fixed on `clips/admin-503`, not merged, not deployed. The knowledge map will still answer 503 after the deploy, see "Open".
+State: code fixed on `clips/admin-503`; the map file was rebuilt on 2026-12-23, see "Map file".
 
 ## Cause 1: knowledge map
 
@@ -37,8 +37,14 @@ State: code fixed on `clips/admin-503`, not merged, not deployed. The knowledge 
 - `cargo-slot clippy -p dl-dashboard -p dl-bridges --all-targets --no-deps -- -D warnings` is red on the current builder toolchain (clippy 1.99 observed, the release build unit calls `cargo +1.97.1`) only outside the changed lines (`double_must_use` in `dl-bridges/src/matcher.rs`, `dl-dashboard/src/authority.rs` and `names.rs`; `unwrap_used` in `dl-bridges/src/steam.rs` tests and older `visual_brain.rs` tests; dead code in `agent_access/rejections.rs` tests). The new tests add no finding. Green with `-A clippy::double_must_use -A clippy::unwrap_used -A dead_code`.
 - Live graph file, field type census with `jq`: every field the reader parses is a string, an object or absent, except the 2 null `source_location`. The real loader was not run on the live file (`cargo-slot` sends `dl-dashboard` tests to a remote builder and refuses a local run).
 
+## Map file
+
+The file of 2026-12-10 held 0 nodes with `metadata.kind = "corpus"`, which alone also answers 503. `graphify-refresh.service` was pinned to a release of 14 October whose repo list still named the archived `deadlock-2nd-brain`, so every run failed with ENOENT. The unit now runs the release `e3a25910` of `claude-config`. The run of 2026-12-23 ended with success: 136418 nodes, 372326 links, 232 documents, 216 MB.
+
+The reader refused files above 256 MiB, which the growing map would have reached soon. `MAX_SOURCE_BYTES` is now 1 GiB. The reader streams the file and keeps only the parsed fields.
+
 ## Open
 
-1. **The knowledge map stays on 503 after the deploy.** The live `brain/model.json` contains 0 nodes with `metadata.kind = "corpus"`, so `select_nodes` answers "Die Wissenskarte enthält noch keine Wissensdokumente." `manifest.json` confirms `corpusNodes: 0`, built 2026-12-10. `graphify-refresh.service` (pinned release under `~/.local/share/graphify-site/releases/`) has been failing at least since 2026-12-21 and has not rebuilt `brain/model.json` since 2026-12-10. The run of 2026-12-23 ends with `ENOENT ... projects/deadlock-2nd-brain/graphify-out/graph.json`: the pinned repo list still names an archived repository. Why the 2026-12-10 build produced 0 documents is not established (the knowledge folder is present today). The fix belongs to `claude-config/tools/graphify-site`, outside this task.
+1. `RepoLens` is still in the repo list of `claude-config/tools/graphify-site`, but its folder does not exist on this host. The run logs one ENOENT line for it and keeps the old graph.
 2. No guard stops the next `std::env::var` on a secret name (a clippy `disallowed-methods` rule or a repo check would). Candidate for `orchestrierung/OFFENE-URSACHEN.md`.
 3. The clippy findings above.
