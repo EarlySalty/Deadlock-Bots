@@ -6,7 +6,7 @@ Base `0d183a69f`, fix commit `cb3ec39a3` on `clips/admin-dashboard`. No Rust cha
 
 - Mechanism: a save or delete answer wrote ID, selection, draft marks or form content
   into whatever the form showed when it arrived. Reproduced by the new held cases,
-  22 of 29 fail on `0d183a69f`.
+  28 of 35 fail on `0d183a69f`.
 - Why it was possible: no handler knew which opening of the form had sent the request.
   Since the draft protection a reload no longer refills the form, so a foreign ID stayed
   next to other content. Both gate findings are regressions of that earlier fix.
@@ -62,23 +62,36 @@ Assignments, draft calls and clear calls after an `await`:
 
 ## Checks
 
-- `node scripts/test_dashboard_ui.cjs <jsdom>`: exit 0, all PASS, including 29 late-answer cases.
-- `UI_CHECK=late` against `0d183a69f`: 22 of 29 fail.
+- `node scripts/test_dashboard_ui.cjs <jsdom>`: exit 0, all PASS, including 35 late-answer cases.
+- `UI_CHECK=late` against `0d183a69f`: 28 of 35 fail.
 - `node --test service/static/*.test.cjs`: 86 pass, 0 fail.
 - `cargo test -p dl-dashboard --features testing --test static_xss_escaping -- --include-ignored`: 1 pass.
 - `cargo fmt -p dl-dashboard --check`, `git diff --check`: ok.
 - Browser (T3 preview, stateful fake `fetch` in the page, writes delayed 900 ms):
   save then new, save then open and delete, save then open another, for all three forms
-  at 390 and 1440 px; 9 of 9 correct at both widths, no horizontal overflow. Hero case
-  also viewed at 1280 px.
+  at 390 and 1440 px; 9 of 9 correct at both widths, no horizontal overflow.
+- Second browser run at 1280 and 390 px, all three forms: two saves running, delete then
+  reopen and type, failed save after opening another entry; 9 of 9 correct at both widths,
+  no horizontal overflow.
 
 ## Open
 
-- 7 of the 29 cases already pass on `0d183a69f`, although the brief asks each to fail:
-  reaction "delete A, open B and type"; "save new, keep typing" for all three forms;
-  hero "save, open new", hero "save new, open new again", hero "double click".
-  They stay as guards.
-- `cargo clippy -p dl-dashboard` and `cargo fmt --all --check` fail in files this branch
-  change does not touch (`dl-community`, dashboard test code, other crates).
+- 7 of the 35 cases already pass on `0d183a69f`, although the brief asks each to fail.
+  They guard behaviour the fix must keep:
+
+| Case | Why the base is already correct |
+|---|---|
+| reaction "delete A, open B and type" | the old delete handler cleared the form only if the deleted ID was still selected; the red proof for this delete is "delete A, reopen A and type" |
+| "save new, keep typing" (3 forms) | same opening: taking over the new ID is right, typed input was already protected |
+| hero "save, open new, type, answer, save" | the save is an upsert by the hand-typed hero ID, a stale selection creates no wrong entry |
+| hero "save new, open new again" | same reason |
+| hero "double click" | two posts with the same hero ID give one entry |
+
+- Hero delete followed by reopening shows only "Gelöscht." without the hint that saving
+  creates a new entry, unlike the other two forms.
+- `cargo clippy -p dl-dashboard` fails in `dl-community` (untouched by this branch), in
+  `agent_access/rejections.rs` (untouched by this branch) and in the test module of
+  `visual_brain.rs` (file touched by this branch, the reported lines are not).
+  `cargo fmt --all --check` fails in other crates. The fix commits contain no Rust.
 - Database tests of `dl-dashboard` not run: no Rust changed.
 - `scripts/test_operating_config_ui.cjs` not run: its script file is unchanged.

@@ -940,6 +940,7 @@ async function openLate(kind) {
             await settled(page);
             page.failing.clear();
         },
+        releaseFirst: async () => { page.held.shift().resolve(); await settled(page); },
         open: async label => { form.open(page, label); await settled(page); },
         type: async value => { put(page, form.name, value); await settled(page); },
         fresh: async (label, number) => { form.fresh(page, label, number); await settled(page); },
@@ -998,6 +999,23 @@ const LATE_CASES = {
         assert.equal(ui.$(ui.form.remove).disabled, false, 'B stays selected');
         await ui.save();
         assert.deepEqual(ui.stored(), ['B2']);
+    },
+    async 'delete A, reopen A and type, answer, save'(ui) {
+        await ui.open('MrkA'); ui.hold(); await ui.remove();
+        await ui.open('MrkA'); await ui.type('A2');
+        await ui.release();
+        assert.equal(ui.shown(), 'A2');
+        await ui.save();
+        assert.deepEqual(ui.stored(), ['A2', 'MrkB']);
+    },
+    async 'two saves running, first answer, click again'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.create(); await ui.fresh('Neu1', 1); await ui.save();
+        await ui.releaseFirst();
+        assert.equal(ui.$(ui.form.save).disabled, true, 'the running save of the new entry stays locked');
+        await ui.save();
+        await ui.release();
+        assert.deepEqual(ui.stored(), ['A2', 'MrkB', 'Neu1']);
     },
     async 'save new, keep typing, answer, save'(ui) {
         await ui.create(); await ui.fresh('Neu1', 1); ui.hold(); await ui.save();
