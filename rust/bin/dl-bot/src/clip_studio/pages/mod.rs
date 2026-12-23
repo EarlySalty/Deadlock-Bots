@@ -51,6 +51,10 @@ pub fn duration_label(ms: Option<i32>) -> Option<String> {
     })
 }
 
+pub fn megabytes(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
 pub fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }

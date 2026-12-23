@@ -199,7 +199,7 @@ pub async fn submit(State(studio): State<Shared>, headers: HeaderMap) -> Respons
         .license_version
         .clone()
         .zip(settings.license_text.clone());
-    let max_mb = ctx.studio.cfg.max_upload_bytes / (1024 * 1024);
+    let max_mb = super::megabytes(ctx.studio.cfg.max_upload_bytes);
     let body = html! {
         h1 { "Clip einreichen" }
         @if !settings.enabled {
@@ -410,7 +410,7 @@ pub async fn mine(
                         }
                     }
                 } @else {
-                    ul class="ccs-list" { @for clip in &page.rows { (fragments::my_clip_row(clip, rejections.get(&clip.id))) } }
+                    ul class="ccs-list" { @for clip in &page.rows { (fragments::my_clip_row(clip, rejections.get(&clip.id), ctx.studio.cfg.max_upload_bytes)) } }
                     (more_link(page.next_before_id, &here))
                 }
             }

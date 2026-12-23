@@ -137,7 +137,7 @@ pub async fn pool(
                     p class="ccs-empty" { (archive_empty(filter.hide_waiting && source.is_empty() && query.before.is_none())) }
                 } @else {
                     div class="ccs-grid" data-live="clip" {
-                        @for clip in &page.rows { (fragments::clip_card(clip, &viewer, rejections.get(&clip.id))) }
+                        @for clip in &page.rows { (fragments::clip_card(clip, &viewer, rejections.get(&clip.id), ctx.studio.cfg.max_upload_bytes)) }
                     }
                     @if let Some(next) = next {
                         p { a class="ccs-btn ccs-btn-quiet" href=(next) { "Ältere Clips" } }

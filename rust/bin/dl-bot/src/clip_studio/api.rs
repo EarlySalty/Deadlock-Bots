@@ -284,14 +284,19 @@ async fn withdraw(
     let clip = clips::withdraw(&studio.pool, id, creator).await?;
     studio.events.publish("clip", clip.id, clip.revision);
     Reply::new()
-        .html(fragments::my_clip_row(&clip, None))
+        .html(fragments::my_clip_row(&clip, None, studio.cfg.max_upload_bytes))
         .toast("Clip zurückgezogen.")
         .done()
 }
 
 async fn card(studio: &Studio, clip: &Clip, viewer: &Viewer) -> ApiResult<Markup> {
     let rejections = clips::rejections(&studio.pool, &[clip.id]).await?;
-    Ok(fragments::clip_card(clip, viewer, rejections.get(&clip.id)))
+    Ok(fragments::clip_card(
+        clip,
+        viewer,
+        rejections.get(&clip.id),
+        studio.cfg.max_upload_bytes,
+    ))
 }
 
 async fn card_and_queue(studio: &Studio, clip: &Clip, viewer: &Viewer) -> ApiResult<Reply> {
@@ -494,6 +499,7 @@ struct BulkBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Skip {
     NoMedia,
+    Pending,
     Duplicate,
     Locked,
     Changed,
@@ -501,9 +507,11 @@ enum Skip {
 }
 
 impl Skip {
-    fn text(self) -> &'static str {
+    fn text(self, count: usize) -> &'static str {
         match self {
             Self::NoMedia => "ohne Videodatei",
+            Self::Pending if count == 1 => "wird noch geprüft",
+            Self::Pending => "werden noch geprüft",
             Self::Duplicate => "doppelt eingereicht",
             Self::Locked => "nicht mehr zu entscheiden",
             Self::Changed => "gerade von jemand anderem geändert",
@@ -527,7 +535,7 @@ impl BulkOutcome {
         let reasons: Vec<String> = self
             .skipped
             .iter()
-            .map(|(skip, count)| format!("{count} {}", skip.text()))
+            .map(|(skip, count)| format!("{count} {}", skip.text(*count)))
             .collect();
         format!("{head} Übersprungen: {}.", reasons.join(", "))
     }
@@ -539,7 +547,10 @@ fn skip_reason(clip: &Clip, decision: clips::Decision<'_>) -> Option<Skip> {
             let approve = matches!(decision, clips::Decision::Approve);
             (approve && clip.media_path.is_none()).then_some(Skip::NoMedia)
         }
-        _ => Some(Skip::Locked),
+        Some(ClipState::Processing) => Some(Skip::Pending),
+        Some(ClipState::Withdrawn | ClipState::Published | ClipState::Erased) | None => {
+            Some(Skip::Locked)
+        }
     }
 }
 

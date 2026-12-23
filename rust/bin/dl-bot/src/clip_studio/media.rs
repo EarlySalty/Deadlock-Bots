@@ -306,19 +306,40 @@ pub async fn virustotal(studio: &Studio, sha256: &[u8; 32]) -> Reputation {
     }
 }
 
-fn source_title(raw: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(raw)
-        .lines()
-        .map(|line| {
-            line.trim()
-                .chars()
-                .take(MAX_TITLE_CHARS)
-                .collect::<String>()
-        })
-        .find(|title| !title.is_empty() && title != "NA")
+const TITLE_LINE: &str = "ddc-title=";
+const TOO_LARGE_LINE: &str = "[download] File is larger than max-filesize";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Downloaded {
+    title: Option<String>,
+    too_large: bool,
 }
 
-async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Option<String>, String> {
+fn source_title(raw: &str) -> Option<String> {
+    let title: String = raw.trim().chars().take(MAX_TITLE_CHARS).collect();
+    (!title.is_empty() && title != "NA").then_some(title)
+}
+
+fn read_download(raw: &[u8]) -> Downloaded {
+    let text = String::from_utf8_lossy(raw);
+    Downloaded {
+        title: text
+            .lines()
+            .find_map(|line| line.strip_prefix(TITLE_LINE))
+            .and_then(source_title),
+        too_large: text.lines().any(|line| line.starts_with(TOO_LARGE_LINE)),
+    }
+}
+
+fn missing_file_reason(too_large: bool) -> &'static str {
+    if too_large {
+        "too_large"
+    } else {
+        "file_missing"
+    }
+}
+
+async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded, String> {
     let link = clip
         .source_url
         .as_deref()
@@ -330,8 +351,9 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Option<Str
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
-        .args(["--no-playlist", "--no-progress", "--no-config", "--quiet"])
-        .args(["--encoding", "utf-8", "--print", "after_move:title"])
+        .args(["--no-playlist", "--no-progress", "--no-config", "--no-quiet"])
+        .args(["--encoding", "utf-8", "--print"])
+        .arg(format!("after_move:{TITLE_LINE}%(title)s"))
         .args(["--max-filesize", &studio.cfg.max_upload_bytes.to_string()])
         .args(["-f", "bv*[height>=720]+ba/b[height>=720]"])
         .args(["--merge-output-format", "mp4"])
@@ -343,7 +365,7 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Option<Str
         .arg(&link.url);
     run(command, studio.cfg.download_timeout)
         .await
-        .map(|output| source_title(&output))
+        .map(|output| read_download(&output))
 }
 
 async fn store_title(studio: &Studio, clip_id: i64, title: Option<&str>) {
@@ -450,9 +472,13 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
     }
     let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);
     let dir = work_dir(studio, clip.id);
+    let mut too_large = false;
     if kind != SourceKind::File && staged_file(&dir).await.is_none() {
         match download(studio, &clip, &dir).await {
-            Ok(title) => store_title(studio, clip.id, title.as_deref()).await,
+            Ok(downloaded) => {
+                store_title(studio, clip.id, downloaded.title.as_deref()).await;
+                too_large = downloaded.too_large;
+            }
             Err(error) => {
                 tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
                 if attempts >= 3 {
@@ -463,7 +489,7 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
         }
     }
     let Some(source) = staged_file(&dir).await else {
-        return reject(studio, &clip, "file_missing").await;
+        return reject(studio, &clip, missing_file_reason(too_large)).await;
     };
     let probe = match probe(studio, &source).await {
         Ok(probe) => probe,
@@ -543,5 +569,26 @@ async fn finish(
             }
             Err(error.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_skip_is_told_apart_from_a_missing_file() {
+        let skipped = read_download(
+            b"[info] t: Downloading 1 format(s): v+a\n[download] File is larger than max-filesize (55154 bytes > 1000 bytes). Aborting.\n",
+        );
+        assert!(skipped.too_large);
+        assert_eq!(skipped.title, None);
+        assert_eq!(missing_file_reason(skipped.too_large), "too_large");
+
+        let done = read_download(b"[download] Download completed\nddc-title=Test titel\n");
+        assert!(!done.too_large);
+        assert_eq!(done.title.as_deref(), Some("Test titel"));
+        assert_eq!(missing_file_reason(done.too_large), "file_missing");
+        assert_eq!(read_download(b"ddc-title=NA\n").title, None);
     }
 }

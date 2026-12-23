@@ -4,10 +4,11 @@ use dl_clip_studio::model::{
 };
 use dl_clip_studio::voting::{Ranked, Tally};
 use maud::{html, Markup};
+use std::borrow::Cow;
 
 use super::super::auth::Viewer;
 use super::steps::extent;
-use super::{berlin_date, berlin_datetime, duration_label, icon, joined, path, queue};
+use super::{berlin_date, berlin_datetime, duration_label, icon, joined, megabytes, path, queue};
 
 pub fn api(rest: &str) -> String {
     path(&format!("/api{rest}"))
@@ -65,21 +66,31 @@ pub fn failure_text(reason: &str) -> &'static str {
     }
 }
 
-pub fn rejection_text(rejection: Option<&Rejection>) -> &str {
+pub fn rejection_text<'a>(
+    rejection: Option<&'a Rejection>,
+    source_kind: &str,
+    limit_bytes: u64,
+) -> Cow<'a, str> {
     let code = match rejection {
-        Some(Rejection::Team(reason)) => return reason,
+        Some(Rejection::Team(reason)) => return Cow::Borrowed(reason),
         Some(Rejection::Automatic(code)) => code.as_str(),
-        None => return "Zu dieser Ablehnung ist kein Grund gespeichert.",
+        None => return Cow::Borrowed("Zu dieser Ablehnung ist kein Grund gespeichert."),
     };
-    match code {
+    if code == "too_large" {
+        return Cow::Owned(format!("Das Video hinter dem Link ist größer als {} MB. Reich eine kürzere Fassung ein oder lade eine kleinere Datei direkt hoch.", megabytes(limit_bytes)));
+    }
+    let uploaded = SourceKind::parse(source_kind) == Some(SourceKind::File);
+    Cow::Borrowed(match code {
         "processing_failed" => "Das Video ließ sich nicht verarbeiten. Reich den Clip bitte noch einmal ein.",
-        "download_failed" => "Das Video ließ sich über den Link nicht laden. Prüf den Link oder lade die Datei direkt hoch.",
-        "file_missing" => "Die Videodatei ist nicht vollständig angekommen. Lade sie bitte noch einmal hoch.",
-        "probe_failed" => "Die Datei ist kein lesbares Video. Lade den Clip bitte als MP4, MOV, WebM oder MKV hoch.",
+        "download_failed" => "Über den Link ließ sich kein Video mit mindestens 720p laden. Prüf den Link oder lade die Datei direkt hoch.",
+        "file_missing" if uploaded => "Die Videodatei ist nicht vollständig angekommen. Lade sie bitte noch einmal hoch.",
+        "file_missing" => "Zu dem Link kam keine fertige Videodatei an. Prüf den Link oder lade die Datei direkt hoch.",
+        "probe_failed" if uploaded => "Die Datei ist kein lesbares Video. Lade den Clip bitte als MP4, MOV, WebM oder MKV hoch.",
+        "probe_failed" => "Hinter dem Link kam kein lesbares Video an. Lade die Datei bitte direkt hoch.",
         "below_720p" => "Das Video hat weniger als 720p. Reich den Clip bitte in höherer Auflösung ein.",
         "malware" | "malware_reputation" => "Die Sicherheitsprüfung hat die Datei abgelehnt.",
         _ => "Die automatische Prüfung hat den Clip abgelehnt.",
-    }
+    })
 }
 
 fn shows_media(state: &str) -> bool {
@@ -145,7 +156,12 @@ fn badge(state: &str) -> Markup {
     html! { span class={ "ccs-badge ccs-badge-" (state) } { (state_label(state)) } }
 }
 
-pub fn clip_card(clip: &Clip, viewer: &Viewer, rejection: Option<&Rejection>) -> Markup {
+pub fn clip_card(
+    clip: &Clip,
+    viewer: &Viewer,
+    rejection: Option<&Rejection>,
+    limit_bytes: u64,
+) -> Markup {
     let id = clip.id;
     let note = clip.note.as_deref().filter(|note| !note.trim().is_empty());
     html! {
@@ -166,7 +182,7 @@ pub fn clip_card(clip: &Clip, viewer: &Viewer, rejection: Option<&Rejection>) ->
                 }
                 (clip_facts(clip))
                 @if ClipState::parse(&clip.state) == Some(ClipState::Blocked) {
-                    p class="ccs-meta" { "Grund: " (rejection_text(rejection)) }
+                    p class="ccs-meta" { "Grund: " (rejection_text(rejection, &clip.source_kind, limit_bytes)) }
                 }
                 @if let Some(note) = note {
                     p class="ccs-meta ccs-note" { "Notiz: " (note) }
@@ -216,7 +232,7 @@ fn own_title(clip: &Clip) -> &str {
         .unwrap_or_else(|| source_label(&clip.source_kind))
 }
 
-pub fn my_clip_row(clip: &Clip, rejection: Option<&Rejection>) -> Markup {
+pub fn my_clip_row(clip: &Clip, rejection: Option<&Rejection>, limit_bytes: u64) -> Markup {
     let id = clip.id;
     let title = own_title(clip);
     let source = source_label(&clip.source_kind);
@@ -236,7 +252,7 @@ pub fn my_clip_row(clip: &Clip, rejection: Option<&Rejection>) -> Markup {
                     (badge(&clip.state))
                 }
                 @if ClipState::parse(&clip.state) == Some(ClipState::Blocked) {
-                    p { "Grund: " (rejection_text(rejection)) }
+                    p { "Grund: " (rejection_text(rejection, &clip.source_kind, limit_bytes)) }
                 }
                 p class="ccs-meta" {
                     (joined([
@@ -440,5 +456,27 @@ pub fn vote_panel(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(code: &str, source: &str) -> String {
+        let rejection = Rejection::Automatic(code.to_string());
+        rejection_text(Some(&rejection), source, 500 * 1024 * 1024).into_owned()
+    }
+
+    #[test]
+    fn a_link_clip_is_never_told_about_an_upload_that_did_not_arrive() {
+        for source in ["twitch", "medal", "youtube"] {
+            for code in ["file_missing", "probe_failed", "download_failed", "too_large"] {
+                assert!(text(code, source).contains("Link"), "{source} {code}");
+            }
+        }
+        assert!(text("file_missing", "file").contains("nicht vollständig angekommen"));
+        assert!(!text("probe_failed", "file").contains("Link"));
+        assert!(text("too_large", "youtube").contains("500 MB"));
     }
 }
