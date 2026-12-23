@@ -100,7 +100,7 @@ Pattern: callers of `Progress::current`, `steps::load`, `next_text`, `step_list`
 
 ## Proof
 
-TESTNACHWEIS[TW-1]: 34 passed, 0 ignored | Baseline: nicht gemessen (0 Fehlschläge)
+TESTNACHWEIS[TW-1]: 34 passed, 0 ignored | Baseline: 0 rot
 
 | Check | State |
 |---|---|
@@ -110,13 +110,17 @@ TESTNACHWEIS[TW-1]: 34 passed, 0 ignored | Baseline: nicht gemessen (0 Fehlschl�
 | `cargo clippy -p dl-clip-studio -p dl-bot --all-targets`, also with `ccs-preview` | exit 0, no warning in `clip_studio` |
 | `git diff --check origin/main HEAD`, `gitleaks` over the branch commits | clean |
 
-Looked at in the preview (port 47911, temporary seed, not committed), 390 and 1280 px, no horizontal overflow:
+The build step of section 12 is covered by clippy `--all-targets`; no separate `cargo build` was run.
 
-- clip page: with video, lost file, gone, signed out
-- cards: hint for member, for streamer only, label "Notiz (nur für das Team)" without both ids; reject dialog for all three cases
-- rejected link clips with their reasons, studio archive and "Meine Clips"
-- projects with an unusable clip, open and completed, and the publish page
+Looked at in the preview (port 47911, temporary seed, not committed) at 390 and 1280 px, no horizontal overflow on the pages measured:
+
+- clip page: with video, lost file, gone (not found), signed out, signed in as a member ("Kein Zugriff")
+- cards: note hint for member and for streamer only, label "Notiz (nur für das Team)" without both ids; reject hint for all three cases
+- rejected link clips with their reasons in the studio archive and in "Meine Clips"
+- projects with an unusable clip, open and completed, and their publish pages
 - bulk approve with a processing clip: "Übersprungen: 1 wird noch geprüft."
+
+Parts of these were read from the page text in a frame of that width, without a screenshot. Unknown membership was not visited; it follows from the shared `gate` in `pages/mod.rs`.
 
 ## Open points
 
