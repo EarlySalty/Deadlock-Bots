@@ -1,0 +1,99 @@
+yt-dlp 2026.10.26, arguments of download() with -o relative to the run directory, --load-info-json instead of the URL, files served by a local HTTP server
+
+max-filesize 1000
+== combined_big exit=0
+-- stdout
+0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
+0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
+0000040   )   :       c  \n  \r   [   d   o   w   n   l   o   a   d   ]
+0000060       F   i   l   e       i   s       l   a   r   g   e   r    
+0000100   t   h   a   n       m   a   x   -   f   i   l   e   s   i   z
+0000120   e       (   7   7   2   8   2       b   y   t   e   s       >
+0000140       1   0   0   0       b   y   t   e   s   )   .       A   b
+0000160   o   r   t   i   n   g   .  \n
+0000170
+-- stderr
+0000000
+total
+
+max-filesize 1000
+== split_both exit=0
+-- stdout
+0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
+0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
+0000040   )   :       v   +   a  \n  \r   [   d   o   w   n   l   o   a
+0000060   d   ]       F   i   l   e       i   s       l   a   r   g   e
+0000100   r       t   h   a   n       m   a   x   -   f   i   l   e   s
+0000120   i   z   e       (   4   8   2   4   7       b   y   t   e   s
+0000140       >       1   0   0   0       b   y   t   e   s   )   .    
+0000160   A   b   o   r   t   i   n   g   .  \n  \r   [   d   o   w   n
+0000200   l   o   a   d   ]       F   i   l   e       i   s       l   a
+0000220   r   g   e   r       t   h   a   n       m   a   x   -   f   i
+0000240   l   e   s   i   z   e       (   2   7   6   3   3       b   y
+0000260   t   e   s       >       1   0   0   0       b   y   t   e   s
+0000300   )   .       A   b   o   r   t   i   n   g   .  \n
+0000315
+-- stderr
+0000000
+total
+
+max-filesize 40000
+== split_video_only exit=0
+-- stdout
+0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
+0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
+0000040   )   :       v   +   a  \n  \r   [   d   o   w   n   l   o   a
+0000060   d   ]       F   i   l   e       i   s       l   a   r   g   e
+0000100   r       t   h   a   n       m   a   x   -   f   i   l   e   s
+0000120   i   z   e       (   4   8   2   4   7       b   y   t   e   s
+0000140       >       4   0   0   0   0       b   y   t   e   s   )   .
+0000160       A   b   o   r   t   i   n   g   .  \n   [   d   o   w   n
+0000200   l   o   a   d   ]       D   e   s   t   i   n   a   t   i   o
+0000220   n   :       d   l   /   m   e   d   i   a   .   f   a   .   m
+0000240   4   a  \n   [   d   o   w   n   l   o   a   d   ]       D   o
+0000260   w   n   l   o   a   d       c   o   m   p   l   e   t   e   d
+0000300  \n
+0000301
+-- stderr
+0000000
+total
+file media.fa.m4a
+
+max-filesize 100000
+== split_audio_only exit=0
+-- stdout
+0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
+0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
+0000040   )   :       v   +   a  \n   [   d   o   w   n   l   o   a   d
+0000060   ]       D   e   s   t   i   n   a   t   i   o   n   :       d
+0000100   l   /   m   e   d   i   a   .   f   v   .   m   p   4  \n   [
+0000120   d   o   w   n   l   o   a   d   ]       D   o   w   n   l   o
+0000140   a   d       c   o   m   p   l   e   t   e   d  \n  \r   [   d
+0000160   o   w   n   l   o   a   d   ]       F   i   l   e       i   s
+0000200       l   a   r   g   e   r       t   h   a   n       m   a   x
+0000220   -   f   i   l   e   s   i   z   e       (   4   9   2   4   4
+0000240   8       b   y   t   e   s       >       1   0   0   0   0   0
+0000260       b   y   t   e   s   )   .       A   b   o   r   t   i   n
+0000300   g   .  \n
+0000303
+-- stderr
+0000000
+total
+file media.fv.mp4
+
+max-filesize 10000000
+== combined_ok exit=0
+-- stdout
+0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
+0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
+0000040   )   :       c  \n   [   d   o   w   n   l   o   a   d   ]    
+0000060   D   e   s   t   i   n   a   t   i   o   n   :       d   l   /
+0000100   m   e   d   i   a   .   m   p   4  \n   [   d   o   w   n   l
+0000120   o   a   d   ]       D   o   w   n   l   o   a   d       c   o
+0000140   m   p   l   e   t   e   d  \n   d   d   c   -   t   i   t   l
+0000160   e   =   T   e   s   t       t   i   t   e   l  \n
+0000175
+-- stderr
+0000000
+total
+file media.mp4
