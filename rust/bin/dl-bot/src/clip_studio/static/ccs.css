@@ -411,6 +411,10 @@
   margin: 0;
 }
 
+.ccs-panel > :is(.ccs-actions, form) + form {
+  margin-top: 0.75rem;
+}
+
 .ccs-hero .ccs-actions,
 .ccs-actions-center {
   justify-content: center;

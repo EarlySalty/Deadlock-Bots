@@ -392,7 +392,7 @@ fn blocker_notice(blocker: &Blocker, state: Option<PublicationState>) -> Markup 
 }
 
 fn discard_form(publication: &Publication) -> Markup {
-    let confirm = format!("Video verwerfen? Das private Video wird bei YouTube endgültig gelöscht. Die hochgeladene Datei bleibt vorerst auf dem Server und wird {FINAL_VIDEO_DAYS} Tage nach dem Hochladen gelöscht.");
+    let confirm = format!("Video verwerfen? Das private Video wird bei YouTube endgültig gelöscht. Die hochgeladene Datei bleibt vorerst auf dem Server und wird {FINAL_VIDEO_DAYS} Tage nach dem Hochladen gelöscht. Für eine Veröffentlichung musst du das Video neu hochladen.");
     html! {
         form data-api=(format!("POST {}", api(&format!("/publications/{}/discard", publication.id)))) data-confirm=(confirm) {
             input type="hidden" name="rev" value=(publication.revision) data-int;
