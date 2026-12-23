@@ -17,6 +17,7 @@ The first version served Chart.js from `/vendor/`. Fixed in `bc1a0d8f1` (path is
 - Mechanism: Caddy on the admin host imports `common_probe_blockers` (`/etc/caddy/snippets/security.caddy:57`), which answers `/vendor/*` with its own 404 before the request reaches the dashboard. Charts would never have loaded live.
 - Why possible: the block list lives in the proxy config, outside this repository.
 - Why nobody noticed: tests, preview tool and my proxy all talk to the app without Caddy.
+- Live check of the new path (read only, 2026-12-23): `GET /assets/chart-4.4.6.umd.min.js` on the admin host answers 404 with `via: 1.1 Caddy` and an empty body, so it reaches the app (not deployed yet). `GET /vendor/…` answers Caddy's own `Not Found` without `via`. `ddc-admin.caddy` has no matcher for `/assets`, and no other route in `rust/crates` uses that prefix.
 - Twins: the new test `no_route_sits_behind_a_prefix_the_proxy_answers_itself` checks every route in `AGENT_RULES` against that list. The list in the test is a copy and can drift from the snippet. `tailscale-internal.caddy` carries its own `/vendor/vis-network` exception for another service.
 
 ## Class T: no page answer waits for a remote call
@@ -28,7 +29,8 @@ Search: `reqwest`, `broker_base`, `.send()`, `names()`, `resolve_with_history` i
 | `server_stats.rs` `fetch_public_links`, the only remote call reachable from `page_data::load` | fixed: link read from memory, function removed |
 | `public.rs` client built per request | fixed: one `broker_http` client in app state, `/api/server-stats` and guild stats share one cache, a failed refresh keeps the last link |
 | `analytics.rs` `resolve_with_history` / `names()` | exempt: API routes only |
-| `authority.rs:116` member lookup | exempt: used by login and API routes (`web.rs:1155`, `web.rs:2382`); the page's session check only reads the database |
+| `authority.rs:116` member lookup | exempt: used by `own_login_complete` (`web.rs:1155`) and through `lookup_role_strings` by `consume_result` and `discord_session_impl`; a member's session check only reads the database |
+| `dl-webcore/src/agent_access.rs` `AgentIssuer::post` | exempt: authentication of agent sessions. The guard validates every agent request at the issuer, also the page request, before `page_data::load`. Untouched by this branch; members are not affected |
 | `oauth.rs`, `names.rs`, `config.rs` | exempt: not reachable from the page answer |
 | `operating_config.rs`, `insights_sync.rs`, `visual_brain.rs` | exempt: not reachable from the page answer (see follow-up under Open) |
 
@@ -78,6 +80,9 @@ Exempt hits:
 | D:8647, D:8681 "Die Projekte werden neu gezählt…", D:9693 upload progress | answer to a user action, values stay |
 | D:3652, D:4743 to 9155, D:9861 to 9932, `visual-brain.js:757`, `operating-config.js:258-261` | error sentences |
 | D:9938 to 10030 | the tab gate itself |
+| D:6757 "Mitglieder werden gesucht…", D:8614 "Wird gezählt…", `visual-brain.js:240` "Das Wissen wird durchsucht …" | answer to a user action |
+| D:3582, D:5760, D:6411, `operating-config.js:112` | button label and input placeholders |
+| D:4363 | sign-in redirect error |
 
 ## My own choices (not from the brief)
 
@@ -99,38 +104,39 @@ Exempt hits:
 
 | Run | during the wait | after |
 |---|---|---|
-| click 1280 | `mxzgsvli-53d772f8` | `mxzhtqgr-4a574751`, `mxzhud82-e212c4c9` |
-| click 390 | `mxzgt0rx-8c2b2a8e` | `mxzhewrq-ed4170e8` |
-| hash 1280 | `mxzhkwdh-af57aeab` | `mxzhmncx-8113f44c`, `mxzhn53a-8bc8df74`, `mxzhr9bf-dc134a1e` |
-| hash 390 | `mxzhsfb4-0a00d15c` (tabs 6 to 10) | `mxzhs8dr-518f0ce7`, `mxzhszxp-abca5865` |
+| click 1280 | `mxzi73sx-1851c079` | `mxzhtqgr-4a574751`, `mxzhud82-e212c4c9` |
+| click 390 | `mxzi7tlu-79164990` | `mxzhewrq-ed4170e8` |
+| hash 1280 | `mxzi7g73-0c8394b3` | `mxzhmncx-8113f44c`, `mxzhn53a-8bc8df74`, `mxzhr9bf-dc134a1e` |
+| hash 390 | `mxzi856n-24cc683a` | `mxzhs8dr-518f0ce7`, `mxzhszxp-abca5865` |
 
-  The two click "during" shots predate the knowledge sentences and the `/assets/` path. The hash 1280 grid shows a chart and a settings error: ten frames shared six browser connections and the requests waited over 15 s and 30 s. Single loads of `#entwicklung` and `#betrieb` (the last two shots in that cell) are clean.
+  Each "during" shot shows all ten tabs, taken on `593181283` with the data requests held. The hash 1280 "after" grid shows a chart and a settings error: ten frames shared six browser connections and the requests waited over 15 s and 30 s. Single loads of `#entwicklung` and `#betrieb` (the last two shots in that cell) are clean.
 
 ### `domcontentloaded`
 
-`pruefen.mjs bots-dashboard`, no delay, 4 runs per side, 48 shots per side. Before is `61a4833b8`.
+`pruefen.mjs bots-dashboard`, no delay, 3 runs per side, 36 shots per side. Before is `61a4833b8`, now is this branch.
 
 | | before | now |
 |---|---|---|
-| mean, ms | 1163 | 937 |
+| mean, ms | 1170 | 972 |
 | median, ms | 1168 | 892 |
 
 | Tab, median ms (390 / 1440) | before | now |
 |---|---|---|
-| overview | 1300 / 1145 | 884 / 866 |
-| clips | 1202 / 1164 | 1155 / 1242 |
-| scrims | 1278 / 1100 | 1074 / 712 |
-| brain | 1141 / 1199 | 909 / 800 |
-| betrieb | 1193 / 958 | 850 / 898 |
-| entwicklung | 967 / 1304 | 832 / 807 |
+| overview | 1114 / 1274 | 896 / 912 |
+| clips | 1205 / 1253 | 1346 / 1244 |
+| scrims | 1354 / 1134 | 1176 / 729 |
+| brain | 1123 / 1078 | 913 / 886 |
+| betrieb | 1210 / 885 | 843 / 888 |
+| entwicklung | 898 / 1311 | 860 / 765 |
 
-Single shots scatter between about 500 and 1650 ms. Clips shows no measurable change; the other tabs are faster. The tool covers these six tabs; the others are the same document. The "now" runs had the 404 for the chart file on `entwicklung` (change 1 above).
+Single shots scatter between about 680 and 1650 ms. Clips shows no gain. The tool covers these six tabs; the others are the same document. The "now" runs had the 404 for the chart file on `entwicklung` (change 1 above).
 
 ## Open
 
 - The two preview tool changes above.
+- Still open from the `/vendor` finding: no test or preview goes through the admin proxy, and the block list in the Rust test is a copy. claude-config would need a check that requests the dashboard's routes through Caddy, or compares them with `common_probe_blockers`.
 - Follow-up outside this package: `operating_config.rs:76`, `operating_config.rs:243` (`SteamBotClient::new`) and `visual_brain.rs:447` build an HTTP client per API request. Older than this branch.
 - A settings script slower than 30 s leaves the error sentence above content that loads later. Older than this branch.
 - Some error sentences append the server's message.
-- `scripts/test_operating_config_ui.cjs` not run (needs playwright and Chromium); the settings tab was checked in the preview browser.
+- `scripts/test_operating_config_ui.cjs` not run: it launches its own Chromium, and the browser rule allows no other browser without approval. `operating-config.js` changed in this round (one sentence, and `loadOperatingConfig` resolves once the Discord part is there); the tab was checked in the preview browser.
 - Not merged, not deployed, no gate run.
