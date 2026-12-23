@@ -48,3 +48,9 @@ The reader refused files above 256 MiB, which the growing map would have reached
 1. `RepoLens` is still in the repo list of `claude-config/tools/graphify-site`, but its folder does not exist on this host. The run logs one ENOENT line for it and keeps the old graph.
 2. No guard stops the next `std::env::var` on a secret name (a clippy `disallowed-methods` rule or a repo check would). Candidate for `orchestrierung/OFFENE-URSACHEN.md`.
 3. The clippy findings above.
+
+## Live proof (2026-12-23, release `9616640cc`)
+
+- `/api/brain/graph` answers 200 with 1500 nodes and 4869 links. First load 3.3 s with the 216 MB file, cached 52 ms, peak memory of `dl-web` 205 MB.
+- `/api/admin/steam-betriebskonfiguration` answers 200 and the page shows the saved state for the bot and both accounts.
+- Viewed at 1280 px. The working map showed raw folder names as topics and hid bubbles behind its toolbar and note. Topics now have German names and the map is fitted with room for the overlays.

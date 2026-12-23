@@ -32,7 +32,7 @@
     let mapMode = 'knowledge';
     let view = {type: 'overview'};
     let topics = new Map();
-    const topicNames = {'discord-server': 'Discord & Concierge', 'deadlock-helden': 'Deadlock · Helden', 'twitch-bot': 'Twitch', wissensbasis: 'Wissensbasis', dokus: 'Interne Dokumentation', 'patchnotes-bot': 'Patchnotes', 'steam-bot': 'Steam', 'index.html': 'Überblick', turniere: 'Turniere', website: 'Website'};
+    const topicNames = {'discord-server': 'Discord & Concierge', 'deadlock-helden': 'Deadlock · Helden', 'twitch-bot': 'Twitch', wissensbasis: 'Wissensbasis', dokus: 'Interne Dokumentation', 'patchnotes-bot': 'Patchnotes', 'steam-bot': 'Steam', 'index.html': 'Überblick', turniere: 'Turniere', website: 'Website', quellen: 'Quellen', 'deadlock-patches': 'Deadlock · Patches', internal: 'Intern · Allgemein', 'internal/betrieb': 'Intern · Betrieb', 'internal/deadlock-bots': 'Intern · Discord-Bot', 'internal/deadlock-brain': 'Intern · Deadlock Brain', 'internal/deadlock-steam-bot': 'Intern · Steam-Bot', 'internal/deadlock-turniere': 'Intern · Turniere', 'internal/deadlock-twitch-bot': 'Intern · Twitch-Bot', 'internal/patchnotes-bot': 'Intern · Patchnotes', 'internal/website': 'Intern · Website'};
 
     function topicKey(node) {
         return node.kind === 'document' ? 'docs:' + (node.group || 'Dokumente') : 'code:' + (node.source_file.match(/rust\/(?:crates|bin)\/([^/]+)/)?.[1] || node.source_file.split('/')[0] || 'Weitere Quellen');
@@ -40,7 +40,7 @@
 
     function topicName(key) {
         const value = key.slice(key.indexOf(':') + 1);
-        return key.startsWith('docs:') ? (topicNames[value] || value) : value.split('/').slice(-2).join('/');
+        return key.startsWith('docs:') ? (topicNames[value] || value.replace(/^internal\//, 'Intern · ')) : value.split('/').slice(-2).join('/');
     }
 
     function defaultFilter() {
@@ -215,7 +215,7 @@
             const name = document.createElement('span');
             name.textContent = node.label || node.id;
             const hint = document.createElement('small');
-            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (node.group || 'Dokument') : 'Code · ' + node.source_file;
+            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (node.group ? topicName('docs:' + node.group) : 'Dokument') : 'Code · ' + node.source_file;
             button.append(name, hint);
             button.addEventListener('click', () => { view = {type: 'node'}; ui.search.value = ''; ui.filter.value = defaultFilter(); select(node.id); showResults(); });
             ui.results.append(button);
@@ -301,6 +301,14 @@
     }
 
     function draw() { renderMap(); }
+
+    function fitMap(animation = false) {
+        if (!network) return;
+        network.fit({animation: false});
+        const height = ui.canvas.clientHeight;
+        const scale = network.getScale() * Math.max(.5, (height - 170) / height);
+        network.moveTo({position: network.getViewPosition(), scale, animation});
+    }
 
     function renderMap() {
         if (!graph || !window.vis?.Network) return;
@@ -547,7 +555,7 @@
         if (usePhysics) {
             network.once('stabilizationIterationsDone', () => {
                 network?.setOptions({physics: false});
-                network?.fit({animation: {duration: 220, easingFunction: 'easeInOutQuad'}});
+                fitMap({duration: 220, easingFunction: 'easeInOutQuad'});
             });
         }
         network.on('click', params => {
@@ -568,7 +576,7 @@
         });
         if (!usePhysics) {
             if ((overviewMode || entries.length <= 6) && ui.canvas.clientWidth > 600) {
-                network.fit({animation: false});
+                fitMap();
             } else {
                 const scale = ui.canvas.clientWidth < 600
                     ? Math.max(.7, Math.min(1, ui.canvas.clientWidth / 280))
@@ -870,7 +878,7 @@
     ui.knowledgeMode.addEventListener('click', () => setMapMode('knowledge'));
     ui.systemMode.addEventListener('click', () => setMapMode('system'));
     ui.detailClose.addEventListener('click', overview);
-    byId('brain-map-fit').addEventListener('click', () => { if(window.innerWidth<=720) renderMap(); else network?.fit({animation:false}); });
+    byId('brain-map-fit').addEventListener('click', () => { if(window.innerWidth<=720) renderMap(); else fitMap(); });
     byId('brain-map-zoom-in').addEventListener('click', () => network?.moveTo({scale:network.getScale()*1.3,animation:false}));
     byId('brain-map-zoom-out').addEventListener('click', () => network?.moveTo({scale:network.getScale()/1.3,animation:false}));
     document.addEventListener('keydown', event => {

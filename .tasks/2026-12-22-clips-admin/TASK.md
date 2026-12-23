@@ -77,3 +77,14 @@ Mockup: `mockup.html` in this folder.
 ## Open questions
 
 Answered on 2026-12-22, see `DECISIONS.md`.
+
+## Live state (2026-12-23)
+
+| Part | Release | Proof |
+|---|---|---|
+| Admin dashboard | `f520e3233`, then `9616640cc` | `dl-web` restarted, journal without errors, all ten tabs viewed at 390 px without horizontal overflow |
+| Clip studio | `da5799721` | `dl-bot` restarted, "Clip Studio gebunden" in the journal, no studio warnings afterwards |
+| Twitch bot part | `d863b9091` (Deadlock-Twitch-Bot) | `tb-bot` and `tb-dashboard` restarted; the signed-in streamer view was not checked |
+| Website part | `39c1213` (Website) | 19 URLs answer 200, menu entry present, 390 px clean |
+
+Not done: a real upload to YouTube, because no channel is connected yet. The old contest tables and the leftover `test_clip_submission_v1` row still exist; deleting them needs an explicit yes.
