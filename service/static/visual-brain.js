@@ -770,7 +770,7 @@
         loading = true;
         const knowledge = loadKnowledgeStatus();
         ui.error.hidden = true;
-        ui.status.textContent = 'Wissenskarte wird geladen …';
+        ui.status.textContent = 'Die Wissenskarte erscheint, sobald sie bereit ist.';
         byId('brain-map-reload').disabled = true;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 30000);

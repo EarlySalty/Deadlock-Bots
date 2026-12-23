@@ -103,7 +103,7 @@
         const card = element('section', undefined, 'card settings-service');
         card.dataset.service = definition.key;
         const heading = element('div', undefined, 'settings-header');
-        const count = element('span', 'Einstellungen werden geladen …', 'settings-count');
+        const count = element('span', `Die Einstellungen für ${definition.title} erscheinen, sobald sie bereit sind.`, 'settings-count');
         heading.append(element('h2', definition.title), count);
         const status = element('div', undefined, 'settings-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
         const error = element('p', undefined, 'settings-error'); error.setAttribute('role', 'alert');
@@ -287,7 +287,7 @@
         for (const definition of definitions) if (!mounted.has(definition.key)) {
             const view = mount(definition); mounted.set(definition.key, view); view.first = view.load();
         }
-        return Promise.allSettled([...mounted.values()].map(view => view.first));
+        return Promise.allSettled([mounted.get('discord').first]);
     };
     window.addEventListener('beforeunload', event => { if ([...mounted.values()].some(view => view.dirty())) { event.preventDefault(); event.returnValue = ''; } });
     if (location.hash === '#betrieb') window.loadOperatingConfig();

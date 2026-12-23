@@ -2204,18 +2204,54 @@
             padding: 24px;
             color: var(--muted);
         }
-        .tab-panel:not(.ready) > * {
-            visibility: hidden;
-            height: 0;
-            min-height: 0;
-            overflow: hidden;
-            margin-block: 0 !important;
-            padding-block: 0 !important;
-            border-block-width: 0 !important;
+        button[aria-busy="true"]::after,
+        .tab-status:not(:empty)::before {
+            content: "";
+            display: inline-block;
+            flex: none;
+            width: 0.75em;
+            height: 0.75em;
+            margin-inline: 0.5em 0;
+            vertical-align: -0.05em;
+            border: 2px solid currentColor;
+            border-right-color: transparent;
+            border-radius: 50%;
+            animation: busy-spin 0.8s linear infinite;
         }
-        .tab-loading {
-            padding: 2rem 0;
-            text-align: center;
+        .tab-status {
+            position: fixed;
+            z-index: 60;
+            left: 50%;
+            bottom: 1rem;
+            transform: translateX(-50%);
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            max-width: calc(100vw - 2rem);
+            margin: 0;
+            padding: 0.6rem 1rem;
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 999px;
+            color: var(--parchment);
+            white-space: nowrap;
+            pointer-events: none;
+        }
+        .tab-status:empty {
+            padding: 0;
+            border: 0;
+        }
+        .tab-status:not(:empty)::before {
+            margin-inline: 0;
+        }
+        @keyframes busy-spin {
+            to { transform: rotate(360deg); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            button[aria-busy="true"]::after,
+            .tab-status:not(:empty)::before {
+                animation: none;
+            }
         }
         .insights-panel.loading {
             opacity: 0.55;
@@ -2611,7 +2647,7 @@
         </div>
     </header>
     <main id="dashboard-main" tabindex="-1">
-    <p id="tab-loading" class="voice-meta tab-loading" role="status" hidden>Wird geladen…</p>
+    <p id="tab-status" class="tab-status" role="status" aria-live="polite"></p>
     <div class="tab-panel" data-tab="betrieb">
         <div id="operating-config-cards"></div>
     </div>
@@ -2652,7 +2688,7 @@
                 <h2>Voice nach Zeit</h2>
                 <div class="section-actions">
                     <button class="reload" id="voice-history-refresh">Neu laden</button>
-                    <span class="voice-meta" id="voice-history-updated">Noch nicht geladen</span>
+                    <span class="voice-meta" id="voice-history-updated"></span>
                 </div>
             </div>
             <div class="voice-columns">
@@ -2863,7 +2899,7 @@
                 <h2>Matches und Termine</h2>
                 <div class="section-actions">
                     <button id="scrim-refresh" class="reload">Neu laden</button>
-                    <span class="voice-meta" id="scrim-updated">Noch nicht geladen</span>
+                    <span class="voice-meta" id="scrim-updated"></span>
                 </div>
             </div>
 
@@ -3227,7 +3263,7 @@
                         <ul id="brain-knowledge-gaps"></ul>
                     </details>
                 </div>
-                <details class="brain-map-data"><summary>Quellenstand und Abdeckung</summary><p class="voice-meta" id="brain-map-summary">Wissenslandschaft wird beim Öffnen geladen.</p></details>
+                <details class="brain-map-data"><summary>Quellenstand und Abdeckung</summary><p class="voice-meta" id="brain-map-summary">Der Quellenstand erscheint zusammen mit der Wissenskarte.</p></details>
                 <div class="brain-map-controls">
                     <label for="brain-map-search">Wissen durchsuchen<input id="brain-map-search" type="search" placeholder="Suche nach Held, Item, Patch, FAQ oder Projekt" autocomplete="off"></label>
                     <label for="brain-map-filter">Fokus<select id="brain-map-filter"><option value="documents">Wissensdokumente</option><option value="all">Alles</option><option value="discord">Discord und Concierge</option><option value="code">Code und technische Belege</option></select></label>
@@ -3293,7 +3329,7 @@
                     </div>
                     <button class="reload" id="repo-activity-refresh">Neu laden</button>
                     <button class="reload" id="repo-activity-collect" title="Zählt alle Projekte neu. Das dauert einen Moment.">Neu zählen</button>
-                    <span class="voice-meta" id="repo-activity-updated">Noch nicht geladen</span>
+                    <span class="voice-meta" id="repo-activity-updated"></span>
                 </div>
             </div>
 
@@ -3377,9 +3413,7 @@
   <section id="insights-kpis">
     <h2>Kennzahlen aus dem Bot</h2>
     <p class="hint">Letzter abgeschlossener Zeitraum, verglichen mit dem davor.</p>
-    <div class="grid kpi" id="insights-kpiGrid">
-      <div class="empty">Lade Kennzahlen…</div>
-    </div>
+    <div class="grid kpi" id="insights-kpiGrid"></div>
   </section>
 
   <details class="group" open><summary><h2>Wachstum und Herkunft</h2></summary>
@@ -3441,7 +3475,7 @@
     <div class="dev-table-wrap">
       <table id="insights-invitesTable" class="stack-table">
         <thead><tr><th>Einladungslink</th><th>Eingeladen von</th><th class="num">Beitritte</th></tr></thead>
-        <tbody><tr><td colspan="3" class="empty">Lade…</td></tr></tbody>
+        <tbody></tbody>
       </table>
     </div>
   </section>
@@ -3478,7 +3512,7 @@
   <section>
     <div class="section-header">
       <h3>Länger nicht mehr gesehen</h3>
-      <div class="section-actions"><span class="voice-meta" id="retention-updated">Noch nicht geladen</span><button class="reload" id="retention-refresh">Neu laden</button></div>
+      <div class="section-actions"><span class="voice-meta" id="retention-updated"></span><button class="reload" id="retention-refresh">Neu laden</button></div>
     </div>
     <div id="retention-summary" class="retention-summary"></div>
     <div id="retention-recent"></div>
@@ -3486,7 +3520,7 @@
   <section>
     <div class="section-header">
       <h3>Rückmeldungen nach dem Austritt</h3>
-      <div class="section-actions"><span class="voice-meta" id="leave-surveys-updated">Noch nicht geladen</span><button class="reload" id="leave-surveys-refresh">Neu laden</button></div>
+      <div class="section-actions"><span class="voice-meta" id="leave-surveys-updated"></span><button class="reload" id="leave-surveys-refresh">Neu laden</button></div>
     </div>
     <div id="leave-surveys-summary" class="retention-summary"></div>
     <h4>Häufige Gründe</h4>
@@ -3578,15 +3612,18 @@
     const CHART_LIBRARY_TIMEOUT_MS = 15000;
     const chartSlots = new Map();
     let chartLibrary = null;
+    let chartLibraryFailed = false;
 
     function loadChartLibrary() {
         if (window.Chart) return Promise.resolve();
         chartLibrary ||= new Promise((resolve, reject) => {
+            chartLibraryFailed = false;
             const script = document.createElement('script');
             const fail = () => {
                 clearTimeout(timer);
                 script.remove();
                 chartLibrary = null;
+                chartLibraryFailed = true;
                 reject(new Error('chart library'));
             };
             const timer = setTimeout(fail, CHART_LIBRARY_TIMEOUT_MS);
@@ -3645,6 +3682,7 @@
         chartSlots.set(canvas, slot);
         const panel = canvas.closest('.tab-panel');
         if (window.Chart) drawChartSlot(canvas, slot);
+        else if (chartLibraryFailed) showChartNote(canvas);
         else if (panel.classList.contains('active')) drawCharts(panel);
         return {
             destroy() {
@@ -4156,6 +4194,21 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         superviseAuth();
     }
 
+    const busyCounts = new Map();
+
+    async function whileBusy(button, work) {
+        if (!button) return work();
+        busyCounts.set(button, (busyCounts.get(button) || 0) + 1);
+        button.setAttribute('aria-busy', 'true');
+        try {
+            return await work();
+        } finally {
+            const left = busyCounts.get(button) - 1;
+            busyCounts.set(button, left);
+            if (!left) button.removeAttribute('aria-busy');
+        }
+    }
+
     function createPoller(task, baseMs, activeCheck = null) {
         let timer = null;
         let stopped = false;
@@ -4181,9 +4234,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     void poller.tick();
                 }, delayMs);
             },
-            async tick() {
+            async tick(requested = false) {
                 if (stopped) return;
-                if (activeCheck && !activeCheck()) {
+                if (!requested && activeCheck && !activeCheck()) {
                     poller.schedule();
                     return;
                 }
@@ -4202,7 +4255,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 poller.schedule();
             },
             runNow() {
-                return poller.tick();
+                return poller.tick(true);
             },
         };
         activePollers.push(poller);
@@ -4645,13 +4698,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     const deadlockHeroRuns = latestRuns();
 
     function loadDeadlockHeroes() {
-        return deadlockHeroRuns(loadDeadlockHeroesRun);
+        return whileBusy(heroRefreshBtn, () => deadlockHeroRuns(loadDeadlockHeroesRun));
     }
 
     async function loadDeadlockHeroesRun(isCurrent) {
         if (!heroList) return false;
         if (!deadlockHeroes.length) {
-            heroesEmptyText = 'Wird geladen…';
             renderHeroList();
             if (heroBuildEmpty) heroBuildEmpty.style.display = 'none';
         }
@@ -4692,6 +4744,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 clearHeroForm();
                 if (heroBuildEmpty) heroBuildEmpty.style.display = 'none';
             });
+            if (hint && !deadlockHeroes.length) heroesEmptyText = '';
             heroesLoadError = hint || err.message || 'Laden fehlgeschlagen';
             setHeroMessage(heroesLoadError, 'error');
             renderHeroList();
@@ -4821,9 +4874,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         document.getElementById('reaction-role-role-name').textContent = mapping && mapping.role_name ? mapping.role_name : '';
     }
 
-    let reactionRolesEmptyText = 'Wird geladen…';
+    let reactionRolesEmptyText = '';
     let reactionRolesLoadError = '';
-    let heroesEmptyText = 'Wird geladen…';
+    let heroesEmptyText = '';
     let heroesLoadError = '';
 
     function clearReactionRoleForm() {
@@ -4960,10 +5013,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function loadReactionRolesRun(isCurrent) {
         if (!reactionRoleRows) return false;
-        if (!reactionRoleMappings.length) {
-            reactionRolesEmptyText = 'Wird geladen…';
-            renderReactionRoles();
-        }
         try {
             const mappings = await fetchJSON('/api/reaction-roles');
             if (!isCurrent()) return false;
@@ -4990,6 +5039,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
                 clearReactionRoleForm();
             });
+            if (hint && !reactionRoleMappings.length) reactionRolesEmptyText = '';
             reactionRolesLoadError = hint || err.message || 'Laden fehlgeschlagen';
             setReactionRoleMessage(reactionRolesLoadError, 'error');
             renderReactionRoles();
@@ -5081,7 +5131,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function loadScrimRuntimeControlRun(isCurrent) {
         try {
-            const data = await fetchJSON('/api/scrim-runtime-control');
+            const seeded = seededScrimRuntime;
+            seededScrimRuntime = null;
+            const data = seeded || await fetchJSON('/api/scrim-runtime-control');
             if (!isCurrent()) return false;
             renderScrimRuntimeControl(data);
             keptStands.set('scrim-runtime', formatClock());
@@ -6407,14 +6459,16 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     const scrimRuns = latestRuns();
 
     function loadScrims() {
-        return scrimRuns(loadScrimsRun);
+        return whileBusy(scrimRefreshBtn, () => scrimRuns(loadScrimsRun));
     }
 
     async function loadScrimsRun(isCurrent) {
         if (!scrimMatchRows) return false;
         const runtime = loadScrimRuntimeControl();
         try {
-            const [data, defaults] = await loadTogether([
+            const seeded = seededScrims;
+            seededScrims = null;
+            const [data, defaults] = seeded || await loadTogether([
                 fetchJSON('/api/scrims'),
                 fetchJSON('/api/scrims/match-requests/defaults'),
             ]);
@@ -6891,12 +6945,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     if (retentionRefreshButton) {
         retentionRefreshButton.addEventListener('click', () => {
-            loadUserRetention();
+            whileBusy(retentionRefreshButton, loadUserRetention);
         });
     }
     if (leaveSurveysRefreshButton) {
         leaveSurveysRefreshButton.addEventListener('click', () => {
-            loadLeaveSurveys();
+            whileBusy(leaveSurveysRefreshButton, loadLeaveSurveys);
         });
     }
 
@@ -7216,9 +7270,12 @@ function resetVoiceHistoryView() {
 
 let voiceHistorySequence = 0;
 let voiceHistoryShown = '';
-async function loadVoiceHistory() {
+function loadVoiceHistory() {
+    return whileBusy(voiceHistoryRefreshButton, loadVoiceHistoryRun);
+}
+
+async function loadVoiceHistoryRun() {
     const sequence = ++voiceHistorySequence;
-    voiceHistoryUpdated.textContent = 'Wird geladen…';
     try {
         const mode = currentVoiceMode || 'hour';
         const userId = currentVoiceUser;
@@ -7377,7 +7434,7 @@ function attentionNote(text, failed) {
 function renderAttention(found, failed, pending, outdated = []) {
     const nodes = found.filter(entry => entry.count > 0).map(attentionItem);
     if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
-    if (pending.length) nodes.push(attentionNote(`Wird geprüft: ${pending.join(', ')}.`, false));
+    if (pending.length) nodes.push(attentionNote(`Noch nicht geprüft: ${pending.join(', ')}.`, false));
     if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
     nodes.push(...outdated.map(text => attentionNote(text, false)));
     document.getElementById('attention-list').replaceChildren(...nodes);
@@ -7482,6 +7539,10 @@ async function loadPart(key, containers, fallback, task, reset = () => {}, isCur
 
 let memberEventTotals = null;
 let seededServerStats = null;
+let seededScrims = null;
+let seededScrimRuntime = null;
+let seededBrain = null;
+let serverLinkKnown = false;
 function resetServerStats() {
     memberEventTotals = null;
     if (memberSourceChart) { memberSourceChart.destroy(); memberSourceChart = null; }
@@ -7674,6 +7735,7 @@ function renderMemberSourceAnalytics(data) {
 
     const publicRows = Array.isArray(analytics.public_breakdown) ? [...analytics.public_breakdown] : [];
     const publicLinks = Array.isArray(analytics.public_links) ? analytics.public_links : [];
+    serverLinkKnown ||= Array.isArray(analytics.public_links);
     publicLinks.forEach((link) => {
         publicRows.push({
             label: `Link: ${link.code ? `discord.gg/${link.code}` : 'Server-Link'}`,
@@ -8319,11 +8381,14 @@ function renderCoNetwork(data) {
         row.append(rank, people, time, bar); coNetworkList.appendChild(row);
     });
 }
-async function loadCoNetwork() {
+function loadCoNetwork() {
+    return whileBusy(coNetworkRefreshBtn, loadCoNetworkRun);
+}
+
+async function loadCoNetworkRun() {
     const sequence = ++coNetworkSequence;
     const params = new URLSearchParams({range: document.getElementById('co-network-range').value, limit: '50'});
     if (currentVoiceUser) params.set('user_id', currentVoiceUser);
-    coNetworkMeta.textContent = 'Wird geladen…';
     if (coNetworkShown !== params.toString()) {
         keptStands.delete('co-network');
         coNetworkList.replaceChildren();
@@ -8664,15 +8729,11 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         wireSegmented('repo-gran-buttons', 'gran', (v) => { gran = v; });
 
         const refreshBtn = $('repo-activity-refresh');
-        if (refreshBtn) refreshBtn.addEventListener('click', () => load(false));
+        if (refreshBtn) refreshBtn.addEventListener('click', () => whileBusy(refreshBtn, () => load(false)));
         const collectBtn = $('repo-activity-collect');
         if (collectBtn) collectBtn.addEventListener('click', () => load(true));
 
-        window.loadRepoActivity = function () {
-            if (!data) return load(false);
-            renderAll();
-            return null;
-        };
+        window.loadRepoActivity = () => load(false);
     })();
 
     (function() {
@@ -8687,6 +8748,8 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         let loaded = 0;
         let total = 0;
         let initialized = false;
+        let filters = '';
+        const submitButton = form.querySelector('button[type="submit"]');
 
         function isoDate(date) {
             return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -8827,20 +8890,35 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         let auditSequence = 0;
 
-        async function load(reset = false) {
+        function auditParams() {
+            const params = filters ? new URLSearchParams(filters) : query();
+            params.set('offset', offset);
+            filters = params.toString();
+            return filters;
+        }
+
+        function load(reset = false, keep = false) {
+            return whileBusy(submitButton, () => loadRun(reset, keep));
+        }
+
+        async function loadRun(reset, keep) {
             const sequence = ++auditSequence;
+            const shown = { offset, loaded, total };
             if (reset) {
-                keptStands.delete('audit-log');
                 offset = 0;
                 loaded = 0;
                 total = 0;
-                clearAuditView();
+                if (!keep) {
+                    filters = '';
+                    keptStands.delete('audit-log');
+                    clearAuditView();
+                }
             }
             more.disabled = true;
-            summary.textContent = 'Daten werden geladen.';
             try {
-                const data = await fetchJSON(`/api/audit-log?${query()}`);
+                const data = await fetchJSON(`/api/audit-log?${auditParams()}`);
                 if (sequence !== auditSequence) return;
+                if (reset) tbody.replaceChildren();
                 tbody.insertAdjacentHTML('beforeend', data.entries.map(row).join(''));
                 labelCells(tbody);
                 loaded += data.entries.length;
@@ -8855,6 +8933,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 keptStands.set('audit-log', formatClock());
             } catch (error) {
                 if (sequence !== auditSequence) return;
+                if (keep) ({ offset, loaded, total } = shown);
                 const hint = settleLoadFailure('audit-log', error, () => {
                     offset = 0;
                     loaded = 0;
@@ -8864,7 +8943,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 summary.textContent = hint || (error && error.isAgentRejection
                     ? error.message
                     : `Das Protokoll konnte nicht geladen werden: ${error.message}`);
-                handleLoadError('/api/audit-log', error, () => load(offset === 0));
+                handleLoadError('/api/audit-log', error, () => load(keep || offset === 0, keep));
             } finally {
                 if (sequence === auditSequence) more.disabled = false;
             }
@@ -8876,7 +8955,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
         });
         more.addEventListener('click', () => load(false));
         window.loadAuditLog = function() {
-            if (initialized) return null;
+            if (initialized) return loaded > limit ? null : load(true, true);
             initialized = true;
             setDefaultDates();
             return load(true);
@@ -8889,7 +8968,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             ['timeout', 'Zu spät'], ['error', 'Fehler'], ['suppressed', 'Unterdrückt'],
         ];
         const statusEl = document.getElementById('brain-status');
-        let initialized = false;
+        const refreshButton = document.getElementById('brain-refresh');
 
         function fmtDate(value) {
             if (!value) return '–';
@@ -9032,21 +9111,33 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         let overviewSequence = 0;
 
-        async function loadOverview() {
+        function loadOverview() {
+            return whileBusy(refreshButton, loadOverviewRun);
+        }
+
+        async function loadOverviewRun() {
             const sequence = ++overviewSequence;
-            statusEl.textContent = 'Wird geladen…';
-            const ledgerEmpty = document.getElementById('brain-ledger-empty');
-            ledgerEmpty.classList.add('audit-hidden');
             try {
-                const data = await fetchJSON('/api/brain/overview');
+                const seeded = seededBrain;
+                seededBrain = null;
+                const data = seeded || await fetchJSON('/api/brain/overview');
                 if (sequence !== overviewSequence) return;
                 renderReport(data.report, data.report_stale);
                 renderEffectiveness(data.effectiveness_week);
                 renderLedger(data.ledger_week);
                 renderReasons(data.top_reasons);
                 statusEl.textContent = `Stand ${formatClock()} Uhr`;
+                keptStands.set('brain-overview', formatClock());
             } catch (error) {
                 if (sequence !== overviewSequence) return;
+                const hint = keptStandHint('brain-overview', error);
+                if (hint) {
+                    statusEl.textContent = hint;
+                    handleLoadError('/api/brain/overview', error, loadOverview);
+                    return;
+                }
+                keptStands.delete('brain-overview');
+                document.getElementById('brain-ledger-empty').classList.add('audit-hidden');
                 const msg = esc(error.message);
                 const agentError = Boolean(error && error.isAgentRejection);
                 statusEl.textContent = agentError ? error.message : `Fehler: ${error.message}`;
@@ -9067,18 +9158,12 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }
         }
 
-        document.getElementById('brain-refresh').addEventListener('click', () => {
+        refreshButton.addEventListener('click', () => {
             window.loadVisualBrain?.(true);
             loadOverview();
         });
 
-        window.loadBrain = function() {
-            const map = window.loadVisualBrain?.();
-            if (!window.loadVisualBrain) document.getElementById('brain-map-status').textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
-            if (initialized) return map;
-            initialized = true;
-            return Promise.allSettled([map, loadOverview()]);
-        };
+        window.loadBrain = loadOverview;
     })();
 
 (function() {
@@ -9721,7 +9806,11 @@ document.getElementById('insights-importMetric').addEventListener('change',rende
 const memberTotalBasisDefault = document.getElementById("insights-memberTotalBasis").textContent;
 const tenureBasisDefault = document.getElementById("insights-tenureBasis").textContent;
 let insightsSequence = 0;
-async function loadAll() {
+const insightsRefreshButton = document.getElementById("insights-refreshInsights");
+function loadAll() {
+  return whileBusy(insightsRefreshButton, loadAllRun);
+}
+async function loadAllRun() {
   const sequence = ++insightsSequence;
   const interval = document.getElementById("insights-interval").value;
   document.querySelector('.insights-panel').classList.add("loading");
@@ -9785,13 +9874,12 @@ for (const id of ["insights-interval", "insights-from", "insights-to", "insights
   document.getElementById(id).addEventListener("change", loadAll);
 }
 wireImport();
-let initialized = false;
-window.loadInsights = () => { if (!initialized) { initialized = true; return loadAll(); } Object.values(charts).forEach(chart => chart.resize()); return null; };
-document.getElementById("insights-refreshInsights").addEventListener("click", loadAll);
+window.loadInsights = loadAll;
+insightsRefreshButton.addEventListener("click", loadAll);
 
 })();
 
-    const activateTab = (function() {
+    const openDashboard = (function() {
         const buttons = [...document.querySelectorAll('.tab-btn')];
         const panels = [...document.querySelectorAll('.tab-panel')];
         const mobileToggle = document.getElementById('nav-mobile-toggle');
@@ -9819,25 +9907,32 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
                 setMobileMenuOpen(!mobileMenu.classList.contains('open'));
             });
         }
-        const tabLoading = document.getElementById('tab-loading');
-        const firstLoads = new Map();
+        const tabStatus = document.getElementById('tab-status');
+        const firstViews = new Map();
+        const completeViews = new Set();
+        let shown = 'overview';
+        let switchToken = 0;
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
             document.addEventListener('DOMContentLoaded', resolve, { once: true });
             setTimeout(resolve, REQUEST_TIMEOUT_MS);
         });
-        function showTabState() {
-            tabLoading.hidden = Boolean(document.querySelector('.tab-panel.active.ready'));
-        }
-        function reveal(panel) {
-            panel.classList.add('ready');
-            showTabState();
-        }
+        const buttonFor = target => buttons.find(item => item.dataset.tab === target);
+        const panelFor = target => panels.find(item => item.dataset.tab === target);
         function loadSettings() {
             return scriptsReady.then(() => {
                 if (window.loadOperatingConfig) return window.loadOperatingConfig();
                 document.getElementById('operating-config-cards').textContent = 'Die Einstellungen konnten nicht geladen werden. Bitte die Seite neu laden.';
                 return null;
+            });
+        }
+        function startBrainMap() {
+            scriptsReady.then(() => {
+                if (!window.loadVisualBrain) {
+                    document.getElementById('brain-map-status').textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
+                } else if (shown === 'brain') {
+                    window.loadVisualBrain();
+                }
             });
         }
         function startLoads(target) {
@@ -9850,38 +9945,99 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             if (target === 'scrims') return [loadScrims()];
             if (target === 'audit') return [window.loadAuditLog?.()];
             if (target === 'betrieb') return [loadSettings()];
-            if (target === 'brain') return [scriptsReady.then(() => window.loadBrain?.())];
+            if (target === 'brain') return [window.loadBrain?.()];
             return [];
         }
-        function activate(target, updateHash = true, complete = null) {
-            const button = buttons.find(item => item.dataset.tab === target) || buttons[0];
-            target = button.dataset.tab;
+        function refresh(target) {
+            startLoads(target);
+            if (target === 'overview') serverStatsPoller.runNow();
+            if (target === 'activity') serverStatsPoller.runNow();
+            if (target === 'insights') {
+                serverStatsPoller.runNow();
+                userRetentionPoller.runNow();
+                leaveSurveysPoller.runNow();
+            }
+        }
+        async function loadFirstView(target) {
+            await Promise.allSettled(startLoads(target));
+            await drawCharts(panelFor(target));
+            completeViews.add(target);
+        }
+        function firstView(target) {
+            if (!firstViews.has(target)) firstViews.set(target, loadFirstView(target));
+            return firstViews.get(target);
+        }
+        function announce(target) {
+            for (const item of buttons) item.removeAttribute('aria-busy');
+            const button = target && buttonFor(target);
+            button?.setAttribute('aria-busy', 'true');
+            tabStatus.textContent = button ? `${button.textContent} wird geöffnet` : '';
+        }
+        function show(target, draw = true) {
+            const button = buttonFor(target);
+            const panel = panelFor(target);
             for (const item of buttons) { item.classList.toggle('active', item === button); if (item === button) item.setAttribute('aria-current','page'); else item.removeAttribute('aria-current'); }
-            for (const panel of panels) panel.classList.toggle('active', panel.dataset.tab === target);
+            for (const item of panels) item.classList.toggle('active', item === panel);
+            panel.classList.add('ready');
             document.getElementById('page-title').textContent = button.textContent;
             document.getElementById('page-description').textContent = descriptions[target] || '';
             if (mobileCurrent) mobileCurrent.textContent = button.textContent;
-            setMobileMenuOpen(false);
             document.title = button.textContent + ' · Discord-Verwaltung';
+            shown = target;
+            if (draw) drawCharts(panel);
+            if (target === 'brain') startBrainMap();
+            if (target === 'insights' && !serverLinkKnown) {
+                serverStatsFirst.then(() => { if (!serverLinkKnown) serverStatsPoller.runNow(); });
+            }
+        }
+        function activate(target, updateHash = true, fresh = true) {
+            if (!buttonFor(target)) target = 'overview';
+            const menuHadFocus = mobileMenu?.contains(document.activeElement);
+            setMobileMenuOpen(false);
+            if (menuHadFocus) mobileToggle?.focus();
             if (updateHash && location.hash !== '#' + target) history.pushState(null,'','#'+target);
-            const panel = panels.find(item => item.dataset.tab === target);
-            const started = complete?.has(target) ? [] : startLoads(target);
-            if (!firstLoads.has(target)) firstLoads.set(target, Promise.allSettled(started).then(() => reveal(panel)));
-            drawCharts(panel);
-            showTabState();
+            const token = ++switchToken;
+            if (target === shown) {
+                announce(null);
+                if (updateHash && completeViews.has(target)) refresh(target);
+                drawCharts(panelFor(target));
+                return;
+            }
+            if (completeViews.has(target)) {
+                announce(null);
+                show(target);
+                if (fresh) refresh(target);
+                return;
+            }
+            announce(target);
+            firstView(target).then(() => {
+                if (token !== switchToken) return;
+                announce(null);
+                show(target, false);
+            });
+        }
+        function boot(target, delivered) {
+            for (const name of delivered.complete) completeViews.add(name);
+            for (const name of delivered.seeded) firstView(name);
+            if (!completeViews.has('overview')) firstView('overview');
+            document.title = buttonFor('overview').textContent + ' · Discord-Verwaltung';
+            activate(target, false, false);
         }
         buttons.forEach(button => button.addEventListener('click', () => activate(button.dataset.tab)));
-        window.addEventListener('hashchange', () => {
+        const followAddress = () => {
             const target = location.hash.slice(1);
-            if (buttons.some(button => button.dataset.tab === target)) activate(target, false);
-        });
+            if (target === 'dashboard-main') return;
+            activate(target, false);
+        };
+        window.addEventListener('hashchange', followAddress);
+        window.addEventListener('popstate', followAddress);
         document.querySelector('.skip-link').addEventListener('click', event => {
             event.preventDefault();
             const main = document.getElementById('dashboard-main');
             main.focus({ preventScroll: true });
             main.scrollIntoView({ block: 'start' });
         });
-        return activate;
+        return boot;
     })();
 
     const activeTab = () => document.querySelector('.tab-panel.active')?.dataset.tab;
@@ -9920,46 +10076,55 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
         const data = readPageData();
         const panel = name => document.querySelector(`.tab-panel[data-tab="${name}"]`);
         const complete = new Set();
+        const seeded = new Set();
         if (data.clips) {
             showClipCounts(data.clips);
             panel('clips').classList.add('ready');
             complete.add('clips');
         }
+        if (data.scrims && data.scrim_defaults) {
+            seededScrims = [data.scrims, data.scrim_defaults];
+            seededScrimRuntime = data.scrim_runtime || null;
+            seeded.add('scrims');
+        }
+        if (data.brain) {
+            seededBrain = data.brain;
+            seeded.add('brain');
+        }
         seededServerStats = data.server_stats || null;
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
-        if (!data.server_stats && !known.length) return complete;
         renderAttention(known.flatMap(source => keepAttention(source, source.items(data[source.seed]))), [], missing);
         if (data.server_stats) {
             serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         } else {
-            serverStatsSummary.textContent = 'Wird geladen…';
+            serverStatsSummary.textContent = 'Die Kennzahlen liegen noch nicht vor.';
         }
         panel('overview').classList.add('ready');
-        if (!missing.length) complete.add('overview');
-        return complete;
+        if (data.server_stats && !missing.length) complete.add('overview');
+        return { complete, seeded };
     }
 
-    const completeTabs = renderPageData();
+    const delivered = renderPageData();
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     const serverStatsFirst = serverStatsPoller.runNow();
 
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {
-            serverStatsPoller.runNow();
-            attentionPoller.runNow();
+            whileBusy(serverStatsRefreshButton, () => Promise.allSettled([serverStatsPoller.runNow(), attentionPoller.runNow()]));
         });
     }
     for (const id of ['insights-refreshInsights', 'voice-history-refresh']) {
         document.getElementById(id).addEventListener('click', () => serverStatsPoller.runNow());
     }
-    document.getElementById('clips-refresh').addEventListener('click', () => clipsPoller.runNow());
+    const clipsRefreshButton = document.getElementById('clips-refresh');
+    clipsRefreshButton.addEventListener('click', () => whileBusy(clipsRefreshButton, () => clipsPoller.runNow()));
     if (coNetworkRefreshBtn) {
         coNetworkRefreshBtn.addEventListener('click', () => {
             coNetworkPoller.runNow();
         });
     }
-    activateTab(location.hash.slice(1) || 'overview', false, completeTabs);
+    openDashboard(location.hash.slice(1), delivered);
         </script>
 </body>
 </html>

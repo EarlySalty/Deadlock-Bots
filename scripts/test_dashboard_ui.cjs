@@ -160,7 +160,7 @@ function payload(url) {
 }
 const RICH_NUMBER = 7331;
 const MARKER = /Mrk|7\.?331/;
-const LOADING = /Wird geladen|Wird geprüft|werden geladen/;
+const LOADING = /Wird geladen|Wird geprüft|wird geladen|werden geladen|Daten werden geladen|Lade Kennzahlen|Lade…|Noch nicht geladen/;
 const AGE_CLAIM = /Stand:? \d|den Stand von/;
 function richPayload(url) {
     const uri = new URL(url, 'https://admin.example.test');
@@ -205,10 +205,10 @@ function deliver(viewer = 'member', data = {}) {
     };
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
-const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', brain:'/api/brain/overview'};
+const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
-function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true} = {}) {
-    const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set()};
+function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}} = {}) {
+    const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(deliver(viewer, data), {
@@ -235,8 +235,12 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 page.calls.push(uri.pathname);
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
-                const status = isAuth && auth !== 'ok' ? auth : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
-                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : richPayload(url);
+                if (page.holding.has(uri.pathname)) await new Promise((resolve, reject) => {
+                    page.held.push({path:uri.pathname, resolve});
+                    options.signal?.addEventListener('abort', () => reject(options.signal.reason));
+                });
+                const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
+                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : bodies[uri.pathname] || richPayload(url);
                 const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
                 response.clone = () => response;
                 return response;
@@ -254,7 +258,7 @@ const expectedHeader = viewer => ({label:VIEWERS[viewer].label, visible:[['auth-
 function assertStartView(page, label) {
     const {document} = page.dom.window;
     const panel = document.querySelector('.tab-panel[data-tab="overview"]');
-    assert.ok(panel.classList.contains('ready') && document.getElementById('tab-loading').hidden, label+': no shared loading state');
+    assert.ok(panel.classList.contains('ready') && !document.getElementById('tab-loading'), label+': no shared loading state');
     assert.doesNotMatch(panel.textContent, LOADING, label+': no part is still loading');
     assert.ok(document.querySelectorAll('#attention-list li').length, label+': the attention list is there');
     assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 4, label+': the figures are there');
@@ -266,6 +270,7 @@ function assertClipCounts(page, label) {
     assert.equal(document.querySelectorAll('#clips-counts dd').length, 4, label+': the clip counts are there');
     assert.ok(document.querySelector('.tab-panel[data-tab="clips"]').classList.contains('ready'), label+': the clips tab is ready');
 }
+const PART_HASHES = {clips:'#clips', scrim_defaults:'#scrims', scrim_runtime:'#scrims'};
 async function checkDeliveredPage() {
     const partRequests = page => page.calls.filter(path => Object.values(PART_PATHS).includes(path));
     for (const viewer of Object.keys(VIEWERS)) {
@@ -277,7 +282,7 @@ async function checkDeliveredPage() {
             assert.deepEqual(headerState(document), expectedHeader(viewer), label+': header before the check answers');
             assertStartView(page, label);
             assertClipCounts(page, label);
-            assert.ok(document.getElementById('tab-loading').hidden, label+': the opened tab shows no loading state');
+            assert.equal(document.getElementById('tab-status').textContent, '', label+': the opened tab shows no waiting state');
             await wait(30);
             assert.deepEqual(partRequests(page), [], label+': delivered parts are not fetched again');
             for (const abort of page.aborts.splice(0)) abort();
@@ -307,7 +312,7 @@ async function checkDeliveredPage() {
             const label = 'without '+part+(failing.length ? ', request fails' : '');
             const data = fullPageData();
             delete data[part];
-            const page = openDelivered({data, failing, hash:part === 'clips' ? '#clips' : ''});
+            const page = openDelivered({data, failing, hash:PART_HASHES[part] || ''});
             const {document} = page.dom.window;
             await paintReady();
             if (part === 'server_stats') assert.ok(document.querySelectorAll('#attention-list li').length, label+': the list is visible at once');
@@ -331,7 +336,7 @@ async function checkDeliveredPage() {
     await wait(30);
     later.dom.window.document.getElementById('clips-refresh').click();
     await wait(60);
-    for (const url of Object.values(PART_PATHS)) assert.ok(later.calls.includes(url), 'refresh reads '+url+' again');
+    for (const part of ['server_stats','clips','scrims','brain']) assert.ok(later.calls.includes(PART_PATHS[part]), 'refresh reads '+PART_PATHS[part]+' again');
     assertStartView(later, 'after refresh');
     assertClipCounts(later, 'after refresh');
     assert.deepEqual(later.errors, []);
@@ -523,7 +528,7 @@ async function sweepEveryView() {
 }
 function assertShown(page, panel, label) {
     assert.ok(panel.classList.contains('ready'), label+': a failed part never keeps the tab hidden');
-    assert.ok(page.dom.window.document.getElementById('tab-loading').hidden, label+': the loading state is gone');
+    assert.equal(page.dom.window.document.getElementById('tab-status').textContent, '', label+': the waiting state is gone');
 }
 async function checkChartLibrary() {
     const bytes = fs.readFileSync(path.join(__dirname, '../service/static', CHART_PATH));
@@ -559,32 +564,228 @@ async function checkChartLibrary() {
     assert.deepEqual(page.errors, [], 'chart library: no script errors');
     window.close();
 }
-async function checkTabGate() {
-    const page = loadPage('ok', '/api/server-stats');
+function watchSwitches(page) {
+    const {document, MutationObserver} = page.dom.window;
+    const violations = [];
+    const check = () => {
+        const active = [...document.querySelectorAll('.tab-panel.active')];
+        if (active.length !== 1) { violations.push('panels shown: '+active.length); return; }
+        const name = active[0].dataset.tab;
+        const button = document.querySelector('.tab-btn[data-tab="'+name+'"]');
+        const label = button.textContent;
+        const marked = [...document.querySelectorAll('.tab-btn.active')];
+        if (marked.length !== 1 || marked[0] !== button) violations.push(name+': active button does not match');
+        if (document.getElementById('page-title').textContent !== label) violations.push(name+': title does not match');
+        if (document.title !== label+' · Discord-Verwaltung') violations.push(name+': document title does not match');
+        if (!active[0].classList.contains('ready')) violations.push(name+': shown before it is ready');
+        if (LOADING.test(active[0].textContent)) violations.push(name+': shows a loading text '+active[0].textContent.match(LOADING)[0]);
+    };
+    const observer = new MutationObserver(check);
+    for (const panel of document.querySelectorAll('.tab-panel')) observer.observe(panel, {attributes:true, attributeFilter:['class']});
+    return {violations, check};
+}
+const TAB_PATHS = {
+    insights:'/api/insights/overview', activity:'/api/voice-history', deadlock:'/api/deadlock/heroes',
+    audit:'/api/audit-log', entwicklung:'/api/repo-activity',
+};
+const SEEDED_TABS = ['clips', 'scrims', 'brain'];
+function tabHarness(options = {}) {
+    const page = openDelivered(options);
     const {document} = page.dom.window;
-    const panel = name => document.querySelector('.tab-panel[data-tab="'+name+'"]');
-    const open = async name => { document.querySelector('.tab-btn[data-tab="'+name+'"]').click(); await wait(40); };
-    await wait(50);
-    await open('overview');
-    assert.ok(!panel('overview').classList.contains('ready'), 'the overview waits for its slowest first load');
-    assert.ok(!document.getElementById('tab-loading').hidden, 'one loading state stands for the whole tab');
-    assert.equal(document.querySelectorAll('#tab-loading').length, 1);
-    assert.doesNotMatch(panel('overview').textContent, LOADING, 'no part announces its own loading inside a waiting tab');
-    await open('clips');
-    assertShown(page, panel('clips'), 'clips beside a waiting overview');
-    await open('overview');
-    assert.ok(!panel('overview').classList.contains('ready') && !document.getElementById('tab-loading').hidden, 'a tab change does not reveal an unfinished tab');
-    for (const abort of page.aborts.splice(0)) abort();
-    await wait(60);
-    assertShown(page, panel('overview'), 'overview after the timeout');
-    assert.match(panel('overview').textContent, /Die Kennzahlen konnten nicht geladen werden/, 'the hanging part names its failure');
-    page.hang = null;
-    page.hold = '/api/server-stats';
-    document.getElementById('server-stats-refresh').click();
-    await wait(30);
-    assertShown(page, panel('overview'), 'a later refresh keeps the tab visible');
-    assert.deepEqual(page.errors, [], 'tab gate: no script errors');
+    page.watch = watchSwitches(page);
+    page.shown = () => document.querySelector('.tab-panel.active').dataset.tab;
+    page.status = () => document.getElementById('tab-status').textContent;
+    page.busy = () => [...document.querySelectorAll('.tab-btn[aria-busy="true"]')].map(button => button.dataset.tab);
+    page.label = name => document.querySelector('.tab-btn[data-tab="'+name+'"]').textContent;
+    page.choose = async name => { document.querySelector('.tab-btn[data-tab="'+name+'"]').click(); await wait(30); };
+    page.release = async (path = null) => {
+        const due = page.held.filter(entry => !path || entry.path === path);
+        page.held = page.held.filter(entry => !due.includes(entry));
+        page.holding = new Set([...page.holding].filter(held => path && held !== path));
+        for (const entry of due) entry.resolve();
+        await wait(60);
+    };
+    return page;
+}
+function assertQuiet(page, label) {
+    page.watch.check();
+    assert.deepEqual(page.watch.violations, [], label);
+    assert.deepEqual(page.errors.filter(message => !/navigation to another Document/.test(message)), [], label+': no script errors');
     page.dom.window.close();
+}
+function assertWaiting(page, target, from, label) {
+    assert.equal(page.shown(), from, label+': the view before stays in place');
+    assert.equal(page.status(), page.label(target)+' wird geöffnet', label+': the status names the tab');
+    assert.deepEqual(page.busy(), [target], label+': the chosen button is busy');
+}
+function assertArrived(page, target, label) {
+    assert.equal(page.shown(), target, label);
+    assert.equal(page.status(), '', label+': the status is empty');
+    assert.deepEqual(page.busy(), [], label+': no button stays busy');
+}
+async function checkTabGate() {
+    for (const [name, url] of Object.entries(TAB_PATHS)) {
+        for (const outcome of ['ok', 'failing', 'denied', 'expired', 'hang']) {
+            const label = name+'/'+outcome;
+            const page = tabHarness({holding:[url]});
+            await wait(30);
+            await page.choose(name);
+            assertWaiting(page, name, 'overview', label);
+            if (outcome === 'hang') {
+                for (const abort of page.aborts.splice(0)) abort();
+                await wait(80);
+            } else {
+                if (outcome !== 'ok') page[outcome].add(url);
+                await page.release();
+            }
+            assertArrived(page, name, label);
+            assertQuiet(page, label);
+        }
+    }
+    for (const name of SEEDED_TABS) {
+        const page = tabHarness({holding:[PART_PATHS.brain, PART_PATHS.scrims, PART_PATHS.clips]});
+        await wait(30);
+        await page.choose(name);
+        assertArrived(page, name, name+': a delivered view switches without a request');
+        assertQuiet(page, name+' delivered');
+    }
+    const names = [...Object.keys(TAB_PATHS), ...SEEDED_TABS, 'betrieb'];
+    for (const name of names) {
+        const url = TAB_PATHS[name];
+        const page = tabHarness({hash:'#'+name, holding:url ? [url] : []});
+        await wait(30);
+        if (url) {
+            assertWaiting(page, name, 'overview', 'direct '+name);
+            await page.release();
+        }
+        assertArrived(page, name, 'direct address '+name);
+        assert.equal(page.dom.window.location.hash, '#'+name);
+        assertQuiet(page, 'direct '+name);
+    }
+    for (const hash of ['', '#gibtesnicht', '#overview']) {
+        const page = tabHarness({hash});
+        await wait(30);
+        assertArrived(page, 'overview', 'address "'+hash+'" shows the start view');
+        assertQuiet(page, 'address '+hash);
+    }
+    for (const order of [['insights', 'activity'], ['activity', 'insights']]) {
+        const page = tabHarness({holding:[TAB_PATHS.insights, TAB_PATHS.activity]});
+        await wait(30);
+        await page.choose('insights');
+        await page.choose('activity');
+        assertWaiting(page, 'activity', 'overview', 'two quick choices');
+        await page.release(TAB_PATHS[order[0]]);
+        if (order[0] === 'insights') assertWaiting(page, 'activity', 'overview', 'the earlier choice never appears');
+        await page.release(TAB_PATHS[order[1]]);
+        assertArrived(page, 'activity', 'the last choice wins '+order.join(' then '));
+        assertQuiet(page, 'two quick choices');
+    }
+    const back = tabHarness({holding:[TAB_PATHS.insights]});
+    await wait(30);
+    await back.choose('insights');
+    await back.choose('overview');
+    assertArrived(back, 'overview', 'a click on the visible tab cancels the wait');
+    await back.release();
+    assertArrived(back, 'overview', 'a cancelled tab stays closed');
+    assert.equal(back.dom.window.location.hash, '#overview');
+    assertQuiet(back, 'click back');
+    const history = tabHarness({holding:[TAB_PATHS.audit]});
+    await wait(30);
+    await history.choose('clips');
+    await history.choose('audit');
+    history.dom.window.history.back();
+    await wait(60);
+    assertArrived(history, 'clips', 'the back button cancels the wait');
+    await history.release();
+    assertArrived(history, 'clips', 'a tab left by the back button stays closed');
+    history.dom.window.history.back();
+    await wait(60);
+    assertArrived(history, 'overview', 'back to the address without a tab');
+    history.dom.window.history.forward();
+    await wait(60);
+    assertArrived(history, 'clips', 'forward uses the same switch');
+    assertQuiet(history, 'back button');
+    const again = tabHarness();
+    await wait(30);
+    await again.choose('activity');
+    await again.choose('overview');
+    again.holding.add(TAB_PATHS.activity);
+    const before = again.dom.window.document.getElementById('co-network-list').textContent;
+    await again.choose('activity');
+    assertArrived(again, 'activity', 'a tab seen once switches at once');
+    assert.equal(again.dom.window.document.getElementById('co-network-list').textContent, before, 'values stay while it refreshes');
+    assert.equal(again.dom.window.document.getElementById('voice-history-refresh').getAttribute('aria-busy'), 'true', 'the refresh state sits on the button');
+    await again.release();
+    assert.equal(again.dom.window.document.getElementById('voice-history-refresh').getAttribute('aria-busy'), null);
+    assertQuiet(again, 'revisit');
+    const revisited = tabHarness();
+    await wait(30);
+    await revisited.choose('insights');
+    await revisited.choose('overview');
+    const values = revisited.dom.window.document.getElementById('insights-importedValues').textContent;
+    assert.match(values, MARKER, 'insights: the first view holds data');
+    revisited.holding.add(TAB_PATHS.insights);
+    await revisited.choose('insights');
+    assertArrived(revisited, 'insights', 'insights seen once switches at once');
+    assert.equal(revisited.dom.window.document.getElementById('insights-importedValues').textContent, values, 'insights: values stay while it refreshes');
+    await revisited.release();
+    assertQuiet(revisited, 'insights revisit');
+    for (const [name, url, holder] of [['audit', TAB_PATHS.audit, 'audit-entries'], ['entwicklung', TAB_PATHS.entwicklung, 'repo-kpi-grid'], ['brain', PART_PATHS.brain, 'brain-effectiveness']]) {
+        const page = tabHarness();
+        const {document} = page.dom.window;
+        await wait(30);
+        await page.choose(name);
+        await page.choose('overview');
+        const kept = document.getElementById(holder).textContent;
+        assert.match(kept, MARKER, name+': the first view holds data');
+        page.failing.add(url);
+        await page.choose(name);
+        await wait(60);
+        assert.ok(document.getElementById(holder).textContent.includes(kept), name+': a failed background refresh keeps the values');
+        assert.match(document.querySelector('.tab-panel.active').textContent, /den Stand von/, name+': the kept values are marked');
+        assertQuiet(page, name+' background refresh');
+    }
+    const limitedData = {server_stats:richPayload(PART_PATHS.server_stats), clips:richPayload(PART_PATHS.clips)};
+    for (const viewer of ['agent', 'member']) {
+        const page = tabHarness({viewer, data:limitedData, holding:[PART_PATHS.scrims]});
+        await wait(30);
+        await page.choose('scrims');
+        assertWaiting(page, 'scrims', 'overview', viewer+': a part the page lacks is waited for');
+        page.denied.add(PART_PATHS.scrims);
+        await page.release();
+        assertArrived(page, 'scrims', viewer+': the refused tab opens with its error');
+        assert.match(page.dom.window.document.querySelector('.tab-panel.active').textContent, /Berechtigung|nicht geladen/);
+        await page.choose('brain');
+        assertArrived(page, 'brain', viewer+': brain without delivery');
+        assertQuiet(page, viewer+' limited');
+    }
+    const bare = tabHarness({data:{}, holding:['server_stats','clips','scrims','brain'].map(part => PART_PATHS[part])});
+    await paintReady();
+    assert.match(bare.dom.window.document.getElementById('server-stats-summary').textContent, /liegen noch nicht vor/, 'missing figures are a finished sentence');
+    assert.match(bare.dom.window.document.getElementById('attention-list').textContent, /Noch nicht geprüft/);
+    await wait(30);
+    assert.doesNotMatch(bare.dom.window.document.querySelector('.tab-panel.active').textContent, LOADING);
+    await bare.release();
+    assertQuiet(bare, 'nothing delivered');
+}
+async function checkServerLink() {
+    const figures = richPayload(PART_PATHS.server_stats);
+    const link = [{code:'ddc-eingang', url:'https://discord.gg/ddc-eingang'}];
+    const withLinks = links => ({...figures, member_sources:{...figures.member_sources, public_links:links}});
+    for (const [label, delivered, expected] of [['unknown link', figures, 1], ['known empty', withLinks([]), 0], ['known link', withLinks(link), 0]]) {
+        const data = {...fullPageData(), server_stats:delivered};
+        const page = tabHarness({data, bodies:{[PART_PATHS.server_stats]:withLinks(link)}});
+        const {document} = page.dom.window;
+        await wait(30);
+        const reads = () => page.calls.filter(path => path === PART_PATHS.server_stats).length;
+        assert.equal(reads(), 0, label+': delivered figures are not fetched at the start');
+        await page.choose('insights');
+        await wait(60);
+        assert.equal(reads() > 0, expected > 0, label+': the link is fetched only when it is not known');
+        assert.doesNotMatch(document.getElementById('member-source-public').textContent, /Kein Link bekannt/, label);
+        if (label !== 'known empty') assert.match(document.getElementById('member-source-public').textContent, /discord\.gg\/ddc-eingang/, label+': the link appears');
+        assertQuiet(page, label);
+    }
 }
 async function checkStaleAnswers() {
     const page = loadPage();
@@ -872,6 +1073,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkDeliveredPage();
     await checkChartLibrary();
     await checkTabGate();
+    await checkServerLink();
     await checkStaleAnswers();
     await checkWording();
     const tabCount = await sweepEveryView();
