@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::types::{ToolChatRequest, ToolChatResponse};
+use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -13,6 +13,7 @@ pub enum FailureKind {
     Timeout,
     InvalidRequest,
     InvalidOutput,
+    Cancelled,
 }
 
 impl FailureKind {
@@ -27,6 +28,7 @@ impl FailureKind {
             Self::Timeout => "timeout",
             Self::InvalidRequest => "invalid_request",
             Self::InvalidOutput => "invalid_output",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -39,7 +41,7 @@ impl FailureKind {
     }
 
     pub fn allows_fallback(self) -> bool {
-        !matches!(self, Self::InvalidRequest)
+        !matches!(self, Self::InvalidRequest | Self::Cancelled)
     }
 
     pub fn ledger_code(self) -> &'static str {
@@ -51,19 +53,41 @@ impl FailureKind {
             Self::Timeout => "timeout",
             Self::InvalidRequest => "invalid_request",
             Self::InvalidOutput => "invalid_output",
+            Self::Cancelled => "cancelled",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedReply {
+    pub stop_reason: Option<&'static str>,
+    pub model: String,
+    pub usage: Option<Usage>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError {
     pub kind: FailureKind,
     pub reason: &'static str,
+    pub stopped: Option<Box<StoppedReply>>,
 }
 
 impl BackendError {
     pub fn new(kind: FailureKind, reason: &'static str) -> Self {
-        Self { kind, reason }
+        Self {
+            kind,
+            reason,
+            stopped: None,
+        }
+    }
+
+    pub fn stopped(reason: &'static str, reply: StoppedReply) -> Self {
+        Self {
+            kind: FailureKind::InvalidOutput,
+            reason,
+            stopped: Some(Box::new(reply)),
+        }
     }
 }
 

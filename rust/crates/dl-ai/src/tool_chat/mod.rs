@@ -14,15 +14,16 @@ use std::time::Duration;
 
 pub use anthropic_http::{parse_response, wire_request, AnthropicHttpBackend};
 pub use antigravity_plan::AntigravityPlanBackend;
-pub use backend::{BackendError, CallTarget, FailureKind, ToolBackend};
+pub use backend::{BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend};
 pub use chat_backend::ChatProviderBackend;
 pub use claude_plan::ClaudePlanBackend;
 pub use config::{
     ConfigError, FallbackConfig, GatewayConfig, ProviderConfig, ProviderKind, SlotConfig, Target,
+    MAX_SHUTDOWN_DRAIN,
 };
 pub use router::{
     LedgerEntry, LedgerOutcome, PostgresLedger, ProviderHandle, RouteError, Routed, SlotRouter,
-    UsageLedger,
+    UsageLedger, SHUTDOWN_CLOSE_BUDGET,
 };
 pub use types::{
     CacheControl, CacheKind, CacheTtl, ContentBlock, ImageSource, ImageSourceKind, Message,
