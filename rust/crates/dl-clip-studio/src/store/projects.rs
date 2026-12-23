@@ -83,11 +83,15 @@ pub async fn set_items(
     let unusable: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT wanted.id FROM unnest($1::bigint[]) AS wanted(id)
            LEFT JOIN clip_studio.clips c ON c.id = wanted.id AND c.guild_id = $2
-          WHERE c.id IS NULL OR NOT {usable}",
+          WHERE c.id IS NULL
+             OR (NOT {usable} AND NOT EXISTS (
+                 SELECT 1 FROM clip_studio.project_items i
+                  WHERE i.project_id = $3 AND i.clip_id = wanted.id))",
         usable = usable_clip()
     ))
     .bind(clip_ids)
     .bind(project.guild_id)
+    .bind(id)
     .fetch_all(&mut *tx)
     .await?;
     if !unusable.is_empty() {

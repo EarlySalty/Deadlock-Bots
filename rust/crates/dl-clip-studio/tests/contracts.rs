@@ -206,6 +206,98 @@ async fn completion_refuses_a_blocked_clip_contract() {
 
 #[tokio::test]
 #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn blocked_clips_can_be_moved_and_removed_one_by_one_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let c = ready_clip(pool, 103, "cara", "c.mp4").await;
+    let d = ready_clip(pool, 104, "dora", "d.mp4").await;
+    let e = ready_clip(pool, 105, "emil", "e.mp4").await;
+    let project = projects::create(pool, GUILD, "Woche 3", None, OWNER)
+        .await
+        .expect("project");
+    let mut project = projects::set_items(pool, project.id, project.revision, &[a, b, c])
+        .await
+        .expect("items");
+    for blocked in [a, b, c, e] {
+        reject(pool, blocked, "Ton fehlt").await;
+    }
+
+    for wanted in [vec![c, b, a], vec![c, b, a, d]] {
+        project = projects::set_items(pool, project.id, project.revision, &wanted)
+            .await
+            .expect("reorder or add a usable clip");
+    }
+    for refused in [e, i64::MAX] {
+        assert!(matches!(
+            projects::set_items(pool, project.id, project.revision, &[c, b, a, d, refused]).await,
+            Err(Error::Unusable(ids)) if ids == vec![refused]
+        ));
+    }
+    assert!(matches!(
+        projects::set_items(pool, project.id, project.revision - 1, &[c]).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        projects::complete(pool, project.id, project.revision, OWNER).await,
+        Err(Error::Unusable(ids)) if ids == vec![c, b, a]
+    ));
+    assert!(matches!(
+        projects::load_export(pool, project.id).await,
+        Err(Error::Unusable(ids)) if ids == vec![c, b, a]
+    ));
+    for wanted in [vec![b, a, d], vec![a, d], vec![d], vec![]] {
+        project = projects::set_items(pool, project.id, project.revision, &wanted)
+            .await
+            .expect("remove one blocked clip");
+    }
+    assert!(matches!(
+        projects::set_items(pool, project.id, project.revision, &[a]).await,
+        Err(Error::Unusable(ids)) if ids == vec![a]
+    ));
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn a_completed_project_with_two_blocked_clips_can_be_cleared_after_reopening_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let project = projects::create(pool, GUILD, "Woche 4", None, OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, &[a, b])
+        .await
+        .expect("items");
+    let project = projects::complete(pool, project.id, project.revision, OWNER)
+        .await
+        .expect("complete");
+    reject(pool, a, "Ton fehlt").await;
+    reject(pool, b, "Ton fehlt").await;
+
+    assert!(matches!(
+        publications::create(pool, project.id, project.revision, "final/1.mp4", OWNER).await,
+        Err(Error::Unusable(ids)) if ids == vec![a, b]
+    ));
+    assert!(matches!(
+        projects::set_items(pool, project.id, project.revision, &[b]).await,
+        Err(Error::Conflict)
+    ));
+    let project = projects::reopen(pool, project.id, project.revision, OWNER)
+        .await
+        .expect("reopen");
+    let project = projects::set_items(pool, project.id, project.revision, &[b])
+        .await
+        .expect("remove first");
+    projects::set_items(pool, project.id, project.revision, &[])
+        .await
+        .expect("remove last");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
 async fn export_layout_contract() {
     let db = db().await;
     let pool = db.pool();
