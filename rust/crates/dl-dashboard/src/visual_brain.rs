@@ -261,26 +261,34 @@ mod knowledge_status_tests {
     }
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 #[derive(Default, Deserialize)]
 struct Metadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     doc_group: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     stand: String,
 }
 
 #[derive(Deserialize)]
 struct RawNode {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_location: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     metadata: Metadata,
 }
 
@@ -288,9 +296,9 @@ struct RawNode {
 struct Link {
     source: String,
     target: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     relation: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     confidence: String,
 }
 
@@ -919,6 +927,51 @@ mod tests {
                 .evidence_links,
             1600
         );
+    }
+
+    fn load_value(value: &serde_json::Value) -> Result<Bytes, GraphError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        std::fs::write(&path, value.to_string()).unwrap();
+        load_graph(&path, SystemTime::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn null_in_der_graphdatei_zaehlt_wie_ein_fehlendes_feld() {
+        let with_null = json!({
+            "nodes": [
+                {"id":"doc", "metadata":{"kind":"corpus", "doc_group":null, "stand":null}},
+                {"id":"code", "label":null, "source_file":null, "source_location":null, "metadata":null},
+                {"id":"neighbor", "metadata":{"kind":null}}
+            ],
+            "links": [
+                {"source":"doc", "target":"code", "relation":"documents", "confidence":null},
+                {"source":"code", "target":"neighbor", "relation":null}
+            ]
+        });
+        let without = json!({
+            "nodes": [
+                {"id":"doc", "metadata":{"kind":"corpus"}},
+                {"id":"code"},
+                {"id":"neighbor"}
+            ],
+            "links": [
+                {"source":"doc", "target":"code", "relation":"documents"},
+                {"source":"code", "target":"neighbor"}
+            ]
+        });
+        assert_eq!(
+            load_value(&with_null).unwrap(),
+            load_value(&without).unwrap()
+        );
+        for pointer in ["/nodes/1/id", "/links/0/source", "/links/0/target"] {
+            let mut broken = without.clone();
+            *broken.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+            assert!(
+                load_value(&broken).is_err(),
+                "{pointer} muss Pflicht bleiben"
+            );
+        }
     }
 
     #[tokio::test]

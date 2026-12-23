@@ -134,7 +134,10 @@ impl super::steam::SteamBotClient {
             .token
             .as_deref()
             .filter(|value| !value.is_empty())
-            .ok_or(Error::Unavailable)?;
+            .ok_or_else(|| {
+                tracing::warn!(cause = "token_missing", "Steam-Anfrage ohne internen Token");
+                Error::Unavailable
+            })?;
         let url = format!("{}/internal/config", self.base_url);
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -153,7 +156,15 @@ impl super::steam::SteamBotClient {
             200 => {}
             409 => return Err(Error::Conflict),
             400 | 422 => return Err(Error::Invalid),
-            401 | 403 | 503 => return Err(Error::Unavailable),
+            status @ (401 | 403) => {
+                tracing::warn!(
+                    cause = "token_rejected",
+                    status,
+                    "Steam-Dienst lehnt den internen Token ab"
+                );
+                return Err(Error::Unavailable);
+            }
+            503 => return Err(Error::Unavailable),
             _ => return Err(Error::Upstream),
         }
         // Den Dienstvertrag neu serialisieren, niemals beliebige Upstreamfelder
