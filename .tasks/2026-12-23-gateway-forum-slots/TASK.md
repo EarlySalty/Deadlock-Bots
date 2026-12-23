@@ -19,7 +19,7 @@ The gateway's own loader accepts the config, both slots have exactly one target 
 | Setting | Value | Reason |
 |---|---|---|
 | `max_tokens` | 20000 | Thinking counts toward it. The official SDKs refuse non-streaming calls above 21,333, and the gateway does not stream. |
-| `timeout_ms` | 600000 | Ten minutes, the documented limit for non-streaming calls. |
+| `timeout_ms` | 600000 | Ten minutes. The official docs recommend streaming or batches above that, and the SDKs check for it. |
 | `request_timeout_ms` | 610000 | The slot timeout fires first and is reported as a timeout, which is not retried. |
 | `queue_timeout_ms` | 300000 | Applies per attempt. |
 | `deadline_ms` | 1805000 | Two attempts with queue and call, plus one backoff. |
@@ -35,3 +35,22 @@ The gateway's own loader accepts the config, both slots have exactly one target 
 - Same pattern elsewhere: the ledger also writes no tokens when a 200 reply has an unknown content block or stop reason. `claude_plan`, `antigravity_plan` and `chat_backend` build their stop reason locally in `emulation::decision` and cannot report an upstream truncation. Both are outside this change. `codex_plan` uses the same parser and is fixed with it.
 
 Routing and HTTP status stay as before (502, fallback allowed). The error JSON gained `stop_reason`, `model` and `usage`.
+
+## Notes for the caller
+
+- Send header `x-dl-ai-slot` with the slot name and `output_schema` in the body. Both models reject a forced `tool_choice`.
+- Use the output only at `stop_reason = "end_turn"` and read the last text block. `max_tokens` means truncated; thinking counts toward the limit.
+- Success: `model`, `stop_reason`, `usage`. All-zero `usage` means the provider reported none.
+- HTTP 502 with `error.stop_reason`: billed but unusable, with `error.model` and `error.usage`. The gateway does not retry it. `schema_enforcement_failed` can succeed on resend, `refusal` usually repeats.
+- Keep at most 4 calls in flight over both slots. More calls queue and end after 5 minutes as 529 `busy: queue_timeout`.
+- A call can take up to about 30 minutes including queue and retry. The client timeout has to cover that, or the caller sets `x-dl-ai-timeout-ms`.
+- The API key is shared with Brain answers and moderation, so upstream rate limits are shared too. HTTP 429 is passed on without a retry.
+
+## Checks
+
+- `cargo-slot test -p dl-ai -p dl-ai-gateway`: 224 and 12 passed, 2 ignored.
+- `cargo-slot clippy -p dl-ai -p dl-ai-gateway --all-targets --no-deps -- -D warnings`: green. The workspace run stops at an existing `result_large_err` in `dl-discord/src/gateway.rs`.
+- `cargo-slot build --workspace --exclude dl-knowledge`: green. `dl-knowledge` needs OpenSSL headers that the build machine lacks.
+- `cargo fmt --all -- --check`: red on files outside this change, none of the changed files.
+- `--check-config` on the repo config: `config ok: 9 slots`.
+- Not checked: a real API call, because this task allows no paid calls. Opus 5.6 needs 30-day data retention on the organization, otherwise it answers 400.
