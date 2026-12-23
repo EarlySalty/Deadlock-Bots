@@ -510,21 +510,6 @@
             border-top: 1px solid var(--line);
             padding-top: 0.5rem;
         }
-        details.directory {
-            border-top: 1px solid var(--line);
-        }
-        details.directory > summary {
-            list-style: none;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            cursor: pointer;
-            font-weight: 600;
-        }
-        details.directory > summary::-webkit-details-marker {
-            display: none;
-        }
         summary {
             display: flex;
             align-items: center;
@@ -533,6 +518,28 @@
             color: var(--parchment);
             font-weight: 700;
             min-height: 44px;
+            list-style: none;
+        }
+        summary::-webkit-details-marker {
+            display: none;
+        }
+        summary::before {
+            content: '';
+            flex: none;
+            width: 0.45em;
+            height: 0.45em;
+            margin: 0 0.15em;
+            border-right: 2px solid currentColor;
+            border-bottom: 2px solid currentColor;
+            transform: rotate(-45deg);
+        }
+        details[open] > summary::before {
+            transform: rotate(45deg);
+        }
+        @media (prefers-reduced-motion: no-preference) {
+            summary::before {
+                transition: transform var(--dur) var(--ease);
+            }
         }
         details[open] > summary {
             margin-bottom: 0.75rem;
@@ -5101,7 +5108,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     function reactionRoleChannel(mapping) {
-        return mapping.source_channel_name ? `#${mapping.source_channel_name}` : 'Unbekannter Kanal';
+        return mapping.source_channel_name ? `#${mapping.source_channel_name}` : unknownLabel('Unbekannter Kanal', mapping.source_channel_id);
+    }
+
+    function reactionRoleName(mapping) {
+        return mapping.role_name || unknownLabel('Unbekannte Rolle', mapping.role_id);
     }
 
     function reactionRoleDeleteQuestion(id) {
@@ -5113,7 +5124,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             `Kanal: ${reactionRoleChannel(mapping)}`,
             `Nachrichten-ID: ${mapping.message_id || 'unbekannt'}`,
             `Emoji: ${mapping.emoji || 'unbekannt'}`,
-            `Rolle: ${mapping.role_name || 'Unbekannte Rolle'}`,
+            `Rolle: ${reactionRoleName(mapping)}`,
         ].join('\n');
     }
 
@@ -5142,7 +5153,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const values = [
                 reactionRoleChannel(mapping),
                 mapping.emoji || '',
-                mapping.role_name || 'Unbekannte Rolle',
+                reactionRoleName(mapping),
                 mapping.dm_enabled ? 'an' : 'aus',
                 mapping.remove_on_unreact ? 'ja' : 'nein',
                 reactionRoleStatus(mapping),
@@ -6415,7 +6426,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     const row = document.createElement('div');
                     row.className = 'scrim-request-missing';
                     const names = missing
-                        .map((member) => member.display_name || 'Unbekanntes Mitglied')
+                        .map((member) => member.display_name || unknownLabel('Unbekanntes Mitglied', member.participant_id))
                         .join(', ');
                     const label = document.createElement('span');
                     label.textContent = `${team.team_name}: offen bei ${names}`;
@@ -6489,7 +6500,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     const flags = [scrimRoleLabel(member.role), member.is_captain ? 'Kapitän' : '', member.is_bench ? 'Ersatz' : '']
                         .filter(Boolean)
                         .join(', ');
-                    li.textContent = `${member.display_name || 'Unbekanntes Mitglied'}${flags ? ` (${flags})` : ''}`;
+                    li.textContent = `${member.display_name || unknownLabel('Unbekanntes Mitglied', member.participant_id)}${flags ? ` (${flags})` : ''}`;
                     list.appendChild(li);
                 });
             }
@@ -7548,7 +7559,7 @@ function renderVoiceRecentSessions(data) {
         duration.textContent = formatSeconds(session.duration_seconds);
 
         const channel = document.createElement('td');
-        channel.textContent = session.channel_name || 'Unbekannter Kanal';
+        channel.textContent = session.channel_name || unknownLabel('Unbekannter Kanal', session.channel_id);
         if (session.started_at) {
             const startMeta = document.createElement('div');
             startMeta.className = 'stat-sub';
@@ -8398,6 +8409,17 @@ function buildLeaveSurveyImageUrl(token, filename) {
 const LEAVE_GROUPS = { A: 'Nur kurz da', B: 'Länger aktiv', C: 'Wenig aktiv' };
 const LEAVE_DELIVERY = { unknown: 'Unbekannt', sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen' };
 
+const LEAVE_WEB_QUESTIONS = new Map([
+    ['a1', 'Was genau ist beim Beitreten oder Einrichten schiefgelaufen?'],
+    ['a2', 'Was hättest du dir anders gewünscht?'],
+    ['b1', 'Was hat letztlich dazu geführt, dass du gegangen bist?'],
+    ['b2', 'Was hätte dich gehalten?'],
+    ['b3', 'Gab es einen konkreten Auslöser?'],
+    ['c1', 'Was hat dir auf dem Server gefehlt?'],
+    ['c2', 'Was hätte ihn für dich interessanter gemacht?'],
+    ['extra', 'Sonst noch etwas?'],
+]);
+
 const LEAVE_REASONS = {
     unknown: 'Kein Grund angegeben',
     onboarding_failed: 'Verifizierung hat nicht geklappt',
@@ -8535,7 +8557,7 @@ function renderLeaveSurveys(data) {
             const tr = document.createElement('tr');
 
             const userTd = document.createElement('td');
-            userTd.textContent = row.display_name || 'Mitglied ohne gespeicherten Namen';
+            userTd.textContent = row.display_name || unknownLabel('Mitglied ohne gespeicherten Namen', row.user_id);
 
             const bucketTd = document.createElement('td');
             bucketTd.textContent = LEAVE_GROUPS[row.user_bucket] || unknownLabel('Unbekannte Gruppe', row.user_bucket);
@@ -8561,7 +8583,7 @@ function renderLeaveSurveys(data) {
                 list.className = 'leave-survey-answer-list';
                 answers.forEach(([key, value]) => {
                     const li = document.createElement('li');
-                    li.textContent = `${/^[a-z0-9_.:-]+$/.test(key) ? 'Antwort' : key}: ${formatLeaveSurveyAnswerValue(value)}`;
+                    li.textContent = `${LEAVE_WEB_QUESTIONS.get(key) ?? unknownLabel('Antwort', key)}: ${formatLeaveSurveyAnswerValue(value)}`;
                     list.appendChild(li);
                 });
                 answersBlock.appendChild(title);
@@ -8687,7 +8709,7 @@ let coNetworkShown = '';
 function renderCoNetwork(data) {
     const nodes = Array.isArray(data?.nodes) ? data.nodes : [];
     const links = Array.isArray(data?.links) ? [...data.links].sort((a,b) => safeNumber(b.shared_seconds) - safeNumber(a.shared_seconds)) : [];
-    const names = new Map(nodes.map(node => [String(node.id), node.name || 'Mitglied ohne gespeicherten Namen']));
+    const names = new Map(nodes.map(node => [String(node.id), node.name || unknownLabel('Mitglied ohne gespeicherten Namen', node.id)]));
     const meta = data?.meta || {};
     coNetworkMeta.textContent = `${links.length.toLocaleString('de-DE')} Verbindungen · letzte ${meta.range_days || 30} Tage`;
     coNetworkGenerated.textContent = 'Stand: ' + formatTimestamp(meta.generated_at);
@@ -8705,7 +8727,7 @@ function renderCoNetwork(data) {
         [link.source, link.target].forEach((id, side) => {
             if (side) { const divider = document.createElement('span'); divider.textContent = ' & '; divider.className = 'voice-meta'; people.appendChild(divider); }
             const button = document.createElement('button'); button.type = 'button'; button.className = 'member-link';
-            button.textContent = names.get(String(id)) || 'Mitglied ohne gespeicherten Namen';
+            button.textContent = names.get(String(id)) || unknownLabel('Mitglied ohne gespeicherten Namen', id);
             button.title = 'Voice-Verlauf öffnen';
             button.addEventListener('click', () => { selectVoiceMember({user_id: String(id), display_name: names.get(String(id))}); document.querySelector('[data-tab="activity"] .voice-columns').scrollIntoView({behavior: 'smooth', block: 'start'}); });
             people.appendChild(button);
@@ -9396,9 +9418,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             const text = String(value ?? '').trim();
             if (LEDGER_REASONS.has(text)) return LEDGER_REASONS.get(text);
             if (text.startsWith('llm:')) return text.slice(4).trim() || 'Ohne Begründung';
-            if (text.startsWith('anchor:')) return 'Anlass gefunden';
+            if (text.startsWith('anchor:')) return unknownLabel('Anlass gefunden', text);
             const [, prefix] = text.match(/^([a-z0-9_.]+):/i) ?? [];
-            if (prefix) return LEDGER_PREFIXES.get(prefix) ?? unknownLabel('Technischer Fehler', prefix);
+            if (prefix) return unknownLabel(LEDGER_PREFIXES.get(prefix) ?? 'Technischer Fehler', text);
             if (/^[a-z0-9_.=;-]*$/.test(text)) return text ? unknownLabel('Unbekannter Grund', text) : 'Ohne Begründung';
             return text;
         }

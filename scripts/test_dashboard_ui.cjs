@@ -1505,6 +1505,52 @@ async function checkStaleAnswers() {
     assert.deepEqual(page.errors, [], 'stale answers: no script errors');
     page.dom.window.close();
 }
+function pseudoDeclarations(rules, element, pseudo) {
+    const merged = {};
+    for (const rule of rules) {
+        const hit = rule.selectorText.split(',').map(part => part.trim()).some(part => {
+            if (pseudo ? !part.endsWith(pseudo) : part.includes('::')) return false;
+            const base = pseudo ? part.slice(0, -pseudo.length) : part;
+            try { return element.matches(base); } catch { return false; }
+        });
+        if (hit) for (const name of rule.style) merged[name] = rule.style.getPropertyValue(name);
+    }
+    return merged;
+}
+function assertDisclosureMark(rules, summary, label) {
+    const details = summary.parentElement;
+    const was = details.open;
+    const marks = [false, true].map(open => { details.open = open; return pseudoDeclarations(rules, summary, '::before'); });
+    details.open = was;
+    for (const mark of marks) {
+        assert.ok(mark.content && mark.content !== 'none', label + ': has a disclosure mark');
+        assert.ok(mark.width && mark.height && mark['border-right-style'] === 'solid' && mark['border-bottom-style'] === 'solid' && mark.display !== 'none', label + ': the mark is drawn');
+    }
+    assert.deepEqual(marks.map(mark => mark.transform), ['rotate(-45deg)', 'rotate(45deg)'], label + ': the mark points right when closed and down when open');
+    assert.equal(pseudoDeclarations(rules, summary, '')['list-style-type'], 'none', label + ': no second mark');
+}
+const WEB_ANSWERS = '{"b2":"MrkGehalten","extra":"MrkExtra","Freies Feld":"MrkEins","q_neu":"MrkZwei","constructor":"MrkDrei","__proto__":"MrkVier"}';
+async function checkDisclosureAndAnswers() {
+    const data = fullPageData();
+    data.scrims.lagebilder[0].timeline = [{id:1,generated_at:1788850000,source:'ai',text:'MrkVerlauf',evidences:[]}];
+    const surveys = richPayload('/api/leave-surveys');
+    surveys.recent[0].web_payload = {answers: JSON.parse(WEB_ANSWERS)};
+    const page = openDelivered({data, bodies:{'/api/leave-surveys': surveys, '/api/scrims': data.scrims}});
+    const {document} = page.dom.window;
+    await settled(page);
+    for (const button of [...document.querySelectorAll('.tab-btn[data-tab]')]) { button.click(); await settled(page); }
+    const problems = [];
+    const check = assertion => { try { assertion(); } catch (error) { problems.push(error.message.split('\n')[0]); } };
+    const rules = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules]).filter(rule => rule.selectorText);
+    const summaries = [...document.querySelectorAll('summary')];
+    for (const [built, selector] of [['match controls', '.scrim-match-controls > summary'], ['timeline', '.scrim-lagebild-timeline-item > summary'], ['settings group', '.settings-group > summary'], ['settings diff', '.settings-diff > summary']]) check(() => assert.ok(document.querySelector(selector), 'the fixture renders the ' + built));
+    for (const summary of summaries) check(() => assertDisclosureMark(rules, summary, 'summary "' + summary.textContent.trim() + '"'));
+    check(() => assert.deepEqual([...document.querySelectorAll('.leave-survey-answer-list li')].map(item => item.textContent), [
+        'Was hätte dich gehalten?: MrkGehalten', 'Sonst noch etwas?: MrkExtra', 'Antwort 1: MrkEins', 'Antwort 2: MrkZwei', 'Antwort 3: MrkDrei', 'Antwort 4: MrkVier',
+    ], 'every web answer names its question or stays apart'));
+    assert.deepEqual(problems, []);
+    page.dom.window.close();
+}
 async function checkWording() {
     const page = loadPage();
     await wait(50);
@@ -1782,6 +1828,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkServerLink();
     await checkStaleAnswers();
     await checkWording();
+    await checkDisclosureAndAnswers();
     const tabCount = await sweepEveryView();
     console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb is covered by the settled-opening check) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     assert.equal(await typedInput, 0, 'the typed input check passes');
