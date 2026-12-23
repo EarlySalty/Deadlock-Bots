@@ -80,8 +80,8 @@ struct Inner {
     login_states: Mutex<HashMap<String, LoginState>>,
     /// Per-IP-Zeitstempel für die Callback-Ratenbegrenzung.
     rate: Mutex<HashMap<String, Vec<f64>>>,
-    /// 30-Sekunden-Cache der öffentlichen Guild-Stats (Wert, Zeitpunkt).
-    guild_stats_cache: Mutex<Option<(Value, f64)>>,
+    broker_http: Option<reqwest::Client>,
+    guild_stats_cache: Mutex<HashMap<Option<i64>, (Value, f64)>>,
     /// Laufstatus des asynchronen `dl-repostats`-Collectors.
     repo_refresh: Arc<tokio::sync::Mutex<crate::repo_activity::RepoRefreshState>>,
     agent_rejections: crate::agent_access::RejectionAggregator,
@@ -167,7 +167,8 @@ impl DashboardApp {
                 lagebild_enabled,
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
-                guild_stats_cache: Mutex::new(None),
+                broker_http: crate::public::broker_client(),
+                guild_stats_cache: Mutex::new(HashMap::new()),
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),
@@ -242,26 +243,25 @@ impl DashboardApp {
         &self.cfg().broker_base
     }
 
-    /// Frischer (≤30 s) Guild-Stats-Cache-Wert, sonst `None`.
-    pub(crate) fn guild_stats_cached(&self, now: f64) -> Option<Value> {
-        let guard = self
-            .inner
-            .guild_stats_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some((value, ts)) if now - *ts < 30.0 => Some(value.clone()),
-            _ => None,
-        }
+    pub(crate) fn broker_http(&self) -> Option<&reqwest::Client> {
+        self.inner.broker_http.as_ref()
     }
 
-    pub(crate) fn set_guild_stats_cache(&self, value: Value, now: f64) {
-        let mut guard = self
-            .inner
+    pub(crate) fn guild_stats_known(&self, guild: Option<i64>) -> Option<(Value, f64)> {
+        self.inner
             .guild_stats_cache
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *guard = Some((value, now));
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&guild)
+            .cloned()
+    }
+
+    pub(crate) fn set_guild_stats_cache(&self, guild: Option<i64>, value: Value, now: f64) {
+        self.inner
+            .guild_stats_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(guild, (value, now));
     }
 
     /// Auth-Gate für lesende `/api`-Routen: ohne erzwungene Auth offen, sonst
@@ -3657,6 +3657,84 @@ mod tests {
         assert_eq!(part_names(&page_data_of(&html)), ["server_stats"]);
     }
 
+    async fn server_stats_body(router: &Router, session_id: &str) -> Value {
+        let mut request = loopback_get("/api/server-stats");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+        );
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_string(response).await).expect("json")
+    }
+
+    #[tokio::test]
+    async fn the_page_answer_never_calls_the_broker() {
+        let broker = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("broker");
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.broker_base = format!("http://{}", broker.local_addr().expect("address"));
+        let (_dir, _db, app) = test_app(cfg).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        let started = std::time::Instant::now();
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let data = page_data_of(&html);
+        assert!(data["server_stats"]["member_events"].is_object());
+        assert!(data["server_stats"]["member_sources_30d"]
+            .get("public_links")
+            .is_none());
+        let called = tokio::time::timeout(std::time::Duration::from_millis(300), broker.accept());
+        assert!(called.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_server_link_comes_from_memory_and_survives_a_failed_refresh() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app.clone());
+
+        let body = server_stats_body(&router, &session_id).await;
+        assert!(body["member_sources_30d"].get("public_links").is_none());
+
+        let broker_answer =
+            json!({"found": true, "guild_id": "1", "name": "DDC", "vanity_url_code": "ddc"});
+        app.set_guild_stats_cache(None, broker_answer, 0.0);
+        let body = server_stats_body(&router, &session_id).await;
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        for stats in [&body, &page_data_of(&html)["server_stats"]] {
+            assert_eq!(
+                stats["member_sources_30d"]["public_links"][0]["url"],
+                "https://discord.gg/ddc"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_vanity_code_is_a_known_empty_link_list() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("broker");
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.broker_base = format!("http://{}", listener.local_addr().expect("address"));
+        let broker = Router::new().route(
+            "/internal/master/v1/discord/guild-stats",
+            axum::routing::get(|| async {
+                axum::Json(json!({"found": true, "guild_id": "1", "vanity_url_code": null}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, broker).await });
+        let (_dir, _db, app) = test_app(cfg).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        let body = server_stats_body(&router, &session_id).await;
+        assert_eq!(body["member_sources_30d"]["public_links"], json!([]));
+    }
+
     #[tokio::test]
     async fn a_failing_or_hanging_part_is_left_out_of_the_page() {
         let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
@@ -4077,7 +4155,8 @@ mod visual_brain_route_tests {
                 lagebild_enabled: true,
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
-                guild_stats_cache: Mutex::new(None),
+                broker_http: crate::public::broker_client(),
+                guild_stats_cache: Mutex::new(HashMap::new()),
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),

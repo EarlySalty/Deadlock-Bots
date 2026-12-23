@@ -88,16 +88,25 @@ pub async fn patch_notes(State(app): State<DashboardApp>) -> Response {
     }
 }
 
-async fn fetch_guild_stats(base: &str) -> Option<Value> {
-    let client = reqwest::Client::builder()
+const GUILD_STATS_FRESH_SECS: f64 = 30.0;
+
+pub(crate) fn broker_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .ok()?;
-    let url = format!(
+        .map_err(|err| tracing::error!(%err, "Broker-Client konnte nicht gebaut werden"))
+        .ok()
+}
+
+async fn fetch_guild_stats(app: &DashboardApp, guild: Option<i64>) -> Option<Value> {
+    let mut url = format!(
         "{}/internal/master/v1/discord/guild-stats",
-        base.trim_end_matches('/')
+        app.broker_base().trim_end_matches('/')
     );
-    let resp = client.get(&url).send().await.ok()?;
+    if let Some(guild) = guild {
+        url.push_str(&format!("?guild_id={guild}"));
+    }
+    let resp = app.broker_http()?.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -108,22 +117,31 @@ async fn fetch_guild_stats(base: &str) -> Option<Value> {
     Some(data)
 }
 
-pub async fn guild_stats(State(app): State<DashboardApp>) -> Response {
+pub(crate) async fn fresh_guild_stats(
+    app: &DashboardApp,
+    guild: Option<i64>,
+) -> Option<(Value, f64)> {
     let now = now_unix_f64();
-    if let Some(cached) = app.guild_stats_cached(now) {
-        return with_cors(cached, 200, 30);
+    if let Some(known) = app.guild_stats_known(guild) {
+        if now - known.1 < GUILD_STATS_FRESH_SECS {
+            return Some(known);
+        }
     }
-    let Some(data) = fetch_guild_stats(app.broker_base()).await else {
-        // Kein Gateway/Guild → wie das Original 503.
+    let data = fetch_guild_stats(app, guild).await?;
+    app.set_guild_stats_cache(guild, data.clone(), now);
+    Some((data, now))
+}
+
+pub async fn guild_stats(State(app): State<DashboardApp>) -> Response {
+    let Some((data, at)) = fresh_guild_stats(&app, None).await else {
         return with_cors(json!({ "error": "No guild data available" }), 503, 30);
     };
     let body = json!({
         "member_count": data.get("member_count").and_then(Value::as_u64).unwrap_or(0),
         "online_count": data.get("online_count").and_then(Value::as_u64).unwrap_or(0),
         "voice_count": data.get("voice_count").and_then(Value::as_u64).unwrap_or(0),
-        "cached_at": chrono::Utc::now().to_rfc3339(),
+        "cached_at": chrono::DateTime::from_timestamp(at as i64, 0).map(|at| at.to_rfc3339()),
     });
-    app.set_guild_stats_cache(body.clone(), now);
     with_cors(body, 200, 30)
 }
 

@@ -8,7 +8,6 @@
 //! die rückwirkende Neu-Klassifikation ist ein eigener Lauf.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -106,6 +105,7 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    crate::public::fresh_guild_stats(&app, guild).await;
     match load_server_stats(&app, guild).await {
         Ok(data) => ok_json(data),
         Err(resp) => resp,
@@ -213,10 +213,8 @@ pub(crate) async fn load_server_stats(
             ));
         }
     };
-    // Vanity-Links über die guild-stats-Broker-Bridge (statt Bot-Cache).
-    let public_links = fetch_public_links(app, guild).await;
-    if let Value::Object(ref mut m) = source {
-        m.insert("public_links".into(), json!(public_links));
+    if let (Value::Object(map), Some(links)) = (&mut source, known_public_links(app, guild)) {
+        map.insert("public_links".into(), json!(links));
     }
     payload["member_sources_30d"] = source;
     Ok(payload)
@@ -649,36 +647,13 @@ fn sort_by_count(mut entries: Vec<Value>, label_key: &str) -> Vec<Value> {
     entries
 }
 
-/// Vanity-Link der Gilde über die guild-stats-Broker-Bridge (statt Bot-Cache).
-async fn fetch_public_links(app: &DashboardApp, guild: Option<i64>) -> Vec<Value> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let mut url = format!(
-        "{}/internal/master/v1/discord/guild-stats",
-        app.broker_base().trim_end_matches('/')
-    );
-    if let Some(g) = guild {
-        url.push_str(&format!("?guild_id={g}"));
-    }
-    let Ok(resp) = client.get(&url).send().await else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(data) = resp.json::<Value>().await else {
-        return Vec::new();
-    };
+fn known_public_links(app: &DashboardApp, guild: Option<i64>) -> Option<Vec<Value>> {
+    let (data, _) = app.guild_stats_known(guild)?;
     let code = data
         .get("vanity_url_code")
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
-    match code {
+    Some(match code {
         Some(code) => vec![json!({
             "guild_id": data.get("guild_id").and_then(Value::as_str),
             "guild_name": data.get("name"),
@@ -688,7 +663,7 @@ async fn fetch_public_links(app: &DashboardApp, guild: Option<i64>) -> Vec<Value
             "url": format!("https://discord.gg/{code}"),
         })],
         None => Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]
