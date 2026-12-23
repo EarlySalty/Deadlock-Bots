@@ -3937,6 +3937,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function formOpenings(saveButton) {
         let current = 0;
         const saving = new Set();
+        const underway = new Map();
         const sync = () => { if (saveButton) saveButton.disabled = saving.has(current); };
         return {
             renew() { current += 1; sync(); },
@@ -3945,11 +3946,20 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 const mine = current;
                 return () => mine === current;
             },
-            send() {
+            latest: (id, entry) => entry && underway.has(String(id)) ? { ...entry, ...underway.get(String(id)) } : entry,
+            send(id, values) {
                 const mine = current;
                 saving.add(mine);
+                if (id !== null) underway.set(String(id), values);
                 sync();
-                return { same: () => mine === current, done: () => { saving.delete(mine); sync(); } };
+                return {
+                    same: () => mine === current,
+                    done: () => {
+                        saving.delete(mine);
+                        if (underway.get(String(id)) === values) underway.delete(String(id));
+                        sync();
+                    },
+                };
             },
         };
     }
@@ -4763,6 +4773,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             clearHeroForm();
             return;
         }
+        hero = heroForm.latest(hero.hero_id, hero);
         selectedHeroId = hero.hero_id || hero.heroId || hero.id || null;
         heroIdInput.value = hero.hero_id ?? hero.heroId ?? '';
         heroNameInput.value = hero.name || '';
@@ -4934,12 +4945,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 sync_on_save: true,
             };
             const saved = drafts.sent('deadlock-hero');
-            const send = heroForm.send();
+            const send = heroForm.send(heroId, payload);
             onScreen = () => send.same() && parseInt(heroIdInput.value, 10) === heroId;
             const res = await fetchJSON('/api/deadlock/heroes', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             }).finally(send.done);
+            deadlockHeroes = deadlockHeroes.map((item) => item.hero_id === heroId ? { ...item, ...payload } : item);
             if (onScreen()) {
                 saved();
                 selectedHeroId = res.hero?.hero_id || heroId;
@@ -5068,6 +5080,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             clearReactionRoleForm();
             return;
         }
+        mapping = reactionRoleForm.latest(mapping.id, mapping);
         selectedReactionRoleId = mapping.id || null;
         if (reactionRoleIdInput) reactionRoleIdInput.value = mapping.id || '';
         if (reactionRoleGuildIdInput) reactionRoleGuildIdInput.value = mapping.guild_id || REACTION_ROLE_DEFAULTS.guild_id;
@@ -5242,12 +5255,16 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const payload = collectReactionRolePayload();
         const entry = `Zuordnung ${payload.emoji} (Nachricht ${payload.message_id})`;
         const saved = drafts.sent('reaction-role');
-        const send = reactionRoleForm.send();
+        const { id, ...values } = payload;
+        const send = reactionRoleForm.send(id, {
+            ...values, backfill_pending: payload.backfill, source_channel_name: null, role_name: null,
+        });
         try {
             const res = await fetchJSON('/api/reaction-roles', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             }).finally(send.done);
+            if (res.mapping) reactionRoleMappings = reactionRoleMappings.map((item) => item.id === res.mapping.id ? res.mapping : item);
             if (send.same()) {
                 saved();
                 if (res.mapping) {
@@ -5672,7 +5689,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     function selectScrimPreset(presetId) {
-        const preset = (scrimDefaults.presets || []).find((item) => Number(item.id) === Number(presetId));
+        const stored = (scrimDefaults.presets || []).find((item) => Number(item.id) === Number(presetId));
+        const preset = scrimPresetForm.latest(Number(presetId), stored);
         scrimSelectedPresetId = preset ? Number(preset.id) : null;
         scrimPresetDraftName = preset ? String(preset.name || '') : '';
         scrimPresetDraftSlots = preset && Array.isArray(preset.slots)
@@ -5758,12 +5776,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const name = scrimPresetDraftName;
         const entry = `Zeitvorlage „${name}“`;
         const saved = drafts.sent('scrim-preset');
-        const send = scrimPresetForm.send();
+        const send = scrimPresetForm.send(presetId, { name, slots });
         try {
             const result = await fetchJSON(presetId === null ? '/api/scrims/slot-presets' : `/api/scrims/slot-presets/${presetId}`, {
                 method: presetId === null ? 'POST' : 'PUT',
                 body: JSON.stringify({ name, slots }),
             }).finally(send.done);
+            scrimDefaults.presets = scrimDefaults.presets.map((item) => Number(item.id) === presetId ? { ...item, name, slots } : item);
             if (send.same()) {
                 saved();
                 scrimSelectedPresetId = Number(result.preset.id);

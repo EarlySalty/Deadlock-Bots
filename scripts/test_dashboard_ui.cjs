@@ -858,6 +858,7 @@ const LATE_FORMS = {
             put(page, 'reaction-role-role-id', ID_B);
             put(page, 'reaction-role-emoji', label);
         },
+        other(page) { put(page, 'reaction-role-dm-text', 'MrkText'); },
     },
     hero: {
         tab:'deadlock', collection:'/api/deadlock/heroes', ids:[7, 8, 21, 22],
@@ -881,6 +882,7 @@ const LATE_FORMS = {
             put(page, 'deadlock-hero-id', String(20 + number));
             put(page, 'deadlock-hero-name', label);
         },
+        other(page) { put(page, 'deadlock-hero-target-build-name-override', 'MrkZiel'); },
     },
     preset: {
         tab:'scrims', collection:'/api/scrims/slot-presets', list_path:'/api/scrims/match-requests/defaults', ids:[5, 6, 7, 8], next:7, seed:[5, 6],
@@ -902,6 +904,11 @@ const LATE_FORMS = {
             select.dispatchEvent(new page.dom.window.Event('change', {bubbles:true}));
         },
         fresh(page, label) { put(page, 'scrim-preset-name', label); },
+        other(page) {
+            const field = page.dom.window.document.querySelector('#scrim-preset-slots input[type="time"]');
+            field.value = '17:15';
+            field.dispatchEvent(new page.dom.window.Event('input', {bubbles:true}));
+        },
     },
 };
 function put(page, id, value) {
@@ -1029,6 +1036,22 @@ const LATE_CASES = {
         await ui.create(); await ui.fresh('Neu1', 1); ui.hold(); await ui.save(); await ui.save();
         await ui.release();
         assert.deepEqual(ui.stored(), ['MrkA', 'MrkB', 'Neu1']);
+    },
+    async 'save A, reopen A, change another field, answer, save'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.open('MrkA');
+        assert.equal(ui.shown(), 'A2', 'the reopened entry shows what is being saved');
+        ui.form.other(ui.page); await settled(ui.page);
+        await ui.release(); await ui.save();
+        assert.deepEqual(ui.stored(), ['A2', 'MrkB']);
+    },
+    async 'save A, reopen A, answer fails'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.open('MrkB'); await ui.open('MrkA');
+        await ui.release(true);
+        assert.match(ui.$(ui.form.message).textContent, /A2/, 'the failure names the entry that was sent');
+        await ui.open('MrkB'); await ui.open('MrkA');
+        assert.equal(ui.shown(), 'MrkA', 'a failed save leaves the stored values');
     },
     async 'undo a field while its save runs'(ui) {
         await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
