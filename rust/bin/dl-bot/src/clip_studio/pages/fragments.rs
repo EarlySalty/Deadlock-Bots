@@ -54,8 +54,19 @@ pub fn source_label(kind: &str) -> &'static str {
     }
 }
 
-pub fn publication_label(state: &str) -> &'static str {
-    match PublicationState::parse(state) {
+fn is_discarded(publication: &Publication) -> bool {
+    publication.failure_reason.as_deref() == Some(failure_code::DISCARDED)
+        && matches!(
+            PublicationState::parse(&publication.state),
+            Some(PublicationState::Failed | PublicationState::Cleaned)
+        )
+}
+
+fn publication_label(publication: &Publication) -> &'static str {
+    if is_discarded(publication) {
+        return "Verworfen";
+    }
+    match PublicationState::parse(&publication.state) {
         Some(PublicationState::Uploading) => "Wird zu YouTube hochgeladen",
         Some(PublicationState::Private) => "Privat auf YouTube, noch nicht geplant",
         Some(PublicationState::Scheduled) => "Geplant",
@@ -362,7 +373,7 @@ fn publication_hint(state: PublicationState) -> Option<&'static str> {
 fn publication_dates(publication: &Publication, state: Option<PublicationState>) -> Markup {
     let planned = publication
         .publish_at
-        .filter(|_| state != Some(PublicationState::Private));
+        .filter(|_| state != Some(PublicationState::Private) && !is_discarded(publication));
     let dates = [
         ("Upload gestartet", Some(publication.created_at)),
         ("Geplant für", planned),
@@ -414,7 +425,7 @@ pub fn publication_status(publication: &Publication, blocker: Option<&Blocker>) 
     let state = PublicationState::parse(&publication.state);
     html! {
         section class="ccs-panel" {
-            h2 { (publication_label(&publication.state)) }
+            h2 { (publication_label(publication)) }
             @if let Some(blocker) = blocker {
                 (blocker_notice(blocker, state))
             } @else {
@@ -429,7 +440,7 @@ pub fn publication_status(publication: &Publication, blocker: Option<&Blocker>) 
                     @if state == Some(PublicationState::Public) {
                         a class="ccs-btn ccs-btn-primary" href=(path(&format!("/abstimmung/{}", publication.id))) { "Zur Abstimmung" }
                     }
-                    @if let Some(video_id) = publication.video_id.as_deref().filter(|_| state != Some(PublicationState::Cleaned)) {
+                    @if let Some(video_id) = publication.video_id.as_deref().filter(|_| state != Some(PublicationState::Cleaned) && !is_discarded(publication)) {
                         a class="ccs-btn" href={ "https://www.youtube.com/watch?v=" (video_id) } rel="noopener noreferrer" target="_blank" { "Auf YouTube ansehen" }
                     }
                 }
@@ -575,6 +586,15 @@ mod tests {
         }
         let gone = publication_status(&publication(PublicationState::Cleaned), None).into_string();
         assert!(!gone.contains("youtube.com"));
+        for state in [PublicationState::Failed, PublicationState::Cleaned] {
+            let mut discarded = publication(state);
+            discarded.failure_reason = Some(failure_code::DISCARDED.into());
+            discarded.publish_at = Some(chrono::Utc::now());
+            let markup = publication_status(&discarded, None).into_string();
+            assert!(markup.contains(">Verworfen<"), "{state:?}");
+            assert!(!markup.contains("youtube.com"), "{state:?}");
+            assert!(!markup.contains("Geplant für"), "{state:?}");
+        }
     }
 
     fn text(code: &str, source: &str) -> String {

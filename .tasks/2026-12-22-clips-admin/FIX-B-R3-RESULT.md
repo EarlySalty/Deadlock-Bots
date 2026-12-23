@@ -60,3 +60,14 @@ in the same transaction. Commits `577715d41`, `e9a29f3fd`, `9c124e86f` and one t
 3. clippy with `-D warnings` stops in crates this fix does not touch.
 4. A new upload with YouTube publishing enabled was not run in the preview.
 5. This worker ran on Sonnet, which the global rules exclude.
+
+## Browser check after `c02b6aef7`
+
+Throwaway preview on ionos, sample data, deletion and discard states simulated there.
+
+- Read at 1280 and 390 px: projects 2 and 6 with their publish pages, clip 22 (rejected), studio overview; at 390 px also project 4.
+- Flow by real clicks: discard, reopen, load the package, "Abschließen" available again.
+- Found and fixed: a discarded video was headed "Fehlgeschlagen", linked to the deleted YouTube video and still showed its
+  planned date. It now reads "Verworfen" without link and date.
+- Found and fixed: between 1100 and 1280 px the user name slipped below the logo. Measured afterwards at 1000, 1180, 1279,
+  1280, 1300 and 1440 px for owner, moderator, cutter and member: no overlap, no horizontal scrolling.

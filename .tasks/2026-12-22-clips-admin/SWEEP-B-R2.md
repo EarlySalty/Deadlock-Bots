@@ -102,5 +102,6 @@ Pattern: every fixed text shown for a state that has several causes (`Kein `, `.
 | `thumb` (queue, clip card, project items, own clips) | fixed in round three, same helper |
 | `ccs.js` `dropVideo` | exempt, says that the video cannot be loaded right now, which is true for every cause |
 | Reopen message | fixed in round three, derived from the state after reopening |
+| `publication_status` for a discarded video | fixed after the round three browser check: heading "Verworfen" instead of "Fehlgeschlagen", no YouTube link, no "Geplant für" |
 | Schedule failure | fixed in round three, only blocked clips refresh the row, other errors keep their own text |
 | Other success messages in `api.rs` | exempt, each names only the action that was done |

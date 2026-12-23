@@ -2121,16 +2121,21 @@
   }
 }
 
-@media (min-width: 1100px) {
+@media (min-width: 1280px) {
+  .ccs-top-inner {
+    flex-wrap: nowrap;
+  }
+
   .ccs-nav {
     order: 0;
     width: auto;
-    flex: 1 1 auto;
+    flex: 1 0 auto;
     justify-content: center;
   }
 
   .ccs-who {
     margin-left: 0;
+    min-width: 0;
   }
 }
 
