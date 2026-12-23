@@ -83,6 +83,9 @@ pub async fn create(
     if !unusable.is_empty() {
         return Err(Error::Unusable(unusable));
     }
+    if !find_outdated(&mut tx, project_id).await?.is_empty() {
+        return Err(Error::OutdatedCut);
+    }
     let bindings: Vec<Binding> = current.into_iter().map(|(row, _)| row).collect();
     let sql = format!(
         "INSERT INTO clip_studio.publications (project_id, final_path, content_hash)
@@ -232,17 +235,36 @@ pub async fn blocker(pool: &PgPool, publication: &Publication) -> Result<Option<
     find_blocker(&mut tx, publication.id).await
 }
 
-pub async fn deleted_clips(pool: &PgPool, id: i64) -> Result<Vec<BlockedClip>> {
+pub async fn outdated_clips(pool: &PgPool, project_id: i64) -> Result<Vec<BlockedClip>> {
     let mut tx = pool.begin().await?;
+    find_outdated(&mut tx, project_id).await
+}
+
+async fn find_outdated(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: i64,
+) -> Result<Vec<BlockedClip>> {
+    let publication: Option<i64> = sqlx::query_scalar(
+        "SELECT p.id FROM clip_studio.publications p
+           JOIN clip_studio.projects j ON j.id = p.project_id
+          WHERE p.project_id = $1 AND j.completed_at <= p.created_at
+          ORDER BY p.id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(id) = publication else {
+        return Ok(Vec::new());
+    };
     let positions: Vec<i32> = sqlx::query_scalar(
         "SELECT i.position FROM clip_studio.publication_items i
           WHERE i.publication_id = $1
             AND NOT EXISTS (SELECT 1 FROM clip_studio.clips c WHERE c.id = i.clip_id)",
     )
     .bind(id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    publication_clips(&mut tx, id, &positions).await
+    publication_clips(tx, id, &positions).await
 }
 
 pub async fn regate(pool: &PgPool, id: i64) -> Result<()> {

@@ -357,6 +357,9 @@ impl From<dl_clip_studio::Error> for Fail {
                 StatusCode::FORBIDDEN,
                 "Ohne gültige Zustimmung kann der Clip nicht verwendet werden.",
             ),
+            E::OutdatedCut => Self::stale(
+                "In diesem Video steckt ein Clip, der inzwischen gelöscht wurde. Öffne das Projekt wieder, schneide neu und lade dann hoch.",
+            ),
             E::StillPublishable => Self::stale(
                 "Dieses Video kann noch veröffentlicht werden. Verwerfen geht erst, wenn das nicht mehr möglich ist.",
             ),

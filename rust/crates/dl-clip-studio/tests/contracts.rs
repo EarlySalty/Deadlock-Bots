@@ -849,11 +849,15 @@ async fn a_publication_of_a_deleted_clip_can_be_discarded_and_rebuilt_contract()
     publications::discard(pool, id, rev, OWNER)
         .await
         .expect("discard");
-    let gone = publications::deleted_clips(pool, id)
+    let gone = publications::outdated_clips(pool, project)
         .await
-        .expect("deleted");
+        .expect("outdated");
     assert_eq!(gone.len(), 1);
     let (row, _) = projects::get(pool, project).await.expect("project");
+    assert!(matches!(
+        publications::create(pool, row.id, row.revision, "final/old.mp4", OWNER).await,
+        Err(Error::OutdatedCut)
+    ));
     let row = projects::reopen(pool, row.id, row.revision, OWNER)
         .await
         .expect("reopen");

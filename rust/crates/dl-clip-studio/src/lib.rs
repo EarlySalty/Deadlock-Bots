@@ -29,6 +29,8 @@ pub enum Error {
     Unusable(Vec<i64>),
     #[error("publication can still be published")]
     StillPublishable,
+    #[error("cut contains a deleted clip")]
+    OutdatedCut,
     #[error("subject tag keys unavailable")]
     Keys,
     #[error("database: {0}")]

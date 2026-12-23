@@ -50,13 +50,10 @@ pub async fn standing(
     if let Some(blocker) = publications::blocker(&studio.pool, publication).await? {
         return Ok(Standing::Stuck(blocker));
     }
-    let same_cut = project
-        .completed_at
-        .is_some_and(|completed| completed <= publication.created_at);
-    if in_publication(Some(publication)) || !same_cut {
+    if in_publication(Some(publication)) {
         return Ok(Standing::Clear);
     }
-    let deleted = publications::deleted_clips(&studio.pool, publication.id).await?;
+    let deleted = publications::outdated_clips(&studio.pool, project.id).await?;
     Ok(if deleted.is_empty() {
         Standing::Clear
     } else {
