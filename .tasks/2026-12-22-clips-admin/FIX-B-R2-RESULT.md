@@ -19,6 +19,13 @@ Second member found: "Schnittpaket laden" was offered on a published project (or
 blocked clip, although `load_export` refuses it, for example after a consent was revoked after publication.
 `Progress` returned the published step without looking at blocked clips. `pages/steps.rs` now carries `blocked` in
 `Progress` and offers the download only without a blocked clip.
+Why unnoticed: no test or preview seed rendered the steps of a published project holding a blocked clip.
+Same pattern elsewhere: in `action()` three arms render independently of the current step ("Clips auswählen",
+"Schnittpaket laden", "Abschließen"). "Clips auswählen" needs zero items. "Abschließen" needs an open project, and an
+open project with a blocked clip takes the fix path, which never calls `action()`. The two upload arms depend on the
+current step. `steps.rs` is the only place in the clip studio that links the export route.
+The unit test renders open, completed and published projects without a publication; the live publication case rests on
+the code path (same published step, same `blocked` flag).
 
 Search: `Error::Unusable` and readers of `ProjectItem.usable` in `dl-clip-studio` and `dl-bot/src/clip_studio`, plus
 `step_action`, `fix_action`, the project items list, the archive bulk bar and the publish page. 13 members.
@@ -70,7 +77,7 @@ file server. Trailing blanks of the dump are trimmed; `od` shows a space byte as
 | `dl-clip-studio` suite including ignored tests, on ionos | 6 unit and 14 contract tests passed |
 | `dl-bot` `clip_studio` tests including ignored, on ionos, features `ccs-preview,dl-discord/testing` | 17 passed |
 | Export link test (open, completed, published; with and without a blocked clip) | passed, part of the 17 |
-| Visual check, preview on ionos, published project with a revoked clip, 1280 and 390 px | no export link, clip marked "Nicht verwendbar", no sideways scrolling; unblocked projects keep the link (temporary seed, not committed) |
+| Visual check, preview on ionos, published project with a revoked clip, 1280 and 390 px | 1280 by image: no export link, clip marked "Nicht verwendbar". 390 by measured element boxes: no export link, no sideways scrolling (the screenshot shows the clip list only). Unblocked projects keep the link (temporary seed, reverted) |
 | `git diff --check origin/main`, `gitleaks git --redact` over the fix commits | clean |
 | rustfmt check for `dl-bot`, `dl-clip-studio` | clean |
 | clippy for both crates, all targets, features as above | exit 0, no warning in the clip studio |
