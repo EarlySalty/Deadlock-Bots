@@ -17,8 +17,8 @@ Both slots now run on `claude_plan_forum` (kind `claude_plan`, `concurrency` 2, 
 ### Bug fixed on the way: truncated CLI answers
 
 - Mechanism: with `stop_reason: max_tokens` the CLI ends with `error_max_structured_output_retries`. The parser mapped that to `Unavailable`, and the gateway repeated the whole call. Shown with the real CLI against a local stub.
-- Why it was possible: `parse_result` looked at the error flag before the stop reason.
-- Why nobody noticed: the other `claude_plan` slots have fallbacks and short answers; the ledger only said unavailable.
+- Why it was possible: for failed results `parse_result` recognised a truncation only by the text "output token maximum" and never read `stop_reason`.
+- Why nobody noticed: no test covered a failed result with a stop reason, and the reported reason was only `result_error`.
 - Same pattern elsewhere: `antigravity_plan` and `chat_backend` still cannot report an upstream truncation (follow-up). `error_max_structured_output_retries` without `max_tokens` stays 503 and is repeated once.
 
 ## Boundaries
@@ -79,7 +79,7 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
   `{"type":"error","error":{"type":"rate_limit_error","message":"limit: usage_limit","usage_limit":{"window":"five_hour","resets_at":1798055400}}}`
 
   `window` is the CLI's name (`five_hour`, `seven_day`), `resets_at` is Unix seconds; both can be null. The header `Retry-After` gives whole seconds until the reset and is present only when the reset is in the future.
-- Temporary rate limit: HTTP 429 with message `limit: rate_limit`, without `error.usage_limit` and without `Retry-After`.
+- Temporary rate limit: HTTP 429 with message `limit: rate_limit`, without `error.usage_limit` and without `Retry-After`. Before this change `claude_plan` reported these as `limit: usage_limit` too; status and type are unchanged.
 - Truncated: HTTP 502 with message `invalid_output: output_token_maximum`, `error.stop_reason = "max_tokens"`, `error.model` and `error.usage`.
 
 ## Checks, subscription change
