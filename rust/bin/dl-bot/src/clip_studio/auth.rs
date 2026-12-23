@@ -304,7 +304,7 @@ pub fn guard_write(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -319,6 +319,18 @@ mod tests {
         mac.update(signed.as_bytes());
         let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
         format!("{signed}.{signature}")
+    }
+
+    #[cfg(feature = "ccs-preview")]
+    pub fn cookie_for(user_id: u64, secret: &[u8]) -> String {
+        let claims = json!({
+            "sub": user_id.to_string(),
+            "iss": ISSUER,
+            "aud": AUDIENCE,
+            "exp": chrono::Utc::now().timestamp() + 600,
+        });
+        let token = encode(&json!({"alg": "HS256", "typ": "JWT"}), &claims, secret);
+        format!("{COOKIE_NAME}={token}")
     }
 
     fn claims() -> Value {

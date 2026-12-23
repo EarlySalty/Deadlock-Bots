@@ -2,16 +2,21 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use dl_clip_studio::model::{
-    outbox_kind, Action, ClipState, FailedJob, PoolFilter, ProjectState, SourceKind,
+    outbox_kind, Action, Clip, ClipState, FailedJob, PoolFilter, Project, ProjectItem,
+    ProjectState, Publication, SourceKind,
 };
-use dl_clip_studio::store::{clips, outbox, projects, publications};
+use dl_clip_studio::store::publications::{self, BlockedClip};
+use dl_clip_studio::store::{clips, outbox, projects};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
+use super::queue::{work_queue, Queue};
+use super::steps::{self, Fix, Progress, Standing};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
-use crate::clip_studio::{route_probe, Shared, Studio};
+use crate::clip_studio::auth::Viewer;
+use crate::clip_studio::{media, route_probe, Shared, Studio};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PoolQuery {
@@ -21,7 +26,7 @@ pub struct PoolQuery {
 }
 
 const STATE_FILTERS: [(&str, &str); 6] = [
-    ("", "Alle"),
+    ("", "Alle außer wartenden"),
     ("quarantine", "Wartet auf Moderation"),
     ("ready", "Bereit"),
     ("processing", "Wird geprüft"),
@@ -67,6 +72,7 @@ pub async fn pool(
         state: ClipState::parse(&state),
         source_kind: SourceKind::parse(&source),
         before_id: query.before,
+        hide_waiting: ClipState::parse(&state).is_none(),
     };
     let page = match clips::list_pool(&ctx.studio.pool, ctx.studio.guild_id(), &filter).await {
         Ok(page) => page,
@@ -80,6 +86,23 @@ pub async fn pool(
     } else {
         Vec::new()
     };
+    let ids: Vec<i64> = page.rows.iter().map(|clip| clip.id).collect();
+    let rejections = match clips::rejections(&ctx.studio.pool, &ids).await {
+        Ok(rejections) => rejections,
+        Err(error) => return ctx.fail(error),
+    };
+    let queue = match Queue::load(&ctx.studio).await {
+        Ok(queue) => queue,
+        Err(error) => return ctx.fail(error),
+    };
+    let active = match active_projects(&ctx.studio, &open_projects).await {
+        Ok(active) => active,
+        Err(error) => return ctx.fail(error),
+    };
+    let failures = match visible_failures(&ctx.studio, &viewer).await {
+        Ok(failures) => failures,
+        Err(error) => return ctx.fail(error),
+    };
     let next = page.next_before_id.map(|before| {
         let mut params = url::form_urlencoded::Serializer::new(String::new());
         if !state.is_empty() {
@@ -89,58 +112,127 @@ pub async fn pool(
             params.append_pair("source", &source);
         }
         params.append_pair("before", &before.to_string());
-        format!("{here}?{}", params.finish())
+        format!("{here}?{}#archiv", params.finish())
     });
     let body = html! {
-        div class="ccs-head" {
-            h1 { "Studio" }
-            @if viewer.can(Action::BuildProject) {
-                form class="ccs-joined" data-api=(format!("POST {}", api("/projects"))) {
-                    label class="ccs-sr" for="new-project" { "Titel für neues Projekt" }
-                    input id="new-project" name="title" required maxlength="100" placeholder="Projekttitel";
-                    button class="ccs-btn ccs-btn-primary" { "Projekt anlegen" }
+        h1 class="ccs-h1-compact" { "Studio" }
+        (work_queue(&queue, &viewer))
+        @if viewer.can(Action::BuildProject) { (project_panel(&active, &open_projects)) }
+        (failed_jobs(&failures))
+        @if queue.counts.total > 0 {
+            section class="ccs-section" id="archiv" aria-labelledby="archiv-title" {
+                (super::section_head("archiv-title", "Archiv"))
+                form class="ccs-toolbar" method="get" action={ (here) "#archiv" } {
+                    (select("state", "Status", &STATE_FILTERS, &state))
+                    (select("source", "Quelle", &SOURCE_FILTERS, &source))
+                    label class="ccs-field ccs-field-search" {
+                        span { "Auf dieser Seite suchen" }
+                        span class="ccs-search" {
+                            (super::icon("search"))
+                            input type="search" placeholder="Name, Notiz oder Tag" autocomplete="off" data-card-search;
+                        }
+                    }
+                    button class="ccs-btn" { "Filtern" }
+                }
+                p class="ccs-meta ccs-search-empty" data-card-search-empty hidden { "Auf dieser Seite passt kein Clip zur Suche." }
+                @if page.rows.is_empty() {
+                    p class="ccs-empty" { (archive_empty(filter.hide_waiting && source.is_empty() && query.before.is_none())) }
+                } @else {
+                    div class="ccs-grid" {
+                        @for clip in &page.rows { (fragments::clip_card(clip, &viewer, rejections.get(&clip.id), ctx.studio.cfg.max_upload_bytes)) }
+                    }
+                    @if let Some(next) = next {
+                        p { a class="ccs-btn ccs-btn-quiet" href=(next) { "Ältere Clips" } }
+                    }
                 }
             }
+            (bulk_bar(&viewer, &open_projects))
         }
-        @if !open_projects.is_empty() {
-            section class="ccs-panel" {
-                h2 { "Projekte" }
+    };
+    ctx.page("Studio", Nav::Studio, &here, body)
+}
+
+fn archive_empty(unfiltered: bool) -> &'static str {
+    if unfiltered {
+        "Noch ist kein Clip entschieden. Freigegebene und abgelehnte Clips erscheinen hier."
+    } else {
+        "Keine Clips für diesen Filter."
+    }
+}
+
+const ACTIVE_PROJECTS: usize = 5;
+
+struct ActiveProject {
+    project: Project,
+    extent: String,
+    step: Progress,
+}
+
+async fn active_projects(
+    studio: &Studio,
+    all: &[Project],
+) -> dl_clip_studio::Result<Vec<ActiveProject>> {
+    let mut active = Vec::new();
+    for project in all
+        .iter()
+        .filter(|project| project.state != ProjectState::Published.as_str())
+        .take(ACTIVE_PROJECTS)
+    {
+        let (project, items) = projects::get(&studio.pool, project.id).await?;
+        let step = steps::load(studio, &project, &items).await?;
+        active.push(ActiveProject {
+            extent: steps::extent(&items),
+            step,
+            project,
+        });
+    }
+    Ok(active)
+}
+
+fn project_panel(active: &[ActiveProject], all: &[Project]) -> Markup {
+    let others: Vec<_> = all
+        .iter()
+        .filter(|project| !active.iter().any(|entry| entry.project.id == project.id))
+        .collect();
+    html! {
+        section class="ccs-panel" aria-labelledby="projects-title" {
+            h2 id="projects-title" { "Offene Projekte" }
+            @if active.is_empty() {
+                p class="ccs-meta" { "Gerade ist kein Projekt offen. Leg eins an und füge ihm freigegebene Clips aus dem Archiv hinzu." }
+            } @else {
                 ul class="ccs-list" {
-                    @for project in &open_projects {
-                        li class="ccs-row" {
-                            a class="ccs-grow" href=(path(&format!("/studio/projekte/{}", project.id))) { strong { (project.title) } }
-                            span class="ccs-meta" { (project_state(&project.state)) " · " (berlin_date(project.updated_at)) }
+                    @for entry in active {
+                        li class="ccs-row ccs-project-row" {
+                            div class="ccs-grow" {
+                                a class="ccs-row-link" href=(path(&format!("/studio/projekte/{}", entry.project.id))) { strong { (entry.project.title) } }
+                                p class="ccs-meta" { (entry.extent) }
+                            }
+                            span class="ccs-badge" { (project_state(&entry.project.state)) }
+                            p class="ccs-project-next" { span class="ccs-meta" { "Nächster Schritt" } " " (entry.step.next_text()) }
+                        }
+                    }
+                }
+            }
+            form class="ccs-joined ccs-new-project" data-api=(format!("POST {}", api("/projects"))) {
+                label class="ccs-sr" for="new-project" { "Titel für neues Projekt" }
+                input id="new-project" name="title" required maxlength="100" placeholder="Titel für ein neues Projekt";
+                button class="ccs-btn" { "Projekt anlegen" }
+            }
+            @if !others.is_empty() {
+                details class="ccs-notes" {
+                    summary { "Weitere Projekte (" (others.len()) ")" }
+                    ul class="ccs-list" {
+                        @for project in others {
+                            li class="ccs-row" {
+                                a class="ccs-grow ccs-row-link" href=(path(&format!("/studio/projekte/{}", project.id))) { strong { (project.title) } }
+                                span class="ccs-meta" { (project_state(&project.state)) " · " (berlin_date(project.updated_at)) }
+                            }
                         }
                     }
                 }
             }
         }
-        form class="ccs-toolbar" method="get" action=(here) {
-            (select("state", "Status", &STATE_FILTERS, &state))
-            (select("source", "Quelle", &SOURCE_FILTERS, &source))
-            label class="ccs-field ccs-field-search" {
-                span { "Auf dieser Seite suchen" }
-                span class="ccs-search" {
-                    (super::icon("search"))
-                    input type="search" placeholder="Name, Notiz oder Tag" autocomplete="off" data-card-search;
-                }
-            }
-            button class="ccs-btn" { "Filtern" }
-        }
-        p class="ccs-meta ccs-search-empty" data-card-search-empty hidden { "Auf dieser Seite passt kein Clip zur Suche." }
-        @if page.rows.is_empty() {
-            p class="ccs-empty" { "Keine Clips für diesen Filter." }
-        } @else {
-            div class="ccs-grid" data-live="clip" {
-                @for clip in &page.rows { (fragments::clip_card(clip, &viewer)) }
-            }
-            @if let Some(next) = next {
-                p { a class="ccs-btn ccs-btn-quiet" href=(next) { "Ältere Clips" } }
-            }
-        }
-        (bulk_bar(&viewer, &open_projects))
-    };
-    ctx.page("Studio", Nav::Studio, &here, body)
+    }
 }
 
 fn project_state(state: &str) -> &'static str {
@@ -152,10 +244,7 @@ fn project_state(state: &str) -> &'static str {
     }
 }
 
-fn bulk_bar(
-    viewer: &super::super::auth::Viewer,
-    open_projects: &[dl_clip_studio::model::Project],
-) -> Markup {
+fn bulk_bar(viewer: &Viewer, open_projects: &[dl_clip_studio::model::Project]) -> Markup {
     let editable: Vec<_> = open_projects
         .iter()
         .filter(|project| project.state == ProjectState::Open.as_str())
@@ -165,7 +254,15 @@ fn bulk_bar(
             span class="ccs-bulk-count" aria-live="polite" { "0 ausgewählt" }
             @if viewer.can(Action::Moderate) {
                 button class="ccs-btn" name="action" value="ready" { "Freigeben" }
-                button class="ccs-btn ccs-btn-danger" name="action" value="blocked" { "Ablehnen" }
+                details class="ccs-reject" {
+                    summary class="ccs-btn ccs-btn-danger" { "Ablehnen" }
+                    div class="ccs-stack" {
+                        label for="bulk-reason" { "Grund für alle ausgewählten Clips" }
+                        textarea id="bulk-reason" name="reason" rows="2" maxlength="500" aria-describedby="bulk-reason-hint" {}
+                        p id="bulk-reason-hint" class="ccs-meta" { "Einsender sehen den Text in „Meine Clips“ und im Daten-Download. Bei Clips ohne Einsender sieht ihn im Daten-Download, wer den Twitch-Kanal verknüpft hat." }
+                        button class="ccs-btn ccs-btn-danger" name="action" value="blocked" { "Ausgewählte ablehnen" }
+                    }
+                }
             }
             @if viewer.can(Action::BuildProject) && !editable.is_empty() {
                 label class="ccs-sr" for="bulk-project" { "Projekt" }
@@ -174,6 +271,49 @@ fn bulk_bar(
                 }
                 button class="ccs-btn ccs-btn-primary" name="action" value="add" { "Zum Projekt" }
             }
+        }
+    }
+}
+
+pub async fn clip(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    PagePath(id): PagePath<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/clips/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::ViewPool, &here) {
+        return ctx.page("Clip", Nav::Studio, &here, markup);
+    }
+    let clip = match clips::get(&ctx.studio.pool, id).await {
+        Ok(clip) => clip,
+        Err(dl_clip_studio::Error::NotFound) => {
+            return super::not_found_page(&ctx.studio, &ctx.access)
+        }
+        Err(error) => return ctx.fail(error),
+    };
+    if clip.state == ClipState::Erased.as_str() {
+        return super::not_found_page(&ctx.studio, &ctx.access);
+    }
+    let lost = fragments::has_media(&clip)
+        && !media::is_stored(&ctx.studio.cfg.storage_root, clip.media_path.as_deref()).await;
+    let body = clip_view(&clip, lost);
+    ctx.page("Clip", Nav::Studio, &here, body)
+}
+
+fn clip_view(clip: &Clip, lost: bool) -> Markup {
+    let id = clip.id;
+    html! {
+        p { a class="ccs-row-link" href=(path(&format!("/studio#clip-{id}"))) { "Zurück zum Studio" } }
+        h1 class="ccs-h1-compact" { "Clip " (id) " von " (clip.credit_name) }
+        section class="ccs-panel ccs-stack" {
+            @if lost {
+                p class="ccs-callout" { "Die Videodatei zu diesem Clip liegt nicht mehr auf dem Server. Bitte melde das dem Server-Owner." }
+            } @else {
+                (fragments::player(clip))
+            }
+            (fragments::clip_facts(clip))
+            (fragments::original_link(clip))
         }
     }
 }
@@ -192,91 +332,139 @@ pub async fn project(
         Ok(found) => found,
         Err(error) => return ctx.fail(error),
     };
+    let step = match steps::load(&ctx.studio, &project, &items).await {
+        Ok(step) => step,
+        Err(error) => return ctx.fail(error),
+    };
     let open = project.state == ProjectState::Open.as_str();
     let body = html! {
-        p { a href=(path("/studio")) { "Zurück zum Studio" } }
-        h1 { (project.title) }
+        p { a class="ccs-row-link" href=(path("/studio")) { "Zurück zum Studio" } }
+        h1 class="ccs-h1-compact" { (project.title) }
         p class="ccs-meta" { (project_state(&project.state)) }
-        @if open {
-            section class="ccs-panel" {
-                h2 { "Projekt bearbeiten" }
-                form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/projects/{id}")))) {
-                    input type="hidden" name="rev" value=(project.revision) data-int data-rev;
-                    label for="project-title" { "Titel" }
-                    input id="project-title" name="title" required maxlength="100" value=(project.title);
-                    label for="project-intro" { "Einleitung für die Videobeschreibung" }
-                    textarea id="project-intro" name="intro" rows="3" maxlength="1000" { (project.intro.as_deref().unwrap_or_default()) }
-                    button class="ccs-btn" { "Speichern" }
-                }
-            }
-        }
-        (fragments::project_items(&project, &items, open))
-        section class="ccs-panel" {
-            h2 { "Weiter" }
-            div class="ccs-inline" {
-                @if !items.is_empty() {
-                    a class="ccs-btn" href=(api(&format!("/projects/{id}/export.zip"))) { "Schnittpaket herunterladen" }
-                }
-                @if open && !items.is_empty() {
-                    form data-api=(format!("POST {}", api(&format!("/projects/{id}/complete")))) data-confirm="Projekt abschließen? Danach ist die Reihenfolge fest." {
-                        input type="hidden" name="rev" value=(project.revision) data-int data-rev;
-                        button class="ccs-btn ccs-btn-primary" { "Projekt abschließen" }
-                    }
-                }
-                @if !open {
-                    a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/veroeffentlichen/{id}"))) { "Veröffentlichen" }
-                }
-            }
+        div class="ccs-project" {
+            (fragments::project_items(&project, &items, open))
+            (steps::step_list(&project, !items.is_empty(), step))
+            @if open { (project_texts(&project)) }
         }
     };
     ctx.page(&project.title, Nav::Studio, &here, body)
 }
 
-pub async fn publish(
-    State(studio): State<Shared>,
-    headers: HeaderMap,
-    PagePath(id): PagePath<i64>,
-) -> Response {
-    let ctx = Ctx::load(studio, &headers).await;
-    let here = path(&format!("/studio/veroeffentlichen/{id}"));
-    if let Err(markup) = gate(&ctx.access, Action::Publish, &here) {
-        return ctx.page("Veröffentlichen", Nav::Studio, &here, markup);
+fn project_texts(project: &Project) -> Markup {
+    html! {
+        section class="ccs-panel" {
+            h2 { "Titel und Beschreibung" }
+            form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/projects/{}", project.id)))) {
+                input type="hidden" name="rev" value=(project.revision) data-int data-rev;
+                label for="project-title" { "Titel" }
+                input id="project-title" name="title" required maxlength="100" value=(project.title);
+                label for="project-intro" { "Einleitung für die Videobeschreibung" }
+                textarea id="project-intro" name="intro" rows="3" maxlength="1000" { (project.intro.as_deref().unwrap_or_default()) }
+                button class="ccs-btn" { "Speichern" }
+            }
+        }
     }
-    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
-        Ok(found) => found,
-        Err(error) => return ctx.fail(error),
-    };
-    let latest = match publications::latest_for_project(&ctx.studio.pool, id).await {
-        Ok(latest) => latest,
-        Err(error) => return ctx.fail(error),
-    };
-    let retry = latest
-        .as_ref()
-        .is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
-    let blocked: Vec<String> = items
+}
+
+struct PublishState<'a> {
+    project: &'a Project,
+    standing: Standing,
+    fix: Option<Fix>,
+    blocked: Vec<String>,
+    retry: bool,
+    recut: bool,
+    youtube_ready: bool,
+}
+
+async fn publish_state<'a>(
+    studio: &Studio,
+    project: &'a Project,
+    items: &[ProjectItem],
+    latest: Option<&Publication>,
+) -> dl_clip_studio::Result<PublishState<'a>> {
+    let standing = steps::standing(studio, project, latest).await?;
+    let fix = Progress::current(project, items, false, latest, &standing).fix;
+    let mut blocked: Vec<String> = items
         .iter()
         .filter(|item| !item.usable)
         .map(|item| format!("{}. {}", item.position, item.shown_name()))
         .collect();
-    let body = html! {
-        p { a href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
-        h1 { "Veröffentlichen: " (project.title) }
-        @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
-        @if project.state == ProjectState::Completed.as_str() && retry && !blocked.is_empty() {
+    if let Standing::Outdated(deleted) = &standing {
+        blocked.extend(deleted.iter().map(BlockedClip::label));
+    }
+    let retry =
+        latest.is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
+    Ok(PublishState {
+        project,
+        standing,
+        fix,
+        blocked,
+        retry,
+        recut: steps::recut(studio, project, items).await?,
+        youtube_ready: studio.youtube_ready(),
+    })
+}
+
+fn reopen_reason(state: &PublishState<'_>) -> String {
+    if state.blocked.is_empty() {
+        return "In diesem Projekt sind keine Clips mehr. Öffne es wieder, füge Clips hinzu, schließe es erneut ab und lade dann das neu geschnittene Video hoch.".into();
+    }
+    format!("Diese Clips dürfen nicht mehr verwendet werden: {}. Öffne das Projekt wieder, prüfe die Clips, schließe es erneut ab und lade dann das neu geschnittene Video hoch.", state.blocked.join(", "))
+}
+
+fn publication_region(publication: &Publication, state: Option<&PublishState<'_>>) -> Markup {
+    let blocker = match state.map(|state| &state.standing) {
+        Some(Standing::Stuck(blocker)) => Some(blocker),
+        _ => None,
+    };
+    html! {
+        div id="publication" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+            (fragments::publication_status(publication, blocker))
+            @if let Some(state) = state { (publish_next(state)) }
+        }
+    }
+}
+
+pub async fn publication_view(
+    studio: &Studio,
+    publication_id: i64,
+) -> dl_clip_studio::Result<Markup> {
+    let (publication, _) = publications::get(&studio.pool, publication_id).await?;
+    let Some(project_id) = publication.project_id else {
+        let blocker = publications::blocker(&studio.pool, &publication).await?;
+        return Ok(html! {
+            div id="publication" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+                (fragments::publication_status(&publication, blocker.as_ref()))
+            }
+        });
+    };
+    let (project, items) = projects::get(&studio.pool, project_id).await?;
+    let latest = publications::latest_for_project(&studio.pool, project_id)
+        .await?
+        .unwrap_or(publication);
+    let state = publish_state(studio, &project, &items, Some(&latest)).await?;
+    Ok(publication_region(&latest, Some(&state)))
+}
+
+fn publish_next(state: &PublishState<'_>) -> Markup {
+    let project = state.project;
+    let id = project.id;
+    html! {
+        @if state.fix == Some(Fix::Reopen) {
             section class="ccs-panel" {
                 h2 { "Projekt wieder öffnen" }
-                p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Öffne das Projekt wieder, entferne sie, schließe es erneut ab und lade dann das neu geschnittene Video hoch." }
+                p class="ccs-callout" { (reopen_reason(state)) }
                 form data-api=(format!("POST {}", api(&format!("/projects/{id}/reopen")))) data-confirm="Projekt wieder öffnen? Danach kannst du die Reihenfolge ändern." {
                     input type="hidden" name="rev" value=(project.revision) data-int;
                     button class="ccs-btn ccs-btn-primary" { "Projekt wieder öffnen" }
                 }
             }
-        } @else if project.state == ProjectState::Completed.as_str() && retry && !ctx.studio.youtube_ready() {
+        } @else if project.state == ProjectState::Completed.as_str() && state.retry && !state.youtube_ready {
             section class="ccs-panel" {
                 h2 { "Veröffentlichung folgt" }
                 p class="ccs-callout" { "Die Veröffentlichung auf YouTube wird gerade freigeschaltet. Bis dahin lädst du das Schnittpaket im Projekt herunter." }
             }
-        } @else if project.state == ProjectState::Completed.as_str() && retry {
+        } @else if project.state == ProjectState::Completed.as_str() && state.retry {
             section class="ccs-panel" {
                 h2 { "Fertiges Video hochladen" }
                 p class="ccs-meta" { "MP4-Datei. Das Video geht zuerst privat zu YouTube und wird erst zum geplanten Zeitpunkt öffentlich." }
@@ -297,7 +485,50 @@ pub async fn publish(
                 }
             }
         } @else if project.state == ProjectState::Open.as_str() {
-            p class="ccs-callout" { "Schließe das Projekt zuerst ab." }
+            section class="ccs-panel" {
+                h2 { "Projekt noch offen" }
+                @if state.fix == Some(Fix::Remove) {
+                    p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (state.blocked.join(", ")) ". Entferne sie im Projekt, bevor du es abschließt." }
+                } @else if state.recut {
+                    p class="ccs-callout" { (steps::RECUT) }
+                } @else {
+                    p { "Ein Video lädst du hoch, sobald das Projekt abgeschlossen ist." }
+                }
+                a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/projekte/{id}"))) { "Zum Projekt" }
+            }
+        }
+    }
+}
+
+pub async fn publish(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    PagePath(id): PagePath<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/veroeffentlichen/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::Publish, &here) {
+        return ctx.page("Veröffentlichen", Nav::Studio, &here, markup);
+    }
+    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
+        Ok(found) => found,
+        Err(error) => return ctx.fail(error),
+    };
+    let latest = match publications::latest_for_project(&ctx.studio.pool, id).await {
+        Ok(latest) => latest,
+        Err(error) => return ctx.fail(error),
+    };
+    let state = match publish_state(&ctx.studio, &project, &items, latest.as_ref()).await {
+        Ok(state) => state,
+        Err(error) => return ctx.fail(error),
+    };
+    let body = html! {
+        p { a class="ccs-row-link" href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
+        h1 class="ccs-h1-compact" { "Veröffentlichen: " (project.title) }
+        p class="ccs-meta" { (steps::extent(&items)) }
+        @match &latest {
+            Some(publication) => { (publication_region(publication, Some(&state))) }
+            None => { (publish_next(&state)) }
         }
         @if let (Some(url), true) = (&ctx.studio.cfg.tb_dashboard_url, ctx.studio.youtube_ready()) {
             p class="ccs-meta" { "YouTube-Konto und Kanal verwaltest du im " a href=(url) { "Partner-Dashboard" } "." }
@@ -322,13 +553,14 @@ fn job_label(kind: &str) -> &'static str {
     }
 }
 
-fn job_next_step(kind: &str) -> &'static str {
+fn job_next_step(kind: &str, can_configure: bool) -> &'static str {
     match kind {
         outbox_kind::MEDIA_PROCESS => "Bitte die einreichende Person, den Clip noch einmal einzureichen.",
         outbox_kind::PUBLISH_UPLOAD => "Öffne die Veröffentlichung und lade das Video erneut hoch.",
-        outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung und plane sie neu.",
+        outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung. Dort steht, ob du sie neu planen kannst oder das Video verwerfen musst.",
         outbox_kind::PUBLISH_CLEANUP => "Prüfe im YouTube-Studio, ob ein privates Video übrig ist, und lösche es dort.",
-        outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit in der Clip-Übersicht.",
+        outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit im Studio.",
+        outbox_kind::SUBMIT_PANEL if !can_configure => "Melde das dem Server-Owner.",
         outbox_kind::SUBMIT_PANEL => "Prüfe den Kanal für das Einreichen-Panel und die Rechte des Bots und speichere die Einstellungen erneut.",
         outbox_kind::ANNOUNCE | outbox_kind::VOTE_CLOSE => "Prüfe den Ankündigungskanal und die Rechte des Bots. Die Nachricht wird nicht nachgeholt.",
         outbox_kind::CREATOR_NOTIFY => "Die Einreichenden wurden nicht benachrichtigt. Das wird nicht nachgeholt.",
@@ -340,29 +572,32 @@ fn job_next_step(kind: &str) -> &'static str {
 struct FailureEntry {
     task: &'static str,
     subject: String,
-    href: String,
+    href: Option<String>,
     failed_at: chrono::DateTime<chrono::Utc>,
     reason: &'static str,
     next: &'static str,
 }
 
-async fn clip_subject(studio: &Studio, clip_id: i64) -> (String, String) {
+async fn clip_subject(studio: &Studio, clip_id: i64) -> (String, Option<String>) {
     match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => (
             format!("Clip von {}", clip.credit_name),
-            path(&format!("/studio?state={}#clip-{}", clip.state, clip.id)),
+            Some(path(&format!(
+                "/studio?state={}#clip-{}",
+                clip.state, clip.id
+            ))),
         ),
-        Err(_) => ("Gelöschter Clip".into(), path("/studio")),
+        Err(_) => ("Gelöschter Clip".into(), None),
     }
 }
 
-async fn publication_subject(studio: &Studio, publication_id: i64) -> (String, String) {
+async fn publication_subject(studio: &Studio, publication_id: i64) -> (String, Option<String>) {
     let project_id = match publications::get(&studio.pool, publication_id).await {
         Ok((publication, _)) => publication.project_id,
         Err(_) => None,
     };
     let Some(project_id) = project_id else {
-        return ("Gelöschte Veröffentlichung".into(), path("/studio"));
+        return ("Gelöschte Veröffentlichung".into(), None);
     };
     let title = match projects::get(&studio.pool, project_id).await {
         Ok((project, _)) => format!("Video „{}“", project.title),
@@ -370,57 +605,72 @@ async fn publication_subject(studio: &Studio, publication_id: i64) -> (String, S
     };
     (
         title,
-        path(&format!("/studio/veroeffentlichen/{project_id}")),
+        Some(path(&format!("/studio/veroeffentlichen/{project_id}"))),
     )
 }
 
-async fn failure_subject(studio: &Studio, job: &FailedJob) -> (String, String) {
+async fn failure_subject(
+    studio: &Studio,
+    viewer: &Viewer,
+    job: &FailedJob,
+) -> (String, Option<String>) {
     match job.kind.as_str() {
         outbox_kind::MEDIA_PROCESS | outbox_kind::TEAM_NOTIFY => {
             clip_subject(studio, job.ref_id).await
         }
         outbox_kind::SUBMIT_PANEL => (
             "Einreichen-Panel in Discord".into(),
-            path("/studio/einstellungen"),
+            viewer
+                .can(Action::Configure)
+                .then(|| path("/studio/einstellungen")),
         ),
-        outbox_kind::MEDIA_PURGE => ("Gelöschter Clip".into(), path("/studio/einstellungen")),
+        outbox_kind::MEDIA_PURGE => ("Gelöschter Clip".into(), None),
         _ => publication_subject(studio, job.ref_id).await,
     }
 }
 
-async fn failure_entries(studio: &Studio, failures: &[FailedJob]) -> Vec<FailureEntry> {
+async fn visible_failures(
+    studio: &Studio,
+    viewer: &Viewer,
+) -> dl_clip_studio::Result<Vec<FailureEntry>> {
+    if !viewer.can(Action::Publish) {
+        return Ok(Vec::new());
+    }
+    let since = chrono::Utc::now() - chrono::Duration::days(30);
+    let failures = outbox::recent_failures(&studio.pool, since, 20).await?;
     let mut entries = Vec::with_capacity(failures.len());
-    for job in failures {
-        let (subject, href) = failure_subject(studio, job).await;
+    for job in &failures {
+        let (subject, href) = failure_subject(studio, viewer, job).await;
         entries.push(FailureEntry {
             task: job_label(&job.kind),
             subject,
             href,
             failed_at: job.failed_at,
             reason: fragments::failure_text(job.last_error.as_deref().unwrap_or_default()),
-            next: job_next_step(&job.kind),
+            next: job_next_step(&job.kind, viewer.can(Action::Configure)),
         });
     }
-    entries
+    Ok(entries)
 }
 
 fn failed_jobs(failures: &[FailureEntry]) -> Markup {
     html! {
-        details class="ccs-system" open[!failures.is_empty()] {
-            summary {
-                span { "Abgebrochene Hintergrundaufgaben" }
-                span class="ccs-count" { (failures.len()) }
-            }
-            div class="ccs-system-body" {
-                p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die nicht mehr wiederholt werden." }
-                @if failures.is_empty() {
-                    p class="ccs-empty" { "Keine abgebrochenen Aufgaben." }
-                } @else {
+        @if !failures.is_empty() {
+            details class="ccs-system" open {
+                summary {
+                    span { "Abgebrochene Hintergrundaufgaben" }
+                    span class="ccs-count" { (failures.len()) }
+                }
+                div class="ccs-system-body" {
+                    p class="ccs-meta" { "Aufgaben der letzten 30 Tage, die nicht mehr wiederholt werden." }
                     ul class="ccs-list" {
                         @for entry in failures {
                             li class="ccs-row" {
                                 div class="ccs-grow" {
-                                    strong { (entry.task) ": " a href=(entry.href) { (entry.subject) } }
+                                    strong {
+                                        (entry.task) ": "
+                                        @if let Some(href) = &entry.href { a class="ccs-touch" href=(href) { (entry.subject) } } @else { (entry.subject) }
+                                    }
                                     p class="ccs-meta" { (berlin_date(entry.failed_at)) }
                                     p { (entry.reason) }
                                     p class="ccs-meta" { "Nächster Schritt: " (entry.next) }
@@ -506,12 +756,6 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
     }
     let settings = ctx.studio.settings();
     let choices = guild_choices(&ctx.studio);
-    let since = chrono::Utc::now() - chrono::Duration::days(30);
-    let failures = match outbox::recent_failures(&ctx.studio.pool, since, 20).await {
-        Ok(rows) => rows,
-        Err(error) => return ctx.fail(error),
-    };
-    let failures = failure_entries(&ctx.studio, &failures).await;
     let body = html! {
         h1 { "Einstellungen" }
         @if !choices.cached {
@@ -558,7 +802,7 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
                         input id="invite-url" type="url" name="invite_url" maxlength="200" value=(settings.invite_url.clone().unwrap_or_default());
                         label for="hashtags" { "Hashtags, durch Komma getrennt" }
                         input id="hashtags" name="hashtags" maxlength="300" value=(settings.hashtags.join(", "));
-                        p class="ccs-meta" { "Nutzungsbedingungen: Version " (settings.license_version.clone().unwrap_or_else(|| "nicht gesetzt".into())) "." }
+                        p class="ccs-meta" { "Nutzungsbedingungen: " (settings.license_version.as_deref().map_or_else(|| "nicht gesetzt".into(), super::version_label)) "." }
                         input type="hidden" name="license_version" value=(settings.license_version.clone().unwrap_or_default());
                     }
                 }
@@ -569,7 +813,6 @@ pub async fn settings(State(studio): State<Shared>, headers: HeaderMap) -> Respo
             }
         }
         (missing_routes())
-        (failed_jobs(&failures))
     };
     ctx.page("Einstellungen", Nav::Settings, &here, body)
 }

@@ -1,5 +1,8 @@
 use super::{audit, cas_miss, outbox, page, usable_clip};
-use crate::model::{outbox_kind, Lane, Page, Publication, PublicationItem, PublicationState};
+use crate::model::{
+    failure_code, outbox_kind, shown_credit_name, Lane, Page, Publication, PublicationItem,
+    PublicationState,
+};
 use crate::{retention, voting, Error, Result, PAGE_SIZE};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -80,6 +83,9 @@ pub async fn create(
     if !unusable.is_empty() {
         return Err(Error::Unusable(unusable));
     }
+    if !find_outdated(&mut tx, project_id).await?.is_empty() {
+        return Err(Error::OutdatedCut);
+    }
     let bindings: Vec<Binding> = current.into_iter().map(|(row, _)| row).collect();
     let sql = format!(
         "INSERT INTO clip_studio.publications (project_id, final_path, content_hash)
@@ -143,29 +149,130 @@ async fn current_bindings(
         .collect())
 }
 
-pub async fn regate(pool: &PgPool, id: i64) -> Result<()> {
-    let mut tx = pool.begin().await?;
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct BlockedClip {
+    pub position: i32,
+    pub credit_name: String,
+    pub credit_hidden: bool,
+}
+
+impl BlockedClip {
+    pub fn label(&self) -> String {
+        let name = shown_credit_name(&self.credit_name, self.credit_hidden);
+        format!("{}. {name}", self.position)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocker {
+    Clips {
+        ids: Vec<i64>,
+        clips: Vec<BlockedClip>,
+    },
+    Changed,
+}
+
+impl From<Blocker> for Error {
+    fn from(blocker: Blocker) -> Self {
+        match blocker {
+            Blocker::Clips { ids, .. } => Error::Unusable(ids),
+            Blocker::Changed => Error::Conflict,
+        }
+    }
+}
+
+async fn publication_clips(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i64,
+    positions: &[i32],
+) -> Result<Vec<BlockedClip>> {
+    Ok(sqlx::query_as(
+        "SELECT i.position,
+                CASE WHEN c.id IS NULL THEN i.credit_name
+                     ELSE COALESCE(c.credit_name, '') END AS credit_name,
+                COALESCE(c.credit_hidden, i.credit_hidden) AS credit_hidden
+           FROM clip_studio.publication_items i
+           LEFT JOIN clip_studio.clips c ON c.id = i.clip_id
+          WHERE i.publication_id = $1 AND i.position = ANY($2) ORDER BY i.position",
+    )
+    .bind(id)
+    .bind(positions)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+async fn find_blocker(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<Option<Blocker>> {
     let stored: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT content_hash FROM clip_studio.publications WHERE id = $1")
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::NotFound)?;
-    let current = current_bindings(&mut tx, "publication_items", "publication_id", id).await?;
-    let unusable: Vec<i64> = current
+    let current = current_bindings(tx, "publication_items", "publication_id", id).await?;
+    let (positions, ids): (Vec<i32>, Vec<i64>) = current
         .iter()
         .filter(|(_, usable)| !usable)
-        .map(|(row, _)| row.clip_id)
-        .collect();
-    if !unusable.is_empty() {
-        return Err(Error::Unusable(unusable));
+        .map(|(row, _)| (row.position, row.clip_id))
+        .unzip();
+    if !ids.is_empty() {
+        let clips = publication_clips(tx, id, &positions).await?;
+        return Ok(Some(Blocker::Clips { ids, clips }));
     }
     let bindings: Vec<Binding> = current.into_iter().map(|(row, _)| row).collect();
-    if stored.as_deref() != Some(content_hash(&bindings).as_slice()) {
-        return Err(Error::Conflict);
+    let unchanged = stored.as_deref() == Some(content_hash(&bindings).as_slice());
+    Ok((!unchanged).then_some(Blocker::Changed))
+}
+
+pub async fn blocker(pool: &PgPool, publication: &Publication) -> Result<Option<Blocker>> {
+    use PublicationState::{Private, Scheduled};
+    if !matches!(
+        PublicationState::parse(&publication.state),
+        Some(Private | Scheduled)
+    ) {
+        return Ok(None);
     }
-    tx.commit().await?;
-    Ok(())
+    let mut tx = pool.begin().await?;
+    find_blocker(&mut tx, publication.id).await
+}
+
+pub async fn outdated_clips(pool: &PgPool, project_id: i64) -> Result<Vec<BlockedClip>> {
+    let mut tx = pool.begin().await?;
+    find_outdated(&mut tx, project_id).await
+}
+
+async fn find_outdated(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: i64,
+) -> Result<Vec<BlockedClip>> {
+    let publication: Option<i64> = sqlx::query_scalar(
+        "SELECT p.id FROM clip_studio.publications p
+           JOIN clip_studio.projects j ON j.id = p.project_id
+          WHERE p.project_id = $1 AND j.completed_at <= p.created_at
+          ORDER BY p.id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(id) = publication else {
+        return Ok(Vec::new());
+    };
+    let positions: Vec<i32> = sqlx::query_scalar(
+        "SELECT i.position FROM clip_studio.publication_items i
+          WHERE i.publication_id = $1
+            AND NOT EXISTS (SELECT 1 FROM clip_studio.clips c WHERE c.id = i.clip_id)",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    publication_clips(tx, id, &positions).await
+}
+
+pub async fn regate(pool: &PgPool, id: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    match find_blocker(&mut tx, id).await? {
+        Some(blocker) => Err(blocker.into()),
+        None => Ok(()),
+    }
 }
 
 enum PublishAt {
@@ -189,8 +296,15 @@ struct Change<'a> {
     follow_up: Option<&'static str>,
 }
 
-async fn transition(
-    pool: &PgPool,
+async fn transition(pool: &PgPool, version: (i64, i64), change: Change<'_>) -> Result<Publication> {
+    let mut tx = pool.begin().await?;
+    let publication = transition_in(&mut tx, version, change).await?;
+    tx.commit().await?;
+    Ok(publication)
+}
+
+async fn transition_in(
+    tx: &mut Transaction<'_, Postgres>,
     (id, expected_revision): (i64, i64),
     change: Change<'_>,
 ) -> Result<Publication> {
@@ -213,7 +327,6 @@ async fn transition(
           WHERE id = $1 AND revision = $2 AND state = ANY($3)
           RETURNING {COLUMNS}"
     );
-    let mut tx = pool.begin().await?;
     let row: Option<Publication> = sqlx::query_as(&sql)
         .bind(id)
         .bind(expected_revision)
@@ -224,15 +337,14 @@ async fn transition(
         .bind(at)
         .bind(failure_mode)
         .bind(reason)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
     let Some(publication) = row else {
-        return Err(cas_miss(&mut *tx, "publications", id).await?);
+        return Err(cas_miss(&mut **tx, "publications", id).await?);
     };
     if let Some(kind) = change.follow_up {
-        outbox::enqueue_now(&mut *tx, kind, id).await?;
+        outbox::enqueue_now(&mut **tx, kind, id).await?;
     }
-    tx.commit().await?;
     Ok(publication)
 }
 
@@ -276,7 +388,13 @@ pub async fn schedule(
         failure: Failure::Clear,
         follow_up: None,
     };
-    transition(pool, (id, rev), change).await
+    let mut tx = pool.begin().await?;
+    let publication = transition_in(&mut tx, (id, rev), change).await?;
+    if let Some(blocker) = find_blocker(&mut tx, id).await? {
+        return Err(blocker.into());
+    }
+    tx.commit().await?;
+    Ok(publication)
 }
 
 pub async fn unschedule(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {
@@ -292,17 +410,41 @@ pub async fn unschedule(pool: &PgPool, id: i64, rev: i64) -> Result<Publication>
     transition(pool, (id, rev), change).await
 }
 
-pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64, reason: &str) -> Result<Publication> {
-    use PublicationState::{Failed, GoingPublic, Private, Scheduled, Uploading};
-    let change = Change {
-        from: &[Uploading, Private, Scheduled, GoingPublic],
-        to: Failed,
+fn failing<'a>(from: &'a [PublicationState], reason: &'a str) -> Change<'a> {
+    Change {
+        from,
+        to: PublicationState::Failed,
         video_id: None,
         publish_at: PublishAt::Clear,
         failure: Failure::Set(reason),
         follow_up: Some(outbox_kind::PUBLISH_CLEANUP),
-    };
+    }
+}
+
+pub async fn mark_failed(pool: &PgPool, id: i64, rev: i64, reason: &str) -> Result<Publication> {
+    use PublicationState::{GoingPublic, Private, Scheduled, Uploading};
+    let change = failing(&[Uploading, Private, Scheduled, GoingPublic], reason);
     transition(pool, (id, rev), change).await
+}
+
+pub async fn discard(pool: &PgPool, id: i64, rev: i64, actor_id: i64) -> Result<Publication> {
+    use PublicationState::{Private, Scheduled};
+    let change = failing(&[Private, Scheduled], failure_code::DISCARDED);
+    let mut tx = pool.begin().await?;
+    let publication = transition_in(&mut tx, (id, rev), change).await?;
+    if find_blocker(&mut tx, id).await?.is_none() {
+        return Err(Error::StillPublishable);
+    }
+    audit::record(
+        &mut *tx,
+        Some(actor_id),
+        "publication_failed",
+        &format!("publication:{id}"),
+        &serde_json::json!({ "reason": failure_code::DISCARDED }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(publication)
 }
 
 pub async fn begin_public(pool: &PgPool, id: i64, rev: i64) -> Result<Publication> {

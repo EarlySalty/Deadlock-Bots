@@ -27,6 +27,12 @@ pub enum Error {
     VotingClosed,
     #[error("clips not usable: {0:?}")]
     Unusable(Vec<i64>),
+    #[error("publication can still be published")]
+    StillPublishable,
+    #[error("cut contains a deleted clip")]
+    OutdatedCut,
+    #[error("package predates a clip deletion")]
+    RecutNeeded,
     #[error("subject tag keys unavailable")]
     Keys,
     #[error("database: {0}")]

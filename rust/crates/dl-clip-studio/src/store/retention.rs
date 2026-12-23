@@ -2,6 +2,7 @@ use crate::retention::{
     evidence_until, Plan, Snapshot, ACTIVE_PROJECT_DAYS, EVIDENCE_MONTHS, FINAL_VIDEO_DAYS,
     PROJECT_INFO_DAYS, UNUSED_ORIGINAL_DAYS,
 };
+use crate::store::{audit, projects};
 use crate::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -78,6 +79,7 @@ const CLIP_DUE: &str = "(c.state IN ('withdrawn', 'erased') OR (
 pub struct Deletion {
     tx: Transaction<'static, Postgres>,
     pub path: Option<String>,
+    pub projects: Vec<(i64, i64)>,
 }
 
 impl Deletion {
@@ -97,13 +99,13 @@ pub async fn begin_clip_deletion(
     now: DateTime<Utc>,
 ) -> Result<Option<Deletion>> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    let project_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT p.id FROM clip_studio.projects p
            JOIN clip_studio.project_items pi ON pi.project_id = p.id
-          WHERE pi.clip_id = $1 ORDER BY p.id FOR SHARE OF p",
+          WHERE pi.clip_id = $1 ORDER BY p.id FOR UPDATE OF p",
     )
     .bind(clip_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     let locked: Option<i64> =
         sqlx::query_scalar("SELECT id FROM clip_studio.clips WHERE id = $1 FOR UPDATE")
@@ -132,6 +134,7 @@ pub async fn begin_clip_deletion(
     let Some((consent_id, path)) = deleted else {
         return Ok(None);
     };
+    audit::remove_reasons(&mut *tx, clip_id).await?;
     if let Some(consent_id) = consent_id {
         sqlx::query(
             "UPDATE clip_studio.consents
@@ -143,7 +146,8 @@ pub async fn begin_clip_deletion(
         .execute(&mut *tx)
         .await?;
     }
-    Ok(Some(Deletion { tx, path }))
+    let projects = projects::clip_deleted(&mut tx, &project_ids).await?;
+    Ok(Some(Deletion { tx, path, projects }))
 }
 
 pub async fn begin_final_deletion(
@@ -179,6 +183,7 @@ pub async fn begin_final_deletion(
     Ok(Some(Deletion {
         tx,
         path: Some(path),
+        projects: Vec::new(),
     }))
 }
 

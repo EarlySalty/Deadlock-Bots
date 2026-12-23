@@ -2,7 +2,7 @@ use super::{audit, cas_miss, page, settings, usable_clip, USABLE_CONSENT};
 use crate::export::{Bundle, BundleClip};
 use crate::model::{Page, Project, ProjectItem};
 use crate::{Error, Result, PAGE_SIZE};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 
 const COLUMNS: &str =
     "id, guild_id, title, intro, state, assignee_id, created_at, updated_at, completed_at, revision";
@@ -83,11 +83,15 @@ pub async fn set_items(
     let unusable: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT wanted.id FROM unnest($1::bigint[]) AS wanted(id)
            LEFT JOIN clip_studio.clips c ON c.id = wanted.id AND c.guild_id = $2
-          WHERE c.id IS NULL OR NOT {usable}",
+          WHERE c.id IS NULL
+             OR (NOT {usable} AND NOT EXISTS (
+                 SELECT 1 FROM clip_studio.project_items i
+                  WHERE i.project_id = $3 AND i.clip_id = wanted.id))",
         usable = usable_clip()
     ))
     .bind(clip_ids)
     .bind(project.guild_id)
+    .bind(id)
     .fetch_all(&mut *tx)
     .await?;
     if !unusable.is_empty() {
@@ -159,6 +163,22 @@ pub async fn complete(
     let Some(project) = row else {
         return Err(cas_miss(&mut *tx, "projects", id).await?);
     };
+    let unusable: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT c.id FROM clip_studio.project_items i
+           JOIN clip_studio.clips c ON c.id = i.clip_id
+          WHERE i.project_id = $1 AND NOT {usable}
+          ORDER BY i.position",
+        usable = usable_clip()
+    ))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !unusable.is_empty() {
+        return Err(Error::Unusable(unusable));
+    }
+    if needs_recut(&mut *tx, id).await? {
+        return Err(Error::RecutNeeded);
+    }
     audit::record(
         &mut *tx,
         Some(actor_id),
@@ -215,7 +235,8 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
         .ok_or(Error::NotFound)?;
     let items = sqlx::query_as(&format!(
         "SELECT i.position, c.id AS clip_id, c.credit_name, c.credit_hidden, c.state, c.duration_ms, c.note,
-                {USABLE_CONSENT} AS consent_active, {usable} AS usable
+                {USABLE_CONSENT} AS consent_active, {usable} AS usable,
+                c.media_path IS NOT NULL AS has_media
            FROM clip_studio.project_items i
            JOIN clip_studio.clips c ON c.id = i.clip_id
           WHERE i.project_id = $1 ORDER BY i.position",
@@ -225,6 +246,101 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
     .fetch_all(pool)
     .await?;
     Ok((project, items))
+}
+
+pub(super) async fn clip_deleted(
+    tx: &mut Transaction<'_, Postgres>,
+    project_ids: &[i64],
+) -> Result<Vec<(i64, i64)>> {
+    let touched: Vec<(i64, i64)> = sqlx::query_as(
+        "WITH held AS (
+             SELECT j.id, j.state = 'completed' AND NOT EXISTS (
+                        SELECT 1 FROM clip_studio.publications p
+                         WHERE p.project_id = j.id
+                           AND p.state NOT IN ('failed', 'cleaned')) AS reopen
+               FROM clip_studio.projects j
+              WHERE j.id = ANY($1) AND j.state IN ('open', 'completed'))
+         UPDATE clip_studio.projects j
+            SET state = CASE WHEN held.reopen THEN 'open' ELSE j.state END,
+                completed_at = CASE WHEN held.reopen THEN NULL ELSE j.completed_at END,
+                updated_at = CASE WHEN held.reopen THEN now() ELSE j.updated_at END,
+                revision = j.revision + 1
+           FROM held WHERE j.id = held.id
+          RETURNING j.id, j.revision",
+    )
+    .bind(project_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (id, _) in &touched {
+        audit::record(
+            &mut **tx,
+            None,
+            "project_clip_deleted",
+            &format!("project:{id}"),
+            &serde_json::json!({}),
+        )
+        .await?;
+    }
+    Ok(touched)
+}
+
+pub async fn needs_recut<'e>(executor: impl PgExecutor<'e>, project_id: i64) -> Result<bool> {
+    let latest: Option<String> = sqlx::query_scalar(
+        "SELECT action FROM clip_studio.audit
+          WHERE target = $1 AND action IN ('project_clip_deleted', 'project_exported')
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("project:{project_id}"))
+    .fetch_optional(executor)
+    .await?;
+    Ok(latest.as_deref() == Some("project_clip_deleted"))
+}
+
+pub async fn record_export(
+    pool: &PgPool,
+    project_id: i64,
+    clip_ids: &[i64],
+    actor_id: i64,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM clip_studio.projects WHERE id = $1 FOR UPDATE")
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM unnest($1::bigint[]) AS packed(id)
+                             WHERE NOT EXISTS (SELECT 1 FROM clip_studio.clips c
+                                                WHERE c.id = packed.id))",
+    )
+    .bind(clip_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Ok(false);
+    }
+    audit::record(
+        &mut *tx,
+        Some(actor_id),
+        "project_exported",
+        &format!("project:{project_id}"),
+        &serde_json::json!({ "clip_ids": clip_ids }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn exported(pool: &PgPool, project_id: i64, items: &[ProjectItem]) -> Result<bool> {
+    let clip_ids: Vec<i64> = items.iter().map(|item| item.clip_id).collect();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM clip_studio.audit
+                        WHERE action = 'project_exported' AND target = $1
+                          AND detail->'clip_ids' = $2::text::jsonb)",
+    )
+    .bind(format!("project:{project_id}"))
+    .bind(serde_json::json!(clip_ids).to_string())
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn list(pool: &PgPool, guild_id: i64, before_id: Option<i64>) -> Result<Page<Project>> {

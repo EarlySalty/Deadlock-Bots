@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use tokio::sync::OnceCell;
 
 use crate::{ChatMessage, ChatParams, ChatProvider, ChatProviderError, ChatResponse};
 
+static OPEN_RECOVERIES: AtomicUsize = AtomicUsize::new(0);
 static LEDGER: OnceCell<(PgPool, &'static str)> = OnceCell::const_new();
 tokio::task_local! { static PURPOSE: String; }
 #[cfg(test)]
@@ -308,11 +310,34 @@ impl Drop for Attempt {
                 i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
             recovery_log(&completion);
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let open = OpenRecovery::new();
                 runtime.spawn(async move {
+                    let _open = open;
                     let _ = recover(&completion).await;
                 });
             }
         }
+    }
+}
+
+struct OpenRecovery;
+
+impl OpenRecovery {
+    fn new() -> Self {
+        OPEN_RECOVERIES.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for OpenRecovery {
+    fn drop(&mut self) {
+        OPEN_RECOVERIES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn wait_for_recoveries() {
+    while OPEN_RECOVERIES.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

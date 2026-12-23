@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use reqwest::header::HeaderValue;
 
-use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
+use super::backend::{BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend};
 use super::config::ConfigError;
 use super::types::{
     ContentBlock, StopReason, ToolChatRequest, ToolChatResponse, ToolChoice, Usage,
@@ -94,48 +94,71 @@ pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
 }
 
 pub fn parse_response(body: &Value) -> Result<ToolChatResponse, BackendError> {
-    let invalid = |reason| BackendError::new(FailureKind::InvalidOutput, reason);
-    let model = body["model"]
-        .as_str()
-        .ok_or_else(|| invalid("missing_model"))?
-        .to_owned();
+    let usage = serde_json::from_value::<Usage>(body["usage"].clone()).ok();
+    let request_id = body["id"].as_str().map(str::to_owned);
+    let model = body["model"].as_str().map(str::to_owned);
+    match (&model, parse_output(body)) {
+        (Some(model), Ok((content, stop_reason))) => Ok(ToolChatResponse {
+            model: model.clone(),
+            content,
+            stop_reason,
+            usage,
+            request_id,
+        }),
+        (_, outcome) => Err(BackendError::stopped(
+            outcome.err().unwrap_or("missing_model"),
+            StoppedReply {
+                stop_reason: unusable_stop(body),
+                model: model.unwrap_or_default(),
+                usage,
+                request_id,
+            },
+        )),
+    }
+}
+
+fn parse_output(body: &Value) -> Result<(Vec<ContentBlock>, StopReason), &'static str> {
+    if let Some(stop_reason) = unusable_stop(body) {
+        return Err(stop_reason);
+    }
     let mut content = Vec::new();
-    for block in body["content"]
-        .as_array()
-        .ok_or_else(|| invalid("missing_content"))?
-    {
-        match block["type"].as_str() {
-            Some("thinking" | "redacted_thinking") => {}
-            Some("text") => content.push(ContentBlock::Text {
-                text: text_field(block, "text").ok_or_else(|| invalid("content_block"))?,
-                cache_control: None,
-            }),
-            Some("tool_use") => content.push(ContentBlock::ToolUse {
-                id: text_field(block, "id").ok_or_else(|| invalid("content_block"))?,
-                name: text_field(block, "name").ok_or_else(|| invalid("content_block"))?,
-                input: block
-                    .get("input")
-                    .cloned()
-                    .ok_or_else(|| invalid("content_block"))?,
-                cache_control: None,
-            }),
-            _ => return Err(invalid("unknown_block")),
-        }
+    for block in body["content"].as_array().ok_or("missing_content")? {
+        content.extend(parse_block(block)?);
     }
     let stop_reason = match body["stop_reason"].as_str() {
         Some("end_turn" | "stop_sequence") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
         Some("max_tokens") => StopReason::MaxTokens,
-        _ => return Err(invalid("stop_reason")),
+        _ => return Err("stop_reason"),
     };
-    let usage = serde_json::from_value::<Usage>(body["usage"].clone()).ok();
-    Ok(ToolChatResponse {
-        model,
-        content,
-        stop_reason,
-        usage,
-        request_id: body["id"].as_str().map(str::to_owned),
-    })
+    Ok((content, stop_reason))
+}
+
+fn parse_block(block: &Value) -> Result<Option<ContentBlock>, &'static str> {
+    let field = |name| text_field(block, name).ok_or("content_block");
+    match block["type"].as_str() {
+        Some("thinking" | "redacted_thinking") => Ok(None),
+        Some("text") => Ok(Some(ContentBlock::Text {
+            text: field("text")?,
+            cache_control: None,
+        })),
+        Some("tool_use") => Ok(Some(ContentBlock::ToolUse {
+            id: field("id")?,
+            name: field("name")?,
+            input: block.get("input").cloned().ok_or("content_block")?,
+            cache_control: None,
+        })),
+        _ => Err("unknown_block"),
+    }
+}
+
+fn unusable_stop(body: &Value) -> Option<&'static str> {
+    match body["stop_reason"].as_str()? {
+        "refusal" => Some("refusal"),
+        "schema_enforcement_failed" => Some("schema_enforcement_failed"),
+        "model_context_window_exceeded" => Some("model_context_window_exceeded"),
+        _ => None,
+    }
 }
 
 fn text_field(block: &Value, field: &str) -> Option<String> {
@@ -292,6 +315,64 @@ mod tests {
         assert_eq!(parsed.stop_reason, StopReason::ToolUse);
         assert_eq!(parsed.content.len(), 2);
         assert_eq!(parsed.usage.map(|u| u.output_tokens), Some(4));
+    }
+
+    #[test]
+    fn a_billed_reply_without_usable_output_keeps_its_reason_model_and_usage() {
+        for stop_reason in [
+            "refusal",
+            "schema_enforcement_failed",
+            "model_context_window_exceeded",
+        ] {
+            let error = parse_response(&json!({
+                "id": "msg_1", "model": "claude-opus-5-6", "stop_reason": stop_reason,
+                "stop_details": null, "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 4}
+            }))
+            .expect_err("unusable reply");
+            assert_eq!(error.kind, FailureKind::InvalidOutput);
+            assert_eq!(error.reason, stop_reason);
+            let stopped = error.stopped.expect("stopped reply");
+            assert_eq!(stopped.stop_reason, Some(stop_reason));
+            assert_eq!(stopped.model, "claude-opus-5-6");
+            assert_eq!(stopped.usage.map(|usage| usage.output_tokens), Some(4));
+            assert_eq!(stopped.request_id.as_deref(), Some("msg_1"));
+        }
+    }
+
+    #[test]
+    fn a_billed_reply_the_parser_rejects_keeps_its_model_and_usage() {
+        let text = json!([{"type": "text", "text": "a"}]);
+        for (model, content, stop_reason, reason) in [
+            (
+                json!("m"),
+                json!([{"type": "new"}]),
+                "end_turn",
+                "unknown_block",
+            ),
+            (
+                json!("m"),
+                json!([{"type": "text"}]),
+                "end_turn",
+                "content_block",
+            ),
+            (json!("m"), json!(null), "end_turn", "missing_content"),
+            (json!("m"), text.clone(), "new_reason", "stop_reason"),
+            (json!(null), text, "end_turn", "missing_model"),
+        ] {
+            let error = parse_response(&json!({
+                "id": "msg_1", "model": model, "stop_reason": stop_reason,
+                "content": content, "usage": {"input_tokens": 3, "output_tokens": 4}
+            }))
+            .expect_err("unusable reply");
+            assert_eq!(error.kind, FailureKind::InvalidOutput);
+            assert_eq!(error.reason, reason);
+            let stopped = error.stopped.expect("reply details");
+            assert_eq!(stopped.stop_reason, None, "{reason}");
+            assert_eq!(stopped.model, model.as_str().unwrap_or_default());
+            assert_eq!(stopped.usage.map(|usage| usage.output_tokens), Some(4));
+            assert_eq!(stopped.request_id.as_deref(), Some("msg_1"));
+        }
     }
 
     #[test]

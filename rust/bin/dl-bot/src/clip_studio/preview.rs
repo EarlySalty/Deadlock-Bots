@@ -11,9 +11,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use dl_clip_studio::model::{
-    failure_code, outbox_kind, ClipState, MediaFacts, NewClip, SettingsPatch, SourceKind,
+    failure_code, outbox_kind, ClipState, MediaFacts, NewClip, Publication, SettingsPatch,
+    SourceKind,
 };
-use dl_clip_studio::store::{clips, projects, publications, settings};
+use dl_clip_studio::store::clips::{self, Decision};
+use dl_clip_studio::store::{projects, publications, settings};
 use dl_clip_studio::{consent, voting};
 use dl_discord::DiscordAdapter;
 use serde_json::json;
@@ -62,8 +64,28 @@ fn session_key_from(configured: Option<std::ffi::OsString>) -> anyhow::Result<Ve
         .context("CCS_PREVIEW_SESSION_KEY ungültig")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Empty,
+    OneWaiting,
+    Full,
+}
+
+impl Scenario {
+    fn parse(value: Option<&str>) -> anyhow::Result<Self> {
+        match value {
+            None | Some("full") => Ok(Self::Full),
+            Some("empty") => Ok(Self::Empty),
+            Some("one-waiting") => Ok(Self::OneWaiting),
+            Some(other) => bail!("--scenario {other} ungültig: empty, one-waiting oder full"),
+        }
+    }
+}
+
 struct Options {
     port: u16,
+    scenario: Scenario,
+    publishing: bool,
     brand: PathBuf,
     pg_bin: PathBuf,
 }
@@ -81,6 +103,8 @@ fn options() -> anyhow::Result<Options> {
             .context("--port fehlt")?
             .parse()
             .context("--port ungültig")?,
+        scenario: Scenario::parse(value("--scenario").as_deref())?,
+        publishing: args.iter().any(|arg| arg == "--publishing"),
         brand: value("--brand").context("--brand fehlt")?.into(),
         pg_bin: value("--pg-bin")
             .unwrap_or_else(|| "/usr/lib/postgresql/16/bin".into())
@@ -241,6 +265,17 @@ fn id(value: u64) -> i64 {
     i64::try_from(value).unwrap_or_default()
 }
 
+fn clip_title(name: &str) -> Option<&'static str> {
+    match name {
+        "riskanter-sprung" => Some("Riskanter Sprung vom Dach direkt in den Teamfight"),
+        "hakenwurf-mitte" => Some("Hakenwurf durch die Mitte"),
+        "stummer-clip" => Some("Vier gegen einen am Patron"),
+        "zipline-ambush" => Some("Hinterhalt an der Zipline"),
+        "neuer-upload" => Some("Letzte Sekunde, letzter Schuss"),
+        _ => None,
+    }
+}
+
 async fn clip(
     pool: &PgPool,
     creator: u64,
@@ -266,6 +301,9 @@ async fn clip(
         },
     )
     .await?;
+    if let Some(title) = clip_title(name) {
+        clips::set_title(pool, clip_id, title).await?;
+    }
     if state != ClipState::Processing {
         let facts = MediaFacts {
             width: 1920,
@@ -279,7 +317,7 @@ async fn clip(
     Ok(clip_id)
 }
 
-async fn seed(pool: &PgPool) -> anyhow::Result<()> {
+async fn configure(pool: &PgPool) -> anyhow::Result<String> {
     let guild = id(GUILD);
     let current = settings::ensure(pool, guild).await?;
     let license = current
@@ -300,34 +338,136 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
         enabled: true,
     };
     settings::update(pool, guild, current.revision, &patch, id(OWNER)).await?;
+    Ok(license)
+}
+
+async fn seed(pool: &PgPool, scenario: Scenario) -> anyhow::Result<()> {
+    let license = configure(pool).await?;
+    match scenario {
+        Scenario::Empty => Ok(()),
+        Scenario::OneWaiting => {
+            clip(
+                pool,
+                MEMBER,
+                "riskanter-sprung",
+                ClipState::Quarantine,
+                &license,
+            )
+            .await?;
+            Ok(())
+        }
+        Scenario::Full => seed_full(pool, &license).await,
+    }
+}
+
+async fn decided_clips(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    let refused = clip(pool, MEMBER, "stummer-clip", ClipState::Quarantine, license).await?;
+    let current = clips::get(pool, refused).await?;
+    let reason = "Der Ton fehlt ab der Hälfte. Lade den Clip bitte noch einmal mit Ton hoch.";
+    clips::moderate(
+        pool,
+        refused,
+        current.revision,
+        Decision::Reject(reason),
+        id(MODERATOR),
+    )
+    .await?;
+    let broken = clip(pool, MEMBER, "zu-klein", ClipState::Processing, license).await?;
+    clips::reject_processing(pool, broken, 1, "below_720p").await?;
+    let withdrawn = clip(pool, MEMBER, "doch-nicht", ClipState::Ready, license).await?;
+    clips::withdraw(pool, withdrawn, id(MEMBER)).await?;
+    for (creator, name) in [
+        (CUTTER, "dreifach-kill"),
+        (MODERATOR, "rettung-in-letzter-sekunde"),
+        (MEMBER, "zipline-ambush"),
+    ] {
+        clip(pool, creator, name, ClipState::Quarantine, license).await?;
+    }
+    Ok(())
+}
+
+async fn finished_project(pool: &PgPool, title: &str, license: &str) -> anyhow::Result<(i64, i64)> {
+    let owner = id(OWNER);
+    let mut chosen = Vec::new();
+    for (creator, part) in [(MEMBER, "a"), (CUTTER, "b")] {
+        let name = format!("{}-{part}", title.to_lowercase().replace(' ', "-"));
+        chosen.push(clip(pool, creator, &name, ClipState::Ready, license).await?);
+    }
+    let project = projects::create(pool, id(GUILD), title, None, owner).await?;
+    let project = projects::set_items(pool, project.id, project.revision, &chosen).await?;
+    let project = projects::complete(pool, project.id, project.revision, owner).await?;
+    Ok((project.id, project.revision))
+}
+
+async fn publication_in(
+    pool: &PgPool,
+    title: &str,
+    license: &str,
+    steps: usize,
+) -> anyhow::Result<Publication> {
+    let (project, revision) = finished_project(pool, title, license).await?;
+    let final_path = format!("final/{project}.mp4");
+    let video_id = format!("preview-{project}");
+    let mut publication =
+        publications::create(pool, project, revision, &final_path, id(OWNER)).await?;
+    if steps > 0 {
+        publication =
+            publications::set_uploaded(pool, publication.id, publication.revision, &video_id)
+                .await?;
+    }
+    if steps > 1 {
+        let at = Utc::now() + chrono::Duration::days(2);
+        publication =
+            publications::schedule(pool, publication.id, publication.revision, at).await?;
+    }
+    if steps > 2 {
+        publication =
+            publications::begin_public(pool, publication.id, publication.revision).await?;
+    }
+    Ok(publication)
+}
+
+async fn publication_states(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    finished_project(pool, "Fertig geschnitten", license).await?;
+    for (steps, title) in [
+        "Upload läuft",
+        "Privat bei YouTube",
+        "Fest geplant",
+        "Geht online",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        publication_in(pool, title, license, steps).await?;
+    }
+    let failed = publication_in(pool, "Upload fehlgeschlagen", license, 0).await?;
+    publications::mark_failed(pool, failed.id, failed.revision, "upload_failed").await?;
+    Ok(())
+}
+
+async fn seed_full(pool: &PgPool, license: &str) -> anyhow::Result<()> {
+    let guild = id(GUILD);
     let mut voted = Vec::new();
     for (creator, name) in [
         (MEMBER, "hakenwurf-mitte"),
         (CUTTER, "ult-über-drei"),
         (MODERATOR, "seelen-klau"),
     ] {
-        voted.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+        voted.push(clip(pool, creator, name, ClipState::Ready, license).await?);
     }
     let mut open = Vec::new();
     for (creator, name) in [(MEMBER, "verteidigung-patron"), (CUTTER, "flanke-links")] {
-        open.push(clip(pool, creator, name, ClipState::Ready, &license).await?);
+        open.push(clip(pool, creator, name, ClipState::Ready, license).await?);
     }
     clip(
         pool,
         MEMBER,
         "riskanter-sprung",
         ClipState::Quarantine,
-        &license,
+        license,
     )
     .await?;
-    clip(
-        pool,
-        MEMBER,
-        "neuer-upload",
-        ClipState::Processing,
-        &license,
-    )
-    .await?;
+    clip(pool, MEMBER, "neuer-upload", ClipState::Processing, license).await?;
     let owner = id(OWNER);
     let project =
         projects::create(pool, guild, "Woche 49", Some("Top-Clips der Woche"), owner).await?;
@@ -353,7 +493,9 @@ async fn seed(pool: &PgPool) -> anyhow::Result<()> {
     let next = projects::create(pool, guild, "Woche 50", Some("Entwurf"), owner).await?;
     projects::set_items(pool, next.id, next.revision, &open).await?;
     failed_jobs(pool, publication.id, open[0]).await?;
-    closed_vote(pool, &license).await
+    closed_vote(pool, license).await?;
+    publication_states(pool, license).await?;
+    decided_clips(pool, license).await
 }
 
 async fn failed_jobs(pool: &PgPool, publication_id: i64, clip_id: i64) -> anyhow::Result<()> {
@@ -417,7 +559,7 @@ async fn closed_vote(pool: &PgPool, license: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn config(port: u16, storage_root: PathBuf) -> Config {
+fn config(port: u16, publishing: bool, storage_root: PathBuf) -> Config {
     Config {
         guild_id: GUILD,
         bind: SocketAddr::from(([127, 0, 0, 1], port)),
@@ -429,7 +571,7 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
         ytdlp_path: PathBuf::from("/nonexistent/yt-dlp"),
         ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
         ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
-        tb_api_base: None,
+        tb_api_base: publishing.then(|| "http://127.0.0.1:9".into()),
         tb_dashboard_url: None,
         broker_base: "http://127.0.0.1:9".into(),
         probe_timeout: seconds(None, DEFAULT_PROBE_TIMEOUT_SECS),
@@ -443,6 +585,28 @@ fn config(port: u16, storage_root: PathBuf) -> Config {
     }
 }
 
+async fn sample_media(storage_root: &Path, clip_id: i64, media_path: &str) -> anyhow::Result<()> {
+    let video = storage_root.join(media_path);
+    let poster = storage_root.join("posters").join(format!("{clip_id}.jpg"));
+    let picture = format!(
+        "testsrc2=size=640x360:rate=10:duration=2,hue=h={}",
+        (clip_id * 47) % 360
+    );
+    let drawn = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&video)
+        .args(["-frames:v", "1"])
+        .arg(&poster)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await;
+    if !drawn.is_ok_and(|status| status.success()) {
+        tokio::fs::write(&video, b"ccs-preview").await?;
+    }
+    Ok(())
+}
+
 async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Result<Studio> {
     let guild = i64::try_from(cfg.guild_id)?;
     let current = settings::ensure(&pool, guild).await?;
@@ -450,12 +614,12 @@ async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Resu
     for dir in ["clips", "posters", "finals", "incoming", "work"] {
         tokio::fs::create_dir_all(cfg.storage_root.join(dir)).await?;
     }
-    let media: Vec<String> =
-        sqlx::query_scalar("SELECT media_path FROM clip_studio.clips WHERE media_path IS NOT NULL")
+    let media: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, media_path FROM clip_studio.clips WHERE media_path IS NOT NULL")
             .fetch_all(&pool)
             .await?;
-    for path in media {
-        tokio::fs::write(cfg.storage_root.join(path), b"ccs-preview").await?;
+    for (clip_id, path) in media {
+        sample_media(&cfg.storage_root, clip_id, &path).await?;
     }
     Ok(Studio {
         pool,
@@ -497,8 +661,14 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
     let db = dl_central_db::testing::test_pool_with_options(cluster.options())
         .await
         .context("Vorschau-Datenbank")?;
-    seed(db.pool()).await.context("Vorschau-Daten")?;
-    let cfg = config(options.port, cluster.dir.join("storage"));
+    seed(db.pool(), options.scenario)
+        .await
+        .context("Vorschau-Daten")?;
+    let cfg = config(
+        options.port,
+        options.publishing,
+        cluster.dir.join("storage"),
+    );
     let shared = Arc::new(studio(db.pool().clone(), cfg, session_key).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)
@@ -551,6 +721,163 @@ mod session_tests {
         );
         for invalid in ["", "a1", "not-a-hex-preview-key", &"g".repeat(64)] {
             assert!(session_key_from(Some(invalid.into())).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    const KEY: &[u8] = b"flow-test-session-key";
+
+    struct Site {
+        app: Router,
+        origin: String,
+        storage: tempfile::TempDir,
+    }
+
+    impl Site {
+        async fn new(pool: &PgPool) -> Self {
+            let storage = tempfile::tempdir().expect("storage");
+            let cfg = config(0, false, storage.path().to_path_buf());
+            let origin = cfg.public_origin.clone();
+            let shared = studio(pool.clone(), cfg, KEY.to_vec())
+                .await
+                .expect("studio");
+            Self {
+                app: public_router(Arc::new(shared)),
+                origin,
+                storage,
+            }
+        }
+
+        async fn send(&self, method: Method, path: &str, body: Value) -> (StatusCode, String) {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{BASE}{path}"))
+                .header(header::COOKIE, auth::tests::cookie_for(OWNER, KEY))
+                .header(header::ORIGIN, &self.origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 << 20).await.expect("body");
+            (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+        }
+
+        async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+            let (status, text) = self.send(Method::POST, path, body).await;
+            (status, serde_json::from_str(&text).expect("json"))
+        }
+    }
+
+    async fn seeded() -> (dl_central_db::testing::TestDb, Site) {
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let license = configure(db.pool()).await.expect("settings");
+        for name in ["erster-clip", "zweiter-clip"] {
+            clip(db.pool(), MEMBER, name, ClipState::Quarantine, &license)
+                .await
+                .expect("waiting clip");
+        }
+        let site = Site::new(db.pool()).await;
+        (db, site)
+    }
+
+    async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
+        clips::list_waiting(pool, id(GUILD), 1)
+            .await
+            .expect("waiting clips")
+            .remove(0)
+    }
+
+    fn queue_part(reply: &Value) -> &str {
+        let html = reply["html"].as_str().expect("html");
+        let start = html.find("id=\"queue\"").expect("queue region");
+        &html[start..]
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn a_note_hands_the_queue_the_revision_it_needs_to_decide() {
+        let (db, site) = seeded().await;
+        let clip = first_waiting(db.pool()).await;
+        let path = format!("/api/clips/{}", clip.id);
+        let (status, noted) = site
+            .post(
+                &format!("{path}/notes"),
+                json!({"rev": clip.revision, "note": "Gute Szene", "tags": ""}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let revision = first_waiting(db.pool()).await.revision;
+        assert!(revision > clip.revision);
+        let queue = queue_part(&noted);
+        assert!(queue.contains(&format!("name=\"rev\" value=\"{revision}\"")));
+        assert!(queue.contains("Gute Szene"));
+
+        let decide = |rev: i64| json!({"rev": rev, "from": "card", "state": "ready"});
+        let endpoint = format!("{path}/moderate");
+        let (status, stale) = site.post(&endpoint, decide(clip.revision)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stale["stale"], json!(true));
+
+        let (status, decided) = site.post(&endpoint, decide(revision)).await;
+        assert_eq!(status, StatusCode::OK);
+        let queue = queue_part(&decided);
+        assert!(!queue.contains(&format!("/clips/{}/moderate", clip.id)));
+        assert!(queue.contains("1 Clip wartet"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn a_clip_page_is_a_page_for_every_visit() {
+        let (db, site) = seeded().await;
+        let clip_id = first_waiting(db.pool()).await.id;
+        let request = Request::builder()
+            .uri(format!("{BASE}/studio/clips/{clip_id}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = site.app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.expect("body");
+        let signed_out = String::from_utf8(bytes.to_vec()).expect("utf-8");
+        assert!(signed_out.contains("Mit Discord anmelden"));
+        assert!(!signed_out.contains("<video"));
+
+        std::fs::remove_file(site.storage.path().join(format!("{clip_id}.mp4"))).expect("video");
+        let path = format!("/studio/clips/{clip_id}");
+        let (status, lost) = site.send(Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(lost.contains("liegt nicht mehr auf dem Server"));
+
+        let (status, gone) = site
+            .send(Method::GET, "/studio/clips/999999", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(gone.contains("Seite nicht gefunden"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn the_archive_shows_waiting_clips_only_on_request() {
+        let (db, site) = seeded().await;
+        let card = format!("id=\"clip-{}\"", first_waiting(db.pool()).await.id);
+        for (path, listed) in [("/studio", false), ("/studio?state=quarantine", true)] {
+            let (status, page) = site.send(Method::GET, path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page.contains(&card), listed, "{path}");
         }
     }
 }

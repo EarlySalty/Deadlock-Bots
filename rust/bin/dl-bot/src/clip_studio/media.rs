@@ -14,6 +14,7 @@ use url::Url;
 use super::{upload, Studio};
 
 const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
+const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
 
 #[derive(Debug)]
@@ -128,6 +129,10 @@ pub async fn stage_upload(
     tokio::fs::rename(&finished.path, dir.join(format!("media.{}", finished.ext))).await
 }
 
+fn output_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.is_empty())
+}
+
 async fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
     command
         .stdin(Stdio::null())
@@ -142,13 +147,8 @@ async fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
         Ok(output.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(stderr
-            .lines()
-            .last()
-            .unwrap_or("failed")
-            .chars()
-            .take(300)
-            .collect())
+        let last = output_lines(&stderr).next_back().unwrap_or("failed");
+        Err(last.chars().take(300).collect())
     }
 }
 
@@ -305,7 +305,38 @@ pub async fn virustotal(studio: &Studio, sha256: &[u8; 32]) -> Reputation {
     }
 }
 
-async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String> {
+const TITLE_LINE: &str = "ddc-title=";
+const TOO_LARGE_LINE: &str = "[download] File is larger than max-filesize";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Downloaded {
+    title: Option<String>,
+    too_large: bool,
+}
+
+fn source_title(raw: &str) -> Option<String> {
+    let title: String = raw.trim().chars().take(MAX_TITLE_CHARS).collect();
+    (!title.is_empty() && title != "NA").then_some(title)
+}
+
+fn read_download(raw: &[u8]) -> Downloaded {
+    let text = String::from_utf8_lossy(raw);
+    let title = output_lines(&text)
+        .find_map(|line| line.strip_prefix(TITLE_LINE))
+        .and_then(source_title);
+    let too_large = output_lines(&text).any(|line| line.starts_with(TOO_LARGE_LINE));
+    Downloaded { title, too_large }
+}
+
+fn missing_file_reason(too_large: bool) -> &'static str {
+    if too_large {
+        "too_large"
+    } else {
+        "file_missing"
+    }
+}
+
+async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded, String> {
     let link = clip
         .source_url
         .as_deref()
@@ -317,7 +348,14 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
-        .args(["--no-playlist", "--no-progress", "--no-config", "--quiet"])
+        .args([
+            "--no-playlist",
+            "--no-progress",
+            "--no-config",
+            "--no-quiet",
+        ])
+        .args(["--encoding", "utf-8", "--print"])
+        .arg(format!("after_move:{TITLE_LINE}%(title)s"))
         .args(["--max-filesize", &studio.cfg.max_upload_bytes.to_string()])
         .args(["-f", "bv*[height>=720]+ba/b[height>=720]"])
         .args(["--merge-output-format", "mp4"])
@@ -327,7 +365,18 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<(), String
         .arg(dir.join("media.%(ext)s"))
         .arg("--")
         .arg(&link.url);
-    run(command, studio.cfg.download_timeout).await.map(|_| ())
+    run(command, studio.cfg.download_timeout)
+        .await
+        .map(|output| read_download(&output))
+}
+
+async fn store_title(studio: &Studio, clip_id: i64, title: Option<&str>) {
+    let Some(title) = title else {
+        return;
+    };
+    if let Err(error) = clips::set_title(&studio.pool, clip_id, title).await {
+        tracing::warn!(clip_id, %error, "Clip Studio: Titel nicht gespeichert");
+    }
 }
 
 async fn clear_dir(dir: &Path) -> Result<(), String> {
@@ -344,6 +393,15 @@ async fn clear_dir(dir: &Path) -> Result<(), String> {
 fn is_final_output(name: &str) -> bool {
     name.strip_prefix("media.")
         .is_some_and(|ext| ["mp4", "mov", "webm", "mkv"].contains(&ext))
+}
+
+pub async fn is_stored(root: &Path, relative: Option<&str>) -> bool {
+    match relative {
+        Some(relative) => tokio::fs::metadata(root.join(relative))
+            .await
+            .is_ok_and(|meta| meta.is_file()),
+        None => false,
+    }
 }
 
 async fn staged_file(dir: &Path) -> Option<PathBuf> {
@@ -416,17 +474,24 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
     }
     let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);
     let dir = work_dir(studio, clip.id);
+    let mut too_large = false;
     if kind != SourceKind::File && staged_file(&dir).await.is_none() {
-        if let Err(error) = download(studio, &clip, &dir).await {
-            tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
-            if attempts >= 3 {
-                return reject(studio, &clip, "download_failed").await;
+        match download(studio, &clip, &dir).await {
+            Ok(downloaded) => {
+                store_title(studio, clip.id, downloaded.title.as_deref()).await;
+                too_large = downloaded.too_large;
             }
-            return Ok(Outcome::Retry(error));
+            Err(error) => {
+                tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
+                if attempts >= 3 {
+                    return reject(studio, &clip, "download_failed").await;
+                }
+                return Ok(Outcome::Retry(error));
+            }
         }
     }
     let Some(source) = staged_file(&dir).await else {
-        return reject(studio, &clip, "file_missing").await;
+        return reject(studio, &clip, missing_file_reason(too_large)).await;
     };
     let probe = match probe(studio, &source).await {
         Ok(probe) => probe,
@@ -506,5 +571,36 @@ async fn finish(
             }
             Err(error.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_skip_is_told_apart_from_a_missing_file() {
+        let skipped: [&[u8]; 4] = [
+            b"[info] t: Downloading 1 format(s): c\n\r[download] File is larger than max-filesize (77282 bytes > 1000 bytes). Aborting.\n",
+            b"[info] t: Downloading 1 format(s): v+a\n\r[download] File is larger than max-filesize (48247 bytes > 1000 bytes). Aborting.\n\r[download] File is larger than max-filesize (27633 bytes > 1000 bytes). Aborting.\n",
+            b"[info] t: Downloading 1 format(s): v+a\n\r[download] File is larger than max-filesize (48247 bytes > 40000 bytes). Aborting.\n[download] Destination: dl/media.fa.m4a\n[download] Download completed\n",
+            b"[info] t: Downloading 1 format(s): v+a\n[download] Destination: dl/media.fv.mp4\n[download] Download completed\n\r[download] File is larger than max-filesize (492448 bytes > 100000 bytes). Aborting.\n",
+        ];
+        for raw in skipped {
+            let skipped = read_download(raw);
+            assert!(skipped.too_large);
+            assert_eq!(skipped.title, None);
+            assert_eq!(missing_file_reason(skipped.too_large), "too_large");
+        }
+        assert!(!is_final_output("media.fa.m4a"));
+        assert!(!is_final_output("media.fv.mp4"));
+
+        let done = read_download(
+            b"[info] t: Downloading 1 format(s): c\n[download] Destination: dl/media.mp4\n[download] Download completed\nddc-title=Test titel\n",
+        );
+        assert!(!done.too_large);
+        assert_eq!(done.title.as_deref(), Some("Test titel"));
+        assert_eq!(missing_file_reason(done.too_large), "file_missing");
+        assert_eq!(read_download(b"ddc-title=NA\n").title, None);
     }
 }
