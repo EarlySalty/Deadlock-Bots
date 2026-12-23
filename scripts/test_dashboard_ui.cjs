@@ -462,6 +462,7 @@ function loadPage(mode = 'ok', hang = null) {
             window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
             window.Chart = class { constructor(canvas,config) {this.canvas=canvas.canvas||canvas;this.data=config.data;this.options=config.options;page.charts.push(this);} destroy(){this.destroyed=true;} resize(){} update(){} };
             window.Chart.defaults={};
+            window.vis = {Network:networkStub()};
             window.AbortSignal.timeout = () => {
                 const controller = new window.AbortController();
                 page.aborts.push(() => controller.abort(new window.DOMException('timeout','TimeoutError')));
@@ -494,7 +495,7 @@ async function openTab(page, name) {
     document.querySelector('.tab-btn[data-tab="'+name+'"]').click();
     await wait(15);
     const panel = document.querySelector('.tab-panel[data-tab="'+name+'"]');
-    for (const button of panel.querySelectorAll('button[id]')) if (/refresh/i.test(button.id)) button.click();
+    for (const button of panel.querySelectorAll('button[id]')) if (/refresh|map-reload/i.test(button.id)) button.click();
     panel.querySelector('#audit-filters')?.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
     await wait(60);
     return panel;
@@ -507,14 +508,11 @@ function assertNothingPending(page, panel, label) {
         else if (!/den Stand von/.test(panel.textContent)) assert.ok(!isShown(empty), label+': empty text '+empty.id+' is hidden after a failed load');
     }
 }
-const MAP_LOADED_ONCE = ['brain-knowledge-stamp','brain-knowledge-gaps','brain-knowledge-summary','brain-knowledge-repositories','brain-game-summary','brain-game-sources','brain-map-summary','brain-map-layout'];
-function assertCleared(page, panel, label, loadedOnce = []) {
+function assertCleared(page, panel, label) {
     assertNothingPending(page, panel, label);
-    const copy = panel.cloneNode(true);
-    for (const id of loadedOnce) copy.querySelector('#'+id)?.remove();
-    const left = panelText(copy).split('\n').map(line => line.trim()).filter(line => MARKER.test(line));
+    const left = panelText(panel).split('\n').map(line => line.trim()).filter(line => MARKER.test(line));
     assert.deepEqual(left, [], label+': nothing of the old data stays');
-    assert.doesNotMatch(copy.textContent, AGE_CLAIM, label+': a cleared view claims no age');
+    assert.doesNotMatch(panel.textContent, AGE_CLAIM, label+': a cleared view claims no age');
     for (const chart of page.charts) if (panel.contains(chart.canvas)) assert.ok(chart.destroyed, label+': chart '+chart.canvas.id+' is destroyed');
 }
 async function sweepEveryView() {
@@ -532,11 +530,16 @@ async function sweepEveryView() {
             check(() => assert.match(panelText(panel), MARKER, name+': the fixture reaches the view'));
             page.mode = failure;
             panel = await openTab(page, name);
-            if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403', MAP_LOADED_ONCE));
-            if (failure === 'expired') check(() => assertCleared(page, panel, name+'/401', MAP_LOADED_ONCE));
+            if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403'));
+            if (failure === 'expired') check(() => assertCleared(page, panel, name+'/401'));
             if (failure === 'down') check(() => {
                 assertNothingPending(page, panel, name+'/503');
                 if (MARKER.test(panelText(panel))) assert.match(panel.textContent, /den Stand von/, name+'/503: kept data is marked as old');
+                if (name === 'brain') {
+                    for (const id of ['brain-map-error','brain-knowledge-stamp']) assert.match(panel.querySelector('#'+id).textContent, /den Stand von/, id+'/503: the kept part names its age');
+                    assert.equal(panel.querySelector('#brain-map-layout').hidden, false, 'brain/503: the map stays');
+                    assert.match(panel.querySelector('#brain-knowledge-summary').textContent, MARKER, 'brain/503: the knowledge figures stay');
+                }
             });
             page.dom.window.close();
             const cold = loadPage(failure);

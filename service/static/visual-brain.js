@@ -719,6 +719,10 @@
         }
     }
 
+    function failedAnswer(message, status) {
+        return Object.assign(new Error(message), {status});
+    }
+
     async function loadKnowledgeStatus() {
         const generation=++statusGeneration;
         const summary=byId('brain-knowledge-summary'), stamp=byId('brain-knowledge-stamp');
@@ -729,7 +733,7 @@
                 const rejection = await readAgentError(response, '/api/brain/knowledge-status', () => loadKnowledgeStatus());
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('/api/brain/knowledge-status', response.status);
-                throw new Error('unavailable');
+                throw failedAnswer('unavailable', response.status);
             }
             const status=await response.json();
             window.clearAgentRejection?.('/api/brain/knowledge-status');
@@ -753,7 +757,14 @@
                 item.textContent=gap.title+': '+(/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(gap.reason)?window.unknownLabel('Grund ohne Klartext', gap.reason):gap.reason)+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
             if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
-        } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';} }
+            keptStands.set('brain-knowledge', formatClock());
+        } catch (error) {
+            if(generation!==statusGeneration) return;
+            const hint=keptStandHint('brain-knowledge', error);
+            if(hint) { stamp.textContent=hint; return; }
+            keptStands.delete('brain-knowledge');
+            renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';}
+        }
     }
 
     let loadRun = null;
@@ -764,11 +775,15 @@
         return loadRun;
     }
 
+    function clearMapTexts() {
+        for (const part of [ui.results, ui.count, ui.title, ui.meta, ui.source, ui.evidence, ui.links, byId('brain-map-topics')]) part.replaceChildren();
+    }
+
     async function loadMap() {
         loading = true;
         const knowledge = loadKnowledgeStatus();
         if (graph) ui.error.hidden = true;
-        ui.status.textContent = '';
+        if (!graph) ui.status.textContent = '';
         byId('brain-map-reload').disabled = true;
         const signal = window.readSignal();
         loadLibrary().catch(() => {});
@@ -778,11 +793,11 @@
                 const rejection = await readAgentError(response, '/api/brain/graph', () => load(true));
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('/api/brain/graph', response.status);
-                throw new Error(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.');
+                throw failedAnswer(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.', response.status);
             }
             const data = await response.json();
             window.clearAgentRejection?.('/api/brain/graph');
-            if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw new Error('Die Wissenskarte enthält noch keine Dokumente.');
+            if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw failedAnswer('Die Wissenskarte enthält noch keine Dokumente.', response.status);
             graph = data;
             ui.error.hidden = true;
             topics = new Map();
@@ -801,9 +816,18 @@
             const initial = data.nodes.find(node => node.id === selected) || data.nodes.find(node => node.kind === 'document' && /concierge/.test(node.source_file) && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document' && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document') || data.nodes[0];
             if (view.type === 'node') select(initial.id); else selected = null;
             showResults();
+            keptStands.set('brain-map', formatClock());
             try { await loadLibrary(); window.clearAgentRejection?.('/api/brain/graph-library.js'); const current = nodes.get(selected) || initial; draw(current, neighbors.get(current.id) || []); }
             catch (error) { ui.error.textContent = error.message + ' Suche und Verbindungsliste bleiben bedienbar.'; ui.error.hidden = false; }
         } catch (error) {
+            const hint = graph ? keptStandHint('brain-map', error) : '';
+            if (hint) {
+                ui.error.textContent = hint;
+                ui.error.hidden = false;
+                return;
+            }
+            keptStands.delete('brain-map');
+            clearMapTexts();
             graph = null;
             ui.summary.textContent = 'Kein aktueller Kartenstand verfügbar.';
             network?.destroy();
@@ -815,8 +839,8 @@
         } finally {
             loading = false;
             byId('brain-map-reload').disabled = false;
+            await knowledge;
         }
-        await knowledge;
     }
 
     ui.search.addEventListener('input', () => {

@@ -176,7 +176,8 @@ the error sentence.
 
 - After a later 401 or 403, the knowledge map and knowledge status stay on screen
   until "Karte neu laden": they are not refetched when the tab is reopened. Older
-  than this round; the guard leaves these elements out of its refusal check.
+  than this round. "Karte neu laden" itself keeps both on a temporary failure and
+  clears both on 401 or 403 since the integrator's fix (`SWEEP-R5.md`).
 - With the map script missing, "Suchen" and the two view buttons stay visible but
   do nothing; the status text and "Neu laden" lead out of the state.
 - Some error sentences append the server's message (also open after round four).
