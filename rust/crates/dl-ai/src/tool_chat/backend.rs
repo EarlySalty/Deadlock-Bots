@@ -13,6 +13,7 @@ pub enum FailureKind {
     Timeout,
     InvalidRequest,
     InvalidOutput,
+    Cancelled,
 }
 
 impl FailureKind {
@@ -27,6 +28,7 @@ impl FailureKind {
             Self::Timeout => "timeout",
             Self::InvalidRequest => "invalid_request",
             Self::InvalidOutput => "invalid_output",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -39,7 +41,7 @@ impl FailureKind {
     }
 
     pub fn allows_fallback(self) -> bool {
-        !matches!(self, Self::InvalidRequest)
+        !matches!(self, Self::InvalidRequest | Self::Cancelled)
     }
 
     pub fn ledger_code(self) -> &'static str {
@@ -51,13 +53,14 @@ impl FailureKind {
             Self::Timeout => "timeout",
             Self::InvalidRequest => "invalid_request",
             Self::InvalidOutput => "invalid_output",
+            Self::Cancelled => "cancelled",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoppedReply {
-    pub stop_reason: &'static str,
+    pub stop_reason: Option<&'static str>,
     pub model: String,
     pub usage: Option<Usage>,
     pub request_id: Option<String>,
@@ -79,10 +82,10 @@ impl BackendError {
         }
     }
 
-    pub fn stopped(reply: StoppedReply) -> Self {
+    pub fn stopped(reason: &'static str, reply: StoppedReply) -> Self {
         Self {
             kind: FailureKind::InvalidOutput,
-            reason: reply.stop_reason,
+            reason,
             stopped: Some(Box::new(reply)),
         }
     }

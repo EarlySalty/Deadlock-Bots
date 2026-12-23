@@ -4,16 +4,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 
 use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
 use super::config::Target;
 use super::types::{ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
 
+pub const SHUTDOWN_CLOSE_BUDGET: Duration = Duration::from_millis(3500);
 const LEDGER_FINISH_BUDGET: Duration = Duration::from_secs(2);
+const LEDGER_BEGIN_GRACE: Duration = Duration::from_secs(1);
 const TOOL_CHOICE_UNSUPPORTED: &str = "tool_choice_unsupported";
 const IMAGES_UNSUPPORTED: &str = "images_unsupported";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Shutdown {
+    Serving,
+    Draining,
+    Closing,
+}
+
+fn shutting_down() -> BackendError {
+    BackendError::new(FailureKind::Cancelled, "shutting_down")
+}
 
 fn adapt_tool_choice<'a>(
     request: &'a ToolChatRequest,
@@ -92,6 +105,7 @@ pub struct SlotRouter {
     slots: BTreeMap<String, Vec<Target>>,
     providers: BTreeMap<String, ProviderHandle>,
     ledger: Arc<dyn UsageLedger>,
+    shutdown: watch::Sender<Shutdown>,
 }
 
 impl SlotRouter {
@@ -104,6 +118,49 @@ impl SlotRouter {
             slots,
             providers,
             ledger,
+            shutdown: watch::Sender::new(Shutdown::Serving),
+        }
+    }
+
+    pub fn start_drain(&self) {
+        self.shutdown.send_replace(Shutdown::Draining);
+    }
+
+    pub fn cancel_all(&self) {
+        self.shutdown.send_replace(Shutdown::Closing);
+    }
+
+    async fn cancelled(&self, target: &Target) {
+        let limit = if target.cancel_on_shutdown {
+            Shutdown::Draining
+        } else {
+            Shutdown::Closing
+        };
+        let mut stage = self.shutdown.subscribe();
+        if stage.wait_for(|stage| *stage >= limit).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn begin_entry(
+        &self,
+        slot: &str,
+        target: &Target,
+        deadline: Instant,
+    ) -> Result<Box<dyn LedgerEntry>, BackendError> {
+        let begin = tokio::time::timeout_at(
+            deadline,
+            self.ledger.begin(slot, &target.provider, &target.model),
+        );
+        let abandoned = async {
+            self.cancelled(target).await;
+            tokio::time::sleep(LEDGER_BEGIN_GRACE).await;
+        };
+        tokio::select! {
+            biased;
+            begun = begin => begun
+                .map_err(|_| BackendError::new(FailureKind::Timeout, "ledger_timeout"))?,
+            () = abandoned => Err(shutting_down()),
         }
     }
 
@@ -264,7 +321,10 @@ impl SlotRouter {
                         wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                         "AI_GATEWAY_RETRY"
                     );
-                    tokio::time::sleep(wait).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = self.cancelled(target) => {}
+                    }
                     tries += 1;
                 }
                 outcome => return outcome,
@@ -298,11 +358,15 @@ impl SlotRouter {
             target.queue_timeout.unwrap_or(handle.queue_timeout)
         };
         let queue_deadline = deadline.min(attempt_started + queue_limit);
-        let permit =
-            tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned())
-                .await
+        let queued =
+            tokio::time::timeout_at(queue_deadline, Arc::clone(&handle.permits).acquire_owned());
+        let permit = tokio::select! {
+            biased;
+            () = self.cancelled(target) => return Err(shutting_down()),
+            permit = queued => permit
                 .map_err(|_| BackendError::new(FailureKind::Busy, "queue_timeout"))?
-                .map_err(|_| BackendError::new(FailureKind::Permanent, "pool_closed"))?;
+                .map_err(|_| BackendError::new(FailureKind::Permanent, "pool_closed"))?,
+        };
         let queued_ms = attempt_started.elapsed().as_millis();
         let deadline = deadline.min(Instant::now() + target.timeout);
         let call = CallTarget {
@@ -317,23 +381,20 @@ impl SlotRouter {
         let entry = if handle.backend.records_own_usage() {
             None
         } else {
-            Some(
-                tokio::time::timeout_at(
-                    deadline,
-                    self.ledger.begin(slot, &target.provider, &target.model),
-                )
-                .await
-                .map_err(|_| BackendError::new(FailureKind::Timeout, "ledger_timeout"))??,
-            )
+            Some(self.begin_entry(slot, target, deadline).await?)
         };
         let ledger_begin_ms = ledger_started.elapsed().as_millis();
         let backend_started = Instant::now();
-        let result = crate::usage::with_purpose(
+        let answered = crate::usage::with_purpose(
             slot,
             tokio::time::timeout_at(deadline, handle.backend.complete(request, &call)),
-        )
-        .await
-        .unwrap_or(Err(BackendError::new(FailureKind::Timeout, "slot_timeout")));
+        );
+        let result = tokio::select! {
+            biased;
+            () = self.cancelled(target) => Err(shutting_down()),
+            answer = answered => answer
+                .unwrap_or(Err(BackendError::new(FailureKind::Timeout, "slot_timeout"))),
+        };
         let backend_ms = backend_started.elapsed().as_millis();
         drop(permit);
         let ledger_finish_started = Instant::now();
@@ -648,6 +709,7 @@ mod tests {
             attempts: 1,
             retry_backoff: Duration::ZERO,
             deadline: Duration::from_secs(60),
+            cancel_on_shutdown: false,
             temperature: None,
             effort: None,
         }
@@ -676,15 +738,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_billed_reply_without_usable_output_is_ledgered_with_its_tokens() {
-        let backend = FakeBackend::new(vec![Err(BackendError::stopped(StoppedReply {
-            stop_reason: "refusal",
-            model: "m1".into(),
-            usage: Some(Usage {
-                output_tokens: 7,
-                ..Usage::default()
-            }),
-            request_id: Some("msg_1".into()),
-        }))]);
+        let backend = FakeBackend::new(vec![Err(BackendError::stopped(
+            "refusal",
+            StoppedReply {
+                stop_reason: Some("refusal"),
+                model: "m1".into(),
+                usage: Some(Usage {
+                    output_tokens: 7,
+                    ..Usage::default()
+                }),
+                request_id: Some("msg_1".into()),
+            },
+        ))]);
         let ledger = Arc::new(FakeLedger::default());
         let router = router(
             vec![target("plan", "m1")],

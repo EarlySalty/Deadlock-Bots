@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::antigravity_plan::load_skills;
 
+pub const MAX_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 const EFFORT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -14,6 +15,8 @@ const EFFORT_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max
 pub struct GatewayConfig {
     pub listen: SocketAddr,
     pub max_request_bytes: usize,
+    #[serde(default = "longest_shutdown_drain_ms")]
+    pub shutdown_drain_ms: u64,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub slots: BTreeMap<String, SlotConfig>,
 }
@@ -79,6 +82,8 @@ pub struct SlotConfig {
     #[serde(default)]
     pub queue_timeout_ms: Option<u64>,
     #[serde(default)]
+    pub cancel_on_shutdown: bool,
+    #[serde(default)]
     pub fallback: Vec<FallbackConfig>,
     #[serde(default)]
     pub temperature: Option<f64>,
@@ -88,6 +93,10 @@ pub struct SlotConfig {
 
 fn single_attempt() -> u32 {
     1
+}
+
+fn longest_shutdown_drain_ms() -> u64 {
+    u64::try_from(MAX_SHUTDOWN_DRAIN.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +122,7 @@ pub struct Target {
     pub attempts: u32,
     pub retry_backoff: Duration,
     pub deadline: Duration,
+    pub cancel_on_shutdown: bool,
     pub temperature: Option<f64>,
     pub effort: Option<String>,
 }
@@ -145,6 +155,12 @@ impl GatewayConfig {
         }
         if self.max_request_bytes == 0 {
             return invalid("max_request_bytes must be positive".into());
+        }
+        if self.shutdown_drain() > MAX_SHUTDOWN_DRAIN {
+            return invalid(format!(
+                "shutdown_drain_ms must be at most {}",
+                MAX_SHUTDOWN_DRAIN.as_millis()
+            ));
         }
         for (name, provider) in &self.providers {
             provider.validate(name)?;
@@ -198,6 +214,10 @@ impl GatewayConfig {
         Ok(())
     }
 
+    pub fn shutdown_drain(&self) -> Duration {
+        Duration::from_millis(self.shutdown_drain_ms)
+    }
+
     fn takes_effort(&self, provider: &str) -> bool {
         self.providers
             .get(provider)
@@ -220,6 +240,7 @@ impl GatewayConfig {
             attempts: slot.attempts,
             retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
             deadline,
+            cancel_on_shutdown: slot.cancel_on_shutdown,
             temperature: slot.temperature,
             effort: slot.effort.clone(),
         };
@@ -233,6 +254,7 @@ impl GatewayConfig {
                 attempts: slot.attempts,
                 retry_backoff: Duration::from_millis(slot.retry_backoff_ms),
                 deadline,
+                cancel_on_shutdown: slot.cancel_on_shutdown,
                 temperature: slot.temperature,
                 effort: fallback.effort.clone().or_else(|| {
                     slot.effort
@@ -706,6 +728,36 @@ refresh_timeout_ms = 10000
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_forum_slots_are_cancelled_at_shutdown() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        let config = GatewayConfig::parse(shipped).expect("shipped config");
+        for (name, slot) in &config.slots {
+            assert!(
+                config
+                    .targets(slot)
+                    .iter()
+                    .all(|target| target.cancel_on_shutdown == name.starts_with("brain_forum_")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shutdown_drain_is_optional_and_bounded() {
+        let with = |millis: u64| {
+            GatewayConfig::parse(&SAMPLE.replace(
+                "max_request_bytes = 1048576",
+                &format!("max_request_bytes = 1048576\nshutdown_drain_ms = {millis}"),
+            ))
+        };
+        let unset = GatewayConfig::parse(SAMPLE).expect("config without a drain limit");
+        assert_eq!(unset.shutdown_drain(), MAX_SHUTDOWN_DRAIN);
+        assert_eq!(with(0).expect("zero").shutdown_drain(), Duration::ZERO);
+        assert!(with(5000).is_ok());
+        assert!(with(5001).is_err());
     }
 
     #[test]

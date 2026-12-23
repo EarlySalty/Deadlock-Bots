@@ -127,7 +127,7 @@ fn failure_response(failure: RouteError) -> Response {
                 ),
                 FailureKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout_error"),
                 FailureKind::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request_error"),
-                FailureKind::Unavailable | FailureKind::Permanent => {
+                FailureKind::Unavailable | FailureKind::Permanent | FailureKind::Cancelled => {
                     (StatusCode::SERVICE_UNAVAILABLE, "api_error")
                 }
                 FailureKind::InvalidOutput => (StatusCode::BAD_GATEWAY, "api_error"),
@@ -358,6 +358,7 @@ mod tests {
                     attempts: 1,
                     retry_backoff: Duration::ZERO,
                     deadline: Duration::from_secs(5),
+                    cancel_on_shutdown: false,
                     temperature: None,
                     effort: None,
                 }],
@@ -836,16 +837,19 @@ mod tests {
             _request: &ToolChatRequest,
             _target: &CallTarget,
         ) -> Result<ToolChatResponse, BackendError> {
-            Err(BackendError::stopped(StoppedReply {
-                stop_reason: "refusal",
-                model: "claude-opus-5-6".into(),
-                usage: Some(Usage {
-                    input_tokens: 3,
-                    output_tokens: 4,
-                    ..Usage::default()
-                }),
-                request_id: None,
-            }))
+            Err(BackendError::stopped(
+                "refusal",
+                StoppedReply {
+                    stop_reason: Some("refusal"),
+                    model: "claude-opus-5-6".into(),
+                    usage: Some(Usage {
+                        input_tokens: 3,
+                        output_tokens: 4,
+                        ..Usage::default()
+                    }),
+                    request_id: None,
+                },
+            ))
         }
     }
 

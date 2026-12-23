@@ -1,12 +1,16 @@
+mod drain;
 mod http;
 mod provider_check;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use dl_ai::tool_chat::{build_router, GatewayConfig, PostgresLedger};
+
+const RUNTIME_STOP_BUDGET: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 #[command(name = "dl-ai-gateway")]
@@ -19,8 +23,17 @@ struct Cli {
     check_providers: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the runtime")?;
+    let outcome = runtime.block_on(run());
+    runtime.shutdown_timeout(RUNTIME_STOP_BUDGET);
+    outcome
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -59,14 +72,15 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     tracing::info!(listen = %config.listen, slots = ?router.slot_names(), "AI_GATEWAY_LISTENING");
-    axum::serve(
+    drain::serve(
         listener,
-        http::app(Arc::new(router), config.max_request_bytes),
+        Arc::new(router),
+        config.max_request_bytes,
+        config.shutdown_drain(),
+        shutdown(),
     )
-    .with_graceful_shutdown(shutdown())
     .await
-    .context("serving")?;
-    Ok(())
+    .context("serving")
 }
 
 async fn shutdown() {

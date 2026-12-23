@@ -1,5 +1,6 @@
 listen = "127.0.0.1:18790"
 max_request_bytes = 67108864
+shutdown_drain_ms = 5000
 
 [providers.claude_plan]
 kind = "claude_plan"
@@ -140,6 +141,7 @@ max_tokens = 20000
 attempts = 2
 retry_backoff_ms = 5000
 deadline_ms = 1805000
+cancel_on_shutdown = true
 
 [slots.brain_forum_synthesis]
 provider = "anthropic_forum"
@@ -149,3 +151,4 @@ max_tokens = 20000
 attempts = 2
 retry_backoff_ms = 5000
 deadline_ms = 1805000
+cancel_on_shutdown = true
