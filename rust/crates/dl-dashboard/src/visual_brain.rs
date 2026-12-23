@@ -930,9 +930,9 @@ mod tests {
     }
 
     fn load_value(value: &serde_json::Value) -> Result<Bytes, GraphError> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("fixture directory");
         let path = dir.path().join("graph.json");
-        std::fs::write(&path, value.to_string()).unwrap();
+        std::fs::write(&path, value.to_string()).expect("fixture graph");
         load_graph(&path, SystemTime::UNIX_EPOCH)
     }
 
@@ -961,12 +961,12 @@ mod tests {
             ]
         });
         assert_eq!(
-            load_value(&with_null).unwrap(),
-            load_value(&without).unwrap()
+            load_value(&with_null).expect("null fields"),
+            load_value(&without).expect("absent fields")
         );
         for pointer in ["/nodes/1/id", "/links/0/source", "/links/0/target"] {
             let mut broken = without.clone();
-            *broken.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+            *broken.pointer_mut(pointer).expect("fixture field") = serde_json::Value::Null;
             assert!(
                 load_value(&broken).is_err(),
                 "{pointer} muss Pflicht bleiben"
