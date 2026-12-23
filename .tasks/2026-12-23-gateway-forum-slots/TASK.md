@@ -4,6 +4,16 @@
 
 `dl-ai-gateway` serves a bulk job of Deadlock Brain that evaluates the official forum: `brain_forum_extract` on `claude-sonnet-5-6` and `brain_forum_synthesis` on `claude-opus-5-6`.
 
+## Change: subscription instead of API (user decision)
+
+Both slots now run on `claude_plan_forum` (kind `claude_plan`, `concurrency` 2, `queue_timeout_ms` 300000, no fallback). The provider `anthropic_forum` is gone. Sections below that name the API provider describe the first version; this section and "Notes for the caller" are current.
+
+- Own semaphore per provider entry, so the job takes no place of the shared `claude_plan` entry. Both entries use the same `work_dir`; prompt files carry the process id and a process-wide counter.
+- The subscription window itself is shared. A forum run that exhausts it also blocks the `claude_plan` fallback of the live slots.
+- Data sent: system prompt, forum text and schema, plus what the CLI adds itself (working directory path, OS version, date, model name, a `metadata` field). Same command line as the other `claude_plan` slots: no tools, no MCP servers, no settings, no session persistence.
+- The CLI repeats a truncated structured answer itself, up to 5 attempts. The gateway then reports `max_tokens` and does not retry. With 20000 tokens the 600 s slot timeout can fire first.
+- The parser changes apply to every slot on a `claude_plan` provider.
+
 ## Boundaries
 
 - Own provider `anthropic_forum`, so the job never takes a place from live Brain answers or moderation.
@@ -20,12 +30,11 @@ The gateway's own loader accepts the config, both slots have exactly one target 
 |---|---|---|
 | `max_tokens` | 20000 | Thinking counts toward it. The official SDKs refuse non-streaming calls above 21,333, and the gateway does not stream. |
 | `timeout_ms` | 600000 | Ten minutes. The official docs recommend streaming or batches above that, and the SDKs check for it. |
-| `request_timeout_ms` | 610000 | The slot timeout fires first and is reported as a timeout, which is not retried. |
 | `queue_timeout_ms` | 300000 | Applies per attempt. |
 | `deadline_ms` | 1805000 | Two attempts with queue and call, plus one backoff. |
 | `cancel_on_shutdown` | true | Both forum slots only. The job is resumable, so its calls end at once when the gateway stops. |
 | `shutdown_drain_ms` | 5000 | Whole gateway. Time live calls get after the stop signal. 5000 is also the upper bound and the default when the key is missing. |
-| `concurrency` | 4 | Shared by both slots, same as the other API providers. |
+| `concurrency` | 2 | Shared by both slots, own pool. |
 
 `temperature` stays unset because both models reject other values than 1. `effort` stays unset; the API default is `medium`.
 
@@ -56,11 +65,25 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
 - Success: `model`, `stop_reason`, `usage`. All-zero `usage` means the provider reported none.
 - HTTP 502 with `error.usage`: billed but unusable, with `error.model` and `error.stop_reason`. `error.stop_reason` is null and `error.message` names the cause when the reply had another defect, for example an unknown content block. `error.model` is empty when the reply named none. The gateway does not retry it. `schema_enforcement_failed` can succeed on resend, `refusal` usually repeats.
 - HTTP 503 with message `cancelled: shutting_down`: the gateway is restarting. The gateway does not retry it; resend after it is back. A call that was already running may be billed.
-- Keep at most 4 calls in flight over both slots. More calls queue and end after 5 minutes as 529 `busy: queue_timeout`.
+- Keep at most 2 calls in flight over both slots. More calls queue and end after 5 minutes as 529 `busy: queue_timeout`.
 - A call can take up to about 30 minutes including queue and retry. The client timeout has to cover that, or the caller sets `x-dl-ai-timeout-ms`.
-- The API key is shared with Brain answers and moderation, so upstream rate limits are shared too. HTTP 429 is passed on without a retry.
+- Subscription limit: HTTP 429, no retry by the gateway. The object `error.usage_limit` marks it:
 
-## Checks
+  `{"type":"error","error":{"type":"rate_limit_error","message":"limit: usage_limit","usage_limit":{"window":"five_hour","resets_at":1798055400}}}`
+
+  `window` is the CLI's name (`five_hour`, `seven_day`), `resets_at` is Unix seconds; both can be null. The header `Retry-After` gives whole seconds until the reset and is present only when the reset is in the future.
+- Temporary rate limit: HTTP 429 with message `limit: rate_limit`, without `error.usage_limit` and without `Retry-After`.
+- Truncated: HTTP 502 with message `invalid_output: output_token_maximum`, `error.stop_reason = "max_tokens"`, `error.model` and `error.usage`.
+
+## Checks, subscription change
+
+- Real CLI, one neutral call per model: `claude-sonnet-5-6` and `claude-opus-5-6` answered with valid structured output, `apiKeySource: none`.
+- HTTP, router and real CLI against a local stub that sends the limit headers, with a dummy token: 429 with window, reset time and `Retry-After` for `five_hour` and `seven_day`, one upstream call each. A real exhausted window was not observed.
+- `cargo-slot test -p dl-ai -p dl-ai-gateway`: 230 and 17 passed, 2 ignored. Clippy for both crates: green.
+- `--check-config` on the repo config: `config ok: 9 slots`.
+- Not checked: a real call near 600 s or 20000 tokens.
+
+## Checks, first version
 
 - `cargo-slot test -p dl-ai -p dl-ai-gateway`: 227 and 16 passed, 2 ignored.
 - `cargo-slot clippy -p dl-ai -p dl-ai-gateway --all-targets --no-deps -- -D warnings`: green. The workspace run stops at an existing `result_large_err` in `dl-discord/src/gateway.rs`.

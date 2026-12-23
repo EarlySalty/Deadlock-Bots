@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -113,6 +113,14 @@ fn into_request(wire: WireRequest) -> Result<ToolChatRequest, &'static str> {
     Ok(request)
 }
 
+fn seconds_until(resets_at: u64) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    resets_at.checked_sub(now).filter(|seconds| *seconds > 0)
+}
+
 fn failure_response(failure: RouteError) -> Response {
     match failure {
         RouteError::UnknownSlot => invalid("unknown slot"),
@@ -138,7 +146,21 @@ fn failure_response(failure: RouteError) -> Response {
                 detail["model"] = json!(reply.model);
                 detail["usage"] = json!(reply.usage);
             }
-            error_reply(status, detail)
+            let mut retry_after = None;
+            if let Some(limit) = &last.usage_limit {
+                detail["usage_limit"] = json!({
+                    "window": limit.window,
+                    "resets_at": limit.resets_at,
+                });
+                retry_after = limit.resets_at.and_then(seconds_until);
+            }
+            let mut reply = error_reply(status, detail);
+            if let Some(seconds) = retry_after {
+                reply
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            reply
         }
     }
 }
@@ -254,7 +276,7 @@ mod tests {
     use axum::http::Request;
     use dl_ai::tool_chat::{
         BackendError, CallTarget, ContentBlock, LedgerEntry, LedgerOutcome, ProviderHandle,
-        StoppedReply, Target, ToolBackend, ToolChatResponse, Usage, UsageLedger,
+        StoppedReply, Target, ToolBackend, ToolChatResponse, Usage, UsageLedger, UsageLimit,
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -404,6 +426,61 @@ mod tests {
             headers,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    struct FailingWith(BackendError);
+
+    #[async_trait]
+    impl ToolBackend for FailingWith {
+        async fn complete(
+            &self,
+            _request: &ToolChatRequest,
+            _target: &CallTarget,
+        ) -> Result<ToolChatResponse, BackendError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_limit_is_a_429_with_window_and_reset_time() {
+        let refused = |error| async move {
+            post(
+                &app_over(Arc::new(FailingWith(error))),
+                Some("brain_answer"),
+                json!({"messages": [{"role": "user", "content": "q"}]}),
+            )
+            .await
+        };
+        let future = 4_102_444_800_u64;
+        for (resets_at, announced) in [(Some(future), true), (Some(1), false), (None, false)] {
+            let (status, headers, body) = refused(BackendError::usage_limit(UsageLimit {
+                window: Some("five_hour".into()),
+                resets_at,
+            }))
+            .await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                body,
+                json!({"type": "error", "error": {
+                    "type": "rate_limit_error",
+                    "message": "limit: usage_limit",
+                    "usage_limit": {"window": "five_hour", "resets_at": resets_at}
+                }})
+            );
+            let seconds = headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+            assert_eq!(seconds.is_some(), announced);
+            assert!(seconds.is_none_or(|seconds| seconds < future));
+        }
+        let (status, headers, body) =
+            refused(BackendError::new(FailureKind::Limit, "http_429")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.get(header::RETRY_AFTER).is_none());
+        assert_eq!(
+            body,
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": "limit: http_429"}})
+        );
     }
 
     #[tokio::test]

@@ -713,11 +713,7 @@ refresh_timeout_ms = 10000
             assert_eq!(targets[0].model, model, "{name}");
             assert!(targets[0].temperature.is_none(), "{name}");
             let provider = &config.providers[&targets[0].provider];
-            assert_eq!(provider.kind, ProviderKind::AnthropicApi, "{name}");
-            assert!(
-                provider.request_timeout_ms.map(Duration::from_millis) > Some(targets[0].timeout),
-                "{name}: the slot timeout has to fire before the HTTP client timeout"
-            );
+            assert_eq!(provider.kind, ProviderKind::ClaudePlan, "{name}");
             assert!(
                 config
                     .slots

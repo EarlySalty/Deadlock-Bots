@@ -66,11 +66,18 @@ pub struct StoppedReply {
     pub request_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UsageLimit {
+    pub window: Option<String>,
+    pub resets_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError {
     pub kind: FailureKind,
     pub reason: &'static str,
     pub stopped: Option<Box<StoppedReply>>,
+    pub usage_limit: Option<Box<UsageLimit>>,
 }
 
 impl BackendError {
@@ -79,6 +86,16 @@ impl BackendError {
             kind,
             reason,
             stopped: None,
+            usage_limit: None,
+        }
+    }
+
+    pub fn usage_limit(limit: UsageLimit) -> Self {
+        Self {
+            kind: FailureKind::Limit,
+            reason: "usage_limit",
+            stopped: None,
+            usage_limit: Some(Box::new(limit)),
         }
     }
 
@@ -87,6 +104,7 @@ impl BackendError {
             kind: FailureKind::InvalidOutput,
             reason,
             stopped: Some(Box::new(reply)),
+            usage_limit: None,
         }
     }
 }

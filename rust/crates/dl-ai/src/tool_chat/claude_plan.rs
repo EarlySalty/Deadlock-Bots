@@ -10,7 +10,9 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
+use super::backend::{
+    BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend, UsageLimit,
+};
 use super::emulation;
 use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
@@ -406,6 +408,7 @@ async fn last_result<R: AsyncBufRead + Unpin>(
     observation: &mut CliObservation,
 ) -> Result<Option<Result<Outcome, BackendError>>, BackendError> {
     let mut last = None;
+    let mut rejection = None;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -415,7 +418,11 @@ async fn last_result<R: AsyncBufRead + Unpin>(
             .await
             .map_err(|_| BackendError::new(FailureKind::Unavailable, "stdout_failed"))?;
         if read == 0 {
-            return Ok(last);
+            return Ok(match (last, rejection) {
+                (Some(Ok(outcome)), _) => Some(Ok(outcome)),
+                (_, Some(limit)) => Some(Err(BackendError::usage_limit(limit))),
+                (last, None) => last,
+            });
         }
         if line.len() > limit {
             return Err(BackendError::new(
@@ -425,6 +432,9 @@ async fn last_result<R: AsyncBufRead + Unpin>(
         }
         if let Ok(value) = serde_json::from_slice::<Value>(&line) {
             observation.observe(&value);
+            if let Some(info) = rate_limit_info(&value) {
+                rejection = rejected_window(info);
+            }
             if let Some(result) = parse_result(&value, model) {
                 last = Some(result);
             }
@@ -432,11 +442,47 @@ async fn last_result<R: AsyncBufRead + Unpin>(
     }
 }
 
+fn rate_limit_info(line: &Value) -> Option<&Value> {
+    (line.get("type").and_then(Value::as_str) == Some("rate_limit_event"))
+        .then(|| &line["rate_limit_info"])
+}
+
+fn rejected_window(info: &Value) -> Option<UsageLimit> {
+    if info["status"] != "rejected" || info["isUsingOverage"] == true {
+        return None;
+    }
+    let window = info["rateLimitType"]
+        .as_str()
+        .filter(|name| is_identifier(name));
+    let resets_at = window
+        .and_then(|name| info["unifiedWindows"][name]["resetsAt"].as_u64())
+        .or_else(|| info["resetsAt"].as_u64());
+    Some(UsageLimit {
+        window: window.map(str::to_owned),
+        resets_at,
+    })
+}
+
+fn is_identifier(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 fn mentions_limit(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     ["usage limit", "rate limit", "rate_limit", "limit reached"]
         .iter()
         .any(|needle| text.contains(needle))
+}
+
+fn mentions_plan_limit(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    !text.contains("not your usage limit")
+        && ["usage limit", "hit your"]
+            .iter()
+            .any(|needle| text.contains(needle))
 }
 
 fn served_model(usage: Option<&Map<String, Value>>, requested: &str) -> Option<String> {
@@ -461,6 +507,28 @@ fn usage(result: &Value) -> Usage {
     }
 }
 
+fn truncated_reply(line: &Value, requested_model: &str) -> BackendError {
+    BackendError::stopped(
+        "output_token_maximum",
+        StoppedReply {
+            stop_reason: Some("max_tokens"),
+            model: served_model(
+                line.get("modelUsage").and_then(Value::as_object),
+                requested_model,
+            )
+            .unwrap_or_else(|| requested_model.to_owned()),
+            usage: line.get("usage").map(|_| usage(line)),
+            request_id: session_id(line),
+        },
+    )
+}
+
+fn session_id(line: &Value) -> Option<String> {
+    line.get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 fn parse_result(line: &Value, requested_model: &str) -> Option<Result<Outcome, BackendError>> {
     if line.get("type").and_then(Value::as_str) != Some("result") {
         return None;
@@ -468,26 +536,23 @@ fn parse_result(line: &Value, requested_model: &str) -> Option<Result<Outcome, B
     let failure = |kind, reason| Some(Err(BackendError::new(kind, reason)));
     if line.get("is_error").and_then(Value::as_bool) != Some(false) {
         let status = line.get("api_error_status").and_then(Value::as_u64);
-        let overloaded = status == Some(529)
-            || line
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.to_ascii_lowercase().contains("overloaded"));
-        let limited = status == Some(429)
-            || line
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(mentions_limit);
-        let truncated = line
+        let text = line
             .get("result")
             .and_then(Value::as_str)
-            .is_some_and(|text| text.contains("output token maximum"));
+            .unwrap_or_default();
+        let overloaded = status == Some(529) || text.to_ascii_lowercase().contains("overloaded");
+        let plan_limited = mentions_plan_limit(text);
+        let limited = status == Some(429) || mentions_limit(text);
+        let truncated = text.contains("output token maximum")
+            || line.get("stop_reason").and_then(Value::as_str) == Some("max_tokens");
         return if overloaded {
             failure(FailureKind::Overloaded, "upstream_overloaded")
+        } else if plan_limited {
+            Some(Err(BackendError::usage_limit(UsageLimit::default())))
         } else if limited {
-            failure(FailureKind::Limit, "usage_limit")
+            failure(FailureKind::Limit, "rate_limit")
         } else if truncated {
-            failure(FailureKind::InvalidOutput, "output_token_maximum")
+            Some(Err(truncated_reply(line, requested_model)))
         } else {
             failure(FailureKind::Unavailable, "result_error")
         };
@@ -508,10 +573,7 @@ fn parse_result(line: &Value, requested_model: &str) -> Option<Result<Outcome, B
         model,
         structured_output: structured_output.clone(),
         usage: usage(line),
-        session_id: line
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        session_id: session_id(line),
     }))
 }
 
@@ -604,6 +666,91 @@ mod tests {
             );
         }
         assert!(parse_result(&json!({"type": "assistant"}), MODEL).is_none());
+    }
+
+    async fn outcome_of(lines: &[Value]) -> Option<Result<Outcome, BackendError>> {
+        let stream: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        last_result(
+            stream.as_bytes(),
+            1 << 20,
+            MODEL,
+            &mut CliObservation::new(),
+        )
+        .await
+        .expect("stream")
+    }
+
+    fn rate_limit_event(status: &str) -> Value {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": status, "resetsAt": 1798055400, "rateLimitType": "seven_day",
+            "overageStatus": "rejected", "isUsingOverage": false,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.4, "resetsAt": 1798055400, "status": "allowed"},
+                "seven_day": {"utilization": 1, "resetsAt": 1798340400, "status": status}
+            }
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_rejected_plan_window_carries_its_name_and_reset_time() {
+        let refused = json!({"type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": 429, "result": "You've hit your weekly limit · resets 8:50pm (Europe/Berlin)", "modelUsage": {}});
+        let expected = BackendError::usage_limit(UsageLimit {
+            window: Some("seven_day".into()),
+            resets_at: Some(1798340400),
+        });
+        for lines in [
+            vec![rate_limit_event("rejected"), refused.clone()],
+            vec![rate_limit_event("rejected")],
+        ] {
+            assert_eq!(
+                outcome_of(&lines).await.and_then(Result::err),
+                Some(expected.clone())
+            );
+        }
+        assert_eq!(
+            outcome_of(&[refused]).await.and_then(Result::err),
+            Some(BackendError::usage_limit(UsageLimit::default()))
+        );
+        let served = json!({"type": "result", "subtype": "success", "is_error": false,
+            "structured_output": {"answer": "ok"}, "modelUsage": {MODEL: {}}});
+        assert!(outcome_of(&[rate_limit_event("allowed"), served])
+            .await
+            .is_some_and(|outcome| outcome.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_rate_limit_is_not_reported_as_a_plan_limit() {
+        for text in [
+            "API Error: Server is temporarily limiting requests (not your usage limit)",
+            "API Error: Request rejected (429)",
+        ] {
+            let line = json!({"type": "result", "is_error": true, "api_error_status": 429, "result": text});
+            assert_eq!(
+                outcome_of(&[rate_limit_event("allowed"), line])
+                    .await
+                    .and_then(Result::err),
+                Some(BackendError::new(FailureKind::Limit, "rate_limit")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_structured_output_keeps_stop_reason_model_and_usage() {
+        let line = json!({"type": "result", "subtype": "error_max_structured_output_retries",
+            "is_error": true, "api_error_status": null, "stop_reason": "max_tokens",
+            "session_id": "abc-2", "usage": {"input_tokens": 10, "output_tokens": 20512},
+            "modelUsage": {MODEL: {}}});
+        let error = parse_result(&line, MODEL)
+            .and_then(Result::err)
+            .expect("truncated");
+        assert_eq!(error.kind, FailureKind::InvalidOutput);
+        let reply = error.stopped.expect("stopped reply");
+        assert_eq!(reply.stop_reason, Some("max_tokens"));
+        assert_eq!(reply.model, MODEL);
+        assert_eq!(reply.usage.map(|usage| usage.output_tokens), Some(20512));
+        assert_eq!(reply.request_id.as_deref(), Some("abc-2"));
     }
 
     #[tokio::test]
