@@ -4103,7 +4103,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const typed = new Map();
         const shown = new Map();
         let changes = 0;
-        let rebuilding = false;
         const read = field => field.type === 'checkbox' ? field.checked : field.value;
         const write = (field, value) => {
             if (field.type === 'checkbox') field.checked = value;
@@ -4124,7 +4123,6 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             edited: prefix => keys(prefix).length > 0,
             forget,
             mark: key => typed.set(key, ++changes),
-            rebuilding: () => rebuilding,
             restore(field) {
                 const key = field.dataset.draft;
                 if (typed.has(key)) write(field, typed.get(key));
@@ -4153,8 +4151,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 const active = document.activeElement;
                 const key = active?.dataset?.draft;
                 const caret = key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-                rebuilding = true;
-                try { render(); } finally { rebuilding = false; }
+                render();
                 if (!key || (active.isConnected && document.activeElement === active)) return;
                 const next = [...document.querySelectorAll('[data-draft]')].find(field => field.dataset.draft === key);
                 if (!next) return;
@@ -6047,14 +6044,16 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 matchIdInput.value = matchIdInput.value.replace(/\D/g, '').slice(0, 20);
             });
             drafts.put(matchIdInput, `match-id:${match.id}`, '');
-            matchIdInput.addEventListener('change', () => {
-                if (!drafts.rebuilding()) saveScrimMatchId(match.id, matchIdInput);
+            matchIdInput.addEventListener('blur', () => {
+                setTimeout(() => {
+                    if (!matchIdInput.isConnected || matchIdInput.disabled || document.activeElement === matchIdInput) return;
+                    saveScrimMatchId(match.id, matchIdInput);
+                });
             });
             matchIdInput.addEventListener('keydown', (ev) => {
                 if (ev.key === 'Enter') {
                     ev.preventDefault();
                     matchIdInput.blur();
-                    if (!matchIdInput.disabled) saveScrimMatchId(match.id, matchIdInput);
                 }
             });
             const resultBtn = document.createElement('button');

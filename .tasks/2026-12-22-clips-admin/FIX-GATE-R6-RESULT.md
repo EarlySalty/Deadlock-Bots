@@ -14,6 +14,8 @@ the mark ends with a successful save or an explicit choice of the admin. Focus a
 | Reaction role form (8) | fixed |
 | Zeitvorlage editor (9), Terminabfrage block with pairings and slots | fixed |
 | Scrim rows: lobby code, match ID, release slot and reason, reminder text, Lagebild correction, participant note (10), runtime switches | fixed |
+| Match ID, the only text field saved on leaving it | fixed: saves on blur after a tick. A reloaded draft saves again on leave; a row removed by a failed reload sends nothing (before: Chromium fired `change` and the half typed ID was posted). A failed save is retried on the next leave |
+| Other `change` listeners (selects, checkboxes, draft only fields) | exempt: no write pending when the node is removed |
 | Operating config (`operating-config.js`) | a dirty draft now also survives 401 and 403 |
 | Voice history user, audit default dates, CSV file input | exempt: explicit choice, first load only, cleared after the upload was started |
 | `visual-brain.js` search and filters | exempt: cleared only by the admin's own click or Escape; map mode is set once before typing |
@@ -29,6 +31,8 @@ the mark ends with a successful save or an explicit choice of the admin. Focus a
 | Multipart read errors in `insights.rs` | fixed: German reason, 413 named |
 | `requestAuth`, knowledge status, graph and library reads | exempt: no input involved |
 | Operating config, `scrimErrorMessage` | exempt: already show the server text |
+| Server writers of 400/409/413/422 in `dl-dashboard` | German already (`err_text`, BadRequest/Conflict, visual brain, insights, auth, operating config) |
+| axum extractor rejections (body over 2 MB, query or path decode) | exempt: English, not reachable from the page inputs |
 
 ## Class 3: overlapping loaders (2)
 
@@ -49,21 +53,25 @@ seeded data once: exempt.
 - 11: a saved scrim change answers with success even if the read-back fails (all four read-back paths in `scrims.rs`).
 - 14: dead `.gitignore` exception removed.
 - 15: the runtime switch answer goes through `scrimRuntimeRuns`.
+- `static_xss_escaping.rs`: the sink list changed because the import error sinks were renamed; both stay escaped.
 - 12 (`server_stats.rs:108`): open, as instructed.
 
 ## Proof
 
 - Generic typed-input check in `scripts/test_dashboard_ui.cjs` (`UI_CHECK=typed`): fails against the production code of
-  `3860e31b6`, passes now. The cursor assertion fails without the cursor fix.
-- Full UI test on the final state: 4 of 4 PASS, exit 0.
+  `3860e31b6`, passes now. The cursor assertion fails without the cursor fix, the match ID check without the blur fix.
+- Full UI test on the final state: exit 0, 237 s (baseline 223 s). The typed check runs as a parallel child process.
 - Extra jsdom probe (not committed): 23 focus cases, 24 fields typed while a save was in flight, 58 fields typed back
   to the stored value, 86 fields across 401 and back: all pass.
 - `node --test` dashboard-auth and operating-config: 86 pass.
 - `cargo-slot build` and `clippy -p dl-dashboard --no-deps` clean; `cargo fmt --check` clean.
-- `cargo-slot test -p dl-dashboard` with a throwaway database on ionos: 91 + 1 pass.
-- Preview at 390, 1280 and 1440 px with delayed answers: nothing lost, no horizontal overflow; CSV with unknown columns
-  checked with a mocked 400 (the preview server has no POST routes).
-- `produkt.mjs bots-dashboard`: 10 pages at 390 and 1280, 0 missing.
+- `cargo-slot test -p dl-dashboard` with a throwaway database on ionos: 92 + 1 pass.
+- Preview browser on the final page: match ID dirty row removed by 403 sends nothing, leave and Enter send once
+  (1280); typed text and cursor kept in deadlock and scrim fields, no overflow (1440); cursor kept in lobby code,
+  match ID and build name (390 and 1280, before the blur change).
+- Preview at 390, 1280 and 1440 px with delayed answers and CSV with unknown columns (mocked 400): run before the last
+  two page edits (cursor, match ID).
+- `produkt.mjs bots-dashboard` on the final page: 10 pages at 390 and 1280, 0 missing.
 
 ## Open points and follow-ups outside this branch
 

@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
+const {spawn} = require('node:child_process');
 const {JSDOM, VirtualConsole} = require(process.argv[2] || 'jsdom');
 const chartTestModules=process.argv[3];
 const html = fs.readFileSync(path.join(__dirname, '../service/static/dashboard.html'), 'utf8');
@@ -231,7 +232,7 @@ function assertNoPlaceholders() {
     assert.doesNotMatch(deferredTags(), PLACEHOLDER, 'the tab scripts write no placeholder sentence');
 }
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}, without = [], stalled = false} = {}) {
-    const page = {calls:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
+    const page = {calls:[], writes:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(deliver(viewer, data, without), {
@@ -265,6 +266,7 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
             window.fetch = async function(url,options={}) {
                 const uri = new URL(url,'https://admin.example.test');
                 page.calls.push(uri.pathname);
+                if (options.method && options.method !== 'GET') page.writes.push(options.method+' '+uri.pathname);
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
                 if (page.holding.has(uri.pathname)) await new Promise((resolve, reject) => {
@@ -829,6 +831,33 @@ function scopeOf(button, panel) {
     while (node !== panel && !fieldsOf(node).some(isEditable)) node = node.parentElement;
     return node.closest('.scrim-release-controls') || node;
 }
+function typedInputProcess() {
+    const child = spawn(process.execPath, process.argv.slice(1, 3), {env:{...process.env, UI_CHECK:'typed'}, stdio:'inherit'});
+    return new Promise(resolve => child.on('close', resolve));
+}
+async function checkBlurSave() {
+    const page = await openTyped('scrims');
+    const {window} = page.dom.window;
+    const field = () => window.document.querySelector('.scrim-match-id-input');
+    const writes = () => page.writes.filter(write => write.endsWith('/match-ids')).length;
+    const type = () => { field().focus(); field().value = '987654'; field().dispatchEvent(new window.Event('input', {bubbles:true})); };
+    type();
+    const removed = field();
+    removed.dispatchEvent(new window.Event('change', {bubbles:true}));
+    removed.blur();
+    removed.closest('.scrim-match-controls').remove();
+    await settled(page);
+    assert.equal(writes(), 0, 'a row that disappears under the cursor saves nothing');
+    window.document.getElementById('scrim-refresh').click();
+    await settled(page);
+    assert.equal(field().value, '987654', 'the typed match ID is back');
+    field().focus();
+    field().blur();
+    await settled(page);
+    assert.equal(writes(), 1, 'leaving a reloaded field saves the typed match ID once');
+    window.close();
+    console.log('PASS: a typed match ID is saved when the field is left, never when its row disappears');
+}
 async function checkTypedInput() {
     const probe = await openTyped('overview');
     const {document} = probe.dom.window;
@@ -1268,7 +1297,8 @@ const {window} = dom, {document} = window;
 const $ = id => document.getElementById(id);
 async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]').click();await wait(20);}
 (async()=>{
-    if (process.env.UI_CHECK === 'typed') { window.close(); await checkTypedInput(); return; }
+    if (process.env.UI_CHECK === 'typed') { window.close(); await checkBlurSave(); await checkTypedInput(); return; }
+    const typedInput = typedInputProcess();
     await wait(60);
     assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','direct Insights link opens correct tab');
     assert.equal(document.querySelectorAll('.tab-panel').length,10);
@@ -1486,8 +1516,8 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkServerLink();
     await checkStaleAnswers();
     await checkWording();
-    await checkTypedInput();
     const tabCount = await sweepEveryView();
     console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb is covered by the settled-opening check) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    assert.equal(await typedInput, 0, 'the typed input check passes');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});
