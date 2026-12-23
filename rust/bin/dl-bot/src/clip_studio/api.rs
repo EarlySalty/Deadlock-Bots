@@ -836,13 +836,7 @@ async fn note_export(studio: &Studio, bundle: &export::Bundle, actor: i64) {
 async fn missing_media(bundle: &export::Bundle, root: &std::path::Path) -> Vec<i64> {
     let mut missing = Vec::new();
     for clip in &bundle.clips {
-        let present = match clip.media_path.as_deref() {
-            Some(media) => tokio::fs::metadata(root.join(media))
-                .await
-                .is_ok_and(|meta| meta.is_file()),
-            None => false,
-        };
-        if !present {
+        if !media::is_stored(root, clip.media_path.as_deref()).await {
             missing.push(clip.clip_id);
         }
     }

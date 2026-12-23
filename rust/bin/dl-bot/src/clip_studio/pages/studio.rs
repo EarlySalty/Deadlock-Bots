@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use dl_clip_studio::model::{
-    outbox_kind, Action, ClipState, FailedJob, PoolFilter, Project, ProjectState, SourceKind,
+    outbox_kind, Action, Clip, ClipState, FailedJob, PoolFilter, Project, ProjectState, SourceKind,
 };
 use dl_clip_studio::store::{clips, outbox, projects, publications};
 use maud::{html, Markup};
@@ -14,7 +14,7 @@ use super::queue::{work_queue, Queue};
 use super::steps::{self, Step};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::auth::Viewer;
-use crate::clip_studio::{route_probe, Shared, Studio};
+use crate::clip_studio::{media, route_probe, Shared, Studio};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PoolQuery {
@@ -269,6 +269,49 @@ fn bulk_bar(viewer: &Viewer, open_projects: &[dl_clip_studio::model::Project]) -
                 }
                 button class="ccs-btn ccs-btn-primary" name="action" value="add" { "Zum Projekt" }
             }
+        }
+    }
+}
+
+pub async fn clip(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    PagePath(id): PagePath<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/clips/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::ViewPool, &here) {
+        return ctx.page("Clip", Nav::Studio, &here, markup);
+    }
+    let clip = match clips::get(&ctx.studio.pool, id).await {
+        Ok(clip) => clip,
+        Err(dl_clip_studio::Error::NotFound) => {
+            return super::not_found_page(&ctx.studio, &ctx.access)
+        }
+        Err(error) => return ctx.fail(error),
+    };
+    if clip.state == ClipState::Erased.as_str() {
+        return super::not_found_page(&ctx.studio, &ctx.access);
+    }
+    let lost = fragments::has_media(&clip)
+        && !media::is_stored(&ctx.studio.cfg.storage_root, clip.media_path.as_deref()).await;
+    let body = clip_view(&clip, lost);
+    ctx.page("Clip", Nav::Studio, &here, body)
+}
+
+fn clip_view(clip: &Clip, lost: bool) -> Markup {
+    let id = clip.id;
+    html! {
+        p { a class="ccs-row-link" href=(path(&format!("/studio#clip-{id}"))) { "Zurück zum Studio" } }
+        h1 class="ccs-h1-compact" { "Clip " (id) " von " (clip.credit_name) }
+        section class="ccs-panel ccs-stack" {
+            @if lost {
+                p class="ccs-callout" { "Die Videodatei zu diesem Clip liegt nicht mehr auf dem Server. Bitte melde das dem Server-Owner." }
+            } @else {
+                (fragments::player(clip))
+            }
+            (fragments::clip_facts(clip))
+            (fragments::original_link(clip))
         }
     }
 }

@@ -155,7 +155,7 @@ pub fn clip_card(clip: &Clip, viewer: &Viewer, rejection: Option<&Rejection>) ->
                 span class="ccs-sr" { "Clip " (id) " auswählen" }
             }
             @if has_media(clip) {
-                a class="ccs-thumb-link" href=(api(&format!("/clips/{id}/media"))) target="_blank" rel="noopener" aria-label={ "Clip " (id) " von " (clip.credit_name) " ansehen" } { (thumb(id, true)) }
+                a class="ccs-thumb-link" href=(path(&format!("/studio/clips/{id}"))) target="_blank" rel="noopener" aria-label={ "Clip " (id) " von " (clip.credit_name) " ansehen" } { (thumb(id, true)) }
             } @else {
                 (thumb(id, false))
             }

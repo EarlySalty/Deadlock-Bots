@@ -371,6 +371,15 @@ fn is_final_output(name: &str) -> bool {
         .is_some_and(|ext| ["mp4", "mov", "webm", "mkv"].contains(&ext))
 }
 
+pub async fn is_stored(root: &Path, relative: Option<&str>) -> bool {
+    match relative {
+        Some(relative) => tokio::fs::metadata(root.join(relative))
+            .await
+            .is_ok_and(|meta| meta.is_file()),
+        None => false,
+    }
+}
+
 async fn staged_file(dir: &Path) -> Option<PathBuf> {
     let mut entries = tokio::fs::read_dir(dir).await.ok()?;
     while let Ok(Some(entry)) = entries.next_entry().await {

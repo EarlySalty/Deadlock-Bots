@@ -527,6 +527,7 @@ pub fn router(guild_id: u64) -> Router<Shared> {
     let router = page_route(router, "/abstimmung/{publication}", member::vote);
     let router = page_route(router, "/meine-clips", member::mine);
     let router = page_route(router, "/studio", studio::pool);
+    let router = page_route(router, "/studio/clips/{id}", studio::clip);
     let router = page_route(router, "/studio/projekte/{id}", studio::project);
     let router = page_route(router, "/studio/veroeffentlichen/{id}", studio::publish);
     page_route(router, "/studio/einstellungen", studio::settings)
