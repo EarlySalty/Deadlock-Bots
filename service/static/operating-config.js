@@ -258,7 +258,7 @@
                 const code = problem.agentStatus || problem.status;
                 const temporary = !code || code >= 500 || code === 408 || code === 429;
                 const reason = problem.message || 'Einstellungen konnten nicht geladen werden.';
-                if (!temporary) discard();
+                if (!temporary && !state.dirty) discard();
                 error.textContent = state.loaded ? `Aktualisieren fehlgeschlagen. Du siehst den zuletzt geladenen Stand. ${reason}` : reason;
                 if (!state.loaded) count.textContent = 'Nicht geladen';
                 window.handleLoadError?.(definition.endpoint, problem, () => load(false, true));

@@ -272,7 +272,8 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                     options.signal?.addEventListener('abort', () => reject(options.signal.reason));
                 });
                 const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
-                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : bodies[uri.pathname] || richPayload(url);
+                const given = bodies[uri.pathname];
+                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : (typeof given === 'function' ? given(options) : given) || richPayload(url);
                 const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
                 response.clone = () => response;
                 return response;
@@ -282,6 +283,13 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
     return page;
 }
 const paintReady = async () => { for (let turn = 0; turn < 20; turn++) await null; };
+async function settled(page) {
+    let calls = -1;
+    for (let turn = 0; turn < 40 && calls !== page.calls.length; turn++) {
+        calls = page.calls.length;
+        await wait(5);
+    }
+}
 function headerState(document) {
     const links = ['auth-login-link','auth-logout-link','auth-agent-exit-link'].map(id => document.getElementById(id));
     return {label:document.getElementById('auth-user-label').textContent, visible:links.filter(link => link.style.display !== 'none').map(link => link.id)};
@@ -726,6 +734,160 @@ async function changesAfterOpening(page, name) {
     while (before[at] === after[at]) at++;
     return 'changes after opening near '+JSON.stringify(after.slice(Math.max(0, at - 80), at + 60));
 }
+const fieldsOf = panel => [...panel.querySelectorAll('input,select,textarea,[contenteditable]')];
+const isEditable = field => !['hidden','file'].includes(field.type) && !field.readOnly && !field.disabled;
+const fieldValue = field => field.type === 'checkbox' || field.type === 'radio' ? field.checked : field.value;
+function snapshot(panel) {
+    const seen = new Map();
+    return fieldsOf(panel).map(field => {
+        const name = field.id || field.getAttribute('aria-label') || (field.closest('label')?.firstChild?.textContent || field.getAttribute('placeholder') || field.className || field.tagName).trim();
+        const nth = seen.get(name) || 0;
+        seen.set(name, nth + 1);
+        return {key:name+'#'+nth, value:fieldValue(field), field};
+    });
+}
+const TYPED_DATES = {date:'2026-08-03', time:'13:37', 'datetime-local':'2026-12-24T13:37'};
+function typeInto(window, field, number) {
+    const textual = field.tagName === 'TEXTAREA' || ['text','search'].includes(field.type);
+    if (field.type === 'checkbox' || field.type === 'radio') field.checked = field.type === 'radio' || !field.checked;
+    else if (field.tagName === 'SELECT') {
+        const other = [...field.options].find(option => option.value !== field.value && !option.disabled);
+        if (!other) return;
+        field.value = other.value;
+    } else if (field.type === 'number') field.value = String(4300 + number);
+    else field.value = TYPED_DATES[field.type] || (field.inputMode === 'numeric' ? '98765' + number : 'MrkGetippt' + number);
+    field.dispatchEvent(new window.Event('input', {bubbles:true}));
+    if (!textual) field.dispatchEvent(new window.Event('change', {bubbles:true}));
+}
+async function typeEverywhere(page, name) {
+    const {window} = page.dom.window;
+    const panel = panelOf(page, name);
+    const before = new Map(snapshot(panel).map(entry => [entry.key, entry.value]));
+    const touched = new Set();
+    for (let index = 0; index < fieldsOf(panel).length; index++) {
+        const entry = snapshot(panel)[index];
+        if (!isEditable(entry.field)) continue;
+        typeInto(page.dom.window, entry.field, index);
+        touched.add(entry.key);
+        await paintReady();
+    }
+    await settled(page);
+    return snapshot(panel).filter(entry => touched.has(entry.key) && before.get(entry.key) !== entry.value).map(({key, value, field}) => ({key, value, fixed:Boolean(field.id), choice:field.tagName === 'SELECT'}));
+}
+function lostFields(page, name, typed, only = () => true) {
+    const now = new Map(snapshot(panelOf(page, name)).map(entry => [entry.key, entry]));
+    const offered = entry => !entry.choice || [...(now.get(entry.key)?.field.options || [])].some(option => option.value === entry.value);
+    return typed.filter(entry => only(entry, offered) && now.get(entry.key)?.value !== entry.value).map(entry => entry.key);
+}
+function typedBodies(state) {
+    const t = text => state.version ? text + ' neu' : text;
+    const n = number => number + state.version;
+    const full = () => state.version !== 'empty';
+    const list = rows => (state.empty && !state.version) || state.gone ? [] : rows;
+    const slot = (day, from) => ({day, from, to:from + 120});
+    const teams = [{id:1, name:t('MrkTeamEins'), members:[{display_name:'MrkSpieler', role:'player'}]}, {id:2, name:t('MrkTeamZwei'), members:[]}, {id:3, name:t('MrkTeamDrei'), members:[]}];
+    const match = id => ({id, team_a_id:1, team_b_id:2, status:'planned', lobby_state:'planned', scheduled_at:n(1788850000), join_code:state.version ? 'NEU12' : 'ALT12'});
+    const request = id => ({request_id:id, status:'open', team_a:{id:1, name:'MrkTeamEins'}, team_b:{id:2, name:'MrkTeamZwei'}, slots:[{index:0, slot:slot('mon', 1080), available_count:n(2)}, {index:1, slot:slot('tue', 1140), available_count:n(1)}], recommended_slot_index:0, released_slot_index:null, override_reason:t('MrkGrund'), replacement_needs:[], teams:[{team_id:1, team_name:'MrkTeamEins', missing:[{display_name:t('MrkFehlt')}]}]});
+    const hero = (hero_id, name) => ({hero_id, name:t(name), target_build_name_override:t('MrkBuild'), is_active:!state.version, builds:[1, 2].map(k => ({build_id:n(hero_id * 100 + k), build_name:t('MrkBau' + k), author_name:t('MrkAutor' + k), is_active:!state.version, sort_order:n(10 * k)}))});
+    const mapping = id => ({id, message_id:String(1500000000000000000n + BigInt(id) + BigInt(state.version) * 10n), source_channel_id:ID_A, source_channel_name:'MrkKanal', emoji:state.version ? '⭐' : '✅', role_id:ID_B, role_name:t('MrkRolle'), dm_text:t('MrkDm'), active:!state.version, dm_enabled:!state.version, remove_on_unreact:!state.version});
+    const settings = extra => () => { const base = settingsFixture(extra); return {...base, revision:(state.version ? 'b' : 'a').repeat(64), catalog:{...base.catalog, values:{'a.b':t('MrkWert')}}}; };
+    return {
+        '/api/deadlock/heroes': options => options.method === 'POST' ? {hero:{hero_id:7}} : {heroes:list([hero(7, 'MrkHeld'), hero(8, 'MrkZweiter')]), config:{global_target_build_name:t('MrkGlobal')}},
+        '/api/reaction-roles': options => options.method === 'POST' ? {mapping:mapping(1)} : list([mapping(1), mapping(2)]),
+        '/api/scrim-runtime-control': () => ({mode:state.version ? 'draining' : 'legacy', operational_writer:'dl-bots', epoch:n(1), updated_at:1788850000}),
+        '/api/scrims': () => ({teams:list(teams), matches:list([match(12), match(13)]), participants:list([{id:3, display_name:'MrkTeilnehmer', status:'active', roles:[], notes:t('MrkNotiz')}, {id:4, display_name:'MrkAndere', status:'active', roles:[], notes:''}]), match_request_summaries:list([{deadline_passed:true, batch:{id:1, deadline_at:1788850000}, matches:[request(1), request(2)]}]), lagebilder:list([1, 2].map(id => ({team_id:id, team_name:'MrkTeam' + id, current:{generated_at:n(1788850000), source:'ai', status:'ok', lagebild_text:t('MrkLagebild')}, corrections:[]}))), lagebild_enabled:true}),
+        '/api/scrims/match-requests/defaults': () => ({templates:[], presets:list([{id:5, name:t('MrkVorlage'), slots:[slot('mon', 1080 + Number(state.version) * 30), slot('tue', 1140)]}, {id:6, name:t('MrkAbend'), slots:[slot('wed', 1080), slot('thu', 1140)]}])}),
+        '/api/admin/betriebskonfiguration': settings({services:[{name:'MrkDienst', restart_required:false}], llm_selection:{model:'MrkModell'}}),
+        '/api/admin/steam-betriebskonfiguration': settings({active:[{service:'steam-bot', state:'current'}]}),
+    };
+}
+async function openTyped(name, {empty = false, failing = []} = {}) {
+    const state = {version:0, gone:false, empty};
+    const page = openDelivered({data:{}, hash:'#'+name, bodies:typedBodies(state), failing});
+    page.state = state;
+    page.settle = () => {};
+    page.dom.window.confirm = () => false;
+    await settled(page);
+    return page;
+}
+async function reloadTab(page, name) {
+    const {document} = page.dom.window;
+    const other = name === 'clips' ? 'overview' : 'clips';
+    const steps = {
+        'same tab': () => clickTab(page, name),
+        'tab away and back': async () => { clickTab(page, other); await settled(page); clickTab(page, name); },
+        'timers': () => { for (const timer of page.timers.splice(0)) timer.task(); },
+        'reload buttons': () => { for (const button of [...panelOf(page, name).querySelectorAll('button')].filter(item => /neu laden/i.test(item.textContent))) button.click(); },
+    };
+    return Object.entries(steps).map(([step, run]) => [step, async () => { await run(); await settled(page); return document; }]);
+}
+const SAVES = /speichern|freigeben|erinnern|umschalten|lobbycode aktualisieren|lobby ist offen|(match|terminabfragen) anlegen|korrektur/i;
+const saveButtons = (page, name) => [...panelOf(page, name).querySelectorAll('button')].filter(button => !button.disabled && (SAVES.test(button.textContent) || (button.type === 'submit' && button.closest('form') && !['audit-filters'].includes(button.closest('form').id))));
+function scopeOf(button, panel) {
+    let node = button;
+    while (node !== panel && !fieldsOf(node).some(isEditable)) node = node.parentElement;
+    return node.closest('.scrim-release-controls') || node;
+}
+async function checkTypedInput() {
+    const probe = await openTyped('overview');
+    const {document} = probe.dom.window;
+    const names = [...document.querySelectorAll('.tab-btn[data-tab]')].map(button => button.dataset.tab);
+    assert.deepEqual(fieldsOf(document.body).filter(field => !field.closest('.tab-panel')).map(field => field.id), [], 'every field belongs to a tab');
+    probe.dom.window.close();
+    const problems = new Set(), seen = {};
+    const note = (name, scenario, lost) => { for (const key of lost) problems.add(name+' '+scenario+': '+key); };
+    for (const name of names) {
+        const page = await openTyped(name);
+        const typed = await typeEverywhere(page, name);
+        if (!typed.length) { page.dom.window.close(); continue; }
+        seen[name] = typed.map(entry => entry.key);
+        page.state.version = 1;
+        for (const [step, run] of await reloadTab(page, name)) { await run(); note(name, step, lostFields(page, name, typed)); }
+        page.denied = new Set(page.calls.filter(path => path !== '/api/auth/me'));
+        for (const [, run] of await reloadTab(page, name)) await run();
+        page.denied = new Set();
+        for (const [, run] of await reloadTab(page, name)) await run();
+        note(name, 'denied and back', lostFields(page, name, typed));
+        page.state.gone = true;
+        for (const [, run] of await reloadTab(page, name)) await run();
+        note(name, 'entry gone', lostFields(page, name, typed, (entry, offered) => entry.fixed && offered(entry)));
+        page.dom.window.close();
+        for (const scenario of ['empty then filled', 'failed then loaded']) {
+            const paths = scenario === 'failed then loaded' ? [...new Set(page.calls.filter(path => path !== '/api/auth/me'))] : [];
+            const late = await openTyped(name, {empty:scenario === 'empty then filled', failing:paths});
+            const draft = await typeEverywhere(late, name);
+            late.state.version = 1;
+            late.failing = new Set();
+            for (const [step, run] of await reloadTab(late, name)) { await run(); note(name, scenario+', '+step, lostFields(late, name, draft)); }
+            late.dom.window.close();
+        }
+        const count = await openTyped(name);
+        await typeEverywhere(count, name);
+        const buttons = saveButtons(count, name).length;
+        count.dom.window.close();
+        for (let index = 0; index < buttons; index++) {
+            const saving = await openTyped(name);
+            const draft = await typeEverywhere(saving, name);
+            const button = saveButtons(saving, name)[index];
+            if (button) {
+                const panel = panelOf(saving, name);
+                const own = scopeOf(button, panel);
+                const outside = new Set(snapshot(panel).filter(entry => !own.contains(entry.field)).map(entry => entry.key));
+                const label = button.textContent.trim();
+                saving.dom.window.confirm = () => true;
+                saving.state.version = 1;
+                button.click();
+                await settled(saving);
+                note(name, 'save '+label+' '+index, lostFields(saving, name, draft, entry => outside.has(entry.key)));
+            }
+            saving.dom.window.close();
+        }
+    }
+    assert.ok(Object.keys(seen).length >= 5, 'the check finds the forms: '+Object.keys(seen).join(', '));
+    console.log('typed fields: '+JSON.stringify(seen));
+    assert.deepEqual([...problems], []);
+    console.log('PASS: typed input survives reloads and neighbour saves in '+Object.keys(seen).join(', '));
+}
 async function checkTabsOpenSettled() {
     const problems = [];
     const probe = openDelivered();
@@ -1091,6 +1253,7 @@ const {window} = dom, {document} = window;
 const $ = id => document.getElementById(id);
 async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]').click();await wait(20);}
 (async()=>{
+    if (process.env.UI_CHECK === 'typed') { window.close(); await checkTypedInput(); return; }
     await wait(60);
     assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','direct Insights link opens correct tab');
     assert.equal(document.querySelectorAll('.tab-panel').length,10);
@@ -1295,6 +1458,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkServerLink();
     await checkStaleAnswers();
     await checkWording();
+    await checkTypedInput();
     const tabCount = await sweepEveryView();
     console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb is covered by the settled-opening check) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();

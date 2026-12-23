@@ -2752,20 +2752,20 @@
                     <div class="dl-form-grid">
                         <label>
                             Helden-ID im Spiel
-                            <input type="number" id="deadlock-hero-id" placeholder="z. B. 12">
+                            <input type="number" id="deadlock-hero-id" data-draft="deadlock-hero:id" placeholder="z. B. 12">
                         </label>
                         <label>
                             Name
-                            <input type="text" id="deadlock-hero-name" placeholder="z. B. Lady Geist">
+                            <input type="text" id="deadlock-hero-name" data-draft="deadlock-hero:name" placeholder="z. B. Lady Geist">
                         </label>
                         <label class="dl-form-full">
                             Eigener Build-Name für diesen Helden
-                            <input type="text" id="deadlock-hero-target-build-name-override" placeholder="Freiwillig">
+                            <input type="text" id="deadlock-hero-target-build-name-override" data-draft="deadlock-hero:override" placeholder="Freiwillig">
                         </label>
                         <label>
                             Aktiv
                             <span class="switch-row">
-                                <input type="checkbox" id="deadlock-hero-active" checked>
+                                <input type="checkbox" id="deadlock-hero-active" data-draft="deadlock-hero:active" checked>
                             </span>
                         </label>
                     </div>
@@ -2843,43 +2843,43 @@
                     <div class="dl-form-grid">
                         <label>
                             Kanal-ID
-                            <input type="text" id="reaction-role-source-channel-id" inputmode="numeric" aria-describedby="reaction-role-channel-name">
+                            <input type="text" id="reaction-role-source-channel-id" data-draft="reaction-role:channel" inputmode="numeric" aria-describedby="reaction-role-channel-name">
                             <small class="reaction-role-hint" id="reaction-role-channel-name"></small>
                         </label>
                         <label>
                             Nachrichten-ID
-                            <input type="text" id="reaction-role-message-id">
+                            <input type="text" id="reaction-role-message-id" data-draft="reaction-role:message">
                         </label>
                         <label>
                             Emoji
-                            <input type="text" id="reaction-role-emoji">
+                            <input type="text" id="reaction-role-emoji" data-draft="reaction-role:emoji">
                         </label>
                         <label>
                             Rollen-ID
-                            <input type="text" id="reaction-role-role-id" inputmode="numeric" aria-describedby="reaction-role-role-name">
+                            <input type="text" id="reaction-role-role-id" data-draft="reaction-role:role" inputmode="numeric" aria-describedby="reaction-role-role-name">
                             <small class="reaction-role-hint" id="reaction-role-role-name"></small>
                         </label>
                         <label>
                             Direktnachricht senden
                             <span class="reaction-role-switch">
-                                <input type="checkbox" id="reaction-role-dm-enabled">
+                                <input type="checkbox" id="reaction-role-dm-enabled" data-draft="reaction-role:dm">
                             </span>
                         </label>
                         <label>
                             Rolle entziehen, wenn die Reaktion weg ist
                             <span class="reaction-role-switch">
-                                <input type="checkbox" id="reaction-role-remove-on-unreact" checked>
+                                <input type="checkbox" id="reaction-role-remove-on-unreact" data-draft="reaction-role:remove" checked>
                             </span>
                         </label>
                         <label class="dl-form-full">
                             Text der Direktnachricht
-                            <textarea id="reaction-role-dm-text"></textarea>
+                            <textarea id="reaction-role-dm-text" data-draft="reaction-role:text"></textarea>
                             <small class="reaction-role-hint">&lt;#KANAL-ID&gt; wird zu einem Link auf den Kanal.</small>
                         </label>
                         <label class="dl-form-full">
                             Auch für alle ausführen, die schon reagiert haben
                             <span class="reaction-role-switch">
-                                <input type="checkbox" id="reaction-role-backfill">
+                                <input type="checkbox" id="reaction-role-backfill" data-draft="reaction-role:backfill">
                             </span>
                         </label>
                     </div>
@@ -2910,11 +2910,11 @@
                     <form class="scrim-form" id="scrim-block-form">
                         <label>
                             Vorlage
-                            <select id="scrim-block-template"></select>
+                            <select id="scrim-block-template" data-draft="scrim-block:template"></select>
                         </label>
                         <label>
                             Antwortfrist
-                            <input type="datetime-local" id="scrim-block-deadline">
+                            <input type="datetime-local" id="scrim-block-deadline" data-draft="scrim-block:deadline">
                         </label>
                         <div class="scrim-form-label">Zeitvorlage</div>
                         <select id="scrim-preset-select" aria-label="Zeitvorlage auswählen"></select>
@@ -2926,7 +2926,7 @@
                         <button class="namespace scrim-small-button" type="button" id="scrim-preset-new">Neue Zeitvorlage</button>
                         <label>
                             Name der Zeitvorlage
-                            <input type="text" id="scrim-preset-name" maxlength="100">
+                            <input type="text" id="scrim-preset-name" data-draft="scrim-preset:name" maxlength="100">
                         </label>
                         <div id="scrim-preset-slots" class="scrim-slot-list"></div>
                         <div class="scrim-actions">
@@ -2974,11 +2974,11 @@
                     <form class="scrim-form" id="scrim-create-form">
                         <label>
                             Team A
-                            <select id="scrim-team-a"></select>
+                            <select id="scrim-team-a" data-draft="scrim-create:team-a"></select>
                         </label>
                         <label>
                             Team B
-                            <select id="scrim-team-b"></select>
+                            <select id="scrim-team-b" data-draft="scrim-create:team-b"></select>
                         </label>
                         <label>
                             Termin (optional)
@@ -4083,6 +4083,71 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         };
     }
 
+    const drafts = (() => {
+        const typed = new Map();
+        const shown = new Map();
+        let changes = 0;
+        let rebuilding = false;
+        const read = field => field.type === 'checkbox' ? field.checked : field.value;
+        const write = (field, value) => {
+            if (field.type === 'checkbox') field.checked = value;
+            else if (field.tagName !== 'SELECT' || [...field.options].some(option => option.value === value)) field.value = value;
+        };
+        const keys = prefix => [...typed.keys()].filter(key => key === prefix || key.startsWith(`${prefix}:`));
+        const forget = prefix => keys(prefix).forEach(key => typed.delete(key));
+        const note = event => {
+            const key = event.target?.dataset?.draft;
+            if (!key) return;
+            const value = read(event.target);
+            if (shown.get(key) === value) typed.delete(key);
+            else typed.set(key, value);
+        };
+        document.addEventListener('input', note);
+        document.addEventListener('change', note);
+        return {
+            edited: prefix => keys(prefix).length > 0,
+            forget,
+            mark: key => typed.set(key, ++changes),
+            rebuilding: () => rebuilding,
+            restore(field) {
+                const key = field.dataset.draft;
+                if (typed.has(key)) write(field, typed.get(key));
+            },
+            put(field, key, value) {
+                field.dataset.draft = key;
+                const stored = field.type === 'checkbox' ? Boolean(value) : String(value ?? '');
+                shown.set(key, stored);
+                write(field, stored);
+                if (typed.get(key) === stored) typed.delete(key);
+                else this.restore(field);
+            },
+            record(prefix, fields) {
+                forget(prefix);
+                fields.forEach(field => shown.set(field.dataset.draft, read(field)));
+            },
+            sent(prefix) {
+                const values = keys(prefix).map(key => [key, typed.get(key)]);
+                return () => values.forEach(([key, value]) => {
+                    if (typed.get(key) !== value) return;
+                    typed.delete(key);
+                    shown.set(key, value);
+                });
+            },
+            keepFocus(render) {
+                const active = document.activeElement;
+                const key = active?.dataset?.draft;
+                const caret = key && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
+                rebuilding = true;
+                try { render(); } finally { rebuilding = false; }
+                if (!key || (active.isConnected && document.activeElement === active)) return;
+                const next = [...document.querySelectorAll('[data-draft]')].find(field => field.dataset.draft === key);
+                if (!next) return;
+                next.focus();
+                if (caret) next.setSelectionRange(...caret);
+            },
+        };
+    })();
+
     async function loadTogether(requests) {
         const results = await Promise.allSettled(requests);
         const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
@@ -4478,6 +4543,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             buildIdInput.type = 'number';
             buildIdInput.value = row.build_id === '' ? '' : String(row.build_id);
             buildIdInput.placeholder = 'z. B. 123456';
+            buildIdInput.dataset.draft = `deadlock-hero:build:${idx}:id`;
             buildIdInput.addEventListener('input', () => {
                 heroBuildDraftRows[idx].build_id = buildIdInput.value;
             });
@@ -4488,6 +4554,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             buildNameInput.type = 'text';
             buildNameInput.value = row.build_name || '';
             buildNameInput.placeholder = 'Freiwillig';
+            buildNameInput.dataset.draft = `deadlock-hero:build:${idx}:name`;
             buildNameInput.addEventListener('input', () => {
                 heroBuildDraftRows[idx].build_name = buildNameInput.value;
             });
@@ -4498,6 +4565,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             authorInput.type = 'text';
             authorInput.value = row.author_name || '';
             authorInput.placeholder = 'Autor';
+            authorInput.dataset.draft = `deadlock-hero:build:${idx}:author`;
             authorInput.addEventListener('input', () => {
                 heroBuildDraftRows[idx].author_name = authorInput.value;
             });
@@ -4526,6 +4594,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const activeInput = document.createElement('input');
             activeInput.type = 'checkbox';
             activeInput.checked = Boolean(row.is_active);
+            activeInput.dataset.draft = `deadlock-hero:build:${idx}:active`;
             activeInput.addEventListener('change', () => {
                 heroBuildDraftRows[idx].is_active = !!activeInput.checked;
             });
@@ -4538,6 +4607,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             sortInput.type = 'number';
             sortInput.value = row.sort_order === '' ? '' : String(row.sort_order);
             sortInput.placeholder = '100';
+            sortInput.dataset.draft = `deadlock-hero:build:${idx}:sort`;
             sortInput.addEventListener('input', () => {
                 heroBuildDraftRows[idx].sort_order = sortInput.value;
             });
@@ -4550,6 +4620,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             removeBtn.setAttribute('aria-label', `Build ${row.build_id || idx + 1} entfernen`);
             removeBtn.addEventListener('click', () => {
                 heroBuildDraftRows.splice(idx, 1);
+                drafts.mark('deadlock-hero:builds');
                 renderHeroBuildRows();
             });
             tdAction.appendChild(removeBtn);
@@ -4627,6 +4698,11 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return builds;
     }
 
+    function recordHeroForm() {
+        drafts.record('deadlock-hero', [heroIdInput, heroNameInput, heroTargetBuildNameOverrideInput, heroActiveInput,
+            ...(heroBuildRows?.querySelectorAll('[data-draft]') || [])].filter(Boolean));
+    }
+
     function clearHeroForm() {
         if (!heroIdInput || !heroNameInput || !heroActiveInput) return;
         selectedHeroId = null;
@@ -4635,6 +4711,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (heroTargetBuildNameOverrideInput) heroTargetBuildNameOverrideInput.value = '';
         heroActiveInput.checked = true;
         setHeroBuildDraftRows([]);
+        recordHeroForm();
         setHeroMessage(heroesLoadError, heroesLoadError ? 'error' : 'success');
         if (heroDeleteBtn) heroDeleteBtn.disabled = true;
     }
@@ -4663,6 +4740,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setHeroMessage(heroesLoadError, heroesLoadError ? 'error' : 'success');
         }
         setHeroBuildDraftRows(builds);
+        recordHeroForm();
         if (heroDeleteBtn) heroDeleteBtn.disabled = false;
     }
 
@@ -4734,19 +4812,17 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             heroesLoadError = '';
             deadlockConfig = res.config || { global_target_build_name: '' };
             if (globalBuildNameInput) {
-                globalBuildNameInput.value = deadlockConfig.global_target_build_name || '';
+                drafts.put(globalBuildNameInput, 'deadlock-global-name', deadlockConfig.global_target_build_name);
             }
-            if (selectedHeroId) {
-                const match = deadlockHeroes.find(h => h.hero_id === selectedHeroId);
-                if (match) {
-                    fillHeroForm(match);
-                } else {
-                    clearHeroForm();
-                }
+            const match = deadlockHeroes.find(h => h.hero_id === selectedHeroId);
+            if (drafts.edited('deadlock-hero')) {
+                if (heroDeleteBtn) heroDeleteBtn.disabled = !match;
+            } else if (selectedHeroId) {
+                drafts.keepFocus(() => match ? fillHeroForm(match) : clearHeroForm());
             } else if (deadlockHeroes.length > 0) {
-                fillHeroForm(deadlockHeroes[0]);
+                drafts.keepFocus(() => fillHeroForm(deadlockHeroes[0]));
             } else {
-                clearHeroForm();
+                drafts.keepFocus(clearHeroForm);
             }
             if (heroMsg && heroMsg.classList.contains('error')) setHeroMessage('');
             renderHeroList();
@@ -4757,9 +4833,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const hint = settleLoadFailure('heroes', err, () => {
                 deadlockHeroes = [];
                 deadlockConfig = { global_target_build_name: '' };
-                if (globalBuildNameInput) globalBuildNameInput.value = '';
+                if (globalBuildNameInput) drafts.put(globalBuildNameInput, 'deadlock-global-name', '');
                 heroesEmptyText = 'Die Helden konnten nicht geladen werden. Bitte neu laden.';
-                clearHeroForm();
+                if (!drafts.edited('deadlock-hero')) clearHeroForm();
                 if (heroBuildEmpty) heroBuildEmpty.style.display = 'none';
             });
             if (hint && !deadlockHeroes.length) heroesEmptyText = '';
@@ -4808,10 +4884,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 builds,
                 sync_on_save: true,
             };
+            const saved = drafts.sent('deadlock-hero');
             const res = await fetchJSON('/api/deadlock/heroes', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             });
+            saved();
             selectedHeroId = res.hero?.hero_id || heroId;
             const showSaved = (text, type) => reloadAfterChange(loadDeadlockHeroes, setHeroMessage, text, type);
             const sync = res.sync_summary || null;
@@ -4835,13 +4913,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const payload = {
                 global_target_build_name: globalBuildNameInput ? (globalBuildNameInput.value || '').trim() : '',
             };
+            const saved = drafts.sent('deadlock-global-name');
             const res = await fetchJSON('/api/deadlock/config', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             });
+            saved();
             deadlockConfig.global_target_build_name = res.global_target_build_name || '';
             if (globalBuildNameInput) {
-                globalBuildNameInput.value = deadlockConfig.global_target_build_name;
+                drafts.put(globalBuildNameInput, 'deadlock-global-name', deadlockConfig.global_target_build_name);
             }
             await reloadAfterChange(loadDeadlockHeroes, setHeroMessage, 'Build-Name für alle Helden gespeichert.');
         } catch (err) {
@@ -4897,6 +4977,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     let heroesEmptyText = '';
     let heroesLoadError = '';
 
+    function recordReactionRoleForm() {
+        drafts.record('reaction-role', [...document.querySelectorAll('[data-draft^="reaction-role:"]')]);
+    }
+
     function clearReactionRoleForm() {
         selectedReactionRoleId = null;
         if (reactionRoleIdInput) reactionRoleIdInput.value = '';
@@ -4909,6 +4993,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (reactionRoleDmTextInput) reactionRoleDmTextInput.value = REACTION_ROLE_DEFAULT_DM_TEXT;
         if (reactionRoleRemoveInput) reactionRoleRemoveInput.checked = true;
         if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = false;
+        recordReactionRoleForm();
         if (reactionRoleDeleteBtn) reactionRoleDeleteBtn.disabled = true;
         showReactionRoleNames(null);
         setReactionRoleMessage(reactionRolesLoadError, 'error');
@@ -4932,6 +5017,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (reactionRoleDmTextInput) reactionRoleDmTextInput.value = mapping.dm_text || '';
         if (reactionRoleRemoveInput) reactionRoleRemoveInput.checked = !!mapping.remove_on_unreact;
         if (reactionRoleBackfillInput) reactionRoleBackfillInput.checked = !!mapping.backfill_pending;
+        recordReactionRoleForm();
         if (reactionRoleDeleteBtn) reactionRoleDeleteBtn.disabled = false;
         showReactionRoleNames(mapping);
         setReactionRoleMessage(reactionRolesLoadError, 'error');
@@ -5037,17 +5123,21 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             reactionRoleMappings = Array.isArray(mappings) ? mappings : [];
             reactionRolesEmptyText = 'Noch keine Zuordnung angelegt.';
             reactionRolesLoadError = '';
-            if (selectedReactionRoleId) {
-                const selected = reactionRoleMappings.find((mapping) => mapping.id === selectedReactionRoleId);
-                if (selected) {
-                    fillReactionRoleForm(selected);
-                } else {
-                    clearReactionRoleForm();
-                }
+            const selected = reactionRoleMappings.find((mapping) => mapping.id === selectedReactionRoleId);
+            const gone = selectedReactionRoleId && !selected;
+            if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
+            if (!drafts.edited('reaction-role')) {
+                if (selectedReactionRoleId) fillReactionRoleForm(selected);
+                else renderReactionRoles();
             } else {
+                if (gone) {
+                    selectedReactionRoleId = null;
+                    reactionRoleIdInput.value = '';
+                    reactionRoleDeleteBtn.disabled = true;
+                    setReactionRoleMessage('Diese Zuordnung wurde an anderer Stelle gelöscht. Deine Eingaben stehen noch hier. Beim Speichern entsteht eine neue Zuordnung.', 'error');
+                }
                 renderReactionRoles();
             }
-            if (reactionRoleMessage && reactionRoleMessage.classList.contains('error')) setReactionRoleMessage('');
             keptStands.set('reaction-roles', formatClock());
             return true;
         } catch (err) {
@@ -5055,7 +5145,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const hint = settleLoadFailure('reaction-roles', err, () => {
                 reactionRoleMappings = [];
                 reactionRolesEmptyText = 'Die Zuordnungen konnten nicht geladen werden. Bitte die Seite neu laden.';
-                clearReactionRoleForm();
+                if (!drafts.edited('reaction-role')) clearReactionRoleForm();
             });
             if (hint && !reactionRoleMappings.length) reactionRolesEmptyText = '';
             reactionRolesLoadError = hint || err.message || 'Laden fehlgeschlagen';
@@ -5086,11 +5176,17 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (ev) ev.preventDefault();
         try {
             const payload = collectReactionRolePayload();
+            const saved = drafts.sent('reaction-role');
             const res = await fetchJSON('/api/reaction-roles', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             });
-            selectedReactionRoleId = res.mapping ? res.mapping.id : selectedReactionRoleId;
+            saved();
+            if (res.mapping) {
+                selectedReactionRoleId = res.mapping.id;
+                reactionRoleIdInput.value = res.mapping.id;
+                reactionRoleDeleteBtn.disabled = false;
+            }
             await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gespeichert.');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Speichern fehlgeschlagen', 'error');
@@ -5102,7 +5198,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         try {
             await fetchJSON(`/api/reaction-roles/${id}`, { method: 'DELETE' });
             reactionRoleMappings = reactionRoleMappings.filter((mapping) => mapping.id !== id);
-            clearReactionRoleForm();
+            if (id === selectedReactionRoleId) clearReactionRoleForm();
+            else renderReactionRoles();
             await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gelöscht.');
         } catch (err) {
             setReactionRoleMessage(err.message || 'Löschen fehlgeschlagen', 'error');
@@ -5135,8 +5232,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimRuntimeWriter.textContent = SCRIM_RUNTIME_LABELS[data.operational_writer] || unknownLabel('Unbekannter Dienst', data.operational_writer);
         scrimRuntimeEpoch.textContent = String(data.epoch);
         scrimRuntimeUpdatedAt.textContent = scrimDate(data.updated_at);
-        scrimRuntimeModeSelect.value = data.mode;
-        scrimRuntimeWriterSelect.value = data.operational_writer;
+        drafts.put(scrimRuntimeModeSelect, 'scrim-runtime:mode', data.mode);
+        drafts.put(scrimRuntimeWriterSelect, 'scrim-runtime:writer', data.operational_writer);
         scrimRuntimeMessage.textContent = localWrites ? '' : 'Der Bot nimmt gerade keine Scrim-Änderungen an. Anmeldungen, Änderungen an Teams und Aktionen auf dieser Seite werden abgelehnt, solange hier nicht zweimal „Bot“ steht.';
         scrimRuntimeMessage.className = localWrites ? 'scrim-message' : 'scrim-message error';
     }
@@ -5161,8 +5258,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const hint = settleLoadFailure('scrim-runtime', err, () => {
                 scrimRuntimeData = null;
                 for (const field of [scrimRuntimeMode, scrimRuntimeWriter, scrimRuntimeEpoch, scrimRuntimeUpdatedAt]) field.textContent = '-';
-                scrimRuntimeModeSelect.value = '';
-                scrimRuntimeWriterSelect.value = '';
+                drafts.put(scrimRuntimeModeSelect, 'scrim-runtime:mode', '');
+                drafts.put(scrimRuntimeWriterSelect, 'scrim-runtime:writer', '');
                 scrimRuntimeControl.classList.remove('warning');
             });
             if (hint) {
@@ -5188,6 +5285,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (!scrimRuntimeData) return;
         const button = scrimRuntimeForm.querySelector('button[type="submit"]');
         button.disabled = true;
+        const saved = drafts.sent('scrim-runtime');
         try {
             const data = await fetchJSON('/api/scrim-runtime-control', {
                 method: 'POST',
@@ -5197,6 +5295,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     operational_writer: scrimRuntimeWriterSelect.value,
                 }),
             });
+            saved();
             renderScrimRuntimeControl(data);
         } catch (err) {
             if (err && err.isAgentRejection) {
@@ -5406,7 +5505,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         select.value = selected ? String(selected) : '';
     }
 
-    function appendScrimSlotEditor(container, slots, onChange) {
+    function appendScrimSlotEditor(container, slots, onChange, draftKey) {
         container.innerHTML = '';
         slots.forEach((slot, index) => {
             const row = document.createElement('div');
@@ -5421,28 +5520,28 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 day.appendChild(option);
             });
             day.value = slot.day || 'sat';
+            day.dataset.draft = `${draftKey}:${index}:day`;
             day.addEventListener('change', () => {
                 slot.day = day.value;
-                onChange();
             });
 
             const from = document.createElement('input');
             from.type = 'time';
             from.setAttribute('aria-label', `Beginn von Zeitfenster ${index + 1}`);
             from.value = scrimMinutesToInput(slot.from);
-            from.addEventListener('change', () => {
-                slot.from = scrimInputToMinutes(from.value);
-                onChange();
-            });
+            from.dataset.draft = `${draftKey}:${index}:from`;
+            const keepFrom = () => { slot.from = scrimInputToMinutes(from.value); };
+            from.addEventListener('input', keepFrom);
+            from.addEventListener('change', keepFrom);
 
             const to = document.createElement('input');
             to.type = 'time';
             to.setAttribute('aria-label', `Ende von Zeitfenster ${index + 1}`);
             to.value = scrimMinutesToInput(slot.to);
-            to.addEventListener('change', () => {
-                slot.to = scrimInputToMinutes(to.value);
-                onChange();
-            });
+            to.dataset.draft = `${draftKey}:${index}:to`;
+            const keepTo = () => { slot.to = scrimInputToMinutes(to.value); };
+            to.addEventListener('input', keepTo);
+            to.addEventListener('change', keepTo);
 
             const remove = document.createElement('button');
             remove.type = 'button';
@@ -5451,6 +5550,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             remove.disabled = slots.length <= 2;
             remove.addEventListener('click', () => {
                 slots.splice(index, 1);
+                drafts.mark(draftKey);
                 onChange();
             });
 
@@ -5473,6 +5573,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             scrimBlockTemplateSelect.appendChild(option);
         });
         scrimBlockTemplateSelect.value = selected || 'regular_scrim';
+        drafts.restore(scrimBlockTemplateSelect);
     }
 
     function selectScrimPreset(presetId) {
@@ -5483,6 +5584,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             ? preset.slots.map(scrimCloneSlot)
             : scrimDefaultSlots();
         renderScrimPresetEditor();
+        if (scrimPresetNameInput && scrimPresetSlots) {
+            drafts.record('scrim-preset', [scrimPresetNameInput, ...scrimPresetSlots.querySelectorAll('[data-draft]')]);
+        }
     }
 
     function renderScrimPresetEditor() {
@@ -5503,7 +5607,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimPresetSelect.value = scrimSelectedPresetId === null ? '' : String(scrimSelectedPresetId);
         if (scrimPresetNameInput) scrimPresetNameInput.value = scrimPresetDraftName;
         if (scrimPresetSlots) {
-            appendScrimSlotEditor(scrimPresetSlots, scrimPresetDraftSlots, renderScrimPresetEditor);
+            appendScrimSlotEditor(scrimPresetSlots, scrimPresetDraftSlots, renderScrimPresetEditor, 'scrim-preset:slot');
         }
         if (scrimPresetApplyBtn) scrimPresetApplyBtn.disabled = scrimSelectedPresetId === null;
         if (scrimPresetDeleteBtn) scrimPresetDeleteBtn.disabled = scrimSelectedPresetId === null;
@@ -5513,6 +5617,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function applyScrimPreset() {
         try {
             scrimBlockCommonSlots = checkedScrimSlots(scrimPresetDraftSlots).map(scrimCloneSlot);
+            drafts.mark('scrim-block:slot');
             renderScrimBlockForm();
             setScrimMessage('Zeitfenster aus der Vorlage übernommen.', 'success');
         } catch (err) {
@@ -5530,6 +5635,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             return;
         }
         scrimPresetDraftSlots.push(scrimCloneSlot(scrimPresetDraftSlots[scrimPresetDraftSlots.length - 1]));
+        drafts.mark('scrim-preset:slot');
         renderScrimPresetEditor();
     }
 
@@ -5544,11 +5650,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const uri = scrimSelectedPresetId === null
             ? '/api/scrims/slot-presets'
             : `/api/scrims/slot-presets/${scrimSelectedPresetId}`;
+        const saved = drafts.sent('scrim-preset');
         try {
             const result = await fetchJSON(uri, {
                 method: scrimSelectedPresetId === null ? 'POST' : 'PUT',
                 body: JSON.stringify({ name: scrimPresetDraftName, slots }),
             });
+            saved();
             scrimSelectedPresetId = Number(result.preset.id);
             setScrimMessage('Zeitvorlage gespeichert.', 'success');
             await reloadScrims();
@@ -5565,6 +5673,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             await fetchJSON(`/api/scrims/slot-presets/${scrimSelectedPresetId}`, {
                 method: 'DELETE',
             });
+            drafts.forget('scrim-preset');
             scrimSelectedPresetId = null;
             setScrimMessage('Zeitvorlage gelöscht.', 'success');
             await reloadScrims();
@@ -5575,8 +5684,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function applyScrimBlockSuggestion() {
         const block = scrimData.suggested_block || {};
-        if (scrimBlockTemplateSelect) scrimBlockTemplateSelect.value = block.template || 'regular_scrim';
-        if (scrimBlockDeadlineInput) scrimBlockDeadlineInput.value = scrimDateTimeInputValue(block.deadline_at);
+        if (scrimBlockTemplateSelect) drafts.put(scrimBlockTemplateSelect, 'scrim-block:template', block.template || 'regular_scrim');
+        if (scrimBlockDeadlineInput) drafts.put(scrimBlockDeadlineInput, 'scrim-block:deadline', scrimDateTimeInputValue(block.deadline_at));
         scrimBlockCommonSlots = scrimDefaultSlots();
         scrimBlockMatchDrafts = Array.isArray(block.matches) && block.matches.length
             ? block.matches.map((match) => ({
@@ -5593,7 +5702,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (!scrimBlockForm) return;
         if (!scrimBlockInitialized) applyScrimBlockSuggestion();
         if (scrimBlockSlots) {
-            appendScrimSlotEditor(scrimBlockSlots, scrimBlockCommonSlots, renderScrimBlockForm);
+            appendScrimSlotEditor(scrimBlockSlots, scrimBlockCommonSlots, renderScrimBlockForm, 'scrim-block:slot');
         }
         if (!scrimBlockMatches) return;
         scrimBlockMatches.innerHTML = '';
@@ -5604,6 +5713,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const teamA = document.createElement('select');
             fillScrimTeamSelect(teamA, match.team_a_id, 'Team A');
             teamA.setAttribute('aria-label', `Team A für Paarung ${index + 1}`);
+            teamA.dataset.draft = `scrim-block:match:${index}:a`;
             teamA.addEventListener('change', () => {
                 match.team_a_id = teamA.value;
             });
@@ -5611,6 +5721,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const teamB = document.createElement('select');
             fillScrimTeamSelect(teamB, match.team_b_id, 'Gegner offen');
             teamB.setAttribute('aria-label', `Team B für Paarung ${index + 1}`);
+            teamB.dataset.draft = `scrim-block:match:${index}:b`;
             teamB.addEventListener('change', () => {
                 match.team_b_id = teamB.value;
             });
@@ -5623,6 +5734,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             ownSlots.textContent = match.slots.length ? 'Gemeinsame Zeitfenster' : 'Eigene Zeitfenster';
             ownSlots.addEventListener('click', () => {
                 match.slots = match.slots.length ? [] : scrimBlockCommonSlots.map(scrimCloneSlot);
+                drafts.mark('scrim-block:match');
                 renderScrimBlockForm();
             });
             const remove = document.createElement('button');
@@ -5632,6 +5744,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             remove.disabled = scrimBlockMatchDrafts.length <= 1;
             remove.addEventListener('click', () => {
                 scrimBlockMatchDrafts.splice(index, 1);
+                drafts.mark('scrim-block:match');
                 renderScrimBlockForm();
             });
             actions.appendChild(ownSlots);
@@ -5649,7 +5762,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 label.textContent = 'Eigene Zeitfenster für dieses Match';
                 const slotList = document.createElement('div');
                 slotList.className = 'scrim-slot-list';
-                appendScrimSlotEditor(slotList, match.slots, renderScrimBlockForm);
+                appendScrimSlotEditor(slotList, match.slots, renderScrimBlockForm, `scrim-block:match:${index}:slot`);
                 const add = document.createElement('button');
                 add.type = 'button';
                 add.className = 'namespace scrim-small-button';
@@ -5657,6 +5770,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 add.disabled = match.slots.length >= 5;
                 add.addEventListener('click', () => {
                     match.slots.push(scrimCloneSlot(match.slots[match.slots.length - 1]));
+                    drafts.mark('scrim-block:match');
                     renderScrimBlockForm();
                 });
                 slotWrap.appendChild(label);
@@ -5675,11 +5789,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             return;
         }
         scrimBlockCommonSlots.push(scrimCloneSlot(scrimBlockCommonSlots[scrimBlockCommonSlots.length - 1]));
+        drafts.mark('scrim-block:slot');
         renderScrimBlockForm();
     }
 
     function addScrimBlockMatch() {
         scrimBlockMatchDrafts.push({ team_a_id: '', team_b_id: '', slots: [] });
+        drafts.mark('scrim-block:match');
         renderScrimBlockForm();
     }
 
@@ -5753,13 +5869,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const submit = ev && ev.submitter;
         const wasDisabled = Boolean(submit && submit.disabled);
         if (submit) submit.disabled = true;
+        const saved = drafts.sent('scrim-block');
         try {
             await fetchJSON('/api/scrims/match-requests', {
                 method: 'POST',
                 body: JSON.stringify(payload),
             });
+            saved();
             setScrimMessage('Terminabfragen angelegt.', 'success');
-            scrimBlockInitialized = false;
+            scrimBlockInitialized = drafts.edited('scrim-block');
             await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Terminabfragen konnten nicht angelegt werden.'), 'error');
@@ -5784,6 +5902,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 select.appendChild(option);
             });
             select.value = selected;
+            drafts.restore(select);
         });
     }
 
@@ -5822,6 +5941,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function renderScrimMatches() {
         if (!scrimMatchRows) return;
+        const open = new Set([...scrimMatchRows.querySelectorAll('details[open]')].map(details => details.dataset.match));
         scrimMatchRows.innerHTML = '';
         const rows = scrimData.matches || [];
         if (!rows.length) {
@@ -5869,7 +5989,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             codeInput.className = 'scrim-lobby-code';
             codeInput.maxLength = 5;
             codeInput.placeholder = 'ABC12';
-            codeInput.value = match.join_code ? String(match.join_code).toUpperCase() : '';
+            drafts.put(codeInput, `lobby:${match.id}`, match.join_code ? String(match.join_code).toUpperCase() : '');
             codeInput.setAttribute('aria-label', `Lobbycode für Match ${match.id}`);
             codeInput.addEventListener('input', () => {
                 codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
@@ -5905,11 +6025,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             matchIdInput.addEventListener('input', () => {
                 matchIdInput.value = matchIdInput.value.replace(/\D/g, '').slice(0, 20);
             });
-            matchIdInput.addEventListener('change', () => saveScrimMatchId(match.id, matchIdInput));
+            drafts.put(matchIdInput, `match-id:${match.id}`, '');
+            matchIdInput.addEventListener('change', () => {
+                if (!drafts.rebuilding()) saveScrimMatchId(match.id, matchIdInput);
+            });
             matchIdInput.addEventListener('keydown', (ev) => {
                 if (ev.key === 'Enter') {
                     ev.preventDefault();
                     matchIdInput.blur();
+                    if (!matchIdInput.disabled) saveScrimMatchId(match.id, matchIdInput);
                 }
             });
             const resultBtn = document.createElement('button');
@@ -5926,6 +6050,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             actions.appendChild(resultBtn);
             const actionDetails = document.createElement('details');
             actionDetails.className = 'scrim-match-controls';
+            actionDetails.dataset.match = String(match.id);
+            actionDetails.open = open.has(String(match.id));
             const actionSummary = document.createElement('summary');
             actionSummary.textContent = 'Verwalten';
             actionDetails.append(actionSummary, actions);
@@ -6086,11 +6212,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                         option.textContent = scrimSlotLabel(slot.slot);
                         select.appendChild(option);
                     });
-                    if (Number.isInteger(releasedIndex)) {
-                        select.value = String(releasedIndex);
-                    } else if (Number.isInteger(recommendation)) {
-                        select.value = String(recommendation);
-                    }
+                    const preselected = Number.isInteger(releasedIndex) ? releasedIndex : recommendation;
+                    drafts.put(select, `release:${match.request_id}:slot`, Number.isInteger(preselected) ? preselected : select.value);
                     const button = document.createElement('button');
                     button.type = 'button';
                     button.className = 'namespace';
@@ -6098,7 +6221,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     const reasonInput = document.createElement('textarea');
                     reasonInput.className = 'scrim-note';
                     reasonInput.placeholder = 'Warum ein anderes Zeitfenster? (freiwillig)';
-                    reasonInput.value = match.override_reason || '';
+                    drafts.put(reasonInput, `release:${match.request_id}:reason`, match.override_reason);
                     button.addEventListener('click', () => releaseScrimRequest(match.request_id, select.value, reasonInput.value, button));
                     row.appendChild(select);
                     row.appendChild(button);
@@ -6158,6 +6281,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                         option.textContent = text;
                         template.appendChild(option);
                     });
+                    drafts.put(template, `remind:${match.request_id}:${team.team_id}`, template.value);
                     const remind = document.createElement('button');
                     remind.type = 'button';
                     remind.className = 'namespace';
@@ -6378,6 +6502,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const textarea = document.createElement('textarea');
             textarea.className = 'scrim-note';
             textarea.placeholder = current ? 'Korrektur zum Lagebild' : 'Kontext für das erste Lagebild';
+            drafts.put(textarea, `lagebild:${item.team_id}`, '');
             const button = document.createElement('button');
             button.type = 'submit';
             button.className = 'namespace';
@@ -6425,7 +6550,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             const noteTd = document.createElement('td');
             const note = document.createElement('textarea');
             note.className = 'scrim-note';
-            note.value = participant.notes || '';
+            drafts.put(note, `note:${participant.id}`, participant.notes);
             note.placeholder = 'Notiz zum Spieler …';
             noteTd.appendChild(note);
             tr.appendChild(noteTd);
@@ -6458,14 +6583,18 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function resetScrimView() {
         scrimData = { teams: [], participants: [], matches: [], match_request_summaries: [], suggested_block: null, lagebilder: [] };
         scrimDefaults = { templates: [], presets: [] };
-        scrimSelectedPresetId = null;
-        scrimPresetDraftName = '';
-        scrimPresetDraftSlots = [];
-        scrimBlockCommonSlots = [];
-        scrimBlockMatchDrafts = [];
-        scrimBlockInitialized = false;
+        if (!drafts.edited('scrim-preset')) {
+            scrimSelectedPresetId = null;
+            scrimPresetDraftName = '';
+            scrimPresetDraftSlots = [];
+            if (scrimPresetNameInput) scrimPresetNameInput.value = '';
+        }
+        if (!drafts.edited('scrim-block')) {
+            scrimBlockCommonSlots = [];
+            scrimBlockMatchDrafts = [];
+            scrimBlockInitialized = false;
+        }
         for (const node of [scrimBlockTemplateSelect, scrimPresetSelect, scrimPresetSlots, scrimBlockSlots, scrimBlockMatches, scrimTeamASelect, scrimTeamBSelect, scrimMatchRows, scrimHistoryRows, scrimRequestSummaries, scrimTeamsContainer, scrimLagebilderContainer, scrimParticipantRows]) node?.replaceChildren();
-        if (scrimPresetNameInput) scrimPresetNameInput.value = '';
         if (scrimUpdated) scrimUpdated.textContent = '';
     }
 
@@ -6505,14 +6634,19 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 templates: Array.isArray(defaults.templates) ? defaults.templates : [],
                 presets: Array.isArray(defaults.presets) ? defaults.presets : [],
             };
-            renderScrimTemplates();
-            const selectedPreset = scrimDefaults.presets.find((preset) => Number(preset.id) === scrimSelectedPresetId)
-                || scrimDefaults.presets[0]
-                || null;
-            selectScrimPreset(selectedPreset && selectedPreset.id);
-            if (!scrimBlockInitialized) applyScrimBlockSuggestion();
-            renderScrims();
+            const selectedPreset = scrimDefaults.presets.find((preset) => Number(preset.id) === scrimSelectedPresetId);
             if (scrimMessage && scrimMessage.classList.contains('error')) setScrimMessage('');
+            drafts.keepFocus(() => {
+                renderScrimTemplates();
+                if (!drafts.edited('scrim-preset')) {
+                    selectScrimPreset((selectedPreset || scrimDefaults.presets[0])?.id ?? null);
+                } else if (scrimSelectedPresetId !== null && !selectedPreset) {
+                    scrimSelectedPresetId = null;
+                    setScrimMessage('Die Zeitvorlage wurde an anderer Stelle gelöscht. Deine Eingaben stehen noch hier. Beim Speichern entsteht eine neue Zeitvorlage.', 'error');
+                }
+                if (!scrimBlockInitialized) applyScrimBlockSuggestion();
+                renderScrims();
+            });
             if (scrimUpdated) scrimUpdated.textContent = 'Liste aktualisiert';
             keptStands.set('scrims', formatClock());
             return true;
@@ -6554,6 +6688,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const submit = ev && ev.submitter;
         const wasDisabled = Boolean(submit && submit.disabled);
         if (submit) submit.disabled = true;
+        const saved = drafts.sent('scrim-create');
         try {
             await fetchJSON('/api/scrims/matches', {
                 method: 'POST',
@@ -6564,9 +6699,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     coach_spectator_discord_id: coach || null,
                 }),
             });
+            saved();
             setScrimMessage('Match angelegt.', 'success');
-            if (scrimScheduledAtInput) scrimScheduledAtInput.value = '';
-            if (scrimCoachSpectatorInput) scrimCoachSpectatorInput.value = '';
+            if (scrimScheduledAtInput && scrimScheduledAtInput.value === scheduledRaw) scrimScheduledAtInput.value = '';
+            if (scrimCoachSpectatorInput && scrimCoachSpectatorInput.value.trim() === coach) scrimCoachSpectatorInput.value = '';
             await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Match konnte nicht angelegt werden.'), 'error');
@@ -6637,11 +6773,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         const wasDisabled = Boolean(button && button.disabled);
         if (button) button.disabled = true;
+        const saved = drafts.sent(`lobby:${matchId}`);
         try {
             await fetchJSON(`/api/scrims/matches/${matchId}/lobby-code`, {
                 method: 'POST',
                 body: JSON.stringify({ code }),
             });
+            saved();
             setScrimMessage('Lobbycode gespeichert.', 'success');
             await reloadScrims();
         } catch (err) {
@@ -6660,13 +6798,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         const wasDisabled = Boolean(input && input.disabled);
         if (input) input.disabled = true;
+        const saved = drafts.sent(`match-id:${matchId}`);
         try {
             await fetchJSON(`/api/scrims/matches/${matchId}/match-ids`, {
                 method: 'POST',
                 body: JSON.stringify({ match_id: value }),
             });
+            saved();
             setScrimMessage('Match-ID gespeichert. Das Ergebnis wird gleich abgerufen.', 'success');
-            if (input) input.value = '';
+            if (input && input.value.trim() === value) input.value = '';
             await reloadScrims();
         } catch (err) {
             setScrimMessage(scrimErrorMessage(err, 'Match-ID konnte nicht gespeichert werden.'), 'error');
@@ -6684,6 +6824,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const reason = String(rawReason || '').trim();
         const wasDisabled = Boolean(button && button.disabled);
         if (button) button.disabled = true;
+        const saved = drafts.sent(`release:${requestId}`);
         try {
             await fetchJSON(`/api/scrims/match-requests/${requestId}/release`, {
                 method: 'POST',
@@ -6692,6 +6833,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     reason: reason || null,
                 }),
             });
+            saved();
             setScrimMessage('Zeitfenster freigegeben.', 'success');
             await reloadScrims();
         } catch (err) {
@@ -6704,11 +6846,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     async function approveScrimReminder(requestId, teamId, template, button) {
         const wasDisabled = Boolean(button && button.disabled);
         if (button) button.disabled = true;
+        const saved = drafts.sent(`remind:${requestId}:${teamId}`);
         try {
             await fetchJSON(`/api/scrims/match-requests/${requestId}/reminders`, {
                 method: 'POST',
                 body: JSON.stringify({ team_id: teamId, template }),
             });
+            saved();
             setScrimMessage('Erinnerung freigegeben. Der Bot schreibt gleich in den Teamkanal.', 'success');
             await reloadScrims();
         } catch (err) {
@@ -6721,11 +6865,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     async function saveScrimNotes(participantId, notes, button) {
         const wasDisabled = Boolean(button && button.disabled);
         if (button) button.disabled = true;
+        const saved = drafts.sent(`note:${participantId}`);
         try {
             await fetchJSON(`/api/scrims/participants/${participantId}/notes`, {
                 method: 'POST',
                 body: JSON.stringify({ notes }),
             });
+            saved();
             setScrimMessage('Notiz gespeichert.', 'success');
             await reloadScrims();
         } catch (err) {
@@ -6742,12 +6888,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             return;
         }
         if (button) button.disabled = true;
+        const saved = drafts.sent(`lagebild:${teamId}`);
         try {
             await fetchJSON(`/api/scrims/teams/${teamId}/lagebild/corrections`, {
                 method: 'POST',
                 body: JSON.stringify({ message }),
             });
-            if (textarea) textarea.value = '';
+            saved();
+            if (textarea && textarea.value.trim() === message) textarea.value = '';
             setScrimMessage('Korrektur gespeichert.', 'success');
             await reloadScrims();
         } catch (err) {
@@ -6870,6 +7018,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         heroBuildAddBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
             addHeroBuildDraftRow();
+            drafts.mark('deadlock-hero:builds');
         });
     }
     if (globalBuildNameSaveBtn) {
@@ -6929,7 +7078,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimBlockForm.addEventListener('submit', createScrimBlock);
     }
     if (scrimBlockTemplateBtn) {
-        scrimBlockTemplateBtn.addEventListener('click', applyScrimBlockSuggestion);
+        scrimBlockTemplateBtn.addEventListener('click', () => {
+            drafts.forget('scrim-block');
+            applyScrimBlockSuggestion();
+        });
     }
     if (scrimBlockAddSlotBtn) {
         scrimBlockAddSlotBtn.addEventListener('click', addScrimBlockSlot);
