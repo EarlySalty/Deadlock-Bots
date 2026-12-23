@@ -230,8 +230,8 @@ pub async fn scrims_match_request_defaults(
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
-    match load_slot_presets(app.pool()).await {
-        Ok(presets) => ok_json(match_request_defaults_json(presets)),
+    match load_match_request_defaults(app.pool()).await {
+        Ok(data) => ok_json(data),
         Err(err) => {
             tracing::error!(%err, "Scrim-Slot-Presets konnten nicht geladen werden");
             err_text(
@@ -1748,7 +1748,7 @@ fn parse_match_result_id(payload: &Value) -> Result<i64, Response> {
     Ok(value)
 }
 
-async fn load_runtime_control(pool: &PgPool) -> DashboardDbResult<Value> {
+pub(crate) async fn load_runtime_control(pool: &PgPool) -> DashboardDbResult<Value> {
     let row = sqlx::query(
         "SELECT mode, operational_writer, epoch, updated_at
            FROM scrim.runtime_control",
@@ -1786,6 +1786,12 @@ pub(crate) async fn load_overview(
         "lagebilder": lagebilder,
         "lagebild_enabled": lagebild_enabled,
     }))
+}
+
+pub(crate) async fn load_match_request_defaults(pool: &PgPool) -> DashboardDbResult<Value> {
+    load_slot_presets(pool)
+        .await
+        .map(match_request_defaults_json)
 }
 
 async fn load_slot_presets(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {

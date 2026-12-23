@@ -14,7 +14,7 @@ pub(crate) struct PageRights {
 }
 
 pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
-    let (server_stats, clips, scrims, brain) = tokio::join!(
+    let (server_stats, clips, scrims, scrim_defaults, scrim_runtime, brain) = tokio::join!(
         part("server_stats", rights.read, async {
             crate::server_stats::load_server_stats(app, None).await.ok()
         }),
@@ -31,6 +31,20 @@ pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
                 .map_err(|err| tracing::error!(%err, "scrims_overview fehlgeschlagen"))
                 .ok()
         }),
+        part("scrim_defaults", rights.full, async {
+            crate::scrims::load_match_request_defaults(app.pool())
+                .await
+                .map_err(
+                    |err| tracing::error!(%err, "Scrim-Slot-Presets konnten nicht geladen werden"),
+                )
+                .ok()
+        }),
+        part("scrim_runtime", rights.full, async {
+            crate::scrims::load_runtime_control(app.pool())
+                .await
+                .map_err(|err| tracing::error!(%err, "scrim_runtime_control fehlgeschlagen"))
+                .ok()
+        }),
         part("brain", rights.full, async {
             crate::brain::load_overview(app.pool()).await.ok()
         }),
@@ -39,6 +53,8 @@ pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
         ("server_stats", server_stats),
         ("clips", clips),
         ("scrims", scrims),
+        ("scrim_defaults", scrim_defaults),
+        ("scrim_runtime", scrim_runtime),
         ("brain", brain),
     ]
     .into_iter()

@@ -2711,6 +2711,8 @@ mod tests {
             "/api/server-stats",
             "/api/clips/overview",
             "/api/scrims",
+            "/api/scrims/match-requests/defaults",
+            "/api/scrim-runtime-control",
             "/api/brain/overview",
         ] {
             assert!(
@@ -3538,7 +3540,14 @@ mod tests {
         names
     }
 
-    const ALL_PARTS: [&str; 4] = ["brain", "clips", "scrims", "server_stats"];
+    const ALL_PARTS: [&str; 6] = [
+        "brain",
+        "clips",
+        "scrim_defaults",
+        "scrim_runtime",
+        "scrims",
+        "server_stats",
+    ];
 
     async fn dashboard_session(app: &DashboardApp, name: &str, level: AccessLevel) -> String {
         app.inner
@@ -3636,6 +3645,8 @@ mod tests {
             ("server_stats", "/api/server-stats"),
             ("clips", "/api/clips/overview"),
             ("scrims", "/api/scrims"),
+            ("scrim_defaults", "/api/scrims/match-requests/defaults"),
+            ("scrim_runtime", "/api/scrim-runtime-control"),
         ] {
             let mut request = loopback_get(path);
             request.headers_mut().insert(
@@ -3772,6 +3783,8 @@ mod tests {
             ("server_stats", "activity", "member_events"),
             ("clips", "clip_studio", "outbox"),
             ("scrims", "scrim", "participants"),
+            ("scrim_defaults", "scrim", "slot_presets"),
+            ("scrim_runtime", "scrim", "runtime_control"),
             ("brain", "bot", "brain_reports"),
         ] {
             sqlx::query(&format!("ALTER TABLE {schema}.{table} RENAME TO gone"))
@@ -3797,7 +3810,13 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(8));
         assert_eq!(
             part_names(&page_data_of(&html)),
-            ["brain", "scrims", "server_stats"]
+            [
+                "brain",
+                "scrim_defaults",
+                "scrim_runtime",
+                "scrims",
+                "server_stats"
+            ]
         );
         lock.rollback().await.expect("rollback");
     }
