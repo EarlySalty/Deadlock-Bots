@@ -43,6 +43,14 @@
         return key.startsWith('docs:') ? (topicNames[value] || value.replace(/^internal\//, 'Intern · ')) : value.split('/').slice(-2).join('/');
     }
 
+    function counted(count, one, many) {
+        return count + ' ' + (count === 1 ? one : many);
+    }
+
+    function groupName(node) {
+        return node.group && node.kind === 'document' ? topicName('docs:' + node.group) : node.group;
+    }
+
     function defaultFilter() {
         return mapMode === 'knowledge' ? 'documents' : 'all';
     }
@@ -186,7 +194,7 @@
 
     function matches(node) {
         const query = ui.search.value.trim().toLocaleLowerCase('de');
-        const text = [node.label, node.source_file, node.source_location, node.group].join(' ').toLocaleLowerCase('de');
+        const text = [node.label, node.source_file, node.source_location, node.group, groupName(node)].join(' ').toLocaleLowerCase('de');
         if (mapMode === 'knowledge' && !isKnowledgeNode(node)) return false;
         if (query && !text.includes(query)) return false;
         if (view.type === 'topic' && topicKey(node) !== view.key) return false;
@@ -215,7 +223,7 @@
             const name = document.createElement('span');
             name.textContent = node.label || node.id;
             const hint = document.createElement('small');
-            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (node.group ? topicName('docs:' + node.group) : 'Dokument') : 'Code · ' + node.source_file;
+            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (groupName(node) || 'Dokument') : 'Code · ' + node.source_file;
             button.append(name, hint);
             button.addEventListener('click', () => { view = {type: 'node'}; ui.search.value = ''; ui.filter.value = defaultFilter(); select(node.id); showResults(); });
             ui.results.append(button);
@@ -302,12 +310,79 @@
 
     function draw() { renderMap(); }
 
+    function freeMapArea() {
+        const canvas = ui.canvas.getBoundingClientRect();
+        const gap = 14;
+        const covering = selector => [...ui.layout.querySelectorAll(selector)]
+            .map(element => element.getBoundingClientRect())
+            .filter(rect => rect.width && rect.height);
+        const full = {left: gap, right: canvas.width - gap, top: gap, bottom: canvas.height - gap};
+        const left = Math.max(full.left, ...covering('.brain-map-results-panel').map(rect => rect.right - canvas.left + gap));
+        const right = Math.min(full.right, ...covering('.brain-map-detail').map(rect => rect.left - canvas.left - gap));
+        const top = Math.max(full.top, ...covering('.brain-map-toolbar').map(rect => rect.bottom - canvas.top + gap));
+        const bottom = Math.min(full.bottom, ...covering('.brain-map-scope, .brain-map-topic-picker').map(rect => rect.top - canvas.top - gap));
+        return {
+            ...(right - left >= 200 ? {left, right} : {left: full.left, right: full.right}),
+            ...(bottom - top >= 160 ? {top, bottom} : {top: full.top, bottom: full.bottom})
+        };
+    }
+
+    function mapBounds() {
+        network.redraw();
+        const boxes = network.body.data.nodes.getIds().map(id => network.getBoundingBox(id)).filter(Boolean);
+        return boxes.length ? {
+            left: Math.min(...boxes.map(box => box.left)),
+            right: Math.max(...boxes.map(box => box.right)),
+            top: Math.min(...boxes.map(box => box.top)),
+            bottom: Math.max(...boxes.map(box => box.bottom))
+        } : null;
+    }
+
+    function placeMap(point, pixel, scale, animation = false) {
+        network.moveTo({
+            position: {
+                x: point.x - (pixel.x - ui.canvas.clientWidth / 2) / scale,
+                y: point.y - (pixel.y - ui.canvas.clientHeight / 2) / scale
+            },
+            scale,
+            animation
+        });
+    }
+
+    function areaCenter(area) {
+        return {x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2};
+    }
+
     function fitMap(animation = false) {
+        const bounds = network && mapBounds();
+        if (!bounds) return;
+        const area = freeMapArea();
+        const scale = Math.min(1,
+            (area.right - area.left) / Math.max(1, bounds.right - bounds.left),
+            (area.bottom - area.top) / Math.max(1, bounds.bottom - bounds.top));
+        placeMap(areaCenter(bounds), areaCenter(area), scale, animation);
+    }
+
+    function showMapStart() {
+        const bounds = mapBounds();
+        if (!bounds) return;
+        const area = freeMapArea();
+        const width = ui.canvas.clientWidth;
+        const scale = width < 600
+            ? Math.max(.7, Math.min(1, width / 280))
+            : Math.min(.85, (area.right - area.left) / Math.max(1, bounds.right - bounds.left));
+        placeMap({x: areaCenter(bounds).x, y: bounds.top}, {x: areaCenter(area).x, y: area.top}, scale);
+    }
+
+    function zoomMap(factor) {
         if (!network) return;
-        network.fit({animation: false});
-        const height = ui.canvas.clientHeight;
-        const scale = network.getScale() * Math.max(.5, (height - 170) / height);
-        network.moveTo({position: network.getViewPosition(), scale, animation});
+        const pixel = areaCenter(freeMapArea());
+        const scale = network.getScale();
+        const position = network.getViewPosition();
+        placeMap({
+            x: position.x + (pixel.x - ui.canvas.clientWidth / 2) / scale,
+            y: position.y + (pixel.y - ui.canvas.clientHeight / 2) / scale
+        }, pixel, scale * factor);
     }
 
     function renderMap() {
@@ -321,7 +396,7 @@
         const searching = Boolean(ui.search.value.trim()) || ui.filter.value !== expectedFilter;
         const overviewMode = view.type === 'overview' && !searching;
         const knowledgeMode = mapMode === 'knowledge';
-        byId('brain-map-fit').textContent = window.innerWidth <= 720 ? 'Lesbare Größe' : 'Einpassen';
+        byId('brain-map-fit').textContent = window.innerWidth <= 720 ? 'Lesbar' : 'Einpassen';
         ui.layout.classList.toggle('brain-overview', view.type !== 'node' || searching);
         ui.layout.classList.toggle('brain-results-open', searching || view.type === 'topic');
         byId('brain-map-detail').hidden = view.type !== 'node' || searching;
@@ -333,9 +408,9 @@
                 label: topicName(id),
                 kind: id.startsWith('docs:') ? 'document' : 'code',
                 member_count: members.length,
-                subtitle: members.length + (id.startsWith('docs:')
-                    ? (members.length === 1 ? ' Dokument' : ' Dokumente')
-                    : ' technische Knoten')
+                subtitle: id.startsWith('docs:')
+                    ? counted(members.length, 'Dokument', 'Dokumente')
+                    : counted(members.length, 'technischer Knoten', 'technische Knoten')
             }));
             if (!knowledgeMode) {
                 const aggregate = new Map();
@@ -396,7 +471,7 @@
                     relation: edge.relation,
                     color: '#7d776d'
                 }));
-                ui.scope.textContent = entries.length + ' Dokumente · ' + edges.length + ' Verbindungen. Eine gestrichelte Linie heißt: Beide Dokumente stützen sich auf denselben Code.';
+                ui.scope.textContent = counted(entries.length, 'Dokument', 'Dokumente') + ' · ' + counted(edges.length, 'Verbindung', 'Verbindungen') + '. Eine gestrichelte Linie heißt: Beide Dokumente stützen sich auf denselben Code.';
             } else {
                 edges = graph.links
                     .filter(edge => ids.has(edge.source) && ids.has(edge.target))
@@ -408,7 +483,7 @@
                         relation: edge.relation,
                         color: edge.relation === 'documents' ? '#cfa85c' : '#6c675e'
                     }));
-                ui.scope.textContent = entries.length + ' Einträge · ' + edges.length + ' Verbindungen. Gestrichelte Linien sind abgeleitet.';
+                ui.scope.textContent = counted(entries.length, 'Eintrag', 'Einträge') + ' · ' + counted(edges.length, 'Verbindung', 'Verbindungen') + '. Gestrichelte Linien sind abgeleitet.';
             }
         }
 
@@ -458,10 +533,10 @@
                 ...[...sourceGroups.values()].map(group => ({
                     ...group,
                     member_count: group.members.length,
-                    subtitle: group.members.length + ' Knoten · ' + group.internal + ' interne Beziehungen'
+                    subtitle: counted(group.members.length, 'Knoten', 'Knoten') + ' · ' + counted(group.internal, 'interne Beziehung', 'interne Beziehungen')
                 }))
             ];
-            ui.scope.textContent = originals.length + ' Einträge in der Umgebung. Einträge aus derselben Datei sind gebündelt und lassen sich aufklappen.';
+            ui.scope.textContent = counted(originals.length, 'Eintrag', 'Einträge') + ' in der Umgebung. Einträge aus derselben Datei sind gebündelt und lassen sich aufklappen.';
         }
 
         entries.sort((a, b) =>
@@ -578,14 +653,7 @@
             if ((overviewMode || entries.length <= 6) && ui.canvas.clientWidth > 600) {
                 fitMap();
             } else {
-                const scale = ui.canvas.clientWidth < 600
-                    ? Math.max(.7, Math.min(1, ui.canvas.clientWidth / 280))
-                    : .85;
-                network.moveTo({
-                    position: {x: 0, y: ui.canvas.clientHeight / (2 * scale) - 90},
-                    scale,
-                    animation: false
-                });
+                showMapStart();
             }
         }
 
@@ -640,7 +708,7 @@
                     ? 'Öffentliche Wissensquelle'
                     : 'Interne Dokumentation')
                 : 'Technischer Beleg',
-            node.group,
+            groupName(node),
             node.stand ? 'Stand: ' + displayStand(node.stand) : ''
         ].filter(Boolean).join(' · ');
         ui.source.value = [node.source_file, node.source_location].filter(Boolean).join(':');
@@ -654,16 +722,16 @@
             if (incident.length) {
                 ui.evidence.textContent = incident.length + (incident.length === 1 ? ' Wissensdokument teilt' : ' Wissensdokumente teilen')
                     + ' mindestens einen technischen Beleg mit dieser Quelle. '
-                    + evidenceCount + ' direkte technische Belege sind in der Technikansicht nachvollziehbar.';
+                    + counted(evidenceCount, 'direkter technischer Beleg ist', 'direkte technische Belege sind') + ' in der Technikansicht nachvollziehbar.';
             } else if (evidenceCount) {
-                ui.evidence.textContent = evidenceCount + ' technische Belege sind vorhanden. In diesem Ausschnitt ergibt sich daraus noch keine Verbindung zu einem weiteren Wissensdokument.';
+                ui.evidence.textContent = counted(evidenceCount, 'technischer Beleg ist', 'technische Belege sind') + ' vorhanden. In diesem Ausschnitt ergibt sich daraus noch keine Verbindung zu einem weiteren Wissensdokument.';
             } else {
                 ui.evidence.textContent = 'Für dieses Dokument ist in der aktuellen Karte noch kein technischer Beleg hinterlegt.';
             }
         } else if (knowledge) {
             const documents = rawIncident.filter(link => link.relation === 'documents' && link.source === id);
             ui.evidence.textContent = documents.length
-                ? documents.length + ' direkte technische Belege sind mit diesem Dokument verknüpft.'
+                ? counted(documents.length, 'direkter technischer Beleg ist', 'direkte technische Belege sind') + ' mit diesem Dokument verknüpft.'
                 : 'Für dieses Dokument ist in der aktuellen Karte noch kein technischer Beleg hinterlegt.';
         } else {
             ui.evidence.textContent = 'Dieser Eintrag stammt aus dem Code. Abgeleitete Verbindungen sind gestrichelt.';
@@ -724,7 +792,7 @@
             const item=document.createElement('p');
             const revisions=Object.values(source.revisions).map(date).join('; ') || 'nicht belegt';
             const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':window.unknownLabel('Weitere Quelle', name);
-            item.textContent=label+': '+source.entries+' Einträge. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
+            item.textContent=label+': '+counted(source.entries,'Eintrag','Einträge')+'. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
         }
     }
 
@@ -819,7 +887,7 @@
                 if (link.source !== link.target) neighbors.get(link.target).push(link);
             }
             const stamp = formatDate(data.generated_at);
-            ui.summary.textContent = data.corpus_nodes + ' Dokumente · ' + data.nodes.length + ' Einträge · ' + data.links.length + ' Verbindungen. ' + data.unlinked_documents + ' Dokumente haben noch keine Belege im Code. Karte erstellt: ' + stamp + '.' + (data.omitted_nodes || data.omitted_links ? ' Die Karte ist gekürzt: ' + data.omitted_nodes + ' weitere Einträge und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
+            ui.summary.textContent = data.corpus_nodes + ' Dokumente · ' + data.nodes.length + ' Einträge · ' + data.links.length + ' Verbindungen. ' + counted(data.unlinked_documents, 'Dokument hat', 'Dokumente haben') + ' noch keine Belege im Code. Karte erstellt: ' + stamp + '.' + (data.omitted_nodes || data.omitted_links ? ' Die Karte ist gekürzt: ' + data.omitted_nodes + ' weitere Einträge und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
             ui.layout.hidden = false;
             showResults();
             const initial = data.nodes.find(node => node.id === selected) || data.nodes.find(node => node.kind === 'document' && /concierge/.test(node.source_file) && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document' && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document') || data.nodes[0];
@@ -879,8 +947,8 @@
     ui.systemMode.addEventListener('click', () => setMapMode('system'));
     ui.detailClose.addEventListener('click', overview);
     byId('brain-map-fit').addEventListener('click', () => { if(window.innerWidth<=720) renderMap(); else fitMap(); });
-    byId('brain-map-zoom-in').addEventListener('click', () => network?.moveTo({scale:network.getScale()*1.3,animation:false}));
-    byId('brain-map-zoom-out').addEventListener('click', () => network?.moveTo({scale:network.getScale()/1.3,animation:false}));
+    byId('brain-map-zoom-in').addEventListener('click', () => zoomMap(1.3));
+    byId('brain-map-zoom-out').addEventListener('click', () => zoomMap(1 / 1.3));
     document.addEventListener('keydown', event => {
         const typing = event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable="true"]');
         if (event.key === '/' && !typing && document.querySelector('.tab-panel[data-tab="brain"].active')) {

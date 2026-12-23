@@ -19,7 +19,7 @@ const deferredTags = (without = []) => DEFERRED.filter(name => !without.includes
 const settingsFixture = extra => ({revision:'a'.repeat(64), catalog:{version:1, fields:[{path:'a.b', label:'MrkFeld', group:'MrkGruppe', help:'MrkHilfe', kind:'text', writable:true, nullable:false}], values:{'a.b':'MrkWert'}}, ...extra});
 const GRAPH_FIXTURE = {nodes:[{id:'d1', label:'MrkDokument', kind:'document', source_file:'public/concierge.md', group:'MrkGruppe'}], links:[], corpus_nodes:1, unlinked_documents:0, omitted_nodes:0, omitted_links:0, generated_at:'2026-09-08T10:00:00Z'};
 const STATUS_FIXTURE = {schema_version:1, generated_at:'2026-09-08T10:00:00Z', refresh_status:'ok', totals:{public_documents:7331, verified_documents:1, pending_review:0, excluded_documents:0}, repositories:[], gaps:[], game_snapshot:null};
-const networkStub = () => class { on() {} once() {} fit() {} moveTo() {} getScale() { return 1; } destroy() {} };
+const networkStub = () => class { on() {} once() {} fit() {} moveTo() {} getScale() { return 1; } getViewPosition() { return {x: 0, y: 0}; } getBoundingBox() { return null; } redraw() {} body = {data: {nodes: {getIds: () => []}}}; destroy() {} };
 const CHART_PATH = '/assets/chart-4.4.6.umd.min.js';
 const CHART_SHA384 = 'Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3';
 const ID_A = '1411350229747241010';
