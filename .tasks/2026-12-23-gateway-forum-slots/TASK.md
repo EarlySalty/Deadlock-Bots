@@ -85,11 +85,11 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
   `{"type":"error","error":{"type":"api_error","message":"invalid_output: output_token_maximum","stop_reason":"max_tokens","model":"claude-opus-5-6","usage":{"input_tokens":10,"output_tokens":77,"cache_creation_input_tokens":2,"cache_read_input_tokens":3}}}`
 
 - Same shape, other endings of a billed reply (message without the `invalid_output: ` prefix, then `error.stop_reason`): `refusal`, `schema_enforcement_failed` and `model_context_window_exceeded` with the same name; `structured_output_retries`, `missing_structured_output`, `unexpected_subtype`, `unknown_model`, `oversized_output` and `stop_reason` with null.
-- Only transport and outage failures stay HTTP 503 (`unavailable: result_error` and similar), without `model` and `usage`. The gateway has already tried them twice.
+- Failed upstream calls (API status 400, 401, 5xx) and CLI or transport failures stay HTTP 503 (`unavailable: result_error` and similar), without `model` and `usage`. The gateway has already tried them twice. When an earlier turn of that CLI run was billed, its usage is lost.
 
 ## Checks, gate round 1 fix of the subscription change
 
-- Real CLI 2.1.355 through the example gateway against a local stub, dummy token: 17 reply shapes and 40 repeats of the truncated ones. Results and upstream call counts in `GATE-SWEEP.md`.
+- Real CLI 2.1.355 through the example gateway against a local stub, dummy token: 22 reply shapes and 40 repeats of the truncated ones. Results and upstream call counts in `GATE-SWEEP.md`.
 - `cargo-slot test -p dl-ai -p dl-ai-gateway`: 237 and 17 passed, 2 ignored. Clippy for both crates: green. `rustfmt --check` on the changed files and `git diff --check`: green.
 - `--check-config` on the repo config: `config ok: 9 slots`.
 - Not checked: a real truncated answer from the subscription, and the forum slots themselves.
