@@ -368,8 +368,8 @@ async fn reader_hint_matches_the_export_contract() {
     let pool = db.pool();
     let cases = [
         (Some(641), None),
-        (Some(642), Some("tw-642")),
-        (None, Some("tw-643")),
+        (Some(642), Some("642")),
+        (None, Some("643")),
         (None, None),
     ];
     for (index, (creator, broadcaster)) in (0_i64..).zip(cases) {

@@ -738,7 +738,7 @@ mod flow_tests {
     struct Site {
         app: Router,
         origin: String,
-        _storage: tempfile::TempDir,
+        storage: tempfile::TempDir,
     }
 
     impl Site {
@@ -752,7 +752,7 @@ mod flow_tests {
             Self {
                 app: public_router(Arc::new(shared)),
                 origin,
-                _storage: storage,
+                storage,
             }
         }
 
@@ -856,6 +856,7 @@ mod flow_tests {
         assert!(signed_out.contains("Mit Discord anmelden"));
         assert!(!signed_out.contains("<video"));
 
+        std::fs::remove_file(site.storage.path().join(format!("{clip_id}.mp4"))).expect("video");
         let path = format!("/studio/clips/{clip_id}");
         let (status, lost) = site.send(Method::GET, &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK);
