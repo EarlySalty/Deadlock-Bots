@@ -207,6 +207,13 @@ function deliver(viewer = 'member', data = {}) {
 }
 const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
+function assertSidePartsCarrySentences() {
+    const {document} = new JSDOM(html).window;
+    for (const id of ['brain-knowledge-summary', 'brain-game-summary', 'brain-map-status', 'brain-map-summary']) {
+        assert.match(document.getElementById(id).textContent.trim(), /\.$/, id + ' carries a finished sentence before its data arrives');
+    }
+}
+
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}} = {}) {
     const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
@@ -1072,6 +1079,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
     await checkChartLibrary();
+    assertSidePartsCarrySentences();
     await checkTabGate();
     await checkServerLink();
     await checkStaleAnswers();
