@@ -6,7 +6,7 @@ max-filesize 1000
 0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
 0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
 0000040   )   :       c  \n  \r   [   d   o   w   n   l   o   a   d   ]
-0000060       F   i   l   e       i   s       l   a   r   g   e   r    
+0000060       F   i   l   e       i   s       l   a   r   g   e   r
 0000100   t   h   a   n       m   a   x   -   f   i   l   e   s   i   z
 0000120   e       (   7   7   2   8   2       b   y   t   e   s       >
 0000140       1   0   0   0       b   y   t   e   s   )   .       A   b
@@ -25,7 +25,7 @@ max-filesize 1000
 0000060   d   ]       F   i   l   e       i   s       l   a   r   g   e
 0000100   r       t   h   a   n       m   a   x   -   f   i   l   e   s
 0000120   i   z   e       (   4   8   2   4   7       b   y   t   e   s
-0000140       >       1   0   0   0       b   y   t   e   s   )   .    
+0000140       >       1   0   0   0       b   y   t   e   s   )   .
 0000160   A   b   o   r   t   i   n   g   .  \n  \r   [   d   o   w   n
 0000200   l   o   a   d   ]       F   i   l   e       i   s       l   a
 0000220   r   g   e   r       t   h   a   n       m   a   x   -   f   i
@@ -86,7 +86,7 @@ max-filesize 10000000
 -- stdout
 0000000   [   i   n   f   o   ]       t   :       D   o   w   n   l   o
 0000020   a   d   i   n   g       1       f   o   r   m   a   t   (   s
-0000040   )   :       c  \n   [   d   o   w   n   l   o   a   d   ]    
+0000040   )   :       c  \n   [   d   o   w   n   l   o   a   d   ]
 0000060   D   e   s   t   i   n   a   t   i   o   n   :       d   l   /
 0000100   m   e   d   i   a   .   m   p   4  \n   [   d   o   w   n   l
 0000120   o   a   d   ]       D   o   w   n   l   o   a   d       c   o
