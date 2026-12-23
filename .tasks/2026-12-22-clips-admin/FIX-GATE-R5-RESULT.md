@@ -73,6 +73,7 @@ Exempt:
 | "Lobbycode erscheint gleich", "Mitglieder werden gesucht…", "Datei wird hochgeladen…", "Wird gezählt…" | feedback after a user action |
 | "Code erscheint nur in der Technikansicht" | description of a mode |
 | "… konnte nicht geladen/geprüft werden" | final error texts |
+| "Nicht geladen" (settings card header) | final state: set only after a failed load without earlier data |
 | "Bereich „X“ wird geöffnet" | the gate's own status while the tab is still hidden |
 
 ## Members: images and disabled controls
@@ -136,6 +137,15 @@ betrieb. `#betrieb` and `#brain` by address: opened, shift 0. Steam, graph and
 message-activity delayed 14 s: opened at 8.0 s, shift 0, text unchanged after the
 late answers were due.
 
+`#brain` measured again after the `visual-brain.js` change, observer attached
+before the opening: 390 px at 1.2 s delay height 2195 at opening and 7 s later;
+1440 px at 2.5 s delay 1593 both times at window height 900 (the map is viewport
+high; at 806 px it is the 1525 of the table). Shift 0.
+
+The script list of the guard is read from the page's `<script src>` tags. The
+expected tab, button and loaded state per script (`SCRIPT_PARTS`) are written by
+hand; a new page script without a source or a case fails the test.
+
 Error states viewed at 390 and 1280 px in the preview browser: missing settings
 script, missing map script, Steam card after the limit, audit log, Discord-Statistik
 with the dated hint. No horizontal overflow, reload buttons 44 px high.
@@ -145,6 +155,9 @@ with the dated hint. No horizontal overflow, reload buttons 44 px high.
 
 `scripts/test_operating_config_ui.cjs` was cross-read: it loads only the settings
 panel, calls `loadOperatingConfig()` itself and asserts on loaded cards.
+
+From round four, closed here: a late settings script no longer adds content under
+the error sentence.
 
 ## Own choices
 
@@ -164,11 +177,11 @@ panel, calls `loadOperatingConfig()` itself and asserts on loaded cards.
 - After a later 401 or 403, the knowledge map and knowledge status stay on screen
   until "Karte neu laden": they are not refetched when the tab is reopened. Older
   than this round; the guard leaves these elements out of its refusal check.
+- With the map script missing, "Suchen" and the two view buttons stay visible but
+  do nothing; the status text and "Neu laden" lead out of the state.
 - Some error sentences append the server's message (also open after round four).
 - `scripts/test_operating_config_ui.cjs` got one line (it calls
   `loadOperatingConfig` itself now) and was not run: it launches its own Chromium.
-- From round four, closed here: a late settings script no longer adds content under
-  the error sentence.
 - This session ran on Sonnet, which the global rules forbid for agents.
 - The open items of the previous round (preview tool, proxy coverage, HTTP client
   per request) are unchanged.
