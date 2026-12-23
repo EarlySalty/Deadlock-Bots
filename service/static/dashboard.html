@@ -9971,7 +9971,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             for (const item of buttons) item.removeAttribute('aria-busy');
             const button = target && buttonFor(target);
             button?.setAttribute('aria-busy', 'true');
-            tabStatus.textContent = button ? `${button.textContent} wird geöffnet` : '';
+            tabStatus.textContent = button ? `Bereich „${button.textContent}“ wird geöffnet` : '';
         }
         function show(target, draw = true) {
             const button = buttonFor(target);

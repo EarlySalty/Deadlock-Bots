@@ -615,7 +615,7 @@ function assertQuiet(page, label) {
 }
 function assertWaiting(page, target, from, label) {
     assert.equal(page.shown(), from, label+': the view before stays in place');
-    assert.equal(page.status(), page.label(target)+' wird geöffnet', label+': the status names the tab');
+    assert.equal(page.status(), 'Bereich „'+page.label(target)+'“ wird geöffnet', label+': the status names the tab');
     assert.deepEqual(page.busy(), [target], label+': the chosen button is busy');
 }
 function assertArrived(page, target, label) {
