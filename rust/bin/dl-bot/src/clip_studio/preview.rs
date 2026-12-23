@@ -842,6 +842,34 @@ mod flow_tests {
 
     #[tokio::test]
     #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn a_clip_page_is_a_page_for_every_visit() {
+        let (db, site) = seeded().await;
+        let clip_id = first_waiting(db.pool()).await.id;
+        let request = Request::builder()
+            .uri(format!("{BASE}/studio/clips/{clip_id}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = site.app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.expect("body");
+        let signed_out = String::from_utf8(bytes.to_vec()).expect("utf-8");
+        assert!(signed_out.contains("Mit Discord anmelden"));
+        assert!(!signed_out.contains("<video"));
+
+        let path = format!("/studio/clips/{clip_id}");
+        let (status, lost) = site.send(Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(lost.contains("liegt nicht mehr auf dem Server"));
+
+        let (status, gone) = site
+            .send(Method::GET, "/studio/clips/999999", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(gone.contains("Seite nicht gefunden"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
     async fn the_archive_shows_waiting_clips_only_on_request() {
         let (db, site) = seeded().await;
         let card = format!("id=\"clip-{}\"", first_waiting(db.pool()).await.id);
