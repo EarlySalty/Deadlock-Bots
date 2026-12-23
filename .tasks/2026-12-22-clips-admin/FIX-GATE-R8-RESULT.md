@@ -7,6 +7,7 @@ Branch `clips/admin-dashboard`, base `47a3b4fec`. New commits, no amend:
 | `4302d23d3` | disclosure mark on every `summary`, distinct labels for unknown keys |
 | `706763b6c` | 5xx answers: fixed text, one `tracing` error with the cause |
 | `33286f8bd` | LOW 4 and 7: saved reaction role answer carries channel and role name |
+| follow-up commit | scrim gate 503 logged in the dashboard; `dl-central-db` change of `706763b6c` reverted |
 
 All three blocking findings are fixed. LOW 4 and 7 are fixed, the other LOW findings are left as they are.
 
@@ -20,7 +21,12 @@ Search patterns:
 2. dropped cause: `Err\(_\) =>|map_err\(\|_\|`
 3. 5xx constructors: `(err_text|err_json|import_error_json)\(\s*5xx`, `status: 5xx`, `StatusCode::{INTERNAL_SERVER_ERROR,BAD_GATEWAY,SERVICE_UNAVAILABLE,GATEWAY_TIMEOUT}`, bare `50x,` lines
 
-Pattern 3 gives 143 hit lines in the changed files after the fix (definitions and tests included).
+4. wider status search: `\b50[0-4]\b` over the same files, minus the pattern 3 hits
+5. cache headers: `CACHE_CONTROL|max-age|immutable|cache-control`
+
+Pattern 3 gives 143 hit lines in the changed files after the fix (definitions and tests included). Pattern 4 adds one real answer, `public.rs:161` (guild stats 503, see below); the other hits are comments, test values and a timeout.
+
+Pattern 5: no error answer leaves with a public cache header. `with_cors` sends `no-store` for non-2xx, `visual_brain.rs` `private, no-store`, `error_page.rs` and the Twitch link page `no-store`. `fonts.rs` and `vendor.rs` set `public` only on the file itself (the unknown font is a bare 404).
 
 ### Fixed
 
@@ -34,13 +40,13 @@ Pattern 3 gives 143 hit lines in the changed files after the fix (definitions an
 | `oauth.rs` | token exchange (credentials missing, unreachable, status, decode, empty token), profile shape, authorised GET (unreachable, status, decode) |
 | `visual_brain.rs` | knowledge status, site root (no repo, unreadable, invalid), retrieval (client, status, send, body read, body size, contract, JSON), graph build; unreachable library error arm removed |
 | `web.rs` | OAuth state validate, consume and create; stored user invalid; invalid Discord user id (2); OAuth not configured (6); redirect not allowed; rate limit and failed outcome of the Twitch link page; no-show ban lookup; logout; internal reject >= 500; auth misconfigured (3 paths); redirect builder |
-| `dl-central-db/src/scrim_runtime.rs` | a read error of the in-transaction gate now reaches `enforce_local_scrim_write` and is logged; missing and read errors log `error`, a denial stays `warn` |
+| `scrims.rs`, `web.rs` | scrim gate 503 (12 handler arms and the prefilter) goes through `scrim_runtime_refusal`, which logs `error` with the cause. Before, a read error inside the write transaction was not logged anywhere. The central gate and its callers in `dl-community` and `dl-squads` are unchanged |
 
 ### Exempt
 
 | Place | Reason |
 |---|---|
-| `scrims.rs` runtime gate 503 sites and the `web.rs` prefilter | the gate function logs |
+| `public.rs:161` guild stats 503 | fixed text already, `fetch_guild_stats` logs the cause; the English text is unchanged from before |
 | `scrims.rs:1209` `err.to_string()` | goes into `bot.ai_decision_ledger.payload`; no page reads it (`brain.rs` shows aggregates of source, decision, reason) |
 | `scrims.rs:100`, other 500s in `scrims.rs`, `server_stats.rs`, `analytics.rs`, `brain.rs`, `clips.rs`, `reaction_roles.rs`, other `deadlock.rs` sites, `web.rs` sites that already had a log, insights import 500 | already log |
 | session check page and guard 500s | `session_from_headers` logs |
@@ -55,6 +61,8 @@ Pattern 3 gives 143 hit lines in the changed files after the fix (definitions an
 
 - `operating_config.rs`: 5xx answers without a log (lines 140-230). The error texts it returns are fixed German strings. Not yet in the gate backlog.
 - `repo_activity.rs:165` and `dl-stats/src/public.rs:701`: already in `HOOK-BACKLOG`.
+
+`oauth.rs` logs the body of a failed token exchange, as before. An OAuth error answer (RFC 6749 section 5.2) holds an error code and description, no token.
 
 ## Class 2: openable sections without a mark
 
@@ -84,6 +92,7 @@ Web survey answers (finding 3: known keys `a1 a2 b1 b2 b3 c1 c2 extra` show the 
 
 | Place | Reason |
 |---|---|
+| `membership_status` "Mitgliedschaft unklar" | `analytics.rs` produces only `present`, `left`, `banned`, `unknown`, all mapped |
 | voice member search button | shows the user id in a `small` below the name |
 | audit `displayId` | appends `(ID …)` |
 | replacement need "Rolle offen" | the line carries match, team and slot |
@@ -100,15 +109,14 @@ Web survey answers (finding 3: known keys `a1 a2 b1 b2 b3 c1 c2 extra` show the 
 | `node scripts/test_dashboard_ui.cjs <jsdom>` | exit 0, all PASS; both new checks were red on the base |
 | `node --test service/static/*.test.cjs` | 86 pass, 0 fail |
 | `cargo fmt --check --package dl-dashboard --package dl-central-db` | exit 0 |
-| `cargo-slot clippy --no-deps -p dl-dashboard -p dl-central-db -- -D warnings` | exit 0 |
+| `cargo-slot clippy --no-deps -p dl-dashboard -- -D warnings` | exit 0 |
 | `test-db-run deadlock_test -- cargo-slot test -p dl-dashboard --features testing -- --include-ignored` | 224 passed, 0 failed, 0 ignored (includes the new patch notes test with a closed pool) |
-| same for `dl-central-db` with `--no-fail-fast` | 96 passed, 9 failed, 0 ignored; identical failing test names without the `scrim_runtime.rs` change |
 
 Ledger: the three round 8 lines were already present in `ledger.jsonl`; none added.
 
 ## Open points
 
-1. `dl-central-db`: 9 red tests that the branch does not cause (no `central-db` diff against `origin/main` apart from `scrim_runtime.rs`): `core.users` / `core.steam_links` missing in the throwaway DB (6), grant guard count of `20261209120000_clip_studio_rebuild.sql` (1), privacy registry gaps (2).
+1. `dl-central-db` (not changed by this round in the final state): 96 passed, 9 failed, measured on the base of the branch: `core.users` / `core.steam_links` missing in the throwaway DB (6), grant guard count of `20261209120000_clip_studio_rebuild.sql` (1), privacy registry gaps (2).
 2. `clippy --all-targets`: 21 `unwrap()` errors in unchanged test code of `insights.rs` and `visual_brain.rs`.
 3. Clippy without `--no-deps` fails in unchanged `dl-community/src/team_applications.rs` (`result_large_err`).
 4. `operating_config.rs` 5xx without a log (see above).

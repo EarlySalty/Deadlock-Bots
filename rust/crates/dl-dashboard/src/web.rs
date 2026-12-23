@@ -668,11 +668,11 @@ async fn gate_scrim_mutation(
         return next.run(request).await;
     }
     // Dieser Check ist nur ein schneller Vorfilter; die Absicherung liegt in der Schreibtransaktion.
-    if dl_central_db::scrim_runtime::require_local_scrim_write(app.pool(), &route, method.as_str())
-        .await
-        .is_err()
+    if let Err(error) =
+        dl_central_db::scrim_runtime::require_local_scrim_write(app.pool(), &route, method.as_str())
+            .await
     {
-        return err_text(503, crate::scrims::SCRIM_RUNTIME_DENIED_MESSAGE);
+        return crate::scrims::scrim_runtime_refusal(&error);
     }
     next.run(request).await
 }

@@ -37,6 +37,11 @@ const MATCH_REQUEST_MIN_SLOTS: usize = 2;
 const MATCH_REQUEST_MAX_SLOTS: usize = 5;
 pub(crate) const SCRIM_RUNTIME_DENIED_MESSAGE: &str =
     "Die Scrim-Verwaltung wird gerade umgestellt. Änderungen am Roster sind über dieses Dashboard vorübergehend nicht möglich.";
+
+pub(crate) fn scrim_runtime_refusal(error: &ScrimRuntimeGateError) -> Response {
+    tracing::error!(%error, "Scrim-Schreibzugriff mit 503 beantwortet");
+    err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE)
+}
 const MATCH_REQUEST_SUMMARY_LIMIT: i64 = 10;
 /// Wie viele Lagebild-Snapshots je Team in die Antwort gehen. Ohne Grenze
 /// waechst die Timeline unbegrenzt mit.
@@ -212,7 +217,7 @@ pub async fn scrims_create_match(
             );
             ok_json(json!({ "match": scrim_match }))
         }
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, "Scrim-Match-Anlage fehlgeschlagen");
             err_text(
@@ -267,7 +272,7 @@ pub async fn scrims_create_slot_preset(
             );
             ok_json(json!({ "preset": preset }))
         }
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, "Scrim-Slot-Preset konnte nicht angelegt werden");
             err_text(
@@ -312,7 +317,7 @@ pub async fn scrims_update_slot_preset(
             404,
             "Diese Zeitvorlage gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, preset_id, "Scrim-Slot-Preset konnte nicht geändert werden");
             err_text(
@@ -352,7 +357,7 @@ pub async fn scrims_delete_slot_preset(
             404,
             "Diese Zeitvorlage gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, preset_id, "Scrim-Slot-Preset konnte nicht gelöscht werden");
             err_text(
@@ -401,7 +406,7 @@ pub async fn scrims_create_match_request_batch(
             ok_json(json!({ "batch": batch }))
         }
         Err(MatchRequestCreateError::BadRequest(message)) => err_text(400, message),
-        Err(MatchRequestCreateError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(MatchRequestCreateError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(MatchRequestCreateError::Db(err)) => {
             tracing::error!(%err, "Scrim-Match-Abfrage-Anlage fehlgeschlagen");
             err_text(
@@ -490,9 +495,7 @@ pub async fn scrims_release_match_request(
             404,
             "Diese Terminabfrage gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
-        Err(MatchRequestReleaseError::RuntimeGate(_)) => {
-            err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE)
-        }
+        Err(MatchRequestReleaseError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(MatchRequestReleaseError::Dashboard(err)) => {
             tracing::error!(%err, request_id, "Scrim-Match-Abfrage-Freigabe-Auswertung fehlgeschlagen");
             err_text(
@@ -572,9 +575,7 @@ pub async fn scrims_create_match_request_reminder(
             "Diese Terminabfrage gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
         Err(MatchRequestReminderCreateError::BadRequest(message)) => err_text(400, message),
-        Err(MatchRequestReminderCreateError::RuntimeGate(_)) => {
-            err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE)
-        }
+        Err(MatchRequestReminderCreateError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(MatchRequestReminderCreateError::Db(err)) => {
             tracing::error!(%err, request_id, team_id, "Scrim-Reminder-Freigabe fehlgeschlagen");
             err_text(
@@ -690,7 +691,7 @@ fn scrim_lobby_error_response(err: ScrimMatchErr, match_id: i64) -> Response {
             404,
             "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
-        ScrimMatchErr::RuntimeGate(_) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        ScrimMatchErr::RuntimeGate(error) => scrim_runtime_refusal(&error),
         err => {
             tracing::error!(%err, match_id, "Scrim-Lobby-Anforderung fehlgeschlagen");
             err_text(
@@ -756,7 +757,7 @@ pub async fn scrims_set_lobby_code(
                 "Der Bot verarbeitet dieses Match gerade. Bitte warte kurz.",
             )
         }
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, match_id, "Scrim-Lobbycode-Speicherung fehlgeschlagen");
             err_text(
@@ -819,7 +820,7 @@ pub async fn scrims_add_match_id(
             404,
             "Dieses Match gibt es nicht mehr. Bitte lade die Seite neu.",
         ),
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, match_id, steam_match_id, "Scrim-Match-ID-Speicherung fehlgeschlagen");
             err_text(
@@ -877,7 +878,7 @@ pub async fn scrims_update_participant_notes(
             404,
             "Diese Person ist nicht mehr eingetragen. Bitte lade die Seite neu.",
         ),
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, participant_id, "Scrim-Participant-Notiz fehlgeschlagen");
             err_text(
@@ -1278,7 +1279,7 @@ async fn request_state(
                 "Der Bot verarbeitet dieses Match gerade. Bitte warte kurz.",
             )
         }
-        Err(DashboardDbError::RuntimeGate(_)) => err_text(503, SCRIM_RUNTIME_DENIED_MESSAGE),
+        Err(DashboardDbError::RuntimeGate(error)) => scrim_runtime_refusal(&error),
         Err(err) => {
             tracing::error!(%err, match_id, "Scrim-Lobby-State-Request fehlgeschlagen");
             err_text(
