@@ -66,7 +66,10 @@ pub struct Progress {
     pub step: Step,
     pub fix: Option<Fix>,
     pub blocked: bool,
+    pub recut: bool,
 }
+
+pub const RECUT: &str = "Ein Clip aus diesem Projekt wurde gelöscht. Lade das Schnittpaket neu und schneide das Video ohne diesen Clip.";
 
 impl Progress {
     pub fn current(
@@ -100,6 +103,7 @@ impl Progress {
             step,
             fix: None,
             blocked,
+            recut: false,
         }
     }
 
@@ -108,6 +112,7 @@ impl Progress {
             step,
             fix: Some(fix),
             blocked,
+            recut: false,
         }
     }
 
@@ -173,13 +178,22 @@ pub async fn load(
     let publication = publications::latest_for_project(&studio.pool, project.id).await?;
     let exported = projects::exported(&studio.pool, project.id, items).await?;
     let standing = standing(studio, project, publication.as_ref()).await?;
-    Ok(Progress::current(
-        project,
-        items,
-        exported,
-        publication.as_ref(),
-        &standing,
-    ))
+    let progress = Progress::current(project, items, exported, publication.as_ref(), &standing);
+    Ok(Progress {
+        recut: recut(studio, project, items).await?,
+        ..progress
+    })
+}
+
+pub async fn recut(
+    studio: &Studio,
+    project: &Project,
+    items: &[ProjectItem],
+) -> dl_clip_studio::Result<bool> {
+    if items.is_empty() || project.state != ProjectState::Open.as_str() {
+        return Ok(false);
+    }
+    projects::needs_recut(&studio.pool, project.id).await
 }
 
 fn length_label(items: &[ProjectItem]) -> Option<String> {
@@ -259,6 +273,7 @@ pub fn step_list(project: &Project, has_items: bool, progress: Progress) -> Mark
     html! {
         section id="project-steps" class="ccs-panel" data-row=(api(&format!("/projects/{}/steps", project.id))) data-kind="project" data-id=(project.id) data-rev=(project.revision) aria-labelledby="project-steps-title" {
             h2 id="project-steps-title" { "Nächste Schritte" }
+            @if progress.recut { p class="ccs-callout" { (RECUT) } }
             ol class="ccs-flow" {
                 @for (index, step) in LISTED.into_iter().enumerate() {
                     li class=[(step < current).then_some("is-done")] aria-current=[(step == current).then_some("step")] {

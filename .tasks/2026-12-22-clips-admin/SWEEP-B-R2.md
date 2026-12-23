@@ -72,3 +72,16 @@ git diff -U0 origin/main...HEAD -- rust \
 | 2 | `preview.rs` `String::from_utf8` | exempt, HTTP bodies in tests |
 
 `parse_probe` reads ffprobe JSON and splits no lines.
+
+## Class 3: a clip row disappears and its project keeps its old state
+
+Pattern: every `DELETE FROM clip_studio.clips` and every reader of `project_items` that decides on an upload.
+
+| Member | State |
+|---|---|
+| `retention::begin_clip_deletion` (only delete of clip rows, used by the purge job and the sweep) | fixed, reopens completed projects without an active video |
+| Project with an active video | exempt, `find_blocker` and `find_outdated` hold it |
+| Project already open | fixed, the notice asks for a new package and a new cut |
+| Project already published | exempt, no upload possible |
+| `publications::create` | exempt, needs `completed`, refuses the reopened project |
+| Other clips of the reopened project | exempt, `updated_at = now()` starts their open project deadline again |

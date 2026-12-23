@@ -372,6 +372,7 @@ struct PublishState<'a> {
     fix: Option<Fix>,
     blocked: Vec<String>,
     retry: bool,
+    recut: bool,
     youtube_ready: bool,
 }
 
@@ -399,6 +400,7 @@ async fn publish_state<'a>(
         fix,
         blocked,
         retry,
+        recut: steps::recut(studio, project, items).await?,
         youtube_ready: studio.youtube_ready(),
     })
 }
@@ -487,6 +489,8 @@ fn publish_next(state: &PublishState<'_>) -> Markup {
                 h2 { "Projekt noch offen" }
                 @if state.fix == Some(Fix::Remove) {
                     p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (state.blocked.join(", ")) ". Entferne sie im Projekt, bevor du es abschließt." }
+                } @else if state.recut {
+                    p class="ccs-callout" { (steps::RECUT) }
                 } @else {
                     p { "Ein Video lädst du hoch, sobald das Projekt abgeschlossen ist." }
                 }

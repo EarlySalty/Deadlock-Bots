@@ -311,8 +311,14 @@ async fn delete_clip(studio: &Studio, clip_id: i64, now: DateTime<Utc>) -> bool 
     if !(remove(Some(media::poster_path(studio, clip_id))).await && remove(media).await) {
         return false;
     }
+    let reopened = deletion.reopened.clone();
     match deletion.commit().await {
-        Ok(()) => true,
+        Ok(()) => {
+            for (project_id, revision) in reopened {
+                studio.events.publish("project", project_id, revision);
+            }
+            true
+        }
         Err(error) => {
             tracing::error!(%error, clip_id, "Clip Studio: Löschung nicht bestätigt");
             false

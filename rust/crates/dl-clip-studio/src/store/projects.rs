@@ -245,6 +245,53 @@ pub async fn get(pool: &PgPool, id: i64) -> Result<(Project, Vec<ProjectItem>)> 
     Ok((project, items))
 }
 
+pub(super) async fn clip_deleted(
+    tx: &mut Transaction<'_, Postgres>,
+    project_ids: &[i64],
+) -> Result<Vec<(i64, i64)>> {
+    let reopened: Vec<(i64, i64)> = sqlx::query_as(
+        "UPDATE clip_studio.projects j SET state = 'open', completed_at = NULL,
+             updated_at = now(), revision = revision + 1
+          WHERE j.id = ANY($1) AND j.state = 'completed'
+            AND NOT EXISTS (SELECT 1 FROM clip_studio.publications p
+                             WHERE p.project_id = j.id AND p.state NOT IN ('failed', 'cleaned'))
+          RETURNING j.id, j.revision",
+    )
+    .bind(project_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let open: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM clip_studio.projects WHERE id = ANY($1) AND state = 'open' ORDER BY id",
+    )
+    .bind(project_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    for id in open {
+        audit::record(
+            &mut **tx,
+            None,
+            "project_clip_deleted",
+            &format!("project:{id}"),
+            &serde_json::json!({}),
+        )
+        .await?;
+    }
+    Ok(reopened)
+}
+
+pub async fn needs_recut(pool: &PgPool, project_id: i64) -> Result<bool> {
+    let latest: Option<String> = sqlx::query_scalar(
+        "SELECT action FROM clip_studio.audit
+          WHERE target = $1
+            AND action IN ('project_clip_deleted', 'project_exported', 'project_completed')
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("project:{project_id}"))
+    .fetch_optional(pool)
+    .await?;
+    Ok(latest.as_deref() == Some("project_clip_deleted"))
+}
+
 pub async fn record_export(
     pool: &PgPool,
     project_id: i64,

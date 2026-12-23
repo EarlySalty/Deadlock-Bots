@@ -886,3 +886,92 @@ async fn a_publication_of_a_deleted_clip_can_be_discarded_and_rebuilt_contract()
         .await
         .expect("new upload");
 }
+
+async fn completed_project(pool: &PgPool, title: &str, clips: &[i64]) -> (i64, i64) {
+    let project = projects::create(pool, GUILD, title, None, OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, clips)
+        .await
+        .expect("items");
+    let project = projects::complete(pool, project.id, project.revision, OWNER)
+        .await
+        .expect("complete");
+    (project.id, project.revision)
+}
+
+async fn purge_clip(pool: &PgPool, clip_id: i64) -> Vec<(i64, i64)> {
+    let deletion = retention::begin_clip_deletion(pool, clip_id, Utc::now())
+        .await
+        .expect("deletion")
+        .expect("clip is due");
+    let reopened = deletion.reopened.clone();
+    deletion.commit().await.expect("commit");
+    reopened
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 141, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 142, "ben", "b.mp4").await;
+    let (cut, cut_rev) = completed_project(pool, "cut", &[a, b]).await;
+    let (untouched, untouched_rev) = completed_project(pool, "untouched", &[b]).await;
+    let (live, live_publication, _) = private_publication(pool, "live", &[a, b]).await;
+    let (live_before, _) = projects::get(pool, live).await.expect("project");
+    assert!(!projects::needs_recut(pool, cut).await.expect("recut"));
+    assert!(
+        retention::begin_clip_deletion(pool, a, Utc::now())
+            .await
+            .expect("deletion")
+            .is_none(),
+        "a usable clip of a completed project is kept"
+    );
+    assert_eq!(
+        projects::get(pool, cut).await.expect("project").0.state,
+        "completed"
+    );
+
+    clips::withdraw(pool, a, 141).await.expect("withdraw");
+    let reopened = purge_clip(pool, a).await;
+    let (row, items) = projects::get(pool, cut).await.expect("project");
+    assert_eq!(reopened, vec![(cut, row.revision)]);
+    assert_eq!(row.state, "open");
+    assert!(row.completed_at.is_none());
+    assert_eq!(items.iter().map(|i| i.clip_id).collect::<Vec<_>>(), [b]);
+    assert!(projects::needs_recut(pool, cut).await.expect("recut"));
+    for revision in [cut_rev, row.revision] {
+        assert!(matches!(
+            publications::create(pool, cut, revision, "final/old.mp4", OWNER).await,
+            Err(Error::Conflict)
+        ));
+    }
+
+    let (other, _) = projects::get(pool, untouched).await.expect("project");
+    assert_eq!(
+        (other.state.as_str(), other.revision),
+        ("completed", untouched_rev)
+    );
+    let (published, _) = projects::get(pool, live).await.expect("project");
+    assert_eq!(
+        (published.state.as_str(), published.revision),
+        ("completed", live_before.revision)
+    );
+    let (publication, _) = publications::get(pool, live_publication)
+        .await
+        .expect("publication");
+    assert!(matches!(
+        publications::blocker(pool, &publication).await,
+        Ok(Some(publications::Blocker::Clips { .. }))
+    ));
+
+    let row = projects::complete(pool, cut, row.revision, OWNER)
+        .await
+        .expect("complete again");
+    assert!(!projects::needs_recut(pool, cut).await.expect("recut"));
+    publications::create(pool, cut, row.revision, "final/new.mp4", OWNER)
+        .await
+        .expect("new upload");
+}

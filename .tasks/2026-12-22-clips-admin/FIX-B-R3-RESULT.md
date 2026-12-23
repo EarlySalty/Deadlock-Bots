@@ -47,10 +47,11 @@ in the same transaction. Commits `577715d41`, `e9a29f3fd`, `9c124e86f` and one t
 
 ## Open points
 
-1. **A cut holding an erased clip can still go public.** A clip deleted from a completed project before any upload
-   drops out of `project_items` by cascade. The upload of the old cut is then accepted and passes the shared check,
-   because nothing records which clips the cut held. Not fixed here: it needs either a stored clip list at completion
-   (migration) or reopening completed projects when a clip is deleted.
+1. Closed after this report: deleting a clip now reopens every completed project that held it and has no active video,
+   in the same transaction as the deletion. The old cut is refused, the project page says why it is open again, and
+   projects with an active video keep the existing block. Contract test:
+   `deleting_a_clip_reopens_completed_projects_without_a_video_contract`. The server cannot look inside an uploaded
+   file, so after completing again it trusts that the cutter used the new package.
 2. Deploy order: the confirm text says the private video is deleted on YouTube. `cleanup_step` counts a 404 from the
    Twitch bot as cleaned. Upload and delete endpoints both exist only on unmerged branches of Deadlock-Twitch-Bot
    (`clips/ccs-stage2`, `feat/ccs-rebuild`); they have to go live together.
