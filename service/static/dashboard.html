@@ -3882,6 +3882,8 @@
 
     let deadlockHeroes = [];
     let deadlockConfig = { global_target_build_name: '' };
+    let heroStartedEmpty = false;
+    let scrimPresetStartedEmpty = false;
     let selectedHeroId = null;
     let heroesLoading = false;
     let heroBuildDraftRows = [];
@@ -3931,6 +3933,31 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
         return h;
     }
+
+    function formOpenings(saveButton) {
+        let current = 0;
+        const saving = new Set();
+        const sync = () => { if (saveButton) saveButton.disabled = saving.has(current); };
+        return {
+            renew() { current += 1; sync(); },
+            saving: () => saving.has(current),
+            hold() {
+                const mine = current;
+                return () => mine === current;
+            },
+            send() {
+                const mine = current;
+                saving.add(mine);
+                sync();
+                return { same: () => mine === current, done: () => { saving.delete(mine); sync(); } };
+            },
+        };
+    }
+
+    const heroForm = formOpenings(heroSaveBtn);
+    const reactionRoleForm = formOpenings(reactionRoleSaveBtn);
+    const scrimPresetForm = formOpenings(scrimPresetSaveBtn);
+    const about = (onScreen, entry, text) => onScreen ? text : `${entry}: ${text}`;
 
     const AGENT_EXIT_URL = 'https://deutsche-deadlock-community.de/agent-login';
     const REQUEST_TIMEOUT_MS = 30000;
@@ -4142,8 +4169,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             sent(prefix) {
                 const values = keys(prefix).map(key => [key, typed.get(key)]);
                 return () => values.forEach(([key, value]) => {
-                    if (typed.get(key) !== value) return;
-                    typed.delete(key);
+                    if (typed.get(key) === value) typed.delete(key);
+                    else if (!typed.has(key) && shown.has(key) && shown.get(key) !== value) typed.set(key, shown.get(key));
                     shown.set(key, value);
                 });
             },
@@ -4718,6 +4745,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function clearHeroForm() {
         if (!heroIdInput || !heroNameInput || !heroActiveInput) return;
+        heroForm.renew();
+        heroStartedEmpty = false;
         selectedHeroId = null;
         heroIdInput.value = '';
         heroNameInput.value = '';
@@ -4795,6 +4824,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             pill.textContent = buildCount > 0 ? `${buildCount} Build${buildCount === 1 ? '' : 's'}` : 'Keine Builds';
             item.appendChild(pill);
             item.addEventListener('click', () => {
+                heroForm.renew();
                 selectedHeroId = hero.hero_id;
                 fillHeroForm(hero);
                 renderHeroList();
@@ -4829,12 +4859,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             }
             const match = deadlockHeroes.find(h => h.hero_id === selectedHeroId);
             if (drafts.edited('deadlock-hero')) {
-                if (heroDeleteBtn) heroDeleteBtn.disabled = !match;
+                if (heroDeleteBtn) heroDeleteBtn.disabled = !match || shownHeroId() === null;
             } else if (selectedHeroId) {
                 drafts.keepFocus(() => match ? fillHeroForm(match) : clearHeroForm());
-            } else if (deadlockHeroes.length > 0) {
+            } else if (!heroStartedEmpty && deadlockHeroes.length > 0) {
+                heroForm.renew();
                 drafts.keepFocus(() => fillHeroForm(deadlockHeroes[0]));
-            } else {
+            } else if (!heroStartedEmpty) {
                 drafts.keepFocus(clearHeroForm);
             }
             if (heroMsg && heroMsg.classList.contains('error')) setHeroMessage('');
@@ -4866,12 +4897,15 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function reloadAfterChange(load, show, text, type = 'success') {
         const reloaded = await load();
-        show(reloaded ? text : `${text} ${RELOAD_FAILED_HINT}`, reloaded ? type : 'error');
+        const message = typeof text === 'function' ? text() : text;
+        show(reloaded ? message : `${message} ${RELOAD_FAILED_HINT}`, reloaded ? type : 'error');
     }
+
+    const shownHeroId = () => parseInt(heroIdInput?.value, 10) === selectedHeroId ? selectedHeroId : null;
 
     async function saveDeadlockHero(ev) {
         if (ev) ev.preventDefault();
-        if (!heroIdInput || !heroNameInput) return;
+        if (!heroIdInput || !heroNameInput || heroForm.saving()) return;
         const heroId = parseInt(heroIdInput.value, 10);
         const name = (heroNameInput.value || '').trim();
         const targetBuildNameOverride = heroTargetBuildNameOverrideInput
@@ -4887,6 +4921,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setHeroMessage('Trag einen Namen ein.', 'error');
             return;
         }
+        const entry = `Held „${name}“ (Nr. ${heroId})`;
+        let onScreen = () => true;
         try {
             const builds = collectHeroBuildPayload();
             const payload = {
@@ -4898,13 +4934,19 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 sync_on_save: true,
             };
             const saved = drafts.sent('deadlock-hero');
+            const send = heroForm.send();
+            onScreen = () => send.same() && parseInt(heroIdInput.value, 10) === heroId;
             const res = await fetchJSON('/api/deadlock/heroes', {
                 method: 'POST',
                 body: JSON.stringify(payload),
-            });
-            saved();
-            selectedHeroId = res.hero?.hero_id || heroId;
-            const showSaved = (text, type) => reloadAfterChange(loadDeadlockHeroes, setHeroMessage, text, type);
+            }).finally(send.done);
+            if (onScreen()) {
+                saved();
+                selectedHeroId = res.hero?.hero_id || heroId;
+                heroStartedEmpty = false;
+                if (heroDeleteBtn) heroDeleteBtn.disabled = false;
+            }
+            const showSaved = (text, type) => reloadAfterChange(loadDeadlockHeroes, setHeroMessage, () => about(onScreen(), entry, text), type);
             const sync = res.sync_summary || null;
             if (sync && sync.unavailable_target_schema) {
                 await showSaved('Gespeichert. Die Builds ließen sich nicht übertragen, weil die Zieltabelle fehlt.', 'error');
@@ -4916,7 +4958,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 await showSaved('Gespeichert.', 'success');
             }
         } catch (err) {
-            setHeroMessage(err.message || 'Speichern fehlgeschlagen', 'error');
+            setHeroMessage(about(onScreen(), entry, err.message || 'Speichern fehlgeschlagen'), 'error');
         }
     }
 
@@ -4944,24 +4986,30 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function deleteDeadlockHero(ev) {
         if (ev) ev.preventDefault();
-        if (!selectedHeroId) {
+        const heroId = shownHeroId();
+        if (!heroId) {
             setHeroMessage('Wähle zuerst einen Helden aus.', 'error');
             return;
         }
-        const heroId = selectedHeroId;
         const hero = deadlockHeroes.find((entry) => entry.hero_id === heroId);
         if (!confirm(`${hero?.name || 'Unbenannter Held'} (Nr. ${heroId}) mit allen eingetragenen Builds löschen?`)) return;
+        const entry = `Held „${hero?.name || 'Unbenannter Held'}“ (Nr. ${heroId})`;
+        const same = heroForm.hold();
+        let onScreen = () => same() && shownHeroId() === heroId;
         try {
             const res = await fetchJSON(`/api/deadlock/heroes/${heroId}`, { method: 'DELETE' });
             const sync = res.sync_summary || null;
             const msg = sync
                 ? `Held gelöscht. ${sync.removed_clones || 0} eigene Kopien entfernt, ${sync.delete_tasks_created || 0} weitere werden noch gelöscht.`
                 : 'Held gelöscht.';
-            deadlockHeroes = deadlockHeroes.filter((entry) => entry.hero_id !== heroId);
-            clearHeroForm();
-            await reloadAfterChange(loadDeadlockHeroes, setHeroMessage, msg);
+            const shown = onScreen();
+            onScreen = () => shown;
+            deadlockHeroes = deadlockHeroes.filter((item) => item.hero_id !== heroId);
+            if (shown) clearHeroForm();
+            else renderHeroList();
+            await reloadAfterChange(loadDeadlockHeroes, setHeroMessage, () => about(onScreen(), entry, msg));
         } catch (err) {
-            setHeroMessage(err.message || 'Löschen fehlgeschlagen', 'error');
+            setHeroMessage(about(onScreen(), entry, err.message || 'Löschen fehlgeschlagen'), 'error');
         }
     }
 
@@ -4995,6 +5043,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     function clearReactionRoleForm() {
+        reactionRoleForm.renew();
         selectedReactionRoleId = null;
         if (reactionRoleIdInput) reactionRoleIdInput.value = '';
         if (reactionRoleGuildIdInput) reactionRoleGuildIdInput.value = REACTION_ROLE_DEFAULTS.guild_id;
@@ -5114,6 +5163,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             cellActions.appendChild(deleteBtn);
             tr.appendChild(actionTd);
             tr.addEventListener('click', () => {
+                reactionRoleForm.renew();
                 fillReactionRoleForm(mapping);
                 reactionRoleSourceChannelInput?.focus();
             });
@@ -5144,6 +5194,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 else renderReactionRoles();
             } else {
                 if (gone) {
+                    reactionRoleForm.renew();
                     selectedReactionRoleId = null;
                     reactionRoleIdInput.value = '';
                     reactionRoleDeleteBtn.disabled = true;
@@ -5187,35 +5238,61 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     async function saveReactionRole(ev) {
         if (ev) ev.preventDefault();
+        if (reactionRoleForm.saving()) return;
+        const payload = collectReactionRolePayload();
+        const entry = `Zuordnung ${payload.emoji} (Nachricht ${payload.message_id})`;
+        const saved = drafts.sent('reaction-role');
+        const send = reactionRoleForm.send();
         try {
-            const payload = collectReactionRolePayload();
-            const saved = drafts.sent('reaction-role');
             const res = await fetchJSON('/api/reaction-roles', {
                 method: 'POST',
                 body: JSON.stringify(payload),
-            });
-            saved();
-            if (res.mapping) {
-                selectedReactionRoleId = res.mapping.id;
-                reactionRoleIdInput.value = res.mapping.id;
-                reactionRoleDeleteBtn.disabled = false;
+            }).finally(send.done);
+            if (send.same()) {
+                saved();
+                if (res.mapping) {
+                    selectedReactionRoleId = res.mapping.id;
+                    reactionRoleIdInput.value = res.mapping.id;
+                    reactionRoleDeleteBtn.disabled = false;
+                }
             }
-            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gespeichert.');
+            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, () => about(send.same(), entry, 'Gespeichert.'));
         } catch (err) {
-            setReactionRoleMessage(err.message || 'Speichern fehlgeschlagen', 'error');
+            setReactionRoleMessage(about(send.same(), entry, err.message || 'Speichern fehlgeschlagen'), 'error');
         }
     }
 
     async function deleteReactionRole(id = selectedReactionRoleId) {
         if (!id || !confirm(reactionRoleDeleteQuestion(id))) return;
+        const mapping = reactionRoleMappings.find((item) => item.id === id);
+        const entry = mapping ? `Zuordnung ${mapping.emoji} (Nachricht ${mapping.message_id})` : `Zuordnung Nr. ${id}`;
+        const same = reactionRoleForm.hold();
+        const wasOpen = id === selectedReactionRoleId;
+        let onScreen = () => wasOpen && same();
         try {
             await fetchJSON(`/api/reaction-roles/${id}`, { method: 'DELETE' });
-            reactionRoleMappings = reactionRoleMappings.filter((mapping) => mapping.id !== id);
-            if (id === selectedReactionRoleId) clearReactionRoleForm();
-            else renderReactionRoles();
-            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, 'Gelöscht.');
+            const shown = onScreen();
+            onScreen = () => shown;
+            reactionRoleMappings = reactionRoleMappings.filter((item) => item.id !== id);
+            const reopened = !shown && id === selectedReactionRoleId;
+            const kept = reopened && drafts.edited('reaction-role');
+            if (kept) {
+                reactionRoleForm.renew();
+                selectedReactionRoleId = null;
+                reactionRoleIdInput.value = '';
+                reactionRoleDeleteBtn.disabled = true;
+                renderReactionRoles();
+            } else if (shown || reopened) {
+                clearReactionRoleForm();
+            } else {
+                renderReactionRoles();
+            }
+            const done = kept
+                ? 'Gelöscht. Deine Eingaben stehen noch hier. Beim Speichern entsteht eine neue Zuordnung.'
+                : 'Gelöscht.';
+            await reloadAfterChange(loadReactionRoles, setReactionRoleMessage, () => about(onScreen() || reopened, entry, done));
         } catch (err) {
-            setReactionRoleMessage(err.message || 'Löschen fehlgeschlagen', 'error');
+            setReactionRoleMessage(about(onScreen(), entry, err.message || 'Löschen fehlgeschlagen'), 'error');
         }
     }
 
@@ -5607,7 +5684,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
     }
 
-    function renderScrimPresetEditor() {
+    function renderScrimPresetChoice() {
         if (!scrimPresetSelect) return;
         scrimPresetSelect.innerHTML = '';
         if (scrimSelectedPresetId === null) {
@@ -5623,12 +5700,17 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             scrimPresetSelect.appendChild(option);
         });
         scrimPresetSelect.value = scrimSelectedPresetId === null ? '' : String(scrimSelectedPresetId);
+        if (scrimPresetApplyBtn) scrimPresetApplyBtn.disabled = scrimSelectedPresetId === null;
+        if (scrimPresetDeleteBtn) scrimPresetDeleteBtn.disabled = scrimSelectedPresetId === null;
+    }
+
+    function renderScrimPresetEditor() {
+        if (!scrimPresetSelect) return;
+        renderScrimPresetChoice();
         if (scrimPresetNameInput) scrimPresetNameInput.value = scrimPresetDraftName;
         if (scrimPresetSlots) {
             appendScrimSlotEditor(scrimPresetSlots, scrimPresetDraftSlots, renderScrimPresetEditor, 'scrim-preset:slot');
         }
-        if (scrimPresetApplyBtn) scrimPresetApplyBtn.disabled = scrimSelectedPresetId === null;
-        if (scrimPresetDeleteBtn) scrimPresetDeleteBtn.disabled = scrimSelectedPresetId === null;
         if (scrimPresetAddSlotBtn) scrimPresetAddSlotBtn.disabled = scrimPresetDraftSlots.length >= 5;
     }
 
@@ -5643,8 +5725,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         }
     }
 
+    function openScrimPreset(presetId) {
+        scrimPresetForm.renew();
+        scrimPresetStartedEmpty = presetId === null || presetId === '';
+        selectScrimPreset(presetId);
+    }
+
     function newScrimPreset() {
-        selectScrimPreset(null);
+        openScrimPreset(null);
     }
 
     function addScrimPresetSlot() {
@@ -5658,6 +5746,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     }
 
     async function saveScrimPreset() {
+        if (scrimPresetForm.saving()) return;
         let slots;
         try {
             slots = checkedScrimSlots(scrimPresetDraftSlots);
@@ -5665,38 +5754,60 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             setScrimMessage(err.message || 'Bitte die Zeiten der Zeitfenster prüfen.', 'error');
             return;
         }
-        const uri = scrimSelectedPresetId === null
-            ? '/api/scrims/slot-presets'
-            : `/api/scrims/slot-presets/${scrimSelectedPresetId}`;
+        const presetId = scrimSelectedPresetId;
+        const name = scrimPresetDraftName;
+        const entry = `Zeitvorlage „${name}“`;
         const saved = drafts.sent('scrim-preset');
+        const send = scrimPresetForm.send();
         try {
-            const result = await fetchJSON(uri, {
-                method: scrimSelectedPresetId === null ? 'POST' : 'PUT',
-                body: JSON.stringify({ name: scrimPresetDraftName, slots }),
-            });
-            saved();
-            scrimSelectedPresetId = Number(result.preset.id);
-            setScrimMessage('Zeitvorlage gespeichert.', 'success');
-            await reloadScrims();
+            const result = await fetchJSON(presetId === null ? '/api/scrims/slot-presets' : `/api/scrims/slot-presets/${presetId}`, {
+                method: presetId === null ? 'POST' : 'PUT',
+                body: JSON.stringify({ name, slots }),
+            }).finally(send.done);
+            if (send.same()) {
+                saved();
+                scrimSelectedPresetId = Number(result.preset.id);
+                scrimPresetStartedEmpty = false;
+                renderScrimPresetChoice();
+            }
+            const done = () => about(send.same(), entry, 'Gespeichert.');
+            setScrimMessage(done(), 'success');
+            await reloadScrims(done);
         } catch (err) {
-            setScrimMessage(err.message || 'Zeitvorlage konnte nicht gespeichert werden.', 'error');
+            setScrimMessage(about(send.same(), entry, err.message || 'Zeitvorlage konnte nicht gespeichert werden.'), 'error');
         }
     }
 
     async function deleteScrimPreset() {
-        if (scrimSelectedPresetId === null) return;
-        const preset = (scrimDefaults.presets || []).find((item) => Number(item.id) === scrimSelectedPresetId);
-        if (!confirm(`Zeitvorlage „${preset?.name || `Nr. ${scrimSelectedPresetId}`}“ wirklich löschen?`)) return;
+        const presetId = scrimSelectedPresetId;
+        if (presetId === null) return;
+        const preset = (scrimDefaults.presets || []).find((item) => Number(item.id) === presetId);
+        const label = preset?.name || `Nr. ${presetId}`;
+        if (!confirm(`Zeitvorlage „${label}“ wirklich löschen?`)) return;
+        const entry = `Zeitvorlage „${label}“`;
+        const same = scrimPresetForm.hold();
+        let onScreen = same;
         try {
-            await fetchJSON(`/api/scrims/slot-presets/${scrimSelectedPresetId}`, {
+            await fetchJSON(`/api/scrims/slot-presets/${presetId}`, {
                 method: 'DELETE',
             });
-            drafts.forget('scrim-preset');
-            scrimSelectedPresetId = null;
-            setScrimMessage('Zeitvorlage gelöscht.', 'success');
-            await reloadScrims();
+            const shown = onScreen();
+            onScreen = () => shown;
+            const reopened = !shown && scrimSelectedPresetId === presetId;
+            if (scrimSelectedPresetId === presetId) {
+                if (shown) drafts.forget('scrim-preset');
+                scrimPresetForm.renew();
+                scrimSelectedPresetId = null;
+                renderScrimPresetChoice();
+            }
+            const text = reopened && drafts.edited('scrim-preset')
+                ? 'Gelöscht. Deine Eingaben stehen noch hier. Beim Speichern entsteht eine neue Zeitvorlage.'
+                : 'Gelöscht.';
+            const done = () => about(onScreen() || reopened, entry, text);
+            setScrimMessage(done(), 'success');
+            await reloadScrims(done);
         } catch (err) {
-            setScrimMessage(err.message || 'Zeitvorlage konnte nicht gelöscht werden.', 'error');
+            setScrimMessage(about(onScreen(), entry, err.message || 'Zeitvorlage konnte nicht gelöscht werden.'), 'error');
         }
     }
 
@@ -6604,6 +6715,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimData = { teams: [], participants: [], matches: [], match_request_summaries: [], suggested_block: null, lagebilder: [] };
         scrimDefaults = { templates: [], presets: [] };
         if (!drafts.edited('scrim-preset')) {
+            scrimPresetForm.renew();
+            scrimPresetStartedEmpty = false;
             scrimSelectedPresetId = null;
             scrimPresetDraftName = '';
             scrimPresetDraftSlots = [];
@@ -6618,8 +6731,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         if (scrimUpdated) scrimUpdated.textContent = '';
     }
 
-    async function reloadScrims() {
-        const done = scrimMessage ? scrimMessage.textContent : '';
+    async function reloadScrims(done = scrimMessage ? scrimMessage.textContent : '') {
         await reloadAfterChange(loadScrims, setScrimMessage, done);
     }
 
@@ -6659,9 +6771,13 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             drafts.keepFocus(() => {
                 renderScrimTemplates();
                 if (!drafts.edited('scrim-preset')) {
-                    selectScrimPreset((selectedPreset || scrimDefaults.presets[0])?.id ?? null);
+                    const target = scrimPresetStartedEmpty ? null : (selectedPreset || scrimDefaults.presets[0])?.id ?? null;
+                    if (Number(target) !== Number(scrimSelectedPresetId)) scrimPresetForm.renew();
+                    selectScrimPreset(target);
                 } else if (scrimSelectedPresetId !== null && !selectedPreset) {
+                    scrimPresetForm.renew();
                     scrimSelectedPresetId = null;
+                    renderScrimPresetChoice();
                     setScrimMessage('Die Zeitvorlage wurde an anderer Stelle gelöscht. Deine Eingaben stehen noch hier. Beim Speichern entsteht eine neue Zeitvorlage.', 'error');
                 }
                 if (!scrimBlockInitialized) applyScrimBlockSuggestion();
@@ -7030,6 +7146,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         heroNewBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
             clearHeroForm();
+            heroStartedEmpty = true;
             addHeroBuildDraftRow();
             renderHeroList();
         });
@@ -7053,6 +7170,8 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     if (heroResetBtn) {
         heroResetBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
+            const startedEmpty = heroStartedEmpty;
+            heroForm.renew();
             if (selectedHeroId) {
                 const match = deadlockHeroes.find((hero) => hero.hero_id === selectedHeroId);
                 if (match) {
@@ -7062,8 +7181,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 }
             } else {
                 clearHeroForm();
+                heroStartedEmpty = startedEmpty;
             }
             renderHeroList();
+        });
+    }
+    if (heroIdInput) {
+        heroIdInput.addEventListener('input', () => {
+            if (heroDeleteBtn) heroDeleteBtn.disabled = shownHeroId() === null;
         });
     }
     if (reactionRoleNewBtn) {
@@ -7110,7 +7235,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         scrimBlockAddMatchBtn.addEventListener('click', addScrimBlockMatch);
     }
     if (scrimPresetSelect) {
-        scrimPresetSelect.addEventListener('change', () => selectScrimPreset(scrimPresetSelect.value));
+        scrimPresetSelect.addEventListener('change', () => openScrimPreset(scrimPresetSelect.value));
     }
     if (scrimPresetNameInput) {
         scrimPresetNameInput.addEventListener('input', () => {

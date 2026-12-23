@@ -269,7 +269,7 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 if (options.method && options.method !== 'GET') page.writes.push(options.method+' '+uri.pathname);
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
-                if (page.holding.has(uri.pathname)) await new Promise((resolve, reject) => {
+                if (page.holding.has(uri.pathname) || page.holding.has((options.method || 'GET')+' '+uri.pathname)) await new Promise((resolve, reject) => {
                     page.held.push({path:uri.pathname, resolve});
                     if (options.signal?.aborted) reject(options.signal.reason);
                     options.signal?.addEventListener('abort', () => reject(options.signal.reason));
@@ -831,6 +831,230 @@ function scopeOf(button, panel) {
     while (node !== panel && !fieldsOf(node).some(isEditable)) node = node.parentElement;
     return node.closest('.scrim-release-controls') || node;
 }
+const LATE_SLOT = (day, from) => ({day, from, to:from + 120});
+const lateRows = (form, store) => Object.fromEntries(store.map(row => [row.id, form.label(row)]));
+const LATE_FORMS = {
+    reaction: {
+        tab:'deadlock', collection:'/api/reaction-roles', ids:[1, 2, 3, 4], next:3,
+        save:'reaction-role-save', remove:'reaction-role-delete', create:'reaction-role-new', name:'reaction-role-emoji', message:'reaction-role-message',
+        row:(id, label) => ({id, message_id:String(1500000000000000000n + BigInt(id)), source_channel_id:ID_A, source_channel_name:'MrkKanal', emoji:label, role_id:ID_B, role_name:'MrkRolle', dm_text:'', active:true, dm_enabled:false, remove_on_unreact:true}),
+        label:row => row.emoji,
+        list:store => store,
+        item:(path, id) => path + '/' + id,
+        write(store, form, options) {
+            const sent = JSON.parse(options.body);
+            let row = store.find(entry => entry.id === Number(sent.id));
+            if (!row) { row = form.row(form.next++, ''); store.push(row); }
+            Object.assign(row, {emoji:sent.emoji, message_id:sent.message_id, role_id:sent.role_id});
+            return {mapping:{...row}};
+        },
+        open(page, label) {
+            const row = [...page.dom.window.document.querySelectorAll('#reaction-role-rows tr')].find(entry => entry.textContent.includes(label));
+            [...row.querySelectorAll('button')].find(button => button.textContent === 'Bearbeiten').click();
+        },
+        fresh(page, label, number) {
+            put(page, 'reaction-role-source-channel-id', ID_A);
+            put(page, 'reaction-role-message-id', String(1600000000000000000n + BigInt(number)));
+            put(page, 'reaction-role-role-id', ID_B);
+            put(page, 'reaction-role-emoji', label);
+        },
+    },
+    hero: {
+        tab:'deadlock', collection:'/api/deadlock/heroes', ids:[7, 8, 21, 22],
+        save:'deadlock-hero-save', remove:'deadlock-hero-delete', create:'deadlock-hero-new', name:'deadlock-hero-name', message:'deadlock-hero-message',
+        seed:[7, 8],
+        row:(id, label) => ({hero_id:id, id, name:label, target_build_name_override:'', is_active:true, builds:[]}),
+        label:row => row.name,
+        list:store => ({heroes:store, config:{global_target_build_name:'MrkGlobal'}}),
+        item:(path, id) => path + '/' + id,
+        write(store, form, options) {
+            const sent = JSON.parse(options.body);
+            let row = store.find(entry => entry.hero_id === sent.hero_id);
+            if (!row) { row = form.row(sent.hero_id, ''); store.push(row); }
+            row.name = sent.name;
+            return {hero:{hero_id:row.hero_id}};
+        },
+        open(page, label) {
+            [...page.dom.window.document.querySelectorAll('#deadlock-hero-list button')].find(button => button.textContent.includes(label)).click();
+        },
+        fresh(page, label, number) {
+            put(page, 'deadlock-hero-id', String(20 + number));
+            put(page, 'deadlock-hero-name', label);
+        },
+    },
+    preset: {
+        tab:'scrims', collection:'/api/scrims/slot-presets', list_path:'/api/scrims/match-requests/defaults', ids:[5, 6, 7, 8], next:7, seed:[5, 6],
+        save:'scrim-preset-save', remove:'scrim-preset-delete', create:'scrim-preset-new', name:'scrim-preset-name', message:'scrim-message',
+        row:(id, label) => ({id, name:label, slots:[LATE_SLOT('mon', 1080), LATE_SLOT('tue', 1140)]}),
+        label:row => row.name,
+        list:store => ({templates:[], presets:store}),
+        item:(path, id) => path + '/' + id,
+        write(store, form, options, id) {
+            const sent = JSON.parse(options.body);
+            let row = store.find(entry => entry.id === id);
+            if (!row) { row = form.row(form.next++, ''); store.push(row); }
+            Object.assign(row, {name:sent.name, slots:sent.slots});
+            return {preset:{...row}};
+        },
+        open(page, label) {
+            const select = page.dom.window.document.getElementById('scrim-preset-select');
+            select.value = [...select.options].find(option => option.textContent === label).value;
+            select.dispatchEvent(new page.dom.window.Event('change', {bubbles:true}));
+        },
+        fresh(page, label) { put(page, 'scrim-preset-name', label); },
+    },
+};
+function put(page, id, value) {
+    const field = page.dom.window.document.getElementById(id);
+    field.value = value;
+    field.dispatchEvent(new page.dom.window.Event('input', {bubbles:true}));
+}
+async function openLate(kind) {
+    const form = {...LATE_FORMS[kind]};
+    const [first, second] = form.seed || [1, 2];
+    const store = [form.row(first, 'MrkA'), form.row(second, 'MrkB')];
+    const listPath = form.list_path || form.collection;
+    const bodies = typedBodies({version:0, gone:false, empty:false});
+    bodies[listPath] = () => structuredClone(form.list(store));
+    bodies[form.collection] = options => options.method === 'POST' ? form.write(store, form, options) : structuredClone(form.list(store));
+    for (const id of form.ids) bodies[form.item(form.collection, id)] = options => {
+        if (options.method !== 'DELETE') return form.write(store, form, options, id);
+        const at = store.findIndex(row => row.id === id);
+        if (at >= 0) store.splice(at, 1);
+        return {ok:true};
+    };
+    const page = openDelivered({data:{}, hash:'#'+form.tab, bodies});
+    page.asked = [];
+    page.dom.window.confirm = text => (page.asked.push(text), true);
+    await settled(page);
+    const $ = id => page.dom.window.document.getElementById(id);
+    const click = async id => { $(id).click(); await settled(page); };
+    const writePaths = ['POST '+form.collection, ...form.ids.flatMap(id => ['PUT '+form.item(form.collection, id), 'DELETE '+form.item(form.collection, id)])];
+    return {
+        page, store, form, $, click,
+        hold: () => writePaths.forEach(path => page.holding.add(path)),
+        release: async (failed = false) => {
+            page.holding.clear();
+            if (failed) for (const held of page.held) page.failing.add(held.path);
+            for (const held of page.held.splice(0)) held.resolve();
+            await settled(page);
+            page.failing.clear();
+        },
+        open: async label => { form.open(page, label); await settled(page); },
+        type: async value => { put(page, form.name, value); await settled(page); },
+        fresh: async (label, number) => { form.fresh(page, label, number); await settled(page); },
+        create: () => click(form.create),
+        save: () => click(form.save),
+        remove: () => click(form.remove),
+        stored: () => Object.values(lateRows(form, store)).sort(),
+        shown: () => $(form.name).value,
+    };
+}
+const LATE_CASES = {
+    async 'save, open new, type, answer, save'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.create(); await ui.fresh('Neu1', 1);
+        await ui.release(); await ui.save();
+        assert.deepEqual(ui.stored(), ['A2', 'MrkB', 'Neu1']);
+    },
+    async 'save, open new, answer, type, save'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.create();
+        const empty = ui.shown();
+        await ui.release();
+        assert.equal(ui.shown(), empty, 'the empty form stays empty');
+        await ui.fresh('Neu1', 1); await ui.save();
+        assert.deepEqual(ui.stored(), ['A2', 'MrkB', 'Neu1']);
+    },
+    async 'save new, open new again, type, answer, save'(ui) {
+        await ui.create(); await ui.fresh('Neu1', 1); ui.hold(); await ui.save();
+        await ui.create(); await ui.fresh('Neu2', 2);
+        await ui.release(); await ui.save();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB', 'Neu1', 'Neu2']);
+    },
+    async 'save A, open B, answer, delete'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.open('MrkB');
+        await ui.release();
+        assert.equal(ui.shown(), 'MrkB');
+        assert.match(ui.$(ui.form.message).textContent, /A2/, 'the message names the saved entry');
+        await ui.remove();
+        assert.deepEqual(ui.stored(), ['A2']);
+    },
+    async 'save A, open B, answer fails'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.open('MrkB'); await ui.type('B2');
+        await ui.release(true);
+        assert.equal(ui.shown(), 'B2');
+        assert.match(ui.$(ui.form.message).textContent, /A2/, 'the failure names the entry that was sent');
+        await ui.save();
+        assert.deepEqual(ui.stored(), ['B2', 'MrkA']);
+    },
+    async 'delete A, open B and type, answer'(ui) {
+        await ui.open('MrkA'); ui.hold(); await ui.remove();
+        await ui.open('MrkB'); await ui.type('B2');
+        await ui.release();
+        assert.equal(ui.shown(), 'B2');
+        assert.equal(ui.$(ui.form.remove).disabled, false, 'B stays selected');
+        await ui.save();
+        assert.deepEqual(ui.stored(), ['B2']);
+    },
+    async 'save new, keep typing, answer, save'(ui) {
+        await ui.create(); await ui.fresh('Neu1', 1); ui.hold(); await ui.save();
+        await ui.type('Neu1b');
+        await ui.release();
+        assert.equal(ui.shown(), 'Neu1b');
+        await ui.save();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB', 'Neu1b']);
+    },
+    async 'double click on save of a new entry'(ui) {
+        await ui.create(); await ui.fresh('Neu1', 1); ui.hold(); await ui.save(); await ui.save();
+        await ui.release();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB', 'Neu1']);
+    },
+    async 'undo a field while its save runs'(ui) {
+        await ui.open('MrkA'); await ui.type('A2'); ui.hold(); await ui.save();
+        await ui.type('MrkA');
+        await ui.release();
+        assert.equal(ui.shown(), 'MrkA');
+        await ui.save();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB']);
+    },
+};
+const LATE_HERO_CASES = {
+    async 'change the ID by hand while saving, then delete'(ui) {
+        await ui.open('MrkA'); ui.hold(); await ui.save();
+        put(ui.page, 'deadlock-hero-id', '31'); await ui.type('Neu31');
+        await ui.release(); await ui.remove();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB']);
+    },
+    async 'change the ID by hand to another hero, then delete'(ui) {
+        await ui.open('MrkA');
+        put(ui.page, 'deadlock-hero-id', '8'); await settled(ui.page);
+        assert.equal(ui.$(ui.form.remove).disabled, true, 'the form no longer shows the opened hero');
+        await ui.remove();
+        assert.deepEqual(ui.stored(), ['MrkA', 'MrkB']);
+    },
+};
+async function checkLateAnswers() {
+    const failures = [];
+    let count = 0;
+    for (const kind of Object.keys(LATE_FORMS)) {
+        for (const [name, run] of Object.entries({...LATE_CASES, ...(kind === 'hero' ? LATE_HERO_CASES : {})})) {
+            const ui = await openLate(kind);
+            count++;
+            try {
+                await run(ui);
+                assert.deepEqual(ui.page.errors, []);
+            } catch (error) {
+                failures.push(kind+': '+name+': '+(error.actual === undefined ? error.message : error.message.split('\n')[0]+' '+JSON.stringify(error.actual)));
+            }
+            ui.page.dom.window.close();
+        }
+    }
+    assert.deepEqual(failures, [], `late answers: ${failures.length} of ${count} cases fail`);
+    console.log(`PASS: ${count} late-answer cases across reaction roles, heroes and scrim presets.`);
+}
 function typedInputProcess() {
     const child = spawn(process.execPath, process.argv.slice(1, 3), {env:{...process.env, UI_CHECK:'typed'}, stdio:'inherit'});
     return new Promise(resolve => child.on('close', resolve));
@@ -1297,7 +1521,8 @@ const {window} = dom, {document} = window;
 const $ = id => document.getElementById(id);
 async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]').click();await wait(20);}
 (async()=>{
-    if (process.env.UI_CHECK === 'typed') { window.close(); await checkBlurSave(); await checkTypedInput(); return; }
+    if (process.env.UI_CHECK === 'typed') { window.close(); await checkBlurSave(); await checkTypedInput(); await checkLateAnswers(); return; }
+    if (process.env.UI_CHECK === 'late') { window.close(); await checkLateAnswers(); return; }
     const typedInput = typedInputProcess();
     await wait(60);
     assert.equal(document.querySelector('.tab-panel.active').dataset.tab,'insights','direct Insights link opens correct tab');
