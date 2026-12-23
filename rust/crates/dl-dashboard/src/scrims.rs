@@ -2754,9 +2754,18 @@ async fn create_match_record(pool: &PgPool, input: CreateMatchInput) -> Dashboar
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    load_match(pool, id)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound.into())
+    Ok(committed_match(pool, id).await)
+}
+
+async fn committed_match(pool: &PgPool, id: i32) -> Value {
+    match load_match(pool, id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => json!({ "id": id }),
+        Err(err) => {
+            tracing::warn!(%err, match_id = id, "Gespeichertes Match nicht lesbar");
+            json!({ "id": id })
+        }
+    }
 }
 
 async fn create_match_request_batch_record(
@@ -3053,10 +3062,19 @@ async fn release_match_request_slot(
     .await?;
     tx.commit().await?;
 
-    let summary = load_match_request_summary(pool, batch_id)
-        .await?
-        .ok_or(MatchRequestReleaseError::NotFound)?;
-    match_request_from_summary(&summary, request_id).ok_or(MatchRequestReleaseError::NotFound)
+    Ok(committed_match_request(pool, batch_id, request_id).await)
+}
+
+async fn committed_match_request(pool: &PgPool, batch_id: i32, request_id: i32) -> Value {
+    match load_match_request_summary(pool, batch_id).await {
+        Ok(summary) => summary
+            .and_then(|summary| match_request_from_summary(&summary, request_id))
+            .unwrap_or_else(|| json!({ "id": request_id })),
+        Err(err) => {
+            tracing::warn!(%err, request_id, "Freigegebene Anfrage nicht lesbar");
+            json!({ "id": request_id })
+        }
+    }
 }
 
 async fn create_match_request_reminder_record(
@@ -3848,9 +3866,7 @@ async fn set_lobby_code(
     tx.commit().await?;
 
     Ok(LobbyCodeUpdate::Updated(
-        load_match(pool, match_id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?,
+        committed_match(pool, match_id).await,
     ))
 }
 
@@ -3919,9 +3935,7 @@ async fn add_match_result_ref(
     tx.commit().await?;
 
     Ok(MatchResultRefUpdate::Updated(
-        load_match(pool, match_id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?,
+        committed_match(pool, match_id).await,
     ))
 }
 

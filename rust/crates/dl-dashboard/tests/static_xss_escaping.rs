@@ -17,7 +17,8 @@ fn dynamic_dashboard_html_is_escaped() {
 
     for escaped_sink in [
         "${esc(r.invite_code)}",
-        "${esc(data.error ?? \"unbekannter Fehler\")}",
+        "${esc(data.error || fallback)}",
+        "${esc(names)}",
         "${esc(r.file)}",
         "${esc(importKindLabel(r.import_kind))}",
         "${esc(err.message)}",

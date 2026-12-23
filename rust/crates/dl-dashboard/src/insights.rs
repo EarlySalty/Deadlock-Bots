@@ -1063,7 +1063,12 @@ pub async fn import(
     let mut files = 0usize;
     let mut imported_rows = 0usize;
     let mut results = Vec::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return unreadable_upload(err.status(), &err.body_text(), json!({})),
+        };
         let filename = field.file_name().unwrap_or("upload.csv").to_string();
         let content_type = field.content_type().unwrap_or("").to_string();
         if !is_csv_upload(&content_type, &filename) {
@@ -1075,10 +1080,10 @@ pub async fn import(
         }
         let bytes = match field.bytes().await {
             Ok(bytes) => bytes,
-            Err(_) => {
-                return import_error_json(
-                    400,
-                    "Upload konnte nicht gelesen werden. Bitte erneut versuchen",
+            Err(err) => {
+                return unreadable_upload(
+                    err.status(),
+                    &err.body_text(),
                     json!({ "file": filename }),
                 )
             }
@@ -1102,11 +1107,7 @@ pub async fn import(
         let (kind, file_rows) = match import_csv_text(app.pool(), guild_id, text).await {
             Ok(result) => result,
             Err(err) if err.starts_with("Export-Typ nicht erkannt") => {
-                return import_error_json(
-                    400,
-                    "Export-Typ nicht erkannt. Die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann.",
-                    json!({ "file": filename, "detail": err }),
-                )
+                return unknown_export_response(filename, text, &err)
             }
             Err(err) if err.contains("leer") => {
                 return import_error_json(400, "CSV ist leer", json!({ "file": filename }))
@@ -1115,7 +1116,7 @@ pub async fn import(
                 tracing::error!(%err, "Insights-Import fehlgeschlagen");
                 return import_error_json(
                     500,
-                    "Import konnte nicht gespeichert werden. Details stehen im Server-Log",
+                    "Import konnte nicht gespeichert werden. Bitte versuche es später erneut.",
                     json!({ "file": filename }),
                 );
             }
@@ -1128,6 +1129,35 @@ pub async fn import(
         return import_error_json(400, "Keine CSV-Dateien im Upload", json!({}));
     }
     ok_json(json!({ "files": files, "rows": imported_rows, "results": results }))
+}
+
+fn unreadable_upload(status: StatusCode, detail: &str, extra: Value) -> Response {
+    tracing::debug!(detail, "Upload abgelehnt");
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "Die Dateien sind zusammen zu groß. Bitte lade sie einzeln hoch"
+    } else {
+        "Upload konnte nicht gelesen werden. Bitte erneut versuchen"
+    };
+    import_error_json(status.as_u16(), message, extra)
+}
+
+fn unknown_export_response(filename: String, text: &str, detail: &str) -> Response {
+    let headers: Vec<String> = parse_csv(text)
+        .and_then(|rows| rows.into_iter().next())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|header| !header.trim().is_empty())
+        .collect();
+    let message = if headers.is_empty() {
+        "Export-Typ nicht erkannt. Die Datei hat keine Spaltenüberschriften."
+    } else {
+        "Export-Typ nicht erkannt. Die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann."
+    };
+    import_error_json(
+        400,
+        message,
+        json!({ "file": filename, "headers": headers, "detail": detail }),
+    )
 }
 
 fn import_error_json(status: u16, message: &str, extra: Value) -> Response {

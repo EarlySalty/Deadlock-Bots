@@ -1442,6 +1442,7 @@
             font-size: 0.8125rem;
             font-variant-numeric: tabular-nums;
         }
+        .import-log code { overflow-wrap: anywhere; }
         .kpi-delta.up, .dev-add, .insights-panel .kpi-change .up, .import-log .ok {
             color: var(--patina-text);
         }
@@ -3266,7 +3267,7 @@
                 </div>
                 <details class="brain-map-data"><summary>Quellenstand und Abdeckung</summary><p class="voice-meta" id="brain-map-summary"></p></details>
                 <div class="brain-map-controls">
-                    <label for="brain-map-search">Wissen durchsuchen<input id="brain-map-search" type="search" placeholder="Suche nach Held, Item, Patch, FAQ oder Projekt" autocomplete="off"></label>
+                    <label for="brain-map-search">Wissen durchsuchen<input id="brain-map-search" type="search" maxlength="4000" placeholder="Suche nach Held, Item, Patch, FAQ oder Projekt" autocomplete="off"></label>
                     <label for="brain-map-filter">Fokus<select id="brain-map-filter"><option value="documents">Wissensdokumente</option><option value="all">Alles</option><option value="discord">Discord und Concierge</option><option value="code">Code und technische Belege</option></select></label>
                     <button type="button" id="brain-map-semantic-search">Suchen</button>
                     <button type="button" class="reload" id="brain-map-reload">Karte neu laden</button>
@@ -4044,10 +4045,25 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         else settleAgentRejection(key, error && error.status);
     }
 
+    const INPUT_REJECTIONS = [400, 409, 413, 422];
+
     function httpError(status, message) {
         const error = new Error(message);
         error.status = status;
+        error.rejected = INPUT_REJECTIONS.includes(status);
         return error;
+    }
+
+    async function rejectionReason(response) {
+        const text = String(await response.text().catch(() => '')).trim();
+        if (text.startsWith('<')) return '';
+        if (!text.startsWith('{')) return text;
+        try {
+            const body = JSON.parse(text);
+            return String(body.message || body.error || '');
+        } catch {
+            return '';
+        }
     }
 
     function germanFetchError(error) {
@@ -4117,9 +4133,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 field.dataset.draft = key;
                 const stored = field.type === 'checkbox' ? Boolean(value) : String(value ?? '');
                 shown.set(key, stored);
-                write(field, stored);
                 if (typed.get(key) === stored) typed.delete(key);
-                else this.restore(field);
+                const kept = typed.has(key) && (field.tagName !== 'SELECT' || [...field.options].some(option => option.value === typed.get(key)));
+                write(field, kept ? typed.get(key) : stored);
             },
             record(prefix, fields) {
                 forget(prefix);
@@ -4448,7 +4464,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             }
             if (response.status === 401) { authReady = null; csrfToken = ''; throw httpError(response.status, 'Bitte melde dich erneut mit Discord an.'); }
             if (response.status === 403) throw httpError(response.status, 'Für diese Aktion fehlt die Berechtigung oder die Sitzung ist abgelaufen. Bitte erneut anmelden.');
-            const text = await response.text();
+            const text = await rejectionReason(response);
             const serverFault = response.status >= 500 && response.status !== 503;
             throw httpError(response.status, serverFault ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.' : text || 'Die Anfrage wurde abgelehnt. Bitte die Seite neu laden.');
         }
@@ -5296,15 +5312,20 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 }),
             });
             saved();
-            renderScrimRuntimeControl(data);
+            await scrimRuntimeRuns(async () => {
+                renderScrimRuntimeControl(data);
+                keptStands.set('scrim-runtime', formatClock());
+                return true;
+            });
         } catch (err) {
             if (err && err.isAgentRejection) {
                 if (err.agentStatus === 403) await loadScrimRuntimeControl();
                 scrimRuntimeMessage.textContent = err.message;
             } else {
-                scrimRuntimeMessage.textContent = await loadScrimRuntimeControl()
+                const reason = err && err.rejected ? `${err.message} ` : '';
+                scrimRuntimeMessage.textContent = reason + (await loadScrimRuntimeControl()
                     ? 'Das Umschalten hat nicht geklappt. Oben steht der Zustand, der gerade wirklich gilt.'
-                    : 'Das Umschalten hat nicht geklappt. Welcher Zustand gerade gilt, konnte nicht geladen werden. Bitte lade die Seite neu.';
+                    : 'Das Umschalten hat nicht geklappt. Welcher Zustand gerade gilt, konnte nicht geladen werden. Bitte lade die Seite neu.');
             }
             scrimRuntimeMessage.className = 'scrim-message error';
         } finally {
@@ -9062,9 +9083,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         let auditSequence = 0;
 
-        function auditParams() {
+        function auditParams(start) {
             const params = filters ? new URLSearchParams(filters) : query();
-            params.set('offset', offset);
+            params.set('offset', start);
             filters = params.toString();
             return filters;
         }
@@ -9075,22 +9096,22 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
         async function loadRun(reset, keep) {
             const sequence = ++auditSequence;
-            const shown = { offset, loaded, total };
-            if (reset) {
+            if (reset && !keep) {
                 offset = 0;
                 loaded = 0;
                 total = 0;
-                if (!keep) {
-                    filters = '';
-                    keptStands.delete('audit-log');
-                    clearAuditView();
-                }
+                filters = '';
+                keptStands.delete('audit-log');
+                clearAuditView();
             }
             more.disabled = true;
             try {
-                const data = await fetchJSON(`/api/audit-log?${auditParams()}`);
+                const data = await fetchJSON(`/api/audit-log?${auditParams(reset ? 0 : offset)}`);
                 if (sequence !== auditSequence) return;
-                if (reset) tbody.replaceChildren();
+                if (reset) {
+                    tbody.replaceChildren();
+                    loaded = 0;
+                }
                 tbody.insertAdjacentHTML('beforeend', data.entries.map(row).join(''));
                 labelCells(tbody);
                 loaded += data.entries.length;
@@ -9106,7 +9127,6 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 document.getElementById('audit-retry').classList.add('audit-hidden');
             } catch (error) {
                 if (sequence !== auditSequence) return;
-                if (keep) ({ offset, loaded, total } = shown);
                 const hint = settleLoadFailure('audit-log', error, () => {
                     offset = 0;
                     loaded = 0;
@@ -9376,7 +9396,10 @@ async function fetchJson(url) {
     location.href = "/auth/discord/login?next=%2Finsights";
     throw httpError(res.status, "nicht angemeldet");
   }
-  if (!res.ok) throw httpError(res.status, 'Der Server hat einen Fehler gemeldet. Bitte neu laden.');
+  if (!res.ok) {
+    const reason = INPUT_REJECTIONS.includes(res.status) ? await rejectionReason(res) : '';
+    throw httpError(res.status, reason || 'Der Server hat einen Fehler gemeldet. Bitte neu laden.');
+  }
   return res.json().catch(rethrowFetchError);
 }
 
@@ -9852,6 +9875,25 @@ async function ensureCsrf() {
   return csrfToken;
 }
 
+function importFailure(status, text) {
+  let data = {};
+  try {
+    data = JSON.parse(text) || {};
+  } catch {
+    data = {};
+  }
+  const fallback = status === 401 ? 'Bitte melde dich erneut mit Discord an.'
+    : status === 403 ? 'Für diese Aktion fehlt die Berechtigung oder die Sitzung ist abgelaufen. Bitte erneut anmelden.'
+    : status === 413 ? 'Die Dateien sind zusammen zu groß. Bitte lade sie einzeln hoch.'
+    : status >= 500 ? 'Der Server hat einen Fehler gemeldet. Bitte später erneut versuchen.'
+    : 'Die Dateien wurden abgelehnt.';
+  const found = Array.isArray(data.details?.headers) ? data.details.headers : [];
+  const names = found.slice(0, 30).map(name => String(name).slice(0, 80)).join(', ');
+  const more = found.length > 30 ? ` und ${found.length - 30} weitere` : '';
+  const columns = found.length ? `<br>Gefundene Spalten: <code>${esc(names)}</code>${more}` : '';
+  return `<div class="err">Import fehlgeschlagen: ${esc(data.error || fallback)}${columns}</div>`;
+}
+
 async function uploadCsvs(files) {
   const log = document.getElementById("insights-importLog");
   let guildId;
@@ -9883,12 +9925,11 @@ async function uploadCsvs(files) {
       throw rejection;
     }
     settleAgentRejection('POST /api/insights/import', res.status);
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const headers = data.details?.headers ? `<br>Gefundene Spalten: <code>${esc(data.details.headers.join(", "))}</code>` : "";
-      log.innerHTML = `<div class="err">Import fehlgeschlagen: ${esc(data.error ?? "unbekannter Fehler")}${headers}</div>`;
+      log.innerHTML = importFailure(res.status, await res.text().catch(() => ''));
       return;
     }
+    const data = await res.json().catch(rethrowFetchError);
     log.innerHTML = `<div class="ok">Importiert: ${esc(data.files)} ${data.files === 1 ? 'Datei' : 'Dateien'} mit ${nf.format(data.rows)} Zeilen.</div>` +
       (data.results ?? []).map(r => `<div>${esc(r.file)}: ${esc(importKindLabel(r.import_kind))} (${nf.format(r.rows)} Zeilen)</div>`).join("");
     loadAll();
@@ -9983,6 +10024,7 @@ const memberTotalBasisDefault = document.getElementById("insights-memberTotalBas
 const tenureBasisDefault = document.getElementById("insights-tenureBasis").textContent;
 let insightsSequence = 0;
 let insightsShown = '';
+let insightsShownAt = '';
 const insightsRefreshButton = document.getElementById("insights-refreshInsights");
 function loadAll() {
   return whileBusy(insightsRefreshButton, loadAllRun);
@@ -10018,10 +10060,18 @@ async function loadAllRun() {
     renderAudience(audience);
     renderInvites(invites);
     insightsShown = query;
-    keptStands.set('insights', formatClock());
+    insightsShownAt = formatClock();
+    keptStands.set('insights', insightsShownAt);
   } catch (err) {
     if (sequence !== insightsSequence) return;
     handleLoadError('/api/insights', err, loadAll);
+    const rejected = Boolean(err && err.rejected);
+    if (rejected && insightsShown) {
+      keptStands.set('insights', insightsShownAt);
+      stale.textContent = `${err.message} Angezeigt wird weiter der zuletzt geladene Zeitraum.`;
+      stale.hidden = false;
+      return;
+    }
     const hint = query ? keptStandHint('insights', err) : '';
     stale.textContent = hint;
     stale.hidden = !hint;
@@ -10040,7 +10090,7 @@ async function loadAllRun() {
     document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
     document.getElementById('insights-importedChart').parentElement.hidden = true;
     const empty = document.getElementById('insights-importedEmpty');
-    const agentError = Boolean(err && err.isAgentRejection);
+    const agentError = Boolean(err && err.isAgentRejection) || rejected;
     empty.hidden = false; empty.textContent = agentError ? err.message : 'Keine aktuellen Daten verfügbar. Bitte erneut laden.';
     document.querySelector('#insights-invitesTable tbody').innerHTML = agentError
       ? `<tr><td colspan="3">${esc(err.message)}</td></tr>`

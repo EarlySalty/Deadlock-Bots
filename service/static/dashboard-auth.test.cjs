@@ -24,6 +24,7 @@ const program = [
     slice(dashboard, "    const AGENT_EXIT_URL =", '    function esc(s)').replace(/ {4}function esc\(s\)$/, ''),
     slice(dashboard, '    function renderAuth(info = {}) {', '\n    }\n', false),
     slice(dashboard, 'async function ensureCsrf() {', '\n}\n'),
+    slice(dashboard, 'function importFailure(status, text) {', '\n}\n'),
     slice(dashboard, 'async function uploadCsvs(files) {', '\n}\n'),
     slice(brain, '    async function readAgentError(', '\n    }\n'),
     slice(brain, '    let retrievalGeneration = ', ';\n'),
@@ -104,7 +105,7 @@ function createPage() {
         authLoginLink: login,
         authLogoutLink: logout,
         authAgentExitLink: exit,
-        document: { createElement: () => element(), getElementById: () => importLog },
+        document: { createElement: () => element(), getElementById: () => importLog, addEventListener() {} },
         ui: {
             search: { value: 'Frage', focus() {} },
             status: element(),

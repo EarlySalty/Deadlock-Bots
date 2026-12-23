@@ -254,7 +254,8 @@
                 const rejection = await readAgentError(response, 'POST /api/brain/retrieve');
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('POST /api/brain/retrieve', response.status);
-                throw new Error('Die Wissenssuche ist gerade nicht verfügbar. Bitte später erneut versuchen.');
+                const reason = [400, 409, 413, 422].includes(response.status) ? await window.rejectionReason?.(response) : '';
+                throw Object.assign(new Error(reason || 'Die Wissenssuche ist gerade nicht verfügbar. Bitte später erneut versuchen.'), {rejected: Boolean(reason)});
             }
             const data = await response.json();
             window.clearAgentRejection?.('POST /api/brain/retrieve');
@@ -292,7 +293,7 @@
                 ? 'Die Wissenssuche hat zu lange gedauert. Bitte erneut versuchen.'
                 : failureText(error);
             ui.retrievalResults.append(failed);
-            ui.status.textContent = error && error.isAgentRejection ? error.message : 'Wissenssuche nicht verfügbar.';
+            ui.status.textContent = error && error.isAgentRejection ? error.message : error && error.rejected ? 'Suche abgelehnt.' : 'Wissenssuche nicht verfügbar.';
         } finally {
             clearTimeout(timer);
             if (generation === retrievalGeneration) ui.semanticSearch.disabled = false;
@@ -763,7 +764,7 @@
             const hint=keptStandHint('brain-knowledge', error);
             if(hint) { stamp.textContent=hint; return; }
             keptStands.delete('brain-knowledge');
-            renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';}
+            renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte wird unabhängig davon geladen.';}
         }
     }
 

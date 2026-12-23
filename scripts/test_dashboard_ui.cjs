@@ -36,6 +36,7 @@ const deniedReads = new Set();
 let repoMissing = false;
 let reactionRoles = [];
 let insightsFail = false;
+const rejectPaths = new Map();
 let insightsDelay = false;
 let authStatus = 200;
 let mutationDenied = false;
@@ -842,6 +843,18 @@ async function checkTypedInput() {
         if (!typed.length) { page.dom.window.close(); continue; }
         seen[name] = typed.map(entry => entry.key);
         page.state.version = 1;
+        const carets = fieldsOf(panelOf(page, name)).filter(field => isEditable(field) && field.dataset.draft && (field.tagName === 'TEXTAREA' || ['text','search'].includes(field.type))).map(field => field.dataset.draft);
+        for (const key of carets) {
+            const {document} = page.dom.window;
+            const field = panelOf(page, name).querySelector('[data-draft="'+key+'"]');
+            field.focus();
+            field.setSelectionRange(2, 2);
+            for (const [step, run] of await reloadTab(page, name)) {
+                if (step === 'tab away and back') continue;
+                await run();
+                if (document.activeElement.dataset.draft !== key || document.activeElement.selectionStart !== 2) note(name, step+', cursor', [key]);
+            }
+        }
         for (const [step, run] of await reloadTab(page, name)) { await run(); note(name, step, lostFields(page, name, typed)); }
         page.denied = new Set(page.calls.filter(path => path !== '/api/auth/me'));
         for (const [, run] of await reloadTab(page, name)) await run();
@@ -1244,6 +1257,8 @@ const dom = new JSDOM(deliver(), {
             if (insightsDelay && uri.pathname.startsWith('/api/insights/') && uri.searchParams.get('from') === '2026-08-01') await wait(70);
             if (voiceDelay && uri.pathname==='/api/voice-history' && uri.searchParams.get('user_id')===ID_A) await wait(70);
             const fail=(uri.pathname === '/api/auth/me' && authStatus !== 200) || (mutationDenied && options.method === 'POST') || (searchFails && uri.searchParams.has('search')) || ((options.method||'GET') === 'GET' && (failingReads.has(uri.pathname) || deniedReads.has(uri.pathname))) || (clipsFail && uri.pathname === '/api/clips/overview') || (insightsFail && uri.pathname.startsWith('/api/insights/'));
+            const rejected=rejectPaths.get(uri.pathname.startsWith('/api/insights/') && (options.method||'GET') === 'GET' ? '/api/insights/' : uri.pathname);
+            if (rejected) return {ok:false,status:400,headers:{get(){return null;}},async json(){return JSON.parse(rejected);},async text(){return rejected;}};
             const body=payload(url);
             return {ok:!fail,status:uri.pathname === '/api/auth/me' ? authStatus : (mutationDenied && options.method === 'POST') || deniedReads.has(uri.pathname) ? 403 : fail?503:200,statusText:fail?'Nicht verfügbar':'OK',headers:{get(){return null;}},async json(){return body;},async text(){return fail?'Vorübergehend nicht verfügbar':JSON.stringify(body);}};
         };
@@ -1333,6 +1348,12 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     importInput.dispatchEvent(new window.Event('change'));await wait(30);
     const upload=calls.find(call=>call.url.startsWith('/api/insights/import?') && call.method==='POST');
     assert.equal(new URL(upload.url,'https://admin.example.test').searchParams.get('guild_id'),GUILD_B,'upload uses the same exact server ID');
+    const columns=['<b>x</b>',...Array.from({length:44},(_,index)=>'spalte_'+index)];
+    rejectPaths.set('/api/insights/import',JSON.stringify({error:'Export-Typ nicht erkannt. Die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann.',details:{headers:columns}}));
+    importInput.dispatchEvent(new window.Event('change'));await wait(30);
+    assert.match($('insights-importLog').textContent,/stehen unten.*Gefundene Spalten: <b>x<\/b>, spalte_0.*und 15 weitere/,'the columns the message points to are listed as text');
+    assert.equal($('insights-importLog').querySelector('b'),null,'column names never become markup');
+    rejectPaths.clear();
     assert.equal(insightsReads().slice(-7).every(call=>new URL(call.url,'https://admin.example.test').searchParams.get('guild_id')===GUILD_B),true,'refresh after upload stays within its server');
     for(const invalid of ['', 'not-an-id', '9223372036854775808']) {
         const before=insightsReads().length;
@@ -1436,7 +1457,14 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const voiceTooltip=voiceChart.config.options.plugins.tooltip.callbacks.label;
     assert.match(voiceTooltip({dataset:{label:'Sprachzeit',yAxisID:'yHours'},parsed:{y:1.25}}),/1,25/,'Voice tooltip formats decimal hours in German');
     assert.match(voiceTooltip({dataset:{label:'Spitze',yAxisID:'yPeak'},parsed:{y:2.5}}),/2,5/,'Voice tooltip formats decimal peaks in German');
-    await tab('insights');insightsFail=true;$('insights-refreshInsights').click();await wait(30);
+    await tab('insights');
+    const shownFrom=$('insights-from').value;
+    rejectPaths.set('/api/insights/','Das Startdatum muss vor dem Enddatum liegen.');
+    $('insights-from').value='2026-08-03';$('insights-from').dispatchEvent(new window.Event('change'));await wait(30);
+    assert.match($('insights-stale').textContent,/^Das Startdatum muss vor dem Enddatum liegen\./,'a rejected range shows the reason of the server');
+    assert.notEqual($('insights-importedValues').textContent,'','a rejected range keeps the shown figures');
+    rejectPaths.clear();$('insights-from').value=shownFrom;$('insights-from').dispatchEvent(new window.Event('change'));await wait(30);
+    insightsFail=true;$('insights-refreshInsights').click();await wait(30);
     assert.match($('insights-stale').textContent,/Aktualisieren fehlgeschlagen.*den Stand von/,'a passing failure dates the kept figures');
     assert.notEqual($('insights-importedValues').textContent,'','a passing failure keeps the last figures');
     $('insights-from').value='2026-08-02';$('insights-from').dispatchEvent(new window.Event('change'));await wait(30);
@@ -1447,7 +1475,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     $('scrim-team-a').value='1';$('scrim-team-b').value='2';$('scrim-create-form').dispatchEvent(new window.Event('submit',{bubbles:true,cancelable:true}));await wait(210);
     assert.match($('scrim-message').textContent,/melde dich|Anmeldung/i,'expired session has useful feedback');
     assert.deepEqual(errors,[],'no unhandled DOM/script errors');
-    const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
+    const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,6,'only the two explicit Scrim submits, two CSV fixture uploads and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
     await checkChartLibrary();
