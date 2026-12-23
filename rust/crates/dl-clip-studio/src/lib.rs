@@ -31,6 +31,8 @@ pub enum Error {
     StillPublishable,
     #[error("cut contains a deleted clip")]
     OutdatedCut,
+    #[error("package predates a clip deletion")]
+    RecutNeeded,
     #[error("subject tag keys unavailable")]
     Keys,
     #[error("database: {0}")]

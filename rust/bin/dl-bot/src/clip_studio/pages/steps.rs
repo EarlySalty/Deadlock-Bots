@@ -137,6 +137,20 @@ impl Progress {
     }
 }
 
+impl Progress {
+    pub fn reopened_text(self) -> &'static str {
+        match (self.fix, self.recut) {
+            (Some(Fix::Remove), _) => {
+                "Projekt wieder geöffnet. Entferne die gesperrten Clips und schneide das Video neu."
+            }
+            (_, true) => {
+                "Projekt wieder geöffnet. Lade das Schnittpaket neu und schneide das Video ohne den gelöschten Clip."
+            }
+            _ => "Projekt wieder geöffnet.",
+        }
+    }
+}
+
 impl Step {
     fn title(self) -> &'static str {
         match self {
@@ -176,13 +190,11 @@ pub async fn load(
     items: &[ProjectItem],
 ) -> dl_clip_studio::Result<Progress> {
     let publication = publications::latest_for_project(&studio.pool, project.id).await?;
-    let exported = projects::exported(&studio.pool, project.id, items).await?;
+    let recut = recut(studio, project, items).await?;
+    let exported = !recut && projects::exported(&studio.pool, project.id, items).await?;
     let standing = standing(studio, project, publication.as_ref()).await?;
     let progress = Progress::current(project, items, exported, publication.as_ref(), &standing);
-    Ok(Progress {
-        recut: recut(studio, project, items).await?,
-        ..progress
-    })
+    Ok(Progress { recut, ..progress })
 }
 
 pub async fn recut(
@@ -231,7 +243,7 @@ fn action(step: Step, progress: Progress, project: &Project, has_items: bool) ->
             Step::Package if has_items && !progress.blocked => {
                 a class={ "ccs-btn" @if current == Step::Package { " ccs-btn-primary" } } href=(api(&format!("/projects/{id}/export.zip"))) { "Schnittpaket laden" }
             }
-            Step::Complete if open && has_items => {
+            Step::Complete if open && has_items && !progress.recut => {
                 form data-api=(format!("POST {}", api(&format!("/projects/{id}/complete")))) data-confirm="Projekt abschließen? Danach ist die Reihenfolge fest." {
                     input type="hidden" name="rev" value=(project.revision) data-int data-rev;
                     button class={ "ccs-btn" @if current == Step::Cut { " ccs-btn-primary" } } { "Abschließen" }
@@ -360,6 +372,21 @@ mod tests {
                 let markup = step_list(&project, true, progress).into_string();
                 assert_eq!(markup.contains("export.zip"), usable, "{state:?} {usable}");
             }
+        }
+    }
+    #[test]
+    fn a_recut_offers_the_package_but_not_the_completion() {
+        let project = project(ProjectState::Open);
+        let items = [item(1, true)];
+        for recut in [true, false] {
+            let progress = Progress {
+                recut,
+                ..Progress::current(&project, &items, false, None, &Standing::Clear)
+            };
+            let markup = step_list(&project, true, progress).into_string();
+            assert!(markup.contains("export.zip"));
+            assert_eq!(markup.contains("/complete"), !recut);
+            assert_eq!(progress.reopened_text().contains("gelöschten"), recut);
         }
     }
 }

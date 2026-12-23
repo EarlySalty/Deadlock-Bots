@@ -122,10 +122,19 @@ pub fn has_media(clip: &Clip) -> bool {
     clip.media_path.is_some() && shows_media(&clip.state)
 }
 
-pub fn thumb(clip_id: i64, available: bool) -> Markup {
+fn no_media_text(state: &str, missing: &'static str) -> &'static str {
+    if shows_media(state) {
+        missing
+    } else {
+        state_label(state)
+    }
+}
+
+pub fn thumb(clip_id: i64, state: &str, stored: bool) -> Markup {
+    let available = stored && shows_media(state);
     html! {
         span class="ccs-thumb" {
-            span class="ccs-thumb-none" { (icon("film")) span { "Kein Bild" } }
+            span class="ccs-thumb-none" { (icon("film")) span { (no_media_text(state, "Kein Bild")) } }
             @if available {
                 img src=(api(&format!("/clips/{clip_id}/poster"))) alt="" loading="lazy" width="160" height="90" data-poster;
             }
@@ -165,7 +174,7 @@ pub fn player(clip: &Clip) -> Markup {
                 poster=(api(&format!("/clips/{}/poster", clip.id)))
                 src=(api(&format!("/clips/{}/media", clip.id))) {}
         } @else {
-            div class="ccs-video ccs-video-empty" { (icon("film")) span { "Kein Video vorhanden" } }
+            div class="ccs-video ccs-video-empty" { (icon("film")) span { (no_media_text(&clip.state, "Kein Video vorhanden")) } }
         }
     }
 }
@@ -189,9 +198,9 @@ pub fn clip_card(
                 span class="ccs-sr" { "Clip " (id) " auswählen" }
             }
             @if has_media(clip) {
-                a class="ccs-thumb-link" href=(path(&format!("/studio/clips/{id}"))) target="_blank" rel="noopener" aria-label={ "Clip " (id) " von " (clip.credit_name) " ansehen" } { (thumb(id, true)) }
+                a class="ccs-thumb-link" href=(path(&format!("/studio/clips/{id}"))) target="_blank" rel="noopener" aria-label={ "Clip " (id) " von " (clip.credit_name) " ansehen" } { (thumb(id, &clip.state, true)) }
             } @else {
-                (thumb(id, false))
+                (thumb(id, &clip.state, false))
             }
             div class="ccs-card-body" {
                 div class="ccs-card-head" {
@@ -264,7 +273,7 @@ pub fn my_clip_row(clip: &Clip, rejection: Option<&Rejection>, limit_bytes: u64)
     );
     html! {
         li class="ccs-row ccs-row-tight ccs-mine" id={ "mine-" (id) } {
-            (thumb(id, has_media(clip)))
+            (thumb(id, &clip.state, clip.media_path.is_some()))
             div class="ccs-grow" {
                 div class="ccs-card-head" {
                     @match clip.source_url.as_deref() {
@@ -310,7 +319,7 @@ pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -
                     @for (index, item) in items.iter().enumerate() {
                         li class="ccs-row" data-clip=(item.clip_id) {
                             span class="ccs-pos" { (index + 1) }
-                            (thumb(item.clip_id, item.has_media && shows_media(&item.state)))
+                            (thumb(item.clip_id, &item.state, item.has_media))
                             div class="ccs-grow" {
                                 strong { (item.shown_name()) }
                                 p class="ccs-meta" {

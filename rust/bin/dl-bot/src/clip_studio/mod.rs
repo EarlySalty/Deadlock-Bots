@@ -360,6 +360,9 @@ impl From<dl_clip_studio::Error> for Fail {
             E::OutdatedCut => Self::stale(
                 "In diesem Video steckt ein Clip, der inzwischen gelöscht wurde. Öffne das Projekt wieder, schneide neu und lade dann hoch.",
             ),
+            E::RecutNeeded => Self::stale(
+                "Ein Clip aus diesem Projekt wurde gelöscht. Lade erst das Schnittpaket neu, schneide das Video ohne diesen Clip und schließe das Projekt dann ab.",
+            ),
             E::StillPublishable => Self::stale(
                 "Dieses Video kann noch veröffentlicht werden. Verwerfen geht erst, wenn das nicht mehr möglich ist.",
             ),

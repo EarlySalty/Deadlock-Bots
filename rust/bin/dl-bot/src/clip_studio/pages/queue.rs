@@ -139,7 +139,7 @@ fn following(clips: &[Clip], left: i64) -> Markup {
             ul class="ccs-list" {
                 @for clip in clips {
                     li class="ccs-row ccs-row-tight" {
-                        (fragments::thumb(clip.id, fragments::has_media(clip)))
+                        (fragments::thumb(clip.id, &clip.state, clip.media_path.is_some()))
                         div class="ccs-grow" {
                             strong { (clip.credit_name) }
                             p class="ccs-meta" {

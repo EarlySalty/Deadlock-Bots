@@ -905,9 +905,9 @@ async fn purge_clip(pool: &PgPool, clip_id: i64) -> Vec<(i64, i64)> {
         .await
         .expect("deletion")
         .expect("clip is due");
-    let reopened = deletion.reopened.clone();
+    let touched = deletion.projects.clone();
     deletion.commit().await.expect("commit");
-    reopened
+    touched
 }
 
 #[tokio::test]
@@ -935,9 +935,11 @@ async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
     );
 
     clips::withdraw(pool, a, 141).await.expect("withdraw");
-    let reopened = purge_clip(pool, a).await;
+    let touched = purge_clip(pool, a).await;
     let (row, items) = projects::get(pool, cut).await.expect("project");
-    assert_eq!(reopened, vec![(cut, row.revision)]);
+    assert!(touched.contains(&(cut, row.revision)));
+    assert!(touched.contains(&(live, live_before.revision + 1)));
+    assert_eq!(touched.len(), 2);
     assert_eq!(row.state, "open");
     assert!(row.completed_at.is_none());
     assert_eq!(items.iter().map(|i| i.clip_id).collect::<Vec<_>>(), [b]);
@@ -957,7 +959,7 @@ async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
     let (published, _) = projects::get(pool, live).await.expect("project");
     assert_eq!(
         (published.state.as_str(), published.revision),
-        ("completed", live_before.revision)
+        ("completed", live_before.revision + 1)
     );
     let (publication, _) = publications::get(pool, live_publication)
         .await
@@ -967,11 +969,91 @@ async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
         Ok(Some(publications::Blocker::Clips { .. }))
     ));
 
+    assert!(matches!(
+        projects::complete(pool, cut, row.revision, OWNER).await,
+        Err(Error::RecutNeeded)
+    ));
+    assert!(projects::record_export(pool, cut, &[b], OWNER)
+        .await
+        .expect("export"));
+    assert!(!projects::needs_recut(pool, cut).await.expect("recut"));
     let row = projects::complete(pool, cut, row.revision, OWNER)
         .await
         .expect("complete again");
-    assert!(!projects::needs_recut(pool, cut).await.expect("recut"));
     publications::create(pool, cut, row.revision, "final/new.mp4", OWNER)
         .await
         .expect("new upload");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn deleting_a_clip_of_an_open_project_requires_a_new_package_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 151, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 152, "ben", "b.mp4").await;
+    let project = projects::create(pool, GUILD, "open", None, OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, &[a, b])
+        .await
+        .expect("items");
+    assert!(projects::record_export(pool, project.id, &[a, b], OWNER)
+        .await
+        .expect("export"));
+
+    clips::withdraw(pool, a, 151).await.expect("withdraw");
+    let touched = purge_clip(pool, a).await;
+    assert_eq!(touched, vec![(project.id, project.revision + 1)]);
+    let (row, _) = projects::get(pool, project.id).await.expect("project");
+    assert_eq!(
+        (row.state.as_str(), row.updated_at),
+        ("open", project.updated_at)
+    );
+    assert!(matches!(
+        projects::complete(pool, row.id, project.revision, OWNER).await,
+        Err(Error::Conflict)
+    ));
+
+    assert!(!projects::record_export(pool, row.id, &[a, b], OWNER)
+        .await
+        .expect("package that was already loading"));
+    assert!(projects::needs_recut(pool, row.id).await.expect("recut"));
+    assert!(matches!(
+        projects::complete(pool, row.id, row.revision, OWNER).await,
+        Err(Error::RecutNeeded)
+    ));
+
+    assert!(projects::record_export(pool, row.id, &[b], OWNER)
+        .await
+        .expect("new package"));
+    projects::complete(pool, row.id, row.revision, OWNER)
+        .await
+        .expect("complete");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn a_clip_deleted_under_a_private_video_requires_a_recut_after_reopening_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 161, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 162, "ben", "b.mp4").await;
+    let (project, publication, revision) = private_publication(pool, "live", &[a, b]).await;
+    clips::withdraw(pool, a, 161).await.expect("withdraw");
+    purge_clip(pool, a).await;
+
+    publications::discard(pool, publication, revision, OWNER)
+        .await
+        .expect("discard");
+    let (row, _) = projects::get(pool, project).await.expect("project");
+    assert_eq!(row.state, "completed");
+    let row = projects::reopen(pool, project, row.revision, OWNER)
+        .await
+        .expect("reopen");
+    assert!(projects::needs_recut(pool, project).await.expect("recut"));
+    assert!(matches!(
+        projects::complete(pool, project, row.revision, OWNER).await,
+        Err(Error::RecutNeeded)
+    ));
 }

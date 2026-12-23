@@ -2,7 +2,7 @@ use super::{audit, cas_miss, page, settings, usable_clip, USABLE_CONSENT};
 use crate::export::{Bundle, BundleClip};
 use crate::model::{Page, Project, ProjectItem};
 use crate::{Error, Result, PAGE_SIZE};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 
 const COLUMNS: &str =
     "id, guild_id, title, intro, state, assignee_id, created_at, updated_at, completed_at, revision";
@@ -176,6 +176,9 @@ pub async fn complete(
     if !unusable.is_empty() {
         return Err(Error::Unusable(unusable));
     }
+    if needs_recut(&mut *tx, id).await? {
+        return Err(Error::RecutNeeded);
+    }
     audit::record(
         &mut *tx,
         Some(actor_id),
@@ -249,24 +252,26 @@ pub(super) async fn clip_deleted(
     tx: &mut Transaction<'_, Postgres>,
     project_ids: &[i64],
 ) -> Result<Vec<(i64, i64)>> {
-    let reopened: Vec<(i64, i64)> = sqlx::query_as(
-        "UPDATE clip_studio.projects j SET state = 'open', completed_at = NULL,
-             updated_at = now(), revision = revision + 1
-          WHERE j.id = ANY($1) AND j.state = 'completed'
-            AND NOT EXISTS (SELECT 1 FROM clip_studio.publications p
-                             WHERE p.project_id = j.id AND p.state NOT IN ('failed', 'cleaned'))
+    let touched: Vec<(i64, i64)> = sqlx::query_as(
+        "WITH held AS (
+             SELECT j.id, j.state = 'completed' AND NOT EXISTS (
+                        SELECT 1 FROM clip_studio.publications p
+                         WHERE p.project_id = j.id
+                           AND p.state NOT IN ('failed', 'cleaned')) AS reopen
+               FROM clip_studio.projects j
+              WHERE j.id = ANY($1) AND j.state IN ('open', 'completed'))
+         UPDATE clip_studio.projects j
+            SET state = CASE WHEN held.reopen THEN 'open' ELSE j.state END,
+                completed_at = CASE WHEN held.reopen THEN NULL ELSE j.completed_at END,
+                updated_at = CASE WHEN held.reopen THEN now() ELSE j.updated_at END,
+                revision = j.revision + 1
+           FROM held WHERE j.id = held.id
           RETURNING j.id, j.revision",
     )
     .bind(project_ids)
     .fetch_all(&mut **tx)
     .await?;
-    let open: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM clip_studio.projects WHERE id = ANY($1) AND state = 'open' ORDER BY id",
-    )
-    .bind(project_ids)
-    .fetch_all(&mut **tx)
-    .await?;
-    for id in open {
+    for (id, _) in &touched {
         audit::record(
             &mut **tx,
             None,
@@ -276,18 +281,17 @@ pub(super) async fn clip_deleted(
         )
         .await?;
     }
-    Ok(reopened)
+    Ok(touched)
 }
 
-pub async fn needs_recut(pool: &PgPool, project_id: i64) -> Result<bool> {
+pub async fn needs_recut<'e>(executor: impl PgExecutor<'e>, project_id: i64) -> Result<bool> {
     let latest: Option<String> = sqlx::query_scalar(
         "SELECT action FROM clip_studio.audit
-          WHERE target = $1
-            AND action IN ('project_clip_deleted', 'project_exported', 'project_completed')
+          WHERE target = $1 AND action IN ('project_clip_deleted', 'project_exported')
           ORDER BY id DESC LIMIT 1",
     )
     .bind(format!("project:{project_id}"))
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(latest.as_deref() == Some("project_clip_deleted"))
 }
@@ -297,15 +301,33 @@ pub async fn record_export(
     project_id: i64,
     clip_ids: &[i64],
     actor_id: i64,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM clip_studio.projects WHERE id = $1 FOR UPDATE")
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM unnest($1::bigint[]) AS packed(id)
+                             WHERE NOT EXISTS (SELECT 1 FROM clip_studio.clips c
+                                                WHERE c.id = packed.id))",
+    )
+    .bind(clip_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Ok(false);
+    }
     audit::record(
-        pool,
+        &mut *tx,
         Some(actor_id),
         "project_exported",
         &format!("project:{project_id}"),
         &serde_json::json!({ "clip_ids": clip_ids }),
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn exported(pool: &PgPool, project_id: i64, items: &[ProjectItem]) -> Result<bool> {

@@ -73,15 +73,34 @@ git diff -U0 origin/main...HEAD -- rust \
 
 `parse_probe` reads ffprobe JSON and splits no lines.
 
-## Class 3: a clip row disappears and its project keeps its old state
+## Class 3: a clip deletion must stay visible until a new package was loaded
 
-Pattern: every `DELETE FROM clip_studio.clips` and every reader of `project_items` that decides on an upload.
+Pattern: every `DELETE FROM clip_studio.clips`, every write of `project_clip_deleted`, `project_exported` and `project_completed`, and every reader of `project_items` that decides on an upload.
 
 | Member | State |
 |---|---|
-| `retention::begin_clip_deletion` (only delete of clip rows, used by the purge job and the sweep) | fixed, reopens completed projects without an active video |
-| Project with an active video | exempt, `find_blocker` and `find_outdated` hold it |
-| Project already open | fixed, the notice asks for a new package and a new cut |
-| Project already published | exempt, no upload possible |
-| `publications::create` | exempt, needs `completed`, refuses the reopened project |
-| Other clips of the reopened project | exempt, `updated_at = now()` starts their open project deadline again |
+| `retention::begin_clip_deletion` (only delete of clip rows, used by the purge job and the sweep) | fixed, hands every touched project to the job, which sends the event |
+| Open project | fixed in round three, revision bumped, deletion recorded, retention deadline unchanged |
+| Completed project without an active video | fixed, reopened, recorded |
+| Completed project with an active video | fixed in round three, stays completed, revision bumped, recorded; `find_blocker` holds the video |
+| Published project | exempt, no upload possible |
+| `projects::complete` | fixed in round three, refuses until a new package was loaded |
+| `projects::record_export` | fixed in round three, checks under the project lock that every packed clip still exists |
+| `projects::reopen` | exempt, does not clear the record |
+| `publications::create` | exempt, needs `completed`, which now needs a new package; `find_outdated` covers completed projects |
+| Step list | fixed in round three, shows the package step and hides "Abschließen" while a recut is due |
+
+Known limit: the server cannot look inside an uploaded video. It can force a new package, not a new cut.
+
+## Class 4: a text that assumes one reason
+
+Pattern: every fixed text shown for a state that has several causes (`Kein `, `.toast(`, `ccs-video-empty`).
+
+| Member | State |
+|---|---|
+| `player` | fixed in round three, state label unless the state normally shows its video |
+| `thumb` (queue, clip card, project items, own clips) | fixed in round three, same helper |
+| `ccs.js` `dropVideo` | exempt, says that the video cannot be loaded right now, which is true for every cause |
+| Reopen message | fixed in round three, derived from the state after reopening |
+| Schedule failure | fixed in round three, only blocked clips refresh the row, other errors keep their own text |
+| Other success messages in `api.rs` | exempt, each names only the action that was done |

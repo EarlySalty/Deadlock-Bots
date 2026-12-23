@@ -769,8 +769,10 @@ async fn reopen_project(
     studio
         .events
         .publish("project", project.id, project.revision);
+    let (project, items) = projects::get(&studio.pool, id).await?;
+    let progress = steps::load(&studio, &project, &items).await?;
     Reply::new()
-        .toast("Projekt wieder geöffnet. Entferne die gesperrten Clips und schließe es erneut ab.")
+        .toast(progress.reopened_text())
         .redirect(pages::path(&format!("/studio/projekte/{id}")))
         .done()
 }
@@ -840,9 +842,15 @@ async fn note_export(studio: &Studio, bundle: &export::Bundle, actor: i64) {
     let project = &bundle.project;
     let clip_ids: Vec<i64> = bundle.clips.iter().map(|clip| clip.clip_id).collect();
     match projects::record_export(&studio.pool, project.id, &clip_ids, actor).await {
-        Ok(()) => studio
+        Ok(true) => studio
             .events
             .publish("project", project.id, project.revision),
+        Ok(false) => {
+            tracing::info!(
+                project_id = project.id,
+                "Clip Studio: Schnittpaket enthält einen gelöschten Clip"
+            );
+        }
         Err(error) => {
             tracing::warn!(%error, project_id = project.id, "Clip Studio: Schnittpaket nicht vermerkt");
         }
@@ -976,6 +984,16 @@ struct ScheduleBody {
     now: Option<String>,
 }
 
+fn schedule_failure(error: dl_clip_studio::Error) -> Fail {
+    let blocked = matches!(error, dl_clip_studio::Error::Unusable(_));
+    let fail = Fail::from(error);
+    if blocked {
+        fail.show_current_state()
+    } else {
+        fail
+    }
+}
+
 async fn schedule(
     State(studio): State<Shared>,
     headers: HeaderMap,
@@ -997,7 +1015,7 @@ async fn schedule(
     }
     let publication = publications::schedule(&studio.pool, id, body.rev, at)
         .await
-        .map_err(|error| Fail::from(error).show_current_state())?;
+        .map_err(schedule_failure)?;
     studio
         .events
         .publish("publication", publication.id, publication.revision);

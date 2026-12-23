@@ -311,10 +311,10 @@ async fn delete_clip(studio: &Studio, clip_id: i64, now: DateTime<Utc>) -> bool 
     if !(remove(Some(media::poster_path(studio, clip_id))).await && remove(media).await) {
         return false;
     }
-    let reopened = deletion.reopened.clone();
+    let projects = deletion.projects.clone();
     match deletion.commit().await {
         Ok(()) => {
-            for (project_id, revision) in reopened {
+            for (project_id, revision) in projects {
                 studio.events.publish("project", project_id, revision);
             }
             true

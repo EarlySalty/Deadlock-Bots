@@ -138,7 +138,7 @@ pub async fn pool(
                 @if page.rows.is_empty() {
                     p class="ccs-empty" { (archive_empty(filter.hide_waiting && source.is_empty() && query.before.is_none())) }
                 } @else {
-                    div class="ccs-grid" data-live="clip" {
+                    div class="ccs-grid" {
                         @for clip in &page.rows { (fragments::clip_card(clip, &viewer, rejections.get(&clip.id), ctx.studio.cfg.max_upload_bytes)) }
                     }
                     @if let Some(next) = next {
@@ -207,7 +207,7 @@ fn project_panel(active: &[ActiveProject], all: &[Project]) -> Markup {
                                 a class="ccs-row-link" href=(path(&format!("/studio/projekte/{}", entry.project.id))) { strong { (entry.project.title) } }
                                 p class="ccs-meta" { (entry.extent) }
                             }
-                            span class={ "ccs-badge ccs-badge-project-" (entry.project.state) } { (project_state(&entry.project.state)) }
+                            span class="ccs-badge" { (project_state(&entry.project.state)) }
                             p class="ccs-project-next" { span class="ccs-meta" { "Nächster Schritt" } " " (entry.step.next_text()) }
                         }
                     }
@@ -559,7 +559,7 @@ fn job_next_step(kind: &str, can_configure: bool) -> &'static str {
         outbox_kind::PUBLISH_UPLOAD => "Öffne die Veröffentlichung und lade das Video erneut hoch.",
         outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung. Dort steht, ob du sie neu planen kannst oder das Video verwerfen musst.",
         outbox_kind::PUBLISH_CLEANUP => "Prüfe im YouTube-Studio, ob ein privates Video übrig ist, und lösche es dort.",
-        outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit in der Clip-Übersicht.",
+        outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit im Studio.",
         outbox_kind::SUBMIT_PANEL if !can_configure => "Melde das dem Server-Owner.",
         outbox_kind::SUBMIT_PANEL => "Prüfe den Kanal für das Einreichen-Panel und die Rechte des Bots und speichere die Einstellungen erneut.",
         outbox_kind::ANNOUNCE | outbox_kind::VOTE_CLOSE => "Prüfe den Ankündigungskanal und die Rechte des Bots. Die Nachricht wird nicht nachgeholt.",

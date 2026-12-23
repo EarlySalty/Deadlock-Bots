@@ -79,7 +79,7 @@ const CLIP_DUE: &str = "(c.state IN ('withdrawn', 'erased') OR (
 pub struct Deletion {
     tx: Transaction<'static, Postgres>,
     pub path: Option<String>,
-    pub reopened: Vec<(i64, i64)>,
+    pub projects: Vec<(i64, i64)>,
 }
 
 impl Deletion {
@@ -146,8 +146,8 @@ pub async fn begin_clip_deletion(
         .execute(&mut *tx)
         .await?;
     }
-    let reopened = projects::clip_deleted(&mut tx, &project_ids).await?;
-    Ok(Some(Deletion { tx, path, reopened }))
+    let projects = projects::clip_deleted(&mut tx, &project_ids).await?;
+    Ok(Some(Deletion { tx, path, projects }))
 }
 
 pub async fn begin_final_deletion(
@@ -183,7 +183,7 @@ pub async fn begin_final_deletion(
     Ok(Some(Deletion {
         tx,
         path: Some(path),
-        reopened: Vec::new(),
+        projects: Vec::new(),
     }))
 }
 

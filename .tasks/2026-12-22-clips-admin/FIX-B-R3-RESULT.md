@@ -47,11 +47,13 @@ in the same transaction. Commits `577715d41`, `e9a29f3fd`, `9c124e86f` and one t
 
 ## Open points
 
-1. Closed after this report: deleting a clip now reopens every completed project that held it and has no active video,
-   in the same transaction as the deletion. The old cut is refused, the project page says why it is open again, and
-   projects with an active video keep the existing block. Contract test:
-   `deleting_a_clip_reopens_completed_projects_without_a_video_contract`. The server cannot look inside an uploaded
-   file, so after completing again it trusts that the cutter used the new package.
+1. Closed after this report: deleting a clip is recorded for every open or completed project that held it, raises the
+   project revision and sends the event. Completed projects without an active video reopen. `complete` refuses until a
+   package without the deleted clip was loaded, and a package that was already loading during the deletion does not
+   count. Contract tests: `deleting_a_clip_reopens_completed_projects_without_a_video_contract`,
+   `deleting_a_clip_of_an_open_project_requires_a_new_package_contract`,
+   `a_clip_deleted_under_a_private_video_requires_a_recut_after_reopening_contract`. The server cannot look inside an
+   uploaded file, so it trusts that the cutter used the new package.
 2. Deploy order: the confirm text says the private video is deleted on YouTube. `cleanup_step` counts a 404 from the
    Twitch bot as cleaned. Upload and delete endpoints both exist only on unmerged branches of Deadlock-Twitch-Bot
    (`clips/ccs-stage2`, `feat/ccs-rebuild`); they have to go live together.
