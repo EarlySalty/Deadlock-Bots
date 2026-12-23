@@ -129,6 +129,10 @@ pub async fn stage_upload(
     tokio::fs::rename(&finished.path, dir.join(format!("media.{}", finished.ext))).await
 }
 
+fn output_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.is_empty())
+}
+
 async fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
     command
         .stdin(Stdio::null())
@@ -143,13 +147,8 @@ async fn run(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
         Ok(output.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(stderr
-            .lines()
-            .last()
-            .unwrap_or("failed")
-            .chars()
-            .take(300)
-            .collect())
+        let last = output_lines(&stderr).next_back().unwrap_or("failed");
+        Err(last.chars().take(300).collect())
     }
 }
 
@@ -322,13 +321,11 @@ fn source_title(raw: &str) -> Option<String> {
 
 fn read_download(raw: &[u8]) -> Downloaded {
     let text = String::from_utf8_lossy(raw);
-    Downloaded {
-        title: text
-            .lines()
-            .find_map(|line| line.strip_prefix(TITLE_LINE))
-            .and_then(source_title),
-        too_large: text.lines().any(|line| line.starts_with(TOO_LARGE_LINE)),
-    }
+    let title = output_lines(&text)
+        .find_map(|line| line.strip_prefix(TITLE_LINE))
+        .and_then(source_title);
+    let too_large = output_lines(&text).any(|line| line.starts_with(TOO_LARGE_LINE));
+    Downloaded { title, too_large }
 }
 
 fn missing_file_reason(too_large: bool) -> &'static str {
@@ -583,14 +580,24 @@ mod tests {
 
     #[test]
     fn a_size_skip_is_told_apart_from_a_missing_file() {
-        let skipped = read_download(
-            b"[info] t: Downloading 1 format(s): v+a\n[download] File is larger than max-filesize (55154 bytes > 1000 bytes). Aborting.\n",
-        );
-        assert!(skipped.too_large);
-        assert_eq!(skipped.title, None);
-        assert_eq!(missing_file_reason(skipped.too_large), "too_large");
+        let skipped: [&[u8]; 4] = [
+            b"[info] t: Downloading 1 format(s): c\n\r[download] File is larger than max-filesize (77282 bytes > 1000 bytes). Aborting.\n",
+            b"[info] t: Downloading 1 format(s): v+a\n\r[download] File is larger than max-filesize (48247 bytes > 1000 bytes). Aborting.\n\r[download] File is larger than max-filesize (27633 bytes > 1000 bytes). Aborting.\n",
+            b"[info] t: Downloading 1 format(s): v+a\n\r[download] File is larger than max-filesize (48247 bytes > 40000 bytes). Aborting.\n[download] Destination: dl/media.fa.m4a\n[download] Download completed\n",
+            b"[info] t: Downloading 1 format(s): v+a\n[download] Destination: dl/media.fv.mp4\n[download] Download completed\n\r[download] File is larger than max-filesize (492448 bytes > 100000 bytes). Aborting.\n",
+        ];
+        for raw in skipped {
+            let skipped = read_download(raw);
+            assert!(skipped.too_large);
+            assert_eq!(skipped.title, None);
+            assert_eq!(missing_file_reason(skipped.too_large), "too_large");
+        }
+        assert!(!is_final_output("media.fa.m4a"));
+        assert!(!is_final_output("media.fv.mp4"));
 
-        let done = read_download(b"[download] Download completed\nddc-title=Test titel\n");
+        let done = read_download(
+            b"[info] t: Downloading 1 format(s): c\n[download] Destination: dl/media.mp4\n[download] Download completed\nddc-title=Test titel\n",
+        );
         assert!(!done.too_large);
         assert_eq!(done.title.as_deref(), Some("Test titel"));
         assert_eq!(missing_file_reason(done.too_large), "file_missing");
