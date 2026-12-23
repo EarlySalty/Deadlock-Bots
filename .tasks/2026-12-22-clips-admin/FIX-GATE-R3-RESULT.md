@@ -49,7 +49,7 @@ Server side: `R/page_data.rs` reads server stats, clip counts, scrim overview an
 
 ## Class S: header shows the true state
 
-Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in `R`. 8 members (7 fixed, 1 exempt).
+Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in `R`. 10 members (9 fixed, 1 exempt).
 
 | Member | State |
 |---|---|
@@ -59,13 +59,13 @@ Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in
 | logout link hidden by script at load | fixed: removed |
 | `applyAuthHeader` | fixed: hrefs only from the answer, label fallback "Unbekannt" |
 | `ensureAuth().catch` | fixed: only 401 or an agent refusal changes the header |
-| `syncAgentHeader` | exempt: runs only after a real agent refusal, shows one link |
+| `showAgentHeaderMessage` (called by `syncAgentHeader`) | exempt: runs only after a real agent refusal, shows one link |
 
 Placeholder replacement is single-pass, so inserted values are never replaced again. LOW finding (code comment in `R/web.rs`) removed.
 
 ## Sweep and twins
 
-Searches run over the whole branch (`git diff origin/main...HEAD` plus this change): `runNow(`, `startLoads(`, `{{NAME}}`, `.replace("{{`. No member beyond the tables above.
+Searches run over the added lines of the whole branch (`git diff origin/main...HEAD`, limited to `D` and `R`): `runNow(` 8 lines, `startLoads(` 2, `{{NAME}}` 13, `.replace("{{` 0. No member beyond the tables above.
 
 Outside this page: `service/static/activity_stats.html` and `agent_access/login.html` hold no placeholders and no session header. No other crate replaces `{{...}}` in HTML. No follow-up from this sweep.
 
@@ -96,6 +96,8 @@ Preview browser (measurements in iframes plus screenshots: member 390 px, agent 
 | `/api/auth/me` past its 30 s timeout | header unchanged |
 | one part missing, and all four missing | other parts visible at once, the missing one shows a German message |
 | refresh after first view, and refresh with three sources failing | values stay, the failed ones are marked as old |
+
+UI test only (JSDOM): two failures in a row leave one mark each; after a passing failure, a refused read or a first read that failed, the next successful refresh brings fresh values without marks.
 
 Gate ledger: both findings already have lines from round 2, none added.
 

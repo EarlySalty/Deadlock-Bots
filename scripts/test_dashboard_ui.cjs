@@ -357,9 +357,46 @@ async function checkFailedRefresh() {
             assert.equal(counts(), 0, 'a refused read removes the delivered counts');
             assert.match(list(), /Nicht geprüft: Clips, Scrims, Zweitgehirn/);
         }
+        const refresh = () => refreshBoth(page);
+        const marks = () => [document.querySelectorAll('#clips-counts .stale-hint').length, (list().match(/Clips: Aktualisieren fehlgeschlagen/g) || []).length];
+        await refresh();
+        if (status === 'failing') assert.deepEqual(marks(), [1, 1], 'two passing failures leave one mark each');
+        page[status].clear();
+        await refresh();
+        assertRecovered(page, status);
         assert.deepEqual(page.errors, []);
         page.dom.window.close();
     }
+    const data = fullPageData();
+    delete data.clips;
+    const page = openDelivered({data, failing:[PART_PATHS.clips]});
+    const {document} = page.dom.window;
+    await wait(60);
+    document.querySelector('.tab-btn[data-tab="clips"]').click();
+    await wait(60);
+    assert.equal(document.querySelectorAll('#clips-counts dd').length, 0, 'no counts without any successful read');
+    assert.match(document.getElementById('clips-counts').textContent, /konnte nicht geladen werden/);
+    page.failing.clear();
+    await refreshBoth(page);
+    assertRecovered(page, 'missing part');
+    assert.deepEqual(page.errors, []);
+    page.dom.window.close();
+}
+async function refreshBoth(page) {
+    const {document} = page.dom.window;
+    for (const [tab, button] of [['overview', 'server-stats-refresh'], ['clips', 'clips-refresh']]) {
+        document.querySelector('.tab-btn[data-tab="'+tab+'"]').click();
+        await wait(30);
+        document.getElementById(button).click();
+        await wait(60);
+    }
+}
+function assertRecovered(page, label) {
+    const {document} = page.dom.window;
+    assert.equal(document.querySelectorAll('#clips-counts dd').length, 4, label+': the counts come back');
+    assert.equal(document.querySelectorAll('#clips-counts > *:not(dl)').length, 0, label+': no old note stays beside the counts');
+    assert.doesNotMatch(document.getElementById('attention-list').textContent, /Aktualisieren fehlgeschlagen|Nicht geprüft|Wird geprüft/, label);
+    assert.ok(document.querySelectorAll('#attention-list a').length, label+': the rows come back');
 }
 function loadPage(mode = 'ok', hang = null) {
     const page = {mode, errors:[], timers:new Map(), charts:[], aborts:[], held:[], hang, hold:null};
