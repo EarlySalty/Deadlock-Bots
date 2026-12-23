@@ -2651,7 +2651,7 @@
     <div class="tab-panel" data-tab="betrieb">
         <div id="operating-config-cards"></div>
     </div>
-    <div class="tab-panel active" data-tab="overview">
+    <div class="tab-panel" data-tab="overview">
         <section>
             <div class="section-header">
                 <h2>Was braucht mich jetzt?</h2>
@@ -3209,6 +3209,7 @@
             <div class="audit-status">
                 <span id="audit-summary"></span>
                 <span id="audit-noise-hint" class="audit-noise"></span>
+                <button type="submit" form="audit-filters" class="reload audit-hidden" id="audit-retry">Neu laden</button>
             </div>
 
             <div class="audit-table-card">
@@ -3255,22 +3256,22 @@
                 </div>
                 <div class="brain-knowledge-status" aria-labelledby="brain-knowledge-heading">
                     <h4 id="brain-knowledge-heading">Öffentliches Antwortwissen</h4>
-                    <p id="brain-knowledge-summary" role="status">Der Prüfstand des Wissens erscheint, sobald er bereit ist.</p>
-                    <section aria-labelledby="brain-game-heading"><h5 id="brain-game-heading">Spielwissen</h5><p id="brain-game-summary" role="status">Die Angaben zum Spielwissen erscheinen, sobald sie bereit sind.</p><div id="brain-game-sources"></div></section>
+                    <p id="brain-knowledge-summary" role="status"></p>
+                    <section aria-labelledby="brain-game-heading"><h5 id="brain-game-heading">Spielwissen</h5><p id="brain-game-summary" role="status"></p><div id="brain-game-sources"></div></section>
                     <details><summary>Quellen, Prüfstand und offene Lücken</summary>
                         <p id="brain-knowledge-stamp"></p>
                         <div id="brain-knowledge-repositories"></div>
                         <ul id="brain-knowledge-gaps"></ul>
                     </details>
                 </div>
-                <details class="brain-map-data"><summary>Quellenstand und Abdeckung</summary><p class="voice-meta" id="brain-map-summary">Der Quellenstand erscheint zusammen mit der Wissenskarte.</p></details>
+                <details class="brain-map-data"><summary>Quellenstand und Abdeckung</summary><p class="voice-meta" id="brain-map-summary"></p></details>
                 <div class="brain-map-controls">
                     <label for="brain-map-search">Wissen durchsuchen<input id="brain-map-search" type="search" placeholder="Suche nach Held, Item, Patch, FAQ oder Projekt" autocomplete="off"></label>
                     <label for="brain-map-filter">Fokus<select id="brain-map-filter"><option value="documents">Wissensdokumente</option><option value="all">Alles</option><option value="discord">Discord und Concierge</option><option value="code">Code und technische Belege</option></select></label>
                     <button type="button" id="brain-map-semantic-search">Suchen</button>
                     <button type="button" class="reload" id="brain-map-reload">Karte neu laden</button>
                 </div>
-                <p id="brain-map-status" role="status" aria-live="polite">Die Wissenskarte erscheint, sobald sie bereit ist.</p>
+                <p id="brain-map-status" role="status" aria-live="polite"></p>
                 <div id="brain-map-error" role="alert" hidden></div>
                 <div class="brain-map-layout" id="brain-map-layout" hidden>
                     <div class="brain-map-results-panel"><div id="brain-map-retrieval-results" class="brain-retrieval-results" hidden aria-label="Suchergebnisse"></div><p id="brain-map-count" role="status" aria-live="polite"></p><div class="brain-map-results" id="brain-map-results" role="group" aria-label="Treffer auf der Karte"></div><button type="button" id="brain-map-more" hidden>Weitere Treffer</button></div>
@@ -3399,6 +3400,7 @@
       </div>
       <button class="reload" id="insights-refreshInsights">Neu laden</button>
   </div>
+  <p class="voice-meta stale-hint" id="insights-stale" role="status" hidden></p>
   <section id="insights-original-insights"><h2>Zahlen von Discord</h2>
     <div id="insights-importStatus" class="insights-import-status" aria-live="polite"></div>
     <p class="hint">Der Verlauf zeigt die Werte, die Discord selbst liefert.</p>
@@ -3609,8 +3611,7 @@
     // Canvas erbt keine CSS-Textfarben. Jede Instanz bekommt daher ihr vollständiges
     // dunkles Theme, unabhängig von Browserpräferenz und globalen Chart.js-Defaults.
     const CHART_LIBRARY_URL = '/assets/chart-4.4.6.umd.min.js';
-    const CHART_LIBRARY_TIMEOUT_MS = 15000;
-    const chartSlots = new Map();
+        const chartSlots = new Map();
     let chartLibrary = null;
     let chartLibraryFailed = false;
 
@@ -3626,7 +3627,7 @@
                 chartLibraryFailed = true;
                 reject(new Error('chart library'));
             };
-            const timer = setTimeout(fail, CHART_LIBRARY_TIMEOUT_MS);
+            const timer = setTimeout(fail, PART_LIMIT_MS);
             script.src = CHART_LIBRARY_URL;
             script.onload = () => {
                 if (!window.Chart) return fail();
@@ -3932,6 +3933,22 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     const AGENT_EXIT_URL = 'https://deutsche-deadlock-community.de/agent-login';
     const REQUEST_TIMEOUT_MS = 30000;
+    const PART_LIMIT_MS = 8000;
+    let openingSignal = null;
+
+    function readSignal() {
+        return openingSignal || AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    }
+
+    function withSignal(signal, work) {
+        const before = openingSignal;
+        openingSignal = signal || null;
+        try {
+            return work();
+        } finally {
+            openingSignal = before;
+        }
+    }
     const activePollers = [];
     const agentFailures = new Map();
     const agentRetryTimers = new Map();
@@ -4253,6 +4270,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                     delayMs = baseMs;
                 }
                 poller.schedule();
+                return error;
             },
             runNow() {
                 return poller.tick(true);
@@ -4347,7 +4365,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
         if (!isRead) await ensureAuth();
-        const signal = options.signal || (isRead ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined);
+        const signal = options.signal || (isRead ? readSignal() : undefined);
         const response = await fetch(url, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
@@ -6835,7 +6853,10 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         });
     }
     if (heroRefreshBtn) {
-        heroRefreshBtn.addEventListener('click', () => loadDeadlockHeroes());
+        heroRefreshBtn.addEventListener('click', () => {
+            loadDeadlockHeroes();
+            if (reactionRolesLoadError) loadReactionRoles();
+        });
     }
     if (heroNewBtn) {
         heroNewBtn.addEventListener('click', (ev) => {
@@ -7431,15 +7452,14 @@ function attentionNote(text, failed) {
     return item;
 }
 
-function renderAttention(found, failed, pending, outdated = []) {
+function renderAttention(found, failed, outdated = []) {
     const nodes = found.filter(entry => entry.count > 0).map(attentionItem);
     if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
-    if (pending.length) nodes.push(attentionNote(`Noch nicht geprüft: ${pending.join(', ')}.`, false));
     if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
     nodes.push(...outdated.map(text => attentionNote(text, false)));
     document.getElementById('attention-list').replaceChildren(...nodes);
     if (outdated.length) return;
-    const unchecked = failed.length + pending.length;
+    const unchecked = failed.length;
     document.getElementById('attention-updated').textContent = unchecked === ATTENTION_SOURCES.length ? '' : `Stand ${formatClock()} Uhr`;
 }
 
@@ -7470,7 +7490,7 @@ function settleAttention(results) {
             failed.push(source.name);
         }
     });
-    renderAttention(found, failed, [], outdated);
+    renderAttention(found, failed, outdated);
 }
 
 let attentionSequence = 0;
@@ -8931,6 +8951,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 empty.classList.toggle('audit-hidden', total !== 0);
                 more.classList.toggle('audit-hidden', loaded >= total);
                 keptStands.set('audit-log', formatClock());
+                document.getElementById('audit-retry').classList.add('audit-hidden');
             } catch (error) {
                 if (sequence !== auditSequence) return;
                 if (keep) ({ offset, loaded, total } = shown);
@@ -8943,6 +8964,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 summary.textContent = hint || (error && error.isAgentRejection
                     ? error.message
                     : `Das Protokoll konnte nicht geladen werden: ${error.message}`);
+                document.getElementById('audit-retry').classList.remove('audit-hidden');
                 handleLoadError('/api/audit-log', error, () => load(keep || offset === 0, keep));
             } finally {
                 if (sequence === auditSequence) more.disabled = false;
@@ -9128,13 +9150,14 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                 renderReasons(data.top_reasons);
                 statusEl.textContent = `Stand ${formatClock()} Uhr`;
                 keptStands.set('brain-overview', formatClock());
+                return true;
             } catch (error) {
                 if (sequence !== overviewSequence) return;
                 const hint = keptStandHint('brain-overview', error);
                 if (hint) {
                     statusEl.textContent = hint;
                     handleLoadError('/api/brain/overview', error, loadOverview);
-                    return;
+                    return false;
                 }
                 keptStands.delete('brain-overview');
                 document.getElementById('brain-ledger-empty').classList.add('audit-hidden');
@@ -9155,6 +9178,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
                     : `<tr><td colspan="7" class="status-error">Die Entscheidungen konnten nicht geladen werden: ${msg}</td></tr>`;
                 document.getElementById('brain-reasons').innerHTML = '';
                 handleLoadError('/api/brain/overview', error, loadOverview);
+                return false;
             }
         }
 
@@ -9193,7 +9217,7 @@ function renderChart(id, config) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { credentials: "same-origin", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }).catch(rethrowFetchError);
+  const res = await fetch(url, { credentials: "same-origin", signal: readSignal() }).catch(rethrowFetchError);
   const rejection = await readAgentRejection(res);
   if (rejection) throw rejection;
   if (res.status === 401) {
@@ -9806,6 +9830,7 @@ document.getElementById('insights-importMetric').addEventListener('change',rende
 const memberTotalBasisDefault = document.getElementById("insights-memberTotalBasis").textContent;
 const tenureBasisDefault = document.getElementById("insights-tenureBasis").textContent;
 let insightsSequence = 0;
+let insightsShown = '';
 const insightsRefreshButton = document.getElementById("insights-refreshInsights");
 function loadAll() {
   return whileBusy(insightsRefreshButton, loadAllRun);
@@ -9814,9 +9839,11 @@ async function loadAllRun() {
   const sequence = ++insightsSequence;
   const interval = document.getElementById("insights-interval").value;
   document.querySelector('.insights-panel').classList.add("loading");
-  document.getElementById('insights-importedEmpty').hidden = true;
+  const stale = document.getElementById('insights-stale');
+  let query = '';
   try {
-    const query = qs();
+    query = String(qs());
+    if (insightsShown !== query) keptStands.delete('insights');
     const [overview, growth, activation, retention, engagement, audience, invites] = await loadTogether([
       fetchJson(`/api/insights/overview?${query}`),
       fetchJson(`/api/insights/growth?${query}`),
@@ -9828,6 +9855,7 @@ async function loadAllRun() {
     ]);
     if (sequence !== insightsSequence) return;
     clearAgentRejection('/api/insights');
+    stale.hidden = true;
     renderKpis(overview);
     renderImportedKinds(overview);
     renderDiscordImports(overview);
@@ -9837,9 +9865,17 @@ async function loadAllRun() {
     renderEngagement(engagement, interval);
     renderAudience(audience);
     renderInvites(invites);
+    insightsShown = query;
+    keptStands.set('insights', formatClock());
   } catch (err) {
     if (sequence !== insightsSequence) return;
     handleLoadError('/api/insights', err, loadAll);
+    const hint = query ? keptStandHint('insights', err) : '';
+    stale.textContent = hint;
+    stale.hidden = !hint;
+    if (hint) return;
+    keptStands.delete('insights');
+    insightsShown = '';
     Object.values(charts).forEach(chart => chart.destroy());
     for (const key of Object.keys(charts)) delete charts[key];
     importedRows = [];
@@ -9910,58 +9946,97 @@ insightsRefreshButton.addEventListener("click", loadAll);
         const tabStatus = document.getElementById('tab-status');
         const firstViews = new Map();
         const completeViews = new Set();
-        let shown = 'overview';
+        const openedViews = new Set();
+        let shown = null;
         let switchToken = 0;
+        let firstParts = {};
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
             document.addEventListener('DOMContentLoaded', resolve, { once: true });
-            setTimeout(resolve, REQUEST_TIMEOUT_MS);
+            setTimeout(resolve, PART_LIMIT_MS);
         });
         const buttonFor = target => buttons.find(item => item.dataset.tab === target);
         const panelFor = target => panels.find(item => item.dataset.tab === target);
-        function loadSettings() {
+        function loadSettings(signal) {
             return scriptsReady.then(() => {
-                if (window.loadOperatingConfig) return window.loadOperatingConfig();
-                document.getElementById('operating-config-cards').textContent = 'Die Einstellungen konnten nicht geladen werden. Bitte die Seite neu laden.';
-                return null;
-            });
-        }
-        function startBrainMap() {
-            scriptsReady.then(() => {
-                if (!window.loadVisualBrain) {
-                    document.getElementById('brain-map-status').textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
-                } else if (shown === 'brain') {
-                    window.loadVisualBrain();
+                const cards = document.getElementById('operating-config-cards');
+                if (!window.loadOperatingConfig) {
+                    cards.textContent = 'Die Einstellungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+                    cards.dataset.failed = 'script';
+                    throw new Error('operating-config');
                 }
+                if (cards.dataset.failed) {
+                    cards.replaceChildren();
+                    delete cards.dataset.failed;
+                }
+                return withSignal(signal, () => window.loadOperatingConfig());
             });
         }
-        function startLoads(target) {
-            if (target === 'overview') return [attentionPoller.runNow(), serverStatsFirst];
+        function loadBrainMap(signal, force) {
+            return scriptsReady.then(() => {
+                if (window.loadVisualBrain) return withSignal(signal, () => window.loadVisualBrain(force));
+                for (const id of ['brain-map-status', 'brain-knowledge-summary']) {
+                    document.getElementById(id).textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
+                }
+                throw new Error('visual-brain');
+            });
+        }
+        function startLoads(target, signal) {
+            const part = (name, again) => firstParts[name]?.() || again();
+            const serverStats = () => signal ? part('serverStats', () => serverStatsPoller.runNow()) : serverStatsFirst;
+            const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
+            if (target === 'overview') return [attentionPoller.runNow(), serverStats()];
             if (target === 'clips') return [clipsPoller.runNow()];
-            if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStatsFirst];
-            if (target === 'insights') return [window.loadInsights?.(), serverStatsFirst, userRetentionFirst, leaveSurveysFirst];
+            if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStats()];
+            if (target === 'insights') return [window.loadInsights?.(), serverLink(), part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
             if (target === 'entwicklung') return [window.loadRepoActivity?.()];
             if (target === 'deadlock') return [loadDeadlockHeroes(), loadReactionRoles()];
             if (target === 'scrims') return [loadScrims()];
             if (target === 'audit') return [window.loadAuditLog?.()];
-            if (target === 'betrieb') return [loadSettings()];
-            if (target === 'brain') return [window.loadBrain?.()];
+            if (target === 'betrieb') return [loadSettings(signal)];
+            if (target === 'brain') return [part('brain', () => window.loadBrain?.()), loadBrainMap(signal, openedViews.has(target))];
             return [];
         }
         function refresh(target) {
-            startLoads(target);
-            if (target === 'overview') serverStatsPoller.runNow();
-            if (target === 'activity') serverStatsPoller.runNow();
+            if (target === 'overview') {
+                attentionPoller.runNow();
+                serverStatsPoller.runNow();
+                return;
+            }
+            if (target === 'activity') {
+                loadVoiceHistory();
+                loadCoNetwork();
+                serverStatsPoller.runNow();
+                return;
+            }
             if (target === 'insights') {
+                window.loadInsights?.();
                 serverStatsPoller.runNow();
                 userRetentionPoller.runNow();
                 leaveSurveysPoller.runNow();
+                return;
             }
+            if (target === 'scrims') {
+                loadScrims();
+                return;
+            }
+            if (target === 'brain') {
+                window.loadBrain?.();
+                loadBrainMap(null, false).catch(() => {});
+                return;
+            }
+            for (const run of startLoads(target)) run?.catch(() => {});
         }
         async function loadFirstView(target) {
-            await Promise.allSettled(startLoads(target));
-            await drawCharts(panelFor(target));
-            completeViews.add(target);
+            const signal = AbortSignal.timeout(PART_LIMIT_MS);
+            const panel = panelFor(target);
+            if (panel.querySelector('canvas')) loadChartLibrary().catch(() => {});
+            const loads = withSignal(signal, () => startLoads(target, signal));
+            const results = await Promise.allSettled(loads);
+            await drawCharts(panel);
+            const late = signal.aborted || loads.some(run => lateRuns.has(run)) || results.some(result => result.status === 'rejected');
+            if (late) firstViews.delete(target);
+            else completeViews.add(target);
         }
         function firstView(target) {
             if (!firstViews.has(target)) firstViews.set(target, loadFirstView(target));
@@ -9984,11 +10059,9 @@ insightsRefreshButton.addEventListener("click", loadAll);
             if (mobileCurrent) mobileCurrent.textContent = button.textContent;
             document.title = button.textContent + ' · Discord-Verwaltung';
             shown = target;
+            openedViews.add(target);
             if (draw) drawCharts(panel);
-            if (target === 'brain') startBrainMap();
-            if (target === 'insights' && !serverLinkKnown) {
-                serverStatsFirst.then(() => { if (!serverLinkKnown) serverStatsPoller.runNow(); });
-            }
+            if (target === 'brain') window.drawVisualBrain?.();
         }
         function activate(target, updateHash = true, fresh = true) {
             if (!buttonFor(target)) target = 'overview';
@@ -9999,7 +10072,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             const token = ++switchToken;
             if (target === shown) {
                 announce(null);
-                if (updateHash && completeViews.has(target)) refresh(target);
+                if (updateHash && openedViews.has(target)) refresh(target);
                 drawCharts(panelFor(target));
                 return;
             }
@@ -10018,8 +10091,10 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         function boot(target, delivered) {
             for (const name of delivered.complete) completeViews.add(name);
-            for (const name of delivered.seeded) firstView(name);
-            if (!completeViews.has('overview')) firstView('overview');
+            firstParts = delivered.parts;
+            for (const name of delivered.preload) firstView(name);
+            if (completeViews.has('overview')) show('overview');
+            else firstView('overview');
             document.title = buttonFor('overview').textContent + ' · Discord-Verwaltung';
             activate(target, false, false);
         }
@@ -10047,10 +10122,26 @@ insightsRefreshButton.addEventListener("click", loadAll);
     clipsPoller.schedule();
     const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
     voiceHistoryPoller.schedule();
+    const bootSignal = AbortSignal.timeout(PART_LIMIT_MS);
+    const lateRuns = new WeakSet();
+    function bootPart(start) {
+        let failed = false;
+        const run = Promise.resolve(withSignal(bootSignal, start)).then(result => {
+            failed = bootSignal.aborted || result === false || Boolean(result?.message);
+            if (bootSignal.aborted) lateRuns.add(run);
+            return result;
+        }, error => {
+            failed = true;
+            throw error;
+        });
+        return () => failed ? null : run;
+    }
     const userRetentionPoller = createPoller(loadUserRetention, 60000);
-    const userRetentionFirst = userRetentionPoller.runNow();
     const leaveSurveysPoller = createPoller(loadLeaveSurveys, 60000);
-    const leaveSurveysFirst = leaveSurveysPoller.runNow();
+    const bootParts = {
+        userRetention: bootPart(() => userRetentionPoller.runNow()),
+        leaveSurveys: bootPart(() => leaveSurveysPoller.runNow()),
+    };
     const coNetworkPoller = createPoller(loadCoNetwork, 120000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/co-player-network'));
     coNetworkPoller.schedule();
     clearReactionRoleForm();
@@ -10076,7 +10167,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
         const data = readPageData();
         const panel = name => document.querySelector(`.tab-panel[data-tab="${name}"]`);
         const complete = new Set();
-        const seeded = new Set();
+        const preload = [];
         if (data.clips) {
             showClipCounts(data.clips);
             panel('clips').classList.add('ready');
@@ -10085,29 +10176,26 @@ insightsRefreshButton.addEventListener("click", loadAll);
         if (data.scrims && data.scrim_defaults) {
             seededScrims = [data.scrims, data.scrim_defaults];
             seededScrimRuntime = data.scrim_runtime || null;
-            seeded.add('scrims');
+            preload.push('scrims');
         }
-        if (data.brain) {
-            seededBrain = data.brain;
-            seeded.add('brain');
-        }
+        if (data.brain) seededBrain = data.brain;
         seededServerStats = data.server_stats || null;
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
-        renderAttention(known.flatMap(source => keepAttention(source, source.items(data[source.seed]))), [], missing);
-        if (data.server_stats) {
-            serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
-        } else {
-            serverStatsSummary.textContent = 'Die Kennzahlen liegen noch nicht vor.';
-        }
+        const items = known.flatMap(source => keepAttention(source, source.items(data[source.seed])));
+        if (!missing.length) renderAttention(items, []);
+        if (data.server_stats) serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         panel('overview').classList.add('ready');
         if (data.server_stats && !missing.length) complete.add('overview');
-        return { complete, seeded };
+        return { complete, preload };
     }
 
     const delivered = renderPageData();
     const serverStatsPoller = createPoller(loadServerStats, 60000);
-    const serverStatsFirst = serverStatsPoller.runNow();
+    bootParts.serverStats = bootPart(() => serverStatsPoller.runNow());
+    const serverStatsFirst = bootParts.serverStats();
+    if (seededBrain) bootParts.brain = bootPart(() => window.loadBrain());
+    delivered.parts = bootParts;
 
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {

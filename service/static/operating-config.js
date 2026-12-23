@@ -94,16 +94,17 @@
         .settings-diff code {font-size:.8125rem;white-space:pre-wrap;color:var(--brass-bright);}
         .settings-empty {padding:1rem 0;color:var(--muted);}
         .settings-field[hidden],.settings-group[hidden] {display:none!important;}
+        .settings-unloaded :is(.settings-tools, fieldset, .settings-diff, .settings-hint, [type=submit], .settings-draft) {display:none!important;}
         @media(max-width:720px){.settings-actions{position:static}.settings-tools{align-items:stretch;flex-direction:column}}
         `;
         document.head.append(node);
     }
     function mount(definition) {
         const root = document.getElementById('operating-config-cards');
-        const card = element('section', undefined, 'card settings-service');
+        const card = element('section', undefined, 'card settings-service settings-unloaded');
         card.dataset.service = definition.key;
         const heading = element('div', undefined, 'settings-header');
-        const count = element('span', `Die Einstellungen für ${definition.title} erscheinen, sobald sie bereit sind.`, 'settings-count');
+        const count = element('span', '', 'settings-count');
         heading.append(element('h2', definition.title), count);
         const status = element('div', undefined, 'settings-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
         const error = element('p', undefined, 'settings-error'); error.setAttribute('role', 'alert');
@@ -120,7 +121,7 @@
         const actions = element('div', undefined, 'settings-actions');
         const submit = element('button', 'Änderungen speichern'); submit.type = 'submit'; submit.disabled = true;
         const reload = button('Stand neu laden', () => { void load(true); });
-        const draftStatus = element('span', 'Keine ungespeicherten Änderungen', 'settings-count');
+        const draftStatus = element('span', 'Keine ungespeicherten Änderungen', 'settings-count settings-draft');
         actions.append(submit, reload, draftStatus);
         form.append(tools, fieldset, empty, diff, element('p', 'Speichern ändert die Betriebsdatei, startet aber keinen Dienst neu. „Dienststandard“ entfernt deinen eigenen Wert. Ob ein Dienst den gespeicherten Stand schon nutzt, steht oben.', 'settings-hint'), actions);
         card.append(heading, status, error, form); root.append(card);
@@ -189,7 +190,7 @@
                 if (typeof item.service !== 'string' || !['unknown', 'restart_required', 'current'].includes(item.state)) throw new Error('Ungültiger Dienststatus. Dein vorhandener Entwurf bleibt erhalten.');
                 return { name: item.service === 'steam-bot' ? 'Steam-Bot' : item.service.replace('steam-core-', 'Steam-Konto '), restart_required: item.state === 'unknown' ? null : item.state === 'restart_required' };
             });
-            state.loaded = data; state.entries = new Map(); state.groups = []; fieldset.replaceChildren();
+            state.loaded = data; state.entries = new Map(); state.groups = []; fieldset.replaceChildren(); card.classList.remove('settings-unloaded');
             const editable = data.catalog.fields.filter(field => field.writable).length;
             count.textContent = `${editable} änderbar · ${data.catalog.fields.length - editable} geschützt`;
             status.replaceChildren(...services.map(item => element('span', `${item.name}: ${item.restart_required === null ? 'Laufender Stand unbekannt' : item.restart_required ? 'Gespeichert, Neustart noch ausstehend' : 'Gespeicherter Stand ist aktiv'}`)));
@@ -241,16 +242,17 @@
             draft();
         }
         function discard() {
-            state.loaded = null; state.entries = new Map(); state.groups = []; state.dirty = false;
+            state.loaded = null; state.entries = new Map(); state.groups = []; state.dirty = false; card.classList.add('settings-unloaded');
             fieldset.replaceChildren(); status.replaceChildren(); diffList.replaceChildren(); diffTitle.textContent = ''; diff.hidden = true;
             draftStatus.textContent = 'Keine ungespeicherten Änderungen'; reload.textContent = 'Stand neu laden'; submit.disabled = true;
         }
         async function load(confirmDiscard, keepDraft = false) {
             if (state.busy || (confirmDiscard && state.dirty && !window.confirm('Ungespeicherte Änderungen wirklich verwerfen und den aktuellen Stand laden?'))) return;
-            busy(true); error.textContent = ''; empty.hidden = true;
+            busy(true); if (state.loaded) error.textContent = ''; empty.hidden = true;
             try {
                 const data = await fetchJSON(definition.endpoint, { cache: 'no-store' });
                 if (!(keepDraft && state.dirty)) render(data);
+                error.textContent = '';
             }
             catch (problem) {
                 const code = problem.agentStatus || problem.status;
@@ -280,15 +282,19 @@
             } catch (problem) { error.textContent = `${problem.message || 'Speichern fehlgeschlagen.'} Dein Entwurf bleibt erhalten.`; }
             finally { busy(false); }
         });
-        return { load: () => load(false), dirty: () => state.dirty };
+        let opening = null;
+        function open() {
+            if (state.loaded) return null;
+            opening ||= load(false).finally(() => { opening = null; });
+            return opening;
+        }
+        return { open, dirty: () => state.dirty };
     }
     window.loadOperatingConfig = () => {
         if (!document.getElementById('operating-config-cards')) return; styles();
-        for (const definition of definitions) if (!mounted.has(definition.key)) {
-            const view = mount(definition); mounted.set(definition.key, view); view.first = view.load();
-        }
-        return Promise.allSettled([mounted.get('discord').first]);
+        for (const definition of definitions) if (!mounted.has(definition.key)) mounted.set(definition.key, mount(definition));
+        const views = [...mounted.values()];
+        return Promise.allSettled(views.map(view => view.open()));
     };
     window.addEventListener('beforeunload', event => { if ([...mounted.values()].some(view => view.dirty())) { event.preventDefault(); event.returnValue = ''; } });
-    if (location.hash === '#betrieb') window.loadOperatingConfig();
 })();

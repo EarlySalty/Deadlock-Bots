@@ -22,11 +22,11 @@
     let nodes = new Map();
     let neighbors = new Map();
     let network = null;
+    let drawPending = false;
     let selected = null;
     let pageSize = 60;
     let loading = false;
     let libraryPromise = null;
-    let statusController = null;
     let statusGeneration = 0;
     let retrievalGeneration = 0;
     let mapMode = 'knowledge';
@@ -162,14 +162,14 @@
         if (libraryPromise) return libraryPromise;
         libraryPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            const timer = setTimeout(() => { script.remove(); reject(new Error('Die Graphanzeige lädt zu lange. Bitte erneut versuchen.')); }, 15000);
+            const timer = setTimeout(() => { script.remove(); reject(new Error('Die Graphanzeige lädt zu lange. Bitte erneut versuchen.')); }, PART_LIMIT_MS);
             script.src = '/api/brain/graph-library.js';
             script.onload = () => { clearTimeout(timer); window.vis?.Network ? resolve() : reject(new Error('Die Graphanzeige ist nicht verfügbar.')); };
             script.onerror = async () => {
                 clearTimeout(timer);
                 script.remove();
                 try {
-                    const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin'});
+                    const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin', signal: window.readSignal()});
                     const rejection = await readAgentError(probe, '/api/brain/graph-library.js', () => load(true));
                     if (rejection) {
                         reject(rejection);
@@ -303,6 +303,8 @@
 
     function renderMap() {
         if (!graph || !window.vis?.Network) return;
+        drawPending = !document.querySelector('.tab-panel[data-tab="brain"].active');
+        if (drawPending) return;
         let entries = [];
         let edges = [];
         const sourceGroups = new Map();
@@ -719,13 +721,10 @@
 
     async function loadKnowledgeStatus() {
         const generation=++statusGeneration;
-        statusController?.abort();
         const summary=byId('brain-knowledge-summary'), stamp=byId('brain-knowledge-stamp');
         const repositories=byId('brain-knowledge-repositories'), gaps=byId('brain-knowledge-gaps');
-        const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),10000);
-        statusController=controller;
         try {
-            const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:controller.signal});
+            const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:window.readSignal()});
             if (!response.ok) {
                 const rejection = await readAgentError(response, '/api/brain/knowledge-status', () => loadKnowledgeStatus());
                 if (rejection) throw rejection;
@@ -755,7 +754,6 @@
             }
             if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
         } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte darunter funktioniert unabhängig davon.';} }
-        finally {clearTimeout(timer);}
     }
 
     let loadRun = null;
@@ -769,13 +767,13 @@
     async function loadMap() {
         loading = true;
         const knowledge = loadKnowledgeStatus();
-        ui.error.hidden = true;
-        ui.status.textContent = 'Die Wissenskarte erscheint, sobald sie bereit ist.';
+        if (graph) ui.error.hidden = true;
+        ui.status.textContent = '';
         byId('brain-map-reload').disabled = true;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30000);
+        const signal = window.readSignal();
+        loadLibrary().catch(() => {});
         try {
-            const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal: controller.signal});
+            const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal});
             if (!response.ok) {
                 const rejection = await readAgentError(response, '/api/brain/graph', () => load(true));
                 if (rejection) throw rejection;
@@ -786,6 +784,7 @@
             window.clearAgentRejection?.('/api/brain/graph');
             if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw new Error('Die Wissenskarte enthält noch keine Dokumente.');
             graph = data;
+            ui.error.hidden = true;
             topics = new Map();
             for (const node of data.nodes) { const key = topicKey(node); if (!topics.has(key)) topics.set(key, []); topics.get(key).push(node); }
             nodes = new Map(data.nodes.map(node => [node.id, node]));
@@ -811,10 +810,9 @@
             network = null;
             ui.layout.hidden = true;
             ui.status.textContent = '';
-            ui.error.textContent = error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : failureText(error);
+            ui.error.textContent = error.name === 'TimeoutError' || error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : failureText(error);
             ui.error.hidden = false;
         } finally {
-            clearTimeout(timer);
             loading = false;
             byId('brain-map-reload').disabled = false;
         }
@@ -868,5 +866,5 @@
     window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer=setTimeout(renderMap,120); });
     setMapMode('knowledge');
     window.loadVisualBrain = load;
-    if (document.querySelector('.tab-panel[data-tab="brain"].active')) load();
+    window.drawVisualBrain = () => { if (drawPending) renderMap(); };
 })();

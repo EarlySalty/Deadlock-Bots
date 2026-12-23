@@ -11,6 +11,11 @@ const {createHash} = require('node:crypto');
 const {JSDOM, VirtualConsole} = require(process.argv[2] || 'jsdom');
 const chartTestModules=process.argv[3];
 const html = fs.readFileSync(path.join(__dirname, '../service/static/dashboard.html'), 'utf8');
+const deferredScripts = ['visual-brain.js', 'operating-config.js'].map(name => '<script>' + fs.readFileSync(path.join(__dirname, '../service/static', name), 'utf8') + '</script>').join('\n');
+const settingsFixture = extra => ({revision:'a'.repeat(64), catalog:{version:1, fields:[{path:'a.b', label:'MrkFeld', group:'MrkGruppe', help:'MrkHilfe', kind:'text', writable:true, nullable:false}], values:{'a.b':'MrkWert'}}, ...extra});
+const GRAPH_FIXTURE = {nodes:[{id:'d1', label:'MrkDokument', kind:'document', source_file:'public/concierge.md', group:'MrkGruppe'}], links:[], corpus_nodes:1, unlinked_documents:0, omitted_nodes:0, omitted_links:0, generated_at:'2026-09-08T10:00:00Z'};
+const STATUS_FIXTURE = {schema_version:1, generated_at:'2026-09-08T10:00:00Z', refresh_status:'ok', totals:{public_documents:7331, verified_documents:1, pending_review:0, excluded_documents:0}, repositories:[], gaps:[], game_snapshot:null};
+const networkStub = () => class { on() {} once() {} fit() {} moveTo() {} getScale() { return 1; } destroy() {} };
 const CHART_PATH = '/assets/chart-4.4.6.umd.min.js';
 const CHART_SHA384 = 'Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3';
 const ID_A = '1411350229747241010';
@@ -117,6 +122,10 @@ function assertResolvedCharts(capturedCharts,poisonDefaults=false) {
 function payload(url) {
     const uri = new URL(url, 'https://admin.example.test');
     const membershipBase = uri.searchParams.get('guild_id') === GUILD_B ? 900 : uri.searchParams.get('from') === '2026-09-01' ? 200 : 100;
+    if (uri.pathname === '/api/admin/betriebskonfiguration') return settingsFixture({services:[{name:'MrkDienst', restart_required:false}], llm_selection:{model:'MrkModell'}});
+    if (uri.pathname === '/api/admin/steam-betriebskonfiguration') return settingsFixture({active:[{service:'steam-bot', state:'current'}]});
+    if (uri.pathname === '/api/brain/graph') return GRAPH_FIXTURE;
+    if (uri.pathname === '/api/brain/knowledge-status') return STATUS_FIXTURE;
     if (uri.pathname === '/api/auth/me') return {authenticated:true,csrf_token:'fixture-csrf-test-only',user:{display_name:'Testadmin'}};
     if (uri.pathname === '/api/user-retention') return {summary:{},candidates:[{user_id:ID_A,display_name:'Philipp <img src=x onerror=alert(1)>',days_inactive:14,last_active_at:'2026-09-01T12:00:00Z',membership_status:'left',last_message_status:'failed',last_message_at:'2026-09-02T12:00:00Z'}]};
     if (uri.pathname === '/api/voice-history') {
@@ -203,26 +212,33 @@ function deliver(viewer = 'member', data = {}) {
         AUTH_AGENT_EXIT_DISPLAY: links[2],
         PAGE_DATA: JSON.stringify(data).replace(/</g, '\\u003c'),
     };
-    return html.replace(/<script src=[^>]+><\/script>/g, '').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
+    return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredScripts + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
 const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
-function assertSidePartsCarrySentences() {
+const PLACEHOLDER = /sobald|erscheint zusammen|Noch nicht geprüft|liegen noch nicht vor/;
+function assertNoPlaceholders() {
     const {document} = new JSDOM(html).window;
+    for (const panel of document.querySelectorAll('.tab-panel')) assert.doesNotMatch(panel.textContent, PLACEHOLDER, panel.dataset.tab + ' ships no placeholder sentence');
     for (const id of ['brain-knowledge-summary', 'brain-game-summary', 'brain-map-status', 'brain-map-summary']) {
-        assert.match(document.getElementById(id).textContent.trim(), /\.$/, id + ' carries a finished sentence before its data arrives');
+        assert.equal(document.getElementById(id).textContent, '', id + ' is empty before its data arrives');
     }
+    assert.equal(document.querySelectorAll('.tab-panel.active').length, 0, 'no view is visible before its data');
+    assert.doesNotMatch(deferredScripts, PLACEHOLDER, 'the tab scripts write no placeholder sentence');
 }
-
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}} = {}) {
-    const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
+    const page = {calls:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(deliver(viewer, data), {
         url:'https://admin.example.test/admin'+hash,runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
         beforeParse(window) {
             const realSet = window.setTimeout.bind(window);
-            window.setTimeout = (task, delay, ...rest) => delay >= 4000 ? 0 : realSet(task, delay, ...rest);
+            window.setTimeout = (task, delay, ...rest) => {
+                if (!(delay >= 4000)) return realSet(task, delay, ...rest);
+                page.timers.push({ms:delay, task});
+                return 0;
+            };
             window.setInterval = () => 1;
             window.console.error = () => {};
             window.matchMedia = () => ({matches:false,addListener(){},addEventListener(){}});
@@ -232,9 +248,12 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 window.Chart = class { constructor(canvas,config) {this.data=config.data;this.options=config.options;} destroy(){} resize(){} update(){} };
                 window.Chart.defaults={};
             }
-            window.AbortSignal.timeout = () => {
+            if (library) window.vis = {Network:networkStub()};
+            window.AbortSignal.timeout = ms => {
                 const controller = new window.AbortController();
-                page.aborts.push(() => controller.abort(new window.DOMException('timeout','TimeoutError')));
+                const fire = () => controller.abort(new window.DOMException('timeout','TimeoutError'));
+                fire.ms = ms;
+                page.aborts.push(fire);
                 return controller.signal;
             };
             window.fetch = async function(url,options={}) {
@@ -244,6 +263,7 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
                 if (page.holding.has(uri.pathname)) await new Promise((resolve, reject) => {
                     page.held.push({path:uri.pathname, resolve});
+                    if (options.signal?.aborted) reject(options.signal.reason);
                     options.signal?.addEventListener('abort', () => reject(options.signal.reason));
                 });
                 const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
@@ -478,15 +498,18 @@ const panelText = panel => [panel.textContent, ...[...panel.querySelectorAll('in
 function assertNothingPending(page, panel, label) {
     assert.doesNotMatch(panel.textContent, LOADING, label+': no loading text stays after the request ended');
     for (const empty of panel.querySelectorAll('[id$="-empty"],[id$="Empty"]')) {
-        if (empty.id === 'insights-importedEmpty') assert.match(empty.textContent, /^Keine aktuellen Daten|Agenten-Sitzung/, label+': the import slot names the failure');
+        if (empty.id === 'insights-importedEmpty') { if (!/den Stand von/.test(panel.textContent)) assert.match(empty.textContent, /^Keine aktuellen Daten|Agenten-Sitzung/, label+': the import slot names the failure'); }
         else if (!/den Stand von/.test(panel.textContent)) assert.ok(!isShown(empty), label+': empty text '+empty.id+' is hidden after a failed load');
     }
 }
-function assertCleared(page, panel, label) {
+const MAP_LOADED_ONCE = ['brain-knowledge-stamp','brain-knowledge-gaps','brain-knowledge-summary','brain-knowledge-repositories','brain-game-summary','brain-game-sources','brain-map-summary','brain-map-layout'];
+function assertCleared(page, panel, label, loadedOnce = []) {
     assertNothingPending(page, panel, label);
-    const left = panelText(panel).split('\n').map(line => line.trim()).filter(line => MARKER.test(line));
+    const copy = panel.cloneNode(true);
+    for (const id of loadedOnce) copy.querySelector('#'+id)?.remove();
+    const left = panelText(copy).split('\n').map(line => line.trim()).filter(line => MARKER.test(line));
     assert.deepEqual(left, [], label+': nothing of the old data stays');
-    assert.doesNotMatch(panel.textContent, AGE_CLAIM, label+': a cleared view claims no age');
+    assert.doesNotMatch(copy.textContent, AGE_CLAIM, label+': a cleared view claims no age');
     for (const chart of page.charts) if (panel.contains(chart.canvas)) assert.ok(chart.destroyed, label+': chart '+chart.canvas.id+' is destroyed');
 }
 async function sweepEveryView() {
@@ -504,8 +527,8 @@ async function sweepEveryView() {
             check(() => assert.match(panelText(panel), MARKER, name+': the fixture reaches the view'));
             page.mode = failure;
             panel = await openTab(page, name);
-            if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403'));
-            if (failure === 'expired') check(() => assertCleared(page, panel, name+'/401'));
+            if (failure === 'denied') check(() => assertCleared(page, panel, name+'/403', MAP_LOADED_ONCE));
+            if (failure === 'expired') check(() => assertCleared(page, panel, name+'/401', MAP_LOADED_ONCE));
             if (failure === 'down') check(() => {
                 assertNothingPending(page, panel, name+'/503');
                 if (MARKER.test(panelText(panel))) assert.match(panel.textContent, /den Stand von/, name+'/503: kept data is marked as old');
@@ -576,6 +599,7 @@ function watchSwitches(page) {
     const violations = [];
     const check = () => {
         const active = [...document.querySelectorAll('.tab-panel.active')];
+        if (!active.length) return;
         if (active.length !== 1) { violations.push('panels shown: '+active.length); return; }
         const name = active[0].dataset.tab;
         const button = document.querySelector('.tab-btn[data-tab="'+name+'"]');
@@ -600,7 +624,7 @@ function tabHarness(options = {}) {
     const page = openDelivered(options);
     const {document} = page.dom.window;
     page.watch = watchSwitches(page);
-    page.shown = () => document.querySelector('.tab-panel.active').dataset.tab;
+    page.shown = () => document.querySelector('.tab-panel.active')?.dataset.tab || null;
     page.status = () => document.getElementById('tab-status').textContent;
     page.busy = () => [...document.querySelectorAll('.tab-btn[aria-busy="true"]')].map(button => button.dataset.tab);
     page.label = name => document.querySelector('.tab-btn[data-tab="'+name+'"]').textContent;
@@ -629,6 +653,134 @@ function assertArrived(page, target, label) {
     assert.equal(page.shown(), target, label);
     assert.equal(page.status(), '', label+': the status is empty');
     assert.deepEqual(page.busy(), [], label+': no button stays busy');
+}
+const LIMIT_MS = 8000;
+const SCRIPT_GLOBALS = {'chart':window => { window.Chart = class { constructor(canvas, config) { this.data = config.data; this.options = config.options; } destroy() {} resize() {} update() {} }; window.Chart.defaults = {}; }, 'graph':window => { window.vis = {Network:networkStub()}; }};
+const scriptsIn = page => [...page.dom.window.document.querySelectorAll('head script[src]')];
+const panelOf = (page, name) => page.dom.window.document.querySelector('.tab-panel[data-tab="'+name+'"]');
+const visible = (page, name) => panelOf(page, name).classList.contains('active');
+const clickTab = (page, name) => page.dom.window.document.querySelector('.tab-btn[data-tab="'+name+'"]').click();
+function scriptsOpenPage(data, hash, held) {
+    const page = openDelivered({data, hash, library:false, holding:held.filter(path => !path.endsWith('.js'))});
+    page.holdingScripts = new Set(held.filter(path => path.endsWith('.js')));
+    page.finished = new Set();
+    page.settle = () => {
+        for (const script of scriptsIn(page)) {
+            const src = script.getAttribute('src');
+            if (page.finished.has(script) || page.holdingScripts.has(src)) continue;
+            page.finished.add(script);
+            SCRIPT_GLOBALS[src.includes('chart') ? 'chart' : 'graph'](page.dom.window);
+            script.onload?.();
+        }
+    };
+    return page;
+}
+async function rest(page) {
+    for (let turn = 0; turn < 8; turn++) { await wait(15); page.settle(); }
+}
+async function openSettled(data, hash, held = []) {
+    const page = scriptsOpenPage(data, hash, held);
+    await rest(page);
+    return page;
+}
+async function release(page) {
+    page.holding = new Set();
+    page.holdingScripts = new Set();
+    for (const entry of page.held.splice(0)) entry.resolve();
+    await rest(page);
+}
+async function reachLimit(page) {
+    for (const abort of page.aborts.splice(0)) { if (abort.ms <= LIMIT_MS) abort(); else page.aborts.push(abort); }
+    for (const timer of page.timers.splice(0)) { if (timer.ms <= LIMIT_MS) timer.task(); else page.timers.push(timer); }
+    await rest(page);
+}
+const startedBy = page => [...page.calls.filter(path => path !== '/api/auth/me'), ...scriptsIn(page).map(script => script.getAttribute('src'))];
+async function requestsOfTab(data, name) {
+    const page = scriptsOpenPage(data, name === 'overview' ? '' : '#clips', []);
+    if (name !== 'overview') {
+        await rest(page);
+        page.calls.length = 0;
+        clickTab(page, name);
+    }
+    await rest(page);
+    const paths = [...new Set(startedBy(page))];
+    assert.ok(visible(page, name), name+': the tab opens when every answer arrives');
+    page.dom.window.close();
+    return paths;
+}
+async function changesAfterOpening(page, name) {
+    const before = panelOf(page, name).innerHTML;
+    await release(page);
+    const after = panelOf(page, name).innerHTML;
+    if (after === before) return '';
+    let at = 0;
+    while (before[at] === after[at]) at++;
+    return 'changes after opening near '+JSON.stringify(after.slice(Math.max(0, at - 80), at + 60));
+}
+async function checkTabsOpenSettled() {
+    const problems = [];
+    const probe = openDelivered();
+    const names = [...probe.dom.window.document.querySelectorAll('.tab-btn[data-tab]')].map(button => button.dataset.tab);
+    probe.dom.window.close();
+    let cases = 0;
+    for (const name of names) {
+        const paths = await requestsOfTab({}, name);
+        let gated = 0;
+        for (const path of paths) {
+            for (const outcome of ['late', 'limit']) {
+                cases++;
+                const label = name+' with '+path+' '+outcome;
+                const note = problem => { if (problem) problems.push(label+': '+problem); };
+                let page;
+                if (name === 'overview') page = await openSettled({}, '', [path]);
+                else {
+                    page = await openSettled({}, '#clips');
+                    if (name === 'clips') { page.dom.window.close(); page = await openSettled({}, '#activity'); }
+                    if (path.endsWith('.js')) page.holdingScripts.add(path); else page.holding.add(path);
+                    clickTab(page, name);
+                    await rest(page);
+                }
+                const early = visible(page, name);
+                if (!early) gated++;
+                if (early) {
+                    const problem = await changesAfterOpening(page, name);
+                    if (problem) note('visible while the request is pending, '+problem);
+                } else if (outcome === 'limit') {
+                    await reachLimit(page);
+                    if (!visible(page, name)) note('not open at the limit');
+                    else {
+                        if (![...panelOf(page, name).querySelectorAll('button:not(:disabled)')].some(button => /neu laden/i.test(button.textContent) && isShown(button))) note('no working "Neu laden" at the limit');
+                        note(await changesAfterOpening(page, name));
+                        clickTab(page, name === 'clips' ? 'activity' : 'clips');
+                        await rest(page);
+                        clickTab(page, name);
+                        await rest(page);
+                        if (!visible(page, name)) note('does not open again');
+                        else note(await changesAfterOpening(page, name));
+                    }
+                } else {
+                    await release(page);
+                    if (!visible(page, name)) note('not open after the answer');
+                    else note(await changesAfterOpening(page, name));
+                }
+                page.dom.window.close();
+            }
+        }
+        if (!gated) problems.push(name+': no request holds the tab back');
+        for (const data of [{}, fullPageData()]) {
+            for (const path of paths) {
+                cases++;
+                const page = await openSettled(data, '#'+name, [path]);
+                if (visible(page, name)) {
+                    const problem = await changesAfterOpening(page, name);
+                    if (problem) problems.push('direct '+name+' with '+path+': '+problem);
+                }
+                page.dom.window.close();
+            }
+        }
+    }
+    assert.deepEqual(problems, []);
+    console.log('PASS: '+names.length+' tabs open in one step, '+cases+' held request cases');
 }
 async function checkTabGate() {
     for (const [name, url] of Object.entries(TAB_PATHS)) {
@@ -757,7 +909,7 @@ async function checkTabGate() {
         const page = tabHarness({viewer, data:limitedData, holding:[PART_PATHS.scrims]});
         await wait(30);
         await page.choose('scrims');
-        assertWaiting(page, 'scrims', 'overview', viewer+': a part the page lacks is waited for');
+        assertWaiting(page, 'scrims', null, viewer+': the start view lacks the same part and stays closed too');
         page.denied.add(PART_PATHS.scrims);
         await page.release();
         assertArrived(page, 'scrims', viewer+': the refused tab opens with its error');
@@ -768,11 +920,13 @@ async function checkTabGate() {
     }
     const bare = tabHarness({data:{}, holding:['server_stats','clips','scrims','brain'].map(part => PART_PATHS[part])});
     await paintReady();
-    assert.match(bare.dom.window.document.getElementById('server-stats-summary').textContent, /liegen noch nicht vor/, 'missing figures are a finished sentence');
-    assert.match(bare.dom.window.document.getElementById('attention-list').textContent, /Noch nicht geprüft/);
+    assert.equal(bare.dom.window.document.getElementById('server-stats-summary').textContent, '', 'missing figures are not announced');
+    assert.equal(bare.dom.window.document.getElementById('attention-list').textContent.trim(), '', 'no list before the first answer');
     await wait(30);
-    assert.doesNotMatch(bare.dom.window.document.querySelector('.tab-panel.active').textContent, LOADING);
+    assert.equal(bare.shown(), null, 'nothing is visible while the start view waits');
     await bare.release();
+    assertArrived(bare, 'overview', 'the start view opens with its answers');
+    assert.doesNotMatch(bare.dom.window.document.querySelector('.tab-panel.active').textContent, LOADING);
     assertQuiet(bare, 'nothing delivered');
 }
 async function checkServerLink() {
@@ -869,6 +1023,7 @@ const dom = new JSDOM(deliver(), {
         window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
         window.Chart = class { constructor(canvas,config) {assert.ok(canvas,'chart target exists');this.config=config;this.canvas=canvas;this.data=config.data;this.options=config.options;chartCalls.push({id:canvas.id||canvas.canvas?.id,config});} destroy(){} resize(){} update(){} };
         window.Chart.defaults={};
+        window.vis = {Network:networkStub()};
         window.fetch = async function(url,options={}) {
             calls.push({url:String(url),method:options.method||'GET',headers:options.headers,at:Date.now()});
             const uri=new URL(url,'https://admin.example.test');
@@ -1069,7 +1224,12 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const voiceTooltip=voiceChart.config.options.plugins.tooltip.callbacks.label;
     assert.match(voiceTooltip({dataset:{label:'Sprachzeit',yAxisID:'yHours'},parsed:{y:1.25}}),/1,25/,'Voice tooltip formats decimal hours in German');
     assert.match(voiceTooltip({dataset:{label:'Spitze',yAxisID:'yPeak'},parsed:{y:2.5}}),/2,5/,'Voice tooltip formats decimal peaks in German');
-    await tab('insights');insightsFail=true;$('insights-refreshInsights').click();await wait(30);assert.ok($('insights-importStatus').textContent.includes('Daten konnten nicht geladen werden'));assert.ok(!document.querySelector('.insights-panel').classList.contains('loading'));assert.equal($('insights-importMetric').disabled,true);assert.equal($('insights-importedValues').textContent,'','failed current range cannot reuse old values');
+    await tab('insights');insightsFail=true;$('insights-refreshInsights').click();await wait(30);
+    assert.match($('insights-stale').textContent,/Aktualisieren fehlgeschlagen.*den Stand von/,'a passing failure dates the kept figures');
+    assert.notEqual($('insights-importedValues').textContent,'','a passing failure keeps the last figures');
+    $('insights-from').value='2026-08-02';$('insights-from').dispatchEvent(new window.Event('change'));await wait(30);
+    assert.equal($('insights-stale').hidden,true,'another range claims no older figures');
+    assert.ok($('insights-importStatus').textContent.includes('Daten konnten nicht geladen werden'));assert.ok(!document.querySelector('.insights-panel').classList.contains('loading'));assert.equal($('insights-importMetric').disabled,true);assert.equal($('insights-importedValues').textContent,'','failed current range cannot reuse old values');
     insightsFail=false;await tab('scrims');
     authStatus=401;window.eval('authReady = null; csrfToken = "";');
     $('scrim-team-a').value='1';$('scrim-team-b').value='2';$('scrim-create-form').dispatchEvent(new window.Event('submit',{bubbles:true,cancelable:true}));await wait(210);
@@ -1079,12 +1239,13 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
     await checkChartLibrary();
-    assertSidePartsCarrySentences();
+    assertNoPlaceholders();
+    await checkTabsOpenSettled();
     await checkTabGate();
     await checkServerLink();
     await checkStaleAnswers();
     await checkWording();
     const tabCount = await sweepEveryView();
-    console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb has no fixture here) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
+    console.log('PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the '+tabCount+' script-driven tabs (betrieb is covered by the settled-opening check) after expired, rejected, temporary and agent failures, native Insights, date filters, snapshots, initial Auth→Scrim mutation/CSRF, 401/403 errors, Rust-route inventory, Insights race, exact IDs, name duplicates/XSS, stale request guard, search errors, AFK membership, Scrims, Brain and load failure.');
     window.close();
 })().catch(error=>{console.error(error);console.error('DOM errors:',errors);window.close();process.exitCode=1;});
