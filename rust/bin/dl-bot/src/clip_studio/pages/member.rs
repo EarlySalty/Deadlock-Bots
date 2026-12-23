@@ -437,7 +437,7 @@ pub async fn mine(
                 h2 id="deine-daten" { "Deine Daten" }
             }
             @if has_data {
-                p { "Lade alles herunter, was zu deinem Konto gespeichert ist, oder lösche es vollständig." }
+                p { "Lade alles herunter, was zu deinem Konto gespeichert ist, oder lösche es." }
                 div class="ccs-actions" {
                     a class="ccs-btn" href=(api("/me/export")) { "Daten herunterladen" }
                     form data-api=(format!("POST {}", api("/me/erase"))) data-confirm="Alle deine Clip-Studio-Daten endgültig löschen? Das lässt sich nicht rückgängig machen." {
