@@ -53,11 +53,11 @@ async fn health(State(router): State<Arc<SlotRouter>>) -> Json<Value> {
 }
 
 fn error(status: StatusCode, kind: &str, message: &str) -> Response {
-    (
-        status,
-        Json(json!({"type": "error", "error": {"type": kind, "message": message}})),
-    )
-        .into_response()
+    error_reply(status, json!({"type": kind, "message": message}))
+}
+
+fn error_reply(status: StatusCode, detail: Value) -> Response {
+    (status, Json(json!({"type": "error", "error": detail}))).into_response()
 }
 
 fn invalid(message: &str) -> Response {
@@ -132,7 +132,13 @@ fn failure_response(failure: RouteError) -> Response {
                 }
                 FailureKind::InvalidOutput => (StatusCode::BAD_GATEWAY, "api_error"),
             };
-            error(status, kind, &last.to_string())
+            let mut detail = json!({"type": kind, "message": last.to_string()});
+            if let Some(reply) = &last.stopped {
+                detail["stop_reason"] = json!(reply.stop_reason);
+                detail["model"] = json!(reply.model);
+                detail["usage"] = json!(reply.usage);
+            }
+            error_reply(status, detail)
         }
     }
 }
@@ -247,8 +253,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use dl_ai::tool_chat::{
-        BackendError, CallTarget, ContentBlock, LedgerEntry, LedgerOutcome, ProviderHandle, Target,
-        ToolBackend, ToolChatResponse, Usage, UsageLedger,
+        BackendError, CallTarget, ContentBlock, LedgerEntry, LedgerOutcome, ProviderHandle,
+        StoppedReply, Target, ToolBackend, ToolChatResponse, Usage, UsageLedger,
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -819,6 +825,44 @@ mod tests {
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    struct Refusing;
+
+    #[async_trait]
+    impl ToolBackend for Refusing {
+        async fn complete(
+            &self,
+            _request: &ToolChatRequest,
+            _target: &CallTarget,
+        ) -> Result<ToolChatResponse, BackendError> {
+            Err(BackendError::stopped(StoppedReply {
+                stop_reason: "refusal",
+                model: "claude-opus-5-6".into(),
+                usage: Some(Usage {
+                    input_tokens: 3,
+                    output_tokens: 4,
+                    ..Usage::default()
+                }),
+                request_id: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_billed_reply_without_usable_output_tells_the_caller_why_and_what_it_used() {
+        let (status, _, body) = post(
+            &app_over(Arc::new(Refusing)),
+            Some("brain_answer"),
+            json!({"max_tokens": 5, "messages": [{"role": "user", "content": "q"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(body["error"]["message"], "invalid_output: refusal");
+        assert_eq!(body["error"]["stop_reason"], "refusal");
+        assert_eq!(body["error"]["model"], "claude-opus-5-6");
+        assert_eq!(body["error"]["usage"]["output_tokens"], 4);
     }
 
     #[tokio::test]

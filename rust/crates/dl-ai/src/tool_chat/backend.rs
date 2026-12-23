@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::types::{ToolChatRequest, ToolChatResponse};
+use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -55,15 +55,36 @@ impl FailureKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedReply {
+    pub stop_reason: &'static str,
+    pub model: String,
+    pub usage: Option<Usage>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError {
     pub kind: FailureKind,
     pub reason: &'static str,
+    pub stopped: Option<Box<StoppedReply>>,
 }
 
 impl BackendError {
     pub fn new(kind: FailureKind, reason: &'static str) -> Self {
-        Self { kind, reason }
+        Self {
+            kind,
+            reason,
+            stopped: None,
+        }
+    }
+
+    pub fn stopped(reply: StoppedReply) -> Self {
+        Self {
+            kind: FailureKind::InvalidOutput,
+            reason: reply.stop_reason,
+            stopped: Some(Box::new(reply)),
+        }
     }
 }
 

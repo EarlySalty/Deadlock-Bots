@@ -679,6 +679,36 @@ refresh_timeout_ms = 10000
     }
 
     #[test]
+    fn shipped_forum_slots_have_their_own_pool_and_never_switch_model() {
+        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
+        let config = GatewayConfig::parse(shipped).expect("shipped config");
+        for (name, model) in [
+            ("brain_forum_extract", "claude-sonnet-5-6"),
+            ("brain_forum_synthesis", "claude-opus-5-6"),
+        ] {
+            let targets = config.targets(&config.slots[name]);
+            assert_eq!(targets.len(), 1, "{name}");
+            assert_eq!(targets[0].model, model, "{name}");
+            assert!(targets[0].temperature.is_none(), "{name}");
+            let provider = &config.providers[&targets[0].provider];
+            assert_eq!(provider.kind, ProviderKind::AnthropicApi, "{name}");
+            assert!(
+                provider.request_timeout_ms.map(Duration::from_millis) > Some(targets[0].timeout),
+                "{name}: the slot timeout has to fire before the HTTP client timeout"
+            );
+            assert!(
+                config
+                    .slots
+                    .iter()
+                    .filter(|(other, _)| !other.starts_with("brain_forum_"))
+                    .flat_map(|(_, slot)| config.targets(slot))
+                    .all(|target| target.provider != targets[0].provider),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn slot_temperature_outside_the_api_range_is_rejected() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         for bad in ["-0.1", "1.5"] {

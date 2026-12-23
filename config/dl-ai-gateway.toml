@@ -42,6 +42,14 @@ base_url = "https://api.anthropic.com/v1"
 api_key_env = "ANTHROPIC_API_KEY"
 request_timeout_ms = 60000
 
+[providers.anthropic_forum]
+kind = "anthropic_api"
+concurrency = 4
+queue_timeout_ms = 300000
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+request_timeout_ms = 610000
+
 [slots.brain_answer]
 provider = "anthropic_api"
 model = "claude-haiku-5-5"
@@ -123,3 +131,21 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 40000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
+
+[slots.brain_forum_extract]
+provider = "anthropic_forum"
+model = "claude-sonnet-5-6"
+timeout_ms = 600000
+max_tokens = 20000
+attempts = 2
+retry_backoff_ms = 5000
+deadline_ms = 1805000
+
+[slots.brain_forum_synthesis]
+provider = "anthropic_forum"
+model = "claude-opus-5-6"
+timeout_ms = 600000
+max_tokens = 20000
+attempts = 2
+retry_backoff_ms = 5000
+deadline_ms = 1805000

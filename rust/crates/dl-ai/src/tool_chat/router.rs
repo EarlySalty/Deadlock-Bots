@@ -345,8 +345,11 @@ impl SlotRouter {
                     error_code: None,
                 },
                 Err(error) => LedgerOutcome {
-                    usage: None,
-                    request_id: None,
+                    usage: error.stopped.as_ref().and_then(|reply| reply.usage),
+                    request_id: error
+                        .stopped
+                        .as_ref()
+                        .and_then(|reply| reply.request_id.as_deref()),
                     error_code: Some(error.kind.ledger_code()),
                 },
             };
@@ -413,7 +416,8 @@ impl UsageLedger for PostgresLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_chat::types::{ContentBlock, Message, Role, StopReason};
+    use crate::tool_chat::backend::StoppedReply;
+    use crate::tool_chat::types::{ContentBlock, Message, Role, StopReason, Usage};
     use std::sync::Mutex;
 
     struct FakeBackend {
@@ -668,6 +672,37 @@ mod tests {
             providers,
             ledger,
         )
+    }
+
+    #[tokio::test]
+    async fn a_billed_reply_without_usable_output_is_ledgered_with_its_tokens() {
+        let backend = FakeBackend::new(vec![Err(BackendError::stopped(StoppedReply {
+            stop_reason: "refusal",
+            model: "m1".into(),
+            usage: Some(Usage {
+                output_tokens: 7,
+                ..Usage::default()
+            }),
+            request_id: Some("msg_1".into()),
+        }))]);
+        let ledger = Arc::new(FakeLedger::default());
+        let router = router(
+            vec![target("plan", "m1")],
+            vec![("plan", backend)],
+            ledger.clone(),
+        );
+        assert!(router.complete("slot_a", &request(None)).await.is_err());
+        let rows = ledger.rows.lock().map(|r| r.clone()).unwrap_or_default();
+        assert_eq!(
+            rows,
+            vec![(
+                "slot_a".into(),
+                "plan".into(),
+                "m1".into(),
+                Some("invalid_output"),
+                Some(7)
+            )]
+        );
     }
 
     #[tokio::test]
@@ -1191,7 +1226,8 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
             BackendError::new(FailureKind::Timeout, "http_timeout"),
             BackendError::new(FailureKind::Busy, "queue_timeout"),
         ] {
-            let backend = FakeBackend::forwarding(vec![Err(permanent), Ok(answer("never"))]);
+            let backend =
+                FakeBackend::forwarding(vec![Err(permanent.clone()), Ok(answer("never"))]);
             let single = router(
                 vec![
                     Target {
@@ -1207,7 +1243,7 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
             assert_eq!(
                 single.complete("slot_a", &forced).await.err(),
                 Some(RouteError::Failed {
-                    last: permanent,
+                    last: permanent.clone(),
                     attempts: 1,
                 })
             );
