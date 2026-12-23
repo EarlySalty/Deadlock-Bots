@@ -784,6 +784,24 @@ async fn a_publication_with_blocked_clips_can_only_be_discarded_and_uploaded_aga
     .expect("audit");
     assert_eq!(audited, 1);
 
+    for state in ["uploading", "going_public", "public", "cleaned", "failed"] {
+        sqlx::query("UPDATE clip_studio.publications SET state = $2 WHERE id = $1")
+            .bind(id)
+            .bind(state)
+            .execute(pool)
+            .await
+            .expect("state");
+        let (publication, _) = publications::get(pool, id).await.expect("publication");
+        assert!(matches!(
+            publications::blocker(pool, &publication).await,
+            Ok(None)
+        ));
+        assert!(matches!(
+            publications::discard(pool, id, publication.revision, OWNER).await,
+            Err(Error::Conflict)
+        ));
+    }
+
     let (row, _) = projects::get(pool, project).await.expect("project");
     let row = projects::reopen(pool, row.id, row.revision, OWNER)
         .await
