@@ -9,10 +9,17 @@
 Both slots now run on `claude_plan_forum` (kind `claude_plan`, `concurrency` 2, `queue_timeout_ms` 300000, no fallback). The provider `anthropic_forum` is gone. Sections below that name the API provider describe the first version; this section and "Notes for the caller" are current.
 
 - Own semaphore per provider entry, so the job takes no place of the shared `claude_plan` entry. Both entries use the same `work_dir`; prompt files carry the process id and a process-wide counter.
-- The subscription window itself is shared. A forum run that exhausts it also blocks the `claude_plan` fallback of the live slots.
+- The subscription window itself is shared. A forum run that exhausts it also blocks `claude_plan` for the live Brain slots. In the live config that is their first provider, so they move to antigravity and then to the paid API.
 - Data sent: system prompt, forum text and schema, plus what the CLI adds itself (working directory path, OS version, date, model name, a `metadata` field). Same command line as the other `claude_plan` slots: no tools, no MCP servers, no settings, no session persistence.
 - The CLI repeats a truncated structured answer itself, up to 5 attempts. The gateway then reports `max_tokens` and does not retry. With 20000 tokens the 600 s slot timeout can fire first.
 - The parser changes apply to every slot on a `claude_plan` provider.
+
+### Bug fixed on the way: truncated CLI answers
+
+- Mechanism: with `stop_reason: max_tokens` the CLI ends with `error_max_structured_output_retries`. The parser mapped that to `Unavailable`, and the gateway repeated the whole call. Shown with the real CLI against a local stub.
+- Why it was possible: `parse_result` looked at the error flag before the stop reason.
+- Why nobody noticed: the other `claude_plan` slots have fallbacks and short answers; the ledger only said unavailable.
+- Same pattern elsewhere: `antigravity_plan` and `chat_backend` still cannot report an upstream truncation (follow-up). `error_max_structured_output_retries` without `max_tokens` stays 503 and is repeated once.
 
 ## Boundaries
 
@@ -44,7 +51,7 @@ The gateway's own loader accepts the config, both slots have exactly one target 
 - Why it was possible: `BackendError` carried only a kind and a fixed reason, so a failure had no place for model or usage.
 - Why nobody noticed: the slots with a fallback were answered by the next provider, and the ledger row only said `invalid_output` without tokens.
 - Same pattern in the parser: missing model, missing content, malformed or unknown content block and unknown stop reason now keep model, usage and request id too. `body_too_large` and `invalid_json` have no readable usage.
-- Same pattern elsewhere: `claude_plan`, `antigravity_plan` and `chat_backend` build their stop reason locally in `emulation::decision` and cannot report an upstream truncation. This is outside this change. `codex_plan` uses the same parser and is fixed with it.
+- Same pattern elsewhere: `claude_plan` (fixed by the subscription change), `antigravity_plan` and `chat_backend` build their stop reason locally in `emulation::decision` and cannot report an upstream truncation. This is outside this change. `codex_plan` uses the same parser and is fixed with it.
 
 Routing and HTTP status stay as before (502, fallback allowed). The error JSON gained `stop_reason`, `model` and `usage`.
 
@@ -78,9 +85,13 @@ Routing and HTTP status stay as before (502, fallback allowed). The error JSON g
 ## Checks, subscription change
 
 - Real CLI, one neutral call per model: `claude-sonnet-5-6` and `claude-opus-5-6` answered with valid structured output, `apiKeySource: none`.
-- HTTP, router and real CLI against a local stub that sends the limit headers, with a dummy token: 429 with window, reset time and `Retry-After` for `five_hour` and `seven_day`, one upstream call each. A real exhausted window was not observed.
+- HTTP, router and real CLI against a local stub that sends the limit headers, with a dummy token: 429 with window, reset time and `Retry-After` for `five_hour` and `seven_day`, one upstream call each. The run used the example binary with slot `brain_answer`, not the forum slots. A real exhausted window was not observed.
 - `cargo-slot test -p dl-ai -p dl-ai-gateway`: 230 and 17 passed, 2 ignored. Clippy for both crates: green.
 - `--check-config` on the repo config: `config ok: 9 slots`.
+- `cargo-slot build --workspace --exclude dl-knowledge`: green. `dl-knowledge` needs OpenSSL headers that the build machine lacks.
+- Workspace clippy: red in `dl-tierlist`, `dl-answer`, `dl-community` and `dl-verbinder`, all in files this branch does not change. No code outside `tool_chat` builds a `BackendError` literal.
+- `cargo fmt --all -- --check`: red only on files outside this change.
+- Truncation over HTTP is covered by the parser test and the CLI stub run, not by one end-to-end run.
 - Not checked: a real call near 600 s or 20000 tokens.
 
 ## Checks, first version
