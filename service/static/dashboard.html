@@ -9961,7 +9961,12 @@ insightsRefreshButton.addEventListener("click", loadAll);
             return scriptsReady.then(() => {
                 const cards = document.getElementById('operating-config-cards');
                 if (!window.loadOperatingConfig) {
-                    cards.textContent = 'Die Einstellungen konnten nicht geladen werden. Bitte die Seite neu laden.';
+                    const reload = document.createElement('button');
+                    reload.type = 'button';
+                    reload.className = 'reload';
+                    reload.textContent = 'Neu laden';
+                    reload.addEventListener('click', () => location.reload());
+                    cards.replaceChildren('Die Einstellungen konnten nicht geladen werden. ', reload);
                     cards.dataset.failed = 'script';
                     throw new Error('operating-config');
                 }
@@ -9974,9 +9979,14 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         function loadBrainMap(signal, force) {
             return scriptsReady.then(() => {
-                if (window.loadVisualBrain) return withSignal(signal, () => window.loadVisualBrain(force));
+                const reload = document.getElementById('brain-map-reload');
+                if (window.loadVisualBrain) {
+                    reload.onclick = null;
+                    return withSignal(signal, () => window.loadVisualBrain(force));
+                }
+                reload.onclick = () => location.reload();
                 for (const id of ['brain-map-status', 'brain-knowledge-summary']) {
-                    document.getElementById(id).textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Seite neu laden.';
+                    document.getElementById(id).textContent = 'Die Wissenskarte konnte nicht geladen werden. Bitte die Karte neu laden.';
                 }
                 throw new Error('visual-brain');
             });

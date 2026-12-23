@@ -864,7 +864,13 @@
     });
     let resizeTimer;
     window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer=setTimeout(renderMap,120); });
-    setMapMode('knowledge');
-    window.loadVisualBrain = load;
+    let prepared = false;
+    window.loadVisualBrain = force => {
+        if (!prepared) {
+            prepared = true;
+            setMapMode('knowledge');
+        }
+        return load(force);
+    };
     window.drawVisualBrain = () => { if (drawPending) renderMap(); };
 })();

@@ -27,6 +27,12 @@ covered with placeholder sentences.
   "Filtern").
 - LOW finding: `loadAll` (Discord-Statistik) keeps figures and charts with a dated
   hint on a temporary failure; 401, 403 and a range change clear them.
+- A deferred script that fails or never arrives: the part shows its error text with
+  a working "Neu laden" that reloads the page. A late script leaves the open tab as
+  it is; the next opening loads.
+- `visual-brain.js` wrote filter labels and status text on its own when the script
+  arrived. It now does that with the first load, so a late script cannot change an
+  open tab. The guard holds script requests separately and caught this.
 
 ## Members: requests that a tab starts
 
@@ -62,12 +68,23 @@ Exempt:
 |---|---|
 | "Dateien wählen…" | button label |
 | "…sobald die Gruppen stehen" | message template the admin copies |
-| "Anmeldung noch nicht geprüft" | header auth state |
+| "Anmeldung noch nicht geprüft" | header auth state: only after an agent refusal was cleared while `/api/auth/me` has not answered; the header's first content is the server-rendered user label |
 | "Ergebnis wird geladen", "Spieler werden eingeladen" | state of a server lobby |
 | "Lobbycode erscheint gleich", "Mitglieder werden gesucht…", "Datei wird hochgeladen…", "Wird gezählt…" | feedback after a user action |
 | "Code erscheint nur in der Technikansicht" | description of a mode |
 | "… konnte nicht geladen/geprüft werden" | final error texts |
 | "Bereich „X“ wird geöffnet" | the gate's own status while the tab is still hidden |
+
+## Members: images and disabled controls
+
+| Member | State |
+|---|---|
+| leave-survey thumbnails (the only created `<img>`) | exempt: fixed 88 x 88 box |
+| CSS `url(` | exempt: fonts only |
+| settings submit buttons | exempt: hidden while their card is not loaded |
+| delete buttons without a selection | exempt: waiting for the admin, not for data |
+| buttons disabled during a save, search, page change or map reload | exempt: state of a user action |
+| insights import metric select | exempt: cleared after a failure |
 
 ## Proof
 
@@ -75,6 +92,7 @@ Exempt:
 
 ```
 PASS: 10 tabs open in one step, 148 held request cases
+PASS: 2 deferred scripts missing or never arriving
 PASS: delivered page, tab gate, stale answers, labels and change wording; every one of the 9 script-driven tabs ...
 ```
 
@@ -84,11 +102,16 @@ answer or the limit, no change after opening without a user action, an enabled
 "Neu laden" after the limit. Run against the page of `abee14d05`: exit 1, 57
 problems.
 
+Own choice in the guard: a panel that is visible while a request is pending counts
+as a problem only if the answer then changes the panel. A request a tab starts but
+does not draw is not a part of it.
+
 Edge cases, probed on the delivered page with jsdom (temporary script, not kept):
 503, 403 and 401 for Discord, Steam and both: tab visible with final error texts, no
 script errors. Reopening after a timeout loads the Steam card. Switching between two
 tabs that both still wait opens only the last one. An unsaved settings draft survives
-a tab switch.
+a tab switch. A 503 body shown as `{}` in such a probe is the stub body: the server's
+text is passed through for 503.
 
 Preview browser, all API calls delayed 1.2 s and Steam 4 s, ten tabs at 390, 1280
 and 1440 px: every tab opened, no placeholder at opening, text identical 7 s later,
@@ -111,10 +134,17 @@ and 0.0003 (1280) from the regular refresh after switching.
 Wait until opening: about 1.3 s for most tabs, 2.6 to 3.0 s insights, about 4.1 s
 betrieb. `#betrieb` and `#brain` by address: opened, shift 0. Steam, graph and
 message-activity delayed 14 s: opened at 8.0 s, shift 0, text unchanged after the
-late answers were due. Settings and audit error states checked visually.
+late answers were due.
+
+Error states viewed at 390 and 1280 px in the preview browser: missing settings
+script, missing map script, Steam card after the limit, audit log, Discord-Statistik
+with the dated hint. No horizontal overflow, reload buttons 44 px high.
 
 `produkt.mjs bots-dashboard`: ten pages at 390 and 1280, `walked | 0 missing`.
-`git diff --check` clean, `gitleaks` over the new commit without findings.
+`git diff --check` clean, `gitleaks` over the new commits without findings.
+
+`scripts/test_operating_config_ui.cjs` was cross-read: it loads only the settings
+panel, calls `loadOperatingConfig()` itself and asserts on loaded cards.
 
 ## Own choices
 
@@ -126,16 +156,19 @@ late answers were due. Settings and audit error states checked visually.
   arrive (at most 8 s) instead of showing a half view.
 - The new hint element in Discord-Statistik and the audit button appear only after
   a failure.
+- "Neu laden" for a missing script reloads the whole page: a script cannot be
+  fetched again for one part without rebuilding its wiring.
 
 ## Open
 
 - After a later 401 or 403, the knowledge map and knowledge status stay on screen
   until "Karte neu laden": they are not refetched when the tab is reopened. Older
   than this round; the guard leaves these elements out of its refusal check.
-- If one of the two deferred scripts never arrives, its part asks to reload the
-  page; there is no button inside the tab for that.
+- Some error sentences append the server's message (also open after round four).
 - `scripts/test_operating_config_ui.cjs` got one line (it calls
   `loadOperatingConfig` itself now) and was not run: it launches its own Chromium.
+- From round four, closed here: a late settings script no longer adds content under
+  the error sentence.
 - This session ran on Sonnet, which the global rules forbid for agents.
 - The open items of the previous round (preview tool, proxy coverage, HTTP client
   per request) are unchanged.

@@ -11,7 +11,9 @@ const {createHash} = require('node:crypto');
 const {JSDOM, VirtualConsole} = require(process.argv[2] || 'jsdom');
 const chartTestModules=process.argv[3];
 const html = fs.readFileSync(path.join(__dirname, '../service/static/dashboard.html'), 'utf8');
-const deferredScripts = ['visual-brain.js', 'operating-config.js'].map(name => '<script>' + fs.readFileSync(path.join(__dirname, '../service/static', name), 'utf8') + '</script>').join('\n');
+const DEFERRED = ['visual-brain.js', 'operating-config.js'];
+const deferredSource = name => fs.readFileSync(path.join(__dirname, '../service/static', name), 'utf8');
+const deferredTags = (without = []) => DEFERRED.filter(name => !without.includes(name)).map(name => '<script>' + deferredSource(name) + '</script>').join('\n');
 const settingsFixture = extra => ({revision:'a'.repeat(64), catalog:{version:1, fields:[{path:'a.b', label:'MrkFeld', group:'MrkGruppe', help:'MrkHilfe', kind:'text', writable:true, nullable:false}], values:{'a.b':'MrkWert'}}, ...extra});
 const GRAPH_FIXTURE = {nodes:[{id:'d1', label:'MrkDokument', kind:'document', source_file:'public/concierge.md', group:'MrkGruppe'}], links:[], corpus_nodes:1, unlinked_documents:0, omitted_nodes:0, omitted_links:0, generated_at:'2026-09-08T10:00:00Z'};
 const STATUS_FIXTURE = {schema_version:1, generated_at:'2026-09-08T10:00:00Z', refresh_status:'ok', totals:{public_documents:7331, verified_documents:1, pending_review:0, excluded_documents:0}, repositories:[], gaps:[], game_snapshot:null};
@@ -201,7 +203,7 @@ const VIEWERS = {
     agent: {label:'Agenten-Sitzung: Testagent', links:['none','none','inline-flex'], me:{mode:'agent',authenticated:true,user:{display_name:'Testagent'}}},
     anonymous: {label:'Nicht angemeldet', links:['inline-flex','none','none'], me:{enabled:false,authenticated:false,mode:'none'}},
 };
-function deliver(viewer = 'member', data = {}) {
+function deliver(viewer = 'member', data = {}, without = []) {
     const {label, links} = VIEWERS[viewer];
     const values = {
         AUTH_USER_LABEL: label,
@@ -212,7 +214,7 @@ function deliver(viewer = 'member', data = {}) {
         AUTH_AGENT_EXIT_DISPLAY: links[2],
         PAGE_DATA: JSON.stringify(data).replace(/</g, '\\u003c'),
     };
-    return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredScripts + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
+    return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
 const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
@@ -224,15 +226,17 @@ function assertNoPlaceholders() {
         assert.equal(document.getElementById(id).textContent, '', id + ' is empty before its data arrives');
     }
     assert.equal(document.querySelectorAll('.tab-panel.active').length, 0, 'no view is visible before its data');
-    assert.doesNotMatch(deferredScripts, PLACEHOLDER, 'the tab scripts write no placeholder sentence');
+    assert.doesNotMatch(deferredTags(), PLACEHOLDER, 'the tab scripts write no placeholder sentence');
 }
-function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}} = {}) {
+function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}, without = [], stalled = false} = {}) {
     const page = {calls:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
-    page.dom = new JSDOM(deliver(viewer, data), {
+    page.dom = new JSDOM(deliver(viewer, data, without), {
         url:'https://admin.example.test/admin'+hash,runScripts:'dangerously',pretendToBeVisual:true,virtualConsole,
         beforeParse(window) {
+            const listen = window.document.addEventListener.bind(window.document);
+            window.document.addEventListener = (type, ...rest) => { if (!(stalled && type === 'DOMContentLoaded')) listen(type, ...rest); };
             const realSet = window.setTimeout.bind(window);
             window.setTimeout = (task, delay, ...rest) => {
                 if (!(delay >= 4000)) return realSet(task, delay, ...rest);
@@ -660,9 +664,10 @@ const scriptsIn = page => [...page.dom.window.document.querySelectorAll('head sc
 const panelOf = (page, name) => page.dom.window.document.querySelector('.tab-panel[data-tab="'+name+'"]');
 const visible = (page, name) => panelOf(page, name).classList.contains('active');
 const clickTab = (page, name) => page.dom.window.document.querySelector('.tab-btn[data-tab="'+name+'"]').click();
+const SCRIPT = 'script:';
 function scriptsOpenPage(data, hash, held) {
-    const page = openDelivered({data, hash, library:false, holding:held.filter(path => !path.endsWith('.js'))});
-    page.holdingScripts = new Set(held.filter(path => path.endsWith('.js')));
+    const page = openDelivered({data, hash, library:false, holding:held.filter(path => !path.startsWith(SCRIPT))});
+    page.holdingScripts = new Set(held.filter(path => path.startsWith(SCRIPT)).map(path => path.slice(SCRIPT.length)));
     page.finished = new Set();
     page.settle = () => {
         for (const script of scriptsIn(page)) {
@@ -694,7 +699,7 @@ async function reachLimit(page) {
     for (const timer of page.timers.splice(0)) { if (timer.ms <= LIMIT_MS) timer.task(); else page.timers.push(timer); }
     await rest(page);
 }
-const startedBy = page => [...page.calls.filter(path => path !== '/api/auth/me'), ...scriptsIn(page).map(script => script.getAttribute('src'))];
+const startedBy = page => [...page.calls.filter(path => path !== '/api/auth/me'), ...scriptsIn(page).map(script => SCRIPT+script.getAttribute('src'))];
 async function requestsOfTab(data, name) {
     const page = scriptsOpenPage(data, name === 'overview' ? '' : '#clips', []);
     if (name !== 'overview') {
@@ -736,7 +741,7 @@ async function checkTabsOpenSettled() {
                 else {
                     page = await openSettled({}, '#clips');
                     if (name === 'clips') { page.dom.window.close(); page = await openSettled({}, '#activity'); }
-                    if (path.endsWith('.js')) page.holdingScripts.add(path); else page.holding.add(path);
+                    if (path.startsWith(SCRIPT)) page.holdingScripts.add(path.slice(SCRIPT.length)); else page.holding.add(path);
                     clickTab(page, name);
                     await rest(page);
                 }
@@ -781,6 +786,46 @@ async function checkTabsOpenSettled() {
     }
     assert.deepEqual(problems, []);
     console.log('PASS: '+names.length+' tabs open in one step, '+cases+' held request cases');
+}
+const SCRIPT_PARTS = {
+    'operating-config.js': {tab:'betrieb', button:'#operating-config-cards button', loaded:'.settings-service:not(.settings-unloaded)'},
+    'visual-brain.js': {tab:'brain', button:'#brain-map-reload', loaded:'#brain-map-layout:not([hidden])'},
+};
+async function checkMissingScripts() {
+    assert.deepEqual(Object.keys(SCRIPT_PARTS).sort(), [...DEFERRED].sort(), 'every deferred script has a failure case');
+    for (const script of DEFERRED) for (const stalled of [false, true]) {
+        const {tab, button, loaded} = SCRIPT_PARTS[script];
+        const label = script+(stalled ? ' never arrives' : ' is missing');
+        const page = openDelivered({hash:'#'+tab, without:[script], stalled});
+        page.settle = () => {};
+        await rest(page);
+        const document = page.dom.window.document;
+        if (stalled) {
+            assert.equal(visible(page, tab), false, label+': hidden before the limit');
+            await reachLimit(page);
+        }
+        assert.ok(visible(page, tab), label+': the tab opens');
+        assert.match(panelOf(page, tab).textContent, /konnten? nicht geladen werden/, label+': error text');
+        const reload = document.querySelector(button);
+        assert.ok(reload && !reload.disabled && isShown(reload) && /neu laden/i.test(reload.textContent), label+': working button');
+        const errors = page.errors.length;
+        reload.click();
+        assert.ok(page.errors.slice(errors).some(message => /navigation/i.test(message)), label+': the button reloads the page');
+        const before = panelOf(page, tab).innerHTML;
+        const late = document.createElement('script');
+        late.textContent = deferredSource(script);
+        document.body.append(late);
+        await rest(page);
+        assert.equal(panelOf(page, tab).innerHTML, before, label+': a late script leaves the open tab alone');
+        clickTab(page, 'clips');
+        await rest(page);
+        clickTab(page, tab);
+        await rest(page);
+        assert.ok(document.querySelector(loaded), label+': the next opening loads the part');
+        if (tab === 'brain') assert.equal(document.querySelector(button).onclick, null, label+': the reload handler is removed');
+        page.dom.window.close();
+    }
+    console.log('PASS: '+DEFERRED.length+' deferred scripts missing or never arriving');
 }
 async function checkTabGate() {
     for (const [name, url] of Object.entries(TAB_PATHS)) {
@@ -1241,6 +1286,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkChartLibrary();
     assertNoPlaceholders();
     await checkTabsOpenSettled();
+    await checkMissingScripts();
     await checkTabGate();
     await checkServerLink();
     await checkStaleAnswers();
