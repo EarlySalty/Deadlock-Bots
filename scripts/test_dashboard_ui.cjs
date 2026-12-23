@@ -205,7 +205,7 @@ function deliver(viewer = 'member', data = {}) {
 const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = []} = {}) {
-    const page = {calls:[], errors:[], aborts:[]};
+    const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set()};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(deliver(viewer, data), {
@@ -230,7 +230,7 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 page.calls.push(uri.pathname);
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
-                const status = isAuth && auth !== 'ok' ? auth : failing.includes(uri.pathname) ? 503 : 200;
+                const status = isAuth && auth !== 'ok' ? auth : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
                 const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : richPayload(url);
                 const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
                 response.clone = () => response;
@@ -322,6 +322,8 @@ async function checkDeliveredPage() {
     const later = openDelivered();
     await wait(30);
     later.dom.window.document.getElementById('server-stats-refresh').click();
+    later.dom.window.document.querySelector('.tab-btn[data-tab="clips"]').click();
+    await wait(30);
     later.dom.window.document.getElementById('clips-refresh').click();
     await wait(60);
     for (const url of Object.values(PART_PATHS)) assert.ok(later.calls.includes(url), 'refresh reads '+url+' again');
@@ -329,6 +331,35 @@ async function checkDeliveredPage() {
     assertClipCounts(later, 'after refresh');
     assert.deepEqual(later.errors, []);
     later.dom.window.close();
+    await checkFailedRefresh();
+}
+async function checkFailedRefresh() {
+    for (const status of ['failing', 'denied']) {
+        const page = openDelivered();
+        const {document} = page.dom.window;
+        await wait(30);
+        const list = () => document.getElementById('attention-list').textContent;
+        const counts = () => document.querySelectorAll('#clips-counts dd').length;
+        const before = document.querySelectorAll('#attention-list a').length;
+        for (const url of [PART_PATHS.clips, PART_PATHS.scrims, PART_PATHS.brain]) page[status].add(url);
+        document.getElementById('server-stats-refresh').click();
+        await wait(60);
+        document.querySelector('.tab-btn[data-tab="clips"]').click();
+        await wait(30);
+        document.getElementById('clips-refresh').click();
+        await wait(60);
+        if (status === 'failing') {
+            assert.equal(document.querySelectorAll('#attention-list a').length, before, 'a passing failure keeps the delivered rows');
+            assert.equal(counts(), 4, 'a passing failure keeps the delivered counts');
+            assert.match(list(), /Clips: Aktualisieren fehlgeschlagen.*Zweitgehirn: Aktualisieren fehlgeschlagen/);
+        } else {
+            assert.equal(document.querySelectorAll('#attention-list a').length, 0, 'a refused read removes the delivered rows');
+            assert.equal(counts(), 0, 'a refused read removes the delivered counts');
+            assert.match(list(), /Nicht geprüft: Clips, Scrims, Zweitgehirn/);
+        }
+        assert.deepEqual(page.errors, []);
+        page.dom.window.close();
+    }
 }
 function loadPage(mode = 'ok', hang = null) {
     const page = {mode, errors:[], timers:new Map(), charts:[], aborts:[], held:[], hang, hold:null};
@@ -739,8 +770,10 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     }
     await tab('overview');
     await tab('clips');assert.deepEqual([...$('clips-counts').querySelectorAll('dd')].map(x=>x.textContent),['3','1','2','0']);
-    clipsFail=true;$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,0,'a failed clip request never shows numbers');assert.match($('clips-counts').textContent,/konnte nicht geladen werden/);
-    await tab('overview');await wait(20);assert.match($('attention-list').parentElement.textContent,/Nicht geprüft/,'the overview names sources it could not read');clipsFail=false;
+    clipsFail=true;$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,4,'a passing clip failure keeps the numbers');assert.match($('clips-counts').textContent,/Aktualisieren fehlgeschlagen\. Du siehst den Stand von /);
+    await tab('overview');await wait(20);assert.match($('attention-list').textContent,/Clips: Aktualisieren fehlgeschlagen/,'the overview marks sources it shows from before');clipsFail=false;
+    await tab('clips');deniedReads.add('/api/clips/overview');$('clips-refresh').click();await wait(20);assert.equal($('clips-counts').querySelectorAll('dd').length,0,'a refused clip request never shows numbers');assert.match($('clips-counts').textContent,/konnte nicht geladen werden/);
+    await tab('overview');await wait(20);assert.match($('attention-list').textContent,/Nicht geprüft: Clips/,'the overview names sources it may not read');deniedReads.clear();
     $('server-stats-refresh').click();await wait(20);
     const refreshedCharts=chartCalls.slice(beforeDefaultMutation);
     for(const canvas of document.querySelectorAll('canvas')) {

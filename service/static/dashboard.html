@@ -7213,6 +7213,11 @@ function renderClipCounts(data) {
     }
 }
 
+function showClipCounts(data) {
+    renderClipCounts(data);
+    keptStands.set('clips-counts', formatClock());
+}
+
 let clipsSequence = 0;
 async function loadClips() {
     const sequence = ++clipsSequence;
@@ -7221,14 +7226,11 @@ async function loadClips() {
         const data = await fetchClipCounts();
         if (sequence !== clipsSequence) return null;
         clearAgentRejection('/api/clips:page');
-        renderClipCounts(data);
+        showClipCounts(data);
         return null;
     } catch (error) {
         if (sequence !== clipsSequence) return error;
-        const note = document.createElement('p');
-        note.className = 'error';
-        note.textContent = error.isAgentRejection ? error.message : 'Der Stand der Clips konnte nicht geladen werden. Bitte neu laden.';
-        box.replaceChildren(note);
+        showLoadProblem([box], 'clips-counts', error, 'Der Stand der Clips konnte nicht geladen werden. Bitte neu laden.');
         return trackPageLoad('/api/clips:page', error, loadClips);
     }
 }
@@ -7290,14 +7292,46 @@ function attentionNote(text, failed) {
     return item;
 }
 
-function renderAttention(found, failed, pending) {
+function renderAttention(found, failed, pending, outdated = []) {
     const nodes = found.filter(entry => entry.count > 0).map(attentionItem);
     if (failed.length) nodes.push(attentionNote(`Nicht geprüft: ${failed.join(', ')}. Bitte neu laden.`, true));
     if (pending.length) nodes.push(attentionNote(`Wird geprüft: ${pending.join(', ')}.`, false));
     if (!nodes.length) nodes.push(attentionNote('Nichts offen.', false));
+    nodes.push(...outdated.map(text => attentionNote(text, false)));
     document.getElementById('attention-list').replaceChildren(...nodes);
+    if (outdated.length) return;
     const unchecked = failed.length + pending.length;
     document.getElementById('attention-updated').textContent = unchecked === ATTENTION_SOURCES.length ? '' : `Stand ${formatClock()} Uhr`;
+}
+
+const attentionKept = new Map();
+
+function keepAttention(source, items) {
+    attentionKept.set(source.name, items);
+    keptStands.set(`attention:${source.name}`, formatClock());
+    return items;
+}
+
+function settleAttention(results) {
+    const found = [];
+    const failed = [];
+    const outdated = [];
+    ATTENTION_SOURCES.forEach((source, index) => {
+        const result = results[index];
+        if (result.status === 'fulfilled') {
+            found.push(...keepAttention(source, result.value));
+            return;
+        }
+        const hint = keptStandHint(`attention:${source.name}`, result.reason);
+        if (hint) {
+            found.push(...attentionKept.get(source.name));
+            outdated.push(`${source.name}: ${hint}`);
+        } else {
+            keptStands.delete(`attention:${source.name}`);
+            failed.push(source.name);
+        }
+    });
+    renderAttention(found, failed, [], outdated);
 }
 
 let attentionSequence = 0;
@@ -7305,9 +7339,7 @@ async function loadAttention() {
     const sequence = ++attentionSequence;
     const results = await Promise.allSettled(ATTENTION_SOURCES.map(async source => source.items(await source.load())));
     if (sequence !== attentionSequence) return null;
-    const found = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
-    const failed = ATTENTION_SOURCES.filter((_, index) => results[index].status === 'rejected').map(source => source.name);
-    renderAttention(found, failed, []);
+    settleAttention(results);
     const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
     const failure = errors.find(error => error?.isAgentRejection) || errors[0] || null;
     return trackPageLoad('/api/attention:page', failure, loadAttention);
@@ -9806,7 +9838,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
         const panel = name => document.querySelector(`.tab-panel[data-tab="${name}"]`);
         const complete = new Set();
         if (data.clips) {
-            renderClipCounts(data.clips);
+            showClipCounts(data.clips);
             panel('clips').classList.add('ready');
             complete.add('clips');
         }
@@ -9814,7 +9846,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
         if (!data.server_stats && !known.length) return complete;
-        renderAttention(known.flatMap(source => source.items(data[source.seed])), [], missing);
+        renderAttention(known.flatMap(source => keepAttention(source, source.items(data[source.seed]))), [], missing);
         if (data.server_stats) {
             serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         } else {

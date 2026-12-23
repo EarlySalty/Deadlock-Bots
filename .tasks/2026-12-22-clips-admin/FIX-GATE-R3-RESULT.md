@@ -27,13 +27,29 @@ Search: `runNow()`, `startLoads(`, `ensureAuth()`, `activateTab(` at script end 
 | `member-events` inside the server stats run | exempt: insights tab |
 | `message-activity` inside the server stats run | exempt: activity tab |
 
+### Refresh and polling after the first view
+
+Search: every loader that can overwrite something the delivered page shows. 3 members.
+
+| Member | State |
+|---|---|
+| `loadAttention` (clips, scrims, brain) | fixed: a temporary failure keeps the rows and marks each source as old; a refused read removes them |
+| `loadClips` | fixed: same rule through `showLoadProblem` |
+| server stats run | already correct through `loadPart`, unchanged |
+
+This replaces the earlier rule in the UI test "a failed clip request never shows numbers": it now holds for refused reads, while passing failures keep marked numbers (classes A and P).
+
+### Member without full access
+
+`AccessLevel::TurnierOnly` exists only in imported old sessions; `authority.rs` grants `Full` or nothing. Probed in JSDOM: the three refused parts are left out, the page asks for them once each and shows "Nicht geprüft". Exempt: same end state as before, no data leaks, not reachable by a new login.
+
 Not load requests and unchanged: poller timers, visibility handlers, refresh buttons. The deferred scripts (chart.js, `graph-ui.js`, `betriebskonfiguration.js`) are not needed for the first view.
 
 Server side: `R/page_data.rs` reads server stats, clip counts, scrim overview and brain overview through the same functions the API handlers call, in parallel, 3 s per part. Rights are those of the routes (read for stats, full for the rest). `<`, `>`, `&`, U+2028, U+2029 are escaped. The page answer is `Cache-Control: no-store`.
 
 ## Class S: header shows the true state
 
-Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in `R`.
+Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in `R`. 8 members (7 fixed, 1 exempt).
 
 | Member | State |
 |---|---|
@@ -46,6 +62,12 @@ Search: the placeholders and `auth*Link` / `authUserLabel` in `D`, plus `"{{` in
 | `syncAgentHeader` | exempt: runs only after a real agent refusal, shows one link |
 
 Placeholder replacement is single-pass, so inserted values are never replaced again. LOW finding (code comment in `R/web.rs`) removed.
+
+## Sweep and twins
+
+Searches run over the whole branch (`git diff origin/main...HEAD` plus this change): `runNow(`, `startLoads(`, `{{NAME}}`, `.replace("{{`. No member beyond the tables above.
+
+Outside this page: `service/static/activity_stats.html` and `agent_access/login.html` hold no placeholders and no session header. No other crate replaces `{{...}}` in HTML. No follow-up from this sweep.
 
 ## Edge values
 
@@ -63,17 +85,17 @@ Placeholder replacement is single-pass, so inserted values are never replaced ag
 | `node scripts/test_dashboard_ui.cjs` | pass, now includes the delivered page |
 | `dl-dashboard` with `--include-ignored` on ionos | 216 passed, 0 failed |
 | rustfmt on changed files, clippy `--lib --no-deps -D warnings` | clean |
-| clippy `--all-targets --features testing --no-deps` | 21 `unwrap_used` errors in test code of untouched `insights.rs` and `visual_brain.rs` |
+| clippy `--all-targets --features testing --no-deps` | 21 `unwrap_used` errors in test code of `insights.rs` and `visual_brain.rs`; this branch changes both files but adds no `unwrap` line |
 | `git diff --check` | clean |
 
-Preview browser, 390 and 1280 px, `#overview` and `#clips`, against a local fixture server that serves the template with the same substitution as `render_spa` and stubbed APIs (not the Rust server, no real data):
+Preview browser (measurements in iframes plus screenshots: member 390 px, agent `#clips` 1280 px, not signed in `#clips` 390 px, failed refresh 1280 px), 390 and 1280 px, `#overview` and `#clips`, against a local fixture server that serves the template with the same substitution as `render_spa` and stubbed APIs (not the Rust server, no real data):
 
 | Case | Result |
 |---|---|
 | member, agent, anonymous x `/api/auth/me` ok, 500, 401, hanging (48 loads) | one link, no `{{`, no "Wird geladen", no sideways scroll; 401 switches to "Nicht angemeldet" |
 | `/api/auth/me` past its 30 s timeout | header unchanged |
 | one part missing, and all four missing | other parts visible at once, the missing one shows a German message |
-| refresh after first view | values stay |
+| refresh after first view, and refresh with three sources failing | values stay, the failed ones are marked as old |
 
 Gate ledger: both findings already have lines from round 2, none added.
 
@@ -87,4 +109,5 @@ Gate ledger: both findings already have lines from round 2, none added.
 ## Open points
 
 - Not seen on the live server: deploy and merge are outside this job.
-- Failure behaviour of clips and attention during later polls is unchanged.
+- A member without full access (old imported sessions only) still sees "Nicht geprüft ... Bitte neu laden" for parts they may not read.
+- The browser check used a fixture server, not the Rust server with real data.
