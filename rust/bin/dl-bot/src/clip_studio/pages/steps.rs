@@ -24,23 +24,58 @@ const LISTED: [Step; 5] = [
     Step::Upload,
 ];
 
-impl Step {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    Remove,
+    Reopen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub step: Step,
+    pub fix: Option<Fix>,
+}
+
+impl Progress {
     pub fn current(
         project: &Project,
         items: &[ProjectItem],
         exported: bool,
         publication: Option<&Publication>,
     ) -> Self {
-        match ProjectState::parse(&project.state) {
-            Some(ProjectState::Published) => Self::Published,
-            Some(ProjectState::Completed) if in_publication(publication) => Self::Published,
-            Some(ProjectState::Completed) => Self::Upload,
-            _ if items.is_empty() => Self::Arrange,
-            _ if exported => Self::Cut,
-            _ => Self::Package,
+        let blocked = items.iter().any(|item| !item.usable);
+        let step = match ProjectState::parse(&project.state) {
+            Some(ProjectState::Published) => Step::Published,
+            Some(ProjectState::Completed) if in_publication(publication) => Step::Published,
+            Some(ProjectState::Completed) if blocked => return Self::blocked(Fix::Reopen),
+            Some(ProjectState::Completed) => Step::Upload,
+            Some(ProjectState::Open) | None if blocked => return Self::blocked(Fix::Remove),
+            Some(ProjectState::Open) | None if items.is_empty() => Step::Arrange,
+            Some(ProjectState::Open) | None if exported => Step::Cut,
+            Some(ProjectState::Open) | None => Step::Package,
+        };
+        Self { step, fix: None }
+    }
+
+    fn blocked(fix: Fix) -> Self {
+        Self {
+            step: Step::Arrange,
+            fix: Some(fix),
         }
     }
 
+    pub fn next_text(self) -> &'static str {
+        match self.fix {
+            Some(Fix::Remove) => "Gesperrte Clips aus dem Projekt entfernen",
+            Some(Fix::Reopen) => {
+                "Projekt wieder öffnen, gesperrte Clips entfernen und neu schneiden"
+            }
+            None => self.step.next_text(),
+        }
+    }
+}
+
+impl Step {
     fn title(self) -> &'static str {
         match self {
             Self::Arrange => "Clips ordnen",
@@ -52,7 +87,7 @@ impl Step {
         }
     }
 
-    pub fn next_text(self) -> &'static str {
+    fn next_text(self) -> &'static str {
         match self {
             Self::Arrange => "Clips im Archiv auswählen und hinzufügen",
             Self::Package => "Reihenfolge prüfen und Schnittpaket laden",
@@ -77,10 +112,10 @@ pub async fn load(
     studio: &Studio,
     project: &Project,
     items: &[ProjectItem],
-) -> dl_clip_studio::Result<Step> {
+) -> dl_clip_studio::Result<Progress> {
     let publication = publications::latest_for_project(&studio.pool, project.id).await?;
     let exported = projects::exported(&studio.pool, project.id, items).await?;
-    Ok(Step::current(
+    Ok(Progress::current(
         project,
         items,
         exported,
@@ -139,7 +174,25 @@ fn action(step: Step, current: Step, project: &Project, has_items: bool) -> Mark
     }
 }
 
-pub fn step_list(project: &Project, has_items: bool, current: Step) -> Markup {
+fn fix_action(fix: Fix, project: &Project) -> Markup {
+    let id = project.id;
+    html! {
+        @match fix {
+            Fix::Remove => {
+                a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/projekte/{id}#project-items"))) { "Clips entfernen" }
+            }
+            Fix::Reopen => {
+                form data-api=(format!("POST {}", api(&format!("/projects/{id}/reopen")))) data-confirm="Projekt wieder öffnen? Danach kannst du die Reihenfolge ändern." {
+                    input type="hidden" name="rev" value=(project.revision) data-int data-rev;
+                    button class="ccs-btn ccs-btn-primary" { "Projekt wieder öffnen" }
+                }
+            }
+        }
+    }
+}
+
+pub fn step_list(project: &Project, has_items: bool, progress: Progress) -> Markup {
+    let current = progress.step;
     html! {
         section id="project-steps" class="ccs-panel" data-row=(api(&format!("/projects/{}/steps", project.id))) data-kind="project" data-id=(project.id) data-rev=(project.revision) aria-labelledby="project-steps-title" {
             h2 id="project-steps-title" { "Nächste Schritte" }
@@ -148,11 +201,18 @@ pub fn step_list(project: &Project, has_items: bool, current: Step) -> Markup {
                     li class=[(step < current).then_some("is-done")] aria-current=[(step == current).then_some("step")] {
                         span class="ccs-flow-num" aria-hidden="true" { (index + 1) }
                         div class="ccs-flow-text" {
-                            span { (step.title()) }
+                            span {
+                                @if progress.fix.is_some() && step == current { "Gesperrte Clips entfernen" }
+                                @else { (step.title()) }
+                            }
                             @if step < current { span class="ccs-meta" { "Erledigt" } }
                             @if step == current { span class="ccs-meta" { "Jetzt dran" } }
                         }
-                        (action(step, current, project, has_items))
+                        @match progress.fix {
+                            Some(fix) if step == current => { (fix_action(fix, project)) }
+                            Some(_) => {}
+                            None => { (action(step, current, project, has_items)) }
+                        }
                     }
                 }
             }

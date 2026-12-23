@@ -297,6 +297,7 @@ pub fn project_items(project: &Project, items: &[ProjectItem], editable: bool) -
                                         duration_label(item.duration_ms),
                                         Some(state_label(&item.state).into()),
                                         (!item.consent_active).then(|| "Zustimmung beendet".into()),
+                                        (!item.usable).then(|| "Nicht verwendbar".into()),
                                     ]))
                                 }
                                 @if let Some(note) = &item.note { p class="ccs-meta" { (note) } }
@@ -471,7 +472,12 @@ mod tests {
     #[test]
     fn a_link_clip_is_never_told_about_an_upload_that_did_not_arrive() {
         for source in ["twitch", "medal", "youtube"] {
-            for code in ["file_missing", "probe_failed", "download_failed", "too_large"] {
+            for code in [
+                "file_missing",
+                "probe_failed",
+                "download_failed",
+                "too_large",
+            ] {
                 assert!(text(code, source).contains("Link"), "{source} {code}");
             }
         }

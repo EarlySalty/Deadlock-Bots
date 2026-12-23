@@ -159,6 +159,19 @@ pub async fn complete(
     let Some(project) = row else {
         return Err(cas_miss(&mut *tx, "projects", id).await?);
     };
+    let unusable: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT c.id FROM clip_studio.project_items i
+           JOIN clip_studio.clips c ON c.id = i.clip_id
+          WHERE i.project_id = $1 AND NOT {usable}
+          ORDER BY i.position",
+        usable = usable_clip()
+    ))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !unusable.is_empty() {
+        return Err(Error::Unusable(unusable));
+    }
     audit::record(
         &mut *tx,
         Some(actor_id),

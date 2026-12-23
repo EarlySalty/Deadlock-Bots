@@ -182,6 +182,30 @@ async fn cas_conflict_contract() {
 
 #[tokio::test]
 #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn completion_refuses_a_blocked_clip_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let project = projects::create(pool, GUILD, "Woche 2", None, OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, &[a, b])
+        .await
+        .expect("items");
+    reject(pool, b, "Ton fehlt").await;
+
+    assert!(matches!(
+        projects::complete(pool, project.id, project.revision, OWNER).await,
+        Err(Error::Unusable(ids)) if ids == vec![b]
+    ));
+    let (stored, _) = projects::get(pool, project.id).await.expect("project");
+    assert_eq!(stored.state, "open");
+    assert_eq!(stored.revision, project.revision);
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
 async fn export_layout_contract() {
     let db = db().await;
     let pool = db.pool();

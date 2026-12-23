@@ -11,7 +11,7 @@ use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
 use super::queue::{work_queue, Queue};
-use super::steps::{self, Step};
+use super::steps::{self, Fix, Progress};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::auth::Viewer;
 use crate::clip_studio::{media, route_probe, Shared, Studio};
@@ -163,7 +163,7 @@ const ACTIVE_PROJECTS: usize = 5;
 struct ActiveProject {
     project: Project,
     extent: String,
-    step: Step,
+    step: Progress,
 }
 
 async fn active_projects(
@@ -385,6 +385,7 @@ pub async fn publish(
     let retry = latest
         .as_ref()
         .is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
+    let fix = Progress::current(&project, &items, false, latest.as_ref()).fix;
     let blocked: Vec<String> = items
         .iter()
         .filter(|item| !item.usable)
@@ -395,7 +396,7 @@ pub async fn publish(
         h1 class="ccs-h1-compact" { "Veröffentlichen: " (project.title) }
         p class="ccs-meta" { (steps::extent(&items)) }
         @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
-        @if project.state == ProjectState::Completed.as_str() && retry && !blocked.is_empty() {
+        @if fix == Some(Fix::Reopen) {
             section class="ccs-panel" {
                 h2 { "Projekt wieder öffnen" }
                 p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Öffne das Projekt wieder, entferne sie, schließe es erneut ab und lade dann das neu geschnittene Video hoch." }
@@ -432,7 +433,11 @@ pub async fn publish(
         } @else if project.state == ProjectState::Open.as_str() {
             section class="ccs-panel" {
                 h2 { "Projekt noch offen" }
-                p { "Ein Video lädst du hoch, sobald das Projekt abgeschlossen ist." }
+                @if fix == Some(Fix::Remove) {
+                    p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Entferne sie im Projekt, bevor du es abschließt." }
+                } @else {
+                    p { "Ein Video lädst du hoch, sobald das Projekt abgeschlossen ist." }
+                }
                 a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/projekte/{id}"))) { "Zum Projekt" }
             }
         }
