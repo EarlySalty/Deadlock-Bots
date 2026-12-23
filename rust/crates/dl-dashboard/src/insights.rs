@@ -1467,6 +1467,29 @@ fn parse_csv(input: &str) -> Option<Vec<Vec<String>>> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn unknown_export_answer_lists_the_columns_the_page_shows(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (csv, columns, promise) in [
+            (
+                "alpha,,<b>\n1,2,3\n",
+                json!(["alpha", "<b>"]),
+                "stehen unten",
+            ),
+            ("", json!([]), "keine Spaltenüberschriften"),
+        ] {
+            let response = unknown_export_response("x.csv".to_string(), csv, "unbekannt");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body["details"]["headers"], columns);
+            assert!(body["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(promise)));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "testing")]
     #[tokio::test]
     async fn teilnahme_zaehlt_echte_ereignisse_ohne_online_und_doppelte_beitritte(
