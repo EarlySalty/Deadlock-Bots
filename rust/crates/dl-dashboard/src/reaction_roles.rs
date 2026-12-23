@@ -334,12 +334,22 @@ async fn load_names(pool: &PgPool) -> DashboardDbResult<DiscordNames> {
     })
 }
 
+async fn names_or_empty(pool: &PgPool) -> DiscordNames {
+    load_names(pool).await.unwrap_or_else(|err| {
+        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, Kanal- und Rollennamen fehlen in der Ansicht");
+        DiscordNames::default()
+    })
+}
+
+fn add_names(mapping: &mut Value, channel_id: i64, role_id: i64, names: &DiscordNames) {
+    mapping["source_channel_name"] = json!(names.channels.get(&channel_id));
+    mapping["role_name"] = json!(names.roles.get(&role_id));
+}
+
 fn named_mapping_json(row: MappingRow, names: &DiscordNames) -> Value {
-    let channel_name = names.channels.get(&row.source_channel_id).cloned();
-    let role_name = names.roles.get(&row.role_id).cloned();
+    let (channel_id, role_id) = (row.source_channel_id, row.role_id);
     let mut mapping = mapping_json(row);
-    mapping["source_channel_name"] = json!(channel_name);
-    mapping["role_name"] = json!(role_name);
+    add_names(&mut mapping, channel_id, role_id, names);
     mapping
 }
 
@@ -347,10 +357,7 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
-    let names = load_names(app.pool()).await.unwrap_or_else(|err| {
-        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, Kanal- und Rollennamen fehlen in der Ansicht");
-        DiscordNames::default()
-    });
+    let names = names_or_empty(app.pool()).await;
     let result = sqlx::query!(
         r#"
         SELECT id, guild_id, source_channel_id, message_id, emoji, role_id,
@@ -418,10 +425,17 @@ pub async fn reaction_role_upsert(
         Err(resp) => return resp,
     };
     let ts = chrono::Utc::now();
+    let (channel_id, role_id) = (payload.source_channel_id as i64, payload.role_id as i64);
     let result = save_mapping(app.pool(), payload, ts).await;
 
     match result {
-        Ok(Some(mapping)) => {
+        Ok(Some(mut mapping)) => {
+            add_names(
+                &mut mapping,
+                channel_id,
+                role_id,
+                &names_or_empty(app.pool()).await,
+            );
             tracing::info!(
                 target: "audit",
                 action = "reaction_role.upsert",
