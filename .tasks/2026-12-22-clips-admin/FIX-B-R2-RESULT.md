@@ -15,6 +15,11 @@ Fix: `projects::set_items` rejects an unusable clip only if it is not yet in thi
 guild stay rejected (`c.id IS NULL` applies to every id). The read runs in the same transaction after `bump`, before the
 DELETE. No trigger or constraint on `clip_studio.project_items` checks usability (only FKs, primary key, position).
 
+Second member found: "Schnittpaket laden" was offered on a published project (or one with a live publication) holding a
+blocked clip, although `load_export` refuses it, for example after a consent was revoked after publication.
+`Progress` returned the published step without looking at blocked clips. `pages/steps.rs` now carries `blocked` in
+`Progress` and offers the download only without a blocked clip.
+
 Search: `Error::Unusable` and readers of `ProjectItem.usable` in `dl-clip-studio` and `dl-bot/src/clip_studio`, plus
 `step_action`, `fix_action`, the project items list, the archive bulk bar and the publish page. 13 members.
 
@@ -24,7 +29,7 @@ Search: `Error::Unusable` and readers of `ProjectItem.usable` in `dl-clip-studio
 | "Clips entfernen" (fix link) | open, blocked | same | fixed |
 | Bulk "add to project" | open projects only | `set_items` | fixed for blocked clips already inside; adding a blocked clip is refused and names it |
 | "Clips auswählen" | no items | none | agrees; this is the next step after the last removal |
-| "Schnittpaket laden" | not blocked | `load_export`, `missing_media`, `write_zip` | not offered while blocked |
+| "Schnittpaket laden" | any, including published and live publication | `load_export`, `missing_media`, `write_zip` | fixed; was offered on published and live projects, now never while blocked |
 | "Abschließen" | open, not blocked | `complete` | not offered while blocked |
 | "Projekt wieder öffnen" (step and publish page) | completed, blocked, latest publication none, failed or cleaned | `reopen` | agrees: a second publication needs a fresh revision and the page offers no upload while one is live, nothing leaves failed or cleaned |
 | Upload form | completed, not blocked | `publications::create` | not offered while blocked |
@@ -54,6 +59,8 @@ Search: every reader of `yt-dlp`, `ffmpeg`, `ffprobe` output in `dl-bot/src/clip
 | `preview.rs` ffmpeg/ffprobe sites | exempt: no output parsing |
 
 Recording (yt-dlp 2026.10.26, raw `od -c`): `FIX-B-R2-YTDLP.txt`. The five stdout recordings are the unit test fixtures.
+The runs used the `download()` arguments with a relative `-o` and `--load-info-json` instead of a URL, against a local
+file server. Trailing blanks of the dump are trimmed; `od` shows a space byte as a blank field.
 
 ## Proof
 
@@ -61,12 +68,14 @@ Recording (yt-dlp 2026.10.26, raw `od -c`): `FIX-B-R2-YTDLP.txt`. The five stdou
 |---|---|
 | New contract tests against the old `projects.rs`, on ionos | 2 failed with `Unusable([3, 2, 1])` and `Unusable([2])` |
 | `dl-clip-studio` suite including ignored tests, on ionos | 6 unit and 14 contract tests passed |
-| `dl-bot` `clip_studio` tests including ignored, on ionos, features `ccs-preview,dl-discord/testing` | 16 passed |
+| `dl-bot` `clip_studio` tests including ignored, on ionos, features `ccs-preview,dl-discord/testing` | 17 passed |
+| Export link test (open, completed, published; with and without a blocked clip) | passed, part of the 17 |
+| Visual check, preview on ionos, published project with a revoked clip, 1280 and 390 px | no export link, clip marked "Nicht verwendbar", no sideways scrolling; unblocked projects keep the link (temporary seed, not committed) |
+| `git diff --check origin/main`, `gitleaks git --redact` over the fix commits | clean |
 | rustfmt check for `dl-bot`, `dl-clip-studio` | clean |
 | clippy for both crates, all targets, features as above | exit 0, no warning in the clip studio |
 
 With `-D warnings` clippy stops in `dl-changelog` (`must_use` lint), a crate this fix does not touch.
-No page markup changed, so no visual check.
 
 ## Open points
 

@@ -34,6 +34,7 @@ pub enum Fix {
 pub struct Progress {
     pub step: Step,
     pub fix: Option<Fix>,
+    pub blocked: bool,
 }
 
 impl Progress {
@@ -54,13 +55,18 @@ impl Progress {
             Some(ProjectState::Open) | None if exported => Step::Cut,
             Some(ProjectState::Open) | None => Step::Package,
         };
-        Self { step, fix: None }
+        Self {
+            step,
+            fix: None,
+            blocked,
+        }
     }
 
     fn blocked(fix: Fix) -> Self {
         Self {
             step: Step::Arrange,
             fix: Some(fix),
+            blocked: true,
         }
     }
 
@@ -145,7 +151,8 @@ fn clip_count(count: usize) -> String {
     }
 }
 
-fn action(step: Step, current: Step, project: &Project, has_items: bool) -> Markup {
+fn action(step: Step, progress: Progress, project: &Project, has_items: bool) -> Markup {
+    let current = progress.step;
     let id = project.id;
     let open = project.state == ProjectState::Open.as_str();
     let publish = path(&format!("/studio/veroeffentlichen/{id}"));
@@ -154,7 +161,7 @@ fn action(step: Step, current: Step, project: &Project, has_items: bool) -> Mark
             Step::Arrange if !has_items => {
                 a class="ccs-btn ccs-btn-primary" href=(path("/studio#archiv")) { "Clips auswählen" }
             }
-            Step::Package if has_items => {
+            Step::Package if has_items && !progress.blocked => {
                 a class={ "ccs-btn" @if current == Step::Package { " ccs-btn-primary" } } href=(api(&format!("/projects/{id}/export.zip"))) { "Schnittpaket laden" }
             }
             Step::Complete if open && has_items => {
@@ -211,10 +218,62 @@ pub fn step_list(project: &Project, has_items: bool, progress: Progress) -> Mark
                         @match progress.fix {
                             Some(fix) if step == current => { (fix_action(fix, project)) }
                             Some(_) => {}
-                            None => { (action(step, current, project, has_items)) }
+                            None => { (action(step, progress, project, has_items)) }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(state: ProjectState) -> Project {
+        Project {
+            id: 7,
+            guild_id: 1,
+            title: "Woche".into(),
+            intro: None,
+            state: state.as_str().into(),
+            assignee_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            completed_at: None,
+            revision: 3,
+        }
+    }
+
+    fn item(clip_id: i64, usable: bool) -> ProjectItem {
+        ProjectItem {
+            position: 1,
+            clip_id,
+            credit_name: "anna".into(),
+            credit_hidden: false,
+            state: "published".into(),
+            duration_ms: None,
+            note: None,
+            consent_active: usable,
+            usable,
+            has_media: true,
+        }
+    }
+
+    #[test]
+    fn the_export_link_is_never_offered_with_a_blocked_clip() {
+        for state in [
+            ProjectState::Open,
+            ProjectState::Completed,
+            ProjectState::Published,
+        ] {
+            for usable in [true, false] {
+                let project = project(state);
+                let items = [item(1, usable), item(2, usable)];
+                let progress = Progress::current(&project, &items, false, None);
+                let markup = step_list(&project, true, progress).into_string();
+                assert_eq!(markup.contains("export.zip"), usable, "{state:?} {usable}");
             }
         }
     }
