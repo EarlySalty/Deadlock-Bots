@@ -2,7 +2,7 @@
 
 ## Umfang
 
-`#betrieb` verwendet einen versionierten, serverseitigen Einstellungskatalog statt einer eigenen kurzen Feldliste im Browser. Der Discord-Katalog klassifiziert 306 Felder: 146 sind betrieblich änderbar, 160 sind geschützt (`rust/crates/dl-core/src/settings_catalog.tsv`, geladen in `rust/crates/dl-core/src/admin_settings.rs:6-9`). Die Steam-Seite erweitert die bisherigen Betriebswerte um den vollständigen typisierten Steam-Katalog; kontobezogene Einträge werden für die tatsächlich konfigurierten Konto-IDs erzeugt.
+`#betrieb` verwendet einen versionierten, serverseitigen Einstellungskatalog statt einer eigenen kurzen Feldliste im Browser. Der Discord-Katalog klassifiziert 319 Felder: 147 sind betrieblich änderbar, 172 sind geschützt (`rust/crates/dl-core/src/settings_catalog.tsv`, geladen in `rust/crates/dl-core/src/admin_settings.rs:6-9`). Die Steam-Seite erweitert die bisherigen Betriebswerte um den vollständigen typisierten Steam-Katalog; kontobezogene Einträge werden für die tatsächlich konfigurierten Konto-IDs erzeugt.
 
 Das ist die Konfiguration der an dieser Seite angebundenen Discord- und Steam-Dienste. Eigenständige Twitch-/Brain-Dienstkonfigurationen und bislang fest programmierte Konstanten anderer Repositories werden dadurch nicht automatisch zu Dashboard-Einstellungen. Die Discord-seitigen Brain-Schalter und KI-Anwendungsfälle sind enthalten.
 
@@ -20,7 +20,7 @@ Speichern startet keinen Dienst neu. Die Anzeige unterscheidet gespeicherten Dat
 
 Für jeden der 14 KI-Anwendungsfälle sind Anbieter, Modell-Pin, Ausgabetoken-Limit, Temperatur, Denkaufwand und Zeitlimit je Anfrageversuch einstellbar. Nicht gesetzte Werte behalten die bisherige Aufrufsemantik bei, einschließlich JSON-Ausgabe und explizitem Denk-Aus der Klassifizierer. Ein äußeres Zeitlimit des jeweiligen Bot-Flows bleibt bestehen.
 
-Ausnahme sind Textmoderation und KI-Verifizierung: Anbieter, Modell, Temperatur und Denkaufwand legt dort das KI-Gateway in den Slots `moderation_text` und `moderation_verify` fest, die Felder sind im Katalog geschützt (`rust/crates/dl-core/src/settings_catalog.tsv:257-268`).
+Ausnahme sind Textmoderation und KI-Verifizierung: Anbieter, Modell, Temperatur und Denkaufwand legt dort das KI-Gateway in den Slots `moderation_text` und `moderation_verify` fest, die Felder sind im Katalog geschützt (`rust/crates/dl-core/src/settings_catalog.tsv:260-271`).
 
 Die Modellpriorität ist:
 
