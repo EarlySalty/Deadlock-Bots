@@ -403,6 +403,21 @@ pub async fn erase(
     Ok(counts)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Member,
+    Streamer,
+    Nobody,
+}
+
+pub fn owner(creator_discord_id: Option<i64>, broadcaster_id: Option<&str>) -> Owner {
+    match (creator_discord_id, broadcaster_id) {
+        (Some(_), _) => Owner::Member,
+        (None, Some(_)) => Owner::Streamer,
+        (None, None) => Owner::Nobody,
+    }
+}
+
 const OWN_CLIP: &str = "(c.creator_discord_id = $1
     OR (c.creator_discord_id IS NULL AND c.broadcaster_id = ANY($2)))";
 

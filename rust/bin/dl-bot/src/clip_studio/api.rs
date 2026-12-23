@@ -284,7 +284,11 @@ async fn withdraw(
     let clip = clips::withdraw(&studio.pool, id, creator).await?;
     studio.events.publish("clip", clip.id, clip.revision);
     Reply::new()
-        .html(fragments::my_clip_row(&clip, None, studio.cfg.max_upload_bytes))
+        .html(fragments::my_clip_row(
+            &clip,
+            None,
+            studio.cfg.max_upload_bytes,
+        ))
         .toast("Clip zurückgezogen.")
         .done()
 }

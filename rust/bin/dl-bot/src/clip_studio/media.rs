@@ -351,7 +351,12 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
-        .args(["--no-playlist", "--no-progress", "--no-config", "--no-quiet"])
+        .args([
+            "--no-playlist",
+            "--no-progress",
+            "--no-config",
+            "--no-quiet",
+        ])
         .args(["--encoding", "utf-8", "--print"])
         .arg(format!("after_move:{TITLE_LINE}%(title)s"))
         .args(["--max-filesize", &studio.cfg.max_upload_bytes.to_string()])

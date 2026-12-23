@@ -257,7 +257,7 @@ fn bulk_bar(viewer: &Viewer, open_projects: &[dl_clip_studio::model::Project]) -
                     div class="ccs-stack" {
                         label for="bulk-reason" { "Grund für alle ausgewählten Clips" }
                         textarea id="bulk-reason" name="reason" rows="2" maxlength="500" aria-describedby="bulk-reason-hint" {}
-                        p id="bulk-reason-hint" class="ccs-meta" { "Wer den Clip selbst eingereicht hat, sieht den Text in „Meine Clips“." }
+                        p id="bulk-reason-hint" class="ccs-meta" { "Einsender sehen den Text in „Meine Clips“ und im Daten-Download. Bei Clips ohne Einsender sieht ihn im Daten-Download, wer den Twitch-Kanal verknüpft hat." }
                         button class="ccs-btn ccs-btn-danger" name="action" value="blocked" { "Ausgewählte ablehnen" }
                     }
                 }

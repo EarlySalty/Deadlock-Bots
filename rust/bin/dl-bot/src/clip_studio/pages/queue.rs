@@ -1,4 +1,5 @@
 use dl_clip_studio::model::{Action, Clip, ClipState, PoolCounts};
+use dl_clip_studio::privacy::{self, Owner};
 use dl_clip_studio::store::clips;
 use maud::{html, Markup};
 
@@ -53,10 +54,14 @@ fn invitation(submit_url: Option<&str>, viewer: &Viewer, open: &str) -> Markup {
 }
 
 fn reason_hint(clip: &Clip) -> &'static str {
-    if clip.creator_discord_id.is_some() {
-        "Die Person sieht den Text in „Meine Clips“."
-    } else {
-        "Der Grund bleibt intern. Zu diesem Clip gibt es kein Konto, das ihn sehen könnte."
+    match privacy::owner(clip.creator_discord_id, clip.broadcaster_id.as_deref()) {
+        Owner::Member => "Die Person sieht den Text in „Meine Clips“ und im Daten-Download.",
+        Owner::Streamer => {
+            "Wer diesen Twitch-Kanal verknüpft hat, sieht den Text im eigenen Daten-Download."
+        }
+        Owner::Nobody => {
+            "Der Grund bleibt intern. Zu diesem Clip gibt es kein Konto, das ihn sehen könnte."
+        }
     }
 }
 

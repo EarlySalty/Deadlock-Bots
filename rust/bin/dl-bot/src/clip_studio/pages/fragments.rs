@@ -2,6 +2,7 @@ use dl_clip_studio::model::{
     failure_code, Action, Clip, ClipState, Project, ProjectItem, Publication, PublicationState,
     Rejection, SourceKind,
 };
+use dl_clip_studio::privacy::{self, Owner};
 use dl_clip_studio::voting::{Ranked, Tally};
 use maud::{html, Markup};
 use std::borrow::Cow;
@@ -12,6 +13,20 @@ use super::{berlin_date, berlin_datetime, duration_label, icon, joined, megabyte
 
 pub fn api(rest: &str) -> String {
     path(&format!("/api{rest}"))
+}
+
+fn note_texts(clip: &Clip) -> (&'static str, Option<&'static str>) {
+    match privacy::owner(clip.creator_discord_id, clip.broadcaster_id.as_deref()) {
+        Owner::Member => (
+            "Notiz",
+            Some("Die Person sieht Notiz und Tags, wenn sie ihre Daten herunterlädt."),
+        ),
+        Owner::Streamer => (
+            "Notiz",
+            Some("Wer diesen Twitch-Kanal verknüpft hat, sieht Notiz und Tags im eigenen Daten-Download."),
+        ),
+        Owner::Nobody => ("Notiz (nur für das Team)", None),
+    }
 }
 
 pub fn state_label(state: &str) -> &'static str {
@@ -199,12 +214,16 @@ pub fn clip_card(
                 @if viewer.can(Action::BuildProject) {
                     details class="ccs-notes" {
                         summary { "Notiz und Tags" }
+                        @let (note_label, note_reader) = note_texts(clip);
                         form data-api=(format!("POST {}", api(&format!("/clips/{id}/notes")))) {
                             input type="hidden" name="rev" value=(clip.revision) data-int;
-                            label for={ "note-" (id) } { "Notiz (nur für das Team)" }
-                            textarea id={ "note-" (id) } name="note" rows="2" maxlength="500" { (clip.note.as_deref().unwrap_or_default()) }
+                            label for={ "note-" (id) } { (note_label) }
+                            textarea id={ "note-" (id) } name="note" rows="2" maxlength="500" aria-describedby=[note_reader.map(|_| format!("note-reader-{id}"))] { (clip.note.as_deref().unwrap_or_default()) }
                             label for={ "tags-" (id) } { "Tags, durch Komma getrennt" }
                             input id={ "tags-" (id) } name="tags" value=(clip.tags.join(", ")) maxlength="200";
+                            @if let Some(reader) = note_reader {
+                                p id={ "note-reader-" (id) } class="ccs-meta" { (reader) }
+                            }
                             button class="ccs-btn ccs-btn-small" { "Speichern" }
                         }
                     }

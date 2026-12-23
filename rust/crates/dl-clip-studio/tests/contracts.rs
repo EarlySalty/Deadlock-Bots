@@ -361,6 +361,67 @@ async fn audit_rows_with(pool: &PgPool, text: &str) -> i64 {
         .expect("audit")
 }
 
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn reader_hint_matches_the_export_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let cases = [
+        (Some(641), None),
+        (Some(642), Some("tw-642")),
+        (None, Some("tw-643")),
+        (None, None),
+    ];
+    for (index, (creator, broadcaster)) in (0_i64..).zip(cases) {
+        let author = 650 + index;
+        let clip_id = ready_clip(pool, author, "leser", &format!("{author}.mp4")).await;
+        sqlx::query(
+            "UPDATE clip_studio.clips SET creator_discord_id = $2, broadcaster_id = $3,
+                    note = 'Merkzettel' WHERE id = $1",
+        )
+        .bind(clip_id)
+        .bind(creator)
+        .bind(broadcaster)
+        .execute(pool)
+        .await
+        .expect("ownership");
+        reject(pool, clip_id, "Der Ton fehlt.").await;
+
+        let account = creator.unwrap_or(660 + index);
+        if let Some(twitch) = broadcaster {
+            let linked = if creator.is_some() {
+                670 + index
+            } else {
+                account
+            };
+            sqlx::query(
+                "INSERT INTO core.discord_platform_connections
+                     (discord_id, platform, platform_user_id, platform_login, verified, updated_at)
+                 VALUES ($1, 'twitch', $2, $2, true, now())",
+            )
+            .bind(linked)
+            .bind(twitch)
+            .execute(pool)
+            .await
+            .expect("link");
+            if creator.is_some() {
+                assert!(exported_reasons(pool, linked).await.is_empty());
+            }
+        }
+
+        let readers = match privacy::owner(creator, broadcaster) {
+            privacy::Owner::Member | privacy::Owner::Streamer => vec!["Der Ton fehlt."],
+            privacy::Owner::Nobody => Vec::new(),
+        };
+        assert_eq!(exported_reasons(pool, account).await, readers);
+        let exported = privacy::export(pool, account).await.expect("export");
+        assert_eq!(
+            exported["clip_studio.clips"][0]["note"].as_str(),
+            (!readers.is_empty()).then_some("Merkzettel")
+        );
+    }
+}
+
 async fn reject(pool: &PgPool, clip_id: i64, reason: &str) {
     let revision = clips::get(pool, clip_id).await.expect("clip").revision;
     clips::moderate(pool, clip_id, revision, Decision::Reject(reason), OWNER)

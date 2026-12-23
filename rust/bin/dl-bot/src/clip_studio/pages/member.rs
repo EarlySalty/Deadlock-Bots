@@ -446,7 +446,7 @@ pub async fn mine(
                     }
                 }
             } @else {
-                p { "Zu deinem Konto sind hier keine Daten gespeichert." }
+                p { "Zu deinem Konto sind hier keine Daten gespeichert, die du herunterladen oder löschen kannst. Hast du früher schon einmal gelöscht, bleibt ein Sperrvermerk, damit deine Clips nicht ohne neue Zustimmung wieder übernommen werden." }
             }
         }
     };
