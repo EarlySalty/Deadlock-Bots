@@ -7,9 +7,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const {JSDOM, VirtualConsole} = require(process.argv[2] || 'jsdom');
 const chartTestModules=process.argv[3];
 const html = fs.readFileSync(path.join(__dirname, '../service/static/dashboard.html'), 'utf8');
+const CHART_PATH = '/vendor/chart-4.4.6.umd.min.js';
+const CHART_SHA384 = 'Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3';
 const ID_A = '1411350229747241010';
 const ID_B = '1118439769626648601';
 const GUILD_A = '1289721245281292288';
@@ -67,7 +70,7 @@ function assertResolvedCharts(capturedCharts,poisonDefaults=false) {
     if(!chartTestModules) return;
     const {Chart,BasicPlatform,registerables}=require(path.join(chartTestModules,'chart.js'));
     const {createCanvas}=require(path.join(chartTestModules,'canvas'));
-    const pinnedVersion=html.match(/chart\.js@([^/]+)/)?.[1];
+    const pinnedVersion=CHART_PATH.match(/chart-([\d.]+)\.umd/)[1];
     assert.equal(Chart.version,pinnedVersion,'Canvas QA uses the same pinned Chart.js version as the dashboard');
     Chart.register(...registerables);
     if(poisonDefaults) {
@@ -204,7 +207,7 @@ function deliver(viewer = 'member', data = {}) {
 }
 const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
-function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = []} = {}) {
+function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true} = {}) {
     const page = {calls:[], errors:[], aborts:[], failing:new Set(failing), denied:new Set()};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
@@ -218,8 +221,10 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
             window.matchMedia = () => ({matches:false,addListener(){},addEventListener(){}});
             window.HTMLElement.prototype.scrollIntoView = function(){};
             window.HTMLCanvasElement.prototype.getContext = function() { return {canvas:this}; };
-            window.Chart = class { constructor(canvas,config) {this.data=config.data;this.options=config.options;} destroy(){} resize(){} update(){} };
-            window.Chart.defaults={};
+            if (library) {
+                window.Chart = class { constructor(canvas,config) {this.data=config.data;this.options=config.options;} destroy(){} resize(){} update(){} };
+                window.Chart.defaults={};
+            }
             window.AbortSignal.timeout = () => {
                 const controller = new window.AbortController();
                 page.aborts.push(() => controller.abort(new window.DOMException('timeout','TimeoutError')));
@@ -519,6 +524,40 @@ async function sweepEveryView() {
 function assertShown(page, panel, label) {
     assert.ok(panel.classList.contains('ready'), label+': a failed part never keeps the tab hidden');
     assert.ok(page.dom.window.document.getElementById('tab-loading').hidden, label+': the loading state is gone');
+}
+async function checkChartLibrary() {
+    const bytes = fs.readFileSync(path.join(__dirname, '../service/static', CHART_PATH));
+    assert.equal(createHash('sha384').update(bytes).digest('base64'), CHART_SHA384, 'the vendored library is the pinned release');
+    assert.ok(routes.some(route => route.test(CHART_PATH)), 'the library has a route');
+    const head = html.slice(0, html.indexOf('</head>'));
+    assert.doesNotMatch(head, /<(script|link)\b[^>]*(src|href)\s*=\s*["'](https?:)?\/\/|@import/i, 'no external resource stands before the first view');
+    const page = openDelivered({library: false});
+    const {window} = page.dom;
+    const {document} = window;
+    const libraries = () => [...document.querySelectorAll('script[src="'+CHART_PATH+'"]')];
+    const open = async name => { document.querySelector('.tab-btn[data-tab="'+name+'"]').click(); await wait(60); };
+    const insights = document.querySelector('.tab-panel[data-tab="insights"]');
+    await wait(60);
+    assert.equal(libraries().length, 0, 'the start view draws no chart and loads no library');
+    await open('insights');
+    assert.equal(libraries().length, 1, 'the first chart asks for the library once');
+    libraries()[0].onerror();
+    await wait(60);
+    assert.equal(libraries().length, 0);
+    assert.ok(insights.querySelectorAll('.chart-note').length > 0, 'a missing library is named in the chart area');
+    for (const note of insights.querySelectorAll('.chart-note')) assert.equal(note.textContent, 'Das Diagramm konnte nicht geladen werden.');
+    assert.ok(insights.classList.contains('ready') && insights.classList.contains('active'), 'the rest of the tab works');
+    await open('overview');
+    await open('insights');
+    assert.equal(libraries().length, 1, 'the next opening tries again');
+    const drawn = [];
+    window.Chart = class { constructor(canvas) {drawn.push(canvas.id);} destroy(){} resize(){} update(){} };
+    libraries()[0].onload();
+    await wait(60);
+    assert.ok(drawn.includes('member-source-chart'), 'the charts are drawn once the library is there');
+    assert.equal(insights.querySelectorAll('.chart-note').length, 0);
+    assert.deepEqual(page.errors, [], 'chart library: no script errors');
+    window.close();
 }
 async function checkTabGate() {
     const page = loadPage('ok', '/api/server-stats');
@@ -831,6 +870,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,5,'only the two explicit Scrim submits, CSV fixture upload and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
+    await checkChartLibrary();
     await checkTabGate();
     await checkStaleAnswers();
     await checkWording();

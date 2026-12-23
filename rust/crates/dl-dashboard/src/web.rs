@@ -413,6 +413,10 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
         .route("/fonts/{name}", get(crate::fonts::serve))
+        .route(
+            "/vendor/chart-4.4.6.umd.min.js",
+            get(crate::vendor::chart_library),
+        )
         .route("/api/auth/me", get(auth_me))
         .route("/auth/discord/login", get(login))
         .route("/auth/discord/callback", get(own_callback))
@@ -3733,6 +3737,29 @@ mod tests {
 
         let body = server_stats_body(&router, &session_id).await;
         assert_eq!(body["member_sources_30d"]["public_links"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_chart_library_is_served_from_our_own_host() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let response = router(app)
+            .oneshot(loopback_get("/vendor/chart-4.4.6.umd.min.js"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=604800"
+        );
+        assert_eq!(
+            body_string(response).await,
+            include_str!("../../../../service/static/vendor/chart-4.4.6.umd.min.js")
+        );
     }
 
     #[tokio::test]

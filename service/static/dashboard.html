@@ -4,7 +4,6 @@
     <meta charset="utf-8">
     <title>Discord-Verwaltung · Deutsche Deadlock Community</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js" integrity="sha384-Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3" crossorigin="anonymous"></script>
     <style>
         @font-face {
             font-family: "Manrope";
@@ -3575,6 +3574,89 @@
 
     // Canvas erbt keine CSS-Textfarben. Jede Instanz bekommt daher ihr vollständiges
     // dunkles Theme, unabhängig von Browserpräferenz und globalen Chart.js-Defaults.
+    const CHART_LIBRARY_URL = '/vendor/chart-4.4.6.umd.min.js';
+    const CHART_LIBRARY_TIMEOUT_MS = 15000;
+    const chartSlots = new Map();
+    let chartLibrary = null;
+
+    function loadChartLibrary() {
+        if (window.Chart) return Promise.resolve();
+        chartLibrary ||= new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            const fail = () => {
+                clearTimeout(timer);
+                script.remove();
+                chartLibrary = null;
+                reject(new Error('chart library'));
+            };
+            const timer = setTimeout(fail, CHART_LIBRARY_TIMEOUT_MS);
+            script.src = CHART_LIBRARY_URL;
+            script.onload = () => {
+                if (!window.Chart) return fail();
+                clearTimeout(timer);
+                resolve();
+            };
+            script.onerror = fail;
+            document.head.appendChild(script);
+        });
+        return chartLibrary;
+    }
+
+    function clearChartNote(canvas) {
+        canvas.parentElement.querySelector(':scope > .chart-note')?.remove();
+        canvas.hidden = false;
+    }
+
+    function showChartNote(canvas) {
+        canvas.hidden = true;
+        if (canvas.parentElement.querySelector(':scope > .chart-note')) return;
+        const note = document.createElement('p');
+        note.className = 'chart-note voice-meta';
+        note.textContent = 'Das Diagramm konnte nicht geladen werden.';
+        canvas.parentElement.appendChild(note);
+    }
+
+    function drawChartSlot(canvas, slot) {
+        if (slot.instance || chartSlots.get(canvas) !== slot) return;
+        clearChartNote(canvas);
+        slot.instance = new Chart(canvas, slot.config);
+    }
+
+    async function drawCharts(panel) {
+        const pending = () => [...chartSlots].filter(([canvas, slot]) => !slot.instance && panel.contains(canvas));
+        if (!pending().length) return;
+        try {
+            await loadChartLibrary();
+        } catch {
+            for (const [canvas] of pending()) showChartNote(canvas);
+            return;
+        }
+        for (const [canvas, slot] of pending()) {
+            try {
+                drawChartSlot(canvas, slot);
+            } catch {
+                showChartNote(canvas);
+            }
+        }
+    }
+
+    function chartHandle(canvas, config) {
+        const slot = { config, instance: null };
+        chartSlots.set(canvas, slot);
+        const panel = canvas.closest('.tab-panel');
+        if (window.Chart) drawChartSlot(canvas, slot);
+        else if (panel.classList.contains('active')) drawCharts(panel);
+        return {
+            destroy() {
+                slot.instance?.destroy();
+                if (chartSlots.get(canvas) !== slot) return;
+                chartSlots.delete(canvas);
+                clearChartNote(canvas);
+            },
+            resize() { slot.instance?.resize(); },
+        };
+    }
+
     function createDashboardChart(canvas, config) {
         const theme = DASHBOARD_CHART_THEME;
         const options = config.options || {};
@@ -3604,7 +3686,7 @@
                 title: { ...scale.title, color: theme.text, font: font(scale.title?.font, 14) },
             };
         }
-        return new Chart(canvas, {
+        return chartHandle(canvas, {
             ...config,
             options: {
                 ...options, color: theme.text, font: font(options.font), locale: 'de-DE',
@@ -9785,6 +9867,7 @@ document.getElementById("insights-refreshInsights").addEventListener("click", lo
             const panel = panels.find(item => item.dataset.tab === target);
             const started = complete?.has(target) ? [] : startLoads(target);
             if (!firstLoads.has(target)) firstLoads.set(target, Promise.allSettled(started).then(() => reveal(panel)));
+            drawCharts(panel);
             showTabState();
         }
         buttons.forEach(button => button.addEventListener('click', () => activate(button.dataset.tab)));

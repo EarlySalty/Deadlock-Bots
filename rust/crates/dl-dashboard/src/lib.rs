@@ -49,6 +49,7 @@ pub mod server_stats;
 pub mod session;
 pub mod survey;
 pub mod token;
+pub mod vendor;
 pub mod visual_brain;
 pub mod web;
 

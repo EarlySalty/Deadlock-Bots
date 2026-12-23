@@ -20,6 +20,7 @@ pub const AGENT_RULES: &[Rule] = &[
     ("GET", "/admin", Read),
     ("GET", "/insights", Read),
     ("GET", "/fonts/{name}", Read),
+    ("GET", "/vendor/chart-4.4.6.umd.min.js", Read),
     ("GET", "/api/auth/me", Read),
     ("GET", "/auth/discord/login", Blocked(Category::Oauth)),
     ("GET", "/auth/discord/callback", Blocked(Category::Oauth)),
