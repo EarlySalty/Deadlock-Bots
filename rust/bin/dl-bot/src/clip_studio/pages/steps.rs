@@ -1,5 +1,6 @@
 use dl_clip_studio::model::{Project, ProjectItem, ProjectState, Publication, PublicationState};
-use dl_clip_studio::store::{projects, publications};
+use dl_clip_studio::store::projects;
+use dl_clip_studio::store::publications::{self, BlockedClip, Blocker};
 use maud::{html, Markup};
 
 use super::fragments::api;
@@ -28,6 +29,39 @@ const LISTED: [Step; 5] = [
 pub enum Fix {
     Remove,
     Reopen,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Clear,
+    Stuck(Blocker),
+    Outdated(Vec<BlockedClip>),
+}
+
+pub async fn standing(
+    studio: &Studio,
+    project: &Project,
+    publication: Option<&Publication>,
+) -> dl_clip_studio::Result<Standing> {
+    let Some(publication) = publication else {
+        return Ok(Standing::Clear);
+    };
+    if let Some(blocker) = publications::blocker(&studio.pool, publication).await? {
+        return Ok(Standing::Stuck(blocker));
+    }
+    let same_cut = project
+        .completed_at
+        .is_some_and(|completed| completed <= publication.created_at);
+    if in_publication(Some(publication)) || !same_cut {
+        return Ok(Standing::Clear);
+    }
+    let deleted = publications::deleted_clips(&studio.pool, publication.id).await?;
+    Ok(if deleted.is_empty() {
+        Standing::Clear
+    } else {
+        Standing::Outdated(deleted)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +77,24 @@ impl Progress {
         items: &[ProjectItem],
         exported: bool,
         publication: Option<&Publication>,
+        standing: &Standing,
     ) -> Self {
+        let outdated = matches!(standing, Standing::Outdated(_));
+        let stuck = matches!(standing, Standing::Stuck(_));
         let blocked = items.iter().any(|item| !item.usable);
         let step = match ProjectState::parse(&project.state) {
             Some(ProjectState::Published) => Step::Published,
+            Some(ProjectState::Completed) if stuck => {
+                return Self::fixing(Step::Upload, Fix::Discard, blocked)
+            }
             Some(ProjectState::Completed) if in_publication(publication) => Step::Published,
-            Some(ProjectState::Completed) if blocked => return Self::blocked(Fix::Reopen),
+            Some(ProjectState::Completed) if blocked || outdated || items.is_empty() => {
+                return Self::fixing(Step::Arrange, Fix::Reopen, blocked)
+            }
             Some(ProjectState::Completed) => Step::Upload,
-            Some(ProjectState::Open) | None if blocked => return Self::blocked(Fix::Remove),
+            Some(ProjectState::Open) | None if blocked => {
+                return Self::fixing(Step::Arrange, Fix::Remove, blocked)
+            }
             Some(ProjectState::Open) | None if items.is_empty() => Step::Arrange,
             Some(ProjectState::Open) | None if exported => Step::Cut,
             Some(ProjectState::Open) | None => Step::Package,
@@ -62,20 +106,30 @@ impl Progress {
         }
     }
 
-    fn blocked(fix: Fix) -> Self {
+    fn fixing(step: Step, fix: Fix, blocked: bool) -> Self {
         Self {
-            step: Step::Arrange,
+            step,
             fix: Some(fix),
-            blocked: true,
+            blocked,
+        }
+    }
+
+    fn fix_title(self, fix: Fix) -> &'static str {
+        match fix {
+            Fix::Discard => "Video verwerfen",
+            Fix::Reopen if !self.blocked => "Projekt wieder öffnen",
+            Fix::Remove | Fix::Reopen => "Gesperrte Clips entfernen",
         }
     }
 
     pub fn next_text(self) -> &'static str {
         match self.fix {
             Some(Fix::Remove) => "Gesperrte Clips aus dem Projekt entfernen",
-            Some(Fix::Reopen) => {
+            Some(Fix::Reopen) if self.blocked => {
                 "Projekt wieder öffnen, gesperrte Clips entfernen und neu schneiden"
             }
+            Some(Fix::Reopen) => "Projekt wieder öffnen, Clips prüfen und neu schneiden",
+            Some(Fix::Discard) => "Unter „Veröffentlichen“ das alte Video verwerfen",
             None => self.step.next_text(),
         }
     }
@@ -121,11 +175,13 @@ pub async fn load(
 ) -> dl_clip_studio::Result<Progress> {
     let publication = publications::latest_for_project(&studio.pool, project.id).await?;
     let exported = projects::exported(&studio.pool, project.id, items).await?;
+    let standing = standing(studio, project, publication.as_ref()).await?;
     Ok(Progress::current(
         project,
         items,
         exported,
         publication.as_ref(),
+        &standing,
     ))
 }
 
@@ -185,6 +241,9 @@ fn fix_action(fix: Fix, project: &Project) -> Markup {
     let id = project.id;
     html! {
         @match fix {
+            Fix::Discard => {
+                a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/veroeffentlichen/{id}"))) { "Zur Veröffentlichung" }
+            }
             Fix::Remove => {
                 a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/projekte/{id}#project-items"))) { "Clips entfernen" }
             }
@@ -209,8 +268,10 @@ pub fn step_list(project: &Project, has_items: bool, progress: Progress) -> Mark
                         span class="ccs-flow-num" aria-hidden="true" { (index + 1) }
                         div class="ccs-flow-text" {
                             span {
-                                @if progress.fix.is_some() && step == current { "Gesperrte Clips entfernen" }
-                                @else { (step.title()) }
+                                @match progress.fix {
+                                    Some(fix) if step == current => { (progress.fix_title(fix)) }
+                                    _ => { (step.title()) }
+                                }
                             }
                             @if step < current { span class="ccs-meta" { "Erledigt" } }
                             @if step == current { span class="ccs-meta" { "Jetzt dran" } }
@@ -262,6 +323,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_publication_names_discarding_as_the_next_step() {
+        let project = project(ProjectState::Completed);
+        let items = [item(1, true)];
+        let standing = Standing::Stuck(Blocker::Changed);
+        let progress = Progress::current(&project, &items, false, None, &standing);
+        let markup = step_list(&project, true, progress).into_string();
+        assert!(markup.contains("Video verwerfen"));
+        assert!(!markup.contains("Veröffentlichung ansehen"));
+        assert!(!progress.next_text().contains("ansehen"));
+    }
+
+    #[test]
     fn the_export_link_is_never_offered_with_a_blocked_clip() {
         for state in [
             ProjectState::Open,
@@ -271,7 +344,7 @@ mod tests {
             for usable in [true, false] {
                 let project = project(state);
                 let items = [item(1, usable), item(2, usable)];
-                let progress = Progress::current(&project, &items, false, None);
+                let progress = Progress::current(&project, &items, false, None, &Standing::Clear);
                 let markup = step_list(&project, true, progress).into_string();
                 assert_eq!(markup.contains("export.zip"), usable, "{state:?} {usable}");
             }

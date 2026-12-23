@@ -311,6 +311,11 @@ impl Fail {
         }
     }
 
+    pub fn show_current_state(mut self) -> Self {
+        self.stale = true;
+        self
+    }
+
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "Nicht gefunden.")
     }
@@ -351,6 +356,9 @@ impl From<dl_clip_studio::Error> for Fail {
             E::NoConsent => Self::new(
                 StatusCode::FORBIDDEN,
                 "Ohne gültige Zustimmung kann der Clip nicht verwendet werden.",
+            ),
+            E::StillPublishable => Self::stale(
+                "Dieses Video kann noch veröffentlicht werden. Verwerfen geht erst, wenn das nicht mehr möglich ist.",
             ),
             E::VotingClosed => Self::new(StatusCode::CONFLICT, "Die Abstimmung ist beendet."),
             E::Unusable(ids) => Self::new(

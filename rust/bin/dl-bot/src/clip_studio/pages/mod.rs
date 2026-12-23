@@ -3,6 +3,7 @@ mod member;
 pub mod queue;
 pub mod steps;
 mod studio;
+pub use studio::publication_view;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::ACCEPT;

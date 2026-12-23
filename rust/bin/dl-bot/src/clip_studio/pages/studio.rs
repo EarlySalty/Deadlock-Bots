@@ -2,16 +2,18 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use dl_clip_studio::model::{
-    outbox_kind, Action, Clip, ClipState, FailedJob, PoolFilter, Project, ProjectState, SourceKind,
+    outbox_kind, Action, Clip, ClipState, FailedJob, PoolFilter, Project, ProjectItem,
+    ProjectState, Publication, SourceKind,
 };
-use dl_clip_studio::store::{clips, outbox, projects, publications};
+use dl_clip_studio::store::publications::{self, BlockedClip};
+use dl_clip_studio::store::{clips, outbox, projects};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serenity::all::{ChannelType, GuildId};
 
 use super::fragments::{self, api};
 use super::queue::{work_queue, Queue};
-use super::steps::{self, Fix, Progress};
+use super::steps::{self, Fix, Progress, Standing};
 use super::{berlin_date, gate, path, Ctx, Nav, PageParams, PagePath};
 use crate::clip_studio::auth::Viewer;
 use crate::clip_studio::{media, route_probe, Shared, Studio};
@@ -364,53 +366,103 @@ fn project_texts(project: &Project) -> Markup {
     }
 }
 
-pub async fn publish(
-    State(studio): State<Shared>,
-    headers: HeaderMap,
-    PagePath(id): PagePath<i64>,
-) -> Response {
-    let ctx = Ctx::load(studio, &headers).await;
-    let here = path(&format!("/studio/veroeffentlichen/{id}"));
-    if let Err(markup) = gate(&ctx.access, Action::Publish, &here) {
-        return ctx.page("Veröffentlichen", Nav::Studio, &here, markup);
-    }
-    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
-        Ok(found) => found,
-        Err(error) => return ctx.fail(error),
-    };
-    let latest = match publications::latest_for_project(&ctx.studio.pool, id).await {
-        Ok(latest) => latest,
-        Err(error) => return ctx.fail(error),
-    };
-    let retry = latest
-        .as_ref()
-        .is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
-    let fix = Progress::current(&project, &items, false, latest.as_ref()).fix;
-    let blocked: Vec<String> = items
+struct PublishState<'a> {
+    project: &'a Project,
+    standing: Standing,
+    fix: Option<Fix>,
+    blocked: Vec<String>,
+    retry: bool,
+    youtube_ready: bool,
+}
+
+async fn publish_state<'a>(
+    studio: &Studio,
+    project: &'a Project,
+    items: &[ProjectItem],
+    latest: Option<&Publication>,
+) -> dl_clip_studio::Result<PublishState<'a>> {
+    let standing = steps::standing(studio, project, latest).await?;
+    let fix = Progress::current(project, items, false, latest, &standing).fix;
+    let mut blocked: Vec<String> = items
         .iter()
         .filter(|item| !item.usable)
         .map(|item| format!("{}. {}", item.position, item.shown_name()))
         .collect();
-    let body = html! {
-        p { a class="ccs-row-link" href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
-        h1 class="ccs-h1-compact" { "Veröffentlichen: " (project.title) }
-        p class="ccs-meta" { (steps::extent(&items)) }
-        @if let Some(publication) = &latest { (fragments::publication_status(publication)) }
-        @if fix == Some(Fix::Reopen) {
+    if let Standing::Outdated(deleted) = &standing {
+        blocked.extend(deleted.iter().map(BlockedClip::label));
+    }
+    let retry =
+        latest.is_none_or(|publication| matches!(publication.state.as_str(), "failed" | "cleaned"));
+    Ok(PublishState {
+        project,
+        standing,
+        fix,
+        blocked,
+        retry,
+        youtube_ready: studio.youtube_ready(),
+    })
+}
+
+fn reopen_reason(state: &PublishState<'_>) -> String {
+    if state.blocked.is_empty() {
+        return "In diesem Projekt sind keine Clips mehr. Öffne es wieder, füge Clips hinzu, schließe es erneut ab und lade dann das neu geschnittene Video hoch.".into();
+    }
+    format!("Diese Clips dürfen nicht mehr verwendet werden: {}. Öffne das Projekt wieder, prüfe die Clips, schließe es erneut ab und lade dann das neu geschnittene Video hoch.", state.blocked.join(", "))
+}
+
+fn publication_region(publication: &Publication, state: Option<&PublishState<'_>>) -> Markup {
+    let blocker = match state.map(|state| &state.standing) {
+        Some(Standing::Stuck(blocker)) => Some(blocker),
+        _ => None,
+    };
+    html! {
+        div id="publication" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+            (fragments::publication_status(publication, blocker))
+            @if let Some(state) = state { (publish_next(state)) }
+        }
+    }
+}
+
+pub async fn publication_view(
+    studio: &Studio,
+    publication_id: i64,
+) -> dl_clip_studio::Result<Markup> {
+    let (publication, _) = publications::get(&studio.pool, publication_id).await?;
+    let Some(project_id) = publication.project_id else {
+        let blocker = publications::blocker(&studio.pool, &publication).await?;
+        return Ok(html! {
+            div id="publication" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+                (fragments::publication_status(&publication, blocker.as_ref()))
+            }
+        });
+    };
+    let (project, items) = projects::get(&studio.pool, project_id).await?;
+    let latest = publications::latest_for_project(&studio.pool, project_id)
+        .await?
+        .unwrap_or(publication);
+    let state = publish_state(studio, &project, &items, Some(&latest)).await?;
+    Ok(publication_region(&latest, Some(&state)))
+}
+
+fn publish_next(state: &PublishState<'_>) -> Markup {
+    let project = state.project;
+    let id = project.id;
+    html! {
+        @if state.fix == Some(Fix::Reopen) {
             section class="ccs-panel" {
                 h2 { "Projekt wieder öffnen" }
-                p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Öffne das Projekt wieder, entferne sie, schließe es erneut ab und lade dann das neu geschnittene Video hoch." }
+                p class="ccs-callout" { (reopen_reason(state)) }
                 form data-api=(format!("POST {}", api(&format!("/projects/{id}/reopen")))) data-confirm="Projekt wieder öffnen? Danach kannst du die Reihenfolge ändern." {
                     input type="hidden" name="rev" value=(project.revision) data-int;
                     button class="ccs-btn ccs-btn-primary" { "Projekt wieder öffnen" }
                 }
             }
-        } @else if project.state == ProjectState::Completed.as_str() && retry && !ctx.studio.youtube_ready() {
+        } @else if project.state == ProjectState::Completed.as_str() && state.retry && !state.youtube_ready {
             section class="ccs-panel" {
                 h2 { "Veröffentlichung folgt" }
                 p class="ccs-callout" { "Die Veröffentlichung auf YouTube wird gerade freigeschaltet. Bis dahin lädst du das Schnittpaket im Projekt herunter." }
             }
-        } @else if project.state == ProjectState::Completed.as_str() && retry {
+        } @else if project.state == ProjectState::Completed.as_str() && state.retry {
             section class="ccs-panel" {
                 h2 { "Fertiges Video hochladen" }
                 p class="ccs-meta" { "MP4-Datei. Das Video geht zuerst privat zu YouTube und wird erst zum geplanten Zeitpunkt öffentlich." }
@@ -433,13 +485,46 @@ pub async fn publish(
         } @else if project.state == ProjectState::Open.as_str() {
             section class="ccs-panel" {
                 h2 { "Projekt noch offen" }
-                @if fix == Some(Fix::Remove) {
-                    p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (blocked.join(", ")) ". Entferne sie im Projekt, bevor du es abschließt." }
+                @if state.fix == Some(Fix::Remove) {
+                    p class="ccs-callout" { "Diese Clips dürfen nicht mehr verwendet werden: " (state.blocked.join(", ")) ". Entferne sie im Projekt, bevor du es abschließt." }
                 } @else {
                     p { "Ein Video lädst du hoch, sobald das Projekt abgeschlossen ist." }
                 }
                 a class="ccs-btn ccs-btn-primary" href=(path(&format!("/studio/projekte/{id}"))) { "Zum Projekt" }
             }
+        }
+    }
+}
+
+pub async fn publish(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    PagePath(id): PagePath<i64>,
+) -> Response {
+    let ctx = Ctx::load(studio, &headers).await;
+    let here = path(&format!("/studio/veroeffentlichen/{id}"));
+    if let Err(markup) = gate(&ctx.access, Action::Publish, &here) {
+        return ctx.page("Veröffentlichen", Nav::Studio, &here, markup);
+    }
+    let (project, items) = match projects::get(&ctx.studio.pool, id).await {
+        Ok(found) => found,
+        Err(error) => return ctx.fail(error),
+    };
+    let latest = match publications::latest_for_project(&ctx.studio.pool, id).await {
+        Ok(latest) => latest,
+        Err(error) => return ctx.fail(error),
+    };
+    let state = match publish_state(&ctx.studio, &project, &items, latest.as_ref()).await {
+        Ok(state) => state,
+        Err(error) => return ctx.fail(error),
+    };
+    let body = html! {
+        p { a class="ccs-row-link" href=(path(&format!("/studio/projekte/{id}"))) { "Zurück zum Projekt" } }
+        h1 class="ccs-h1-compact" { "Veröffentlichen: " (project.title) }
+        p class="ccs-meta" { (steps::extent(&items)) }
+        @match &latest {
+            Some(publication) => { (publication_region(publication, Some(&state))) }
+            None => { (publish_next(&state)) }
         }
         @if let (Some(url), true) = (&ctx.studio.cfg.tb_dashboard_url, ctx.studio.youtube_ready()) {
             p class="ccs-meta" { "YouTube-Konto und Kanal verwaltest du im " a href=(url) { "Partner-Dashboard" } "." }
@@ -468,7 +553,7 @@ fn job_next_step(kind: &str, can_configure: bool) -> &'static str {
     match kind {
         outbox_kind::MEDIA_PROCESS => "Bitte die einreichende Person, den Clip noch einmal einzureichen.",
         outbox_kind::PUBLISH_UPLOAD => "Öffne die Veröffentlichung und lade das Video erneut hoch.",
-        outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung und plane sie neu.",
+        outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung. Dort steht, ob du sie neu planen kannst oder das Video verwerfen musst.",
         outbox_kind::PUBLISH_CLEANUP => "Prüfe im YouTube-Studio, ob ein privates Video übrig ist, und lösche es dort.",
         outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit in der Clip-Übersicht.",
         outbox_kind::SUBMIT_PANEL if !can_configure => "Melde das dem Server-Owner.",

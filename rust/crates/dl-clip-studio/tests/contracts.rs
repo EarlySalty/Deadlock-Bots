@@ -699,3 +699,168 @@ async fn audit_rows(pool: &PgPool) -> i64 {
         .await
         .expect("audit")
 }
+
+async fn private_publication(pool: &PgPool, title: &str, clips: &[i64]) -> (i64, i64, i64) {
+    let project = projects::create(pool, GUILD, title, None, OWNER)
+        .await
+        .expect("project");
+    let project = projects::set_items(pool, project.id, project.revision, clips)
+        .await
+        .expect("items");
+    let project = projects::complete(pool, project.id, project.revision, OWNER)
+        .await
+        .expect("complete");
+    let publication =
+        publications::create(pool, project.id, project.revision, "final/1.mp4", OWNER)
+            .await
+            .expect("publication");
+    let publication = publications::set_uploaded(pool, publication.id, publication.revision, title)
+        .await
+        .expect("uploaded");
+    (project.id, publication.id, publication.revision)
+}
+
+async fn publication_of(pool: &PgPool, id: i64) -> (String, i64) {
+    let (publication, _) = publications::get(pool, id).await.expect("publication");
+    (publication.state, publication.revision)
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn a_publication_with_blocked_clips_can_only_be_discarded_and_uploaded_again_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 111, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 112, "ben", "b.mp4").await;
+    let c = ready_clip(pool, 113, "cleo", "c.mp4").await;
+    let (project, id, rev) = private_publication(pool, "blocked", &[a, b, c]).await;
+    let at = Utc::now() + Duration::days(1);
+
+    assert!(matches!(
+        publications::discard(pool, id, rev, OWNER).await,
+        Err(Error::StillPublishable)
+    ));
+    let scheduled = publications::schedule(pool, id, rev, at)
+        .await
+        .expect("schedule while everything is usable");
+    reject(pool, a, "Ton fehlt").await;
+    reject(pool, b, "Ton fehlt").await;
+
+    assert!(matches!(
+        publications::schedule(pool, id, scheduled.revision, at).await,
+        Err(Error::Unusable(ids)) if ids == vec![a, b]
+    ));
+    assert_eq!(
+        publication_of(pool, id).await,
+        ("scheduled".to_string(), scheduled.revision)
+    );
+    assert!(matches!(
+        publications::schedule(pool, id, rev, at).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        publications::discard(pool, id, rev, OWNER).await,
+        Err(Error::Conflict)
+    ));
+
+    let discarded = publications::discard(pool, id, scheduled.revision, OWNER)
+        .await
+        .expect("discard");
+    assert_eq!(discarded.state, "failed");
+    assert_eq!(discarded.failure_reason.as_deref(), Some("discarded"));
+    assert!(discarded.publish_at.is_none());
+    assert!(matches!(
+        publications::discard(pool, id, discarded.revision, OWNER).await,
+        Err(Error::Conflict)
+    ));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM clip_studio.audit
+          WHERE action = 'publication_failed' AND target = $1 AND actor_id = $2",
+    )
+    .bind(format!("publication:{id}"))
+    .bind(OWNER)
+    .fetch_one(pool)
+    .await
+    .expect("audit");
+    assert_eq!(audited, 1);
+
+    let (row, _) = projects::get(pool, project).await.expect("project");
+    let row = projects::reopen(pool, row.id, row.revision, OWNER)
+        .await
+        .expect("reopen");
+    let row = projects::set_items(pool, row.id, row.revision, &[c])
+        .await
+        .expect("remove blocked");
+    let row = projects::complete(pool, row.id, row.revision, OWNER)
+        .await
+        .expect("complete again");
+    publications::create(pool, row.id, row.revision, "final/2.mp4", OWNER)
+        .await
+        .expect("new upload");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn a_publication_with_changed_details_is_discarded_and_uploaded_again_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 121, "anna", "a.mp4").await;
+    let (project, id, rev) = private_publication(pool, "changed", &[a]).await;
+    sqlx::query("UPDATE clip_studio.clips SET credit_hidden = true WHERE id = $1")
+        .bind(a)
+        .execute(pool)
+        .await
+        .expect("credit change");
+
+    assert!(matches!(
+        publications::schedule(pool, id, rev, Utc::now() + Duration::days(1)).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(publication_of(pool, id).await, ("private".to_string(), rev));
+    publications::discard(pool, id, rev, OWNER)
+        .await
+        .expect("discard");
+    let (row, _) = projects::get(pool, project).await.expect("project");
+    publications::create(pool, row.id, row.revision, "final/2.mp4", OWNER)
+        .await
+        .expect("new upload from the completed project");
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn a_publication_of_a_deleted_clip_can_be_discarded_and_rebuilt_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let a = ready_clip(pool, 131, "anna", "a.mp4").await;
+    let b = ready_clip(pool, 132, "ben", "b.mp4").await;
+    let (project, id, rev) = private_publication(pool, "deleted", &[a, b]).await;
+    sqlx::query("DELETE FROM clip_studio.clips WHERE id = $1")
+        .bind(a)
+        .execute(pool)
+        .await
+        .expect("delete clip");
+
+    let (publication, _) = publications::get(pool, id).await.expect("publication");
+    assert!(matches!(
+        publications::blocker(pool, &publication).await,
+        Ok(Some(publications::Blocker::Clips { ids, clips }))
+            if ids == vec![a] && clips[0].label() == "1. anna"
+    ));
+    publications::discard(pool, id, rev, OWNER)
+        .await
+        .expect("discard");
+    let gone = publications::deleted_clips(pool, id)
+        .await
+        .expect("deleted");
+    assert_eq!(gone.len(), 1);
+    let (row, _) = projects::get(pool, project).await.expect("project");
+    let row = projects::reopen(pool, row.id, row.revision, OWNER)
+        .await
+        .expect("reopen");
+    let row = projects::complete(pool, row.id, row.revision, OWNER)
+        .await
+        .expect("complete again");
+    publications::create(pool, row.id, row.revision, "final/2.mp4", OWNER)
+        .await
+        .expect("new upload");
+}

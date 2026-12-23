@@ -3,6 +3,8 @@ use dl_clip_studio::model::{
     Rejection, SourceKind,
 };
 use dl_clip_studio::privacy::{self, Owner};
+use dl_clip_studio::retention::FINAL_VIDEO_DAYS;
+use dl_clip_studio::store::publications::{BlockedClip, Blocker};
 use dl_clip_studio::voting::{Ranked, Tally};
 use maud::{html, Markup};
 use std::borrow::Cow;
@@ -76,7 +78,8 @@ pub fn failure_text(reason: &str) -> &'static str {
         "upload_rejected" => "YouTube hat den Upload abgelehnt. Prüfe die YouTube-Verbindung und lade das Video erneut hoch.",
         "upload_timeout" => "Der Upload ist nicht rechtzeitig fertig geworden. Lade das Video erneut hoch.",
         "final_missing" => "Die Videodatei fehlt auf dem Server. Lade das Video erneut hoch.",
-        "regate_failed" => "Mindestens ein Clip darf nicht mehr verwendet werden. Öffne das Projekt über „Projekt wieder öffnen“, entferne den Clip, schließe es erneut ab und lade das neu geschnittene Video hoch.",
+        "regate_failed" => "Ein Clip darf nicht mehr verwendet werden oder seine Angaben haben sich seit dem Hochladen geändert. Deshalb wurde das Video nicht veröffentlicht.",
+        failure_code::DISCARDED => "Das Video wurde verworfen, weil es so nicht mehr veröffentlicht werden durfte. Prüfe vor dem neuen Hochladen, ob der Schnitt noch stimmt.",
         _ => "Der Vorgang ist fehlgeschlagen. Die Einzelheiten stehen im Protokoll des Bots.",
     }
 }
@@ -369,14 +372,47 @@ fn publication_dates(publication: &Publication, state: Option<PublicationState>)
     }
 }
 
-pub fn publication_status(publication: &Publication) -> Markup {
+fn blocker_notice(blocker: &Blocker, state: Option<PublicationState>) -> Markup {
+    html! {
+        @match blocker {
+            Blocker::Clips { clips, .. } => {
+                p class="ccs-callout" {
+                    "Dieses Video kann nicht mehr veröffentlicht werden. Diese Clips dürfen nicht mehr verwendet werden: "
+                    (clips.iter().map(BlockedClip::label).collect::<Vec<_>>().join(", ")) "."
+                }
+            }
+            Blocker::Changed => {
+                p class="ccs-callout" { "Dieses Video kann so nicht mehr veröffentlicht werden. Seit dem Hochladen haben sich Angaben zu einem Clip geändert, zum Beispiel der Name im Abspann oder die Zustimmung." }
+            }
+        }
+        @if state == Some(PublicationState::Scheduled) {
+            p { "Zum geplanten Zeitpunkt wird es nicht öffentlich, sondern verworfen." }
+        }
+    }
+}
+
+fn discard_form(publication: &Publication) -> Markup {
+    let confirm = format!("Video verwerfen? Das private Video wird bei YouTube endgültig gelöscht. Die hochgeladene Datei bleibt vorerst auf dem Server und wird {FINAL_VIDEO_DAYS} Tage nach dem Hochladen gelöscht.");
+    html! {
+        form data-api=(format!("POST {}", api(&format!("/publications/{}/discard", publication.id)))) data-confirm=(confirm) {
+            input type="hidden" name="rev" value=(publication.revision) data-int;
+            button class="ccs-btn ccs-btn-primary" { "Video verwerfen" }
+        }
+    }
+}
+
+pub fn publication_status(publication: &Publication, blocker: Option<&Blocker>) -> Markup {
     let state = PublicationState::parse(&publication.state);
     html! {
-        section id="publication" class="ccs-panel" data-row=(api(&format!("/publications/{}/row", publication.id))) data-kind="publication" data-id=(publication.id) {
+        section class="ccs-panel" {
             h2 { (publication_label(&publication.state)) }
-            @if let Some(text) = state.and_then(publication_hint) { p { (text) } }
-            @if let Some(reason) = publication.failure_reason.as_deref() {
-                p class="ccs-callout" { (failure_text(reason)) }
+            @if let Some(blocker) = blocker {
+                (blocker_notice(blocker, state))
+            } @else {
+                @if let Some(text) = state.and_then(publication_hint) { p { (text) } }
+                @if let Some(reason) = publication.failure_reason.as_deref() {
+                    p class="ccs-callout" { (failure_text(reason)) }
+                }
             }
             (publication_dates(publication, state))
             @if publication.video_id.is_some() || state == Some(PublicationState::Public) {
@@ -384,12 +420,14 @@ pub fn publication_status(publication: &Publication) -> Markup {
                     @if state == Some(PublicationState::Public) {
                         a class="ccs-btn ccs-btn-primary" href=(path(&format!("/abstimmung/{}", publication.id))) { "Zur Abstimmung" }
                     }
-                    @if let Some(video_id) = &publication.video_id {
+                    @if let Some(video_id) = publication.video_id.as_deref().filter(|_| state != Some(PublicationState::Cleaned)) {
                         a class="ccs-btn" href={ "https://www.youtube.com/watch?v=" (video_id) } rel="noopener noreferrer" target="_blank" { "Auf YouTube ansehen" }
                     }
                 }
             }
-            @if matches!(state, Some(PublicationState::Private | PublicationState::Scheduled)) {
+            @if blocker.is_some() {
+                (discard_form(publication))
+            } @else if matches!(state, Some(PublicationState::Private | PublicationState::Scheduled)) {
                 form class="ccs-stack" data-api=(format!("POST {}", api(&format!("/publications/{}/schedule", publication.id)))) {
                     input type="hidden" name="rev" value=(publication.revision) data-int;
                     label for="publish-at" { "Veröffentlichen am (deutsche Zeit)" }
@@ -482,6 +520,53 @@ pub fn vote_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn publication(state: PublicationState) -> Publication {
+        Publication {
+            id: 5,
+            project_id: Some(7),
+            video_id: Some("yt".into()),
+            state: state.as_str().into(),
+            publish_at: None,
+            public_at: None,
+            final_path: None,
+            final_delete_after: None,
+            vote_closes_at: None,
+            vote_result_posted_at: None,
+            ended_at: None,
+            created_at: chrono::Utc::now(),
+            revision: 2,
+            failure_reason: Some("visibility_failed".into()),
+        }
+    }
+
+    #[test]
+    fn publishing_is_offered_exactly_while_the_check_passes() {
+        let clips = Blocker::Clips {
+            ids: vec![3],
+            clips: vec![BlockedClip {
+                position: 1,
+                credit_name: "anna".into(),
+                credit_hidden: false,
+            }],
+        };
+        for state in [PublicationState::Private, PublicationState::Scheduled] {
+            for blocker in [None, Some(&clips), Some(&Blocker::Changed)] {
+                let markup = publication_status(&publication(state), blocker).into_string();
+                let passes = blocker.is_none();
+                assert_eq!(markup.contains(">Planen<"), passes, "{state:?} {blocker:?}");
+                assert_eq!(markup.contains(">Sofort veröffentlichen<"), passes);
+                assert_eq!(markup.contains("plane die Veröffentlichung neu"), passes);
+                assert_eq!(markup.contains(">Video verwerfen<"), !passes);
+                assert_eq!(
+                    markup.contains(">Planung aufheben<"),
+                    state == PublicationState::Scheduled
+                );
+            }
+        }
+        let gone = publication_status(&publication(PublicationState::Cleaned), None).into_string();
+        assert!(!gone.contains("youtube.com"));
+    }
 
     fn text(code: &str, source: &str) -> String {
         let rejection = Rejection::Automatic(code.to_string());

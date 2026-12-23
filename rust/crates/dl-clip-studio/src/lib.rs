@@ -27,6 +27,8 @@ pub enum Error {
     VotingClosed,
     #[error("clips not usable: {0:?}")]
     Unusable(Vec<i64>),
+    #[error("publication can still be published")]
+    StillPublishable,
     #[error("subject tag keys unavailable")]
     Keys,
     #[error("database: {0}")]

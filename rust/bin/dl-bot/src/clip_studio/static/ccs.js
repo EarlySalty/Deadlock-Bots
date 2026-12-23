@@ -168,7 +168,7 @@
   }
 
   async function refreshOwn(form) {
-    const region = form.closest('[data-kind="clip"][data-row], #queue')
+    const region = form.closest('[data-kind="clip"][data-row], [data-kind="publication"][data-row], #queue')
     if (!region) return false
     const data = await call('GET', region.dataset.row)
     if (!data.ok || !data.html) return false
@@ -285,7 +285,9 @@
     const data = await call(method, url, body)
     form.removeAttribute('aria-busy')
     if (data.stale && await refreshOwn(form)) {
-      toast('Das hat sich inzwischen geändert. Du siehst jetzt den neuen Stand, bitte prüf ihn und versuch es noch einmal.', true)
+      toast(url.includes('/publications/')
+        ? 'Das hat sich inzwischen geändert. Du siehst jetzt den neuen Stand.'
+        : 'Das hat sich inzwischen geändert. Du siehst jetzt den neuen Stand, bitte prüf ihn und versuch es noch einmal.', true)
       return
     }
     apply(data, form)

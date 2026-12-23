@@ -995,13 +995,15 @@ async fn schedule(
             "Der Zeitpunkt liegt in der Vergangenheit.",
         ));
     }
-    let publication = publications::schedule(&studio.pool, id, body.rev, at).await?;
+    let publication = publications::schedule(&studio.pool, id, body.rev, at)
+        .await
+        .map_err(|error| Fail::from(error).show_current_state())?;
     studio
         .events
         .publish("publication", publication.id, publication.revision);
     studio.fast_wake.notify_one();
     Reply::new()
-        .html(fragments::publication_status(&publication))
+        .html(pages::publication_view(&studio, publication.id).await?)
         .toast("Veröffentlichung geplant.")
         .done()
 }
@@ -1018,9 +1020,25 @@ async fn cancel(
         .events
         .publish("publication", publication.id, publication.revision);
     Reply::new()
-        .html(fragments::publication_status(&publication))
+        .html(pages::publication_view(&studio, publication.id).await?)
         .toast("Planung aufgehoben.")
         .done()
+}
+
+async fn discard_publication(
+    State(studio): State<Shared>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<i64>,
+    Json(body): Json<RevBody>,
+) -> Out {
+    let viewer = write_guard(&studio, &headers, Action::Publish, Bucket::Write).await?;
+    let publication =
+        publications::discard(&studio.pool, id, body.rev, viewer.discord_id()).await?;
+    jobs::wake(&studio, kind::PUBLISH_CLEANUP);
+    studio
+        .events
+        .publish("publication", publication.id, publication.revision);
+    Reply::new().toast("Video verworfen.").reload().done()
 }
 
 async fn publication_row(
@@ -1029,9 +1047,8 @@ async fn publication_row(
     ApiPath(id): ApiPath<i64>,
 ) -> Out {
     read_guard(&studio, &headers, Action::Publish).await?;
-    let (publication, _) = publications::get(&studio.pool, id).await?;
     Reply::new()
-        .html(fragments::publication_status(&publication))
+        .html(pages::publication_view(&studio, id).await?)
         .done()
 }
 
@@ -1296,6 +1313,10 @@ pub fn router() -> Router<Shared> {
         .route(&api_path("/publications/{id}/row"), get(publication_row))
         .route(&api_path("/publications/{id}/schedule"), post(schedule))
         .route(&api_path("/publications/{id}/cancel"), post(cancel))
+        .route(
+            &api_path("/publications/{id}/discard"),
+            post(discard_publication),
+        )
         .route(&api_path("/settings"), post(update_settings))
         .route(&api_path("/me/consent/revoke"), post(revoke_consent))
         .route(&api_path("/me/erase"), post(erase))
