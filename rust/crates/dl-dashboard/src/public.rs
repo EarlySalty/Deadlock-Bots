@@ -34,6 +34,11 @@ fn detect_sections(content: &str) -> Vec<&'static str> {
 
 /// Antwort mit CORS-/Cache-Headern (GET-Endpunkte).
 fn with_cors(body: serde_json::Value, status: u16, max_age: u32) -> Response {
+    let cache_control = if (200..300).contains(&status) {
+        format!("public, max-age={max_age}")
+    } else {
+        "no-store".to_string()
+    };
     (
         StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
         [
@@ -42,7 +47,7 @@ fn with_cors(body: serde_json::Value, status: u16, max_age: u32) -> Response {
                 ALLOW_ORIGIN.to_string(),
             ),
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET".to_string()),
-            (header::CACHE_CONTROL, format!("public, max-age={max_age}")),
+            (header::CACHE_CONTROL, cache_control),
         ],
         Json(body),
     )
@@ -84,7 +89,14 @@ pub async fn patch_notes(State(app): State<DashboardApp>) -> Response {
             let total = patches.len();
             with_cors(json!({ "patches": patches, "total": total }), 200, 120)
         }
-        Err(err) => with_cors(json!({ "error": err.to_string() }), 500, 120),
+        Err(err) => {
+            tracing::error!(%err, "Patchnotes konnten nicht geladen werden");
+            with_cors(
+                json!({ "error": "Die Patchnotes konnten nicht geladen werden." }),
+                500,
+                0,
+            )
+        }
     }
 }
 
@@ -99,6 +111,13 @@ pub(crate) fn broker_client() -> Option<reqwest::Client> {
 }
 
 async fn fetch_guild_stats(app: &DashboardApp, guild: Option<i64>) -> Option<Value> {
+    request_guild_stats(app, guild)
+        .await
+        .map_err(|cause| tracing::error!(%cause, "Gildenzahlen konnten nicht geladen werden"))
+        .ok()
+}
+
+async fn request_guild_stats(app: &DashboardApp, guild: Option<i64>) -> Result<Value, String> {
     let mut url = format!(
         "{}/internal/master/v1/discord/guild-stats",
         app.broker_base().trim_end_matches('/')
@@ -106,15 +125,20 @@ async fn fetch_guild_stats(app: &DashboardApp, guild: Option<i64>) -> Option<Val
     if let Some(guild) = guild {
         url.push_str(&format!("?guild_id={guild}"));
     }
-    let resp = app.broker_http()?.get(&url).send().await.ok()?;
+    let client = app.broker_http().ok_or("Broker-Client fehlt")?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("{err:?}"))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(format!("Broker antwortet mit {}", resp.status()));
     }
-    let data: Value = resp.json().await.ok()?;
+    let data: Value = resp.json().await.map_err(|err| format!("{err:?}"))?;
     if data.get("found").and_then(Value::as_bool) != Some(true) {
-        return None;
+        return Err("Broker kennt die Gilde nicht".to_string());
     }
-    Some(data)
+    Ok(data)
 }
 
 pub(crate) async fn fresh_guild_stats(

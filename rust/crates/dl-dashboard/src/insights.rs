@@ -1132,7 +1132,11 @@ pub async fn import(
 }
 
 fn unreadable_upload(status: StatusCode, detail: &str, extra: Value) -> Response {
-    tracing::debug!(detail, "Upload abgelehnt");
+    if status.is_server_error() {
+        tracing::error!(detail, "Insights-Upload nicht lesbar");
+    } else {
+        tracing::debug!(detail, "Upload abgelehnt");
+    }
     let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
         "Die Dateien sind zusammen zu groß. Bitte lade sie einzeln hoch"
     } else {

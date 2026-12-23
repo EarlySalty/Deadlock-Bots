@@ -268,7 +268,10 @@ pub async fn leave_survey_post(
         let mut field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(_) => return err_json(500, "submission_failed"),
+            Err(err) => {
+                tracing::error!(cause = %err.body_text(), "Umfrage-Upload nicht lesbar");
+                return err_json(500, "submission_failed");
+            }
         };
         let name = field.name().unwrap_or("").to_string();
 
@@ -330,7 +333,10 @@ pub async fn leave_survey_post(
                     data.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(_) => return err_json(500, "upload_save_failed"),
+                Err(err) => {
+                    tracing::error!(cause = %err.body_text(), "Umfrage-Bild nicht lesbar");
+                    return err_json(500, "upload_save_failed");
+                }
             }
         }
         pending_images.push((ext, data));
@@ -343,13 +349,15 @@ pub async fn leave_survey_post(
 
     // 4. Bilder speichern.
     let dir = upload_dir(&app, &token);
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        tracing::error!(%err, "Upload-Ordner der Umfrage nicht anlegbar");
         return err_json(500, "upload_save_failed");
     }
     let mut saved: Vec<String> = Vec::new();
     for (index, (ext, data)) in pending_images.iter().enumerate() {
         let filename = format!("image-{}-{}{}", index + 1, rand_hex(8), ext);
-        if tokio::fs::write(dir.join(&filename), data).await.is_err() {
+        if let Err(err) = tokio::fs::write(dir.join(&filename), data).await {
+            tracing::error!(%err, "Umfrage-Bild nicht speicherbar");
             // Bereits geschriebene Dateien aufräumen.
             for f in &saved {
                 let _ = tokio::fs::remove_file(dir.join(f)).await;

@@ -743,10 +743,13 @@ pub async fn deadlock_upsert_hero(
             );
             ok_json(json!({ "hero": hero, "sync_summary": Value::Null }))
         }
-        Ok((None, _, _)) => err_text(
-            500,
-            "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
-        ),
+        Ok((None, _, _)) => {
+            tracing::error!(hero_id, "Deadlock-Held-Upsert lieferte keine Zeile");
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
+        }
         Err(err) if is_unique_violation(&err) => err_text(
             409,
             "Einen Helden mit dieser ID oder diesem Namen gibt es schon.",

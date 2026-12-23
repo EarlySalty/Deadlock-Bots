@@ -1000,7 +1000,10 @@ async fn callback(
             }
             return callback_page(app.cfg(), admin, CallbackFailure::Expired);
         }
-        Err(_) => return callback_page(app.cfg(), admin, CallbackFailure::Store),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return callback_page(app.cfg(), admin, CallbackFailure::Store);
+        }
     };
     if state_data.provider.trim().to_lowercase() != "discord" {
         return callback_page(app.cfg(), admin, CallbackFailure::Expired);
@@ -1207,7 +1210,7 @@ async fn own_login_complete(
 async fn logout(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     for session_id in read_cookies(&headers, SESSION_COOKIE) {
         if let Err(error) = app.inner.sessions.remove(&session_id).await {
-            tracing::warn!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
+            tracing::error!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
             return ErrorPage {
                 status: 500,
                 heading: "Abmelden hat nicht geklappt",
@@ -1245,7 +1248,7 @@ async fn initiate(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -1293,7 +1296,8 @@ async fn initiate(
             now_unix(),
         )
         .await;
-    if created.is_err() {
+    if let Err(error) = created {
+        tracing::error!(%error, "OAuth-State nicht anlegbar");
         return err_json(500, "state_create_failed");
     }
 
@@ -1311,7 +1315,7 @@ async fn consume_result(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -1325,7 +1329,10 @@ async fn consume_result(
     let state_data = match app.inner.states.validate(&state_id, now).await {
         Ok(Some(data)) => data,
         Ok(None) => return err_json(404, "state_not_found_or_expired"),
-        Err(_) => return err_json(500, "state_lookup_failed"),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return err_json(500, "state_lookup_failed");
+        }
     };
 
     let metadata = state_data
@@ -1348,7 +1355,10 @@ async fn consume_result(
     match app.inner.states.consume(&state_id, now).await {
         Ok(true) => {}
         Ok(false) => return err_json(409, "state_already_consumed"),
-        Err(_) => return err_json(500, "state_consume_failed"),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht verbrauchbar");
+            return err_json(500, "state_consume_failed");
+        }
     }
 
     let token_obj = oauth_result.get("token").and_then(Value::as_object);
@@ -1358,14 +1368,13 @@ async fn consume_result(
         .unwrap_or("")
         .trim()
         .to_string();
-    let user: Option<DiscordUser> = oauth_result
+    let user = oauth_result
         .get("user")
         .cloned()
-        .and_then(|v| serde_json::from_value(v).ok());
-    let Some(user) = user else {
-        return err_json(502, "invalid_discord_user");
-    };
-    let Some(user_id) = user.id_u64() else {
+        .and_then(|v| serde_json::from_value::<DiscordUser>(v).ok())
+        .and_then(|user| user.id_u64().map(|user_id| (user, user_id)));
+    let Some((user, user_id)) = user else {
+        tracing::error!("Gespeichertes OAuth-Ergebnis ohne gültigen Discord-Nutzer");
         return err_json(502, "invalid_discord_user");
     };
 
@@ -1642,9 +1651,10 @@ async fn twitch_link_initiate(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let Some(redirect_after) = twitch_link_done_url(app.cfg()) else {
+        tracing::error!("Ziel nach der Twitch-Verknüpfung ist nicht erlaubt");
         return err_json(503, "twitch_link_redirect_not_allowed");
     };
     let state = crate::token::session_token();
@@ -1668,7 +1678,8 @@ async fn twitch_link_initiate(
             now_unix(),
         )
         .await;
-    if created.is_err() {
+    if let Err(error) = created {
+        tracing::error!(%error, "OAuth-State nicht anlegbar");
         return err_json(500, "state_create_failed");
     }
     let authorize_url = app
@@ -1822,6 +1833,7 @@ async fn twitch_link_done(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now_unix_f64()) {
+        tracing::error!("Twitch-Abschlussseite wegen zu vieler Aufrufe abgelehnt");
         return twitch_link_page_response(TwitchLinkPage::Failed);
     }
     let state_id = params.get("state_id").map(|s| s.trim()).unwrap_or("");
@@ -1832,7 +1844,10 @@ async fn twitch_link_done(
     let state_data = match app.inner.states.validate(state_id, now).await {
         Ok(Some(data)) if data.flow_type == TWITCH_LINK_FLOW_TYPE => data,
         Ok(_) => return twitch_link_page_response(TwitchLinkPage::Expired),
-        Err(_) => return twitch_link_page_response(TwitchLinkPage::Failed),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return twitch_link_page_response(TwitchLinkPage::Failed);
+        }
     };
     let Some(oauth_result) = state_data
         .metadata
@@ -1846,7 +1861,10 @@ async fn twitch_link_done(
     match app.inner.states.consume(state_id, now).await {
         Ok(true) => {}
         Ok(false) => return twitch_link_page_response(TwitchLinkPage::Expired),
-        Err(_) => return twitch_link_page_response(TwitchLinkPage::Failed),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht verbrauchbar");
+            return twitch_link_page_response(TwitchLinkPage::Failed);
+        }
     }
     let page = if oauth_result.get("status").and_then(Value::as_str) == Some("error") {
         if oauth_result.get("error").and_then(Value::as_str) == Some("access_denied") {
@@ -1865,6 +1883,15 @@ async fn twitch_link_done(
             .and_then(Value::as_str);
         TwitchLinkPage::from_outcome_code(code, login)
     };
+    if page == TwitchLinkPage::Failed {
+        let oauth_error = oauth_result.get("error").and_then(Value::as_str);
+        let outcome = oauth_result.get("twitch_link").and_then(Value::as_str);
+        tracing::error!(
+            ?oauth_error,
+            ?outcome,
+            "Twitch-Verknüpfung ist fehlgeschlagen"
+        );
+    }
     let steam = oauth_result
         .get("steam_hint")
         .and_then(Value::as_str)
@@ -1901,7 +1928,7 @@ async fn twitch_authorize_url(
 
 fn authorize_url_impl(app: &DashboardApp, body: &Bytes) -> Response {
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(body) {
         Ok(v) => v,
@@ -1945,7 +1972,7 @@ async fn twitch_session(
 
 async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(body) {
         Ok(v) => v,
@@ -1965,6 +1992,7 @@ async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
         return err_json(502, "discord_user_lookup_failed");
     };
     let Some(user_id) = user.id_u64() else {
+        tracing::error!("Discord-Profil ohne gültige Nutzer-ID");
         return err_json(502, "invalid_discord_user_id");
     };
     let discord_roles = lookup_role_strings(app, guild_id, user_id).await;
@@ -1986,7 +2014,7 @@ async fn steam_link_session(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -2008,6 +2036,7 @@ async fn steam_link_session(
         return err_json(502, "discord_connections_lookup_failed");
     };
     let Some(user_id) = user.id_u64() else {
+        tracing::error!("Discord-Profil ohne gültige Nutzer-ID");
         return err_json(502, "invalid_discord_user_id");
     };
     ok_json(json!({
@@ -2175,7 +2204,7 @@ async fn coaching_no_show_ban(
         })),
         Ok(None) => ok_json(json!({ "banned": false })),
         Err(err) => {
-            tracing::warn!(%err, "Coaching No-Show-Ban-Lookup fehlgeschlagen");
+            tracing::error!(%err, "Coaching No-Show-Ban-Lookup fehlgeschlagen");
             err_json(500, "ban_lookup_failed")
         }
     }
@@ -2224,14 +2253,28 @@ pub(crate) fn guard_twitch(
 }
 
 fn reject(rejection: InternalReject) -> Response {
+    if rejection.status() >= 500 {
+        tracing::error!(cause = rejection.message(), "Interne Route abgelehnt");
+    }
     err_text(rejection.status(), rejection.message())
 }
 
+fn oauth_not_configured() -> Response {
+    tracing::error!("Discord-OAuth ist nicht eingerichtet");
+    err_json(503, "discord_oauth_not_configured")
+}
+
+fn log_auth_misconfigured() {
+    tracing::error!("Anmeldung ist erzwungen, aber nicht eingerichtet");
+}
+
 fn auth_misconfigured_response() -> Response {
+    log_auth_misconfigured();
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
 }
 
 fn misconfigured_page(retry_href: &str) -> Response {
+    log_auth_misconfigured();
     ErrorPage {
         status: 503,
         heading: "Anmeldung nicht eingerichtet",
@@ -2299,11 +2342,14 @@ fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -
             "Kurz warten",
             "Zu viele Anmeldeversuche. Bitte versuche es in einer Minute erneut.",
         ),
-        CallbackFailure::Misconfigured => (
-            503,
-            "Anmeldung nicht eingerichtet",
-            AUTH_MISCONFIGURED_MESSAGE,
-        ),
+        CallbackFailure::Misconfigured => {
+            log_auth_misconfigured();
+            (
+                503,
+                "Anmeldung nicht eingerichtet",
+                AUTH_MISCONFIGURED_MESSAGE,
+            )
+        }
         CallbackFailure::Expired => (
             400,
             "Anmeldung abgelaufen",
@@ -2576,7 +2622,8 @@ fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     if let Some(cookie) = set_cookie {
         builder = builder.header(header::SET_COOKIE, cookie);
     }
-    builder.body(Body::empty()).unwrap_or_else(|_| {
+    builder.body(Body::empty()).unwrap_or_else(|error| {
+        tracing::error!(%error, "Weiterleitung nicht baubar");
         ErrorPage {
             status: 500,
             heading: "Weiterleitung fehlgeschlagen",
@@ -2752,6 +2799,35 @@ mod tests {
     ) -> (tempfile::TempDir, dl_central_db::TestDb, Router) {
         let (dir, db, app) = test_app(cfg).await;
         (dir, db, router(app))
+    }
+
+    #[tokio::test]
+    async fn patch_notes_fehler_bleibt_fest_und_ungecacht() {
+        let cfg = DashboardConfig::from_lookup(|_| None);
+        let (_dir, db, router) = test_router(cfg).await;
+        db.pool().close().await;
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/patch-notes")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("json"),
+            json!({ "error": "Die Patchnotes konnten nicht geladen werden." })
+        );
     }
 
     fn headers_with(name: &str, value: &str) -> HeaderMap {

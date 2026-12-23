@@ -146,7 +146,7 @@ impl OAuthClient {
         let (Some(client_id), Some(client_secret)) =
             (self.client_id.as_deref(), self.client_secret.as_deref())
         else {
-            tracing::warn!("OAuth-Token-Tausch ohne konfigurierte Client-Zugangsdaten");
+            tracing::error!("OAuth-Token-Tausch ohne konfigurierte Client-Zugangsdaten");
             return None;
         };
         let url = format!("{}/oauth2/token", self.api_base);
@@ -160,23 +160,30 @@ impl OAuthClient {
         let response = match self.http.post(&url).form(&form).send().await {
             Ok(r) => r,
             Err(err) => {
-                tracing::warn!(%err, "Discord-Token-Endpunkt nicht erreichbar");
+                tracing::error!(%err, "Discord-Token-Endpunkt nicht erreichbar");
                 return None;
             }
         };
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            tracing::warn!(%status, %body, "Discord-Token-Tausch fehlgeschlagen");
+            tracing::error!(%status, %body, "Discord-Token-Tausch fehlgeschlagen");
             return None;
         }
-        response.json::<TokenResponse>().await.ok()
+        let token = decoded::<TokenResponse>("/oauth2/token", response).await?;
+        if token.access_token.trim().is_empty() {
+            tracing::error!("Discord lieferte ein leeres Access-Token");
+            return None;
+        }
+        Some(token)
     }
 
     /// Holt das Discord-Profil zum Access-Token.
     pub async fn fetch_user(&self, access_token: &str) -> Option<DiscordUser> {
         let value = self.get_authed("/users/@me", access_token).await?;
-        serde_json::from_value(value).ok()
+        serde_json::from_value(value)
+            .map_err(|_| tracing::error!("Discord-Profil hat nicht die erwartete Form"))
+            .ok()
     }
 
     /// Holt die verknüpften Connections (z. B. Steam) zum Access-Token.
@@ -201,16 +208,38 @@ impl OAuthClient {
         {
             Ok(r) => r,
             Err(err) => {
-                tracing::warn!(path, %err, "Discord-API nicht erreichbar");
+                tracing::error!(path, %err, "Discord-API nicht erreichbar");
                 return None;
             }
         };
         if !response.status().is_success() {
-            tracing::warn!(path, status = %response.status(), "Discord-API Fehler");
+            tracing::error!(path, status = %response.status(), "Discord-API Fehler");
             return None;
         }
-        response.json::<Value>().await.ok()
+        decoded(path, response).await
     }
+}
+
+async fn decoded<T: serde::de::DeserializeOwned>(
+    path: &str,
+    response: reqwest::Response,
+) -> Option<T> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| tracing::error!(path, %err, "Discord-Antwort nicht lesbar"))
+        .ok()?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| {
+            tracing::error!(
+                path,
+                kind = ?err.classify(),
+                line = err.line(),
+                column = err.column(),
+                "Discord-Antwort hat nicht die erwartete Form"
+            )
+        })
+        .ok()
 }
 
 /// Sammelt Steam-IDs aus Discord-Connections wie

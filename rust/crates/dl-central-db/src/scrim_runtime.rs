@@ -55,19 +55,25 @@ pub async fn require_local_scrim_write_in_transaction(
     path: &str,
     action: &str,
 ) -> Result<ScrimRuntimeState, ScrimRuntimeGateError> {
+    let state = locked_scrim_runtime_state(tx).await;
+    enforce_local_scrim_write(state, path, action)
+}
+
+async fn locked_scrim_runtime_state(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<ScrimRuntimeState, ScrimRuntimeGateError> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1, $2)")
         .bind(SCRIM_TRANSITION_LOCK_A)
         .bind(SCRIM_TRANSITION_LOCK_B)
         .execute(&mut **tx)
         .await
         .map_err(ScrimRuntimeGateError::Read)?;
-    let state = sqlx::query(SCRIM_RUNTIME_STATE_SQL)
+    sqlx::query(SCRIM_RUNTIME_STATE_SQL)
         .fetch_optional(&mut **tx)
         .await
         .map_err(ScrimRuntimeGateError::Read)?
         .map(scrim_runtime_state)
-        .ok_or(ScrimRuntimeGateError::Missing);
-    enforce_local_scrim_write(state, path, action)
+        .ok_or(ScrimRuntimeGateError::Missing)
 }
 
 fn scrim_runtime_state(row: PgRow) -> ScrimRuntimeState {
@@ -111,7 +117,7 @@ fn enforce_local_scrim_write(
                     operational_writer,
                 } => (mode.as_str(), operational_writer.as_str()),
             };
-            tracing::warn!(
+            tracing::error!(
                 path,
                 route = path,
                 mode,

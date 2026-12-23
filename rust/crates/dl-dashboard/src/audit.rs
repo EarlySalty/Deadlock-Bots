@@ -448,7 +448,10 @@ pub async fn audit_log(
     };
     let bot_user_id = match i64::try_from(app.audit_bot_user_id()) {
         Ok(id) => id,
-        Err(_) => return err_text(500, "Das Protokoll ist gerade nicht verfügbar."),
+        Err(err) => {
+            tracing::error!(%err, "Bot-Nutzer-ID passt nicht ins Datenbankformat");
+            return err_text(500, "Das Protokoll ist gerade nicht verfügbar.");
+        }
     };
 
     // ponytail: Für die Namenslexika werden alle ~26k Zeilen gebraucht; bei >1 Mio. materialisieren.
