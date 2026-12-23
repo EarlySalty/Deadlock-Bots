@@ -532,7 +532,8 @@ struct BulkOutcome {
 
 impl BulkOutcome {
     fn text(&self, total: usize) -> String {
-        let head = format!("{} von {total} Clips geändert.", self.changed);
+        let noun = if total == 1 { "Clip" } else { "Clips" };
+        let head = format!("{} von {total} {noun} geändert.", self.changed);
         if self.skipped.is_empty() {
             return head;
         }

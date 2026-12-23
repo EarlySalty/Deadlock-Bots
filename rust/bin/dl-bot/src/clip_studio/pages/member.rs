@@ -422,7 +422,7 @@ pub async fn mine(
                     @match active {
                         Some(row) => {
                             p { "Du hast den Nutzungsbedingungen (" (super::version_label(&row.license_version)) ") am " (berlin_date(row.granted_at)) " zugestimmt." }
-                            form data-api=(format!("POST {}", api("/me/consent/revoke"))) data-confirm="Zustimmung widerrufen? Deine noch nicht verwendeten Clips werden zurückgezogen. Bereits veröffentlichte Videos prüft das Team." {
+                            form data-api=(format!("POST {}", api("/me/consent/revoke"))) data-confirm="Zustimmung widerrufen? Deine noch nicht verwendeten Clips werden zurückgezogen. Bereits veröffentlichte Videos bleiben online. Sollen sie weg, schreib dem Team." {
                                 button class="ccs-btn" { "Zustimmung widerrufen" }
                             }
                         }
@@ -440,7 +440,7 @@ pub async fn mine(
                 p { "Lade alles herunter, was zu deinem Konto gespeichert ist, oder lösche es." }
                 div class="ccs-actions" {
                     a class="ccs-btn" href=(api("/me/export")) { "Daten herunterladen" }
-                    form data-api=(format!("POST {}", api("/me/erase"))) data-confirm="Alle deine Clip-Studio-Daten endgültig löschen? Das lässt sich nicht rückgängig machen." {
+                    form data-api=(format!("POST {}", api("/me/erase"))) data-confirm="Alle deine Clip-Studio-Daten endgültig löschen? Das lässt sich nicht rückgängig machen. Bereits veröffentlichte Videos bleiben online. Sollen sie weg, schreib vorher dem Team. Ein Sperrvermerk bleibt, damit deine Clips nicht ohne neue Zustimmung wieder übernommen werden." {
                         input type="hidden" name="confirm" value="true";
                         button class="ccs-btn ccs-btn-quiet" { "Alles löschen" }
                     }
