@@ -182,7 +182,7 @@
 
   function hasOtherDrafts(form) {
     const regions = Array.from(document.querySelectorAll('[data-row]'))
-    const drafts = regions.flatMap(editedFields).filter((field) => !form.contains(field))
+    const drafts = editedFields(document.getElementById('inhalt') || document.body).filter((field) => !form.contains(field))
     const picks = form.hasAttribute('data-bulk') ? 0 : document.querySelectorAll('input[name="ids[]"]:checked').length
     const playing = regions.some((region) => !region.contains(form) && isPlaying(region))
     return drafts.length > 0 || picks > 0 || playing

@@ -464,13 +464,14 @@ fn job_label(kind: &str) -> &'static str {
     }
 }
 
-fn job_next_step(kind: &str) -> &'static str {
+fn job_next_step(kind: &str, can_configure: bool) -> &'static str {
     match kind {
         outbox_kind::MEDIA_PROCESS => "Bitte die einreichende Person, den Clip noch einmal einzureichen.",
         outbox_kind::PUBLISH_UPLOAD => "Öffne die Veröffentlichung und lade das Video erneut hoch.",
         outbox_kind::PUBLISH_VISIBILITY => "Öffne die Veröffentlichung und plane sie neu.",
         outbox_kind::PUBLISH_CLEANUP => "Prüfe im YouTube-Studio, ob ein privates Video übrig ist, und lösche es dort.",
         outbox_kind::TEAM_NOTIFY => "Prüfe den Team-Kanal und die Rechte des Bots. Neue Clips findest du jederzeit in der Clip-Übersicht.",
+        outbox_kind::SUBMIT_PANEL if !can_configure => "Melde das dem Server-Owner.",
         outbox_kind::SUBMIT_PANEL => "Prüfe den Kanal für das Einreichen-Panel und die Rechte des Bots und speichere die Einstellungen erneut.",
         outbox_kind::ANNOUNCE | outbox_kind::VOTE_CLOSE => "Prüfe den Ankündigungskanal und die Rechte des Bots. Die Nachricht wird nicht nachgeholt.",
         outbox_kind::CREATOR_NOTIFY => "Die Einreichenden wurden nicht benachrichtigt. Das wird nicht nachgeholt.",
@@ -557,7 +558,7 @@ async fn visible_failures(
             href,
             failed_at: job.failed_at,
             reason: fragments::failure_text(job.last_error.as_deref().unwrap_or_default()),
-            next: job_next_step(&job.kind),
+            next: job_next_step(&job.kind, viewer.can(Action::Configure)),
         });
     }
     Ok(entries)
