@@ -201,5 +201,5 @@ steht in `.tasks/2026-12-20-brain-antigravity-fallback/DECISIONS.md` nicht; dort
 ist nur das Ausrollen auf das Live-System als offen geführt.
 
 Nachtrag Stand 2026-12-23: In diesen vier Slots läuft `claude_plan` jetzt als
-erster Weg, `antigravity_plan` folgt als zweiter, `anthropic_api` ist der letzte
-Fallback. Der Owner nutzt die bezahlte API dort vorerst nicht.
+erster Weg und `anthropic_api` als zweiter. `antigravity_plan` bleibt der letzte
+Fallback.

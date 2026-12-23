@@ -61,8 +61,8 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
+  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000 },
 ]
 
 [slots.brain_core_v2]
@@ -75,8 +75,8 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
+  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000 },
 ]
 
 [slots.brain_core_v2_shadow]
@@ -89,8 +89,8 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
+  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000 },
 ]
 
 [slots.brain_bot_task]
@@ -103,8 +103,8 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 120000
 fallback = [
+  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
   { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000 },
 ]
 
 [slots.moderation_text]
