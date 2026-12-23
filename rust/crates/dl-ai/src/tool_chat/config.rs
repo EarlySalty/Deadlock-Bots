@@ -583,7 +583,7 @@ refresh_timeout_ms = 10000
     }
 
     #[test]
-    fn shipped_gateway_config_serves_brain_slots_over_api_with_plan_fallback() {
+    fn shipped_gateway_config_serves_brain_slots_over_the_plan_with_the_api_last() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
         for name in [
@@ -601,9 +601,9 @@ refresh_timeout_ms = 10000
             assert_eq!(
                 kinds,
                 [
-                    ProviderKind::AnthropicApi,
                     ProviderKind::ClaudePlan,
-                    ProviderKind::AntigravityPlan
+                    ProviderKind::AntigravityPlan,
+                    ProviderKind::AnthropicApi
                 ],
                 "{name}"
             );
@@ -615,39 +615,29 @@ refresh_timeout_ms = 10000
                 routes,
                 [
                     ("claude-haiku-5-5", None),
-                    ("claude-haiku-5-5", None),
-                    ("gemini-helium-high", Some("high"))
+                    ("gemini-helium-high", Some("high")),
+                    ("claude-haiku-5-5", None)
                 ],
                 "{name}"
             );
             assert_eq!(slot.deadline_ms, Some(120_000), "{name}");
             let bot_ceiling = Duration::from_secs(120);
-            let mut preceding = Duration::ZERO;
-            for target in &targets[..2] {
-                let provider = &config.providers[&target.provider];
-                let queue = target
-                    .queue_timeout
-                    .unwrap_or(Duration::from_millis(provider.queue_timeout_ms));
-                let call = provider
-                    .request_timeout_ms
-                    .map(Duration::from_millis)
-                    .map_or(target.timeout, |request| request.min(target.timeout));
-                preceding += queue + call;
-            }
-            let agy_provider = &config.providers[&targets[2].provider];
+            let preceding =
+                targets[0].queue_timeout.expect("bounded plan queue") + targets[0].timeout;
+            let agy_provider = &config.providers[&targets[1].provider];
             let agy_refresh =
                 Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
-            let budget = targets[2].deadline.min(bot_ceiling);
+            let budget = targets[1].deadline.min(bot_ceiling);
             assert!(
                 preceding + agy_refresh + Duration::from_secs(45) <= budget,
                 "{name}: preceding={preceding:?}, agy_refresh={agy_refresh:?}, budget={budget:?}"
             );
             assert!(
-                preceding + targets[2].timeout <= budget,
+                preceding + targets[1].timeout <= budget,
                 "{name}: preceding={preceding:?}, agy_timeout={:?}, budget={budget:?}",
-                targets[2].timeout
+                targets[1].timeout
             );
-            assert!(targets[2].queue_timeout.is_none(), "{name}");
+            assert!(targets[1].queue_timeout.is_none(), "{name}");
             assert!(agy_provider.queue_timeout_ms >= 120_000, "{name}");
         }
     }
@@ -668,10 +658,15 @@ refresh_timeout_ms = 10000
     fn shipped_moderation_slots_do_not_queue_behind_brain_on_the_api() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
-        let brain_provider = &config.slots["brain_answer"].provider;
+        let brain_targets = config.targets(&config.slots["brain_answer"]);
         for name in ["moderation_text", "moderation_verify", "moderation_image"] {
             let slot = &config.slots[name];
-            assert_ne!(&slot.provider, brain_provider, "{name}");
+            assert!(
+                brain_targets
+                    .iter()
+                    .all(|target| target.provider != slot.provider),
+                "{name}"
+            );
             assert_eq!(
                 config.providers[&slot.provider].kind,
                 ProviderKind::AnthropicApi,

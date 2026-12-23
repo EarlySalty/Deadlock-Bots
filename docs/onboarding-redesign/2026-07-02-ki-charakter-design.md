@@ -199,3 +199,7 @@ Nachtrag Stand 2026-12-21: `config/dl-ai-gateway.toml` (Zeilen 12 bis 16 und
 beschreibt diese Route damit nicht mehr. Eine neue Bewertung von AVV und ToS
 steht in `.tasks/2026-12-20-brain-antigravity-fallback/DECISIONS.md` nicht; dort
 ist nur das Ausrollen auf das Live-System als offen geführt.
+
+Nachtrag Stand 2026-12-23: In diesen vier Slots läuft `claude_plan` jetzt als
+erster Weg, `antigravity_plan` folgt als zweiter, `anthropic_api` ist der letzte
+Fallback. Der Owner nutzt die bezahlte API dort vorerst nicht.
