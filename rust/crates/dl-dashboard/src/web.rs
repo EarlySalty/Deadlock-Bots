@@ -414,7 +414,7 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/insights", get(insights_page))
         .route("/fonts/{name}", get(crate::fonts::serve))
         .route(
-            "/vendor/chart-4.4.6.umd.min.js",
+            "/assets/chart-4.4.6.umd.min.js",
             get(crate::vendor::chart_library),
         )
         .route("/api/auth/me", get(auth_me))
@@ -3754,7 +3754,7 @@ mod tests {
     async fn the_chart_library_is_served_from_our_own_host() {
         let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
         let response = router(app)
-            .oneshot(loopback_get("/vendor/chart-4.4.6.umd.min.js"))
+            .oneshot(loopback_get("/assets/chart-4.4.6.umd.min.js"))
             .await
             .expect("response");
 
@@ -3771,6 +3771,30 @@ mod tests {
             body_string(response).await,
             include_str!("../../../../service/static/vendor/chart-4.4.6.umd.min.js")
         );
+    }
+
+    #[test]
+    fn no_route_sits_behind_a_prefix_the_proxy_answers_itself() {
+        const PROXY_BLOCKED: [&str; 10] = [
+            "/@fs",
+            "/actuator",
+            "/cgi-bin",
+            "/console",
+            "/etc",
+            "/jenkins",
+            "/proc",
+            "/solr",
+            "/vendor",
+            "/wp-includes",
+        ];
+
+        for (_, path, _) in crate::agent_rules::AGENT_RULES {
+            let segment = path.split('/').nth(1).unwrap_or_default();
+            assert!(
+                !PROXY_BLOCKED.contains(&format!("/{segment}").as_str()),
+                "{path} is answered by the proxy and never reaches the service"
+            );
+        }
     }
 
     #[tokio::test]

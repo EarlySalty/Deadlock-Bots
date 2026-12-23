@@ -11,7 +11,7 @@ const {createHash} = require('node:crypto');
 const {JSDOM, VirtualConsole} = require(process.argv[2] || 'jsdom');
 const chartTestModules=process.argv[3];
 const html = fs.readFileSync(path.join(__dirname, '../service/static/dashboard.html'), 'utf8');
-const CHART_PATH = '/vendor/chart-4.4.6.umd.min.js';
+const CHART_PATH = '/assets/chart-4.4.6.umd.min.js';
 const CHART_SHA384 = 'Sse/HDqcypGpyTDpvZOJNnG0TT3feGQUkF9H+mnRvic+LjR+K1NhTt8f51KIQ3v3';
 const ID_A = '1411350229747241010';
 const ID_B = '1118439769626648601';
@@ -531,7 +531,7 @@ function assertShown(page, panel, label) {
     assert.equal(page.dom.window.document.getElementById('tab-status').textContent, '', label+': the waiting state is gone');
 }
 async function checkChartLibrary() {
-    const bytes = fs.readFileSync(path.join(__dirname, '../service/static', CHART_PATH));
+    const bytes = fs.readFileSync(path.join(__dirname, '../service/static/vendor', path.basename(CHART_PATH)));
     assert.equal(createHash('sha384').update(bytes).digest('base64'), CHART_SHA384, 'the vendored library is the pinned release');
     assert.ok(routes.some(route => route.test(CHART_PATH)), 'the library has a route');
     const head = html.slice(0, html.indexOf('</head>'));
