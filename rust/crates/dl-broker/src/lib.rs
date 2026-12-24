@@ -414,18 +414,82 @@ pub(crate) fn payload_hash(payload: &Map<String, Value>) -> String {
     hex::encode(sha2::Sha256::digest(encoded.as_bytes()))
 }
 
+struct AcceptedAction {
+    state: SharedBroker,
+    rid: String,
+    action: &'static str,
+    idem_key: String,
+    hash: String,
+}
+
+impl AcceptedAction {
+    async fn finish<Fut>(self, operation: Fut, reply: tokio::sync::oneshot::Sender<(u16, Value)>)
+    where
+        Fut: std::future::Future<Output = (u16, Value)> + Send + 'static,
+    {
+        let started = std::time::Instant::now();
+        let limit = self.state.store.inflight_ttl();
+        let (status, body) = match tokio::spawn(tokio::time::timeout(limit, operation)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                tracing::error!(
+                    action = self.action,
+                    "broker action exceeded its in-flight limit"
+                );
+                self.failure(
+                    "idempotency_expired",
+                    "idempotent operation expired before completion",
+                )
+            }
+            Err(err) => {
+                tracing::error!(%err, action = self.action, "broker action crashed");
+                self.failure("internal_error", "broker action failed unexpectedly")
+            }
+        };
+        let cache = body.get("ok").and_then(Value::as_bool).unwrap_or(false)
+            && (200..300).contains(&status);
+        self.state
+            .store
+            .settle(
+                self.action,
+                &self.idem_key,
+                &self.hash,
+                status,
+                &body,
+                cache,
+            )
+            .await;
+        if reply.send((status, body)).is_err() {
+            tracing::warn!(
+                action = self.action,
+                request_id = %self.rid,
+                status,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "broker client left before the action was done"
+            );
+        }
+    }
+
+    fn failure(&self, code: &str, message: &str) -> (u16, Value) {
+        (
+            500,
+            error_body(&self.rid, Some(&self.idem_key), code, message),
+        )
+    }
+}
+
 /// Idempotenz-Rahmen wie `_run_idempotent_action`.
 pub(crate) async fn run_idempotent<F, Fut>(
-    state: &BrokerState,
+    state: &SharedBroker,
     rid: &str,
-    action: &str,
+    action: &'static str,
     idem_key: &str,
     hash: &str,
     operation: F,
 ) -> Response
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = (u16, Value)>,
+    F: FnOnce(SharedBroker, String, String) -> Fut,
+    Fut: std::future::Future<Output = (u16, Value)> + Send + 'static,
 {
     use idempotency::Decision;
 
@@ -485,14 +549,28 @@ where
             }
         }
         Decision::Execute => {
-            let (status, body) = operation().await;
-            let cache = body.get("ok").and_then(Value::as_bool).unwrap_or(false)
-                && (200..300).contains(&status);
-            state
-                .store
-                .settle(action, idem_key, hash, status, &body, cache)
-                .await;
-            respond(status, body)
+            let accepted = AcceptedAction {
+                state: state.clone(),
+                rid: rid.to_string(),
+                action,
+                idem_key: idem_key.to_string(),
+                hash: hash.to_string(),
+            };
+            let running = operation(state.clone(), rid.to_string(), idem_key.to_string());
+            let (reply, outcome) = tokio::sync::oneshot::channel();
+            tokio::spawn(accepted.finish(running, reply));
+            match outcome.await {
+                Ok((status, body)) => respond(status, body),
+                Err(_) => respond(
+                    500,
+                    error_body(
+                        rid,
+                        Some(idem_key),
+                        "internal_error",
+                        "broker action failed unexpectedly",
+                    ),
+                ),
+            }
         }
     }
 }

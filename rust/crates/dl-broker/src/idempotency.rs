@@ -88,6 +88,10 @@ impl IdempotencyStore {
         }
     }
 
+    pub fn inflight_ttl(&self) -> Duration {
+        self.config.inflight_ttl
+    }
+
     pub fn waiter_timeout(&self) -> Duration {
         self.config.waiter_timeout
     }

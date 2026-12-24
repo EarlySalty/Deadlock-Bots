@@ -674,7 +674,7 @@ pub async fn send_message(
         "discord.send_message",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             if let Some(channel_id) = channel_id {
                 let sent = match &reply {
                     Some(reply) => {
@@ -934,7 +934,7 @@ pub async fn create_channel(
         "discord.create_channel",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state
                 .port
                 .create_text_channel(category_id, &name, topic.as_deref())
@@ -1012,7 +1012,7 @@ pub async fn delete_channel(
         "discord.delete_channel",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state.port.delete_channel(channel_id).await {
                 Ok(()) => (
                     200,
@@ -1094,7 +1094,7 @@ pub async fn delete_message(
         "discord.delete_message",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state
                 .port
                 .delete_message(channel_id, message_id, &reason)
@@ -1244,7 +1244,7 @@ pub async fn send_rich_message(
     };
     let hash = payload_hash(&op);
 
-    run_idempotent(&state, &rid, "discord.send_rich_message", &idem, &hash, || async {
+    run_idempotent(&state, &rid, "discord.send_rich_message", &idem, &hash, |state, rid, idem| async move {
         match state.port.send_rich_message(&rich).await {
             Ok(message_id) => (
                 200,
@@ -1298,7 +1298,7 @@ pub async fn edit_rich_message(
         "discord.edit_rich_message",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state.port.edit_rich_message(message_id, &rich).await {
                 Ok(()) => (
                     200,
@@ -1402,67 +1402,74 @@ async fn role_action(
         "failed to remove role"
     };
 
-    run_idempotent(&state, &rid, action, &idem, &hash, || async {
-        let result = if add {
-            state
-                .port
-                .add_role(guild_id, user_id, role_id, &reason)
-                .await
-        } else {
-            state
-                .port
-                .remove_role(guild_id, user_id, role_id, &reason)
-                .await
-        };
-        match result {
-            Ok(()) => (
-                200,
-                success_body(
-                    &rid,
-                    Some(&idem),
-                    json!({
-                        "guild_id": guild_id,
-                        "user_id": user_id,
-                        "role_id": role_id,
-                    }),
+    run_idempotent(
+        &state,
+        &rid,
+        action,
+        &idem,
+        &hash,
+        |state, rid, idem| async move {
+            let result = if add {
+                state
+                    .port
+                    .add_role(guild_id, user_id, role_id, &reason)
+                    .await
+            } else {
+                state
+                    .port
+                    .remove_role(guild_id, user_id, role_id, &reason)
+                    .await
+            };
+            match result {
+                Ok(()) => (
+                    200,
+                    success_body(
+                        &rid,
+                        Some(&idem),
+                        json!({
+                            "guild_id": guild_id,
+                            "user_id": user_id,
+                            "role_id": role_id,
+                        }),
+                    ),
                 ),
-            ),
-            Err(PortError::GuildNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("guild {guild_id} not found"),
+                Err(PortError::GuildNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("guild {guild_id} not found"),
+                    ),
                 ),
-            ),
-            Err(PortError::RoleNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("role {role_id} not found"),
+                Err(PortError::RoleNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("role {role_id} not found"),
+                    ),
                 ),
-            ),
-            Err(PortError::MemberNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("member {user_id} not found"),
+                Err(PortError::MemberNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("member {user_id} not found"),
+                    ),
                 ),
-            ),
-            Err(err) => {
-                tracing::error!(%err, guild_id, user_id, role_id, "role_action fehlgeschlagen");
-                (
-                    502,
-                    error_body(&rid, Some(&idem), "discord_error", fail_message),
-                )
+                Err(err) => {
+                    tracing::error!(%err, guild_id, user_id, role_id, "role_action fehlgeschlagen");
+                    (
+                        502,
+                        error_body(&rid, Some(&idem), "discord_error", fail_message),
+                    )
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -1544,7 +1551,7 @@ pub async fn create_role(
         "discord.create_role",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state
                 .port
                 .create_role(guild_id, &name, mentionable, &reason)
@@ -1635,56 +1642,63 @@ pub async fn move_voice(
     op.insert("channel_id".into(), json!(channel_id));
     let hash = payload_hash(&op);
 
-    run_idempotent(&state, &rid, "discord.move_voice", &idem, &hash, || async {
-        match state.port.move_voice(guild_id, user_id, channel_id).await {
-            Ok(()) => (
-                200,
-                success_body(
-                    &rid,
-                    Some(&idem),
-                    json!({
-                        "guild_id": guild_id,
-                        "user_id": user_id,
-                        "channel_id": channel_id,
-                    }),
+    run_idempotent(
+        &state,
+        &rid,
+        "discord.move_voice",
+        &idem,
+        &hash,
+        |state, rid, idem| async move {
+            match state.port.move_voice(guild_id, user_id, channel_id).await {
+                Ok(()) => (
+                    200,
+                    success_body(
+                        &rid,
+                        Some(&idem),
+                        json!({
+                            "guild_id": guild_id,
+                            "user_id": user_id,
+                            "channel_id": channel_id,
+                        }),
+                    ),
                 ),
-            ),
-            Err(PortError::GuildNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("guild {guild_id} not found"),
+                Err(PortError::GuildNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("guild {guild_id} not found"),
+                    ),
                 ),
-            ),
-            Err(PortError::MemberNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("member {user_id} not found"),
+                Err(PortError::MemberNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("member {user_id} not found"),
+                    ),
                 ),
-            ),
-            Err(PortError::ChannelNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("channel {} not found", channel_id.unwrap_or(0)),
+                Err(PortError::ChannelNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("channel {} not found", channel_id.unwrap_or(0)),
+                    ),
                 ),
-            ),
-            Err(err) => {
-                tracing::error!(%err, guild_id, user_id, "move_voice fehlgeschlagen");
-                (
-                    502,
-                    error_body(&rid, Some(&idem), "discord_error", "failed to move member"),
-                )
+                Err(err) => {
+                    tracing::error!(%err, guild_id, user_id, "move_voice fehlgeschlagen");
+                    (
+                        502,
+                        error_body(&rid, Some(&idem), "discord_error", "failed to move member"),
+                    )
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -1791,7 +1805,7 @@ pub async fn streamer_voice_invite(
         "discord.streamer_voice_invite",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             if guild_id != 1289721245281292288 {
                 return (
                     400,
@@ -2001,7 +2015,7 @@ pub async fn create_invite(
         "discord.create_invite",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state.port.create_invite(channel_id, &reason).await {
                 Ok(invite) => (
                     200,
@@ -2070,48 +2084,55 @@ pub async fn send_dm(
     insert_dm_purpose(&mut op, dm_purpose);
     let hash = payload_hash(&op);
 
-    run_idempotent(&state, &rid, "discord.send_dm", &idem, &hash, || async {
-        match state.port.send_dm(user_id, &content, dm_purpose).await {
-            Ok((dm_channel_id, message_id)) => (
-                200,
-                success_body(
-                    &rid,
-                    Some(&idem),
-                    json!({
-                        "user_id": user_id,
-                        "channel_id": dm_channel_id,
-                        "message_id": message_id,
-                    }),
+    run_idempotent(
+        &state,
+        &rid,
+        "discord.send_dm",
+        &idem,
+        &hash,
+        |state, rid, idem| async move {
+            match state.port.send_dm(user_id, &content, dm_purpose).await {
+                Ok((dm_channel_id, message_id)) => (
+                    200,
+                    success_body(
+                        &rid,
+                        Some(&idem),
+                        json!({
+                            "user_id": user_id,
+                            "channel_id": dm_channel_id,
+                            "message_id": message_id,
+                        }),
+                    ),
                 ),
-            ),
-            Err(PortError::DmOptedOut) => dm_opted_out_response(&rid, &idem, user_id),
-            Err(PortError::UserNotFound) => (
-                404,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "not_found",
-                    &format!("user {user_id} not found"),
+                Err(PortError::DmOptedOut) => dm_opted_out_response(&rid, &idem, user_id),
+                Err(PortError::UserNotFound) => (
+                    404,
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "not_found",
+                        &format!("user {user_id} not found"),
+                    ),
                 ),
-            ),
-            Err(PortError::DmOpenFailed) => (
-                502,
-                error_body(
-                    &rid,
-                    Some(&idem),
-                    "discord_error",
-                    "failed to open DM channel",
-                ),
-            ),
-            Err(err) => {
-                tracing::error!(%err, user_id, "send_dm fehlgeschlagen");
-                (
+                Err(PortError::DmOpenFailed) => (
                     502,
-                    error_body(&rid, Some(&idem), "discord_error", "failed to send DM"),
-                )
+                    error_body(
+                        &rid,
+                        Some(&idem),
+                        "discord_error",
+                        "failed to open DM channel",
+                    ),
+                ),
+                Err(err) => {
+                    tracing::error!(%err, user_id, "send_dm fehlgeschlagen");
+                    (
+                        502,
+                        error_body(&rid, Some(&idem), "discord_error", "failed to send DM"),
+                    )
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -2159,7 +2180,7 @@ pub async fn add_reaction(
         "discord.add_reaction",
         &idem,
         &hash,
-        || async {
+        |state, rid, idem| async move {
             match state
                 .port
                 .add_reaction(channel_id, message_id, &emoji)
@@ -2235,6 +2256,29 @@ pub(crate) mod tests {
         voice_invite_public: Mutex<bool>,
         community_broken: Mutex<Vec<u64>>,
         channel_reply_calls: Mutex<Vec<(u64, ChannelReply, String)>>,
+        edit_gate: Mutex<Option<Arc<EditGate>>>,
+    }
+
+    struct EditGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+        calls: std::sync::atomic::AtomicUsize,
+        panics: bool,
+    }
+
+    impl EditGate {
+        fn new(panics: bool) -> Arc<Self> {
+            Arc::new(Self {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                panics,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
@@ -2427,7 +2471,14 @@ pub(crate) mod tests {
             _message_id: u64,
             _message: &RichMessage,
         ) -> Result<(), PortError> {
-            Err(PortError::Discord("unused".to_string()))
+            let Some(gate) = self.edit_gate.lock().expect("gate").clone() else {
+                return Err(PortError::Discord("unused".to_string()));
+            };
+            gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gate.entered.notify_one();
+            gate.release.acquire().await.expect("release").forget();
+            assert!(!gate.panics, "edit crashed");
+            Ok(())
         }
 
         async fn add_role(
@@ -3028,6 +3079,7 @@ pub(crate) mod tests {
                 community_broken: Mutex::new(Vec::new()),
                 delete_message_result: Err(PortError::Discord("unused".to_string())),
                 channel_reply_calls: Mutex::new(Vec::new()),
+                edit_gate: Mutex::new(None),
             }),
             Arc::new(MockChannelInfoPort),
             "secret".to_string(),
@@ -3048,6 +3100,7 @@ pub(crate) mod tests {
             community_broken: Mutex::new(Vec::new()),
             delete_message_result: Err(PortError::Discord("unused".to_string())),
             channel_reply_calls: Mutex::new(Vec::new()),
+            edit_gate: Mutex::new(None),
         });
         let allowed_channel_ids = allowed_channel_ids.to_string();
         let state = crate::BrokerState::new_with_channel_info(
@@ -3074,6 +3127,7 @@ pub(crate) mod tests {
             community_broken: Mutex::new(Vec::new()),
             delete_message_result: result,
             channel_reply_calls: Mutex::new(Vec::new()),
+            edit_gate: Mutex::new(None),
         });
         let state = crate::BrokerState::new_with_channel_info(
             port.clone(),
@@ -3133,6 +3187,90 @@ pub(crate) mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
         let value = serde_json::from_slice(&bytes)?;
         Ok((status, value))
+    }
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const EDIT_BODY: &str = r#"{"channel_id":42,"message_id":55,"content":"offline","embed":{}}"#;
+
+    async fn edit_once(state: &SharedBroker, key: &str) -> Response {
+        edit_rich_message(
+            State(state.clone()),
+            peer("127.0.0.1:12345").expect("peer"),
+            action_headers(key).expect("headers"),
+            axum::body::Bytes::from(EDIT_BODY),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn accepted_action_finishes_after_client_disconnects(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+
+        let (state, port) = reaction_test_state("42")?;
+        let gate = EditGate::new(false);
+        *port.edit_gate.lock().expect("gate") = Some(gate.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = crate::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut client =
+            tokio::time::timeout(LIMIT, tokio::net::TcpStream::connect(address)).await??;
+        let request = format!(
+            "POST /internal/master/v1/discord/edit-rich-message HTTP/1.1\r\nHost: broker\r\n\
+             Content-Type: application/json\r\n{}: secret\r\n{}: offline-1\r\n\
+             Content-Length: {}\r\n\r\n{EDIT_BODY}",
+            crate::TOKEN_HEADER,
+            IDEMPOTENCY_HEADER,
+            EDIT_BODY.len(),
+        );
+        tokio::time::timeout(LIMIT, client.write_all(request.as_bytes())).await??;
+        if tokio::time::timeout(LIMIT, gate.entered.notified())
+            .await
+            .is_err()
+        {
+            use tokio::io::AsyncReadExt;
+            let mut answer = [0_u8; 2048];
+            let read = tokio::time::timeout(LIMIT, client.read(&mut answer)).await??;
+            panic!(
+                "edit never started: {}",
+                String::from_utf8_lossy(&answer[..read])
+            );
+        }
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        gate.release.add_permits(2);
+
+        let retry = tokio::time::timeout(LIMIT, edit_once(&state, "offline-1")).await?;
+        let (status, body) = response_json(retry).await?;
+        server.abort();
+        assert_eq!((status, &body["cached"]), (200, &json!(true)), "{body}");
+        assert_eq!(gate.calls(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn crashed_action_settles_its_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let (state, port) = reaction_test_state("42")?;
+        let gate = EditGate::new(true);
+        *port.edit_gate.lock().expect("gate") = Some(gate.clone());
+        gate.release.add_permits(2);
+        for attempt in 1..=2 {
+            let request = tokio::spawn({
+                let state = state.clone();
+                async move { edit_once(&state, "offline-2").await }
+            });
+            let response = tokio::time::timeout(LIMIT, request).await??;
+            let (status, body) = response_json(response).await?;
+            assert_eq!(
+                (status, &body["error"]["code"]),
+                (500, &json!("internal_error")),
+                "{body}"
+            );
+            assert_eq!(gate.calls(), attempt);
+        }
+        Ok(())
     }
 
     #[tokio::test]

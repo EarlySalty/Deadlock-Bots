@@ -48,6 +48,7 @@ pub struct DiscordAdapter {
     invite_tracker: OnceLock<Arc<InviteTracker>>,
     pub(crate) dm_gate: OnceLock<sqlx::PgPool>,
     pub(crate) member_chunks: crate::member_chunks::MemberChunks,
+    call_timeout: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,9 @@ impl DiscordAdapter {
             invite_tracker: OnceLock::new(),
             dm_gate: OnceLock::new(),
             member_chunks: crate::member_chunks::MemberChunks::default(),
+            call_timeout: std::time::Duration::from_millis(
+                dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS,
+            ),
         })
     }
 
@@ -401,6 +405,20 @@ impl DiscordAdapter {
         Ok((dm_channel, message_id))
     }
 
+    async fn within_call_limit<T>(
+        &self,
+        call: impl std::future::Future<Output = T> + Send,
+    ) -> Result<T, PortError> {
+        tokio::time::timeout(self.call_timeout, call)
+            .await
+            .map_err(|_| {
+                PortError::Discord(format!(
+                    "Discord call timed out after {} ms",
+                    self.call_timeout.as_millis()
+                ))
+            })
+    }
+
     async fn send_raw(
         &self,
         channel_id: u64,
@@ -599,13 +617,15 @@ impl DiscordPort for DiscordAdapter {
     async fn send_channel_message(&self, channel_id: u64, content: &str) -> Result<u64, PortError> {
         let mut body = Map::new();
         body.insert("content".into(), json!(content));
-        self.send_raw(channel_id, &body).await.map_err(|err| {
-            if Self::is_unknown_channel(&err) {
-                PortError::ChannelNotFound
-            } else {
-                PortError::Discord(err.to_string())
-            }
-        })
+        self.within_call_limit(self.send_raw(channel_id, &body))
+            .await?
+            .map_err(|err| {
+                if Self::is_unknown_channel(&err) {
+                    PortError::ChannelNotFound
+                } else {
+                    PortError::Discord(err.to_string())
+                }
+            })
     }
 
     async fn send_channel_reply(
@@ -615,15 +635,17 @@ impl DiscordPort for DiscordAdapter {
         content: &str,
     ) -> Result<u64, PortError> {
         let body = Self::reply_body(channel_id, reply, content);
-        self.send_raw(channel_id, &body).await.map_err(|err| {
-            if Self::is_unknown_channel(&err) {
-                PortError::ChannelNotFound
-            } else if Self::is_unknown_reply_target(&err) {
-                PortError::MessageNotFound
-            } else {
-                PortError::Discord(err.to_string())
-            }
-        })
+        self.within_call_limit(self.send_raw(channel_id, &body))
+            .await?
+            .map_err(|err| {
+                if Self::is_unknown_channel(&err) {
+                    PortError::ChannelNotFound
+                } else if Self::is_unknown_reply_target(&err) {
+                    PortError::MessageNotFound
+                } else {
+                    PortError::Discord(err.to_string())
+                }
+            })
     }
 
     async fn send_dm(
@@ -639,7 +661,9 @@ impl DiscordPort for DiscordAdapter {
         };
         let mut body = Map::new();
         body.insert("content".into(), json!(content));
-        let (dm_channel, message_id) = self.send_gated_dm(user_id, intent, &body).await?;
+        let (dm_channel, message_id) = self
+            .within_call_limit(self.send_gated_dm(user_id, intent, &body))
+            .await??;
         Ok((Some(dm_channel.get()), message_id))
     }
 
@@ -764,8 +788,8 @@ impl DiscordPort for DiscordAdapter {
 
     async fn send_rich_message(&self, message: &RichMessage) -> Result<u64, PortError> {
         let body = Self::rich_body(message);
-        self.send_raw(message.channel_id, &body)
-            .await
+        self.within_call_limit(self.send_raw(message.channel_id, &body))
+            .await?
             .map_err(|err| {
                 if Self::is_unknown_channel(&err) {
                     PortError::ChannelNotFound
@@ -781,22 +805,21 @@ impl DiscordPort for DiscordAdapter {
         message: &RichMessage,
     ) -> Result<(), PortError> {
         let body = Self::rich_body(message);
-        self.http
-            .edit_message(
-                ChannelId::new(message.channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|err| {
-                if Self::is_unknown_channel(&err) {
-                    PortError::MessageNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        self.within_call_limit(self.http.edit_message(
+            ChannelId::new(message.channel_id),
+            MessageId::new(message_id),
+            &body,
+            Vec::new(),
+        ))
+        .await?
+        .map(|_| ())
+        .map_err(|err| {
+            if Self::is_unknown_channel(&err) {
+                PortError::MessageNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn add_role(
@@ -1480,6 +1503,49 @@ fn serialize_message_py(message: &serenity::all::Message) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_discord_calls_end_at_the_call_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let mut adapter = DiscordAdapter::with_http(
+            serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        Arc::get_mut(&mut adapter)
+            .ok_or("adapter is shared")?
+            .call_timeout = std::time::Duration::from_millis(200);
+        let message = RichMessage {
+            channel_id: 42,
+            content: Some("offline".to_string()),
+            embed: json!({}),
+            components: None,
+            allowed_user_ids: Vec::new(),
+            allowed_role_ids: Vec::new(),
+            view_spec: None,
+        };
+        let limit = std::time::Duration::from_secs(5);
+        let edit = tokio::time::timeout(limit, adapter.edit_rich_message(55, &message)).await?;
+        let send = tokio::time::timeout(limit, adapter.send_rich_message(&message)).await?;
+        let plain = tokio::time::timeout(limit, adapter.send_channel_message(42, "x")).await?;
+        server.abort();
+        for result in [edit.err(), send.err(), plain.err()] {
+            let Some(PortError::Discord(message)) = result else {
+                return Err("expected a Discord timeout".into());
+            };
+            assert_eq!(message, "Discord call timed out after 200 ms");
+        }
+        Ok(())
+    }
 
     #[test]
     fn broker_antwort_ohne_zielnachricht_wird_nicht_ohne_bezug_gepostet() {
