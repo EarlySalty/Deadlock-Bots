@@ -1,4 +1,7 @@
 use crate::images::ImageFetcher;
+use crate::links::{
+    leading_units, only_forum_links, truncate_utf16, without_links, wrap_forum_links,
+};
 use crate::{
     AiAnswerer, AnswerContext, AttachedImages, BrainError, BrainOutcome, ChatEntry,
     ConversationReply, DialogEntry, DialogSpeaker, DiscordConversation, DiscordConversationRequest,
@@ -515,15 +518,18 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
                     ..
                 },
             ..
-        } if !text.trim().is_empty() => match signals.as_slice() {
-            [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
-                Ok(ConversationReply::BuildPublication {
-                    text,
-                    update: *update,
-                })
+        } if !text.trim().is_empty() => {
+            let text = wrap_forum_links(&text);
+            match signals.as_slice() {
+                [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
+                    Ok(ConversationReply::BuildPublication {
+                        text,
+                        update: *update,
+                    })
+                }
+                _ => Ok(ConversationReply::Answered { text, actions }),
             }
-            _ => Ok(ConversationReply::Answered { text, actions }),
-        },
+        }
         BotTaskResult::Conversation {
             reply:
                 BotReply::Delivered {
@@ -648,7 +654,7 @@ fn project_bounded(
             Ok(BrainOutcome::NoAnswer)
         }
         AnswerStatus::Answered => {
-            let (text, had_links) = without_links(&response.text);
+            let (text, had_links) = only_forum_links(&response.text);
             if had_links {
                 tracing::warn!(klasse = "link", "Links aus Brain-Antwort entfernt");
             }
@@ -657,24 +663,16 @@ fn project_bounded(
             if text.is_empty() {
                 return Ok(BrainOutcome::NoAnswer);
             }
-            let first_units = text.chars().next().map_or(0, char::len_utf16);
-            let links = public_links(&response, max_units.saturating_sub(first_units));
+            let links = public_links(&response, max_units.saturating_sub(leading_units(text)));
             let budget = max_units.saturating_sub(links.encode_utf16().count());
-            let mut units = 0;
-            let end = text.char_indices().find_map(|(index, character)| {
-                units += character.len_utf16();
-                (units > budget).then_some(index)
-            });
-            let text = if let Some(end) = end {
+            let bounded = truncate_utf16(text, budget);
+            if bounded.len() < text.len() {
                 tracing::warn!(klasse = "laenge", "Brain-Antwort gekürzt");
-                &text[..end]
-            } else {
-                text
-            };
-            if text.is_empty() {
+            }
+            if bounded.is_empty() {
                 return Ok(BrainOutcome::NoAnswer);
             }
-            Ok(BrainOutcome::Answer(format!("{text}{links}")))
+            Ok(BrainOutcome::Answer(format!("{bounded}{links}")))
         }
         AnswerStatus::Unverified | AnswerStatus::UnauthorizedEvidence => {
             tracing::warn!(status = ?response.status, "Brain hat keine verwendbare Antwort geliefert");
@@ -712,79 +710,6 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
         }
     }
     links
-}
-
-fn without_links(text: &str) -> (String, bool) {
-    let (mut result, had_links) = without_links_pass(text);
-    if had_links {
-        loop {
-            let (clean, removed) = without_links_pass(&result);
-            if !removed {
-                break;
-            }
-            result = clean;
-        }
-    }
-    (result, had_links)
-}
-
-fn without_links_pass(text: &str) -> (String, bool) {
-    let lower = text.to_ascii_lowercase();
-    let mut rest = text;
-    let mut offset = 0;
-    let mut result = String::with_capacity(text.len());
-    let mut had_links = false;
-    while let Some(start) = lower[offset..]
-        .find("http://")
-        .into_iter()
-        .chain(lower[offset..].find("https://"))
-        .min()
-    {
-        had_links = true;
-        let prefix = &rest[..start];
-        let markdown = prefix.ends_with("](") && prefix.rfind('[').is_some();
-        if markdown {
-            let label_start = prefix.rfind('[').expect("Linkbeschriftung");
-            result.push_str(&prefix[..label_start]);
-            result.push_str(&prefix[label_start + 1..prefix.len() - 2]);
-        } else {
-            result.push_str(prefix.strip_suffix(['<', '[', '(']).unwrap_or(prefix));
-        }
-        let link = &rest[start..];
-        let mut parentheses = 0usize;
-        let end = link
-            .char_indices()
-            .find_map(|(index, character)| match character {
-                '(' => {
-                    parentheses += 1;
-                    None
-                }
-                ')' if parentheses > 0 => {
-                    parentheses -= 1;
-                    None
-                }
-                ')' | '<' | '>' | '[' | ']' | '"' | '\'' | '`' => Some(index),
-                _ if character.is_whitespace() => Some(index),
-                _ => None,
-            })
-            .unwrap_or(link.len());
-        let url_end = link[..end]
-            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
-            .len();
-        let mut consumed = end;
-        if (markdown && link[end..].starts_with(')'))
-            || (prefix.ends_with('<') && link[end..].starts_with('>'))
-            || (prefix.ends_with('[') && link[end..].starts_with(']'))
-            || (prefix.ends_with('(') && link[end..].starts_with(')'))
-        {
-            consumed += 1;
-        }
-        result.push_str(&link[url_end..end]);
-        offset += start + consumed;
-        rest = &text[offset..];
-    }
-    result.push_str(rest);
-    (result, had_links)
 }
 
 #[async_trait::async_trait]
@@ -1302,6 +1227,15 @@ mod tests {
         assert_eq!(
             project_conversation(result(BotReply::answered("Antwort"))).ok(),
             Some(ConversationReply::answered("Antwort"))
+        );
+        assert_eq!(
+            project_conversation(result(BotReply::answered(
+                "[Haze](https://forums.playdeadlock.com/threads/haze.1/post-2) https://discord.com/channels/1/2"
+            )))
+            .ok(),
+            Some(ConversationReply::answered(
+                "Haze <https://forums.playdeadlock.com/threads/haze.1/post-2> https://discord.com/channels/1/2"
+            ))
         );
         let decision = crate::InviteTurnDecision {
             intent: crate::InviteIntent::WantsInvite,
@@ -2138,6 +2072,36 @@ mod tests {
         assert_eq!(
             project_bounded(response, 2).expect("Vollständiges Zeichen"),
             BrainOutcome::Answer("🧠".into())
+        );
+    }
+
+    #[test]
+    fn forum_link_survives_the_projection_and_is_never_cut() {
+        let link = "https://forums.playdeadlock.com/threads/haze.1/post-2";
+        let answer = |filler: usize| {
+            project_bounded(
+                PublicAnswerResponse {
+                    actions: Vec::new(),
+                    contract_version: brain_client::PUBLIC_API_VERSION.into(),
+                    request_id: "forum-projection".into(),
+                    knowledge_release: "test-release".into(),
+                    status: AnswerStatus::Answered,
+                    text: format!("{} [Haze]({link})", "a".repeat(filler)),
+                    citations: vec![],
+                    artifacts: vec![],
+                },
+                1800,
+            )
+            .expect("Projektion")
+        };
+        let fits = 1800 - link.len() - " Haze <>".len();
+        assert_eq!(
+            answer(fits),
+            BrainOutcome::Answer(format!("{} Haze <{link}>", "a".repeat(fits)))
+        );
+        assert_eq!(
+            answer(fits + 1),
+            BrainOutcome::Answer(format!("{} Haze ", "a".repeat(fits + 1)))
         );
     }
 

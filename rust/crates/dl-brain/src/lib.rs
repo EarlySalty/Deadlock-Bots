@@ -6,6 +6,7 @@ pub mod api_ingest;
 pub mod brain_api;
 pub mod dialog;
 pub mod images;
+pub mod links;
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
