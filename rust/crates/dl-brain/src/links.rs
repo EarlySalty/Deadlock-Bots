@@ -113,7 +113,7 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
 
 fn forum_url(link: &str) -> Option<&str> {
     let path = link.strip_prefix(FORUM_THREADS)?;
-    if !path.starts_with(|c: char| c.is_ascii_alphanumeric()) || path.contains("://") {
+    if !path.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '%') || path.contains("://") {
         return None;
     }
     let length = path
@@ -292,6 +292,10 @@ mod tests {
                 "https://forums.playdeadlock.com/threads/haze.100/#post-123".into(),
                 "<https://forums.playdeadlock.com/threads/haze.100/#post-123>".into(),
             ),
+            (
+                "https://forums.playdeadlock.com/threads/%E2%80%98haze.100/#post-123".into(),
+                "<https://forums.playdeadlock.com/threads/%E2%80%98haze.100/#post-123>".into(),
+            ),
         ] {
             assert_eq!(only_forum_links(&text), (expected.clone(), false), "{text}");
             assert_eq!(wrap_forum_links(&text), expected, "{text}");
@@ -315,6 +319,7 @@ mod tests {
             "https://forums.playdeadlock.com\\threads/a.1",
             "https://forums.playdeadlock.com/threads/a/../../members/a.1",
             "https://forums.playdeadlock.com/threads/a/%2e%2e/%2e%2e/members/a.1",
+            "https://forums.playdeadlock.com/threads/%2e%2e/members/a.1",
             "https://forums.playdeadlock.com/threads/a.1\\b",
             "https://forums.playdeadlock.com/threads/",
             "https://forums.playdeadlock.com/members/a.1",
