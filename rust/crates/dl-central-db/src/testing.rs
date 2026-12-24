@@ -14,6 +14,10 @@ use crate::CentralDbError;
 
 const TEST_DSN_ENV_VARS: [&str; 2] = ["CENTRAL_TEST_DSN", "DATABASE_URL"];
 const PROD_DB_NAMES: &[&str] = &["deadlock"];
+const CONFIRM_ENV_VAR: &str = "TURNIER_TEST_DB_CONFIRM";
+const CONFIRM_VALUE: &str = "throwaway-only";
+const RUNNER_HINT: &str =
+    "Datenbanktests nur über test-db-run starten: test-db-run <dbname> -- cargo-slot test ...";
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct TestDb {
@@ -185,8 +189,13 @@ impl Drop for TestDb {
     }
 }
 
+pub fn test_dsn() -> Result<String, CentralDbError> {
+    require_throwaway(confirmation_from_env().as_deref())?;
+    test_dsn_from_env()
+}
+
 pub async fn test_pool() -> Result<TestDb, CentralDbError> {
-    let dsn = test_dsn_from_env()?;
+    let dsn = test_dsn()?;
     let admin_options = PgConnectOptions::from_str(&dsn)?;
     test_pool_with_options(admin_options).await
 }
@@ -196,6 +205,27 @@ pub async fn test_pool() -> Result<TestDb, CentralDbError> {
 pub async fn test_pool_with_options(
     admin_options: PgConnectOptions,
 ) -> Result<TestDb, CentralDbError> {
+    confirmed_test_pool(confirmation_from_env().as_deref(), admin_options).await
+}
+
+fn confirmation_from_env() -> Option<String> {
+    std::env::var(CONFIRM_ENV_VAR).ok()
+}
+
+fn require_throwaway(confirmation: Option<&str>) -> Result<(), CentralDbError> {
+    if confirmation == Some(CONFIRM_VALUE) {
+        return Ok(());
+    }
+    Err(CentralDbError::TestHarness(format!(
+        "Testlauf verweigert: keine bestätigte Wegwerf-Datenbank ({CONFIRM_ENV_VAR}={CONFIRM_VALUE} fehlt). {RUNNER_HINT}"
+    )))
+}
+
+async fn confirmed_test_pool(
+    confirmation: Option<&str>,
+    admin_options: PgConnectOptions,
+) -> Result<TestDb, CentralDbError> {
+    require_throwaway(confirmation)?;
     if admin_options
         .get_database()
         .is_some_and(|database| PROD_DB_NAMES.contains(&database))
@@ -254,10 +284,9 @@ fn pick_test_dsn(candidates: &[(&str, Option<String>)]) -> Result<String, Centra
         .iter()
         .find_map(|(_, dsn)| dsn.as_deref())
         .ok_or_else(|| {
-            CentralDbError::TestHarness(
-                "CENTRAL_TEST_DSN muss gesetzt sein; rust/scripts/central_test_db.sh richtet die Testinstanz ein"
-                    .to_owned(),
-            )
+            CentralDbError::TestHarness(format!(
+                "CENTRAL_TEST_DSN oder DATABASE_URL muss gesetzt sein. {RUNNER_HINT}"
+            ))
         })?;
     let options = PgConnectOptions::from_str(dsn)?;
 
@@ -345,7 +374,27 @@ fn quoted_ident(ident: &str) -> Result<String, CentralDbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_test_dsn;
+    use super::{confirmed_test_pool, pick_test_dsn, PgConnectOptions};
+
+    #[tokio::test]
+    async fn refuses_without_confirmation_before_connecting() {
+        let unreachable = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(1)
+            .database("deadlock_test");
+        for confirmation in [None, Some(""), Some("yes"), Some("throwaway-only ")] {
+            let message = confirmed_test_pool(confirmation, unreachable.clone())
+                .await
+                .err()
+                .expect("unconfirmed target should be rejected")
+                .to_string();
+
+            assert!(
+                message.contains("test-db-run"),
+                "{confirmation:?}: {message}"
+            );
+        }
+    }
 
     #[test]
     fn picks_central_test_dsn_for_a_test_database() {
@@ -360,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_dsn_names_required_variable_and_setup_script() {
+    fn missing_dsn_names_required_variable_and_runner() {
         let err = pick_test_dsn(&[("CENTRAL_TEST_DSN", None), ("DATABASE_URL", None)])
             .expect_err("missing test DSN should be rejected");
         let message = err.to_string();
 
         assert!(message.contains("CENTRAL_TEST_DSN"));
-        assert!(message.contains("rust/scripts/central_test_db.sh"));
+        assert!(message.contains("test-db-run"));
     }
 
     #[test]

@@ -19,8 +19,7 @@ struct ColumnInfo {
 }
 
 fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN muss fuer ignored DB-Tests gesetzt sein; kein stilles Skippen")
+    dl_central_db::testing::test_dsn().expect("bestätigte Wegwerf-DB")
 }
 
 fn fresh_db_name() -> String {

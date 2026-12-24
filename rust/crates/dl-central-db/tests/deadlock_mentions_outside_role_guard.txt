@@ -21,3 +21,4 @@
 20261206102500_community_clips_health_alerts.sql:3
 20261206102700_community_clips_visibility_monitor.sql:4
 20261206102800_community_clips_studio_sse.sql:2
+20261209120000_clip_studio_rebuild.sql:2

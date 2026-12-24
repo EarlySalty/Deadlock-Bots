@@ -1,9 +1,10 @@
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
+use dl_central_db::TestDb;
 use dl_central_etl::{
     conversion_for, reconcile_total, run, snapshot_db, source_snapshot_path, text_to_bigint,
     ConvertError, Converter, EngineError, Ledger, LedgerSet, SourceSqlite, TargetError,
@@ -11,7 +12,7 @@ use dl_central_etl::{
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use tempfile::{NamedTempFile, TempDir};
 
 #[test]
@@ -139,7 +140,8 @@ fn known_source_snapshots_preserve_original_hashes_and_mtimes() {
 #[tokio::test]
 #[ignore]
 async fn tracer_bullet_and_engine_teeth_against_central_db() {
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     clean_targets(&pool).await;
 
     let snapshot_dir = TempDir::new().expect("create snapshot dir");
@@ -227,7 +229,8 @@ async fn tracer_bullet_and_engine_teeth_against_central_db() {
 #[tokio::test]
 #[ignore]
 async fn no_pk_targets_replace_instead_of_append_against_central_db() {
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     sqlx::query("DELETE FROM bot.schema_version")
         .execute(&pool)
         .await
@@ -270,7 +273,8 @@ async fn no_pk_targets_replace_instead_of_append_against_central_db() {
 #[tokio::test]
 #[ignore]
 async fn steam_links_trigger_scope_rolls_back_on_conversion_error_against_central_db() {
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     assert_steam_links_triggers_enabled(&pool).await;
 
     let snapshot_dir = TempDir::new().expect("create trigger rollback snapshot dir");
@@ -324,7 +328,8 @@ async fn steam_links_trigger_scope_rolls_back_on_conversion_error_against_centra
 #[tokio::test]
 #[ignore]
 async fn fk_fallback_rolls_back_schema_on_retry_error_against_central_db() {
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     sqlx::query("TRUNCATE TABLE bot.faq_chat_messages, bot.faq_chat_sessions RESTART IDENTITY")
         .execute(&pool)
         .await
@@ -368,17 +373,10 @@ async fn fk_fallback_rolls_back_schema_on_retry_error_against_central_db() {
     assert_all_foreign_keys_valid(&pool).await;
 }
 
-async fn test_pool() -> PgPool {
-    let dsn = env::var("CENTRAL_TEST_DSN").expect("CENTRAL_TEST_DSN is set by central_test_db.sh");
-    assert!(
-        !dsn.contains("127.0.0.1:5434") && !dsn.contains("localhost:5434"),
-        "refuse to run ETL tests against the production central DB port"
-    );
-    PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&dsn)
+async fn test_pool() -> TestDb {
+    dl_central_db::testing::test_pool()
         .await
-        .expect("connect central test db")
+        .expect("create migrated test pool")
 }
 
 async fn clean_targets(pool: &PgPool) {

@@ -191,4 +191,4 @@ SQLX_OFFLINE=true cargo build --workspace
 SQLX_OFFLINE=true cargo test -p <touched-crate>
 ```
 
-`rust/scripts/check.sh` runs format, clippy and tests in one go. DB tests use `rust/scripts/central_test_db.sh`; never point tests at a live database.
+`rust/scripts/check.sh` runs format, clippy and tests in one go. DB tests run only as `test-db-run <dbname> -- cargo-slot test ...` (`claude-config/tools/test-db/README.md`); the harness refuses every other target.

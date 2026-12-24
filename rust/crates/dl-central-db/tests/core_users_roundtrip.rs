@@ -1,11 +1,7 @@
-use dl_central_db::{connect_pool, get_user, upsert_user};
+use dl_central_db::test_pool;
+use dl_central_db::{get_user, upsert_user};
 use sqlx::PgPool;
 use tokio::time::{sleep, Duration};
-
-fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN must be set for ignored DB tests; do not silently skip")
-}
 
 async fn clear_test_user(pool: &PgPool, discord_id: i64) {
     sqlx::query!("DELETE FROM core.users WHERE discord_id = $1", discord_id)
@@ -20,10 +16,10 @@ async fn clear_test_user(pool: &PgPool, discord_id: i64) {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn upsert_user_round_trips_and_updates_seen_timestamps() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
     let discord_id = 9_001_001_001_i64;
     clear_test_user(&pool, discord_id).await;
 
@@ -75,10 +71,10 @@ async fn upsert_user_round_trips_and_updates_seen_timestamps() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn upsert_user_preserves_existing_profile_fields_when_new_values_are_none() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
     let discord_id = 9_001_001_002_i64;
     clear_test_user(&pool, discord_id).await;
 
@@ -118,10 +114,10 @@ async fn upsert_user_preserves_existing_profile_fields_when_new_values_are_none(
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn upsert_user_skips_user_with_deleted_at_tombstone() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
     let discord_id = 9_001_001_003_i64;
     clear_test_user(&pool, discord_id).await;
 
@@ -154,10 +150,10 @@ async fn upsert_user_skips_user_with_deleted_at_tombstone() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn upsert_user_skips_opted_out_user() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
     let discord_id = 9_001_001_004_i64;
     clear_test_user(&pool, discord_id).await;
 
@@ -192,10 +188,10 @@ async fn upsert_user_skips_opted_out_user() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn upsert_user_does_not_update_existing_tombstoned_user() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
     let discord_id = 9_001_001_005_i64;
     clear_test_user(&pool, discord_id).await;
 

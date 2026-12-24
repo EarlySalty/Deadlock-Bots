@@ -4,6 +4,7 @@ use std::{
     path::Path,
 };
 
+use dl_central_db::TestDb;
 use dl_central_etl::{
     conversion_for, reconcile_total, run, snapshot_known_sources, source_snapshot_path,
     text_to_datetime, ColumnStatus, LedgerSet, SourceSqlite, TableLedger, DEADLOCK_SQLITE3_SOURCE,
@@ -11,7 +12,7 @@ use dl_central_etl::{
 };
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde_json::Value as JsonValue;
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use tempfile::TempDir;
 
 const LEDGER_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ledger");
@@ -23,7 +24,8 @@ const WEBSITE_SOURCE_DB: &str = "website";
 async fn barrier_full_real_run_reconciles_idempotently_and_preserves_schema() {
     assert_known_sources_exist();
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let snapshot_dir = TempDir::new().expect("create barrier snapshot dir");
     snapshot_known_sources(snapshot_dir.path()).expect("snapshot all real ETL sources");
     let ledger_set = LedgerSet::from_dir(LEDGER_ROOT).expect("load complete ETL ledger set");
@@ -104,7 +106,8 @@ async fn barrier_full_real_run_reconciles_idempotently_and_preserves_schema() {
 async fn barrier_converter_matrix_covers_all_real_mapped_pairs() {
     assert_known_sources_exist();
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let snapshot_dir = TempDir::new().expect("create matrix snapshot dir");
     snapshot_known_sources(snapshot_dir.path()).expect("snapshot all real ETL sources");
     let ledger_set = LedgerSet::from_dir(LEDGER_ROOT).expect("load complete ETL ledger set");
@@ -169,7 +172,8 @@ async fn barrier_converter_matrix_covers_all_real_mapped_pairs() {
 async fn real_text_timestamptz_unix_seconds_text_fallback_is_limited_to_known_columns() {
     assert_known_sources_exist();
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let snapshot_dir = TempDir::new().expect("create timestamp fallback scan snapshot dir");
     snapshot_known_sources(snapshot_dir.path()).expect("snapshot all real ETL sources");
     let ledger_set = LedgerSet::from_dir(LEDGER_ROOT).expect("load complete ETL ledger set");
@@ -246,17 +250,10 @@ async fn real_text_timestamptz_unix_seconds_text_fallback_is_limited_to_known_co
     );
 }
 
-async fn test_pool() -> PgPool {
-    let dsn = env::var("CENTRAL_TEST_DSN").expect("CENTRAL_TEST_DSN is set by central_test_db.sh");
-    assert!(
-        !dsn.contains("127.0.0.1:5434") && !dsn.contains("localhost:5434"),
-        "refuse to run ETL tests against the production central DB port"
-    );
-    PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&dsn)
+async fn test_pool() -> TestDb {
+    dl_central_db::testing::test_pool()
         .await
-        .expect("connect central test db")
+        .expect("create migrated test pool")
 }
 
 fn assert_known_sources_exist() {

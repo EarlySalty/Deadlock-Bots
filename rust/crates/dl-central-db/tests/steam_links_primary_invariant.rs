@@ -7,8 +7,7 @@ const STEAM_LINKS_PRIMARY_MIGRATION: &str =
     include_str!("../migrations/0015_steam_links_one_primary.sql");
 
 fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN must be set for ignored DB tests; do not silently skip")
+    dl_central_db::testing::test_dsn().expect("bestätigte Wegwerf-DB")
 }
 
 fn fresh_db_name(label: &str) -> String {
@@ -113,7 +112,7 @@ fn database_error_code(error: &sqlx::Error) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn steam_links_primary_unique_index_rejects_second_primary_for_same_user() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)
@@ -166,7 +165,7 @@ async fn steam_links_primary_unique_index_rejects_second_primary_for_same_user()
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn steam_links_primary_migration_dedupes_existing_duplicates_before_index() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)

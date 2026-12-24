@@ -1,6 +1,7 @@
-use std::{collections::BTreeMap, env, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use chrono::{DateTime, Utc};
+use dl_central_db::TestDb;
 use dl_central_etl::{
     build_table_plan, real_unix_seconds_to_datetime, reconcile_total, run, sample_round_trip,
     snapshot_db, source_snapshot_path, text_json_to_value, text_to_bigint, text_to_date,
@@ -8,7 +9,7 @@ use dl_central_etl::{
     Ledger, LedgerSet, RoundTripFields, RoundTripRows, SourceRow, SourceSqlite, TOURNAMENT_SOURCE,
 };
 use serde_json::{Number, Value};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use tempfile::TempDir;
 
 const SOURCE_DB: &str = "tournament";
@@ -30,7 +31,8 @@ async fn tournament_snapshot_loads_and_verifies_real_data() {
         return;
     }
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let snapshot_dir = TempDir::new().expect("create tournament snapshot dir");
     let snapshot_path = source_snapshot_path(snapshot_dir.path(), SOURCE_DB);
     snapshot_db(source_path, &snapshot_path).unwrap_or_else(|err| {
@@ -79,18 +81,10 @@ async fn tournament_snapshot_loads_and_verifies_real_data() {
         .unwrap_or_else(|message| panic!("{message}"));
 }
 
-async fn test_pool() -> PgPool {
-    let dsn = env::var("CENTRAL_TEST_DSN").expect("CENTRAL_TEST_DSN is set by central_test_db.sh");
-    assert!(
-        !dsn.contains("127.0.0.1:5434") && !dsn.contains("localhost:5434"),
-        "refuse to run ETL tests against the production central DB port"
-    );
-
-    PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&dsn)
+async fn test_pool() -> TestDb {
+    dl_central_db::testing::test_pool()
         .await
-        .expect("connect central test db")
+        .expect("create migrated test pool")
 }
 
 fn mapped_tournament_ledger() -> Ledger {

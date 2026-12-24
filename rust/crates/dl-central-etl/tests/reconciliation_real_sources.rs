@@ -5,12 +5,13 @@ use std::{
     time::SystemTime,
 };
 
+use dl_central_db::TestDb;
 use dl_central_etl::{
     reconciliation_manifest::{build_reconciliation_manifest, ManifestOptions},
     run, run_reconciliation, snapshot_db, source_snapshot_path, CandidateOptions, LedgerSet,
     ReconciliationMode, ReconciliationOptions, DEADLOCK_SQLITE3_SOURCE, WEBSITE_SOURCE,
 };
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use tempfile::TempDir;
 
 const LEDGER_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ledger");
@@ -27,7 +28,8 @@ async fn final_reconciliation_dry_run_real_copies_is_read_only() {
         return;
     }
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let ledger_set = LedgerSet::from_dir(LEDGER_ROOT).expect("load complete ETL ledger set");
     let targets = mapped_targets(&ledger_set);
     clean_targets(&pool, &targets)
@@ -109,17 +111,10 @@ async fn final_reconciliation_dry_run_real_copies_is_read_only() {
     );
 }
 
-async fn test_pool() -> PgPool {
-    let dsn = env::var("CENTRAL_TEST_DSN").expect("CENTRAL_TEST_DSN is set by central_test_db.sh");
-    assert!(
-        !dsn.contains("127.0.0.1:5434") && !dsn.contains("localhost:5434"),
-        "refuse to run reconciliation tests against the production central DB port"
-    );
-    PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&dsn)
+async fn test_pool() -> TestDb {
+    dl_central_db::testing::test_pool()
         .await
-        .expect("connect central test db")
+        .expect("create migrated test pool")
 }
 
 fn p4_final_snapshot_dir() -> PathBuf {

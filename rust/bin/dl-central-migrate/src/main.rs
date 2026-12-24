@@ -1,9 +1,6 @@
 use std::process::ExitCode;
 
 use dl_central_db::connect_pool;
-#[cfg(test)]
-use dl_central_db::dsn_from_env;
-
 mod peer_config;
 
 const STEAM_CREDENTIAL_VERSIONS: [i64; 2] = [20260930220100, 20260930220400];
@@ -183,10 +180,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "braucht die Wegwerf-DB aus central_test_db.sh"]
+    #[ignore = "braucht die Wegwerf-DB aus test-db-run"]
     async fn bekannte_kurzzeit_pruefsumme_wird_vor_sqlx_lauf_reconciled() {
-        let dsn = dsn_from_env().expect("throwaway DSN");
-        let pool = connect_pool(&dsn).await.expect("connect throwaway DB");
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("create migrated test pool");
+        let pool = db.pool().clone();
         sqlx::query(
             "UPDATE _sqlx_migrations
                 SET checksum = decode($1, 'hex')
