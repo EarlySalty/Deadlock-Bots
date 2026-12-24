@@ -29,7 +29,7 @@ The rule lives in one place, `rust/crates/dl-brain/src/links.rs`:
 | Message splitting | `dl_brain::chunk_message` | unchanged: only its own test calls it |
 | Invite lounge | `invite_lounge.rs`, reply kind `Decided` | unchanged: text is sent as the Brain wrote it, a forum link there would not be wrapped |
 
-I searched for a filter that checks the bot's own outgoing messages for links and found none. That was a text search, not a full audit.
+Later filters: the gateway drops messages and edits written by bots (`dl-discord/src/gateway.rs`), so `dl-moderation` never checks a Brain answer. Its link rule only concerns Discord invites. `passive_help.rs`, `concierge.rs`, `faq.rs` and `voice_change_hint.rs` contain no check that rejects an answer because of a link. The sentence cut in `discord_content` only ends before whitespace, so it cannot split a link.
 
 ## Checks
 | Check | Result |
@@ -48,7 +48,7 @@ Without the feature `dl-community/testing`, clippy also reports four unused test
 
 ## Deploy (integrator)
 - **Service:** system unit `deadlock-bot-rust.service`, not the user unit of the same name.
-- **Binary:** `dl-bot`. No migration, no config change, no other binary.
+- **Binary:** `dl-bot`. No migration, no config change. `dl-web`, `dl-insights-sync` and `dl-community-points-sync` link `dl-community` too, but do not send Brain answers and need no new build for this.
 
 Steps, after the merge, from a clean checkout of `origin/main` at the merged commit:
 1. `cd rust && CARGO_SLOT_DEPLOY=1 SQLX_OFFLINE=true cargo-slot build --release -p dl-bot`, then `sha256sum target/release/dl-bot`.
@@ -74,8 +74,12 @@ The live binary of 2026-12-24 gives 0. The new one must give at least 1. A small
 3. Expected: a clickable forum address with its post anchor, no preview below it, no masked link.
 4. Ask the same through a mention of the bot, and in the concierge chat for the second path.
 
+Line for the final proof:
+
+`LIVEBEWEIS[DV-1]: PID <old>-><new> | exe ohne (deleted) | journal -p err leer | Anker "https://forums.playdeadlock.com/threads/" in Binary | Funktion: <answer with link> | Ort: Discord, /brain`
+
 ## Open points
 1. **Brain side cut:** `prepare_with` in the Brain's `public_text.rs` cuts by bytes. An address cut there arrives here as a shorter but valid forum address and is kept. This needs a fix in Deadlock-Brain.
-2. **Other links on the conversation path** are still shown as before, see `DECISIONS.md` point 1.
+2. **Other links on the conversation path** are still shown as before, see `DECISIONS.md` point 1. That includes a label with a forum address and a different target: `[https://forums.playdeadlock.com/threads/a.1](https://other.example)` becomes `[<https://forums.playdeadlock.com/threads/a.1>](https://other.example)`. On the other path the foreign target is removed.
 3. **Invite lounge** text is not touched, see the table.
 4. The brief forbids subagents, so the `/code-review` run from `CODE-REVIEW.md` was not done. The merge gate is the first independent review.
