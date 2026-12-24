@@ -152,17 +152,6 @@ fn discord_units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-fn longest_fitting_prefix(text: &str) -> &str {
-    let mut units = 0;
-    for (index, character) in text.char_indices() {
-        units += character.len_utf16();
-        if units > dl_brain::DISCORD_MESSAGE_LIMIT {
-            return &text[..index];
-        }
-    }
-    text
-}
-
 fn sentence_end(prefix: &str, rest: &str) -> Option<usize> {
     let mut end = None;
     for (index, character) in prefix.char_indices() {
@@ -180,7 +169,7 @@ fn sentence_end(prefix: &str, rest: &str) -> Option<usize> {
 }
 
 fn truncated_for_discord(text: &str) -> &str {
-    let prefix = longest_fitting_prefix(text);
+    let prefix = dl_brain::links::truncate_utf16(text, dl_brain::DISCORD_MESSAGE_LIMIT);
     let end = sentence_end(prefix, &text[prefix.len()..])
         .or_else(|| prefix.rfind(char::is_whitespace))
         .filter(|end| !prefix[..*end].trim().is_empty())
@@ -197,6 +186,9 @@ pub(crate) fn discord_content(text: &str, source: &'static str) -> Option<String
         return Some(text.to_owned());
     }
     let truncated = truncated_for_discord(text);
+    if truncated.is_empty() {
+        return None;
+    }
     tracing::warn!(
         source,
         original_units = discord_units(text),

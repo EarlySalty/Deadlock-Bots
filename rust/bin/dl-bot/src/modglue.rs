@@ -146,7 +146,7 @@ impl BrainEmojiIndex {
             if result.contains(&decorated) {
                 continue;
             }
-            result = result.replace(name, &decorated);
+            result = dl_brain::links::replace_outside_links(&result, name, &decorated).into_owned();
         }
         result
     }
@@ -2114,23 +2114,9 @@ fn truncate_brain_chars(value: &str, max_chars: usize, suffix: &str) -> String {
         return value.to_string();
     }
 
-    let suffix_len = suffix.encode_utf16().count();
-    let mut remaining = max_chars.saturating_sub(suffix_len);
-    let mut truncated: String = value
-        .chars()
-        .take_while(|ch| {
-            let units = ch.len_utf16();
-            if units > remaining {
-                return false;
-            }
-            remaining -= units;
-            true
-        })
-        .collect();
-    let trimmed_len = truncated.trim_end().len();
-    truncated.truncate(trimmed_len);
-    truncated.push_str(suffix);
-    truncated
+    let budget = max_chars.saturating_sub(suffix.encode_utf16().count());
+    let kept = dl_brain::links::truncate_utf16(value, budget).trim_end();
+    format!("{kept}{suffix}")
 }
 
 fn clean_brain_markdown(input: &str) -> String {
@@ -9707,6 +9693,27 @@ mod tests {
                 .map(|block| block.encode_utf16().count())
                 .sum();
             assert!(total <= BRAIN_V2_TEXT_LIMIT, "{total}");
+        }
+    }
+
+    #[test]
+    fn brain_answer_body_schneidet_und_veraendert_keinen_forenlink() {
+        let link = "<https://forums.playdeadlock.com/threads/Warden.1/post-2>";
+        let index = BrainEmojiIndex {
+            entries: vec![("Warden".into(), "<:warden:1>".into())],
+        };
+        let block = |raw: &str| {
+            let body = brain_answer_embed_body(&"q".repeat(300), raw, &index)
+                .unwrap_or_else(|| panic!("answer should create body"));
+            v2_blocks(&body)[1].to_string()
+        };
+        assert_eq!(
+            block(&format!("Warden {link}")),
+            format!("<:warden:1> Warden {link}")
+        );
+        for filler in 3600..3800 {
+            let text = block(&format!("{} {link}", "a".repeat(filler)));
+            assert!(text.ends_with(link) || text.ends_with("a …"), "{filler}");
         }
     }
 

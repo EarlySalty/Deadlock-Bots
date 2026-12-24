@@ -91,16 +91,6 @@ fn shadow_ticket_message(ticket_channel_id: u64, verdict: &str, candidate: &str)
     )
 }
 
-fn truncate_utf16(text: &str, max_units: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .take_while(|character| {
-            used += character.len_utf16();
-            used <= max_units
-        })
-        .collect()
-}
-
 /// Embed + „Frage stellen"-Button des FAQ-Panels (Port von `_build_panel_embed`
 /// + `FAQPanelView`).
 fn panel_body() -> serde_json::Map<String, serde_json::Value> {
@@ -855,7 +845,10 @@ impl FaqChat {
             Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
                 if !text.trim().is_empty() =>
             {
-                (truncate_utf16(text.trim(), 1900), "answered")
+                (
+                    dl_brain::links::truncate_utf16(text.trim(), 1900).to_owned(),
+                    "answered",
+                )
             }
             Some(Ok(_)) => (dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(), "no_answer"),
             Some(Err(dl_brain::BrainError::Withheld)) => {
@@ -887,7 +880,7 @@ impl FaqChat {
         {
             Ok(dl_brain::BrainOutcome::Answer(text)) => KnowledgeLookup::Answer(KnowledgeAnswer {
                 answerable: true,
-                answer: Some(truncate_utf16(&text, 1900)),
+                answer: Some(dl_brain::links::truncate_utf16(&text, 1900).to_owned()),
                 sources: Vec::new(),
             }),
             Ok(_) => KnowledgeLookup::Unanswerable,
