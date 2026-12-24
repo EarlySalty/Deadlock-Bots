@@ -37,7 +37,7 @@ Keine zusätzlichen KI-Modelle oder automatischen Community-Nachrichten.
 
 ## Reproduzierbare Frontend-Prüfung
 
-`service/static/dashboard.html` enthält alle acht tatsächlich unterstützten Bereiche.
+`service/static/dashboard.html` enthält alle zehn tatsächlich unterstützten Bereiche.
 Die alte Insights-Seite und die nicht angebundenen Legacy-Steuerungen für Dienste,
 Cogs und Logdateien sind entfernt. `/api/auth/me` initialisiert die gemeinsame
 Session; jede Schreibaktion wartet auf den CSRF-Token.

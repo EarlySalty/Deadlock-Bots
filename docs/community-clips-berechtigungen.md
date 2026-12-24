@@ -13,7 +13,7 @@ Every signed-in guild member gets exactly one role, resolved in `Role::resolve` 
 | Mod | members with the mod role | submit clips, vote, view the clip pool, moderate clips |
 | Member | every other guild member | submit clips, vote |
 
-The actions map to the studio as follows: moderate is releasing and blocking clips; build project covers projects and clip notes; export is the ZIP export; publish is the final video upload and scheduling; configure is the settings page.
+The actions map to the studio as follows: moderate is releasing and blocking clips; build project covers projects and clip notes; export is the ZIP export; publish is the final video upload, scheduling, and discarding a private or scheduled publication that no longer passes the publication check; configure is the settings page.
 
 ## Where the roles are set
 
