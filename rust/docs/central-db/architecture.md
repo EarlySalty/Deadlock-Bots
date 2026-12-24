@@ -94,7 +94,7 @@ SP0 migriert noch keine Echtdaten — es baut nur das Framework für verlustfrei
 
 ## Vier-Säulen-CI
 
-`central_ci.sh` bündelt die vier Verifikations-Säulen in einem Lauf: den Compile-Vertrag (Offline-Build gegen den `.sqlx`-Cache), das Schema-Drift-Gate und die Cross-Boundary-Integration gegen je eine frisch migrierte Wegwerf-DB, und die ETL-Negativtests. Die schnellen DB-losen Säulen laufen zuerst, die Datenbank-Säulen danach. `central_test_db.sh` startet selbst keine Datenbank, sondern delegiert an `test-db-run` (Wegwerf-DB auf ionos). Erst wenn alle vier grün sind, meldet das Skript Erfolg.
+`central_ci.sh` bündelt die vier Verifikations-Säulen in einem Lauf: den Compile-Vertrag (Offline-Build gegen den `.sqlx`-Cache), das Schema-Drift-Gate und die Cross-Boundary-Integration gegen je eine frisch migrierte Wegwerf-DB, und die ETL-Negativtests. Die schnellen DB-losen Säulen laufen zuerst (fail-fast ohne Container-Kosten), die Container-Säulen danach. `central_test_db.sh` startet dafür einen Wegwerf-Container, migriert `deadlock_test` und setzt die DSNs samt Bestätigung. Auf einem Host mit System-Postgres (Produktion) startet es keine Datenbank: `cargo test` und `cargo-slot test` gehen an `test-db-run` (Wegwerf-DB auf ionos), jeder andere Befehl endet mit Exit 78. Benchmarks laufen nur auf einem Host ohne System-Postgres. Erst wenn alle vier grün sind, meldet das Skript Erfolg.
 
 | Säule | Mechanismus | Befehl/Script |
 |---|---|---|

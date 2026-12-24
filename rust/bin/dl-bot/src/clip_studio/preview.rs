@@ -19,7 +19,7 @@ use dl_clip_studio::store::{projects, publications, settings};
 use dl_clip_studio::{consent, voting};
 use dl_discord::DiscordAdapter;
 use serde_json::json;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::sync::Notify;
 use tower_http::services::ServeDir;
@@ -658,10 +658,16 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
     let cluster = Cluster::start(&options.pg_bin)?;
     let _ =
         dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)));
-    let db = dl_central_db::testing::test_pool_with_options(cluster.options())
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(cluster.options())
         .await
         .context("Vorschau-Datenbank")?;
-    seed(db.pool(), options.scenario)
+    sqlx::migrate!("../../crates/dl-central-db/migrations")
+        .run(&pool)
+        .await
+        .context("Vorschau-Datenbank")?;
+    seed(&pool, options.scenario)
         .await
         .context("Vorschau-Daten")?;
     let cfg = config(
@@ -669,7 +675,7 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
         options.publishing,
         cluster.dir.join("storage"),
     );
-    let shared = Arc::new(studio(db.pool().clone(), cfg, session_key).await?);
+    let shared = Arc::new(studio(pool.clone(), cfg, session_key).await?);
     let landing = format!("{BASE}/");
     let app = public_router(shared)
         .route(
@@ -683,7 +689,7 @@ async fn serve(options: Options, listener: tokio::net::TcpListener) -> anyhow::R
         .with_graceful_shutdown(shutdown())
         .await
         .context("Vorschau-Server")?;
-    drop(db);
+    pool.close().await;
     drop(cluster);
     Ok(())
 }
