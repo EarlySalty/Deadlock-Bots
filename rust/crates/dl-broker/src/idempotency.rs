@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
@@ -57,7 +57,6 @@ struct Inflight {
     payload_hash: String,
     tx: watch::Sender<Option<(u16, Value)>>,
     rx: watch::Receiver<Option<(u16, Value)>>,
-    created: Instant,
 }
 
 #[derive(Default)]
@@ -132,7 +131,6 @@ impl IdempotencyStore {
                 payload_hash: payload_hash.to_string(),
                 tx,
                 rx,
-                created: now,
             },
         );
         Ok(Decision::Execute)
@@ -183,38 +181,13 @@ impl IdempotencyStore {
         inner
             .records
             .retain(|_, record| now.duration_since(record.created) <= config.ttl);
-
-        let expired: Vec<String> = inner
-            .inflight
-            .iter()
-            .filter(|(_, state)| now.duration_since(state.created) > config.inflight_ttl)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in expired {
-            if let Some(state) = inner.inflight.remove(&key) {
-                let idem = key.split_once(':').map(|(_, k)| k).unwrap_or("");
-                let _ = state.tx.send(Some((
-                    500,
-                    json!({
-                        "ok": false,
-                        "request_id": crate::random_request_id(),
-                        "idempotency_key": idem,
-                        "cached": false,
-                        "result": null,
-                        "error": {
-                            "code": "idempotency_expired",
-                            "message": "idempotent operation expired before completion",
-                        },
-                    }),
-                )));
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn store() -> IdempotencyStore {
         IdempotencyStore::new(IdempotencyConfig {

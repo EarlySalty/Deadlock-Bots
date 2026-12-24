@@ -3251,25 +3251,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn crashed_action_settles_its_entry() -> Result<(), Box<dyn std::error::Error>> {
+    async fn crashed_action_settles_and_is_not_run_again() -> Result<(), Box<dyn std::error::Error>>
+    {
         let (state, port) = reaction_test_state("42")?;
         let gate = EditGate::new(true);
         *port.edit_gate.lock().expect("gate") = Some(gate.clone());
         gate.release.add_permits(2);
-        for attempt in 1..=2 {
-            let request = tokio::spawn({
-                let state = state.clone();
-                async move { edit_once(&state, "offline-2").await }
-            });
-            let response = tokio::time::timeout(LIMIT, request).await??;
+        for cached in [false, true] {
+            let response = tokio::time::timeout(LIMIT, edit_once(&state, "offline-2")).await?;
             let (status, body) = response_json(response).await?;
             assert_eq!(
-                (status, &body["error"]["code"]),
-                (500, &json!("internal_error")),
+                (status, &body["error"]["code"], &body["cached"]),
+                (500, &json!("internal_error"), &json!(cached)),
                 "{body}"
             );
-            assert_eq!(gate.calls(), attempt);
+            assert_eq!(gate.calls(), 1);
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caller_wait_ends_while_the_action_keeps_running(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (state, port) = reaction_test_state("42")?;
+        let gate = EditGate::new(false);
+        *port.edit_gate.lock().expect("gate") = Some(gate.clone());
+        let started = tokio::time::Instant::now();
+        let response = edit_once(&state, "offline-3").await;
+        assert_eq!(
+            started.elapsed().as_millis() as u64,
+            dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS
+        );
+        let (status, body) = response_json(response).await?;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (504, &json!("idempotency_wait_timeout")),
+            "{body}"
+        );
+        gate.release.add_permits(1);
+        let retry = tokio::time::timeout(LIMIT, edit_once(&state, "offline-3")).await?;
+        let (status, body) = response_json(retry).await?;
+        assert_eq!((status, &body["cached"]), (200, &json!(true)), "{body}");
+        assert_eq!(gate.calls(), 1);
         Ok(())
     }
 

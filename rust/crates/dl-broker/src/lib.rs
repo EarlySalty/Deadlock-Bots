@@ -429,7 +429,9 @@ impl AcceptedAction {
     {
         let started = std::time::Instant::now();
         let limit = self.state.store.inflight_ttl();
-        let (status, body) = match tokio::spawn(tokio::time::timeout(limit, operation)).await {
+        let run = tokio::spawn(tokio::time::timeout(limit, operation)).await;
+        let outcome_unknown = !matches!(run, Ok(Ok(_)));
+        let (status, body) = match run {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 tracing::error!(
@@ -446,7 +448,7 @@ impl AcceptedAction {
                 self.failure("internal_error", "broker action failed unexpectedly")
             }
         };
-        let cache = body.get("ok").and_then(Value::as_bool).unwrap_or(false)
+        let succeeded = body.get("ok").and_then(Value::as_bool).unwrap_or(false)
             && (200..300).contains(&status);
         self.state
             .store
@@ -456,7 +458,7 @@ impl AcceptedAction {
                 &self.hash,
                 status,
                 &body,
-                cache,
+                succeeded || outcome_unknown,
             )
             .await;
         if reply.send((status, body)).is_err() {
@@ -465,7 +467,7 @@ impl AcceptedAction {
                 request_id = %self.rid,
                 status,
                 duration_ms = started.elapsed().as_millis() as u64,
-                "broker client left before the action was done"
+                "broker caller was gone before the action was done"
             );
         }
     }
@@ -476,6 +478,18 @@ impl AcceptedAction {
             error_body(&self.rid, Some(&self.idem_key), code, message),
         )
     }
+}
+
+fn still_pending(rid: &str, idem_key: &str) -> Response {
+    respond(
+        504,
+        error_body(
+            rid,
+            Some(idem_key),
+            "idempotency_wait_timeout",
+            "idempotent operation is still pending; retry later",
+        ),
+    )
 }
 
 /// Idempotenz-Rahmen wie `_run_idempotent_action`.
@@ -537,15 +551,7 @@ where
                     }
                     respond(status, body)
                 }
-                Err(_) => respond(
-                    504,
-                    error_body(
-                        rid,
-                        Some(idem_key),
-                        "idempotency_wait_timeout",
-                        "idempotent operation is still pending; retry later",
-                    ),
-                ),
+                Err(_) => still_pending(rid, idem_key),
             }
         }
         Decision::Execute => {
@@ -559,9 +565,12 @@ where
             let running = operation(state.clone(), rid.to_string(), idem_key.to_string());
             let (reply, outcome) = tokio::sync::oneshot::channel();
             tokio::spawn(accepted.finish(running, reply));
-            match outcome.await {
-                Ok((status, body)) => respond(status, body),
-                Err(_) => respond(
+            let wait =
+                std::time::Duration::from_millis(dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS);
+            match tokio::time::timeout(wait, outcome).await {
+                Ok(Ok((status, body))) => respond(status, body),
+                Err(_) => still_pending(rid, idem_key),
+                Ok(Err(_)) => respond(
                     500,
                     error_body(
                         rid,

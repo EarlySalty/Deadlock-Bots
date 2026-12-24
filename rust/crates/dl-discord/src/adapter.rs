@@ -44,12 +44,15 @@ pub struct DiscordAdapter {
     pub(crate) community_gateway: crate::community::GatewayFreshness,
     pub(crate) voice_cache_health: crate::voice_cache::VoiceCacheHealth,
     pub(crate) streamer_voice_lock: tokio::sync::Mutex<()>,
+    gated_dm_slots: tokio::sync::Semaphore,
     invite_snapshot_health: Arc<InviteSnapshotHealth>,
     invite_tracker: OnceLock<Arc<InviteTracker>>,
     pub(crate) dm_gate: OnceLock<sqlx::PgPool>,
     pub(crate) member_chunks: crate::member_chunks::MemberChunks,
     call_timeout: std::time::Duration,
 }
+
+const GATED_DM_SLOTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReactedUser {
@@ -83,6 +86,7 @@ impl DiscordAdapter {
             community_gateway: crate::community::GatewayFreshness::default(),
             voice_cache_health: crate::voice_cache::VoiceCacheHealth::default(),
             streamer_voice_lock: tokio::sync::Mutex::new(()),
+            gated_dm_slots: tokio::sync::Semaphore::new(GATED_DM_SLOTS),
             invite_snapshot_health: Arc::new(InviteSnapshotHealth::default()),
             invite_tracker: OnceLock::new(),
             dm_gate: OnceLock::new(),
@@ -390,6 +394,12 @@ impl DiscordAdapter {
         body: &Map<String, Value>,
     ) -> Result<(ChannelId, u64), PortError> {
         let dm_channel = self.open_dm(user_id, intent).await?;
+        let _slot = if intent.is_gated() {
+            let slot = self.gated_dm_slots.acquire().await;
+            Some(slot.map_err(|err| PortError::Discord(err.to_string()))?)
+        } else {
+            None
+        };
         let _claim = self
             .claim_dm_dispatch(user_id, intent)
             .await
@@ -617,15 +627,13 @@ impl DiscordPort for DiscordAdapter {
     async fn send_channel_message(&self, channel_id: u64, content: &str) -> Result<u64, PortError> {
         let mut body = Map::new();
         body.insert("content".into(), json!(content));
-        self.within_call_limit(self.send_raw(channel_id, &body))
-            .await?
-            .map_err(|err| {
-                if Self::is_unknown_channel(&err) {
-                    PortError::ChannelNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        self.send_raw(channel_id, &body).await.map_err(|err| {
+            if Self::is_unknown_channel(&err) {
+                PortError::ChannelNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn send_channel_reply(
@@ -635,17 +643,15 @@ impl DiscordPort for DiscordAdapter {
         content: &str,
     ) -> Result<u64, PortError> {
         let body = Self::reply_body(channel_id, reply, content);
-        self.within_call_limit(self.send_raw(channel_id, &body))
-            .await?
-            .map_err(|err| {
-                if Self::is_unknown_channel(&err) {
-                    PortError::ChannelNotFound
-                } else if Self::is_unknown_reply_target(&err) {
-                    PortError::MessageNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        self.send_raw(channel_id, &body).await.map_err(|err| {
+            if Self::is_unknown_channel(&err) {
+                PortError::ChannelNotFound
+            } else if Self::is_unknown_reply_target(&err) {
+                PortError::MessageNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn send_dm(
@@ -661,9 +667,7 @@ impl DiscordPort for DiscordAdapter {
         };
         let mut body = Map::new();
         body.insert("content".into(), json!(content));
-        let (dm_channel, message_id) = self
-            .within_call_limit(self.send_gated_dm(user_id, intent, &body))
-            .await??;
+        let (dm_channel, message_id) = self.send_gated_dm(user_id, intent, &body).await?;
         Ok((Some(dm_channel.get()), message_id))
     }
 
@@ -788,8 +792,8 @@ impl DiscordPort for DiscordAdapter {
 
     async fn send_rich_message(&self, message: &RichMessage) -> Result<u64, PortError> {
         let body = Self::rich_body(message);
-        self.within_call_limit(self.send_raw(message.channel_id, &body))
-            .await?
+        self.send_raw(message.channel_id, &body)
+            .await
             .map_err(|err| {
                 if Self::is_unknown_channel(&err) {
                     PortError::ChannelNotFound
@@ -992,7 +996,13 @@ impl DiscordPort for DiscordAdapter {
         streamer_id: u64,
         expected_channel_id: u64,
     ) -> Result<Option<dl_broker::port::StreamerVoiceInvite>, PortError> {
-        crate::streamer_voice::invite(self, guild_id, streamer_id, expected_channel_id).await
+        self.within_call_limit(crate::streamer_voice::invite(
+            self,
+            guild_id,
+            streamer_id,
+            expected_channel_id,
+        ))
+        .await?
     }
 
     async fn streamer_voice_invite_valid(
@@ -1002,14 +1012,14 @@ impl DiscordPort for DiscordAdapter {
         channel_id: u64,
         invite_url: &str,
     ) -> Result<bool, PortError> {
-        crate::streamer_voice::invite_still_valid(
+        self.within_call_limit(crate::streamer_voice::invite_still_valid(
             self,
             guild_id,
             streamer_id,
             channel_id,
             invite_url,
-        )
-        .await
+        ))
+        .await?
     }
 
     async fn community_voice_candidates(&self, guild_id: u64) -> Result<Vec<u64>, PortError> {
@@ -1021,7 +1031,8 @@ impl DiscordPort for DiscordAdapter {
         guild_id: u64,
         channel_id: u64,
     ) -> Result<Option<dl_broker::port::StreamerVoiceInvite>, PortError> {
-        crate::community_voice::invite(self, guild_id, channel_id).await
+        self.within_call_limit(crate::community_voice::invite(self, guild_id, channel_id))
+            .await?
     }
 
     async fn community_voice_invite_valid(
@@ -1030,7 +1041,10 @@ impl DiscordPort for DiscordAdapter {
         channel_id: u64,
         invite_url: &str,
     ) -> Result<bool, PortError> {
-        crate::community_voice::invite_still_valid(self, guild_id, channel_id, invite_url).await
+        self.within_call_limit(crate::community_voice::invite_still_valid(
+            self, guild_id, channel_id, invite_url,
+        ))
+        .await?
     }
 
     async fn create_invite(&self, channel_id: u64, reason: &str) -> Result<InviteInfo, PortError> {
@@ -1535,11 +1549,23 @@ mod tests {
         };
         let limit = std::time::Duration::from_secs(5);
         let edit = tokio::time::timeout(limit, adapter.edit_rich_message(55, &message)).await?;
-        let send = tokio::time::timeout(limit, adapter.send_rich_message(&message)).await?;
-        let plain = tokio::time::timeout(limit, adapter.send_channel_message(42, "x")).await?;
+        let held = adapter.streamer_voice_lock.lock().await;
+        let streamer = tokio::time::timeout(limit, adapter.streamer_voice_invite(1, 7, 42)).await?;
+        let community = tokio::time::timeout(limit, adapter.community_voice_invite(1, 42)).await?;
+        let streamer_valid =
+            tokio::time::timeout(limit, adapter.streamer_voice_invite_valid(1, 7, 42, "x")).await?;
+        let community_valid =
+            tokio::time::timeout(limit, adapter.community_voice_invite_valid(1, 42, "x")).await?;
+        drop(held);
         server.abort();
-        for result in [edit.err(), send.err(), plain.err()] {
-            let Some(PortError::Discord(message)) = result else {
+        for error in [
+            edit.err(),
+            streamer.err(),
+            community.err(),
+            streamer_valid.err(),
+            community_valid.err(),
+        ] {
+            let Some(PortError::Discord(message)) = error else {
                 return Err("expected a Discord timeout".into());
             };
             assert_eq!(message, "Discord call timed out after 200 ms");
