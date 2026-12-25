@@ -730,6 +730,10 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
 
 #[async_trait::async_trait]
 impl AiAnswerer for BrainApiAnswerer {
+    fn voice_active(&self, channel_id: u64) -> bool {
+        self.voice.active(channel_id)
+    }
+
     async fn converse(
         &self,
         request: &DiscordConversationRequest,
