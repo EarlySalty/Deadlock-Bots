@@ -3,8 +3,7 @@ Description=Deadlock Community-Punkte-Sync alle 10 Minuten
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=10min
-Persistent=true
+OnCalendar=*:6/10
 
 [Install]
 WantedBy=timers.target
