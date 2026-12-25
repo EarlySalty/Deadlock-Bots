@@ -1132,11 +1132,11 @@ fn guide_question(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
             .any(|start| text.starts_with(start)))
 }
 
-fn brain_failure_text(outcome: &dl_brain::BrainOutcome) -> &'static str {
+fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
     if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
-        dl_brain::BRAIN_UNAVAILABLE_TEXT
+        dl_brain::BrainNotice::Unavailable
     } else {
-        dl_brain::BRAIN_NO_ANSWER_TEXT
+        dl_brain::BrainNotice::NoAnswer
     }
 }
 
@@ -1275,6 +1275,7 @@ impl BrainHandler {
 
     fn public_bodies_for_outcome(
         &self,
+        channel_id: u64,
         question: &str,
         outcome: dl_brain::BrainOutcome,
     ) -> Vec<Map<String, Value>> {
@@ -1284,7 +1285,10 @@ impl BrainHandler {
                 &BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string()),
             )],
             dl_brain::BrainOutcome::DailyLimit => {
-                vec![brain_public_message_body(BRAIN_DAILY_LIMIT)]
+                vec![brain_public_message_body(
+                    self.answerer
+                        .notice(dl_brain::BrainNotice::DailyLimit, channel_id),
+                )]
             }
             dl_brain::BrainOutcome::OptedOut => Vec::new(),
             dl_brain::BrainOutcome::Answer(answer) => {
@@ -1300,14 +1304,20 @@ impl BrainHandler {
 
     fn visible_public_bodies(
         &self,
+        channel_id: u64,
         question: &str,
         outcome: Option<dl_brain::BrainOutcome>,
     ) -> Vec<Map<String, Value>> {
         let Some(outcome) = outcome else {
-            return vec![brain_public_message_body(dl_brain::BRAIN_TIMEOUT_TEXT)];
+            return vec![brain_public_message_body(
+                self.answerer
+                    .notice(dl_brain::BrainNotice::Timeout, channel_id),
+            )];
         };
-        let fallback = brain_failure_text(&outcome);
-        let bodies = self.public_bodies_for_outcome(question, outcome);
+        let fallback = self
+            .answerer
+            .notice(brain_failure_notice(&outcome), channel_id);
+        let bodies = self.public_bodies_for_outcome(channel_id, question, outcome);
         if bodies.is_empty() {
             vec![brain_public_message_body(fallback)]
         } else {
@@ -1368,7 +1378,7 @@ impl BrainHandler {
                 self.send_privacy_notice(event, replies, false).await;
                 return;
             }
-            let bodies = self.public_bodies_for_outcome(question, refused);
+            let bodies = self.public_bodies_for_outcome(event.channel_id, question, refused);
             self.send_public_bodies(event, replies, &bodies).await;
             return;
         }
@@ -1392,7 +1402,7 @@ impl BrainHandler {
             None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
             Some(_) => {}
         }
-        let bodies = self.visible_public_bodies(question, outcome);
+        let bodies = self.visible_public_bodies(event.channel_id, question, outcome);
         self.send_public_bodies(event, replies, &bodies).await;
     }
 
@@ -1733,7 +1743,11 @@ impl BrainHandler {
                 outcome,
                 Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
             );
+        let notice = |kind| self.answerer.notice(kind, event.channel_id).to_owned();
         let text = match outcome {
+            Some(dl_brain::BrainOutcome::DailyLimit) if !publication => {
+                notice(dl_brain::BrainNotice::DailyLimit)
+            }
             Some(dl_brain::BrainOutcome::DailyLimit) => {
                 publish_end_text(PublishEnd::DailyLimit, english).to_owned()
             }
@@ -1771,7 +1785,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_zeitlimit"
                 );
-                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::Timeout)
             }
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(
@@ -1779,7 +1793,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_backend_fehler"
                 );
-                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::Unavailable)
             }
             Some(
                 dl_brain::BrainOutcome::NoAnswer
@@ -1791,7 +1805,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_ohne_antwort"
                 );
-                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::NoAnswer)
             }
         };
         if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
@@ -2009,13 +2023,21 @@ impl InteractionHandler for BrainHandler {
             .outcome_for_question(&question, context, interaction.guild_id, deadline)
             .await
         else {
-            return brain_ephemeral_reply(dl_brain::BRAIN_TIMEOUT_TEXT);
+            return brain_ephemeral_reply(
+                self.answerer
+                    .notice(dl_brain::BrainNotice::Timeout, interaction.channel_id),
+            );
         };
         if outcome == dl_brain::BrainOutcome::OptedOut {
             return brain_ephemeral_reply(BRAIN_OPTED_OUT);
         }
-        let fallback = brain_failure_text(&outcome);
-        match self.public_bodies_for_outcome(&question, outcome).pop() {
+        let fallback = self
+            .answerer
+            .notice(brain_failure_notice(&outcome), interaction.channel_id);
+        match self
+            .public_bodies_for_outcome(interaction.channel_id, &question, outcome)
+            .pop()
+        {
             Some(body) => brain_bridge_reply_from_body(body, false),
             None => brain_ephemeral_reply(fallback),
         }
@@ -6627,7 +6649,9 @@ mod tests {
     async fn unsent_build_publication_is_not_reported_as_unclear() {
         let (mut handler, _) = direct_test_handler();
         handler.build_publish_enabled = true;
-        handler.answerer = Arc::new(crate::UnavailableCommunityBrain);
+        handler.answerer = Arc::new(crate::UnavailableCommunityBrain {
+            voice: dl_brain::VoiceSwitch::default(),
+        });
         for (command, expected) in [
             (
                 "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",

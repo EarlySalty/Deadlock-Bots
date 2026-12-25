@@ -396,6 +396,9 @@ section!(AiOptions {
     brain_notice_dm_timeout_ms: u64,
     brain_privacy_check_timeout_ms: u64,
     brain_daily_admission_timeout_ms: u64,
+    brain_voice: bool,
+    brain_voice_channels: Vec<u64>,
+    brain_serious_channels: Vec<u64>,
 });
 
 section!(ClipStudioOptions {
@@ -827,11 +830,21 @@ impl RuntimeConfig {
             &self.community.concierge_test_users,
             &self.moderation.scan_channel_ids,
             &self.ai.brain_channels,
+            &self.ai.brain_voice_channels,
+            &self.ai.brain_serious_channels,
         ]
         .into_iter()
         .flatten()
         {
             if list.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
+                return Err(invalid());
+            }
+        }
+        if let (Some(voiced), Some(serious)) = (
+            &self.ai.brain_voice_channels,
+            &self.ai.brain_serious_channels,
+        ) {
+            if voiced.iter().any(|id| serious.contains(id)) {
                 return Err(invalid());
             }
         }

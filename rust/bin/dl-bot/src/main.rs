@@ -412,8 +412,17 @@ fn discord_brain_answerer(
             "dl-bot-discord".into(),
             std::collections::BTreeSet::from(["bot.public".into()]),
         )?
-        .with_image_limits(brain_image_limits(options)?)?,
+        .with_image_limits(brain_image_limits(options)?)?
+        .with_voice(brain_voice_switch(options)),
     ))
+}
+
+fn brain_voice_switch(options: &dl_core::runtime_config::AiOptions) -> dl_brain::VoiceSwitch {
+    dl_brain::VoiceSwitch::new(
+        options.brain_voice.unwrap_or(false),
+        options.brain_voice_channels.iter().flatten().copied(),
+        options.brain_serious_channels.iter().flatten().copied(),
+    )
 }
 
 const _: () = {
@@ -457,10 +466,16 @@ fn brain_image_limits(
     })
 }
 
-struct UnavailableCommunityBrain;
+struct UnavailableCommunityBrain {
+    voice: dl_brain::VoiceSwitch,
+}
 
 #[async_trait::async_trait]
 impl dl_brain::AiAnswerer for UnavailableCommunityBrain {
+    fn voice_active(&self, channel_id: u64) -> bool {
+        self.voice.active(channel_id)
+    }
+
     async fn answer(&self, _: &str) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
         Err(dl_brain::BrainError::Backend(
             "Brain-Antworten gerade nicht verfügbar".into(),
@@ -476,7 +491,9 @@ fn community_brain_answerer(
         Ok(answerer) => answerer,
         Err(error) => {
             tracing::warn!(%error, "Brain-Antworten für Concierge und FAQ nicht verfügbar");
-            Arc::new(UnavailableCommunityBrain)
+            Arc::new(UnavailableCommunityBrain {
+                voice: brain_voice_switch(options),
+            })
         }
     }
 }

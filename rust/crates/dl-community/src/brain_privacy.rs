@@ -128,6 +128,10 @@ impl PrivacyGatedAnswerer {
 
 #[async_trait]
 impl AiAnswerer for PrivacyGatedAnswerer {
+    fn voice_active(&self, channel_id: u64) -> bool {
+        self.inner.voice_active(channel_id)
+    }
+
     async fn converse(
         &self,
         request: &DiscordConversationRequest,

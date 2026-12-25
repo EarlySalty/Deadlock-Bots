@@ -5019,7 +5019,11 @@ impl Concierge {
                         CONCIERGE_DISCORD_IO_TIMEOUT,
                         self.port.send_channel_v2(
                             channel_id,
-                            v2_body(dl_brain::BRAIN_DAILY_LIMIT_TEXT, Vec::new()),
+                            v2_body(
+                                self.brain
+                                    .notice(dl_brain::BrainNotice::DailyLimit, channel_id),
+                                Vec::new(),
+                            ),
                         ),
                     )
                     .await;
@@ -5478,6 +5482,7 @@ impl Concierge {
             mark_feedback_failed(binding.feedback);
         }
         let withheld = matches!(result, Some(Err(dl_brain::BrainError::Withheld)));
+        let notice = |kind| self.brain.notice(kind, binding.channel_id).to_owned();
         let (text, actions, hit, outcome) = match result {
             Some(Ok(dl_brain::ConversationReply::Answered { text, actions, .. }))
                 if !text.trim().is_empty() =>
@@ -5485,7 +5490,7 @@ impl Concierge {
                 (text, actions, true, ConciergeAnswerOutcome::Answered)
             }
             Some(Ok(_)) => (
-                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::NoAnswer),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::NoAnswer,
@@ -5497,13 +5502,13 @@ impl Concierge {
                 ConciergeAnswerOutcome::PrivacyStateless,
             ),
             Some(Err(_)) => (
-                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::Unavailable),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::Error,
             ),
             None => (
-                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::Timeout),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::Timeout,

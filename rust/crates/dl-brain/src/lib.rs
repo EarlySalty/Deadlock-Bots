@@ -7,6 +7,7 @@ pub mod brain_api;
 pub mod dialog;
 pub mod images;
 pub mod links;
+pub mod voice;
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
@@ -32,6 +33,7 @@ pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
+pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
 pub struct DiscordQueryContext {
@@ -183,6 +185,14 @@ pub enum BrainError {
 
 #[async_trait::async_trait]
 pub trait AiAnswerer: Send + Sync {
+    fn voice_active(&self, _channel_id: u64) -> bool {
+        false
+    }
+
+    fn notice(&self, notice: BrainNotice, channel_id: u64) -> &'static str {
+        notice.text(self.voice_active(channel_id))
+    }
+
     async fn converse(
         &self,
         _request: &DiscordConversationRequest,

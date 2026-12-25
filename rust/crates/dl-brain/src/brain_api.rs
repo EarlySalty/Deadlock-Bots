@@ -39,6 +39,7 @@ pub struct BrainApiAnswerer {
     admission: tokio::sync::Semaphore,
     timeout: Duration,
     images: ImageFetcher,
+    voice: crate::VoiceSwitch,
 }
 
 impl BrainApiAnswerer {
@@ -78,12 +79,18 @@ impl BrainApiAnswerer {
             admission: tokio::sync::Semaphore::new(4),
             timeout,
             images: ImageFetcher::new(ImageLimits::default())?,
+            voice: crate::VoiceSwitch::default(),
         };
         candidate
             .query("validation")?
             .validate()
             .map_err(|_| backend_error())?;
         Ok(candidate)
+    }
+
+    pub fn with_voice(mut self, voice: crate::VoiceSwitch) -> Self {
+        self.voice = voice;
+        self
     }
 
     pub fn with_image_limits(mut self, limits: ImageLimits) -> Result<Self, BrainError> {
@@ -138,7 +145,11 @@ impl BrainApiAnswerer {
                 channel_id: request.channel_id,
                 user_id: request.user_id,
             },
-            task: BotTask::Conversation(conversation_task(&request.task, images)?),
+            task: BotTask::Conversation(conversation_task(
+                &request.task,
+                images,
+                self.voice.active(request.channel_id),
+            )?),
         };
         Ok((permit, task_request))
     }
@@ -406,6 +417,7 @@ fn conversation_text(task: &DiscordConversation) -> &str {
 fn conversation_task(
     task: &DiscordConversation,
     images: Vec<QueryImage>,
+    voice: bool,
 ) -> Result<ConversationTask, BrainError> {
     if !images.is_empty()
         && matches!(
@@ -432,6 +444,7 @@ fn conversation_task(
             member_facts: Vec::new(),
             images,
             publish_origin: None,
+            voice,
         },
         DiscordConversation::PublishBuild {
             question, origin, ..
@@ -442,6 +455,7 @@ fn conversation_task(
             member_facts: Vec::new(),
             images: Vec::new(),
             publish_origin: Some(*origin),
+            voice: false,
         },
         DiscordConversation::BuildPublishStatus { origin } => ConversationTask::DiscordConcierge {
             question: BUILD_PUBLICATION_STATUS_QUESTION.to_owned(),
@@ -450,6 +464,7 @@ fn conversation_task(
             member_facts: Vec::new(),
             images: Vec::new(),
             publish_origin: Some(*origin),
+            voice: false,
         },
         DiscordConversation::Faq {
             question,
@@ -460,6 +475,7 @@ fn conversation_task(
             history: bounded_dialog(history),
             readable_channel_ids: bounded_readable(readable_channel_ids),
             images,
+            voice,
         },
         DiscordConversation::PassiveHelp {
             message,
@@ -1145,14 +1161,16 @@ mod tests {
                     channel_id: 1,
                     user_id: 2,
                 },
-                task: BotTask::Conversation(conversation_task(task, Vec::new()).expect("Aufgabe")),
+                task: BotTask::Conversation(
+                    conversation_task(task, Vec::new(), false).expect("Aufgabe"),
+                ),
             };
             assert_eq!(request.validate(), Ok(()));
             let wire = serde_json::to_value(&request).expect("Gesprächsaufgabe");
             assert!(wire["task"].get("publish_origin").is_none());
         }
         let Ok(ConversationTask::DiscordConcierge { history, .. }) =
-            conversation_task(&tasks[0], Vec::new())
+            conversation_task(&tasks[0], Vec::new(), false)
         else {
             panic!("Concierge-Aufgabe erwartet");
         };
@@ -1208,7 +1226,7 @@ mod tests {
                 user_id: 2,
             },
             task: BotTask::Conversation(
-                conversation_task(&DiscordConversation::InviteTurn { turn }, Vec::new())
+                conversation_task(&DiscordConversation::InviteTurn { turn }, Vec::new(), false)
                     .expect("Aufgabe"),
             ),
         };
