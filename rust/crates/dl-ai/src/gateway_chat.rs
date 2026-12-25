@@ -9,7 +9,9 @@ use crate::chat_provider::{
     anbieter_hinweis, ChatMessage, ChatParams, ChatProvider, ChatProviderError, ChatResponse,
     ChatRole, TokenUsage,
 };
-use crate::{GenerateMultimodalRequest, VisionGenerator, VisionResponse, DEFAULT_MAX_OUTPUT_TOKENS};
+use crate::{
+    GenerateMultimodalRequest, VisionGenerator, VisionResponse, DEFAULT_MAX_OUTPUT_TOKENS,
+};
 
 pub const DEFAULT_GATEWAY_BASE_URL: &str = "http://127.0.0.1:18790/v1";
 pub const GATEWAY_URL_KEY: &str = "DL_AI_GATEWAY_URL";
@@ -710,7 +712,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bmp_tiff_and_oversized_png_are_judged_while_heic_and_avif_are_unanalysable_not_outage() {
+    async fn bmp_tiff_and_oversized_png_are_judged_while_heic_and_avif_are_unanalysable_not_outage()
+    {
         let (base, seen) = serve(
             200,
             answer("{\"category\":\"game_related_ok\",\"confidence\":0.96}"),
@@ -718,11 +721,12 @@ mod tests {
         .await;
         let client = GatewayVisionClient::new(base, MODERATION_IMAGE_SLOT, Duration::from_secs(5));
         let mut oversized_png_bytes = Vec::new();
-        let noisy = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2200, 1400, |x, y| {
-            let seed = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
-            let [a, b, c, _] = seed.to_le_bytes();
-            image::Rgba([a, b, c, 255])
-        }));
+        let noisy =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2200, 1400, |x, y| {
+                let seed = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+                let [a, b, c, _] = seed.to_le_bytes();
+                image::Rgba([a, b, c, 255])
+            }));
         noisy
             .write_to(
                 &mut std::io::Cursor::new(&mut oversized_png_bytes),

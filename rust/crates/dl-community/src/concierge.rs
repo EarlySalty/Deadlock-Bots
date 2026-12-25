@@ -7911,7 +7911,10 @@ impl InteractionHandler for ConciergeHandler {
                     )
                     .await;
                 let lobby_fill = self.concierge.config.router_lobby_fill_enabled;
-                v2_reply(tour_body_for(lobby_fill), &tour_fallback_text_for(lobby_fill))
+                v2_reply(
+                    tour_body_for(lobby_fill),
+                    &tour_fallback_text_for(lobby_fill),
+                )
             }
             community::TWITCH_LINK_CUSTOM_ID => {
                 let url = self
@@ -7927,9 +7930,9 @@ impl InteractionHandler for ConciergeHandler {
                 let (text, buttons) = community::twitch_link_reply(url.as_deref());
                 v2_reply(v2_body(text, buttons), text)
             }
-            "concierge:play" => {
-                text_reply(play_text_for(self.concierge.config.router_lobby_fill_enabled))
-            }
+            "concierge:play" => text_reply(play_text_for(
+                self.concierge.config.router_lobby_fill_enabled,
+            )),
             "concierge:later" => text_reply(LATER_TEXT),
             "concierge:steckbrief:draft" => {
                 match self
@@ -10091,12 +10094,8 @@ mod tests {
         for enabled in [false, true] {
             let mut config = test_config(true, &[]);
             config.router_lobby_fill_enabled = enabled;
-            let concierge = Concierge::brain_only(
-                lazy_pool(),
-                mock_port(),
-                config,
-                ScriptedBrain::failing(),
-            );
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), config, ScriptedBrain::failing());
             let reply = ConciergeHandler { concierge }
                 .handle(BridgeInteraction {
                     custom_id: "concierge:play".to_string(),

@@ -154,9 +154,9 @@ pub fn find_best_match(
             continue;
         }
         let candidate = (phash_distance, dhash_distance, record);
-        if best.is_none_or(|(best_p, best_d, _)| {
-            (phash_distance, dhash_distance) < (best_p, best_d)
-        }) {
+        if best
+            .is_none_or(|(best_p, best_d, _)| (phash_distance, dhash_distance) < (best_p, best_d))
+        {
             best = Some(candidate);
         }
     }
@@ -317,15 +317,15 @@ mod tests {
             category: "scam".to_string(),
         };
 
-        let exact = find_best_match(&original_fp, std::slice::from_ref(&record))
-            .expect("exact match");
+        let exact =
+            find_best_match(&original_fp, std::slice::from_ref(&record)).expect("exact match");
         assert_eq!(exact.kind, HashMatchKind::ExactSha256);
 
         let variant_bytes = encode_image(&synthetic_scam_template(140), ImageFormat::Jpeg);
         let variant_fp = compute_image_fingerprint(&variant_bytes).expect("variant fp");
         assert_ne!(variant_fp.sha256, original_fp.sha256);
-        let perceptual = find_best_match(&variant_fp, std::slice::from_ref(&record))
-            .expect("perceptual match");
+        let perceptual =
+            find_best_match(&variant_fp, std::slice::from_ref(&record)).expect("perceptual match");
         assert!(matches!(perceptual.kind, HashMatchKind::Perceptual { .. }));
 
         let other_bytes = encode_image(&unrelated_image(), ImageFormat::Png);
