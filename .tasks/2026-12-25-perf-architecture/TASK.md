@@ -21,3 +21,9 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 
 ## Tier B outcomes
 None yet.
+
+## Failures that exist on `origin/main`
+- `dl-central-db`, `tests/scrim_db_foundation.rs:5343`: `scrim_privacy_registry_classifies_new_user_id_display_name_and_json_fields` and `scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety` fail on the untouched base with the same message. Four `core.privacy_field_registry` rows (`bot.twitch_streamer_invites.twitch_user_id`, `clip_studio.clips.external_id`, `clip_studio.clips.media_path`, `core.dm_optout.source`) carry labels without CHECK or FK support. The fix needs a migration, which this program excludes. Open follow-up for the maintainer.
+
+## Wave status
+- W0-DB: remote clippy with `-D warnings` green. Database tests green in all 29 other test targets, only the two failures above remain.
