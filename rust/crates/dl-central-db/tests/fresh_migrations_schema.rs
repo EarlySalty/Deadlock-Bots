@@ -3029,9 +3029,20 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "is_steam_friend",
             "friend_bot_account_id",
             "unlink_reason",
-            "refriend_attempted_at"
+            "refriend_attempted_at",
+            "deadlock_rank_match_id"
         ]
     );
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_match_id",
+        "bigint",
+        "int8",
+        "YES",
+        None,
+    )
+    .await;
     assert_eq!(
         primary_key_columns(&pool, "steam_links").await,
         vec!["discord_id", "steam_id"]
