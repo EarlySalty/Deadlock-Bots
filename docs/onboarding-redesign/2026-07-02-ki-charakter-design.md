@@ -203,3 +203,8 @@ ist nur das Ausrollen auf das Live-System als offen geführt.
 Nachtrag Stand 2026-12-23: In diesen vier Slots läuft `claude_plan` jetzt als
 erster Weg und `anthropic_api` als zweiter. `antigravity_plan` bleibt der letzte
 Fallback.
+
+Nachtrag Stand 2026-12-26: Die Konfiguration im Repository führt zusätzlich den
+Slot `brain_core_v2_discord` für die Antworten des Discord-Bots. Er entspricht
+`brain_core_v2`, nur der erste Weg nutzt `claude-sonnet-5-6` statt
+`claude-haiku-5-5`. Beide Fallbacks sind unverändert.

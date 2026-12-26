@@ -586,11 +586,12 @@ refresh_timeout_ms = 10000
     fn shipped_gateway_config_serves_brain_slots_over_the_plan_with_api_fallback() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
-        for name in [
-            "brain_answer",
-            "brain_bot_task",
-            "brain_core_v2",
-            "brain_core_v2_shadow",
+        for (name, primary_model) in [
+            ("brain_answer", "claude-haiku-5-5"),
+            ("brain_bot_task", "claude-haiku-5-5"),
+            ("brain_core_v2", "claude-haiku-5-5"),
+            ("brain_core_v2_discord", "claude-sonnet-5-6"),
+            ("brain_core_v2_shadow", "claude-haiku-5-5"),
         ] {
             let slot = &config.slots[name];
             let targets = config.targets(slot);
@@ -614,7 +615,7 @@ refresh_timeout_ms = 10000
             assert_eq!(
                 routes,
                 [
-                    ("claude-haiku-5-5", None),
+                    (primary_model, None),
                     ("claude-haiku-5-5", None),
                     ("gemini-helium-high", Some("high"))
                 ],
@@ -660,6 +661,12 @@ refresh_timeout_ms = 10000
         for name in ["brain_core_v2", "brain_core_v2_shadow"] {
             assert_eq!(config.targets(&config.slots[name]), answer, "{name}");
         }
+        let mut discord = config.targets(&config.slots["brain_core_v2"]);
+        discord[0].model = "claude-sonnet-5-6".to_owned();
+        assert_eq!(
+            config.targets(&config.slots["brain_core_v2_discord"]),
+            discord
+        );
         assert!(config.slots.contains_key("brain_core_v2"));
         assert!(config.slots.contains_key("brain_core_v2_shadow"));
     }
