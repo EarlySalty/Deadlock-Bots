@@ -10,13 +10,15 @@ State: branch `earlysalty/discord-sonnet-slot` pushed, not merged, not deployed 
 ## Other slot lists
 Searched with `git grep` for slot names outside the toml. No further list needs the new slot:
 - Gateway router: slots come from the config; `http.rs` rejects only unknown slots.
-- Ledger (`llm_usage`): slot is free text, no CHECK or enum found in the migrations.
+- Ledger (`llm_usage`, migration `20261005120200_llm_usage_attempts.sql`): no slot column; the only CHECK is on `attempt_state`.
 - `dl-ai-gateway --check-providers`: groups by provider, not by slot.
 - `chat_provider.rs` use-case slots, `settings_catalog.tsv`, `docs/admin-betriebskatalog.md`: moderation only.
 - `examples/isolated_m6_cli_gateway.rs`: uses `brain_answer` only.
+- `dl-bot/src/main.rs`: matches are function and setting names (`brain_answer_timeout`, `community_brain_answers`), not slot names.
+- `dl-bot/examples/install_discord_release.rs`: copies `config/dl-ai-gateway.toml` from the release source to the live path after `--check-config`, so the slot arrives with the next Discord release. No slot list or count there.
 
 ## Proof
-- `cargo-slot test -p dl-ai` on ionos: exit 0, 237 passed, 0 failed, 2 ignored; includes `shipped_gateway_config_serves_brain_slots_over_the_plan_with_api_fallback` and `the_core_v2_slots_mirror_the_brain_answer_slot`.
+- `cargo-slot test -p dl-ai` on ionos (cargo-remote syncs the working tree via `git ls-files --cached --others`): exit 0, 237 passed, 0 failed, 2 ignored; includes `shipped_gateway_config_serves_brain_slots_over_the_plan_with_api_fallback` and `the_core_v2_slots_mirror_the_brain_answer_slot`.
 - `cargo-slot clippy -p dl-ai --all-targets -- -D warnings`: exit 0.
 - `cargo fmt -p dl-ai -- --check`: exit 1 only for `gateway_chat.rs`, which this branch does not touch; `tool_chat/config.rs` is clean.
 
