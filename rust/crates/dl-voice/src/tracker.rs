@@ -367,6 +367,22 @@ impl VoiceTracker {
         }
     }
 
+    async fn visible_co_players(
+        &self,
+        co_player_ids: &BTreeSet<u64>,
+    ) -> Result<Vec<u64>, sqlx::Error> {
+        let ids: Vec<i64> = co_player_ids
+            .iter()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .collect();
+        let hidden = dl_central_db::hidden_privacy_users(&self.pool, &ids).await?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| !hidden.contains(id))
+            .filter_map(|id| u64::try_from(id).ok())
+            .collect())
+    }
+
     async fn drop_runtime_state(&self, user_id: u64) {
         let mut state = self.state.lock().await;
         state.sessions.retain(|(uid, _), _| *uid != user_id);
@@ -570,7 +586,9 @@ impl VoiceTracker {
             session.user_id,
             session.channel_id,
             session.channel_name.clone(),
-            session.co_player_ids.iter().copied().collect::<Vec<_>>(),
+            self.visible_co_players(&session.co_player_ids)
+                .await
+                .unwrap_or_default(),
         );
 
         let result = self
@@ -688,7 +706,7 @@ impl VoiceTracker {
         let started_at = naive_utc(session.start_time);
         let ended_at = naive_utc(end_time);
         let user_counts_json = serde_json::to_string(&session.user_counts)?;
-        let co_player_ids: Vec<u64> = session.co_player_ids.iter().copied().collect();
+        let co_player_ids = self.visible_co_players(&session.co_player_ids).await?;
         let co_player_ids_json = serde_json::to_string(&co_player_ids)?;
 
         let mut tx = self.pool.begin().await?;
@@ -1418,6 +1436,41 @@ mod tests {
             })
             .await;
         assert_eq!(tracker.active_sessions().await, 2);
+    }
+
+    #[tokio::test]
+    async fn opt_out_waehrend_der_session_verschwindet_aus_co_spielern() {
+        let (_db, tracker, snapshot) = setup().await;
+        snapshot
+            .states
+            .lock()
+            .expect("lock")
+            .insert((1, 10), vec![member(100, "Anna"), member(200, "Ben")]);
+        tracker.update_channel(1, 10).await;
+        tracker.update_channel(1, 10).await;
+        let mut session = tracker
+            .state
+            .lock()
+            .await
+            .sessions
+            .remove(&(100, 1))
+            .expect("session");
+        assert!(session.co_player_ids.contains(&200));
+        session.start_time -= chrono::Duration::seconds(600);
+        sqlx::query("INSERT INTO core.user_privacy (user_id, opted_out) VALUES (200, TRUE)")
+            .execute(&tracker.pool)
+            .await
+            .expect("optout");
+
+        tracker.finalize(session, Utc::now().naive_utc()).await;
+
+        let co_players: String = sqlx::query_scalar(
+            "SELECT co_player_ids::text FROM activity.voice_session_log WHERE user_id = 100",
+        )
+        .fetch_one(&tracker.pool)
+        .await
+        .expect("log row");
+        assert_eq!(co_players, "[]");
     }
 
     #[tokio::test]
