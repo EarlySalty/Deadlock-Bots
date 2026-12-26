@@ -8,8 +8,8 @@ repository.workspace = true
 version = "0.1.0"
 
 [dependencies]
-brain-client = { git = "https://github.com/EarlySalty/Deadlock-Brain.git", rev = "0671dd8e0838d41fbc0143674b31a85779c0cd80" }
-brain-contracts = { git = "https://github.com/EarlySalty/Deadlock-Brain.git", rev = "0671dd8e0838d41fbc0143674b31a85779c0cd80" }
+brain-client = { git = "https://github.com/EarlySalty/Deadlock-Brain.git", rev = "de0b53eea7b6acd2c4c35226b42a879e792f740f" }
+brain-contracts = { git = "https://github.com/EarlySalty/Deadlock-Brain.git", rev = "de0b53eea7b6acd2c4c35226b42a879e792f740f" }
 async-trait.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true

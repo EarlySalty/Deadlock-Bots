@@ -241,6 +241,10 @@ mod tests {
 
     #[async_trait]
     impl AiAnswerer for CountingBrain {
+        fn voice_active(&self, channel_id: u64) -> bool {
+            channel_id == 5
+        }
+
         async fn answer(&self, _question: &str) -> Result<BrainOutcome, BrainError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(BrainOutcome::NoAnswer)
@@ -315,6 +319,20 @@ mod tests {
         let direct = answerer.answer_for_discord("Frage", 7).await;
         assert_eq!(result.is_ok(), direct.is_ok());
         (result, brain.0.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn the_privacy_gate_forwards_the_channels_voice_to_answers_and_notices() {
+        let answerer = PrivacyGatedAnswerer::wrap(
+            Arc::new(CountingBrain::default()),
+            Arc::new(Gate::Open),
+            privacy_check_budget(&AiOptions::default()),
+        );
+        assert!(answerer.voice_active(5));
+        assert!(!answerer.voice_active(6));
+        let notice = dl_brain::BrainNotice::NoAnswer;
+        assert_eq!(answerer.notice(notice, 5), notice.text(true));
+        assert_eq!(answerer.notice(notice, 6), notice.text(false));
     }
 
     #[tokio::test]

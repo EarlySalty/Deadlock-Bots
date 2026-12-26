@@ -57,3 +57,19 @@ impl BrainNotice {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::VoiceSwitch;
+
+    #[test]
+    fn the_serious_list_beats_every_switch_and_the_voiced_list_needs_no_global_one() {
+        let everywhere = VoiceSwitch::new(true, [1], [1, 2]);
+        assert!(!everywhere.active(1));
+        assert!(!everywhere.active(2));
+        assert!(everywhere.active(3));
+        let listed = VoiceSwitch::new(false, [4], []);
+        assert!(listed.active(4));
+        assert!(!listed.active(3));
+    }
+}

@@ -43,6 +43,7 @@ pub struct DiscordQueryContext {
     pub images: AttachedImages,
     pub readable_channel_ids: BTreeSet<u64>,
     pub asked_in_channel_id: Option<u64>,
+    pub voiced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +333,7 @@ pub async fn answer_discord_query_with_read_access(
             images: AttachedImages::default(),
             readable_channel_ids: BTreeSet::new(),
             asked_in_channel_id: None,
+            voiced: false,
         },
     )
     .await

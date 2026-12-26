@@ -9,7 +9,8 @@ use crate::{
 };
 use brain_client::{
     AnswerProfile, AnswerStatus, AsyncBrainClient, BotIdentity, BotTask, BotTaskRequest,
-    BotTaskResult, ClientError, PublicAnswerResponse, Query, BOT_TASK_VERSION,
+    BotTaskResult, ClientError, DiscordAnswerOptions, PublicAnswerResponse, Query,
+    BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
     BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, TaskFailure,
@@ -138,6 +139,7 @@ impl BrainApiAnswerer {
         }
         let sequence = next_sequence(&self.sequence).ok_or_else(backend_error)?;
         let task_request = BotTaskRequest {
+            discord_message: None,
             contract_version: BOT_TASK_VERSION.to_owned(),
             request_id: format!("{}-{sequence}", self.namespace),
             identity: BotIdentity::Discord {
@@ -272,9 +274,12 @@ impl BrainApiAnswerer {
             if user_questions.is_empty() {
                 query.answer_context = answer_context;
             }
+            let client = self.client.with_discord_options(DiscordAnswerOptions {
+                voice: reads.voiced && reads.asked_in.is_some(),
+            });
             let response = match (user_id, within) {
                 (Some(user_id), Some(readable)) => {
-                    self.client
+                    client
                         .answer_for_discord_scoped(
                             &query,
                             user_id,
@@ -285,7 +290,7 @@ impl BrainApiAnswerer {
                         .await
                 }
                 (Some(user_id), _) if !user_questions.is_empty() => {
-                    self.client
+                    client
                         .answer_for_discord_with_dialog_and_read_access(
                             &query,
                             user_id,
@@ -296,7 +301,7 @@ impl BrainApiAnswerer {
                         .await
                 }
                 (Some(user_id), _) => {
-                    self.client
+                    client
                         .answer_for_discord_with_read_access(&query, user_id, false)
                         .await
                 }
@@ -506,12 +511,14 @@ fn conversation_task(
 struct Reads<'a> {
     within: Option<&'a BTreeSet<u64>>,
     asked_in: Option<u64>,
+    voiced: bool,
 }
 
 impl Reads<'_> {
     const NONE: Self = Self {
         within: None,
         asked_in: None,
+        voiced: false,
     };
 }
 
@@ -874,6 +881,7 @@ impl AiAnswerer for BrainApiAnswerer {
                     .allow_discord_reads
                     .then_some(&context.readable_channel_ids),
                 asked_in: context.asked_in_channel_id,
+                voiced: context.voiced,
             },
             context.answer_context.clone().map(AnswerContext::Discord),
             (dialog.questions(), dialog.answers()),
@@ -1107,6 +1115,7 @@ mod tests {
                             allow_discord_reads: true,
                             readable_channel_ids: BTreeSet::new(),
                             asked_in_channel_id: None,
+                            voiced: false,
                             answer_context: Some(crate::DiscordAnswerContext {
                                 topic: Some(
                                     "Dieser Ortskontext bleibt bei privatem Verlauf lokal".into(),
@@ -1158,6 +1167,7 @@ mod tests {
         ];
         for task in &tasks {
             let request = BotTaskRequest {
+                discord_message: None,
                 contract_version: BOT_TASK_VERSION.to_owned(),
                 request_id: "bounds-1".to_owned(),
                 identity: BotIdentity::Discord {
@@ -1222,6 +1232,7 @@ mod tests {
         );
         assert_eq!(bounded_turn(&bounded), bounded);
         let request = BotTaskRequest {
+            discord_message: None,
             contract_version: BOT_TASK_VERSION.to_owned(),
             request_id: "bounds-2".to_owned(),
             identity: BotIdentity::Discord {
@@ -1235,6 +1246,53 @@ mod tests {
             ),
         };
         assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn concierge_and_faq_tasks_carry_the_channels_voice() {
+        let answerer = BrainApiAnswerer::new(
+            "http://127.0.0.1:9",
+            "fixture-brain-bearer",
+            Duration::from_secs(3),
+            "discord-voice".into(),
+            BTreeSet::from(["bot.public".into()]),
+        )
+        .expect("Testconsumer")
+        .with_voice(crate::VoiceSwitch::new(true, [], [2]));
+        for (channel_id, expected) in [(1, true), (2, false)] {
+            for task in [
+                DiscordConversation::Concierge {
+                    question: "Frage".into(),
+                    history: Vec::new(),
+                    readable_channel_ids: BTreeSet::new(),
+                },
+                DiscordConversation::Faq {
+                    question: "Frage".into(),
+                    history: Vec::new(),
+                    readable_channel_ids: BTreeSet::new(),
+                },
+            ] {
+                let request = DiscordConversationRequest {
+                    user_id: 7,
+                    channel_id,
+                    guild_id: Some(1),
+                    task,
+                    images: crate::AttachedImages::default(),
+                };
+                let (_permit, prepared) = answerer
+                    .prepare_conversation(&request)
+                    .await
+                    .expect("Aufgabe");
+                let BotTask::Conversation(
+                    ConversationTask::DiscordConcierge { voice, .. }
+                    | ConversationTask::DiscordFaq { voice, .. },
+                ) = prepared.task
+                else {
+                    panic!("Concierge- oder FAQ-Aufgabe erwartet");
+                };
+                assert_eq!(voice, expected);
+            }
+        }
     }
 
     #[test]
@@ -1657,6 +1715,7 @@ mod tests {
                         allow_discord_reads: allow,
                         readable_channel_ids: within,
                         asked_in_channel_id: Some(7),
+                        voiced: false,
                         answer_context: None,
                         images: crate::AttachedImages::default(),
                     },
@@ -2236,6 +2295,7 @@ mod tests {
                     allow_discord_reads: true,
                     readable_channel_ids: BTreeSet::new(),
                     asked_in_channel_id: None,
+                    voiced: false,
                     answer_context: Some(location.clone()),
                     images: crate::AttachedImages::default(),
                 },
