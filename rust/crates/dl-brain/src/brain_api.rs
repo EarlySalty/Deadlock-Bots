@@ -1905,6 +1905,7 @@ mod tests {
                 text,
                 citations: vec![],
                 artifacts: vec![],
+                uncited: None,
             };
             assert_eq!(
                 project(response("https://example.invalid/private-token".into()))
@@ -2044,6 +2045,7 @@ mod tests {
                     },
                 ],
                 artifacts: vec![artifact],
+                uncited: None,
             };
             for max_units in [1800, 3800] {
                 let BrainOutcome::Answer(text) =
@@ -2084,6 +2086,7 @@ mod tests {
             text: "🧠".into(),
             citations: vec![],
             artifacts: vec![],
+            uncited: None,
         };
         for max_units in [0, 1] {
             assert_eq!(
@@ -2111,6 +2114,7 @@ mod tests {
                     text: format!("{} [Haze]({link})", "a".repeat(filler)),
                     citations: vec![],
                     artifacts: vec![],
+                    uncited: None,
                 },
                 1800,
             )
@@ -2142,6 +2146,7 @@ mod tests {
                 label: format!("Beleg 1: {url}"),
             }],
             artifacts: vec![],
+            uncited: None,
         };
         let BrainOutcome::Answer(text) =
             project_bounded(response, 1800).expect("Antwort ohne Quellenlink")
